@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (85)
+## Settings (90)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -24,6 +24,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_CONTENT_SKU` | =full / ...: the content profile run.py prepares |
 | `BB_CURSOR` | =0: the system's mouse cursor instead of the port's |
 | `BB_DECK_DESKTOP_INPUT` | =1: keep keyboard and mouse on a Steam Deck in game mode |
+| `BB_DEFERRED_PIPELINES` | =0: a new pipeline compiles on the GPU command thread (the game waits) instead of on workers while the draws behind it are decoded |
 | `BB_DISPLAY` | =N: the monitor to open the window on |
 | `BB_DLSS` | =0: no DLSS even on NVIDIA RTX |
 | `BB_DMEM_EXTRA_MB` | =N (0-2048, default 512): direct memory beyond the PS4's for the port's extras |
@@ -44,6 +45,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_FSR_SHARPNESS` | =0..1: RCAS sharpening (the menu's) |
 | `BB_FULLSCREEN` | =0 / 1 / exclusive: window mode |
 | `BB_GAMEPAD` | =SDL GUID or part of the name: the controller to use (the launcher's) |
+| `BB_GAMES_DATA` | other games' data (saves, prepared images): BB_GAMES_DATA/<game> instead of games/<game>/data |
 | `BB_GAME_DIR` | the game's folder (with eboot.bin) |
 | `BB_GAME_MENU` | =0: no port pages in the game's System menu |
 | `BB_GPU_ID` | =N: the GPU to use, by Vulkan index (the launcher's) |
@@ -93,13 +95,16 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_TEXTURE_QUALITY` | texture quality over bbport.ini's texture_quality |
 | `BB_THD_ONLINE_ID` | The Hunter's Dream online name (the launcher's) |
 | `BB_THD_TOKEN` | The Hunter's Dream account token (the launcher's) |
+| `BB_TOYPAD` | =0: no LEGO toy pad device |
+| `BB_TOYPAD_FILE` | =file: figures on the toy pad (default <user>/toypad.txt) |
+| `BB_TOYPAD_NAMES` | =file: '<id> <name>' lines naming toy pad figures (default figure_ids.txt beside the figures file) |
 | `BB_TROPHY_KEY` | the trophy data key (from the environment or the port's .env) |
 | `BB_UPNP` | =1: UPnP port forwarding for online play |
 | `BB_UPSCALER` | =none / fsr3 / fsr4 / dlss / ...: the upscaler over the menu's (scripts, A/B) |
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (230)
+## Tuning (231)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -136,6 +141,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
+| `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_MEMORY_ACCESS` | =1: shadPS4's direct memory access mode of the shader translator |
@@ -336,7 +342,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (277)
+## Diagnostics (281)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -352,6 +358,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_BBSC_PROBE` | =address: BBSC probe of that guest address |
 | `BB_BDA_LOG` | set: GPU addresses of buffer sources, to place a GPUVM fault |
 | `BB_BIG_ALLOC_STACKS` | =1: call stacks of device memory allocations of 64 MiB and more |
+| `BB_BIG_BINDINGS` | =bytes: buffer bindings at least that large by shader and slot, every 10 s |
 | `BB_BREADCRUMB_READS` | =1 / 0: breadcrumbs of T# and V# reads everywhere / nowhere (default: NVIDIA only) |
 | `BB_BUFFER_STATS` | =1: how many frames behind the GPU is when a frame starts |
 | `BB_CAMERA_FRAME_LOG` | set: projection of every G-buffer pass's camera with its GPU frame |
@@ -474,6 +481,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_INPLACE_READ_CHECK` | =1: checks of the GPU's in-place reads of game memory |
 | `BB_LABEL_TRAP` | =1 / 2: with BB_FREE_CHECK, read-only label pages first |
 | `BB_LANG_TABLES` | set: the sell regions' language tables (#269) |
+| `BB_LAYER_BOUND_STATS` | =1: per-block bound stamps and the layer report by block bound (costly: every block of every binding) |
 | `BB_LAYER_CHECK` | =1: stop on a stale page table entry of the layer |
 | `BB_LAYER_MARK_LOG` | =lo-hi (hex): who marks layer blocks there as the CPU's |
 | `BB_LAYER_PAGED` | =0 (tests): huge bindings cut in place instead of the page table |
@@ -496,6 +504,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_MOTION_SELECT_LOG` | =1: each G-buffer vertex shader once with the motion vector selection |
 | `BB_MOTION_TRACE` | =file: the frame after the file appears prints its motion draws |
 | `BB_MSG_TRACE` | =1: the game's text lookups per 2 s by category (#255) |
+| `BB_NGS2_TRACE` | =1: NGS2 voice events that may be heard as clicks, every 10 s |
 | `BB_NGX_LOG` | =1 / 2: NVIDIA NGX log into the port's (2: verbose) |
 | `BB_NULL_GPU` | =1: no GPU work at all (tests) |
 | `BB_OBJECT_MOTION_ALL` | =1: the old broad object motion selection (A/B) |
@@ -587,6 +596,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_TIMELINE_START` | =seconds (default 30): BB_TIMELINE starts recording this late |
 | `BB_TLS_WATCH` | =offset: who writes that static TLS variable of the main thread |
 | `BB_TOGGLE_FILE` | =file: experiment bits re-read every 250 ms |
+| `BB_TOYPAD_TRACE` | =1: the game's USB calls, the first of each kind |
 | `BB_TRACE_ADDR` | =addr:size: that range traced from the start (with BB_TRACE_SIZE) |
 | `BB_TRACE_CB` | =hash: how that shader's constant buffers were bound |
 | `BB_TRACE_CB_LIST` | =hash,...: BB_TRACE_CB for several shaders |
