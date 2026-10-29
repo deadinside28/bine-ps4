@@ -30,7 +30,7 @@ enum : std::uint64_t {
     DeferredUploads = 256,
     AccessMemo = 512, ///< retired (the access tracker merges ranges itself)
     TextureBindingMemo = 1024,
-    CoarseReadTracking = 2048,
+    CoarseReadTracking = 2048, ///< set: buffer reads tracked by 4 KiB pages (before 2026-10-29)
     PreparedResources = 4096,
     DrawPreparation = 8192,
     DeferredStreamCopies = 16384,
