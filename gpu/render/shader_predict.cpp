@@ -1250,7 +1250,83 @@ int MergePacks(const char* cache_dir, const char* pack_a, const char* pack_b, co
     return written ? 0 : 1;
 }
 #endif
+
+#ifndef _WIN32
+/// bb-probe --spec-census CACHE_DIR: what makes a program's permutations differ (docs/SHADERS.ru.md
+/// step 1). Every permutation is compared with the program's first (SpecDiff bits); counted per
+/// bit and per stage, with the permutations per program.
+int SpecCensus(const char* cache_dir) {
+    struct Perms {
+        std::vector<MetaTarget> perms;
+    };
+    std::map<u64, Perms> programs;
+    u32 unreadable = 0;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator{cache_dir, ec}) {
+        if (entry.path().extension() != ".meta") {
+            continue;
+        }
+        auto t = ReadMetaTarget(ReadFile(entry.path()));
+        if (!t) {
+            ++unreadable;
+            continue;
+        }
+        programs[t->program].perms.push_back(std::move(*t));
+    }
+    static const char* const names[] = {
+        "runtime info",   "fetch shader",   "attribute count", "attribute types",
+        "resource set",   "buffer formats", "image types",     "sampler flags",
+        "fmasks",         "start bindings", "rt: props",       "rt: sw info",
+        "rt: hw info",    "rt: color bufs", "rt: io linkage",  "rt: other hw"};
+    std::array<u32, 16> by_bit{};
+    std::map<u32, u32> by_mask;
+    std::map<size_t, u32> by_count;
+    u32 perms = 0, extra = 0;
+    for (auto& [hash, p] : programs) {
+        std::ranges::sort(p.perms, {}, &MetaTarget::perm_idx);
+        perms += u32(p.perms.size());
+        ++by_count[p.perms.size()];
+        for (size_t i = 1; i < p.perms.size(); ++i) {
+            const u32 mask = SpecDiff(p.perms[i].spec, p.perms[0].spec);
+            ++extra;
+            ++by_mask[mask];
+            for (u32 b = 0; b < 16; ++b) {
+                by_bit[b] += (mask >> b) & 1;
+            }
+        }
+    }
+    std::printf("Spec census %s: %zu programs, %u permutations (%u beyond the first), %u unreadable\n",
+                cache_dir, programs.size(), perms, extra, unreadable);
+    for (const auto& [n, c] : by_count) {
+        std::printf("  programs with %zu permutation(s): %u\n", n, c);
+    }
+    for (u32 b = 0; b < 16; ++b) {
+        if (by_bit[b]) {
+            std::printf("  differs in %-16s %5u of %u (%.0f %%)\n", names[b], by_bit[b], extra,
+                        100.0 * by_bit[b] / std::max(1u, extra));
+        }
+    }
+    std::vector<std::pair<u32, u32>> masks(by_mask.begin(), by_mask.end());
+    std::ranges::sort(masks, std::greater{}, &std::pair<u32, u32>::second);
+    for (size_t i = 0; i < std::min<size_t>(12, masks.size()); ++i) {
+        std::printf("  mask %#06x:", masks[i].first);
+        for (u32 b = 0; b < 16; ++b) {
+            if ((masks[i].first >> b) & 1) {
+                std::printf(" [%s]", names[b]);
+            }
+        }
+        std::printf(" x%u\n", masks[i].second);
+    }
+    return 0;
+}
+#endif
 } // namespace BbShaderRebuild
+
+#ifndef _WIN32
+extern "C" int bbgpu_spec_census(const char* cache_dir) {
+    return BbShaderRebuild::SpecCensus(cache_dir);
+}
+#endif
 
 #ifndef _WIN32
 /// bb-probe --predict-shaders-test CACHE_DIR PACK GAME_DIR OUT_DIR JOBS (shader input prediction).
