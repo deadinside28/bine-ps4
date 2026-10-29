@@ -553,7 +553,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                             {buffer_infos.data(), buffer_infos.size()});
 
-    const vk::Pipeline handle = pipeline->Handle();
+    const Pipeline* const pipe = pipeline; // its handle taken where recorded
     const u32 dim_x = kept_groups ? kept_groups : cs_program.dim_x;
     const u32 dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
     if (FrameCapture::Active()) {
@@ -566,7 +566,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         .count = {dim_x, dim_y, dim_z},
     };
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
     });
 
@@ -631,7 +631,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                             {buffer_infos.data(), buffer_infos.size()});
 
-    const vk::Pipeline handle = pipeline->Handle();
+    const Pipeline* const pipe = pipeline; // its handle taken where recorded
     const vk::Buffer raw_args = buffer->Handle();
     const u64 raw_offset = base;
     const auto& cs_crumb = pipeline->GetStage(Shader::SwStage::Compute);
@@ -646,7 +646,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     };
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
         Breadcrumbs::CopyArgs(cmdbuf, raw_args, raw_offset, args_slot); // what the game wrote
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
         cmdbuf.dispatchIndirect(args, args_offset);
     });
 

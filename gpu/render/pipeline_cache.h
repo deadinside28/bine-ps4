@@ -295,6 +295,11 @@ private:
     std::unique_ptr<ShaderImport> import; ///< destroyed after the compiler (its jobs done)
 
     std::unique_ptr<PipelineCompiler> preload_compiler; ///< QueuePreloaded's threads
+    /// BB_DEFERRED_PIPELINES (default on): new pipelines the game needs at once compile here while
+    /// the GPU command thread goes on (Pipeline::Deferral); null when off.
+    const Pipeline::Deferral* Deferral();
+    std::unique_ptr<PipelineCompiler> deferred_compiler;
+    Pipeline::Deferral deferral;
     std::unique_ptr<PipelineCompiler> compiler; ///< last: its threads are joined first
 };
 

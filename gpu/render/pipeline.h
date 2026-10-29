@@ -7,6 +7,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -54,8 +58,25 @@ public:
              const Shader::Profile& profile, bool is_compute);
     virtual ~Pipeline();
 
+    /// Waits for a deferred compile (the recording threads ask when they record the draw).
     vk::Pipeline Handle() const noexcept {
+        if (!compiled.load(std::memory_order_acquire)) [[unlikely]] {
+            WaitCompiled();
+        }
         return *pipeline;
+    }
+
+    /// bbport: a pipeline the driver compiles on a worker thread (BB_DEFERRED_PIPELINES). Its
+    /// layout and stages are there at once and the game goes on decoding and binding; only the
+    /// recording of its draw waits for the driver. A burst of new pipelines (a new area: 100-800
+    /// of them, 7-8 ms each) then compiles on several threads instead of one after the other on
+    /// the GPU command thread.
+    struct Deferral {
+        std::function<void(std::function<void()>)> submit; ///< runs the compile on a worker
+    };
+    /// Whether the driver's compile went to a worker (its results are saved from there).
+    [[nodiscard]] bool Deferred() const noexcept {
+        return deferred;
     }
 
     vk::PipelineLayout GetLayout() const noexcept {
@@ -88,6 +109,11 @@ public:
                        std::span<const vk::DescriptorBufferInfo> buffer_infos = {}) const;
 
 protected:
+    void WaitCompiled() const;
+    void MarkCompiled();
+    /// Runs `build` now, or on `deferral`'s worker (Handle() waits for it).
+    void BuildOrDefer(const Deferral* deferral, std::function<void()> build);
+
     /// The descriptor set layout of the stages' resources (buffers, images, samplers per stage,
     /// in the bindings the backend assigned) and the pipeline layout.
     void CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
@@ -106,6 +132,10 @@ protected:
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;
+    std::atomic<bool> compiled{true};
+    bool deferred = false;
+    mutable std::mutex compile_mutex;
+    mutable std::condition_variable compile_cv;
 };
 
 struct ComputePipelineKey {
@@ -131,7 +161,8 @@ public:
     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
                     ComputePipelineKey compute_key, const Shader::Info& info,
-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
+                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
+                    const Deferral* deferral = nullptr);
     ~ComputePipeline() override;
 
 private:
@@ -204,7 +235,8 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading, const Deferral* deferral = nullptr,
+                     std::function<void(const SerializationSupport&)> on_compiled = {});
     ~GraphicsPipeline() override;
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
@@ -226,6 +258,11 @@ public:
                          u32 step_rate_1, std::span<const Gcn::Buffer> sharps = {}) const;
 
 private:
+    /// The driver's part: the create info from the key, stages and modules, and the pipeline.
+    void Build(std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+               const std::array<vk::ShaderModule, MaxShaderStages>& modules,
+               SerializationSupport& sdata, vk::PipelineCache pipeline_cache, bool preloading);
+
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };

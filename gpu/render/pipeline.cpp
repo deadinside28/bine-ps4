@@ -63,7 +63,35 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
     : instance{instance_}, scheduler{scheduler_}, desc_heap{desc_heap_}, profile{profile_},
       is_compute{is_compute_} {}
 
+// A deferred compile's worker ends before the pipelines do (PipelineCache::compiler is joined
+// first); a compile dropped at exit leaves the pipeline empty.
 Pipeline::~Pipeline() = default;
+
+void Pipeline::WaitCompiled() const {
+    std::unique_lock lk{compile_mutex};
+    compile_cv.wait(lk, [this] { return compiled.load(std::memory_order_relaxed); });
+}
+
+void Pipeline::MarkCompiled() {
+    {
+        std::scoped_lock lk{compile_mutex};
+        compiled.store(true, std::memory_order_release);
+    }
+    compile_cv.notify_all();
+}
+
+void Pipeline::BuildOrDefer(const Deferral* deferral, std::function<void()> build) {
+    if (!deferral) {
+        build();
+        return;
+    }
+    compiled.store(false, std::memory_order_relaxed);
+    deferred = true;
+    deferral->submit([this, build = std::move(build)] {
+        build();
+        MarkCompiled();
+    });
+}
 
 void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                              const std::string& debug_name) {
@@ -248,25 +276,33 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading)
+                                 SerializationSupport& sdata, bool preloading,
+                                 const Deferral* deferral)
     : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{compute_key_} {
     stages[u32(Shader::SwStage::Compute)] = &info;
     const auto debug_name = GetDebugString();
     CreateLayouts(vk::ShaderStageFlagBits::eCompute, "Compute", debug_name);
-    const vk::ComputePipelineCreateInfo pipeline_ci{
-        .stage =
-            {
-                .pNext = instance.IsSubgroupSize64Supported() ? &Wave64 : nullptr,
-                .stage = vk::ShaderStageFlagBits::eCompute,
-                .module = module,
-                .pName = "main",
-            },
-        .layout = *pipeline_layout,
+    const auto build = [this, module, pipeline_cache, preloading, debug_name] {
+        const vk::ComputePipelineCreateInfo pipeline_ci{
+            .stage =
+                {
+                    .pNext = this->instance.IsSubgroupSize64Supported() ? &Wave64 : nullptr,
+                    .stage = vk::ShaderStageFlagBits::eCompute,
+                    .module = module,
+                    .pName = "main",
+                },
+            .layout = *pipeline_layout,
+        };
+        const vk::Device device = this->instance.GetDevice();
+        pipeline = CheckPipeline(device.createComputePipelineUnique(pipeline_cache, pipeline_ci),
+                                 preloading, "compute");
+        SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_name);
     };
-    pipeline = CheckPipeline(instance.GetDevice().createComputePipelineUnique(pipeline_cache,
-                                                                              pipeline_ci),
-                             preloading, "compute");
-    SetObjectName(instance.GetDevice(), *pipeline, "Compute Pipeline {}", debug_name);
+    if (preloading) {
+        build();
+    } else {
+        BuildOrDefer(deferral, build);
+    }
 }
 
 ComputePipeline::~ComputePipeline() = default;
@@ -394,13 +430,41 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    const Deferral* deferral, std::function<void(const SerializationSupport&)> on_compiled)
     : Pipeline{instance, scheduler, desc_heap, profile, false}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
-    const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
+    CreateLayouts(AllGraphicsStageBits, "Graphics", GetDebugString());
+    const std::vector<Shader::RuntimeInfo> stage_runtime_infos(runtime_infos.begin(),
+                                                               runtime_infos.end());
+    std::array<vk::ShaderModule, MaxShaderStages> stage_modules{};
+    std::copy_n(modules.begin(), std::min<size_t>(modules.size(), MaxShaderStages),
+                stage_modules.begin());
+    // Deferred only with dynamic vertex input: the static one reads the V#s through the stages'
+    // user data, which the GPU command thread rewrites draw by draw.
+    if (!deferral || preloading || !instance.IsVertexInputDynamicState()) {
+        Build(runtime_infos, stage_modules, sdata, pipeline_cache, preloading);
+        return;
+    }
+    BuildOrDefer(deferral, [this, stage_runtime_infos, stage_modules, pipeline_cache,
+                            on_compiled = std::move(on_compiled)] {
+        SerializationSupport data{};
+        Build(std::span<const Shader::RuntimeInfo, MaxShaderStages>{stage_runtime_infos.data(),
+                                                                    MaxShaderStages},
+              stage_modules, data, pipeline_cache, false);
+        if (on_compiled) {
+            on_compiled(data);
+        }
+    });
+}
+
+void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+                             const std::array<vk::ShaderModule, MaxShaderStages>& modules,
+                             SerializationSupport& sdata, vk::PipelineCache pipeline_cache,
+                             bool preloading) {
+    const vk::Device device = instance.GetDevice();
     const auto debug_name = GetDebugString();
-    CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name);
     const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
 
     // Vertex input (static only without dynamic vertex input).
@@ -487,7 +551,7 @@ GraphicsPipeline::GraphicsPipeline(
         });
     };
     const auto translated = [&](Shader::SwStage stage) -> vk::ShaderModule {
-        return infos[u32(stage)] ? modules[u32(stage)] : vk::ShaderModule{};
+        return stages[u32(stage)] ? modules[u32(stage)] : vk::ShaderModule{};
     };
     if (const auto module = translated(Shader::SwStage::Vertex)) {
         add_stage(vk::ShaderStageFlagBits::eVertex, module);
@@ -540,7 +604,7 @@ GraphicsPipeline::GraphicsPipeline(
         color_formats[i] = format;
     }
     std::array<vk::SampleCountFlagBits, Gcn::NUM_COLOR_BUFFERS> color_samples;
-    std::ranges::transform(key.color_samples, color_samples.begin(), [&instance](u8 samples) {
+    std::ranges::transform(key.color_samples, color_samples.begin(), [this](u8 samples) {
         return samples ? GcnToVk::NumSamples(samples, instance.GetColorSampleCounts())
                        : vk::SampleCountFlagBits::e1;
     });

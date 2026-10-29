@@ -709,7 +709,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
-    const vk::Pipeline handle = pipeline->Handle();
+    // The handle is taken where the draw is recorded: a deferred compile may still run.
+    const Pipeline* const pipe = pipeline;
     const u32 num_indices = regs.num_indices;
     // BB_TRACE_PIPELINE=vs hash (diagnostics, the flicker): its pipeline handle and push data,
     // printed when they differ from its previous draw.
@@ -723,6 +724,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const std::array<float, 4> push{push_data.xscale, push_data.xoffset, push_data.yscale,
                                         push_data.yoffset};
         static u32 prints = 0;
+        const vk::Pipeline handle = pipeline->Handle();
         if ((VkPipeline(handle) != last_handle || push != last_push) && prints++ < 2000) {
             std::printf("Pipeline trace: gpu frame %llu vs %016llx handle %p push %g %g %g %g "
                         "clipoff %d vte %#x\n",
@@ -770,7 +772,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
         if (DynCheck::Enabled()) {
             DynCheck::Draw(cmdbuf, check_viewports, check_scissors, check_vs, check_ps);
         }
@@ -1089,7 +1091,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
-    const vk::Pipeline handle = pipeline->Handle();
+    const Pipeline* const pipe = pipeline; // its handle taken where recorded
     const vk::Buffer args = checked_args;
     const u64 args_offset = checked_offset;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
@@ -1116,7 +1118,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         }
     }
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
         if (is_indexed) {
             if (counts) {
                 cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,

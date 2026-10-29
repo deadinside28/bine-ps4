@@ -238,11 +238,17 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     CompileTimer timer{BbCompileLog::Kind::Graphics, pipeline_hash};
     GraphicsPipeline::SerializationSupport sdata{};
     auto& slot = graphics_pipelines[sel.graphics_key];
-    slot = std::make_unique<GraphicsPipeline>(instance, scheduler, desc_heap, profile,
-                                              sel.graphics_key, *pipeline_cache, sel.infos,
-                                              sel.runtime_infos, sel.fetch_shader, sel.modules,
-                                              sdata, false);
-    PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
+    // Deferred: saved once the driver has finished (the serialization data comes from it).
+    const auto* deferred = Deferral();
+    slot = std::make_unique<GraphicsPipeline>(
+        instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
+        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, deferred,
+        [key = sel.graphics_key, pipeline_hash](const GraphicsPipeline::SerializationSupport& data) {
+            PipelineStore::SaveGraphics(key, pipeline_hash, data);
+        });
+    if (!slot->Deferred()) {
+        PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
+    }
     sel.fetch_shader.reset();
     return slot.get();
 }
@@ -387,7 +393,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         ComputePipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *sel.infos[0],
-                                                       sel.modules[0], sdata, false);
+                                                       sel.modules[0], sdata, false, Deferral());
         PipelineStore::SaveCompute(compute_key, sdata);
     }
     return it->second.get();
