@@ -241,6 +241,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
             fs.color_buffers[i] = sel.graphics_key.color_buffers[i];
         }
+        info.NormalizeColorBuffers(profile.needs_unorm_fixup); // the key keeps the formats
         fs.clip_distance_emulation = NeedsClipDistanceEmulation(regs, profile);
         break;
     }

@@ -1284,6 +1284,7 @@ int SpecCensus(const char* cache_dir) {
     u32 perms = 0, extra = 0;
     std::array<u32, 8> start_parts{};
     std::array<u32, 8> image_fields{};
+    std::array<u32, 16> rt_fields{};
     std::array<u32, 16> start_stages{};
     for (auto& [hash, p] : programs) {
         std::ranges::sort(p.perms, {}, &MetaTarget::perm_idx);
@@ -1291,6 +1292,38 @@ int SpecCensus(const char* cache_dir) {
         ++by_count[p.perms.size()];
         for (size_t i = 1; i < p.perms.size(); ++i) {
             const u32 mask = SpecDiff(p.perms[i].spec, p.perms[0].spec);
+            if (mask & 1) { // runtime info: which field
+                const auto& a = p.perms[i].spec.runtime_info;
+                const auto& b = p.perms[0].spec.runtime_info;
+                if (a.hw_stage == Shader::HwStage::Fragment) {
+                    const auto& x = a.hw.fs;
+                    const auto& y = b.hw.fs;
+                    for (size_t k = 0; k < x.color_buffers.size(); ++k) {
+                        const auto& c = x.color_buffers[k];
+                        const auto& d = y.color_buffers[k];
+                        rt_fields[0] += c.data_format != d.data_format;
+                        rt_fields[1] += c.num_format != d.num_format;
+                        rt_fields[2] += c.num_conversion != d.num_conversion;
+                        rt_fields[3] += c.export_format != d.export_format;
+                        rt_fields[4] += c.blend_self_scale != d.blend_self_scale;
+                        rt_fields[5] += !(c.swizzle == d.swizzle);
+                    }
+                    rt_fields[6] += x.num_samples != y.num_samples;
+                    rt_fields[7] += x.mrtz_mask != y.mrtz_mask || x.z_export_format != y.z_export_format;
+                    rt_fields[8] += x.dual_source_blending != y.dual_source_blending ||
+                                    x.front_face_all_bits != y.front_face_all_bits ||
+                                    x.clip_distance_emulation != y.clip_distance_emulation;
+                    rt_fields[9] += x.motion_vectors != y.motion_vectors;
+                } else if (a.hw_stage == Shader::HwStage::Vertex) {
+                    const auto& x = a.hw.vs;
+                    const auto& y = b.hw.vs;
+                    rt_fields[10] += x.emulate_depth_negative_one_to_one != y.emulate_depth_negative_one_to_one;
+                    rt_fields[11] += x.clip_disable != y.clip_disable;
+                    rt_fields[12] += x.user_clip_plane_mask != y.user_clip_plane_mask;
+                    rt_fields[13] += x.motion_vectors != y.motion_vectors;
+                    rt_fields[14] += x.num_outputs != y.num_outputs || x.outputs != y.outputs;
+                }
+            }
             if (mask & 64) { // image types: which field
                 const auto& a = p.perms[i].spec.images;
                 const auto& b = p.perms[0].spec.images;
@@ -1330,6 +1363,13 @@ int SpecCensus(const char* cache_dir) {
                         100.0 * by_bit[b] / std::max(1u, extra));
         }
     }
+    std::printf("  runtime info fields: ps color data_format %u, num_format %u, num_conversion %u, "
+                "export_format %u, blend_self_scale %u, swizzle %u; ps samples %u, mrtz %u, "
+                "misc %u, motion %u; vs depth -1..1 %u, clip_disable %u, clip planes %u, motion %u, "
+                "outputs %u\n",
+                rt_fields[0], rt_fields[1], rt_fields[2], rt_fields[3], rt_fields[4], rt_fields[5],
+                rt_fields[6], rt_fields[7], rt_fields[8], rt_fields[9], rt_fields[10],
+                rt_fields[11], rt_fields[12], rt_fields[13], rt_fields[14]);
     std::printf("  image fields differing: type %u, integer %u, storage %u, cube %u, srgb %u, "
                 "dst_select %u, num_conversion %u, bindings %u\n",
                 image_fields[0], image_fields[1], image_fields[2], image_fields[3], image_fields[4],
