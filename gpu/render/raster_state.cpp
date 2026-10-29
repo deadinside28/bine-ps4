@@ -5,6 +5,7 @@
 // (only what changed is recorded), and debug markers.
 
 #include <mutex>
+#include <set>
 #include "shim/bb_env.h"
 #include <unordered_map>
 
@@ -267,17 +268,35 @@ void Rasterizer::UpdateDepthStencilState() const {
     const bool back_op =
         two_sided ? UsesOpValue(sc.stencil_fail_back, sc.stencil_zpass_back, sc.stencil_zfail_back)
                   : front_op;
-    const auto ref_conflict = [](Gcn::CompareFunc func, const Gcn::StencilRefMask& ref) {
-        return func != Gcn::CompareFunc::Always && func != Gcn::CompareFunc::Never &&
-               ref.stencil_test_val != ref.stencil_op_val;
+    // The test reads the reference through the compare mask, a replace writes it through the write
+    // mask: one value serves both when they agree where the masks overlap (inFAMOUS Second Son:
+    // tests one value, replaces with another, in separate bits). Only a real conflict uses op_val
+    // for the test, said once per combination.
+    const auto reference = [](bool op, Gcn::CompareFunc func, const Gcn::StencilRefMask& ref) -> u32 {
+        const u32 test = ref.stencil_test_val, value = ref.stencil_op_val;
+        if (!op || func == Gcn::CompareFunc::Always || func == Gcn::CompareFunc::Never ||
+            test == value) {
+            return op ? value : test;
+        }
+        const u32 compare = ref.stencil_mask, write = ref.stencil_write_mask;
+        if (((test ^ value) & compare & write) == 0) {
+            return (test & compare) | (value & write & ~compare);
+        }
+        static std::mutex told_mutex;
+        static std::set<u32> told;
+        const u32 key = u32(func) | test << 8 | value << 16 | (compare & write) << 24;
+        std::scoped_lock lk{told_mutex};
+        if (told.size() < 16 && told.insert(key).second) {
+            LOG_WARNING(Render_Vulkan,
+                        "Stencil test against {:#x} and replace with {:#x} conflict in bits {:#x}: "
+                        "the test uses {:#x}",
+                        test, value, (test ^ value) & compare & write, value);
+        }
+        return value;
     };
-    if ((front_op && ref_conflict(depth.stencil_ref_func, front)) ||
-        (back_op && two_sided && ref_conflict(depth.stencil_bf_func, back))) {
-        LOG_WARNING(Render_Vulkan, "Stencil test requires test_val while ReplaceOp requires "
-                                   "op_val; the stencil test will use op_val");
-    }
-    dynamic_state.SetStencilReferences(front_op ? front.stencil_op_val : front.stencil_test_val,
-                                       back_op ? back.stencil_op_val : back.stencil_test_val);
+    dynamic_state.SetStencilReferences(reference(front_op, depth.stencil_ref_func, front),
+                                       two_sided ? reference(back_op, depth.stencil_bf_func, back)
+                                                 : reference(front_op, depth.stencil_ref_func, front));
     // A stencil clear pass writes the clear value only.
     const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
     dynamic_state.SetStencilWriteMasks(stencil_clear ? 0U : front.stencil_write_mask,

@@ -14,7 +14,9 @@ profile=$here/$name
 [[ -f $profile/game.env ]] || { echo "No games/$name/game.env" >&2; exit 1; }
 # shellcheck source=/dev/null
 source "$profile/game.env" # TITLE_ID and the game's BB_* settings
-data=$profile/data
+# Writable data: next to the profile, or BB_GAMES_DATA/<game> (the AppImage's profiles are read-only).
+data=${BB_GAMES_DATA:+$BB_GAMES_DATA/$name}
+data=${data:-$profile/data}
 out=$data/out
 user=$data/user
 game=${BB_GAME_DIR:-$root/../game_files/$TITLE_ID}
@@ -51,5 +53,9 @@ export BB_TOGGLE_FILE=${BB_TOGGLE_FILE:-$data/toggles}
 # Bloodborne's frame-rate hooks patch its code: other games run at their own rate (BB_FLIP_RATE in
 # game.env lifts a flip-rate cap instead) and without the Bloodborne menu.
 export BB_FPS=30 BB_GAME_MENU=0 BB_FRAME_STATS=${BB_FRAME_STATS:-1}
-exec "${BB_PROBE:-out/bb-probe}" "$out/boot-linked.bin" --content-profile "$out/content.bin" \
+if [[ -z ${BB_PROBE:-} ]]; then
+    BB_PROBE=out/bb-probe
+    [[ -n ${BB_PREBUILT:-} ]] && BB_PROBE=bin/bb-probe # the package's copy
+fi
+exec "$BB_PROBE" "$out/boot-linked.bin" --content-profile "$out/content.bin" \
     --patches "$out/patches.bin" --app0 "$game" --user "$user" --timeout "${BB_TIMEOUT:-0}" "$@"

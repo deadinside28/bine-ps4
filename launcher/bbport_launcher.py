@@ -1035,6 +1035,20 @@ def play():
     os.execvpe("bash", ["bash", str(PORT_DIR / "run.sh")], game_environment(settings))
 
 
+def play_game(arguments):
+    """--game NAME [bb-probe arguments]: another game (games/NAME/game.env) through games/run.sh,
+    its saves and prepared files in BB_DATA_DIR/games/NAME (the package's tree is read-only)."""
+    if not arguments:
+        names = sorted(p.parent.name for p in (PORT_DIR / "games").glob("*/game.env"))
+        print("usage: --game <" + "|".join(names) + "> [bb-probe arguments]", file=sys.stderr)
+        return 1
+    env = dict(os.environ)
+    env.setdefault("BB_GAMES_DATA", str(DATA_DIR / "games"))
+    env.setdefault("PYTHON", sys.executable)
+    os.chdir(PORT_DIR)
+    os.execvpe("bash", ["bash", str(PORT_DIR / "games" / "run.sh"), *arguments], env)
+
+
 def build_fsr411(arguments):
     """--build-fsr411 <upscaler DLL> [loader DLL]: the launcher's FSR 4.1.1 build, without a window."""
     if not 1 <= len(arguments) <= 2:
@@ -1047,6 +1061,8 @@ def build_fsr411(arguments):
 if __name__ == "__main__":
     if "--play" in sys.argv[1:]:
         sys.exit(play())
+    if "--game" in sys.argv[1:]:
+        sys.exit(play_game(sys.argv[sys.argv.index("--game") + 1:]))
     if "--build-fsr411" in sys.argv[1:]:
         sys.exit(build_fsr411(sys.argv[sys.argv.index("--build-fsr411") + 1:]))
     sys.exit(LauncherApp().run(sys.argv))
