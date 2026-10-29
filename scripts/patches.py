@@ -472,6 +472,8 @@ def main():
     p.add_argument('--patches-config',type=Path,help='patches.json: enabled/disabled external patches')
     p.add_argument('--xml',type=Path,default=Path(__file__).resolve().parent.parent/'patches/Bloodborne.xml')
     p.add_argument('--fps',choices=sorted(FPS_PRESETS),default='uncap')
+    p.add_argument('--game-xml',type=Path,
+                   help='another game: every patch of --app-version in this XML, none of Bloodborne\'s')
     p.add_argument('--extra',default='',help='additional patch names, separated by ";"')
     p.add_argument('--app-version',default='01.09')
     p.add_argument('--out',type=Path,default=Path(__file__).resolve().parent.parent/'out')
@@ -498,6 +500,16 @@ def main():
             settings['preset']=os.environ['BB_UPSCALE_PRESET']
         size=render_size(settings)
         if size: print(f'{size[0]}x{size[1]}')
+        return
+    if a.game_xml:
+        segments=eboot_segments((a.out/'eboot.elf').read_bytes())
+        names=[m.get('Name') for m in ET.parse(a.game_xml).getroot().iter('Metadata')
+               if m.get('AppVer')==a.app_version]
+        writes=compile_patches(a.game_xml,names,a.app_version,segments) if names else []
+        blob=struct.pack('<8sQQ',b'BBPATCH2',EBOOT_BASE,len(writes))
+        for offset,data in writes: blob+=struct.pack('<QQ',offset,len(data))+data
+        (a.out/'patches.bin').write_bytes(blob)
+        print(f'Patches: {len(writes)} writes from {names or "none"} ({a.game_xml.name})')
         return
     names=fps_patches(a.fps)+[n.strip() for n in a.extra.split(';') if n.strip()]
     names+=[n for n in effect_patches(read_settings(a.settings)) if n not in names]

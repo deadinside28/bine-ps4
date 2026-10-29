@@ -47,6 +47,25 @@
 
 namespace VideoCore {
 
+namespace {
+/// BB_MIRROR_UNBOUND_SECONDS (0 = never, the default): see the demotion below.
+u32 MirrorUnboundSeconds() {
+    static const u32 seconds = [] {
+        const char* env = bb_env("BB_MIRROR_UNBOUND_SECONDS");
+        return env ? u32(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    return seconds;
+}
+/// Per-block "last bound" stamps: only the unbound demotion and BB_LAYER_BOUND_STATS read them.
+/// Stamping every block of every binding was a quarter of the draw recorder in inFAMOUS Second
+/// Son (bindings of hundreds of MiB).
+bool BlockStampsOn() {
+    static const bool on = MirrorUnboundSeconds() != 0 || bb_env_on("BB_LAYER_BOUND_STATS");
+    return on;
+}
+} // namespace
+
+
 void BufferCache::LayerPromote(const std::vector<u64>& blocks) {
     BbStats::Timer timer{BbStats::t_layer[1]};
     // A budget of copies a frame (BB_PROMOTE_MB_PER_FRAME; 0: none; default 32 on cards with a budget
@@ -872,7 +891,7 @@ void BufferCache::LayerMaintain() {
                         (unsigned long long)(bytes[0] >> 20), (unsigned long long)(bytes[1] >> 20),
                         (unsigned long long)(bytes[2] >> 20), (unsigned long long)(bytes[3] >> 20),
                         (unsigned long long)(bytes[4] >> 20), (unsigned long long)(bytes[5] >> 20));
-            {
+            if (BlockStampsOn()) {
                 // The same by the blocks the bindings named (paged ones: their whole range or
                 // their control list's; a promotion counts).
                 std::array<u64, Ages.size() + 2> by_block{}; // the last: never stamped
@@ -1011,10 +1030,7 @@ void BufferCache::LayerProcessIdle() {
     // promoted again; 2026-10-25): promoted with their
     // neighbours (domains, runs), yet only the bound ones are read in VRAM (2026-10-24, PC standing:
     // 425 of 883 MiB never bound). Their mirrors give the room back when compacted.
-    static const u32 unbound_seconds = [] {
-        const char* env = bb_env("BB_MIRROR_UNBOUND_SECONDS");
-        return env ? u32(std::strtoul(env, nullptr, 10)) : 0u;
-    }();
+    const u32 unbound_seconds = MirrorUnboundSeconds();
     if (unbound_seconds != 0) {
         std::vector<std::pair<u64, u64>> unbound;
         std::vector<std::pair<u64, u64>> unstamped;
@@ -1064,6 +1080,9 @@ bool BufferCache::LayerRecentlyDemoted(u64 first, u64 end) const {
     return false;
 }
 void BufferCache::NoteBlocksBound(u64 first, u64 end) {
+    if (!BlockStampsOn()) {
+        return;
+    }
     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
     const u64 per_group = u64{1} << (USE_GROUP_BITS - block_shift);
     for (u64 block = first; block < end;) {
