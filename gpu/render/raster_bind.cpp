@@ -9,6 +9,7 @@
 #include "upscale/motion_history.h"
 
 #include <map>
+#include <tuple>
 
 namespace Vulkan {
 
@@ -1115,7 +1116,35 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
         const char* env = bb_env("BB_BARRIER_WHY");
         return env ? std::strtoull(env, nullptr, 16) : 0ull;
     }();
-    if (barrier_why && stage.pgm_hash == barrier_why && !needs_barrier) {
+    // =1: every shader, counted (the top 12 every 10 s).
+    if (barrier_why == 1 && !needs_barrier) {
+        const bool w = runtime.IsBufferAccessed(buffer, offset, size, false);
+        const bool r = !w && desc.is_written && runtime.IsBufferAccessed(buffer, offset, size, true);
+        if (w || r) {
+            static std::map<std::tuple<u64, bool, bool>, u64> counts;
+            static u32 printed = BbStats::coarse_second.load(std::memory_order_relaxed);
+            ++counts[{stage.pgm_hash, desc.is_written, w}];
+            if (const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+                now - printed >= 10) {
+                printed = now;
+                std::vector<std::pair<u64, std::tuple<u64, bool, bool>>> top;
+                for (const auto& [k, n] : counts) {
+                    top.emplace_back(n, k);
+                }
+                std::ranges::sort(top, std::greater{}, &decltype(top)::value_type::first);
+                std::printf("Barrier why (10 s, buffer bindings):");
+                for (size_t i = 0; i < std::min<size_t>(12, top.size()); ++i) {
+                    const auto& [hash, written, after_write] = top[i].second;
+                    std::printf(" [%016llx %s after %s: %llu]", (unsigned long long)hash,
+                                written ? "write" : "read", after_write ? "write" : "read",
+                                (unsigned long long)top[i].first);
+                }
+                std::printf("\n");
+                counts.clear();
+            }
+        }
+    }
+    if (barrier_why > 1 && stage.pgm_hash == barrier_why && !needs_barrier) {
         static u32 told = 0;
         const bool w = runtime.IsBufferAccessed(buffer, offset, size, false);
         const bool r = desc.is_written && runtime.IsBufferAccessed(buffer, offset, size, true);
@@ -1126,7 +1155,15 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
                         w ? "write" : "read", (const void*)buffer, (unsigned long long)offset);
         }
     }
-    needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+    // Experiment bit 262144 (measurement only, unsafe): a compute stage's write over an earlier
+    // write does not wait (what the barriers between inFAMOUS's small dispatches cost).
+    if (desc.is_written && stage.sw_stage == Shader::SwStage::Compute &&
+        BbToggle::Experiment(262144)) {
+        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, true) &&
+                         !runtime.IsBufferAccessed(buffer, offset, size, false);
+    } else {
+        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+    }
 }
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
