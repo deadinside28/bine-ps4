@@ -1283,6 +1283,7 @@ int SpecCensus(const char* cache_dir) {
     std::map<size_t, u32> by_count;
     u32 perms = 0, extra = 0;
     std::array<u32, 8> start_parts{};
+    std::array<u32, 8> image_fields{};
     std::array<u32, 16> start_stages{};
     for (auto& [hash, p] : programs) {
         std::ranges::sort(p.perms, {}, &MetaTarget::perm_idx);
@@ -1290,6 +1291,20 @@ int SpecCensus(const char* cache_dir) {
         ++by_count[p.perms.size()];
         for (size_t i = 1; i < p.perms.size(); ++i) {
             const u32 mask = SpecDiff(p.perms[i].spec, p.perms[0].spec);
+            if (mask & 64) { // image types: which field
+                const auto& a = p.perms[i].spec.images;
+                const auto& b = p.perms[0].spec.images;
+                for (size_t k = 0; k < std::min(a.size(), b.size()); ++k) {
+                    image_fields[0] += a[k].type != b[k].type;
+                    image_fields[1] += a[k].is_integer != b[k].is_integer;
+                    image_fields[2] += a[k].is_storage != b[k].is_storage;
+                    image_fields[3] += a[k].is_cube != b[k].is_cube;
+                    image_fields[4] += a[k].is_srgb != b[k].is_srgb;
+                    image_fields[5] += !(a[k].dst_select == b[k].dst_select);
+                    image_fields[6] += !(a[k].num_conversion == b[k].num_conversion);
+                    image_fields[7] += a[k].num_bindings != b[k].num_bindings;
+                }
+            }
             if (mask == 512) { // start bindings only: which counter, and in which stage
                 const auto& a = p.perms[i].spec.start;
                 const auto& b = p.perms[0].spec.start;
@@ -1315,6 +1330,10 @@ int SpecCensus(const char* cache_dir) {
                         100.0 * by_bit[b] / std::max(1u, extra));
         }
     }
+    std::printf("  image fields differing: type %u, integer %u, storage %u, cube %u, srgb %u, "
+                "dst_select %u, num_conversion %u, bindings %u\n",
+                image_fields[0], image_fields[1], image_fields[2], image_fields[3], image_fields[4],
+                image_fields[5], image_fields[6], image_fields[7]);
     std::printf("  start-only: descriptor/buffer/user data differing (bits 1/2/4):");
     for (u32 k = 1; k < 8; ++k) {
         if (start_parts[k]) {
