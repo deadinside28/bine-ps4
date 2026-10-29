@@ -1282,12 +1282,21 @@ int SpecCensus(const char* cache_dir) {
     std::map<u32, u32> by_mask;
     std::map<size_t, u32> by_count;
     u32 perms = 0, extra = 0;
+    std::array<u32, 8> start_parts{};
+    std::array<u32, 16> start_stages{};
     for (auto& [hash, p] : programs) {
         std::ranges::sort(p.perms, {}, &MetaTarget::perm_idx);
         perms += u32(p.perms.size());
         ++by_count[p.perms.size()];
         for (size_t i = 1; i < p.perms.size(); ++i) {
             const u32 mask = SpecDiff(p.perms[i].spec, p.perms[0].spec);
+            if (mask == 512) { // start bindings only: which counter, and in which stage
+                const auto& a = p.perms[i].spec.start;
+                const auto& b = p.perms[0].spec.start;
+                ++start_parts[(a.unified != b.unified) | (a.buffer != b.buffer) << 1 |
+                              (a.user_data != b.user_data) << 2];
+                ++start_stages[u32(p.perms[0].spec.info->sw_stage)];
+            }
             ++extra;
             ++by_mask[mask];
             for (u32 b = 0; b < 16; ++b) {
@@ -1306,6 +1315,19 @@ int SpecCensus(const char* cache_dir) {
                         100.0 * by_bit[b] / std::max(1u, extra));
         }
     }
+    std::printf("  start-only: descriptor/buffer/user data differing (bits 1/2/4):");
+    for (u32 k = 1; k < 8; ++k) {
+        if (start_parts[k]) {
+            std::printf(" %u:%u", k, start_parts[k]);
+        }
+    }
+    std::printf("; by sw stage (0 PS, 3 VS):");
+    for (u32 k = 0; k < 16; ++k) {
+        if (start_stages[k]) {
+            std::printf(" %u:%u", k, start_stages[k]);
+        }
+    }
+    std::printf("\n");
     std::vector<std::pair<u32, u32>> masks(by_mask.begin(), by_mask.end());
     std::ranges::sort(masks, std::greater{}, &std::pair<u32, u32>::second);
     for (size_t i = 0; i < std::min<size_t>(12, masks.size()); ++i) {

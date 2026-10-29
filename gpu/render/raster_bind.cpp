@@ -8,6 +8,8 @@
 #include "render/raster_internal.h"
 #include "upscale/motion_history.h"
 
+#include <map>
+
 namespace Vulkan {
 
 namespace {
@@ -1019,6 +1021,43 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
     if (size != vsharp.GetSize()) {
         LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}", vsharp.GetSize(), size,
                   stage.pgm_hash);
+    }
+    // BB_BIG_BINDINGS=bytes (diagnostics): bindings at least that large, by shader and slot,
+    // every 10 s (inFAMOUS binds hundreds of MiB a draw).
+    static const u64 big_bindings = [] {
+        const char* env = bb_env("BB_BIG_BINDINGS");
+        return env ? std::strtoull(env, nullptr, 0) : 0ull;
+    }();
+    if (big_bindings && size >= big_bindings) {
+        struct Key {
+            u64 pgm, size;
+            u32 slot, stride, flags;
+            auto operator<=>(const Key&) const = default;
+        };
+        static std::map<Key, u64> seen;
+        static u32 printed = BbStats::coarse_second.load(std::memory_order_relaxed);
+        ++seen[{stage.pgm_hash, size, slot, u32(vsharp.GetStride()),
+                u32(desc.is_written) | u32(desc.is_formatted) << 1}];
+        if (const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+            now - printed >= 10) {
+            printed = now;
+            std::vector<std::pair<u64, Key>> top;
+            for (const auto& [k, n] : seen) {
+                top.emplace_back(n, k);
+            }
+            std::ranges::sort(top, std::greater{}, &std::pair<u64, Key>::first);
+            std::printf("Big bindings (10 s, >= %llu bytes): %zu kinds\n",
+                        (unsigned long long)big_bindings, top.size());
+            for (size_t i = 0; i < std::min<size_t>(12, top.size()); ++i) {
+                const auto& k = top[i].second;
+                std::printf("  shader %016llx slot %u: %llu MiB stride %u %s%s, %llu binds\n",
+                            (unsigned long long)k.pgm, k.slot, (unsigned long long)(k.size >> 20),
+                            k.stride, k.flags & 1 ? "written" : "read",
+                            k.flags & 2 ? " formatted" : "",
+                            (unsigned long long)top[i].first);
+            }
+            seen.clear();
+        }
     }
     // BB_TILE_BACK_LOG: which shader the next "Tile back" line is for.
     static const bool tile_back_log = bb_env("BB_TILE_BACK_LOG") != nullptr;
