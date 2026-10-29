@@ -467,6 +467,7 @@ BB_ENV(BB_IMPORT_WRITTEN_BUDGET, DEBUG, "=1 (tests): written bindings under the 
 BB_ENV(BB_INPLACE_READ_CHECK, DEBUG, "=1: checks of the GPU's in-place reads of game memory")
 BB_ENV(BB_LABEL_TRAP, DEBUG, "=1 / 2: with BB_FREE_CHECK, read-only label pages first")
 BB_ENV(BB_LANG_TABLES, DEBUG, "set: the sell regions' language tables (#269)")
+BB_ENV(BB_LAYER_BOUND_STATS, DEBUG, "=1: per-block bound stamps and the layer report by block bound (costly: every block of every binding)")
 BB_ENV(BB_LAYER_CHECK, DEBUG, "=1: stop on a stale page table entry of the layer")
 BB_ENV(BB_LAYER_MARK_LOG, DEBUG, "=lo-hi (hex): who marks layer blocks there as the CPU's")
 BB_ENV(BB_LAYER_PAGED, DEBUG, "=0 (tests): huge bindings cut in place instead of the page table")

@@ -30,14 +30,24 @@ if [[ -z ${PYTHON:-} ]]; then
 fi
 [[ -n ${PYTHON:-} ]] || { echo 'Install Python 3 or set PYTHON.' >&2; exit 1; }
 cd "$root"
+# The game check (scripts/game_check.py) knows Bloodborne only.
+export BB_SKIP_GAME_CHECK=1
 "$PYTHON" scripts/prepare.py "$game" --out "$out"
 "$PYTHON" scripts/link_libc.py "$game" --out "$out"
 "$PYTHON" scripts/link_modules.py "$game" --out "$out"
 "$PYTHON" scripts/content_profile.py "$game" --out "$out" --sku "${BB_CONTENT_SKU:-full}"
-# No patches (patches.py and patches/Bloodborne.xml are Bloodborne's): an empty BBPATCH2 list.
-printf 'BBPATCH2\0\0\x40\0\0\0\0\0\0\0\0\0\0\0\0\0' > "$out/patches.bin"
+# The game's own patches (games/<game>/patches.xml, shadPS4 format, APP_VER in game.env); without
+# one an empty list (patches/Bloodborne.xml is Bloodborne's).
+if [[ -f $profile/patches.xml ]]; then
+    "$PYTHON" scripts/patches.py --out "$out" --game-xml "$profile/patches.xml" --app-version "${APP_VER:-01.00}"
+else
+    printf 'BBPATCH2\0\0\x40\0\0\0\0\0\0\0\0\0\0\0\0\0' > "$out/patches.bin"
+fi
 export BB_USER_DIR=$user BB_GPU_USER_DIR=$user BB_CONFIG=$data/bbport.ini
 export BB_PAD_FILE=${BB_PAD_FILE:-$data/pad} BB_DUMP_DIR=${BB_DUMP_DIR:-$data/present}
+# games/shot.sh and games/pad.sh drive these (frames without a screen capture, scripted input).
+export BB_PRESENT_DUMP_TRIGGER=$data/present_trigger BB_FINAL_DUMP_TRIGGER=$data/final_trigger
+export BB_TOGGLE_FILE=${BB_TOGGLE_FILE:-$data/toggles}
 # Bloodborne's frame-rate hooks patch its code: other games run at their own rate (BB_FLIP_RATE in
 # game.env lifts a flip-rate cap instead) and without the Bloodborne menu.
 export BB_FPS=30 BB_GAME_MENU=0 BB_FRAME_STATS=${BB_FRAME_STATS:-1}

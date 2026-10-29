@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- bine: inFAMOUS Second Son 1.07 (CUSA00004) eboot patches, shadPS4 format (addresses = eboot base 0x400000).
+     games/run.sh compiles every patch of APP_VER here (scripts/patches.py, game-xml mode). -->
+<Patch>
+  <TitleID><ID>CUSA00004</ID></TitleID>
+  <Metadata Title="inFAMOUS Second Son" Name="Sleep instead of spinning" Note="The game's usleep (image +0x53b2b0) spins on rdtsc for waits up to 500 us: the main thread burned a whole core waiting for its frame. Always the kernel's sleep (sceKernelUsleep)." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- jb 0x53b2cd (72 0d) to nop nop: falls through to the jmp sceKernelUsleep -->
+      <Line Type="bytes" Address="0x0093B2BE" Value="9090"/>
+    </PatchList>
+  </Metadata>
+</Patch>
