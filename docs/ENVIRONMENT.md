@@ -336,7 +336,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (274)
+## Diagnostics (277)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -370,7 +370,9 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_COPY_SHADER_TRACE` | set: the copy shader's buffers every 2 s |
 | `BB_COPY_WHERE` | =1: the copy shader's sources and destinations per frame, VRAM or in place (log lines) |
 | `BB_DCB_STATS` | =1: structure of the graphics command buffers |
+| `BB_DEBUG_KEEP` | tools/debug_attach.sh --keep sets it: gdb detaches instead of killing the process |
 | `BB_DEBUG_MOTION` | =1: motion vectors blended over the picture |
+| `BB_DEBUG_OUT` | tools/debug_attach.sh sets it: the report file its gdb script writes |
 | `BB_DISPATCH_LOG` | =1: the shape of each kind of compute dispatch, once |
 | `BB_DISPATCH_START_LOG` | set: dispatches with a nonzero thread group start |
 | `BB_DISPLAY_WATCH` | set: every draw into a display buffer with its sizes and state |
@@ -411,6 +413,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_EXP_NO_STREAM` | set (experiment): nothing goes through the stream buffer |
 | `BB_EXP_PAGED_IN_PLACE` | =1 (experiment): paged buffers bound in place |
 | `BB_EXP_TRANSIT_TARGET` | =hex address (experiment): that target goes through TransferSrcOptimal |
+| `BB_FAULT_WAIT` | =1: a fatal fault or GPU-library assertion keeps the process alive for a debugger (tools/debug_attach.sh, docs/DEBUGGING.md) |
 | `BB_FENCE_DELAY_TEST` | =1 (test): every 200th fence comes 80 ms late |
 | `BB_FFX_FG_DEBUG` | =1: AMD's frame generation draws its tear lines and reset marks |
 | `BB_FG_DUMP_TRIGGER` | =file: creating it saves real and generated frames, raw |

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# bine: runs a game other than Bloodborne (Bloodborne: ../run.sh).
+#   games/run.sh <game> [bb-probe arguments]
+# <game> is a folder here with game.env (the title id, the game's settings). Per game, kept out of git:
+#   games/<game>/data/user  - saves, caches, logs (addcont/<title id> may link the DLC folder)
+#   games/<game>/data/out   - the prepared image (boot-linked.bin, content.bin, patches.bin)
+# The game's folder (eboot.bin, sce_module): BB_GAME_DIR, else ../game_files/<title id> beside bine.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(dirname -- "$here")
+name=${1:?usage: games/run.sh <game> [bb-probe arguments]}; shift
+profile=$here/$name
+[[ -f $profile/game.env ]] || { echo "No games/$name/game.env" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$profile/game.env" # TITLE_ID and the game's BB_* settings
+data=$profile/data
+out=$data/out
+user=$data/user
+game=${BB_GAME_DIR:-$root/../game_files/$TITLE_ID}
+[[ -f $game/eboot.bin ]] || { echo "No eboot.bin in $game (set BB_GAME_DIR)." >&2; exit 1; }
+mkdir -p "$out" "$user"
+[[ -f $data/bbport.ini || ! -f $profile/bbport.ini ]] || cp "$profile/bbport.ini" "$data/bbport.ini"
+if [[ -z ${PYTHON:-} ]]; then
+    PYTHON=$(command -v python3 || true)
+    for candidate in /nix/store/*-python3-*/bin/python3; do
+        [[ -n $PYTHON ]] && break
+        [[ -x $candidate ]] && PYTHON=$candidate
+    done
+fi
+[[ -n ${PYTHON:-} ]] || { echo 'Install Python 3 or set PYTHON.' >&2; exit 1; }
+cd "$root"
+"$PYTHON" scripts/prepare.py "$game" --out "$out"
+"$PYTHON" scripts/link_libc.py "$game" --out "$out"
+"$PYTHON" scripts/link_modules.py "$game" --out "$out"
+"$PYTHON" scripts/content_profile.py "$game" --out "$out" --sku "${BB_CONTENT_SKU:-full}"
+# No patches (patches.py and patches/Bloodborne.xml are Bloodborne's): an empty BBPATCH2 list.
+printf 'BBPATCH2\0\0\x40\0\0\0\0\0\0\0\0\0\0\0\0\0' > "$out/patches.bin"
+export BB_USER_DIR=$user BB_GPU_USER_DIR=$user BB_CONFIG=$data/bbport.ini
+export BB_PAD_FILE=${BB_PAD_FILE:-$data/pad} BB_DUMP_DIR=${BB_DUMP_DIR:-$data/present}
+# Bloodborne's frame-rate hooks patch its code: other games run at their own rate (BB_FLIP_RATE in
+# game.env lifts a flip-rate cap instead) and without the Bloodborne menu.
+export BB_FPS=30 BB_GAME_MENU=0 BB_FRAME_STATS=${BB_FRAME_STATS:-1}
+exec "${BB_PROBE:-out/bb-probe}" "$out/boot-linked.bin" --content-profile "$out/content.bin" \
+    --patches "$out/patches.bin" --app0 "$game" --user "$user" --timeout "${BB_TIMEOUT:-0}" "$@"

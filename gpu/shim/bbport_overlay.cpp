@@ -315,6 +315,7 @@ void Menu() {
         BbSettings::Save();
     }
     ImGui::TextUnformatted(FpsText().c_str());
+    ToyPadSection();
 
     const bool taa = UpscalerSection(s);
     ReactiveMaskSection(s, taa);

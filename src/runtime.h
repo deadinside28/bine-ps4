@@ -137,6 +137,14 @@ void runtime_savedata_report(void);
 void runtime_thread_attach_host(const char *name);
 /* The game's libc.prx where it was linked (image + module base), 0 before or without it. */
 extern uintptr_t runtime_libc_base;
-/* Calls that need no work here (runtime_compat.c). */
+/* What other games need beyond Bloodborne's set (runtime_compat.c). */
 uintptr_t runtime_compat_resolve(const char *name);
+void runtime_compat_report(void);
+/* NGS2 voices mixed to the game's render buffers (runtime_ngs2.c). */
+uintptr_t runtime_ngs2_resolve(const char *name);
+void runtime_ngs2_report(void);
+/* The USB toy pad behind sceUsbd (runtime_toypad.c). */
+uintptr_t runtime_toypad_resolve(const char *name);
+void runtime_toypad_lights(uint32_t out[3]);
+void runtime_toypad_report(void);
 #endif
