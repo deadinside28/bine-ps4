@@ -108,6 +108,7 @@ std::optional<Translated> Translate(BbShaderCapture::Input& in, const Shader::Pr
         return std::nullopt;
     }
     auto runtime_info = in.runtime_info;
+    runtime_info.NormalizeColorBuffers(profile.needs_unorm_fixup); // recorded before it was
     if (in.hw_stage == Shader::HwStage::Geometry) {
         runtime_info.hw.gs.vs_copy = in.vs_copy;
     }
@@ -158,6 +159,7 @@ std::vector<u8> RewriteMeta(std::vector<u8>&& meta, const std::vector<u8>& info,
     spec.Deserialize(ar);
     spec.start = Shader::Backend::StageStart(spec.runtime_info.sw_stage == Shader::SwStage::Vertex,
                                              spec.start);
+    spec.runtime_info.NormalizeColorBuffers(false);
     Serialization::Archive out;
     Serialization::Writer writer{out};
     writer.Write(Vulkan::PipelineStore::ShaderMetaVersion);
