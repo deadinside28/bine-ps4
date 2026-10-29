@@ -87,6 +87,8 @@ int bbgpu_predict_shaders_test(const char *cache_dir, const char *pack, const ch
 int bbgpu_merge_shader_metas(const char *cache_dir, const char *pack, const char *game_dir,
                              const char *meta_dir, const char *out_pack, const char *work_dir, int jobs);
 int bbgpu_meta_reconstruct_test(const char *cache_dir, const char *pack, const char *game_dir);
+/* bb-probe --spec-census CACHE_DIR: what makes shader permutations differ. */
+int bbgpu_spec_census(const char *cache_dir);
 int bbgpu_merge_shader_packs(const char *cache_dir, const char *pack_a, const char *pack_b,
                              const char *game_dir, const char *out_pack, const char *work_dir, int jobs);
 /* Shader recipes (render/shader_rebuild.h): bb-probe --export-shader-recipes CACHE_DIR GAME_DIR OUT

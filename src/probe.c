@@ -558,6 +558,8 @@ int main(int argc, char **argv) {
         return bbgpu_merge_shader_packs(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
     if (argc == 5 && !strcmp(argv[1], "--meta-reconstruct-test"))
         return bbgpu_meta_reconstruct_test(argv[2], argv[3], argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "--spec-census"))
+        return bbgpu_spec_census(argv[2]);
 #endif
     print_environment();
     check_cpu();
