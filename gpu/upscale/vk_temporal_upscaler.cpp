@@ -108,7 +108,9 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     // A GPU that cannot give the game's depth a proxy (GTX 10: no D32S8 blit, no stencil
     // export) never reduced the scene: a live preset or output only added work (a GTX 1060 went
     // from its 1080p rate to below it at 720p, 2026-10-21). There they apply at the next start.
-    BbSettings::Get().scene_proxies = scene_targets.DepthProxies();
+    // BB_SCENE_PROXIES=0: the scene at the game's own size whatever the output (a game whose
+    // full-size compute passes read the scene would have every proxy scaled back each frame).
+    BbSettings::Get().scene_proxies = scene_targets.DepthProxies() && !bb_env_off("BB_SCENE_PROXIES");
     if (!scene_targets.DepthProxies()) {
         std::printf("Upscaler: this GPU cannot reduce the game's depth live (no D32S8 blit or "
                     "stencil export): presets and the output apply at the next start\n");
