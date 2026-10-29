@@ -171,6 +171,12 @@ static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
         source += n; dest += n; size -= n;
     }
 }
+const u8* MemoryManager::DirectRead(VAddr source, u64 size) {
+    static const bool precise =
+        EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise;
+    return !precise && size && CachedMapped(source, size) ? reinterpret_cast<const u8*>(source)
+                                                          : nullptr;
+}
 void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
     // bbport: large uploads (streaming) are split across the copy threads.
     constexpr u64 Chunk = 512 * 1024;
