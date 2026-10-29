@@ -88,6 +88,15 @@ struct CompileTimer {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     ~CompileTimer() {
         AddCompileTime(start);
+        if (CompileTrace()) {
+            static constexpr const char* kinds[] = {"shader", "graphics", "compute", "background"};
+            const u32 k = u32(kind);
+            std::printf("Compile time: %s %#llx %.2f ms\n", k < 4 ? kinds[k] : "other",
+                        (unsigned long long)hash,
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start)
+                            .count());
+        }
         BbCompileLog::Record(kind, hash, start, stage, permutation);
         ++g_bb_compiles;
         g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);

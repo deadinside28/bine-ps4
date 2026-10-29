@@ -488,8 +488,16 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
+        // The vertex stage at its fixed start (Shader::Backend::VertexStart); the next stage
+        // continues after the ones before it.
+        const bool vertex = stage_out == SwStage::Vertex;
+        const auto before = binding;
+        binding = Shader::Backend::StageStart(vertex, binding);
         std::tie(sel.infos[out], sel.modules[out], fetch_shader, key.stage_hashes[out]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
+        if (vertex) {
+            binding = before;
+        }
         if (!sel.infos[out]) {
             not_a_program |= !sel.worker; // its fetch shader does not decode (GetProgram)
             key.stage_hashes[out] = 0;
