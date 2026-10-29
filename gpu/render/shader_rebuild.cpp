@@ -607,7 +607,7 @@ int RebuildCaches() {
 int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_path) {
     const fs::path dir{cache_dir};
     GameShaders game;
-    game.Load(game_dir, nullptr);
+    game.ScanAll(game_dir);
     std::printf("Shader recipes: %zu programs in the game's files\n", game.Count());
     if (game.Count() == 0) {
         return 1;
@@ -723,6 +723,18 @@ int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_p
     if (written == 0) {
         return 1;
     }
+    // Where the programs are outside eboot.bin and the shader archives (other games).
+    std::unordered_set<u64> exported;
+    for (const auto& program : programs) {
+        exported.insert(program.hash);
+    }
+    const fs::path index = fs::path{out_path}.string() + ".where";
+    if (const size_t listed = game.WriteIndex(index, exported); listed != 0) {
+        std::printf("Shader recipes: %zu programs located in the game's other files -> %s\n",
+                    listed, index.string().c_str());
+    } else {
+        fs::remove(index, ec);
+    }
     std::printf("Shader recipes: %zu programs (%zu permutations, %u program references), %zu of "
                 "%u pipelines -> %s (%zu KiB)\n"
                 "  left out: %u not in the game's files, %u other code, %u index gaps, %u unknown "
@@ -736,6 +748,10 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
                   u64 motion_params, u64 motion_positions) {
     const auto start = std::chrono::steady_clock::now();
     const fs::path dir{cache_dir};
+    // Where the shipped pack's programs are in the game's own files (ExportRecipes), if listed.
+    std::error_code index_ec;
+    const fs::path pack_index = fs::path{pack}.string() + ".where";
+    const fs::path index = fs::exists(pack_index, index_ec) ? pack_index : fs::path{};
     std::error_code ec;
     if (fs::exists(dir / "import", ec)) {
         return 0; // the last import is still to be merged (the pipeline cache does it)
@@ -837,7 +853,7 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     }
 #endif
     GameShaders game;
-    game.Load(game_dir, &wanted);
+    game.Load(game_dir, &wanted, index);
     const fs::path staging = dir / "import.tmp";
     fs::remove_all(staging, ec);
     fs::create_directories(staging, ec);

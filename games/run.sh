@@ -46,6 +46,11 @@ else
     printf 'BBPATCH2\0\0\x40\0\0\0\0\0\0\0\0\0\0\0\0\0' > "$out/patches.bin"
 fi
 export BB_USER_DIR=$user BB_GPU_USER_DIR=$user BB_CONFIG=$data/bbport.ini
+# The game's shader recipes (bb-probe --export-shader-recipes from a played cache): its shaders and
+# pipelines prepared in the background at start, before the game needs them.
+if [[ -z ${BB_SHADER_RECIPES+set} && -f $profile/shader_recipes.bin ]]; then
+    export BB_SHADER_RECIPES=$profile/shader_recipes.bin BB_SHADER_GAME_DIR=$(realpath "$game")
+fi
 export BB_PAD_FILE=${BB_PAD_FILE:-$data/pad} BB_DUMP_DIR=${BB_DUMP_DIR:-$data/present}
 # games/shot.sh and games/pad.sh drive these (frames without a screen capture, scripted input).
 export BB_PRESENT_DUMP_TRIGGER=$data/present_trigger BB_FINAL_DUMP_TRIGGER=$data/final_trigger

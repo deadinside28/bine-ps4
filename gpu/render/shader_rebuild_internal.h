@@ -131,11 +131,19 @@ private:
 /// The game's shader programs by hash, from the player's dump: the shader archives
 /// (dvdroot_ps4/shader/*.dcx, zlib) and eboot.bin. Each program ends in an "OrbShdr" block with
 /// its code length and the hash the recompiler keys programs by (Gcn::BinaryInfo).
+/// bine: other games keep them in their own files (inFAMOUS Second Son: 415 of 1618 art/cache
+/// files, 23 GB): ScanAll reads every file once (exporting recipes) and WriteIndex records where
+/// each program is; Load with that index reads only those bytes.
 class GameShaders {
 public:
-    /// `wanted`: only these programs are kept (every one when null).
-    void Load(const fs::path& game_dir, const std::unordered_set<u64>* wanted) {
+    /// `wanted`: only these programs are kept (every one when null). `index`: a WriteIndex file,
+    /// the programs in the game's other files.
+    void Load(const fs::path& game_dir, const std::unordered_set<u64>* wanted,
+              const fs::path& index = {}) {
         std::error_code ec;
+        if (!index.empty()) {
+            LoadIndexed(game_dir, index, wanted);
+        }
         for (const auto& entry : fs::directory_iterator{game_dir / "dvdroot_ps4" / "shader", ec}) {
             if (entry.path().extension() == ".dcx") {
                 source = entry.path().filename().string();
@@ -235,7 +243,8 @@ private:
             u64 head;
             std::memcpy(&head, start, sizeof(head));
             by_head.emplace(head, hash);
-            locations.emplace(hash, std::pair{source, pos});
+            locations.emplace(hash, std::pair{source, base + pos});
+            starts.emplace(hash, base + size_t(start - data.data()));
             programs.emplace(hash, std::move(code));
         }
     }
@@ -243,9 +252,90 @@ private:
     std::unordered_map<u64, std::vector<u32>> programs;
     std::unordered_multimap<u64, u64> by_head; ///< first 8 code bytes -> program hash
 
+    /// Load's part for WriteIndex's file: the listed bytes of each wanted program.
+    void LoadIndexed(const fs::path& game_dir, const fs::path& index,
+                     const std::unordered_set<u64>* wanted) {
+        std::ifstream in{index};
+        std::string line;
+        while (std::getline(in, line)) {
+            // The file name may hold spaces: the hash first, the two offsets last.
+            const size_t first = line.find(' '), last = line.rfind(' ');
+            const size_t middle = last == std::string::npos ? last : line.rfind(' ', last - 1);
+            if (first == std::string::npos || middle == std::string::npos || middle <= first) {
+                continue;
+            }
+            const u64 hash = std::strtoull(line.c_str(), nullptr, 16);
+            const size_t start = std::strtoull(line.c_str() + middle + 1, nullptr, 16);
+            const size_t end = std::strtoull(line.c_str() + last + 1, nullptr, 16);
+            if ((wanted && !wanted->contains(hash)) || programs.contains(hash) || end <= start ||
+                end - start > (4u << 20)) {
+                continue;
+            }
+            source = line.substr(first + 1, middle - first - 1);
+            std::ifstream file{game_dir / source, std::ios::binary};
+            std::vector<u8> data(end - start);
+            file.seekg(std::streamoff(start));
+            if (file.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) {
+                base = start;
+                Scan(data, wanted);
+                base = 0;
+            }
+        }
+    }
+
 public:
     std::string source; ///< the file being scanned
+    size_t base = 0;    ///< where the scanned bytes are in it
     std::unordered_map<u64, std::pair<std::string, size_t>> locations; ///< hash -> file, offset
+    std::unordered_map<u64, size_t> starts; ///< hash -> where its code starts in that file
+
+    /// Every file of the game besides Load's (any other engine's archives, read raw), in 64 MiB
+    /// pieces overlapping by 2 MiB (a program and its block fit in that).
+    void ScanAll(const fs::path& game_dir) {
+        Load(game_dir, nullptr);
+        constexpr size_t Piece = 64u << 20, Overlap = 2u << 20;
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator{game_dir, ec};
+             it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+            if (ec || !it->is_regular_file(ec)) {
+                continue;
+            }
+            const auto& path = it->path();
+            if (path.filename() == "eboot.bin" || path.extension() == ".dcx") {
+                continue;
+            }
+            std::ifstream file{path, std::ios::binary};
+            const size_t size = size_t(it->file_size(ec));
+            source = fs::relative(path, game_dir, ec).generic_string();
+            for (size_t at = 0; file && at < size; at += Piece) {
+                const size_t length = std::min(size - at, Piece + Overlap);
+                std::vector<u8> data(length);
+                file.seekg(std::streamoff(at));
+                file.read(reinterpret_cast<char*>(data.data()), std::streamsize(length));
+                base = at;
+                Scan(data, nullptr);
+            }
+            base = 0;
+        }
+    }
+
+    /// Writes where `hashes` are, for the files ScanAll read (Load's own ones are not listed):
+    /// lines "hash file start end" (hex, end = after the program's block).
+    size_t WriteIndex(const fs::path& path, const std::unordered_set<u64>& hashes) const {
+        std::ofstream out{path};
+        size_t written = 0;
+        for (const auto& [hash, where] : locations) {
+            const auto start = starts.find(hash);
+            if (!hashes.contains(hash) || start == starts.end() || where.first == "eboot.bin" ||
+                where.first.ends_with(".dcx")) {
+                continue;
+            }
+            out << std::hex << hash << ' ' << where.first << ' ' << start->second << ' '
+                << where.second + 28 << '\n';
+            ++written;
+        }
+        return out ? written : 0;
+    }
 };
 
 struct RecipePerm {
