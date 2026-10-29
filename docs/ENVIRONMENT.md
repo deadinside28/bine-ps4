@@ -104,7 +104,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (231)
+## Tuning (233)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -273,6 +273,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_FORMATTED` | =0: formatted buffers never paged |
 | `BB_PAGED_HOLES` | =1 (experiment): paged reads skip memory the game never wrote |
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
+| `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
 | `BB_PIPELINE_CACHE` | =0: no pipeline cache on disk |
 | `BB_PIPE_SIGNALS` | =0: the frame's cache work on the GPU thread instead of the recording thread |
@@ -295,6 +296,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RESOLVE_WORKERS` | =N (0-4): threads that check and copy draw resources (stage 2) |
 | `BB_RING_DEDUP` | =0: off (default on): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
+| `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
@@ -342,7 +344,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (281)
+## Diagnostics (282)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -354,6 +356,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_AUDIO_TRACE` | =1: Ajm instance configurations and jobs that fail |
 | `BB_AVPLAYER_TRACE` | =1: the game's movie player calls with results and times |
 | `BB_BARRIER_STATS` | =1: images whose subresource states cost the most |
+| `BB_BARRIER_WHY` | =hash: the buffer bindings that make that shader's draws and dispatches wait for a barrier |
 | `BB_BBSC_MEMSCAN` | set: BBSC finds its sites by scanning memory instead of the known addresses |
 | `BB_BBSC_PROBE` | =address: BBSC probe of that guest address |
 | `BB_BDA_LOG` | set: GPU addresses of buffer sources, to place a GPUVM fault |
