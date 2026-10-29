@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.21)
+project(bb_cpu_analysis C)
+find_package(zydis CONFIG REQUIRED)
+add_executable(bb-cpu-scan scan.c)
+target_link_libraries(bb-cpu-scan PRIVATE Zydis::Zydis)
+target_compile_features(bb-cpu-scan PRIVATE c_std_11)
+target_compile_options(bb-cpu-scan PRIVATE -Wall -Wextra -Werror)
