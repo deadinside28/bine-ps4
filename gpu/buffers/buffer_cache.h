@@ -540,6 +540,7 @@ private:
     u64 LayerPromoteRun(u64 first_block, u64 end_block);
     /// The end block of a mirror over [lo, hi) that grows: room above it to grow into.
     u64 LayerGrowthEnd(u64 lo, u64 hi);
+    u64 LayerGrowthStart(u64 lo, u64 hi);
     /// Blocks [first, end) back in place (copy_back: what the GPU wrote in VRAM first).
     /// reason (statistics): 0 written binding, 1 mixed binding, 2 command write, 3 demotion
     /// request, 4 copy back, 5 unmap, 6 idle.

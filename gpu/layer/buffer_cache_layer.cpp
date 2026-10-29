@@ -319,6 +319,16 @@ u64 BufferCache::LayerPromoteOne(u64 first, u64 end, bool domains_on) {
         if (!touching.empty() && (end >= top || merge_growth)) {
             hi = LayerGrowthEnd(lo, hi);
         }
+        // Room below too when the run lies under its neighbours: LEGO Dimensions filled memory
+        // downwards 64 KiB at a time and had its 1.25 GiB mirror made again at every block
+        // (16 GiB of new mirrors in 10 s, then out of VRAM).
+        u64 bottom = ~u64{0};
+        for (const auto& mirror : touching) {
+            bottom = std::min<u64>(bottom, mirror.base >> block_shift);
+        }
+        if (!touching.empty() && merge_growth && first < bottom) {
+            lo = LayerGrowthStart(lo, hi);
+        }
     }
     return LayerPromoteInto(first, end, lo, hi, touching);
 }
@@ -491,6 +501,32 @@ u64 BufferCache::LayerGrowthEnd(u64 lo, u64 hi) {
         return hi;
     }
     return std::min(end, hi + (prefix->size >> block_shift));
+}
+
+u64 BufferCache::LayerGrowthStart(u64 lo, u64 hi) {
+    // LayerGrowthEnd's room, below: as much as the mirror holds (at most the growth size), not
+    // over the mirror below, and only the game's memory contiguous up to `lo`.
+    static const u64 growth_bytes = [] {
+        const char* env = bb_env("BB_LAYER_MIRROR_GROWTH_MB");
+        return (env && *env ? std::strtoull(env, nullptr, 10) : 64ull) << 20;
+    }();
+    const u64 extra = std::min({hi - lo, growth_bytes >> block_shift, lo});
+    if (extra == 0) {
+        return lo;
+    }
+    u64 start = lo - extra;
+    for (const auto& mirror : Layer().MirrorsIn(start << block_shift, lo << block_shift)) {
+        start = std::max<u64>(start, (mirror.base + mirror.size) >> block_shift);
+    }
+    // Shrunk from below until the rest is the game's memory whole up to `lo`.
+    while (start < lo) {
+        const auto prefix = Layer().ResolvePrefix(start << block_shift, (lo - start) << block_shift);
+        if (prefix && prefix->size == ((lo - start) << block_shift)) {
+            return start;
+        }
+        start += std::max<u64>(1, (lo - start) / 2);
+    }
+    return lo;
 }
 
 static std::array<std::atomic<u64>, 8> layer_demoted_bytes{};
