@@ -376,8 +376,13 @@ bool Rasterizer::CopyRingDeduplicated(
         return false;
     }
     BB_SECTION(ARingCopy);
-    memory->CopySparseMemory(address, bytes->data(), size);
-    const XXH128_hash_t hash = XXH3_128bits(bytes->data(), size);
+    // Looked up by the bytes where they are (nine in ten are in the ring already); a copy is made
+    // of what is hashed again, so that the ring and its hash agree while the game writes.
+    const u8* in_place = memory->DirectRead(address, size);
+    if (!in_place) {
+        memory->CopySparseMemory(address, bytes->data(), size);
+    }
+    XXH128_hash_t hash = XXH3_128bits(in_place ? in_place : bytes->data(), size);
     auto& slot = (*slots)[((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> 51];
     // The same bytes copied for another address (equal constants of other objects): by content.
     thread_local auto by_content = std::make_unique<std::array<Slot, 8192>>();
@@ -401,6 +406,10 @@ bool Rasterizer::CopyRingDeduplicated(
         if (!offset) {
             ++full;
             return false;
+        }
+        if (in_place) {
+            std::memcpy(bytes->data(), in_place, size);
+            hash = XXH3_128bits(bytes->data(), size);
         }
         std::memcpy(constant_ring->Data(*offset), bytes->data(), size);
         constant_ring->Flush(*offset, size);

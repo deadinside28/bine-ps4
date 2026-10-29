@@ -20,6 +20,8 @@ public:
     }
     u64 ClampRangeSize(VAddr virtual_addr, u64 size);
     void CopySparseMemory(VAddr source, u8* dest, u64 size);
+    /// bbport: the range readable in place (mapped whole, no precise readbacks), else null.
+    const u8* DirectRead(VAddr source, u64 size);
     bool TryWriteBacking(void* address, const void* data, u64 size);
     /// bbport: guest bytes through the backing view, past the GPU's read protection
     /// (BB_READBACKS=2): a read fault on the GPU thread asks it for a readback it cannot do.
