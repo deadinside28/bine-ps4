@@ -188,6 +188,29 @@ bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
     return RefreshGraphicsKey(worker_sel) && !worker_sel.worker->failed;
 }
 
+const Pipeline::Deferral* PipelineCache::Deferral() {
+    static const bool enabled = !bb_env_off("BB_DEFERRED_PIPELINES");
+    if (!enabled) {
+        return nullptr;
+    }
+    if (!deferred_compiler) {
+        // Two: the driver's compiles share the process's one malloc arena (main(): M_ARENA_MAX 1)
+        // with the shader translation on the GPU command thread. inFAMOUS, a cold start (PC,
+        // 16 threads): 8 workers made the translations 5.6x slower (3.5 s of them), 2 workers
+        // 2.5x; the GPU command thread spent 1.0 s compiling where it had spent 3.0 s.
+        const char* env = bb_env("BB_DEFERRED_PIPELINE_THREADS");
+        const u32 threads = std::max(env && *env ? u32(std::strtoul(env, nullptr, 10)) : 2u, 1u);
+        deferred_compiler = std::make_unique<PipelineCompiler>(threads);
+        deferral.submit = [this](std::function<void()> job) {
+            deferred_compiler->Submit(std::move(job));
+        };
+        std::printf("GPU: new pipelines compile on %u threads, the draws recorded once they are "
+                    "ready (BB_DEFERRED_PIPELINES=0: on the GPU command thread)\n",
+                    threads);
+    }
+    return &deferral;
+}
+
 PipelineCompiler& PipelineCache::Compiler() {
     if (!compiler) {
         const char* env = bb_env("BB_ASYNC_PIPELINE_THREADS");
