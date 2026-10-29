@@ -62,5 +62,25 @@ if [[ -z ${BB_PROBE:-} ]]; then
     BB_PROBE=out/bb-probe
     [[ -n ${BB_PREBUILT:-} ]] && BB_PROBE=bin/bb-probe # the package's copy
 fi
+# output_res=auto (or none): the monitor's resolution, as run.sh finds it (BB_DISPLAY picks one).
+output_setting=auto
+if [[ -f $BB_CONFIG ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^output_res=(.*)$ ]] && output_setting=${BASH_REMATCH[1]}
+    done < "$BB_CONFIG"
+fi
+if [[ $output_setting == auto && -z ${BB_MONITOR_SIZE:-} ]]; then
+    number=0
+    while IFS=$'\t' read -r name size primary; do
+        number=$((number + 1))
+        if [[ -n ${BB_DISPLAY:-} ]]; then
+            [[ $name == "$BB_DISPLAY" || $number == "$BB_DISPLAY" ]] && BB_MONITOR_SIZE=$size
+        elif [[ $primary == 1 ]]; then
+            BB_MONITOR_SIZE=$size
+        fi
+    done < <("$(dirname -- "$BB_PROBE")/bb-gpu-capabilities" --displays 2> /dev/null)
+    [[ ${BB_MONITOR_SIZE:-} =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]] && export BB_MONITOR_SIZE &&
+        echo "Output: the monitor's resolution, ${BB_MONITOR_SIZE} (output_res=auto)"
+fi
 exec "$BB_PROBE" "$out/boot-linked.bin" --content-profile "$out/content.bin" \
     --patches "$out/patches.bin" --app0 "$game" --user "$user" --timeout "${BB_TIMEOUT:-0}" "$@"
