@@ -554,16 +554,19 @@ DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 c
         const u32 submit_tick32 = current_submit_tick == 0 ? 1u : u32(current_submit_tick);
         const u64 s0 = address >> kSlabShift;
         const u64 s1 = (address + size - 1u) >> kSlabShift;
+        // A slice spanning two tracked slabs would need both to be in the same proven ring;
+        // =shadow caught load-time rewrites of such slices (48 B straddling a slab boundary)
+        // that one slab's wrap state missed, so they keep the ring copy.
+        if (s1 != s0) {
+            Detail::g_other_copy.fetch_add(1, std::memory_order_relaxed);
+            out.reject = RejectReason::Unconfirmed;
+            return out;
+        }
         const u16 lo0 = u16(address & kSlabMask);
         const u16 hi0 = u16(std::min<u64>(u64(lo0) + size, 1ull << kSlabShift));
         bool hook0 = false;
-        RejectReason r = EvaluateStageSlab(s0, lo0, hi0, submit_tick32, is_tick_free, hook0);
-        if (r == RejectReason::None && s1 != s0) {
-            bool hook1 = false;
-            const u16 hi1 = u16((address + size) - (s1 << kSlabShift));
-            r = EvaluateStageSlab(s1, 0, hi1, submit_tick32, is_tick_free, hook1);
-            hook0 = hook0 || hook1;
-        }
+        const RejectReason r =
+            EvaluateStageSlab(s0, lo0, hi0, submit_tick32, is_tick_free, hook0);
         if (r != RejectReason::None) {
             switch (r) {
             case RejectReason::Warmup:

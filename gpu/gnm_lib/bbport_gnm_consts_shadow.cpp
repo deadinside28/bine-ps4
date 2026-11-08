@@ -148,6 +148,18 @@ void OnShadowBind(Core::MemoryManager& memory, u64 id, u64 tick,
                 if (std::memcmp(eop_buf.data(), s.bytes.data(), s.bytes.size()) != 0) {
                     if (s.direct_approved) {
                         Detail::g_shadow_changed_eop.fetch_add(1, std::memory_order_relaxed);
+                        // A direct binding would have read these bytes: name the first few sites
+                        // (bounded: a load-time burst otherwise fills the log).
+                        static std::atomic<u32> told{0};
+                        if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
+                            std::size_t at = 0;
+                            while (at < s.bytes.size() && eop_buf[at] == s.bytes[at]) {
+                                ++at;
+                            }
+                            std::printf("gnm consts shadow: approved %#llx+%u differs at +%zu\n",
+                                        (unsigned long long)s.address,
+                                        unsigned(s.bytes.size()), at);
+                        }
                     } else {
                         Detail::g_shadow_rejected_changed_eop.fetch_add(
                             1, std::memory_order_relaxed);
