@@ -805,8 +805,11 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
                     ring = FindRingBinding(stage, use.guest);
                 }
                 // The next draw's stage A decides afresh: only the same direct binding (the
-                // guest bytes still proven stable) may reuse this descriptor.
+                // guest bytes still proven stable) may reuse this descriptor. The handle too:
+                // a retired chunk's buffer can be recreated for another range at the same
+                // address, and the memo's info still names the old VkBuffer.
                 if (ring == nullptr || ring->direct != use.buffer ||
+                    ring->direct->Handle() != use.info.buffer ||
                     ring->direct_offset != use.ring_offset || ring->size != use.ring_size) {
                     V2SetSkip::skip_bail_buffer.fetch_add(1, std::memory_order_relaxed);
                     return false;

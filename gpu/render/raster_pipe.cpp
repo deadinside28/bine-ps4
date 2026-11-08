@@ -985,7 +985,8 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 gnm_approved = slice.reject == BbGnmConsts::RejectReason::None;
                 if (gnm_direct && gnm_approved) {
                     if (const VideoCore::Buffer* buffer =
-                            buffer_cache.GuestSourceBuffer(slice.source)) {
+                            buffer_cache.GuestSourceBuffer(slice.source);
+                        buffer != nullptr && slice.offset + size <= buffer->SizeBytes()) {
                         out.push_back({index, static_cast<u32>(size), RingDirect, address, 0, 0,
                                        0, buffer, slice.offset});
                         // A dump or CPU write over the bytes waits for this packet (invariant S1).
