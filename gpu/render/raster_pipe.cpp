@@ -5,6 +5,8 @@
 
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
+#include "gnm_lib/bbport_gnm_consts.h"
+#include "layer/bblayer_gpu_memory.h"
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
 #include "render/v2_flat_stats.h"
@@ -835,10 +837,17 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     // layer's in-place lookup, integrated GPUs; the resolve workers keep their own path); =shadow
     // keeps the copy and samples it for the self-check (subm_consts_shadow.h).
     const SubmConsts::Mode subm_mode = SubmConsts::GetMode();
-    const bool subm_direct = subm_mode == SubmConsts::Mode::On && !resolvers &&
+    // BB_GNM_DIRECT_CONSTS: bbport's own constant-ring tracking (BbGnmLib hooks) proves the
+    // guest bytes stay until the GPU reads them, so stage A resolves the chunk for stage B
+    // (no memcpy, no ObtainBuffer). =shadow keeps the copy and samples this decision.
+    const bool gnm_layer_memory = BbGuestMemory::LayerMemory();
+    const bool gnm_direct = BbGnmConsts::DirectEnabled(
+        VideoCore::SmallReadsInPlace(instance.IsIntegrated()), gnm_layer_memory);
+    const bool gnm_shadow = BbGnmConsts::ShadowEnabled(gnm_layer_memory);
+    const bool subm_direct = !gnm_direct && subm_mode == SubmConsts::Mode::On && !resolvers &&
                              !constants_in_place && BbGuestMemory::LayerMemory() &&
                              VideoCore::SmallReadsInPlace(instance.IsIntegrated());
-    const bool subm_shadow = subm_mode == SubmConsts::Mode::Shadow;
+    const bool subm_shadow = !gnm_shadow && subm_mode == SubmConsts::Mode::Shadow;
     // The ring copy of a sampled binding is made from the sample itself: what is compared is
     // what the draw reads.
     const auto copy_sampled = [&](u32 index, VAddr address, u64 size) {
@@ -852,6 +861,21 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 SubmConsts::Discard(id);
                 return false;
             }
+        }
+        return copy(index, nullptr, address, size);
+    };
+    // BB_GNM_DIRECT_CONSTS=shadow: the copy is taken from a sample of the guest bytes and the
+    // dry-run classification (would stage A have bound it directly?) is recorded with it.
+    const auto copy_sampled_gnm = [&](u32 index, VAddr address, u64 size, bool approved) {
+        const u8* bytes = nullptr;
+        if (const u64 id =
+                BbGnmConsts::CaptureShadow(*memory, address, u32(size), approved, &bytes)) {
+            if (copy(index, bytes, address, size)) {
+                out.back().shadow = id;
+                return true;
+            }
+            BbGnmConsts::DiscardShadow(id);
+            return false;
         }
         return copy(index, nullptr, address, size);
     };
@@ -934,15 +958,59 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         if (BbSections::Enabled()) {
             BbSections::ring_buffers.fetch_add(1, std::memory_order_relaxed);
         }
-        if (resolvers && size != 0 && size <= VideoCore::BufferCache::STREAM_THRESHOLD &&
+        // BB_GNM_DIRECT_CONSTS: the same checks stage B would redo, then the ring tracking's
+        // answer. Approved: the binding reads the game's memory, resolved in O(1) per 64-KiB
+        // chunk (the readiness proof is in BbGnmConsts). Otherwise the usual copy below.
+        bool gnm_checked = false;
+        bool gnm_copyable = false;
+        bool gnm_approved = false;
+        if ((gnm_direct || gnm_shadow) && !hle_candidate && size != 0 &&
+            size <= VideoCore::BufferCache::STREAM_THRESHOLD &&
+            sharp_size <= VideoCore::BufferCache::STREAM_THRESHOLD && !desc.is_formatted &&
             !constants_in_place) {
+            BB_SECTION(ARingChecks);
+            gnm_copyable = !buffer_cache.IsRegionGpuModified(address, size) &&
+                           !PendingWriteOverlaps(address, size) &&
+                           !VideoCore::BufferCache::LayerMirrored(address, size);
+            gnm_checked = true;
+            if (gnm_copyable) {
+                BB_SECTION(ARingDirect);
+                const auto slice = BbGnmConsts::TryResolveDirect(
+                    address, u32(size), alignment,
+                    BbGnmConsts::MakeChunkCacheGeneration(
+                        buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
+                        BbLayer::GpuMemory::Get().SourceVersion()),
+                    scheduler.CurrentTick(),
+                    [this](u64 tick) { return scheduler.IsFree(tick); });
+                gnm_approved = slice.reject == BbGnmConsts::RejectReason::None;
+                if (gnm_direct && gnm_approved) {
+                    if (const VideoCore::Buffer* buffer =
+                            buffer_cache.GuestSourceBuffer(slice.source);
+                        buffer != nullptr && slice.offset + size <= buffer->SizeBytes()) {
+                        out.push_back({index, static_cast<u32>(size), RingDirect, address, 0, 0,
+                                       0, buffer, slice.offset});
+                        // A dump or CPU write over the bytes waits for this packet (invariant S1).
+                        NotePendingRead(address, size);
+                        if (RingTraceOn()) [[unlikely]] {
+                            TraceRingBinding(stage, index, address, size, true, true,
+                                             constants_in_place, hle_candidate);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if (!gnm_shadow && resolvers && size != 0 &&
+            size <= VideoCore::BufferCache::STREAM_THRESHOLD && !constants_in_place) {
             out.push_back({index, static_cast<u32>(size), RingPending, address, 0,
                            u32(hle_candidate)});
             pending_resolve.Note(address, size, draw_pipe->NextPacket());
             continue;
         }
         bool copyable;
-        {
+        if (gnm_checked) {
+            copyable = gnm_copyable;
+        } else {
             BB_SECTION(ARingChecks);
             copyable = size != 0 && size <= VideoCore::BufferCache::STREAM_THRESHOLD &&
                        !constants_in_place && !buffer_cache.IsRegionGpuModified(address, size) &&
@@ -950,10 +1018,13 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                        !VideoCore::BufferCache::LayerMirrored(address, size);
         }
         bool copied = false;
+        if (copyable && gnm_shadow) {
+            copied = copy_sampled_gnm(index, address, size, gnm_approved);
+        }
         // A V# whose own size is bigger than the clamped small range would take stage B's paged
         // path (IsPagedBuffer on the V#), which reads the guest bytes without the in-place hook:
         // keep such a binding copied to the ring, as before, so a dump waits for that copy.
-        if (copyable && subm_direct && !hle_candidate &&
+        if (!copied && copyable && subm_direct && !hle_candidate &&
             sharp_size <= VideoCore::BufferCache::STREAM_THRESHOLD) {
             // Invariant S1: the read is noted though nothing is copied (a constant RAM dump over
             // these bytes waits for the recording thread and the GPU: WaitForPendingReads). The
@@ -961,7 +1032,8 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             BB_SECTION(ARingNote);
             out.push_back({index, static_cast<u32>(size), RingInPlaceDirect, address, 0, 0});
             NotePendingRead(address, size);
-        } else if (!copyable || !(copied = copy_sampled(index, address, size)) || hle_candidate) {
+        } else if (!copied &&
+                   (!copyable || !(copied = copy_sampled(index, address, size)) || hle_candidate)) {
             BB_SECTION(ARingNote);
             NotePendingRead(address, size);
         }

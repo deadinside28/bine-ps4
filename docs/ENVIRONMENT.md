@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (249)
+## Tuning (250)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -191,6 +191,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_LIVE_BUDGET` | =0: texture cache marks from the startup budget instead of the driver's current one |
 | `BB_GC_PRESSURE_IDLE_SECONDS` | =N (default 5): the same under memory pressure |
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
+| `BB_GNM_DIRECT_CONSTS` | =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (BB_GNM_LIB=1, needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B); =shadow keeps the ring copy and samples the decision; default 0 |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
 | `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |

@@ -61,6 +61,7 @@ void GpuMemory::AddGuestSource(std::uint64_t phys, std::uint64_t size, VkBuffer 
     }
     list->insert(std::ranges::upper_bound(*list, phys, {}, &MemorySource::base), source);
     guest_sources.store(list, std::memory_order_release);
+    source_version.fetch_add(1, std::memory_order_release);
 }
 
 void GpuMemory::RemoveGuestSource(void* owner) {
@@ -76,6 +77,7 @@ void GpuMemory::RemoveGuestSource(void* owner) {
         }
     }
     guest_sources.store(list, std::memory_order_release);
+    source_version.fetch_add(1, std::memory_order_release);
 }
 
 std::uint64_t GpuMemory::PhysOfDevice(std::uint64_t device_address) const {

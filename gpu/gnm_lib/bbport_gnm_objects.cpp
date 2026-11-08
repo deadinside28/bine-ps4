@@ -4,6 +4,7 @@
 
 #include "gcn/sharps.h"
 #include "gnm_lib/bbport_gnm_census.h"
+#include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_verify.h"
@@ -328,6 +329,7 @@ void ObserveBufferInitCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi,
         BbMem::WriterCensus::NoteObject(address, rdx);
     }
     BbGnmVerify::RecordConstantBuffer(address, aligned_size);
+    BbGnmConsts::NoteSlice(address, u32(rdx), BbGnmConsts::Origin::BufferInitConst);
     g_buffer_calls.fetch_add(1, std::memory_order_relaxed);
     g_buffer_init_calls.fetch_add(1, std::memory_order_relaxed);
     AddCycles(sampled, start);
@@ -355,6 +357,12 @@ void ObserveBufferSetBaseCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi
         BbMem::WriterCensus::NoteObject(address, g_payloads[payload].size);
     }
     BbGnmVerify::InvalidateConstantBuffer(address);
+    // The size comes from the object registry (the full-hook path); a fast hook that never made
+    // an entry leaves it to dcb.setVsharpInUserData, which carries the exact bound size.
+    if (const u32 payload = BbGnmLib::FastHooks() ? FindPayload(rdi) : PayloadFor(rdi, kBuffer)) {
+        BbGnmConsts::NoteSlice(address, u32(g_payloads[payload].size),
+                               BbGnmConsts::Origin::BufferSetBase);
+    }
     g_buffer_calls.fetch_add(1, std::memory_order_relaxed);
     g_buffer_base_calls.fetch_add(1, std::memory_order_relaxed);
     AddCycles(sampled, start);
@@ -588,6 +596,7 @@ void Report() {
                 ull(g_texture_resource_calls), ull(g_buffer_init_calls), ull(g_buffer_base_calls),
                 ull(g_buffer_stride_calls), ull(g_buffer_vsharp_calls));
     BbGnmDcb::Report();
+    BbGnmConsts::Report();
     BbGnmVerify::Report();
     BbGnmCensus::Report();
     BbMem::WriterCensus::Report();

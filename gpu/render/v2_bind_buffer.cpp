@@ -175,7 +175,69 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         }
     }
     u64 resolved = 0;
-    if (ring != nullptr) {
+    if (ring != nullptr && ring->direct != nullptr) {
+        // BB_GNM_DIRECT_CONSTS: stage A proved the guest bytes stay until this submission's EOP
+        // and resolved the chunk; the descriptor names it, with no ObtainBuffer and no copy.
+        const VideoCore::Buffer* buffer = ring->direct;
+        const u64 offset = ring->direct_offset;
+        if (pipeline.UsesTable()) {
+            const u32 entry = Shader::AbiV2::TableStageBase(
+                                  stage.sw_stage == Shader::SwStage::Vertex) +
+                              resource.table_index;
+            if (entry >= Shader::AbiV2::TableBuffers) {
+                ctx.table_complete = false;
+                return;
+            }
+            ctx.table_address[entry] = buffer->BufferDeviceAddress() + offset;
+            ctx.table_size[entry] =
+                u32(std::min<u64>(size, buffer->SizeBytes() - offset));
+            ctx.bound_buffers.emplace_back(buffer, offset, size, false, address);
+            ctx.needs_barrier |=
+                runtime.IsBufferAccessed(buffer, offset, size, false) ||
+                runtime.PagedReadNeedsBarrier(address, size);
+            if (InPlaceReads::Enabled()) {
+                InPlaceReads::Note(address, size, scheduler.CurrentTick(), stage.pgm_hash, 0);
+            }
+            return;
+        }
+        const u64 alignment = instance.StorageMinAlignment();
+        const u64 offset_aligned = Common::AlignDown(offset, alignment);
+        const u64 adjust = offset - offset_aligned;
+        const bool offset_ok = adjust == 0 || V2OffsetsExclusive(pipeline, stage);
+        if (offset_ok) {
+            ctx.push_data.AddOffset(resource.offset_index, u32(adjust));
+            buffer_infos.emplace_back(
+                buffer->Handle(), offset_aligned,
+                std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
+            ctx.bound_buffers.emplace_back(buffer, offset, size, false, address);
+            if (InPlaceReads::Enabled()) {
+                InPlaceReads::Note(address, size, scheduler.CurrentTick(), stage.pgm_hash, 0);
+            }
+            ctx.needs_barrier |=
+                runtime.IsBufferAccessed(buffer, offset, size, false) ||
+                runtime.PagedReadNeedsBarrier(address, size);
+        } else {
+            static std::atomic<u32> told{0};
+            if (told.fetch_add(1) < 8) {
+                std::printf("V2 buffer direct: %#llx+%llu bound null (offset %llu, alignment "
+                            "%llu, mixed pair)\n",
+                            (unsigned long long)address, (unsigned long long)size,
+                            (unsigned long long)offset, (unsigned long long)alignment);
+            }
+            buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
+        }
+        if (V2SetSkip::CensusEnabled()) {
+            u64 h = MixBinding(2, u64(reinterpret_cast<uintptr_t>(buffer)));
+            h = MixBinding(h, offset);
+            h = MixBinding(h, size);
+            resolved = h;
+        }
+        if (V2SetSkip::SkipEnabled()) {
+            V2SetSkip::NoteBufferUse(u32(stage.sw_stage), buffer, offset, size, address, 0, 0, 0,
+                                     0, V2SetSkip::DirectUseRing, offset, u32(size), buffer_index,
+                                     resource.offset_index, u8(adjust), offset_ok, true);
+        }
+    } else if (ring != nullptr) {
         if (pipeline.UsesTable()) {
             // BB_V2_TABLE: the row entry is the ring's device address plus the region, no
             // descriptor write at all.

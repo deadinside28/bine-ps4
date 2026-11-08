@@ -311,6 +311,18 @@ public:
     /// in (no CPU copy, no VRAM buffer copy), when the range is contiguous there. Also the target
     /// of labels the GPU writes (Rasterizer::WriteLabelOnGpu). GPU side threads.
     std::optional<std::pair<const Buffer*, u64>> GuestChunkSource(VAddr address, u64 size);
+    /// bbport BB_GNM_DIRECT_CONSTS: the buffer the game's memory is bound through for a layer
+    /// guest source (the chunk's wrapper), without an ObtainBuffer lookup; null for a source
+    /// that is not a guest chunk.
+    const Buffer* GuestSourceBuffer(const BbLayer::MemorySource* source);
+    /// bbport BB_GNM_DIRECT_CONSTS: the parts of BindingGeneration a cached 64-KiB chunk answer
+    /// must be invalidated by: a queued unmap, a changed layer mapping, a new/removed source.
+    [[nodiscard]] u64 UnmapsQueued() const noexcept {
+        return unmaps_queued.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] u64 LayerGeneration() const noexcept {
+        return layer_generation;
+    }
     /// bbport BB_LAYER_MEMORY: whether the layer's memory module binds the game's memory.
     static bool LayerActive();
     /// bbport BB_LAYER_MEMORY: [addr, addr + size) touches a block with a VRAM copy (it may hold the
@@ -865,6 +877,9 @@ private:
     std::atomic<bool> late_writes_pending{false};
     u64 bind_wait_tick = 0;                            ///< the next arena binds wait for it
     std::array<std::unique_ptr<Buffer>, 4096> chunk_buffers{}; ///< per guest memory chunk (Chunk::index)
+    /// The chunk index each chunk_buffers slot was made for: index % 4096 repeats, and a buffer
+    /// of another chunk in the slot would bind the wrong memory (and a wrong size).
+    std::array<std::uint64_t, 4096> chunk_buffer_owner{};
 
     u32 arena_memory_type_index{};
     /// bbport: system memory for residency when VRAM is full (4 GB cards), if sparse binding takes it

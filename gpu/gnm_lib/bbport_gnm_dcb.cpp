@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_gnm_consts.h"
 
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
@@ -235,6 +236,7 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
             const u64 addr = buf.base_address;
             const u32 size = buf.GetSize();
             BbGnmObjects::PublishTransientBuffer(addr, size);
+            BbGnmConsts::NoteSlice(addr, size, BbGnmConsts::Origin::DcbSetVsharp);
             if (st.cmdptr != 0 && st.endptr >= st.cmdptr && (st.endptr - st.cmdptr) >= 32) {
                 BbGnmVerify::RecordVsharpPacket(st.cmdptr + 8, addr, size);
             }
@@ -295,6 +297,7 @@ void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
         const u64 slice = (st.cmdptr + 8 + align - 1) & ~(align - 1);
         if (slice + bytes <= st.endptr) {
             BbGnmObjects::PublishTransientBuffer(slice, bytes);
+            BbGnmConsts::NoteSlice(slice, bytes, BbGnmConsts::Origin::CbAlloc);
         }
     }
     g_alloc_calls.fetch_add(1, std::memory_order_relaxed);
