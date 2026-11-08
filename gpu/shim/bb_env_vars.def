@@ -649,6 +649,8 @@ BB_ENV(BB_V2_INSTANCE_MOTION, TUNING, "=0 (default 1): instanced draws of a v2 p
 BB_ENV(BB_V2_MOTION_LOG, DEBUG, "=1: print the v2 motion plan's camera layout, slots and the extracted projection of the first draws that have one, and the instance/bone/procedural flags")
 BB_ENV(BB_V2_SET_CENSUS, DEBUG, "=1: count how often a v2 draw binds the same descriptor set as the previous draw of its stages (T#/S# words, V# with generations, user data), and print a summary every 65536 v2 draws")
 BB_ENV(BB_V2_SET_SKIP, DEBUG, "=1: (default off) an identical descriptor set of a v2 stage (including its T#/S#/V# table words, re-read per draw) reuses its descriptor writes and only the stage's user data and flat record are refreshed")
+BB_ENV(BB_V2_SMART_MIP_BIAS, TUNING, "=0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise)")
+BB_ENV(BB_V2_UPSCALE_HINTS, TUNING, "=0 (default on, with BB_SHADER_V2=on): the temporal upscaler tells sky, full-screen passes and translucent draws by the v2 programs' roles, not by draw size alone")
 BB_ENV(BB_V2_SERIES_CENSUS, DEBUG, "=1 (with BB_V2_TABLE=1): the distribution of runs of table draws a series could merge, and why a run ends")
 BB_ENV(BB_V2_TABLE, DEBUG, "=1 (with BB_SHADER_V2=on, default off): the push constant is a row index into a set-2 storage buffer of per-draw PushData and V# {address, size}; a table pair needs both stages")
 BB_ENV(BB_V2_TABLE_LOG, DEBUG, "=1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault)")
