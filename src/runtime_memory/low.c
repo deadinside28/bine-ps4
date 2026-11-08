@@ -15,7 +15,7 @@ void runtime_memory_reserve(void) {
 #endif
 }
 /* bbport: what is mapped in the low region and with which protection (the image's segments, stacks,
- * trampolines), for runtime_memory_low_info: the online module reads the game's static pointers
+ * trampolines), for runtime_memory_low_info: host modules read the game's static pointers
  * there (#282: BBSC took every one for unmapped, no hunter's kit, "?GoodsName?" items). */
 typedef struct { uintptr_t start, end; int prot; } LowRange;
 #define MAX_LOW_RANGES 2048

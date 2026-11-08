@@ -14,6 +14,7 @@
 #include <cstring>
 #include <vector>
 
+#include "gcn/regs_gfx7.inc"
 #include "gcn/regs_geometry.h"
 #include "gcn/regs_raster.h"
 #include "gcn/regs_shader.h"
@@ -295,3 +296,5 @@ struct RegDelta {
 };
 
 } // namespace Gcn
+
+#include "gcn/regs_gfx7_check.h"

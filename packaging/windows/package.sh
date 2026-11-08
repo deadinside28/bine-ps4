@@ -33,11 +33,11 @@ echo "Windows build: PGO $pgo, LTO $lto"
 stage=$win/stage/bbport-windows
 
 # 1. The port and its tool.
-nix-shell -p cmake ninja pkg-config glslang python3 spirv-tools protobuf --run "
+nix-shell -p cmake ninja pkg-config glslang python3 spirv-tools --run "
     set -e
     [[ -f '$build/build.ninja' ]] || cmake -S gpu -B '$build' -G Ninja -DCMAKE_TOOLCHAIN_FILE='$win/toolchain.cmake' \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_LTO=$( [[ $lto == 1 ]] && echo ON || echo OFF ) -DBB_PGO=$pgo -DBB_PGO_DIR='$win/pgo' > '$win/package-cmake.log'
-    ninja -C '$build' bb-probe \$(grep -q 'build bbnet20.dll' '$build/build.ninja' && echo bbnet20) > '$win/package-build.log' 2>&1 || { tail -30 '$win/package-build.log'; exit 1; }"
+    ninja -C '$build' bb-probe > '$win/package-build.log' 2>&1 || { tail -30 '$win/package-build.log'; exit 1; }"
 cc=$(echo "$win"/llvm-mingw-*/bin/x86_64-w64-mingw32-clang)
 "$cc" -std=c11 -O2 -Wall -Wextra -I"$win/sysroot/clang64/include" tools/gpu_capabilities.c \
     -L"$win/sysroot/clang64/lib" -lvulkan-1 -lSDL3 -o "$build/bb-gpu-capabilities.exe"
@@ -77,12 +77,6 @@ strip=$(echo "$win"/llvm-mingw-*/bin/llvm-strip)
 for exe in bb-probe.exe bb-gpu-capabilities.exe; do
     "$strip" --strip-debug -o "$stage/bin/$exe" "$build/$exe"
 done
-# The online module in its own folder with the libraries only it needs (protobuf, abseil, OpenSSL,
-# miniupnpc): online\bbnet20.dll, replaceable as a whole (a newer BBSC build).
-if [[ -f $build/bbnet20.dll ]]; then
-    mkdir -p "$stage/online"
-    "$strip" --strip-debug -o "$stage/online/bbnet20.dll" "$build/bbnet20.dll"
-fi
 # The DLLs they need, from the sysroot first, then llvm-mingw (Windows' own are left out): the
 # MSYS2 DLLs import _Unwind_Resume from libc++.dll, which only MSYS2's libc++ exports (llvm-mingw's
 # leaves it to libunwind.dll): with llvm-mingw's a real Windows 10 stopped at start, 0xC0000139.
@@ -104,31 +98,14 @@ while ((${#queue[@]})); do
 done
 # vulkan-1.dll is the driver's (the system's loader, installed with the GPU driver): never ours.
 rm -f "$stage/bin/vulkan-1.dll"
-# The online module's own libraries next to it (the ones bin\ has are loaded already; the
-# module is loaded with its folder as the search path).
-if [[ -f $stage/online/bbnet20.dll ]]; then
-    queue=("$stage/online/bbnet20.dll")
-    while ((${#queue[@]})); do
-        file=${queue[0]}; queue=("${queue[@]:1}")
-        for dll in $("$objdump" -p "$file" | sed -n 's/^ *DLL Name: //p'); do
-            key=${dll,,}
-            [[ -n ${seen[$key]:-} || $key == bb-probe.exe || $key == vulkan-1.dll ]] && continue
-            seen[$key]=1
-            for dir in "${search[@]}"; do
-                found=$(find "$dir" -maxdepth 1 -iname "$dll" -print -quit)
-                if [[ -n $found ]]; then cp "$found" "$stage/online/"; queue+=("$found"); break; fi
-            done
-        done
-    done
-fi
 mkdir -p "$stage/scripts"
 cp scripts/*.py "$stage/scripts/"
-# BBSC's game server (run.py starts it when the server's own does not answer).
-mkdir -p "$stage/scripts/bbsc_gameserver"
-cp scripts/bbsc_gameserver/*.py scripts/bbsc_gameserver/*.xml scripts/bbsc_gameserver/*.txt \
-   scripts/bbsc_gameserver/LICENSE* scripts/bbsc_gameserver/README.md "$stage/scripts/bbsc_gameserver/"
 cp -r patches "$stage/"
+[[ -d profiles ]] && cp -r profiles "$stage/"
 cp run.py LICENSE NOTICE VERSION "$stage/"
+# The build's identity (scripts/build_identity.py): run.py logs its first line. BINE_OFFICIAL_BUILD
+# and BINE_SIGNING_KEY decide whether this package is official, exactly as in build.sh.
+nix-shell -p python3 --run "python3 scripts/build_identity.py create --root . --out '$stage/build-id'"
 # Shader recipes (docs/shader_recipes.md): no game code in it, only what each compile read.
 [[ -f shader_recipes.bin ]] && cp shader_recipes.bin "$stage/"
 # Image shapes (gpu/textures/image_spares.h): sizes and formats of the game's textures.

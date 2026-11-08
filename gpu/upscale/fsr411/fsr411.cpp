@@ -660,7 +660,19 @@ struct Upscaler::Impl {
             error = "missing or wrong " + weights;
             return false;
         }
-        const VkDeviceSize scratch_size = rules->scratch[tier2160 ? 1 : 0];
+        const char* scratch_env = bb_env("BB_FSR411_SCRATCH");
+        VkDeviceSize scratch_size = rules->scratch[tier2160 ? 1 : 0];
+        if (scratch_env) {
+            const VkDeviceSize requested = VkDeviceSize(strtoull(scratch_env, nullptr, 0));
+            if (requested >= scratch_size) {
+                scratch_size = requested;
+            } else {
+                std::fprintf(stderr,
+                             "Fsr411: BB_FSR411_SCRATCH %llu is below the model's %llu; using %llu\n",
+                             (unsigned long long)requested, (unsigned long long)scratch_size,
+                             (unsigned long long)scratch_size);
+            }
+        }
         if (!MakeImage(recurrent, VK_FORMAT_R8G8B8A8_UNORM, ow, oh) ||
             !MakeImage(history, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh) ||
             !MakeImage(reprojected, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh) ||
@@ -785,8 +797,11 @@ struct Upscaler::Impl {
             previous_pre_exposure = 0.0f;
         }
 
-        // Constant buffers of this frame: MLSR, SPD, RCAS.
-        const uint32_t ring = uint32_t(frame_index++ % kFramesInFlight);
+        // Constant buffers of this frame: MLSR, SPD, RCAS. A caller that records on more than
+        // one thread assigns the slot in submission order (Frame::ring_slot).
+        const uint32_t ring = f.ring_slot < kFramesInFlight
+                                  ? f.ring_slot
+                                  : uint32_t(frame_index++ % kFramesInFlight);
         const VkDeviceSize slot = ring * 4 * ubo_align;
         CollectProfile(ring);
         const uint32_t query_base = ring * (kPassCount + 1);

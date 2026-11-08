@@ -19,5 +19,11 @@ bool WriteVerify();
 /// them, when the draw executes, instead of being copied when the draw is decoded or recorded.
 /// Experiment bit 1 of BB_TOGGLE_FILE inverts it (A/B while the game runs).
 bool ConstantsInPlace();
+/// Unified memory (integrated GPUs, the Steam Deck): small read-only buffers the recording thread
+/// binds are read where they are in the game's memory instead of copied into the stream buffer
+/// at every draw (the GPU shares that memory; a copy there only cost the CPU and moved the
+/// binding every frame). Discrete GPUs keep the copy (a read in place crosses PCIe).
+/// BB_SMALL_READS_IN_PLACE=1/0 forces it on/off.
+bool SmallReadsInPlace(bool integrated_gpu);
 
 } // namespace VideoCore

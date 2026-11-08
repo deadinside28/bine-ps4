@@ -29,6 +29,7 @@
 extern "C" uint64_t runtime_tsc_frequency(void);
 
 extern "C" int runtime_memory_pool_fd(void);
+#include "render/shader_v2.h"
 #include "render/vk_breadcrumbs.h"
 #include "memory/fault_sites.h"
 #include "vulkan/instance.h"
@@ -415,26 +416,69 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
     const u64 faults = BbStats::tracker_faults.exchange(0);
     // GPU command thread CPU time per draw: comparable between builds even when the scene
     // (and so the frame rate) differs a little.
-    static u64 window_draws = 0, window_gpu_us = 0;
+    static u64 window_draws = 0, window_gpu_us = 0, window_v2_draws = 0,
+               window_bindless_draws = 0, window_bindless_stable = 0;
+    static std::array<u64, sizeof(BbStats::v2_bindless_refusals) /
+                               sizeof(BbStats::v2_bindless_refusals[0])>
+        window_refusals{};
     const u64 all_draws = BbStats::draws.load();
+    const u64 all_v2_draws = BbStats::v2_draws.load(std::memory_order_relaxed);
     const u64 gpu_us = BbStats::gpu_user_us.load() + BbStats::gpu_sys_us.load();
     const double us_per_draw = all_draws > window_draws
                                    ? double(gpu_us - window_gpu_us) / (all_draws - window_draws)
                                    : 0.0;
     const double draws_per_frame = frames ? double(all_draws - window_draws) / frames : 0.0;
+    const double v2_draws_per_frame =
+        frames ? double(all_v2_draws - window_v2_draws) / frames : 0.0;
+    const u64 all_bindless_draws =
+        BbStats::v2_bindless_draws.load(std::memory_order_relaxed);
+    const u64 all_bindless_stable =
+        BbStats::v2_bindless_stable_draws.load(std::memory_order_relaxed);
+    const u64 relayouts = BbStats::v2_bindless_relayouts.exchange(0);
+    const u64 pool_full = BbStats::v2_bindless_pool_full.exchange(0);
+    const u64 window_draw_delta = all_draws - window_draws;
+    const double v2_share =
+        window_draw_delta ? 100.0 * double(all_v2_draws - window_v2_draws) / window_draw_delta : 0.0;
+    const double bindless_share =
+        window_draw_delta ? 100.0 * double(all_bindless_draws - window_bindless_draws) /
+                                window_draw_delta
+                          : 0.0;
+    const double bindless_per_frame =
+        frames ? double(all_bindless_draws - window_bindless_draws) / frames : 0.0;
+    const u64 bindless_window = all_bindless_draws - window_bindless_draws;
+    const double bindless_stable_share =
+        bindless_window ? 100.0 * double(all_bindless_stable - window_bindless_stable) /
+                              bindless_window
+                        : 0.0;
+    const u64 v2_window = all_v2_draws - window_v2_draws;
+    std::array<u64, window_refusals.size()> refusal_delta{};
+    u64 refusal_total = 0;
+    for (size_t i = 0; i < window_refusals.size(); ++i) {
+        const u64 all = BbStats::v2_bindless_refusals[i].load(std::memory_order_relaxed);
+        refusal_delta[i] = all - window_refusals[i];
+        window_refusals[i] = all;
+        refusal_total += refusal_delta[i];
+    }
     window_draws = all_draws;
+    window_v2_draws = all_v2_draws;
+    window_bindless_draws = all_bindless_draws;
+    window_bindless_stable = all_bindless_stable;
     window_gpu_us = gpu_us;
     std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                 "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
                 "%.0f write faults/s, %lld hot pages; GPU thread %.2f us/draw, "
-                "%.0f draws/frame, idle %.1f%%; blocked: recorder %.1f%%, host copies "
+                "%.0f draws/frame (%.0f v2, %.0f%%; %.0f bindless, %.0f%%, %.0f%% layout stable, "
+                "%llu relayouts, %llu pool full), idle %.1f%%; blocked: recorder %.1f%%, host copies "
                 "%.1f%% (%.0f/frame, %.0f/frame not needed), copy threads %.1f%%, GPU ticks %.1f%%, "
                 "presenter frames %.1f%%, frames ahead %.1f%%, present calls %.1f%%; "
                 "reduced-size draws %.0f/frame of %.0f in the scene\n",
                 frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                 compile_ns / 1e6, static_cast<unsigned long long>(direct),
                 faults / window, static_cast<long long>(BbStats::hot_pages.load()),
-                us_per_draw, draws_per_frame,
+                us_per_draw, draws_per_frame, v2_draws_per_frame, v2_share,
+                bindless_per_frame, bindless_share, bindless_stable_share,
+                static_cast<unsigned long long>(relayouts),
+                static_cast<unsigned long long>(pool_full),
                 BbStats::gpu_idle_ns.exchange(0) / (window * 1e7),
                 BbStats::sync_recording_ns.exchange(0) / (window * 1e7),
                 BbStats::host_copies_wait_ns.exchange(0) / (window * 1e7),
@@ -453,6 +497,40 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                 BbStats::present_call_ns.exchange(0) / (window * 1e7),
                 frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
                 frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+    // BB_V2_BINDLESS census: the v2 draws that did not reach set 1, by the pipeline's first
+    // refusal reason. Counted in RecordDrawBindings, so a verify2 replacement is not counted.
+    if (refusal_total != 0) {
+        static constexpr std::array<const char*, u32(Vulkan::ShaderV2::BindlessRefusal::Count)>
+            names{
+            "none",   "fragment_not_v2", "off",        "unavailable",  "injection",
+            "allow",  "no_images",       "storage_image", "image_limit", "sampler_limit",
+            "other"};
+        std::printf("Bindless misses: %.0f/frame (%.0f%% of v2 draws):",
+                    frames ? double(refusal_total) / frames : 0.0,
+                    v2_window ? 100.0 * double(refusal_total) / double(v2_window) : 0.0);
+        for (size_t i = 1; i < names.size(); ++i) {
+            if (refusal_delta[i] != 0) {
+                std::printf(" %s %llu;", names[i],
+                            static_cast<unsigned long long>(refusal_delta[i]));
+            }
+        }
+        std::printf("\n");
+    }
+    // BB_V2_TABLE: the draws recorded from a set-2 row and how many resolved every V# into it
+    // (a draw with a missing V# still names its row; the shader reads zero for that buffer).
+    if (const u64 table = BbStats::v2_table_draws.load(std::memory_order_relaxed)) {
+        static u64 last_table = 0, last_full = 0;
+        const u64 full = BbStats::v2_table_full_draws.load(std::memory_order_relaxed);
+        const u64 delta = table - last_table;
+        if (delta != 0) {
+            std::printf("Table draws: %.0f/frame, %.1f%% fully table-driven of %llu\n",
+                        frames ? double(delta) / frames : 0.0,
+                        delta ? 100.0 * double(full - last_full) / double(delta) : 0.0,
+                        static_cast<unsigned long long>(delta));
+        }
+        last_table = table;
+        last_full = full;
+    }
 }
 
 /// The window's memory lines: CPU writes over watched pages, memory use, what the draws bound
@@ -500,6 +578,62 @@ void PrintMemoryTraffic(double window, u32 frames) {
     }
 }
 
+/// BB_CP_CENSUS: the compute queues' work per frame and per virtual queue. Counters are exchanged
+/// here; the graphics stream's dispatches are the total minus the compute queues' (the rest of
+/// the window's dispatch count).
+void PrintComputeCensus(double window, u32 frames) {
+    static const bool on = bb_env_on("BB_CP_CENSUS");
+    if (!on) {
+        return;
+    }
+    const double f = double(std::max<u32>(frames, 1));
+    std::array<u64, BbStats::AscCensusQueues> q_subs{}, q_disp{}, q_waits{}, q_blocks{}, q_sig{}, q_semw{},
+        rel{};
+    bool any = false;
+    u64 submissions = 0;
+    for (std::size_t i = 0; i < BbStats::AscCensusQueues; ++i) {
+        q_subs[i] = BbStats::asc_queue_submits[i].exchange(0, std::memory_order_relaxed);
+        submissions += q_subs[i];
+        q_disp[i] = BbStats::asc_queue_dispatches[i].exchange(0, std::memory_order_relaxed);
+        q_waits[i] = BbStats::asc_queue_waits[i].exchange(0, std::memory_order_relaxed);
+        q_blocks[i] = BbStats::asc_queue_wait_blocks[i].exchange(0, std::memory_order_relaxed);
+        q_sig[i] = BbStats::asc_queue_sem_signals[i].exchange(0, std::memory_order_relaxed);
+        q_semw[i] = BbStats::asc_queue_sem_waits[i].exchange(0, std::memory_order_relaxed);
+        rel[i] = BbStats::asc_queue_releases[i].exchange(0, std::memory_order_relaxed);
+        any |= q_subs[i] || q_disp[i] || q_waits[i] || q_sig[i] || q_semw[i] || rel[i];
+    }
+    const u64 dispatches = BbStats::asc_dispatches.exchange(0, std::memory_order_relaxed);
+    const u64 waits = BbStats::asc_waits.exchange(0, std::memory_order_relaxed);
+    const u64 blocked = BbStats::asc_wait_blocks.exchange(0, std::memory_order_relaxed);
+    const u64 signals = BbStats::asc_sem_signals.exchange(0, std::memory_order_relaxed);
+    const u64 sem_waits = BbStats::asc_sem_waits.exchange(0, std::memory_order_relaxed);
+    const u64 releases = BbStats::asc_releases.exchange(0, std::memory_order_relaxed);
+    const u64 acquires = BbStats::asc_acquires.exchange(0, std::memory_order_relaxed);
+    static u64 last_total = 0;
+    const u64 total = BbStats::dispatches.load(std::memory_order_relaxed);
+    const u64 other = total - last_total > dispatches ? total - last_total - dispatches : 0;
+    last_total = total;
+    std::printf("Compute census: %.1f submissions, %.1f dispatches, %.1f WAIT_REG_MEM (%.1f "
+                "blocked), %.1f semaphore waits, %.1f signals, %.1f releases, %.1f acquires a "
+                "frame; %.1f dispatches in the graphics stream (%.0f/s)\n",
+                submissions / f, dispatches / f, waits / f, blocked / f, sem_waits / f,
+                signals / f, releases / f, acquires / f, other / f, other / window);
+    // Only the queues that carried work get a field (nothing otherwise).
+    if (any) {
+        std::printf("Compute census queues:");
+        for (std::size_t i = 0; i < BbStats::AscCensusQueues; ++i) {
+            if (!(q_subs[i] || q_disp[i] || q_waits[i] || q_sig[i] || q_semw[i] || rel[i])) {
+                continue;
+            }
+            std::printf(" q%zu %.1f sub %.1f disp %.1f wait(%.1f block) %.1f semw %.1f sems %.1f "
+                        "rel",
+                        i, q_subs[i] / f, q_disp[i] / f, q_waits[i] / f, q_blocks[i] / f, q_semw[i] / f,
+                        q_sig[i] / f, rel[i] / f);
+        }
+        std::printf("\n");
+    }
+}
+
 /// The window's lines on the game's side: its waits, heaps, Gnm submissions and fences, sleeps
 /// and the guest memory the GPU side hands out.
 void PrintGuestSide(double window, u32 frames) {
@@ -518,6 +652,7 @@ void PrintGuestSide(double window, u32 frames) {
     if (BbStats::range_allocators[0].load()) {
         std::printf("\n");
     }
+    PrintComputeCensus(window, frames);
     std::printf("Gnm: %.1f sceGnmSubmitDone/frame, %.1f sceGnmAreSubmitsAllowed/frame, %.1f refused/frame; "
                 "guest waited for the previous frame %.1fx %.2f ms/frame; %.1f compute queue submissions/frame\n",
                 BbStats::submit_done_calls.exchange(0) / double(frames),

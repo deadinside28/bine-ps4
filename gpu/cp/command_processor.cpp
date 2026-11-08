@@ -33,11 +33,13 @@
 #include "common/logging/log.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
+#include "gnm_lib/bbport_gnm_verify.h"
 #include "core/emulator_settings.h"
 #include "bbport_sections.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
+#include "shim/gnm_state.h"
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
 #include "platform/interrupts.h"
@@ -81,7 +83,7 @@ u64 CommandProcessor::HashRegisterPacket(u64 checksum, const u32* words, u32 cou
 
 void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet, u64& checksum,
                                                    RegDirty* dirty, Gcn::RegTouched* touched,
-                                                   bool hash) {
+                                                   bool hash, u64 packet_guest) {
     const u32 header = packet[0];
     const u32 body_words = BodyWords(header);
     const u32* body = packet + 1;
@@ -98,10 +100,17 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
         const u32 count = body_words - 1;
         std::memcpy(&regs.reg_array[index], body + 1, count * sizeof(u32));
         mark(index, count);
+        if (packet_guest != 0) {
+            BbGnmShadow::NoteRegisterPacket(index, count, packet_guest);
+            BbGnmVerify::OnRegisterPacket(index, body + 1, count, packet_guest);
+        }
     };
     const auto write = [&](u32 index, u32 value) {
         regs.reg_array[index] = value;
         mark(index, 1);
+        if (packet_guest != 0) {
+            BbGnmShadow::NoteRegisterPacket(index, 1, packet_guest);
+        }
     };
     switch (Header{header}.Opcode()) {
     case Op::ClearState:
@@ -674,8 +683,13 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
 }
 
 void CommandProcessor::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
+    static_assert(NumTotalQueues <= BbStats::AscCensusQueues);
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "bad compute queue {}", gnm_vqid);
     BbStats::asc_submits.fetch_add(1, std::memory_order_relaxed);
+    static const bool census = bb_env_on("BB_CP_CENSUS");
+    if (census && gnm_vqid < BbStats::AscCensusQueues) {
+        BbStats::asc_queue_submits[gnm_vqid].fetch_add(1, std::memory_order_relaxed);
+    }
     Queue& queue = queues[gnm_vqid];
     auto work = std::make_unique<Work>();
     work->queue = gnm_vqid;

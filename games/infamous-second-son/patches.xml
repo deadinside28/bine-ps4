@@ -9,4 +9,106 @@
       <Line Type="bytes" Address="0x0093B2BE" Value="9090"/>
     </PatchList>
   </Metadata>
+  <Metadata Title="inFAMOUS Second Son" Name="Render at 1280x720" isEnabled="false" Note="The game's display setup sets the render size with the output size (image +0x1eff47, and +0x1f0d38 per mode: 1920x1080, or 3200x1800 for the PS4 Pro's 3840x2160 output). Here 1280x720 for its 1920x1080 output: the game scales it up itself, as in the Pro's 4K mode. Steam Deck: 20 -> 28-30 FPS in the tunnel (GPU 50 -> 37 ms a frame). On with BB_GAME_PATCHES (game.env: on Valve hardware)." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- mov dword [rbx+0xc], 1280; mov dword [rbx+0x10], 720 (were 1920, 1080) -->
+      <Line Type="bytes" Address="0x005EFF4A" Value="00050000"/>
+      <Line Type="bytes" Address="0x005EFF51" Value="D0020000"/>
+      <!-- the mode switch: render width/height 1280/720 whatever the mode (cmoves to nops) -->
+      <Line Type="bytes" Address="0x005F0D42" Value="B800050000"/>
+      <Line Type="bytes" Address="0x005F0D51" Value="BAD0020000"/>
+      <Line Type="bytes" Address="0x005F0D59" Value="909090"/>
+      <Line Type="bytes" Address="0x005F0D5F" Value="909090"/>
+    </PatchList>
+  </Metadata>
+  <Metadata Title="inFAMOUS Second Son" Name="Render at 960x540 (test)" isEnabled="false" Note="Temporary 540p variant for the TAA upscale prototype." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x005EFF4A" Value="C0030000"/>
+      <Line Type="bytes" Address="0x005EFF51" Value="1C020000"/>
+      <Line Type="bytes" Address="0x005F0D42" Value="B8C0030000"/>
+      <Line Type="bytes" Address="0x005F0D51" Value="BA1C020000"/>
+      <Line Type="bytes" Address="0x005F0D59" Value="909090"/>
+      <Line Type="bytes" Address="0x005F0D5F" Value="909090"/>
+    </PatchList>
+  </Metadata>
+  <Metadata Title="inFAMOUS Second Son" Name="Output 1280x720" isEnabled="false" Note="The game's display setup also sets the output (display/UI) size to 1920x1080: image +0x1eff55 writes [rbx]/[rbx+4], and +0x1f0d3d/+0x1f0d4c hold the per-mode 1920/1080 used at +0x1f0d6e. Here 1280x720 while 'Render at 960x540 (test)' keeps the render size 960x540: the game's display pass then runs 1280x720 (its final scale is 1:1) and the upscaler writes the same size. Enable both: BB_GAME_PATCHES='Render at 960x540 (test);Output 1280x720'." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- mov dword [rbx], 1280; mov dword [rbx+4], 720 (were 1920, 1080) -->
+      <Line Type="bytes" Address="0x005EFF55" Value="C70300050000"/>
+      <Line Type="bytes" Address="0x005EFF5B" Value="C74304D0020000"/>
+      <!-- the mode switch: output width/height 1280/720 in the 1080p mode (esi/edi feed the cmoves) -->
+      <Line Type="bytes" Address="0x005F0D3D" Value="BE00050000"/>
+      <Line Type="bytes" Address="0x005F0D4C" Value="BFD0020000"/>
+    </PatchList>
+  </Metadata>
+  <!-- From AxylPup/shadPS4, branch second-son (GPL-2.0-or-later): SHADPS4_PARTICLE_LATE_READ in
+       src/common/memory_patcher.cpp. The source uses the same eboot offsets (0x3ee160, 0x29cc89,
+       0x29cd1e); XML Address = offset + 0x400000. Its four compared ranges were checked against
+       our 1.07 eboot (boot.bin, image 133 846 143 bytes) byte for byte, and no relocation touches
+       them. The records are the source's three writes, split into XML lines (the jump and its
+       16-byte NOP slot at 0x29cc8e are separate). The cave calls 0x3edef0 (readback) and 0x3ee470
+       (collision join + label wait), sets up 0x3ee7d0's arguments and jumps to 0x29cc9e; the old
+       readback call at 0x29cd1e becomes a 5-byte NOP. -->
+  <Metadata Title="inFAMOUS Second Son" Name="Particle late read" isEnabled="false" Note="Reads the particle control blocks (survivor/light counts, CPU collision) at the start of the next frame, just before 0x3ee7d0 consumes them, instead of right after kicking this frame's particle chain: Game:Main no longer waits mid-frame for the chain's GPU work. The control blocks are then one frame old; watch particles, smoke and light flashes. The byte records are the source's three writes, split into XML lines. Source: AxylPup/shadPS4 second-son (GPL-2.0-or-later)." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- unreferenced FUN at 0x3ee160: readback, collision join, 0x3ee7d0 arguments, jmp 0x29cc9e -->
+      <Line Type="bytes" Address="0x007EE160" Value="488D1DA90995074889DFE881FDFFFF4889DFE8F9020000488D0552DBB2004889DF488BB0A0DC0100E911EBEAFF"/>
+      <!-- jmp 0x3ee160 at the old call 0x41b8d0 site; leaves the call 0x3ee7d0 at 0x29cc9e -->
+      <Line Type="bytes" Address="0x0069CC89" Value="E9D2141500"/>
+      <Line Type="bytes" Address="0x0069CC8E" Value="90909090909090909090909090909090"/>
+      <!-- call 0x3edef0 at 0x29cd1e -> nopl 0x0(rax,rax,1) -->
+      <Line Type="bytes" Address="0x0069CD1E" Value="0F1F440000"/>
+    </PatchList>
+  </Metadata>
+  <!-- Address and idea from ps4_cheats/PATCHES/InfamousSecondSon.xml (junminlee2004; no license):
+       only the address and the engine's own off-path are used; each record is computed from our
+       image's original bytes. Each site is a 6-byte conditional jump; E9 is one byte shorter, so
+       the displacement grows by one and the freed byte becomes NOP (the values match the source's
+       deterministic transform). -->
+  <Metadata Title="inFAMOUS Second Son" Name="No motion blur" isEnabled="false" Note="Forces the engine's motion-blur-off path: the blur passes and their composite never run. Addresses from junminlee2004's ps4_cheats patch; the records are computed from our image's original bytes." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- jne 0x193cd3 -> jmp 0x193cd3 + nop -->
+      <Line Type="bytes" Address="0x00593843" Value="E98B04000090"/>
+      <!-- jae 0x194f46 -> jmp 0x194f46 + nop (a second, unidentified post chain) -->
+      <Line Type="bytes" Address="0x00594C44" Value="E9FD02000090"/>
+    </PatchList>
+  </Metadata>
+  <Metadata Title="inFAMOUS Second Son" Name="No DoF" isEnabled="false" Note="Forces the engine's depth-of-field-off path: the circle-of-confusion, downsample, bokeh and DOF composite chain is skipped. Address from junminlee2004's ps4_cheats patch; the record is computed from our image's original bytes." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- jne 0x4557b9 -> jmp 0x4557b9 + nop -->
+      <Line Type="bytes" Address="0x008551B2" Value="E90206000090"/>
+    </PatchList>
+  </Metadata>
+  <Metadata Title="inFAMOUS Second Son" Name="No depth blur" isEnabled="false" Note="Forces the engine's depth-blur-off path: the separable blur chain behind FX_DEPTH_BLUR is skipped. Address from junminlee2004's ps4_cheats patch; the record is computed from our image's original bytes." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- je 0x193668 -> jmp 0x193668 + nop -->
+      <Line Type="bytes" Address="0x0059333B" Value="E92803000090"/>
+    </PatchList>
+  </Metadata>
+  <!-- Idea: i3-pc's custom shadPS4 build calls the game's own "30 fps limit" the flip rate and
+       lifts it (tools/patch_unlock.py, Common::g_unlock_flip_rate: "the limit is lifted whatever
+       the save says"). Here the same is done in the game's code. The setting is a byte at
+       [game state + 0xdf0ef8]; the game asks sceVideoOutSetFlipRate(handle, 1) (30 Hz) when that
+       byte or a lock-reason counter at +0xdf0efc is nonzero. Four sites check it (apply
+       0x5f2e80, set 0x5f2eb0, push/pop counter 0x5f2ef0/0x5f2f30); the display start checks it
+       at 0x5efdf6. The branch at display start always skips the rate-1 call, the four checks read
+       the byte as zero (xor al,al keeps the counter's high half, which is checked next), and the
+       setting's store (in the setter at +0x1f2eb0) writes 0, so the game asks rate 0 (every
+       vblank) and the frame loop's flip queue also stops waiting with one flip in flight
+       (0x5f27cc reads the same byte). The counter still works, so menus and cutscenes that raise
+       it can still ask for 30 Hz. -->
+  <Metadata Title="inFAMOUS Second Son" Name="No 30 FPS limit" isEnabled="false" Note="Turns the game's own '30 fps limit' setting off whatever the save says: the display start no longer asks sceVideoOutSetFlipRate(handle, 1), the four setting checks read the byte as off (the lock-reason counter still applies), and the setter's store (image +0x1f2eb7) writes 0, so the game asks rate 0 (every vblank); the frame loop no longer keeps one flip in flight (0x5f27cc). Idea from i3-pc's custom shadPS4 build ('Game Frame Limit', Common::g_unlock_flip_rate)." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- image +0x1efdff: display start: je skip rate 1 -> jmp skip (always) -->
+      <Line Type="bytes" Address="0x005EFDFF" Value="EB0F"/>
+      <!-- image +0x1f2e91/0x1f2ec8/0x1f2f07/0x1f2f53: test al,al -> xor al,al (byte read as
+           zero; the counter in the high half is still checked) -->
+      <Line Type="bytes" Address="0x005F2E91" Value="30C0"/>
+      <Line Type="bytes" Address="0x005F2EC8" Value="30C0"/>
+      <Line Type="bytes" Address="0x005F2F07" Value="30C0"/>
+      <Line Type="bytes" Address="0x005F2F53" Value="30C0"/>
+      <!-- image +0x1f2eb7: mov byte [rdi+0xdf0ef8], sil -> mov byte [rdi+0xdf0ef8], 0 -->
+      <Line Type="bytes" Address="0x005F2EB7" Value="C687F80EDF0000"/>
+    </PatchList>
+  </Metadata>
 </Patch>

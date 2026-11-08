@@ -43,6 +43,22 @@ enum Id : std::uint32_t {
     MotionGate,    ///< object motion: whether a gated draw moved
     MotionIndex,   ///< object motion: the index range
     MotionPrepare, ///< object motion: the draw's history slot
+    V2Bind,        ///< a v2 stage's BindV2Descriptors
+    V2Flat,        ///< its flattened user data copied into the stream buffer
+    V2Table,       ///< its constant-table descriptors (snapshots and live copies)
+    V2Resolve,     ///< V2BindTables::Resolve per descriptor
+    V2Image,       ///< its sampled image and sampler descriptors
+    V2Buffer,      ///< its read-only V# descriptors
+    SubmitOn,      ///< a submission's on_submit (dead images, GC, frame tick)
+    DeadImages,    ///< BufferCache::ProcessDeadImages inside it
+    SignalPublish, ///< SubmitForSignalsNow: handing the fences to the signal thread
+    SignalFree,    ///< SubmitForSignalsNow: asking the GPU whether the last tick is done
+    SignalFlush,   ///< SubmitForSignalsNow: the submission itself
+    SubmitCallback,///< SubmitAsync: on_submit (barriers, arena binds)
+    SubmitRecord,  ///< SubmitAsync: ending the batch's command buffers
+    SubmitKick,    ///< SubmitAsync: handing the chunks to the recording threads
+    SubmitAlloc,   ///< SubmitAsync: the next batch and its command buffers
+    SubmitPop,     ///< SubmitAsync: the deferred operations the GPU finished
     // The GPU command thread (stage A), per draw handed over.
     ADraw,         ///< Rasterizer::Draw: the pipeline selection and the hand-over
     APipeline,     ///< PipelineCache::GetGraphicsPipeline
@@ -54,6 +70,9 @@ enum Id : std::uint32_t {
     ARingSharp,    ///< its V# reads and range clamps
     ARingNote,     ///< its pending read notes (NotePendingRead)
     ADecode,       ///< decoding a whole submission (everything of stage A)
+    CParse,        ///< stage A: one packet (or fast-path batch) of the graphics walk
+    CRegs,         ///< stage A: its register writes (fast path: the whole batch)
+    CDispatch,     ///< stage A: CommandProcessor::Graphics (the packet's switch)
     Count,
 };
 inline constexpr const char* Names[Count] = {
@@ -63,8 +82,12 @@ inline constexpr const char* Names[Count] = {
     "flush",        "motion",      "descriptors",   "kick",
     "EnsureResident", "stream copy", "VRAM path", "layer bind",
     "motion hash", "motion gate", "motion index", "motion prepare",
+    "v2 bind", "v2 flat", "v2 table", "v2 resolve", "v2 image", "v2 buffer",
+    "submit on_submit", "dead images", "signal publish", "signal free", "signal flush",
+    "submit callback", "submit record", "submit kick", "submit alloc", "submit pop",
     "A: draw", "A: pipeline", "A: prepared", "A: post", "A: ring", "A: ring checks",
     "A: ring copy", "A: ring sharp", "A: ring note", "A: decode",
+    "A: parse", "A: registers", "A: dispatch",
 };
 inline std::array<std::atomic<std::uint64_t>, Count> cycles{};
 /// Constant buffers stage A looked at and bytes it copied into the ring (with the sections).

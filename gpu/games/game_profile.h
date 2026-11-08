@@ -7,14 +7,46 @@
 // a known purpose. A game without a profile runs on the generic paths alone. One file per game
 // (games/<game>.cpp) defines its profile; game_profile.cpp lists them.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace Game {
 
 /// Guest addresses [begin, end).
 struct CodeRange {
     std::uint64_t begin = 0, end = 0;
+};
+
+/// A function of the game a mod may hook by name (`hook("bloodborne.analog_getter", f)`) instead
+/// of spelling its byte signature. The signature is scanned in the loaded image like any other.
+struct NamedCode {
+    const char* name = nullptr;
+    const char* signature = nullptr;
+};
+
+/// A host shader that runs instead of a captured program, by its GCN program hash. It must use
+/// the captured program's buffers as its bindings in the same order and the same PushData block;
+/// the compute pipeline keeps the layout the translator made for the captured program.
+struct ReplacementShader {
+    std::uint64_t pgm_hash = 0;
+    const char* env = nullptr;  ///< the variable that turns it on (BB_*); off when unset
+    const char* name = nullptr; ///< for the log
+    const std::uint32_t* spirv = nullptr;
+    std::size_t spirv_words = 0;
+    /// The captured program's buffer count (0: no check): the replacement binds them in order.
+    /// The captured program's own buffers come first; the translator's own (the page table, the
+    /// fault buffer) may follow and the replacement may leave them unread.
+    std::size_t expected_buffers = 0;
+    /// Optional variant compiled with INF_SORT_VERIFY (its counters go through a device address
+    /// taken from the push data).
+    const char* verify_env = nullptr;
+    const std::uint32_t* verify_spirv = nullptr;
+    std::size_t verify_words = 0;
 };
 
 /// What the core offers a profile's hooks.
@@ -41,6 +73,13 @@ struct Profile {
     /// A compute shader (GCN program hash) that only copies buffers, into memory the translator
     /// reads on the CPU: its stores go through to the game's memory; 0 = none known.
     std::uint64_t buffer_copy_shader = 0;
+    /// The v2 compute translator may take this game's dispatches. Off for a game whose modules
+    /// write wrong buffer data (BB_SHADER_V2=verify reports it) until the translation is fixed;
+    /// BB_SHADER_V2_COMPUTE=1 still forces them for a bisection.
+    bool shader_v2_compute = true;
+    /// Host shaders that run in place of captured programs (render/shader_replace); each is
+    /// behind its own variable, off by default.
+    std::span<const ReplacementShader> replacement_shaders;
     /// Its hooks make the game's camera follow the output's aspect ratio (a wider output sees
     /// more to the sides). Without them an output of another shape keeps the game's 16:9 picture
     /// in its middle: drawn wider, the game's own shading (data packed per pixel column) breaks.
@@ -49,7 +88,65 @@ struct Profile {
     /// get no GPU memory and stay in the runtime's memfd (RAM only as the game touches them).
     /// Should the GPU bind them after all, the arena serves it (copies). BB_HOST_ONLY_DEFAULT=0: none.
     std::uint64_t host_only_allocations = 0;
+    /// Its display pass may be replaced by FSR 1 over the finished frame (upscale/inf_display_fsr1;
+    /// BB_INF_FSR1=1 turns it on, off by default).
+    bool display_fsr1 = false;
+    /// Its video-out buffers are B8G8R8A8 in memory while the guest render targets are R8G8B8A8
+    /// (the game's display pass swaps channels): the host image of display_fsr1 must be BGRA.
+    bool display_bgra = false;
+    /// Functions mods may name in `hook()` (the mods' Lua SDK, shim/bbport_mod_lua.cpp).
+    std::span<const NamedCode> mod_functions;
 };
+
+/// One value of a game's knowledge profile (profiles/<game>.toml, docs/MODDING.md). The file
+/// says what the game's content means in terms a mod can use: which program hash is the player,
+/// which bone is the hip, which byte signature is a function. A program hash is the hex text
+/// the frame debugger shows (an integer in the file works too); a table is a section
+/// ([character.bones]).
+enum class ProfileValueType : std::uint8_t {
+    None,
+    String,
+    Integer,
+    Float,
+    Boolean,
+    Array,
+    Table,
+};
+
+struct ProfileValue {
+    ProfileValueType type = ProfileValueType::None;
+    std::string text;
+    std::int64_t integer = 0;
+    double number = 0.0;
+    bool boolean = false;
+    std::vector<ProfileValue> array;
+    /// Order kept: files are small, and a profile reads better in its own order.
+    std::vector<std::pair<std::string, ProfileValue>> table;
+
+    /// A field of a table, or null.
+    [[nodiscard]] const ProfileValue* Field(std::string_view name) const;
+};
+
+/// The value at a dotted key (`render.player_vs`) of the active game's knowledge profile, or
+/// null. An empty string, array or table counts as unknown: a profile uses it to mark a fact
+/// that has not been found yet (TODO).
+const ProfileValue* Lookup(std::string_view key);
+
+/// The program hash for a mod's shader alias: `name` is `grass` (or `grass.vs`), `stage` is `vs`
+/// or `ps`; looks up `render.grass_vs`. False when the profile has no such hash (0 is unknown).
+bool ResolveShaderAlias(std::string_view name, std::string_view stage, std::uint64_t& hash);
+
+/// Loads the knowledge profile for the game: profiles/<serial>.toml, a file whose [profile]
+/// serials name it, or <slug of profile_name>.toml, the first found in the search folders
+/// (BB_GAME_PROFILES_DIR, else <data>/profiles, <user>/profiles, ./profiles). Never fails the
+/// game: a bad file is logged and the rest of the port runs.
+void LoadKnowledge(const char* serial, const char* profile_name);
+
+/// Forgets the loaded profile (Select and the tests).
+void ResetKnowledge();
+
+/// Test seam: one folder only, no BB_GAME_PROFILES_DIR and no default folders.
+bool LoadKnowledgeForTest(const char* folder, const char* serial, const char* profile_name);
 
 /// Chooses the profile for the game by its TITLE_ID (bbgpu_init). BB_GAME_PROFILE=none runs the
 /// game as an unknown one (no profile), for checking the generic paths.
@@ -62,6 +159,12 @@ const Profile* Active();
 inline std::uint64_t BufferCopyShader() {
     const Profile* profile = Active();
     return profile ? profile->buffer_copy_shader : 0;
+}
+
+/// Whether the active profile lets the v2 compute translator take its dispatches.
+inline bool ShaderV2Compute() {
+    const Profile* profile = Active();
+    return profile == nullptr || profile->shader_v2_compute;
 }
 
 /// Whether guest_rip is in code the active profile knows to write per-frame data.

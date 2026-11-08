@@ -81,11 +81,11 @@ void CopyNv12(u8* dst, u64 capacity, const AVFrame& src, u32 pitch, u32 height) 
 
 // ---- Guest buffers ---------------------------------------------------------------------------
 
-GuestBuffer::GuestBuffer(const AvPlayerMemAllocator& allocator_, u32 align, u32 size_,
+GuestBuffer::GuestBuffer(const AllocatorHooks& allocator_, u32 align, u32 size_,
                          bool texture_)
     : allocator{&allocator_}, size{size_}, texture{texture_} {
-    void* memory = texture ? allocator->allocate_texture(allocator->object_ptr, align, size_)
-                           : allocator->allocate(allocator->object_ptr, align, size_);
+    void* memory = texture ? allocator->allocate_texture(allocator->self, align, size_)
+                           : allocator->allocate(allocator->self, align, size_);
     data = static_cast<u8*>(memory);
     ASSERT_MSG(data, "the game's allocator gave no memory for a frame");
 }
@@ -95,9 +95,9 @@ GuestBuffer::~GuestBuffer() {
         return;
     }
     if (texture) {
-        allocator->deallocate_texture(allocator->object_ptr, data);
+        allocator->release_texture(allocator->self, data);
     } else {
-        allocator->deallocate(allocator->object_ptr, data);
+        allocator->release(allocator->self, data);
     }
 }
 
@@ -131,7 +131,7 @@ int ReadFileCallback(void* opaque, u8* buffer, int size) {
     }
     const u32 length = u32(std::min<u64>(u64(size), self->file_size - self->file_position));
     const s32 read =
-        self->file.read_offset(self->file.object_ptr, buffer, self->file_position, length);
+        self->file.read_at(self->file.self, buffer, self->file_position, length);
     if (read <= 0) {
         return AVERROR_EOF;
     }
@@ -181,26 +181,26 @@ Source::~Source() {
         avio_context_free(&avio);
     }
     if (file_fd >= 0 && file.close) {
-        file.close(file.object_ptr);
+        file.close(file.self);
     }
 }
 
-bool Source::Open(const AvPlayerInitData& init, std::string_view path) {
-    allocator = init.memory_replacement;
-    video_buffer_count = u32(std::clamp(init.num_output_video_framebuffers, 2, 16));
+bool Source::Open(const InitData& init, std::string_view path) {
+    allocator = init.allocator;
+    video_buffer_count = u32(std::clamp(init.video_buffers, 2, 16));
     const std::string guest_path{path};
     format = avformat_alloc_context();
     if (!format) {
         return false;
     }
-    if (init.file_replacement.open) {
-        file = init.file_replacement;
-        file_fd = file.open(file.object_ptr, guest_path.c_str());
+    if (init.files.open) {
+        file = init.files;
+        file_fd = file.open(file.self, guest_path.c_str());
         if (file_fd < 0) {
             LOG_ERROR(Lib_AvPlayer, "the game's file callbacks could not open {}", guest_path);
             return false;
         }
-        file_size = file.size(file.object_ptr);
+        file_size = file.size(file.self);
         auto* buffer = static_cast<u8*>(av_malloc(IoBufferSize));
         avio = avio_alloc_context(buffer, IoBufferSize, 0, this, &ReadFileCallback, nullptr,
                                   &SeekFileCallback);
@@ -231,21 +231,21 @@ bool Source::FindStreams() {
         if (!Playable(stream)) {
             continue;
         }
-        AvPlayerStreamInfo info{};
-        info.duration = StreamDuration(*format, stream);
+        TrackInfo info{};
+        info.duration_ms = StreamDuration(*format, stream);
         const AVCodecParameters& codec = *stream.codecpar;
         if (codec.codec_type == AVMEDIA_TYPE_VIDEO) {
-            info.type = AvPlayerStreamType::Video;
-            info.details.video.aspect_ratio = f32(codec.width) / f32(codec.height);
+            info.kind = TrackKind::Video;
+            info.details.video.aspect = f32(codec.width) / f32(codec.height);
             info.details.video.width = Common::AlignUp<u32>(u32(codec.width), 16);
             info.details.video.height = Common::AlignUp<u32>(u32(codec.height), 16);
-            CopyLanguage(stream, info.details.video.language_code);
+            CopyLanguage(stream, info.details.video.language);
         } else {
-            info.type = AvPlayerStreamType::Audio;
-            info.details.audio.channel_count = u16(codec.ch_layout.nb_channels);
+            info.kind = TrackKind::Audio;
+            info.details.audio.channels = u16(codec.ch_layout.nb_channels);
             info.details.audio.sample_rate = u32(codec.sample_rate);
-            info.details.audio.size = 0;
-            CopyLanguage(stream, info.details.audio.language_code);
+            info.details.audio.byte_count = 0;
+            CopyLanguage(stream, info.details.audio.language);
         }
         streams.push_back({int(i), info});
     }
@@ -257,7 +257,7 @@ s32 Source::StreamCount() const {
     return s32(streams.size());
 }
 
-bool Source::StreamInfo(u32 index, AvPlayerStreamInfo& info) const {
+bool Source::StreamInfo(u32 index, TrackInfo& info) const {
     if (index >= streams.size()) {
         return false;
     }
@@ -270,7 +270,7 @@ bool Source::EnableStream(u32 index) {
         return false;
     }
     const StreamEntry& entry = streams[index];
-    (entry.info.type == AvPlayerStreamType::Video ? video : audio).ffmpeg_index =
+    (entry.info.kind == TrackKind::Video ? video : audio).ffmpeg_index =
         entry.ffmpeg_index;
     return true;
 }
@@ -534,9 +534,9 @@ bool Source::ToFrame(Track& track, bool is_video, const AVFrame& decoded) {
     if (!buffer) {
         return true; // stopped meanwhile
     }
-    AvPlayerFrameInfoEx info{};
-    info.p_data = buffer->Data();
-    info.timestamp = TimestampMillis(decoded, track.ffmpeg_index);
+    FrameInfoEx info{};
+    info.data = buffer->Data();
+    info.time_ms = TimestampMillis(decoded, track.ffmpeg_index);
     if (is_video) {
         // NV12 as the decoders give it; anything else converted first.
         const AVFrame* nv12 = &decoded;
@@ -568,14 +568,14 @@ bool Source::ToFrame(Track& track, bool is_video, const AVFrame& decoded) {
         auto& details = info.details.video;
         details.width = Common::AlignUp<u32>(u32(decoded.width), 16);
         details.height = height;
-        details.aspect_ratio = f32(av_q2d(decoded.sample_aspect_ratio));
-        details.crop_left_offset = u32(decoded.crop_left);
-        details.crop_right_offset = u32(decoded.crop_right + (pitch - u32(decoded.width)));
-        details.crop_top_offset = u32(decoded.crop_top);
-        details.crop_bottom_offset = u32(decoded.crop_bottom + (height - u32(decoded.height)));
+        details.aspect = f32(av_q2d(decoded.sample_aspect_ratio));
+        details.crop_left = u32(decoded.crop_left);
+        details.crop_right = u32(decoded.crop_right + (pitch - u32(decoded.width)));
+        details.crop_top = u32(decoded.crop_top);
+        details.crop_bottom = u32(decoded.crop_bottom + (height - u32(decoded.height)));
         details.pitch = pitch;
-        details.luma_bit_depth = 8;
-        details.chroma_bit_depth = 8;
+        details.luma_bits = 8;
+        details.chroma_bits = 8;
     } else {
         // Interleaved 16-bit PCM.
         const AVFrame* pcm = &decoded;
@@ -602,9 +602,9 @@ bool Source::ToFrame(Track& track, bool is_video, const AVFrame& decoded) {
         const u64 size = std::min(bytes, buffer->Size());
         std::memcpy(buffer->Data(), pcm->data[0], size);
         auto& details = info.details.audio;
-        details.channel_count = u16(pcm->ch_layout.nb_channels);
+        details.channels = u16(pcm->ch_layout.nb_channels);
         details.sample_rate = u32(pcm->sample_rate);
-        details.size = u32(size);
+        details.byte_count = u32(size);
     }
     track.frames.Push(Frame{std::move(*buffer), info});
     return true;
@@ -641,16 +641,16 @@ u64 Source::CurrentTime() {
     return duration != 0 ? std::min(u64(elapsed), duration) : u64(elapsed);
 }
 
-bool Source::GetVideoData(AvPlayerFrameInfoEx& info) {
+bool Source::GetVideoData(FrameInfoEx& info) {
     if (!started || !IsActive() || paused) {
         return false;
     }
-    const auto next = video.frames.PeekWith([](const Frame& frame) { return frame.info.timestamp; });
+    const auto next = video.frames.PeekWith([](const Frame& frame) { return frame.info.time_ms; });
     if (!next) {
         return false;
     }
     // In sync, a frame waits for its time.
-    if (listener.SyncMode() == AvPlayerAvSyncMode::Default && *next > CurrentTime()) {
+    if (listener.SyncMode() == SyncPolicy::FollowClock && *next > CurrentTime()) {
         return false;
     }
     if (video.current) {
@@ -662,21 +662,21 @@ bool Source::GetVideoData(AvPlayerFrameInfoEx& info) {
     return true;
 }
 
-bool Source::GetVideoData(AvPlayerFrameInfo& info) {
-    AvPlayerFrameInfoEx ex{};
+bool Source::GetVideoData(FrameInfo& info) {
+    FrameInfoEx ex{};
     if (!GetVideoData(ex)) {
         return false;
     }
     info = {};
-    info.p_data = static_cast<u8*>(ex.p_data);
-    info.timestamp = ex.timestamp;
+    info.data = static_cast<u8*>(ex.data);
+    info.time_ms = ex.time_ms;
     info.details.video.width = ex.details.video.width;
     info.details.video.height = ex.details.video.height;
-    info.details.video.aspect_ratio = ex.details.video.aspect_ratio;
+    info.details.video.aspect = ex.details.video.aspect;
     return true;
 }
 
-bool Source::GetAudioData(AvPlayerFrameInfo& info) {
+bool Source::GetAudioData(FrameInfo& info) {
     if (!started || !IsActive() || paused) {
         return false;
     }
@@ -690,16 +690,16 @@ bool Source::GetAudioData(AvPlayerFrameInfo& info) {
     }
     {
         std::scoped_lock lock{clock_mutex};
-        last_audio_ms = frame->info.timestamp;
+        last_audio_ms = frame->info.time_ms;
         last_audio_time = Clock::now();
         paused_for = {};
     }
     info = {};
-    info.p_data = static_cast<u8*>(frame->info.p_data);
-    info.timestamp = frame->info.timestamp;
-    info.details.audio.channel_count = frame->info.details.audio.channel_count;
+    info.data = static_cast<u8*>(frame->info.data);
+    info.time_ms = frame->info.time_ms;
+    info.details.audio.channels = frame->info.details.audio.channels;
     info.details.audio.sample_rate = frame->info.details.audio.sample_rate;
-    info.details.audio.size = frame->info.details.audio.size;
+    info.details.audio.byte_count = frame->info.details.audio.byte_count;
     audio.current = std::move(frame);
     return true;
 }

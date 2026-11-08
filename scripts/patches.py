@@ -374,9 +374,22 @@ def eboot_segments(elf):
     phentsize,phnum=struct.unpack_from('<HH',elf,0x36)
     segments=[]
     for i in range(phnum):
-        kind,_,_,vaddr,_,_,memsz,_=struct.unpack_from('<IIQQQQQQ',elf,phoff+i*phentsize)
-        if kind==1: segments.append((vaddr,vaddr+memsz))
+        kind,flags,_,vaddr,_,_,memsz,_=struct.unpack_from('<IIQQQQQQ',elf,phoff+i*phentsize)
+        if kind==1: segments.append((vaddr,vaddr+memsz,flags))
     return segments
+
+
+def in_image(offset, size, segments):
+    """The loader maps one image from 0 to the last PT_LOAD end: a patch may also write the
+    zero-filled gap between segments, where shadPS4 mods put their code caves."""
+    end=max((segment[1] for segment in segments),default=0)
+    return 0<=offset and offset+size<=end
+
+
+def in_executable_segment(offset, size, segments):
+    # Plain (start,end) ranges from older callers count as executable.
+    return any(segment[0]<=offset and offset+size<=segment[1] and
+               (len(segment)<3 or segment[2]&1) for segment in segments)
 
 
 def encode(line):
@@ -403,7 +416,7 @@ def compile_patches(xml, names, app_version, segments):
         for line in found[name].iter('Line'):
             offset=int(line.get('Address'),0)-EBOOT_BASE
             data=encode(line)
-            if not any(start<=offset and offset+len(data)<=end for start,end in segments):
+            if not in_image(offset,len(data),segments):
                 raise ValueError(f'{name}: address {line.get("Address")} is outside the eboot')
             writes.append((offset,data))
     return writes
@@ -455,7 +468,7 @@ def compile_external(selected, segments):
             for line in meta.iter('Line'):
                 offset=int(line.get('Address') or '',0)-EBOOT_BASE
                 data=encode(line)
-                if not any(start<=offset and offset+len(data)<=end for start,end in segments):
+                if not in_image(offset,len(data),segments):
                     raise ValueError(f'address {line.get("Address")} is outside the eboot')
                 ours.append((offset,data))
         except ValueError as error:
@@ -463,6 +476,10 @@ def compile_external(selected, segments):
             continue
         writes+=ours
         print(f'Patches: external {key} ({len(ours)} writes)')
+        executable=sum(len(data) for offset,data in ours
+                       if not in_executable_segment(offset,len(data),segments))
+        if executable:
+            print(f'Patches: {key}: {executable} bytes in data segment pages made executable')
     return writes
 
 
@@ -503,8 +520,13 @@ def main():
         return
     if a.game_xml:
         segments=eboot_segments((a.out/'eboot.elf').read_bytes())
+        # Every patch of the version, but those with isEnabled="false" only when BB_GAME_PATCHES
+        # names them ("name;name"); BB_GAME_PATCHES_OFF leaves any out.
+        wanted={n.strip() for n in os.environ.get('BB_GAME_PATCHES','').split(';') if n.strip()}
+        unwanted={n.strip() for n in os.environ.get('BB_GAME_PATCHES_OFF','').split(';') if n.strip()}
         names=[m.get('Name') for m in ET.parse(a.game_xml).getroot().iter('Metadata')
-               if m.get('AppVer')==a.app_version]
+               if m.get('AppVer')==a.app_version and m.get('Name') not in unwanted and
+               (m.get('isEnabled','true').lower()!='false' or m.get('Name') in wanted)]
         writes=compile_patches(a.game_xml,names,a.app_version,segments) if names else []
         blob=struct.pack('<8sQQ',b'BBPATCH2',EBOOT_BASE,len(writes))
         for offset,data in writes: blob+=struct.pack('<QQ',offset,len(data))+data

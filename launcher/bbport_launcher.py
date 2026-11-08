@@ -13,13 +13,12 @@ text is the key).
 from bbport_launcher_common import *  # noqa: F401,F403
 from bbport_launcher_content import ContentPages
 from bbport_launcher_log import LogPage
-from bbport_launcher_online import OnlinePage
 from bbport_launcher_trophies import TrophiesPage
 from bbport_launcher_upscalers import UpscalerFiles
 
 
 # The window's pages and lists live in the bbport_launcher_*.py modules (mixins).
-class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFiles,
+class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles,
                      Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Bloodborne")
@@ -45,7 +44,6 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
                   schema_text(section.get("description", {})))
                  for section, page in zip(LINUX_SECTIONS, self.build_settings_page())]
         pages.append(("trophies", tr("Трофеи"), "starred-symbolic", self.build_trophies_page(), ""))
-        pages.append(("online", tr("Онлайн"), "network-workgroup-symbolic", self.build_online_page(), ""))
         pages.append(("log", tr("Журнал"), "utilities-terminal-symbolic", self.build_log_page(), ""))
         for name, title, icon, page, description in pages:
             if description and isinstance(page, Adw.PreferencesPage):
@@ -848,17 +846,6 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
         s["extra_env"] = self.extra_row.get_text().strip()
         s["trophy_key"] = self.trophy_key_row.get_text().strip()
         s["mods_enabled"] = self.mods_enabled_row.get_active()
-        s["online"] = self.online_row.get_active()
-        s["online_bbsc"] = self.bbsc_row.get_active()
-        s["online_community"] = self.community_row.get_text().strip()
-        s["online_server"] = self.server_row.get_text().strip()
-        s["online_webapi"] = self.webapi_row.get_text().strip()
-        s["online_npid"] = self.npid_row.get_text().strip()
-        s["online_password"] = self.password_row.get_text()
-        s["online_upnp"] = self.upnp_row.get_active()
-        s["online_pool"] = self.online_pool()
-        s["thd_server"] = self.thd_server_row.get_text().strip()
-        s["thd_online_id"], s["thd_token"] = self.thd_id, self.thd_token
         self.save_mod_profile()
         self.save_patch_profile()
         save_settings(s)
@@ -915,30 +902,9 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
         if self.process:
             self.stop_game()
             return
-        npid = self.npid_row.get_text().strip()
-        if online_module() and not self.online_row.get_active() and npid and hasattr(Adw, "AlertDialog"):
-            dialog = Adw.AlertDialog(heading="Bloodborne", body=tr(
-                "Учётная запись для игры онлайн указана, но «Играть онлайн» выключено"))
-            dialog.add_response("cancel", tr("Отмена"))
-            dialog.add_response("offline", tr("Играть офлайн"))
-            dialog.add_response("online", tr("Играть онлайн"))
-            dialog.set_response_appearance("online", Adw.ResponseAppearance.SUGGESTED)
-
-            def on_response(_dialog, response):
-                if response != "cancel":
-                    self.online_row.set_active(response == "online")
-                    self.start_game()
-            dialog.connect("response", on_response)
-            dialog.present(self)
-            return
         self.start_game()
 
     def start_game(self):
-        if self.online_row.get_active() and "@" in self.npid_row.get_text():
-            self.alert("Bloodborne", tr("Online ID — это имя учётной записи (NPID), "
-                                        "зарегистрированное на сервере, а не адрес email"))
-            self.select_section("online")
-            return
         self.store()
         self.log_view.get_buffer().set_text("")
         launcher = Gio.SubprocessLauncher.new(

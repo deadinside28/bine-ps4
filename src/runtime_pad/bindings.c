@@ -109,9 +109,16 @@ static float mouse_sensitivity=1.0f;
 /* key.<input>= / pad.<input>= lines of the settings file. */
 /* Motion emulation (apply_motion): -1 unknown yet, from bbport.ini pad_motion; BB_PAD_MOTION wins. */
 static int motion_enabled = -1;
+/* Real sensors: -1 auto (use them when the pad has them), 0 off, 1 on (bbport.ini pad_sensors;
+ * BB_PAD_SENSORS wins). */
+static int sensors_setting = -1;
+/* pad.touchpad_right= was set: the Deck's MISC2 shorthand must not override the player's choice
+ * (an empty value turns the right click off). */
+static int touchpad_right_set;
 static void load_bindings(void) {
     bind_defaults();
     mouse_look=1; mouse_invert_y=0; mouse_invert_x=0; mouse_sensitivity=1.0f; prompt_forced=-1;
+    touch_split_setting=TOUCH_SPLIT_AUTO; sensors_setting=-1; touchpad_right_set=0;
     const char *path=bb_env("BB_CONFIG");
     FILE *f=path ? fopen(path,"r") : NULL;
     if (!f) return;
@@ -123,6 +130,11 @@ static void load_bindings(void) {
             const char *value=eq+1;
             if (!strncmp(line,"mouse_look=",11)) mouse_look=atoi(value)!=0;
             else if (!strncmp(line,"pad_motion=",11) && motion_enabled<0) motion_enabled=atoi(value)!=0;
+            else if (!strncmp(line,"pad_sensors=",12))
+                sensors_setting=!strncmp(value,"auto",4) ? -1 : atoi(value)!=0;
+            else if (!strncmp(line,"pad_touch_split=",16))
+                touch_split_setting=!strncmp(value,"half",4) ? TOUCH_SPLIT_HALF :
+                                    !strncmp(value,"full",4) ? TOUCH_SPLIT_FULL : TOUCH_SPLIT_AUTO;
             else if (!strncmp(line,"button_prompts=",15)) {
                 prompt_forced=!strncmp(value,"playstation",11) ? 0 : !strncmp(value,"xbox",4) ? 1 :
                               !strncmp(value,"keyboard",8) ? 2 : -1;
@@ -141,6 +153,7 @@ static void load_bindings(void) {
         for (int i=0;i<IN_COUNT;++i) if (!strcmp(line+4,input_names[i])) input=i;
         if (input<0 || (pad && input>=IN_MOVE_UP)) { printf("Runtime: controls: unknown input %s\n",line); continue; }
         Binding *b=&bindings[input];
+        if (pad && input==IN_TOUCHPAD_RIGHT) touchpad_right_set=1;
         if (keyboard) b->key_count=0; else b->pad_count=0;
         for (char *name=strtok(eq+1,",\r\n"); name; name=strtok(NULL,",\r\n")) {
             while (*name==' ') ++name;

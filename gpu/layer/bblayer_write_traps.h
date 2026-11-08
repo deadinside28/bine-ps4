@@ -17,6 +17,8 @@ namespace BbLayer::WriteTraps {
 enum Reason : unsigned {
     Mirror = 1, ///< a VRAM copy of the page (the layer's memory module)
     Image = 2,  ///< an image made from the page (the texture cache)
+    /// The writer census's sampled page (BB_WRITER_CENSUS): read-only, lifted on its first fault.
+    WriterCensus = 8,
     /// Reads too: occlusion counters, until the game's first access after an event there
     /// (BB_OCCLUSION_READ_TRACE, diagnostics).
     QueryReads = 16,

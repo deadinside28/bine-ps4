@@ -56,7 +56,7 @@ constexpr auto Lib_Ssl2 = "Lib.Ssl2";
 constexpr auto NpHandler = "NpHandler";
 constexpr auto ShadNet = "ShadNet";
 
-// More of shadPS4 0.20's classes (the online module, gpu/bbnet20).
+// More of shadPS4 0.20's classes.
 constexpr auto Core_Devices = "Core.Devices";
 constexpr auto Core_Linker = "Core.Linker";
 constexpr auto IPC = "IPC";

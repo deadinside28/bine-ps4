@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <cpuid.h>
 #include "runtime.h"
+#include "runtime_mods.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
@@ -37,6 +38,11 @@
 
 typedef struct { uint64_t address, size, flags; } Segment;
 typedef struct { uint64_t target, kind, value, addend; } Reloc;
+/* Patch writes, kept for the final protection: a write outside the executable segments may be
+ * code caves in the image's gap between PT_LOADs or in a data segment, and it needs X. */
+typedef struct { uint64_t offset, length; } PatchWrite;
+static PatchWrite *patch_writes;
+static uint64_t patch_write_count;
 static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
@@ -99,7 +105,15 @@ static void print_environment(void) {
 /* The game's code was compiled for the PS4's CPU (AMD Jaguar) and runs as it is: AVX, BMI1
  * (andn/bextr/blsr/tzcnt), MOVBE, LZCNT and POPCNT, thousands of each in eboot.bin. A CPU without
  * them stops at the first one with SIGILL (exit code 132, issue #26), and lzcnt/tzcnt even run as
- * bsr/bsf there, with other results. Said before the game starts; BB_SKIP_CPU_CHECK=1 skips it. */
+ * bsr/bsf there, with other results. F16C is different: only games whose code contains
+ * VCVTPH2PS/VCVTPS2PH need it (Bloodborne and LEGO do not, inFAMOUS does), so it is checked
+ * against the loaded executable code below, not here. SSE4a is the other way round: AMD has it,
+ * Intel does not, and the port's SIGILL handler emulates EXTRQ/INSERTQ/MOVNTSD/MOVNTSS (inFAMOUS
+ * uses EXTRQ). Said before the game starts; BB_SKIP_CPU_CHECK=1 skips it. */
+static int cpu_has_f16c(void) {
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
+}
 static void check_cpu(void) {
     const char *skip = bb_env("BB_SKIP_CPU_CHECK");
     if (skip && !strcmp(skip, "1")) return;
@@ -118,6 +132,12 @@ static void check_cpu(void) {
         {(ext1_c & bit_LZCNT) != 0, "LZCNT"}, {(leaf1_c & bit_POPCNT) != 0, "POPCNT"},
         {(leaf1_c & bit_SSE4_2) != 0, "SSE4.2"},
     };
+    if (!(ext1_c & bit_SSE4a))
+        fprintf(stderr, "CPU: this CPU lacks SSE4a; its EXTRQ/INSERTQ/MOVNTSD/MOVNTSS instructions "
+                        "are emulated by the port.\n");
+    if (!(leaf1_c & bit_F16C))
+        fprintf(stderr, "CPU: this CPU lacks F16C; the port checks the game's executable code for "
+                        "VCVTPH2PS/VCVTPS2PH and emulates them only when present.\n");
     char missing[64] = "";
     for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         if (features[i].present) continue;
@@ -126,7 +146,7 @@ static void check_cpu(void) {
     }
     if (!missing[0]) return;
     fprintf(stderr,
-            "ERROR: this CPU lacks %s. Bloodborne's code was compiled for the PS4's CPU and uses "
+            "ERROR: this CPU lacks %s. The game's code was compiled for the PS4's CPU and uses "
             "these instructions directly: it needs an Intel Haswell (4th generation Core, 2013) or "
             "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
     exit(1);
@@ -244,6 +264,8 @@ void bb_fault_wait(const char *what) {
 #endif
 }
 static void fault(int sig, siginfo_t *info, void *context) {
+    /* SSE4a on a CPU without it: the instruction is emulated and RIP moved past it. */
+    if (sig == SIGILL && bbgpu_handle_illegal_instruction(context)) return;
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
@@ -431,6 +453,18 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     usleep(100000);
     _exit(128 + sig);
 }
+/* BB_FORCE_SSE4A_EMU=1 or BB_FORCE_F16C_EMU=1: how often the emulated sites run, every 5 s. */
+static void *emulation_stats_thread(void *unused) {
+    (void)unused;
+    const int sse4a = bb_env_on("BB_FORCE_SSE4A_EMU");
+    const int f16c = bb_env_on("BB_FORCE_F16C_EMU");
+    for (;;) {
+        sleep(5);
+        if (sse4a) bbgpu_sse4a_report();
+        if (f16c) bbgpu_f16c_report();
+    }
+    return NULL;
+}
 #endif
 /* param.sfo lookup: string or integer value of key, 0 when absent. */
 static int sfo_value(const char *path, const char *key, char *text, size_t text_size, uint32_t *number) {
@@ -461,19 +495,50 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
             address - segments[i].address <= segments[i].size - bytes) return 1;
     return 0;
 }
+/* Would the image's final segment protection leave this page executable, and is the page wholly
+ * inside an executable segment's file image? A page shared by an RX segment and the gap after it
+ * also needs W for a cave's data, so only a page entirely inside an RX segment counts. The last
+ * segment covering a page wins, as it does in the final protection loop. */
+static int page_executable(const Segment *segments, uint64_t count, uint64_t page) {
+    int executable=0;
+    for (uint64_t i=0;i<count;++i) {
+        if (page < segments[i].address) continue;
+        const size_t span=round_page((size_t)segments[i].size);
+        if (span < page_size || page - segments[i].address > span - page_size) continue;
+        executable=(segments[i].flags & 1) && segments[i].size >= page_size &&
+                   page - segments[i].address <= segments[i].size - page_size;
+    }
+    return executable;
+}
+/* Pages a patch wrote outside the executable segments (caves in the image's gap between PT_LOADs
+ * or in a data segment) become RWX: shadPS4 patches run code there, and the cave also stores data. */
+static void patch_make_pages_executable(const Segment *segments, uint64_t ns) {
+    uint64_t bytes=0;
+    for (uint64_t i=0;i<patch_write_count;++i) {
+        const uint64_t end=patch_writes[i].offset+patch_writes[i].length;
+        int made=0;
+        for (uint64_t page=patch_writes[i].offset & ~(uint64_t)(page_size-1); page<end; page+=page_size)
+            if (!page_executable(segments,ns,page)) { protect(image+page,page_size,7); made=1; }
+        if (made) bytes+=patch_writes[i].length;
+    }
+    if (bytes) printf("Patches: %" PRIu64 " bytes in data segment pages made executable\n",bytes);
+}
 /* BBPATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
-static void apply_patches(const char *path, Segment *segments, uint64_t ns, const Reloc *relocs, uint64_t nr) {
+static void apply_patches(const char *path, Segment *segments, uint64_t ns, const Reloc *relocs,
+                          uint64_t nr, uint64_t image_size) {
     FILE *f=fopen(path,"rb");
     char magic[8];
     if (!f || fread(magic,1,8,f)!=8 || memcmp(magic,"BBPATCH2",8)) fail("invalid patch file");
     uint64_t base=read64(f), count=read64(f), bytes=0, rebased=0;
     unsigned char data[4096];
+    patch_writes=calloc(count ? count : 1,sizeof(*patch_writes));
+    if (!patch_writes) fail("allocation failed");
     for (uint64_t i=0;i<count;++i) {
         uint64_t offset=read64(f), length=read64(f);
-        if (!length || length>sizeof(data) || !mapped(segments,ns,offset,length) || fread(data,1,length,f)!=length)
-            fail("bad patch entry");
+        if (!length || length>sizeof(data) || offset>image_size || length>image_size-offset ||
+            fread(data,1,length,f)!=length) fail("bad patch entry");
         uint64_t slots[sizeof(data)/8]; size_t nslots=0;
         for (uint64_t r=0;r<nr;++r) {
             if (!(relocs[r].target<offset+length && offset<relocs[r].target+8)) continue;
@@ -498,6 +563,9 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
         }
         rebased+=nslots;
         bytes+=length;
+        patch_writes[patch_write_count].offset=offset;
+        patch_writes[patch_write_count].length=length;
+        ++patch_write_count;
     }
     if (fgetc(f)!=EOF) fail("trailing data in patch file");
     fclose(f);
@@ -541,9 +609,15 @@ int main(int argc, char **argv) {
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
+    /* Also after the game's own arguments: the packaged launcher's --game passes them through. */
+    for (int i = 1; i < argc; ++i)
+        if (!strcmp(argv[i], "--pad-test"))
+            return runtime_pad_test(i + 1 < argc ? atoi(argv[i + 1]) : 10);
     /* Shader recipes (gpu/render/shader_rebuild.h): no game here, the guest's addresses stay free. */
     if (argc == 5 && !strcmp(argv[1], "--export-shader-recipes"))
         return bbgpu_export_shader_recipes(argv[2], argv[3], argv[4]);
+    if (argc == 5 && !strcmp(argv[1], "--filter-shader-recipes"))
+        return bbgpu_filter_shader_recipes(argv[2], argv[3], argv[4]);
     if (argc == 7 && !strcmp(argv[1], "--import-shaders"))
         return bbgpu_import_shader_recipes(argv[2], argv[3], argv[4], strtoull(argv[5], NULL, 16),
                                            strtoull(argv[6], NULL, 16));
@@ -560,6 +634,24 @@ int main(int argc, char **argv) {
         return bbgpu_meta_reconstruct_test(argv[2], argv[3], argv[4]);
     if (argc == 3 && !strcmp(argv[1], "--spec-census"))
         return bbgpu_spec_census(argv[2]);
+    if ((argc == 3 || (argc == 5 && !strcmp(argv[3], "--out"))) &&
+        !strcmp(argv[1], "--scan-shaders"))
+        return bbgpu_scan_shaders(argv[2], argc == 5 ? argv[4] : NULL);
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--precompile")) {
+        char cache[4096], serial[16] = "UNKNOWN", sfo[4096];
+        const char *user = getenv("BB_GPU_USER_DIR");
+        if (argc == 4) {
+            snprintf(cache, sizeof(cache), "%s", argv[3]);
+        } else {
+            snprintf(sfo, sizeof(sfo), "%s/sce_sys/param.sfo", argv[2]);
+            sfo_value(sfo, "TITLE_ID", serial, sizeof(serial), NULL);
+            snprintf(cache, sizeof(cache), "%s/cache/%s", user && *user ? user : "user", serial);
+        }
+        const char *pack = getenv("BB_SHADER_RECIPES");
+        return bbgpu_precompile(cache, pack && *pack ? pack : NULL, argv[2]);
+    }
+    if (argc == 4 && !strcmp(argv[1], "--shader-stats"))
+        return bbgpu_shader_stats(argv[2], argv[3]);
 #endif
     print_environment();
     check_cpu();
@@ -581,7 +673,7 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
+        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only | --pad-test [seconds]\n", argv[0]);
         return 1;
     }
     if (content_profile) {
@@ -603,12 +695,10 @@ int main(int argc, char **argv) {
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
-        char serial[16]="", title[128]="", version[16]="";
+        char serial[16]="";
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
-        sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
-        sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
-        runtime_net_configure(app0,serial,title,version);
         trophy_store_configure(serial);
+        runtime_mods_configure(user_dir ? user_dir : "user",serial);
     }
     bbgpu_register_kernel();
     page_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -783,9 +873,72 @@ int main(int argc, char **argv) {
         printf("Unresolved imports: %" PRIu64 "\n", unresolved_count);
         free(listed);
     }
-    runtime_net_image_mapped(image, size); /* online modules that read the original code */
-    if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
-    if (!cpu_only) bbgpu_patch_image(image, size);
+    if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr, size);
+    if (!cpu_only) {
+        /* The executable ranges and SDK version go to the libGnm signature matcher: it finds the
+         * game's statically linked libGnm by bytes instead of a build's fixed offsets. */
+        BbGpuImageRange *code_ranges = malloc(ns * sizeof(*code_ranges));
+        uint64_t range_count = 0, image_sdk = 0;
+        if (procparam) memcpy(&image_sdk, image+procparam+16, 8);
+        bbgpu_gnm_imports(&names[0][0], 128, import_count);
+        if (code_ranges) {
+            for (uint64_t i = 0; i < ns; ++i) {
+                if (!(segments[i].flags & 1)) continue;
+                code_ranges[range_count].address = segments[i].address;
+                code_ranges[range_count].size = segments[i].size;
+                ++range_count;
+            }
+            bbgpu_patch_image_ranges(image, size, code_ranges, range_count, (uint32_t)image_sdk);
+            free(code_ranges);
+        } else {
+            bbgpu_patch_image(image, size);
+        }
+        /* CPU without SSE4a (or BB_FORCE_SSE4A_EMU=1 on AMD): SSE4a sites become trampolines. */
+        for (uint64_t i = 0; i < ns; ++i)
+            if (segments[i].flags & 1) bbgpu_patch_sse4a(image + segments[i].address, segments[i].size);
+    }
+    /* F16C is fatal only for a game whose executable code actually uses it. This is CPU-only
+     * emulation, so it also runs with --cpu-only (no GPU). On a CPU without F16C (or with
+     * BB_FORCE_F16C_EMU=1 on AMD) the sites become trampolines; a site that cannot be copied
+     * stays native and is fatal below unless the CPU check was skipped. */
+    if (!cpu_has_f16c() || bb_env_on("BB_FORCE_F16C_EMU")) {
+        uint64_t f16c_sites = 0, f16c_installed = 0, f16c_unhookable = 0;
+        for (uint64_t i = 0; i < ns; ++i) {
+            if (!(segments[i].flags & 1)) continue;
+            uint64_t installed = 0, unhookable = 0;
+            f16c_sites += bbgpu_patch_f16c(image + segments[i].address, segments[i].size,
+                                           &installed, &unhookable);
+            f16c_installed += installed;
+            f16c_unhookable += unhookable;
+        }
+        if (!cpu_has_f16c()) {
+            if (!f16c_sites) {
+                fprintf(stderr, "CPU: the game's executable code has no F16C instructions; "
+                                "the lack of F16C does not matter here.\n");
+            } else if (!f16c_unhookable) {
+                fprintf(stderr, "CPU: the game uses F16C (%" PRIu64 " sites); they are emulated "
+                                "by trampolines.\n", f16c_installed);
+            } else {
+                const char *skip = bb_env("BB_SKIP_CPU_CHECK");
+                if (skip && !strcmp(skip, "1")) {
+                    fprintf(stderr, "WARNING: %" PRIu64 " of %" PRIu64 " F16C sites stay native "
+                                    "and will fault (BB_SKIP_CPU_CHECK=1).\n",
+                            f16c_unhookable, f16c_sites);
+                } else {
+                    fprintf(stderr,
+                            "ERROR: this CPU lacks F16C and %" PRIu64 " of %" PRIu64 " "
+                            "VCVTPH2PS/VCVTPS2PH sites in the game's code cannot be hooked. "
+                            "BB_SKIP_CPU_CHECK=1 starts anyway (those sites will fault).\n",
+                            f16c_unhookable, f16c_sites);
+                    exit(1);
+                }
+            }
+        } else if (f16c_sites) {
+            fprintf(stderr, "F16C: forced emulation on this CPU: %" PRIu64 " sites, %" PRIu64
+                            " hooked, %" PRIu64 " native.\n",
+                    f16c_sites, f16c_installed, f16c_unhookable);
+        }
+    }
 #ifdef _WIN32
     patch_guest_tls(segments, ns);
 #endif
@@ -797,9 +950,10 @@ int main(int argc, char **argv) {
         if ((segments[i].flags & 1) && entry >= segments[i].address && entry - segments[i].address < segments[i].size)
             executable_entry = 1;
     }
+    patch_make_pages_executable(segments, ns);
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
-    runtime_net_image_ready((uintptr_t)image, size); /* online game modules (BBSC) hook it now */
+    runtime_orbis_fpu(); /* the PS4's state from the module initializers and the game's main on */
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
             int init_executable=0;
@@ -822,9 +976,8 @@ int main(int argc, char **argv) {
             if (result) fail("module initializer failed");
         }
     }
-    runtime_net_start(); /* online sessions start with the game */
     if (bb_env("BB_LOW_INFO_TEST")) {
-        /* What the online module's memory queries get for the game's statics (#282): the local
+        /* What host modules' memory queries get for the game's statics (#282): the local
          * player's and the global state's pointers, code, and the end of the image. */
         const uint64_t offsets[]={0x553E878,0x5556678,0x553B130,0x5540300,0x1000,0x2000000};
         for (size_t i=0;i<sizeof(offsets)/sizeof(*offsets);++i) {
@@ -834,6 +987,12 @@ int main(int argc, char **argv) {
                    ok ? "mapped" : "NOT mapped",prot,ok ? end-(uintptr_t)image : 0);
         }
     }
+#ifndef _WIN32
+    if (bb_env_on("BB_FORCE_SSE4A_EMU") || bb_env_on("BB_FORCE_F16C_EMU")) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, emulation_stats_thread, NULL) == 0) pthread_detach(thread);
+    }
+#endif
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};

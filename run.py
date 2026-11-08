@@ -26,6 +26,7 @@ PORT_DIR = Path(getattr(sys, '_MEIPASS', '')) if getattr(sys, 'frozen', False) e
 PACKAGE_DIR = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else PORT_DIR
 SCRIPTS = PACKAGE_DIR / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
+import build_identity  # noqa: E402  (the build line; scripts/ is on the path just above)
 
 
 def script(name, *args):
@@ -72,108 +73,7 @@ def setdefault(env, name, value):
         env[name] = value
 
 
-def online(env, user, bindir):
-    """Online play (BB_ONLINE=1, the launcher's Online section), as run.sh sets it up: the online
-    module online/bbnet20.dll (BB_NET_MODULE overrides it) and the addresses of the pool: Seamless
-    Hunt (the shadNet server and its WebAPI, the game server in host_overrides.json) or The
-    Hunter's Dream (BB_NET_BACKEND=thd: the account from the launcher's Discord sign-in, its
-    overrides). BBSC's local game server fallback is Linux-only for now."""
-    if env.get('BB_ONLINE') != '1':
-        return
-    module = Path(env.get('BB_NET_MODULE') or PACKAGE_DIR / 'online' / 'bbnet20.dll')
-    if not module.is_file():
-        log(f'Online: no {module}: offline play')
-        env.pop('BB_ONLINE', None)
-        return
-    env['BB_NET_MODULE'] = str(module)
-    if env.get('BB_NET_BACKEND') == 'thd':
-        env.pop('BB_BBSC', None)
-        if not env.get('BB_THD_TOKEN') or not env.get('BB_THD_ONLINE_ID'):
-            raise RuntimeError("The Hunter's Dream: not signed in (launcher: Online -> Sign in with Discord)")
-        os.environ.update(env)
-        lines = script('online.py', 'thd-overrides', '--user', user).strip().splitlines()
-        if len(lines) < 2:
-            raise RuntimeError("The Hunter's Dream: no host overrides")
-        env['SHADPS4_HTTP_HOST_OVERRIDES_JSON'] = lines[-2].strip()
-        base = lines[-1].strip()
-        setdefault(env, 'BB_THD_SERVER', base + ':18671')
-        setdefault(env, 'BB_THD_AUTH', base)
-        for name in ('BB_SHADNET_SERVER', 'BB_SHADNET_WEBAPI', 'BB_SHADNET_NPID', 'BB_SHADNET_PASSWORD',
-                     'BB_SHADNET_TOKEN'):
-            env.pop(name, None)
-            os.environ.pop(name, None)
-        log(f"Online: {module.name}, The Hunter's Dream {env['BB_THD_SERVER']} as {env['BB_THD_ONLINE_ID']}")
-        return
-    setdefault(env, 'BB_SHADNET_SERVER', 'play.seamlesshunt.com:31313')
-    setdefault(env, 'BB_SHADNET_WEBAPI', 'http://' + env['BB_SHADNET_SERVER'].rsplit(':', 1)[0] + ':31315')
-    os.environ.update(env)
-    if env.get('BB_BBSC') == '1':
-        bbsc_local_server(env, user)
-    try:
-        path = script('online.py', 'overrides', '--user', user).strip().splitlines()
-    except RuntimeError as error:
-        log(f'Online: no host overrides ({error})')
-        path = []
-    if path:
-        env['SHADPS4_HTTP_HOST_OVERRIDES_JSON'] = path[-1].strip()
-    log(f'Online: {module.name}, shadNet {env["BB_SHADNET_SERVER"]}, WebAPI {env["BB_SHADNET_WEBAPI"]}'
-        + (', BBSC' if env.get('BB_BBSC') == '1' else ''))
-
-
-_bbsc_server = None
 _mod_games = []
-
-
-def bbsc_local_server(env, user):
-    """BBSC: its game server on this PC when the server's own does not answer (online.py
-    bbsc-local; run.sh does the same): scripts/bbsc_gameserver run by this interpreter (the frozen
-    bbport-run.exe --run-script, or Python), for as long as the game runs."""
-    global _bbsc_server
-    server_script = SCRIPTS / 'bbsc_gameserver' / 'bbsc_gameserver.py'
-    if not server_script.is_file():
-        return
-    try:
-        shadnet = script('online.py', 'bbsc-local').strip()
-    except RuntimeError:
-        shadnet = ''
-    if not shadnet:
-        return
-    import socket
-    try:
-        socket.create_connection(('127.0.0.1', 20443), timeout=1).close()
-        log('Co-op: a game server answers on 127.0.0.1:20443 already: used')
-    except OSError:
-        folder = Path(user) / 'bbsc'
-        (folder / 'logs').mkdir(parents=True, exist_ok=True)
-        if getattr(sys, 'frozen', False):
-            command = [sys.executable, '--run-script', str(server_script)]
-        else:
-            command = [sys.executable, str(server_script)]
-        command += ['--shadnet', shadnet, '--host', '127.0.0.1', '--port', '20443', '--relay-port', '0',
-                    '--no-bbhost', '--no-playlog', '--data', str(folder / 'online-data.json'),
-                    '--log-dir', str(folder / 'logs')]
-        console = open(folder / 'logs' / 'gameserver-console.log', 'w', encoding='utf-8', errors='replace')
-        try:
-            _bbsc_server = subprocess.Popen(command, stdout=console, stderr=subprocess.STDOUT,
-                                            cwd=str(server_script.parent), creationflags=NO_WINDOW)
-        except OSError as error:
-            log(f'Co-op: the local BBSC game server did not start ({error})')
-            return
-        finally:
-            console.close()
-        log(f'Co-op: BBSC game server on 127.0.0.1:20443 (summons -> {shadnet}:31315)')
-    env['BB_COMMUNITY_SERVER'] = 'http://127.0.0.1'
-    os.environ['BB_COMMUNITY_SERVER'] = env['BB_COMMUNITY_SERVER']
-
-
-def stop_bbsc_local_server():
-    global _bbsc_server
-    if _bbsc_server is not None:
-        with contextlib.suppress(OSError):
-            _bbsc_server.terminate()
-        with contextlib.suppress(Exception):
-            _bbsc_server.wait(timeout=5)
-        _bbsc_server = None
 
 
 def large_scene_memory(env, scene):
@@ -229,9 +129,10 @@ def run(extra_args=(), env=None, on_line=None):
             setdefault(env, 'BB_FSR4_DIR', str(PACKAGE_DIR / 'fsr4_shaders'))
         if (data / 'fsr4_411').is_dir():
             setdefault(env, 'BB_FSR411_DIR', str(data / 'fsr4_411'))
+    # The build's identity (scripts/build_identity.py, issue #307): the version, the commit and
+    # whether this is an official signed build or a fork/self-built one, first in the log.
+    log(build_identity.resolve_line(PACKAGE_DIR))
     log(f'Log: {logs / f"{stamp}.log"}')
-    if (PACKAGE_DIR / 'VERSION').is_file():  # issue #307
-        log(f"bbport {(PACKAGE_DIR / 'VERSION').read_text().strip()}")
     if test_keys:
         log(f'Test settings ({test_env.name}): ' + ' '.join(f'{key}={env[key]}' for key in test_keys))
     try:
@@ -240,11 +141,14 @@ def run(extra_args=(), env=None, on_line=None):
             log(f'No eboot.bin in {game} (choose the game folder in the launcher).')
             return 1
         original_game = game  # the game's own files (shader recipes read program code there)
+        env.setdefault('BB_MODS_DIR', str(data / 'mods'))  # the runtime reads the same folder
         os.environ.update(env)  # the scripts read BB_* from the environment
         game = Path(script('mods.py', game, '--out', out, '--mods-dir', env.get('BB_MODS_DIR', data / 'mods'),
                            '--config', env.get('BB_MODS_CONFIG', data / 'mods.json'),
                            '--enabled', env.get('BB_MODS_ENABLED', '1'),
                            '--saves', user / 'savedata', '--state', data / 'mods.last').strip().splitlines()[-1])
+        # Manifest mods are applied by the game's runtime; the loose ones are in this overlay.
+        env['BB_MODS_LEGACY_MERGED'] = '1'
         if game != original_game and game.name.startswith('mod-game-'):
             _mod_games.append(game)  # the game with the mods' files linked in: removed at the end
         script('prepare.py', game, '--out', out)
@@ -344,7 +248,6 @@ def run(extra_args=(), env=None, on_line=None):
         if 'BB_IMAGE_SHAPES' not in env and (PACKAGE_DIR / 'image_shapes.txt').is_file():
             env['BB_IMAGE_SHAPES'] = str(PACKAGE_DIR / 'image_shapes.txt')
         setdefault(env, 'BB_SHADER_GAME_DIR', str(original_game))
-        online(env, user, bindir)
         probe = Path(env.get('BB_PROBE') or bindir / 'bb-probe.exe')
         args = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),
                 '--patches', str(out / 'patches.bin'), '--app0', str(game), '--user', str(user),
@@ -364,7 +267,6 @@ def run(extra_args=(), env=None, on_line=None):
         log(f'STOP: {error}')
         return 1
     finally:
-        stop_bbsc_local_server()
         # As run.sh: the linked game folder goes (links and junctions only, never what they point to).
         while _mod_games:
             shutil.rmtree(_mod_games.pop(), ignore_errors=True)

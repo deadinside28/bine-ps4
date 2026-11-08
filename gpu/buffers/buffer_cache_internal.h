@@ -53,6 +53,20 @@ struct GpuWriteTicks {
         if (size == 0 || (address + size - 1) >> AddressBits) {
             return;
         }
+        // A buffer bound by several stages of one draw is noted once: the pages already carry
+        // this tick. Only the same thread's immediately previous note to this table is
+        // remembered (PreciseWriteTicks has a page table of its own); any other note in between
+        // makes the next one walk the pages again.
+        static thread_local const GpuWriteTicks* last_table = nullptr;
+        static thread_local u64 last_address = ~u64{0}, last_size = 0, last_tick = 0;
+        if (last_table == this && address == last_address && size == last_size &&
+            tick == last_tick) {
+            return;
+        }
+        last_table = this;
+        last_address = address;
+        last_size = size;
+        last_tick = tick;
         auto& table = size <= FineLimit ? fine : coarse;
         for (u64 page = address >> table.shift; page <= (address + size - 1) >> table.shift;
              ++page) {

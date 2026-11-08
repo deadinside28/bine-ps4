@@ -5,7 +5,8 @@
 // saves every general register, the flags, MXCSR and the YMM registers into a snapshot, calls a
 // host function with it, puts the (possibly changed) registers back, runs the replaced
 // instructions and jumps back. With a skip flag (function entries only) the hook may set it to
-// return from the game's function at once.
+// return from the game's function at once (skip_in_snapshot: the answer is per call, in the
+// snapshot; a skip_flag byte is shared by all threads).
 //
 // The interface is shadPS4's (core/cpu_patches.h of the shadp2p/BBSC forks), so game modules
 // written against it (BBSC's bloodborne_re.cpp) build unchanged.
@@ -13,7 +14,12 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
+
+namespace Xbyak {
+class CodeGenerator;
+}
 
 namespace Core {
 
@@ -37,6 +43,8 @@ struct alignas(16) GuestRegisterSnapshot {
     std::uint64_t rflags;
     std::uint32_t mxcsr;
     alignas(16) std::array<std::array<std::uint8_t, 32>, 16> ymm;
+    // Written by the hook (with skip_in_snapshot): set to return from the function at once.
+    std::uint8_t skip_original;
 };
 
 /// Called on the game's thread, on its stack (keep it small), with the System V ABI.
@@ -46,9 +54,20 @@ using GuestCodeHook = void(__attribute__((sysv_abi)) *)(std::uint64_t tag,
 /// Installs a hook at `address` over `expected_instructions` (checked byte for byte). False: the
 /// bytes differ (another build of the game, or a port patch there), the span is not whole
 /// position-independent instructions, it overlaps a hook, or no trampoline memory is in reach.
+/// `skip_bytes` whole instructions at the start of the span are not run by the trampoline: the
+/// hook emulates them (SSE4a). They must be part of `expected_instructions`.
 bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected_instructions,
                           std::uint64_t tag, GuestCodeHook hook,
-                          const std::uint8_t* skip_flag = nullptr);
+                          const std::uint8_t* skip_flag = nullptr, std::size_t skip_bytes = 0,
+                          bool skip_in_snapshot = false);
+
+/// The trampoline machinery the guest hooks share: the byte check, the whole-instruction check, a
+/// trampoline area in reach, the overlap check and the patch of the site. `emit` writes the
+/// trampoline up to the replaced instructions (which are appended after it, followed by the jump
+/// back); a label bound at its end is the start of the replaced instructions.
+using TrampolineEmitter = std::function<void(Xbyak::CodeGenerator&)>;
+bool InstallTrampoline(void* address, std::span<const std::uint8_t> expected_instructions,
+                       std::size_t skip_bytes, const TrampolineEmitter& emit);
 
 /// The protection the game's code goes back to after the port patches it: read and execute, or
 /// read, write and execute once a game module writes its own code (BBSC's byte patches, some

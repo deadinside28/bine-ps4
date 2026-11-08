@@ -59,6 +59,8 @@ static void sample_host(PadData *d) {
         memset((void *)key_latch,0,sizeof(key_latch)); /* taps latched before it counted */
     }
     mouse_wheel_step(d->timestamp,captured ? wheel_up : 0,captured ? wheel_down : 0);
+    const int sensors_mode=pad_sensors_setting();
+    int real_sensors=0;
     if (g) {
         int touch_right=0;
         for (int i=IN_CROSS;i<=IN_RIGHT;++i) {
@@ -68,6 +70,11 @@ static void sample_host(PadData *d) {
             if (i==IN_TOUCHPAD_RIGHT) touch_right=v>30;
             else if (v>30) d->buttons|=input_buttons[i];
         }
+        /* The Steam Deck's right trackpad click is MISC2 (SDL's mapping). A HORIPAD For Steam is
+         * SDL_GAMEPAD_TYPE_STEAM too and its MISC2 is an ordinary button, so this is for the Deck
+         * by name, and only while pad.touchpad_right= did not set the click itself. */
+        if (steam_deck_pad(g) && !touchpad_right_set &&
+            SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_MISC2)) touch_right=1;
         static const SDL_GamepadAxis stick_axes[4]={SDL_GAMEPAD_AXIS_LEFTX,SDL_GAMEPAD_AXIS_LEFTY,
                                                     SDL_GAMEPAD_AXIS_RIGHTX,SDL_GAMEPAD_AXIS_RIGHTY};
         int16_t raw[4];
@@ -77,14 +84,19 @@ static void sample_host(PadData *d) {
         uint8_t *axis_out[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
         for (int i=0;i<4;++i)
             *axis_out[i]=stick_axis(i,raw[i]); /* center 0 until the neutral is known */
-        if (SDL_GetNumGamepadTouchpads(g)>0) {
-            const int fingers=SDL_GetNumGamepadTouchpadFingers(g,0);
-            for (int finger=0;finger<fingers && d->touch_count<2;++finger) {
-                bool down=false;
-                float x=0, y=0;
-                if (SDL_GetGamepadTouchpadFinger(g,0,finger,&down,&x,&y,NULL) && down) {
-                    d->touches[d->touch_count++]=(PadTouch){.x=touch_axis(x,1919),
-                        .y=touch_axis(y,942),.id=(uint8_t)finger};
+        const int touchpads=SDL_GetNumGamepadTouchpads(g);
+        if (touchpads>0) {
+            const int split=touch_split_mode(touchpads);
+            for (int pad=0;pad<touchpads && d->touch_count<2;++pad) {
+                const int fingers=SDL_GetNumGamepadTouchpadFingers(g,pad);
+                for (int finger=0;finger<fingers && d->touch_count<2;++finger) {
+                    bool down=false;
+                    float x=0, y=0;
+                    if (SDL_GetGamepadTouchpadFinger(g,pad,finger,&down,&x,&y,NULL) && down) {
+                        uint16_t tx, ty;
+                        touch_split_point(pad,x,y,split,&tx,&ty);
+                        d->touches[d->touch_count++]=(PadTouch){.x=tx,.y=ty,.id=(uint8_t)finger};
+                    }
                 }
             }
         }
@@ -94,10 +106,16 @@ static void sample_host(PadData *d) {
             if (type==SDL_GAMEPAD_TYPE_PS4 || type==SDL_GAMEPAD_TYPE_PS5) evdev_touchpad(d,d->timestamp);
         }
 #endif
-        if (motion_on()) motion_from_pad(d,g,motion_dt);
+        if (sensors_mode!=PAD_SENSORS_OFF)
+            real_sensors=motion_from_sensors(d,g,motion_dt,d->timestamp);
+        if (!real_sensors && sensors_mode!=PAD_SENSORS_ON && motion_on())
+            motion_from_pad(d,g,motion_dt);
         // Back/Select on pads without a touch surface is a left-side click.
         if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
-        if (touch_right) touch_click(d,1);
+        if (touch_right) {
+            d->buttons|=BTN_TOUCHPAD;
+            if (!d->touch_count) touch_click(d,1); /* no second finger under a finger already down */
+        }
     }
     {
         /* BB_PAD_TRACE=1 (diagnostics): the gamepad's buttons and touches as read, on change. */
@@ -121,10 +139,13 @@ static void sample_host(PadData *d) {
     prompt_note(g,pad_active,keyboard_active);
     apply_keyboard(d,k); /* the bound mouse buttons too */
     video_skip(d,k);
-    if (motion_on()) {
+    if (!real_sensors && sensors_mode!=PAD_SENSORS_ON && motion_on()) {
         motion_from_desktop(d,k,&mouse_dx,&mouse_dy,captured);
         motion_report(d,motion_dt);
     }
+    /* scePadSetMotionSensorState(0) zeroes the sensor fields whatever path produced them; the
+     * emulation's View clicks and swipes are input, not motion, and stay. */
+    if (!atomic_load_explicit(&pad_sensor_enabled,memory_order_relaxed)) sensor_output_zeros(d);
     apply_mouse_look(d,mouse_dx,mouse_dy,d->timestamp,captured);
 }
 

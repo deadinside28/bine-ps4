@@ -14,8 +14,8 @@
 
 namespace BbKitRestore {
 
-/// Hooks the game's tick (the one BBSC uses, free without it). Nothing happens with BBSC on
-/// (BB_ONLINE=1 BB_BBSC=1), with BB_KIT_RESTORE=0, or when the game's bytes differ.
+/// Hooks the game's tick (the one BBSC uses, free without it). Nothing happens with
+/// BB_KIT_RESTORE=0 or when the game's bytes differ.
 void Install();
 
 } // namespace BbKitRestore

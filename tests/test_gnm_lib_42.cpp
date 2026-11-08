@@ -1,0 +1,328 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: unit test for 42/42 libGnm frame-path coverage (bbport_gnm_needed.inc), FastEntryArgs
+// decoding across SDK 2.00 and SDK 4.00 ABIs, BB_GNM_LIB_VERIFY self-checks, and PT_TLS budget.
+
+#include "gcn/formats.h"
+#include "gcn/regs_targets.h"
+#include "gcn/sharps.h"
+#include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_gnm_lib.h"
+#include "gnm_lib/bbport_gnm_objects.h"
+#include "gnm_lib/bbport_gnm_verify.h"
+#include "platform/gnm/gnm.h"
+#include "shim/fast_entry_hook.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__linux__)
+#include <link.h>
+#endif
+
+namespace {
+
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+void Check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        std::exit(1);
+    }
+}
+
+struct FakeDcb {
+    u64 begin = 0;
+    u64 end = 0;
+    u64 cmdptr = 0;
+    u64 callback = 0;
+    u64 userdata = 0;
+};
+
+#if defined(__linux__)
+struct TlsCheckState {
+    bool found_bbgpu = false;
+    std::size_t bbgpu_tls_bytes = 0;
+};
+
+int InspectPhdr(dl_phdr_info* info, std::size_t, void* data) {
+    auto* st = static_cast<TlsCheckState*>(data);
+    if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libbbgpu")) {
+        return 0;
+    }
+    st->found_bbgpu = true;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_TLS) {
+            st->bbgpu_tls_bytes = info->dlpi_phdr[i].p_memsz;
+        }
+    }
+    return 0;
+}
+#endif
+
+} // namespace
+
+int main() {
+    Check(BbGnmLib::NeededCount() == 42, "bbport_gnm_needed.inc has 42 entries");
+    Check(BbGnmLib::MaxImplementations() >= BbGnmLib::NeededCount(),
+          "kMaxImplementations >= kNeededCount");
+
+    BbGnmLib::EnsureRegistered();
+    Check(BbGnmLib::ImplementationCount() <= BbGnmLib::MaxImplementations(),
+          "no implementation table overflow");
+    Check(BbGnmLib::ImplementationCount() >= 42, "all 42 needed functions + extras registered");
+
+    for (std::size_t i = 0; i < BbGnmLib::NeededCount(); ++i) {
+        const char* name = BbGnmLib::NeededName(i);
+        Check(name != nullptr, "needed name non-null");
+        const BbGnmLib::Implementation* impl = BbGnmLib::FindImplementation(name);
+        if (!impl) {
+            std::fprintf(stderr, "Missing implementation for needed[%zu] = %s\n", i, name);
+        }
+        Check(impl != nullptr, "every bbport_gnm_needed.inc entry is registered");
+        Check(impl->observe != nullptr, "full observer present");
+        Check(impl->observe_fast != nullptr, "fast observer present");
+    }
+
+    BbGnmDcb::ResetForTest();
+    BbGnmVerify::ResetForTest(true);
+
+    // 1. Resource object initializers (Texture.*, Buffer.*).
+    const auto call_fast = [](const char* name, u64 rdi, u64 rsi = 0, u64 rdx = 0, u64 rcx = 0,
+                              u64 r8 = 0, u64 r9 = 0) {
+        const u32 tag = BbGnmLib::FindImplementationTag(name);
+        Check(tag != ~0u, name);
+        const BbGnmLib::Implementation* impl = BbGnmLib::GetImplementation(tag);
+        Check(impl != nullptr && impl->observe_fast != nullptr, name);
+        const Core::FastEntryArgs args{rdi, rsi, rdx, rcx, r8, r9};
+        impl->observe_fast(tag, &args);
+    };
+
+    alignas(16) Gcn::Image tex_obj{};
+    const u64 tex_addr = 0x123456000ull;
+    call_fast("Texture.initAs2d", reinterpret_cast<u64>(&tex_obj), 1280, 720);
+    call_fast("Texture.setMipLevels?", reinterpret_cast<u64>(&tex_obj), 0, 3);
+    call_fast("Texture.setBaseAddress?", reinterpret_cast<u64>(&tex_obj), tex_addr >> 8);
+    Check(BbGnmObjects::IsKnownAddressForTest(tex_addr), "Texture.setBaseAddress? published addr");
+    BbGnmObjects::CountTsharp(tex_addr, u32(Gcn::DataFormat::Format8_8_8_8), 1279, 719, 4);
+    Check(BbGnmVerify::GetStats().mismatches == 0, "Texture.initAs2d + CountTsharp match");
+    Check(BbGnmVerify::GetStats().tsharp_draws_checked == 1, "T# draw check recorded");
+
+    // 0x1088d90 Texture.init(resource)? (initFromRenderTarget): ensure pitch at +4 does not leak
+    // into base_address_256b and width/height at +0x18 are captured.
+    alignas(16) std::array<u32, 16> rt_src{};
+    const u64 rt_tex_addr = 0x180040000ull;
+    rt_src[0] = u32(rt_tex_addr >> 8);
+    rt_src[1] = 0x003f00efu; // non-zero pitch bits right after word 0
+    rt_src[6] = 1920u | (1080u << 16);
+    alignas(16) Gcn::Image rt_tex_obj{};
+    call_fast("Texture.init(resource)?", reinterpret_cast<u64>(&rt_tex_obj),
+              reinterpret_cast<u64>(rt_src.data()), 0);
+    Check(BbGnmObjects::IsKnownAddressForTest(rt_tex_addr),
+          "0x1088d90 published clean 32-bit base_256b << 8");
+    BbGnmObjects::CountTsharp(rt_tex_addr, u32(Gcn::DataFormat::Format16_16_16_16), 1919, 1079, 1);
+    Check(BbGnmVerify::GetStats().mismatches == 0, "0x1088d90 width/height match");
+
+    // Buffer.initAsConstantBuffer rounds non-16B sizes up to 16B (84 -> 96).
+    alignas(16) Gcn::Buffer cbuf_obj{};
+    const u64 cbuf_addr = 0x190001000ull;
+    call_fast("Buffer.initAsConstantBuffer", reinterpret_cast<u64>(&cbuf_obj), cbuf_addr, 84);
+    Check(BbGnmObjects::IsKnownAddressForTest(cbuf_addr), "constant buffer in recent cache");
+    BbGnmObjects::CountVsharp(cbuf_addr, u32(Gcn::DataFormat::Format32_32_32_32), 16, 6);
+    Check(BbGnmVerify::GetStats().mismatches == 0, "aligned constant buffer V# size match");
+    Check(BbGnmVerify::GetStats().vsharp_draws_checked == 1, "V# draw check recorded");
+
+    alignas(16) Gcn::Buffer vbuf_obj{};
+    call_fast("Buffer.init?", reinterpret_cast<u64>(&vbuf_obj), 0x190002000ull, 4, 64);
+    call_fast("Buffer.setStride", reinterpret_cast<u64>(&vbuf_obj), 32);
+    call_fast("Buffer.setBaseAddress", reinterpret_cast<u64>(&vbuf_obj), 0x190003000ull);
+    Check(BbGnmObjects::IsKnownAddressForTest(0x190003000ull), "Buffer.setBaseAddress published");
+
+    // 2. DCB observers: SDK 2.00 (4-arg user-data sharps) & SDK 4.00 (3-arg user-data sharps).
+    alignas(64) std::array<u32, 1024> cmd_words{};
+    FakeDcb dcb{};
+    dcb.begin = reinterpret_cast<u64>(cmd_words.data());
+    dcb.end = reinterpret_cast<u64>(cmd_words.data() + cmd_words.size());
+    dcb.cmdptr = dcb.begin;
+    const u64 dcb_ptr = reinterpret_cast<u64>(&dcb);
+
+    // SDK 2.00 setTsharpInUserData (rcx = &tsharp).
+    Gcn::Image tsharp = Gcn::Image::Null(false);
+    tsharp.base_address = 0x1a0005000ull >> 8;
+    tsharp.width = 511;
+    tsharp.height = 255;
+    u32 tsharp_words[8]{};
+    std::memcpy(tsharp_words, &tsharp, sizeof(tsharp_words));
+    const u64 tsharp_pkt = dcb.cmdptr + 8;
+    call_fast("dcb.setTsharpInUserData", dcb_ptr, 0, 4, reinterpret_cast<u64>(&tsharp));
+    std::memcpy(reinterpret_cast<void*>(tsharp_pkt + 8), tsharp_words, sizeof(tsharp_words));
+    BbGnmVerify::OnRegisterPacket(0x2C04, tsharp_words, 8, tsharp_pkt);
+    Check(BbGnmVerify::GetStats().tsharp_packets_checked == 1, "SDK 2.00 PM4 T# verified");
+    Check(BbGnmVerify::GetStats().mismatches == 0, "SDK 2.00 PM4 T# zero mismatches");
+
+    // SDK 4.00 setTsharpInUserData (3-arg: rdx = &tsharp, rcx = caller garbage).
+    dcb.cmdptr += 64;
+    const u32 tsharp_tag = BbGnmLib::FindImplementationTag("dcb.setTsharpInUserData");
+    BbGnmLib::SetMatchedSdkForTest(tsharp_tag, 0x04008061u);
+    Gcn::Image tsharp4 = Gcn::Image::Null(false);
+    tsharp4.base_address = 0x1a0009000ull >> 8;
+    tsharp4.width = 1023;
+    tsharp4.height = 1023;
+    u32 tsharp4_words[8]{};
+    std::memcpy(tsharp4_words, &tsharp4, sizeof(tsharp4_words));
+    const u64 tsharp4_pkt = dcb.cmdptr + 8;
+    call_fast("dcb.setTsharpInUserData", dcb_ptr, 4, reinterpret_cast<u64>(&tsharp4),
+              0xdeadbeefcafebabeull);
+    std::memcpy(reinterpret_cast<void*>(tsharp4_pkt + 8), tsharp4_words, sizeof(tsharp4_words));
+    BbGnmVerify::OnRegisterPacket(0x244, tsharp4_words, 8, tsharp4_pkt);
+    BbGnmLib::SetMatchedSdkForTest(tsharp_tag, 0);
+    Check(BbGnmVerify::GetStats().tsharp_packets_checked == 2, "SDK 4.00 PM4 T# verified");
+    Check(BbGnmVerify::GetStats().mismatches == 0, "SDK 4.00 PM4 T# zero mismatches");
+
+    // SDK 2.00 & SDK 4.00 setVsharpInUserData.
+    dcb.cmdptr += 64;
+    Gcn::Buffer vsharp{};
+    vsharp.base_address = 0x1b0004000ull;
+    vsharp.stride = 16;
+    vsharp.num_records = 8;
+    u32 vsharp_words[4]{};
+    std::memcpy(vsharp_words, &vsharp, sizeof(vsharp_words));
+    const u64 vsharp_pkt = dcb.cmdptr + 8;
+    call_fast("dcb.setVsharpInUserData", dcb_ptr, 0, 8, reinterpret_cast<u64>(&vsharp));
+    std::memcpy(reinterpret_cast<void*>(vsharp_pkt + 8), vsharp_words, sizeof(vsharp_words));
+    BbGnmVerify::OnRegisterPacket(0x2C08, vsharp_words, 4, vsharp_pkt);
+    Check(BbGnmVerify::GetStats().vsharp_packets_checked == 1, "SDK 2.00 PM4 V# verified");
+
+    dcb.cmdptr += 64;
+    const u32 vsharp_tag = BbGnmLib::FindImplementationTag("dcb.setVsharpInUserData");
+    BbGnmLib::SetMatchedSdkForTest(vsharp_tag, 0x04008061u);
+    const u64 vsharp4_pkt = dcb.cmdptr + 8;
+    call_fast("dcb.setVsharpInUserData", dcb_ptr, 8, reinterpret_cast<u64>(&vsharp),
+              0xbadc0ffee0ddf00dull);
+    std::memcpy(reinterpret_cast<void*>(vsharp4_pkt + 8), vsharp_words, sizeof(vsharp_words));
+    // Simulate BB_COPY_GPU_BUFFERS=1 ring wrap: an older copied snapshot at `vsharp4_pkt` must
+    // not consume or mismatch the newer live ring packet in `cmd_words`.
+    Gcn::Buffer old_copied_vsharp = vsharp;
+    old_copied_vsharp.base_address = 0x1b0000100ull;
+    u32 old_copied_words[4]{};
+    std::memcpy(old_copied_words, &old_copied_vsharp, sizeof(old_copied_words));
+    BbGnmVerify::OnRegisterPacket(0x248, old_copied_words, 4, vsharp4_pkt);
+    Check(BbGnmVerify::GetStats().mismatches == 0, "BB_COPY_GPU_BUFFERS ring wrap ignored");
+    BbGnmVerify::OnRegisterPacket(0x248, vsharp_words, 4, vsharp4_pkt);
+    BbGnmLib::SetMatchedSdkForTest(vsharp_tag, 0);
+    Check(BbGnmVerify::GetStats().vsharp_packets_checked == 2, "SDK 4.00 PM4 V# verified");
+    Check(BbGnmVerify::GetStats().mismatches == 0, "PM4 V# zero mismatches");
+
+    // RenderTarget & DepthRenderTarget.
+    std::array<u32, 16> color_rt{};
+    const u64 color_addr = 0x1c0010000ull;
+    color_rt[0] = u32(color_addr >> 8);
+    color_rt[6] = 1920u | (1080u << 16);
+    call_fast("dcb.setRenderTarget", dcb_ptr, 0, reinterpret_cast<u64>(color_rt.data()));
+    BbGnmVerify::OnRegisterPacket(0xA318, color_rt.data(), 6, dcb.cmdptr + 8);
+    BbGnmObjects::NoteColorTarget(color_addr);
+    Check(BbGnmVerify::GetStats().rt_checked == 2, "PM4 + Draw ColorTarget verified");
+
+    Gcn::DepthBuffer depth_rt{};
+    depth_rt.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    depth_rt.z_read_base = u32(0x1c0800000ull >> 8);
+    depth_rt.z_write_base = depth_rt.z_read_base;
+    u32 depth_words[8]{};
+    std::memcpy(depth_words, &depth_rt, sizeof(depth_words));
+    call_fast("dcb.setDepthRenderTarget", dcb_ptr, reinterpret_cast<u64>(depth_words));
+    BbGnmVerify::OnRegisterPacket(0xA010, depth_words, 8, dcb.cmdptr + 8);
+    BbGnmObjects::NoteDepthTarget(depth_rt.DepthAddress());
+    Check(BbGnmVerify::GetStats().db_checked == 2, "PM4 + Draw DepthTarget verified");
+    Check(BbGnmVerify::GetStats().mismatches == 0, "RenderTarget + DepthTarget zero mismatches");
+
+    // allocateFromCommandBuffer + remaining 30 dcb.* methods + NID imports.
+    dcb.cmdptr = dcb.begin + 256;
+    call_fast("dcb.allocateFromCommandBuffer", dcb_ptr, 128, 4); // 16B aligned
+    const u64 expected_slice = (dcb.cmdptr + 8 + 15ull) & ~15ull;
+    Check(BbGnmObjects::IsKnownAddressForTest(expected_slice),
+          "allocateFromCommandBuffer slice published");
+
+    const char* other_dcb_methods[] = {
+        "dcb.drawIndex",
+        "dcb.drawIndexAuto",
+        "dcb.drawIndexOffset",
+        "dcb.drawIndirect",
+        "dcb.drawIndexIndirect",
+        "dcb.dispatch",
+        "dcb.dispatchIndirect",
+        "dcb.setRenderTargetMask",
+        "dcb.setBlendControl",
+        "dcb.setBlendColor",
+        "dcb.setStencil",
+        "dcb.setDepthStencilControl",
+        "dcb.setPrimitiveType",
+        "dcb.setIndexSize",
+        "dcb.setIndexBuffer",
+        "dcb.setVgtControl",
+        "dcb.setActiveShaderStages",
+        "dcb.setViewport",
+        "dcb.setScreenScissor",
+        "dcb.setDbRenderControl",
+        "dcb.setClipControl",
+        "dcb.setPrimitiveSetup",
+        "dcb.setScanModeControl",
+        "dcb.setSsharpInUserData",
+        "dcb.setPointerInUserData",
+        "dcb.triggerEvent",
+        "dcb.writeAtEndOfPipe",
+        "dcb.waitOnAddress",
+        "dcb.dmaData",
+        "dcb.flushShaderCachesAndWait?",
+    };
+    for (const char* m : other_dcb_methods) {
+        call_fast(m, dcb_ptr, 0x1d0001000ull, 0x1d0002000ull, 0x1d0003000ull);
+    }
+
+    // Driver NID-imported draw/dispatch accounting (when BB_GNM_LIB=1).
+    std::array<u32, 16> driver_cb{};
+    Check(BbGnm::sceGnmDrawIndex(driver_cb.data(), 10, 36, 0x1e0004000ull, 0, 1) == 0,
+          "sceGnmDrawIndex ok");
+    Check(BbGnm::sceGnmDispatchDirect(driver_cb.data(), 9, 8, 8, 1, 0) == 0,
+          "sceGnmDispatchDirect ok");
+
+    const BbGnmDcb::Summary dcb_sum = BbGnmDcb::GetSummary();
+    Check(dcb_sum.draw_calls == 5, "all 5 dcb.draw* methods counted");
+    Check(dcb_sum.dispatch_calls == 2, "all 2 dcb.dispatch* methods counted");
+    Check(dcb_sum.target_calls == 2, "both target methods counted");
+    Check(dcb_sum.userdata_calls == 6, "user-data methods counted");
+    Check(dcb_sum.state_calls == 16, "all 16 state/index-buffer methods counted");
+    Check(dcb_sum.sync_calls == 5, "all 5 sync/dma methods counted");
+    Check(dcb_sum.alloc_calls == 1 && dcb_sum.alloc_bytes == 128, "cb-alloc counted");
+    Check(dcb_sum.active_dcbs >= 1, "active DCB tracked");
+    if (BbGnmLib::Enabled()) {
+        Check(dcb_sum.imported_draws == 1 && dcb_sum.imported_dispatches == 1,
+              "NID-imported draw/dispatch counted when BB_GNM_LIB=1");
+        Check(BbGnmObjects::IsKnownAddressForTest(0x1e0004000ull),
+              "sceGnmDrawIndex index buffer published");
+    }
+
+    // Uniform GCN BC 4x4 block / mip-level sub-view (e.g. 1280x720 -> 320x180) is valid.
+    BbGnmObjects::CountTsharp(tex_addr, u32(Gcn::DataFormat::Format32_32_32_32), 319, 179, 1);
+    Check(BbGnmVerify::GetStats().mismatches == 0, "zero mismatches across all valid calls");
+
+    // 3. Negative checks: verify that corrupted T# width, V# size, and RT address are caught.
+    BbGnmObjects::CountTsharp(tex_addr, u32(Gcn::DataFormat::Format8_8_8_8), 639, 719, 4);
+    BbGnmObjects::CountVsharp(cbuf_addr, u32(Gcn::DataFormat::Format32_32_32_32), 16, 10);
+    BbGnmObjects::NoteColorTarget(0x1ff000000ull);
+    Check(BbGnmVerify::GetStats().mismatches == 3, "corrupted T#/V#/RT metadata detected");
+
+#if defined(__linux__)
+    TlsCheckState tls{};
+    dl_iterate_phdr(&InspectPhdr, &tls);
+    if (tls.found_bbgpu) {
+        Check(tls.bbgpu_tls_bytes < 100 * 1024, "libbbgpu.so PT_TLS MemSiz < 100 KiB");
+    }
+#endif
+
+    std::printf("PASS: test_gnm_lib_42 (42/42 needed registered, SDK 2.00 + 4.00 ABI, verify ok)\n");
+    return 0;
+}

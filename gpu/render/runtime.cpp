@@ -356,7 +356,10 @@ void Runtime::UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<c
 }
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
-                          std::span<const vk::BufferImageCopy> copies) {
+                          std::span<const vk::BufferImageCopy> copies, vk::Format format) {
+    if (format == vk::Format::eUndefined) {
+        format = dst->info.pixel_format;
+    }
     SetBackingSamples(dst, dst->info.num_samples, false);
     scheduler.EndRendering();
     const TransferMark mark{*this, "image upload", *dst};
@@ -364,8 +367,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
         Transit(dst, Layout::eTransferDstOptimal, Stage::eCopy, AccessBit::eTransferWrite);
     for (const auto& copy : copies) {
         needs_flush = needs_flush ||
-                      IsBufferAccessed(src, copy.bufferOffset,
-                                       BufferImageCopySize(copy, dst->info.pixel_format));
+                      IsBufferAccessed(src, copy.bufferOffset, BufferImageCopySize(copy, format));
     }
     if (needs_flush) {
         FlushBarriers();
@@ -376,8 +378,8 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                                  regions.data());
     });
     for (const auto& copy : copies) {
-        AccessBuffer(src, copy.bufferOffset, BufferImageCopySize(copy, dst->info.pixel_format),
-                     Stage::eCopy, AccessBit::eTransferRead);
+        AccessBuffer(src, copy.bufferOffset, BufferImageCopySize(copy, format), Stage::eCopy,
+                     AccessBit::eTransferRead);
     }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }

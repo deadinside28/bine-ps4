@@ -101,7 +101,7 @@ def configure(env, manifest_dirs=MANIFEST_DIRS, library_dirs=LIBRARY_DIRS,
     # cache. exec preserves process/signal behavior; the cache survives launch.
     key = hashlib.sha256(f"{driver}:{driver.stat().st_mtime_ns}".encode()).hexdigest()[:16]
     data_dir = Path(env.get("BB_DATA_DIR") or
-                    str(Path(env.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "bbport"))
+                    str(Path(env.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "bine"))
     cache = data_dir / "vulkan" / "nvidia" / key
     libraries = cache / "lib"
     libraries.mkdir(parents=True, exist_ok=True)
@@ -215,16 +215,38 @@ def nvidia_report(env, tool, run=subprocess.run):
     return lines
 
 
+def collect_logs(arguments):
+    """`bine --collect-logs [collector options]`: the support archive, without a window."""
+    root = Path(__file__).resolve().parent.parent
+    script = root / "tools" / "collect-logs.sh"
+    if not script.is_file():
+        print(f"bine: support collector not found at {script}", file=sys.stderr)
+        return 1
+    data = os.environ.get("BB_DATA_DIR")
+    if not data:
+        data = str(Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "bine")
+    out = Path.cwd()
+    if not os.access(out, os.W_OK):
+        out = Path.home()
+    command = ["bash", str(script), "--data-dir", data, "--out", str(out), *arguments]
+    os.execvpe(command[0], command, os.environ)
+
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: bbport_vulkan.py <program> [args...]", file=sys.stderr)
         return 1
+    # The support collector is handled before a window is opened, and before the driver setup
+    # (it needs no GPU): `bine --collect-logs` works from a terminal, over SSH and headless.
+    if "--collect-logs" in sys.argv[1:]:
+        index = sys.argv.index("--collect-logs")
+        return collect_logs(sys.argv[index + 1:])
     try:
         print(configure(os.environ), file=sys.stderr, flush=True)
     except OSError as error:
         # Startup diagnostics should identify driver/cache failures rather than
         # falling through to an unrelated Vulkan assertion.
-        print(f"bbport: cannot prepare NVIDIA driver: {error}", file=sys.stderr)
+        print(f"bine: cannot prepare NVIDIA driver: {error}", file=sys.stderr)
         return 1
     if "--vulkan-info" in sys.argv[1:]:
         tool = os.environ.get("BB_VULKANINFO", "vulkaninfo")

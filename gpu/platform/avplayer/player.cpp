@@ -22,10 +22,10 @@ bool Tracing() {
 }
 } // namespace
 
-Player::Player(const AvPlayerInitData& init_) : init{init_}, game_events{init_.event_replacement} {
-    auto_start = !game_events.event_callback || init.auto_start;
-    if (init.default_language) {
-        std::memcpy(default_language, init.default_language, sizeof(default_language));
+Player::Player(const InitData& init_) : init{init_}, game_events{init_.events} {
+    auto_start = !game_events.handler || init.autostart;
+    if (init.language) {
+        std::memcpy(default_language, init.language, sizeof(default_language));
     }
     controller.Run([this](std::stop_token stop) { ControllerThread(stop); });
 }
@@ -71,18 +71,18 @@ bool Player::SetState(State next) {
     return true;
 }
 
-void Player::Emit(AvPlayerEvents event, void* data) {
+void Player::Emit(PlayerEvent event, void* data) {
     if (Tracing()) {
         std::printf("AvPlayer trace: event %d to the game%s (state %d)\n", int(event),
-                    auto_start && event == AvPlayerEvents::StateReady ? " (auto start instead)" : "",
+                    auto_start && event == PlayerEvent::Ready ? " (auto start instead)" : "",
                     int(state.load()));
     }
-    if (auto_start && event == AvPlayerEvents::StateReady) {
+    if (auto_start && event == PlayerEvent::Ready) {
         AutoStart(); // the player starts itself instead of telling the game
         return;
     }
-    if (game_events.event_callback) {
-        game_events.event_callback(game_events.object_ptr, event, 0, data);
+    if (game_events.handler) {
+        game_events.handler(game_events.self, event, 0, data);
         if (Tracing()) {
             std::printf("AvPlayer trace: event %d: the game's callback returned\n", int(event));
         }
@@ -93,19 +93,19 @@ void Player::Emit(AvPlayerEvents event, void* data) {
 void Player::Announce(State reached) {
     switch (reached) {
     case State::Ready:
-        Emit(AvPlayerEvents::StateReady);
+        Emit(PlayerEvent::Ready);
         break;
     case State::Play:
-        Emit(AvPlayerEvents::StatePlay);
+        Emit(PlayerEvent::Playing);
         break;
     case State::Stop:
-        Emit(AvPlayerEvents::StateStop);
+        Emit(PlayerEvent::Stopped);
         break;
     case State::Pause:
-        Emit(AvPlayerEvents::StatePause);
+        Emit(PlayerEvent::Paused);
         break;
     case State::Buffering:
-        Emit(AvPlayerEvents::StateBuffering);
+        Emit(PlayerEvent::Buffering);
         break;
     default:
         break;
@@ -121,26 +121,26 @@ void Player::AutoStart() {
     // The first stream of each kind, or the one in the default language.
     s32 chosen[3] = {-1, -1, -1};
     for (s32 i = 0; i < count; ++i) {
-        AvPlayerStreamInfo info{};
+        TrackInfo info{};
         if (!StreamInfo(u32(i), info)) {
             Stop();
             return;
         }
         const char* language = nullptr;
-        switch (info.type) {
-        case AvPlayerStreamType::Video:
-            language = info.details.video.language_code;
+        switch (info.kind) {
+        case TrackKind::Video:
+            language = info.details.video.language;
             break;
-        case AvPlayerStreamType::Audio:
-            language = info.details.audio.language_code;
+        case TrackKind::Audio:
+            language = info.details.audio.language;
             break;
-        case AvPlayerStreamType::TimedText:
-            language = info.details.subs.language_code;
+        case TrackKind::Subtitles:
+            language = info.details.subtitles.language;
             break;
         default:
             continue;
         }
-        s32& slot = chosen[u32(info.type)];
+        s32& slot = chosen[u32(info.kind)];
         if (slot == -1 || (default_language[0] != '\0' &&
                            std::strncmp(default_language, language, sizeof(default_language)) == 0)) {
             slot = i;
@@ -188,7 +188,7 @@ void Player::Handle(const Event& event) {
     switch (event.kind) {
     case Event::Kind::Warning: {
         s32 code = event.warning;
-        Emit(AvPlayerEvents::WarningId, &code);
+        Emit(PlayerEvent::Warning, &code);
         break;
     }
     case Event::Kind::AddSource: {
@@ -221,7 +221,7 @@ void Player::CheckBuffering() {
             ended = source && !source->IsActive();
         }
         if (ended && !stop_event_sent.exchange(true)) {
-            Emit(AvPlayerEvents::StateStop);
+            Emit(PlayerEvent::Stopped);
         }
         return;
     }
@@ -288,7 +288,7 @@ s32 Player::StreamCount() {
     return source ? source->StreamCount() : -1;
 }
 
-bool Player::StreamInfo(u32 index, AvPlayerStreamInfo& info) {
+bool Player::StreamInfo(u32 index, TrackInfo& info) {
     std::shared_lock lock{source_mutex};
     return source && source->StreamInfo(index, info);
 }
@@ -381,7 +381,7 @@ bool Player::Resume() {
     return true;
 }
 
-void Player::SetSyncMode(AvPlayerAvSyncMode mode) {
+void Player::SetSyncMode(SyncPolicy mode) {
     sync_mode = mode;
 }
 
@@ -394,17 +394,17 @@ bool Player::SetLooping(bool looping) {
     return true;
 }
 
-bool Player::GetAudioData(AvPlayerFrameInfo& info) {
+bool Player::GetAudioData(FrameInfo& info) {
     std::shared_lock lock{source_mutex};
     return source && source->GetAudioData(info);
 }
 
-bool Player::GetVideoData(AvPlayerFrameInfo& info) {
+bool Player::GetVideoData(FrameInfo& info) {
     std::shared_lock lock{source_mutex};
     return source && source->GetVideoData(info);
 }
 
-bool Player::GetVideoData(AvPlayerFrameInfoEx& info) {
+bool Player::GetVideoData(FrameInfoEx& info) {
     std::shared_lock lock{source_mutex};
     return source && source->GetVideoData(info);
 }

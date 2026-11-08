@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// inFAMOUS Second Son (CUSA00004, 1.07): what the translator knows about it. The game draws its
+// scene and UI into one render-size target and stretches that finished frame to the video-out
+// size (patches.xml "Render at 1280x720" / "Render at 960x540"); display_fsr1 lets
+// upscale/inf_display_fsr1 do that stretch with FSR 1 instead (BB_INF_FSR1=1, off by default).
+#include "game_profile.h"
+
+#include <iterator>
+
+#include "bbgpu/shaders/inf_particle_sort_comp.h"
+#include "bbgpu/shaders/inf_particle_sort_verify_comp.h"
+
+namespace Game {
+namespace {
+constexpr const char* Serials[] = {"CUSA00004"};
+
+// cs_0xa16fa93a: the particle-list merge (art/cache/all_shaders.xpps; see
+// docs/inf_particle_sort.md). It reads lanes' storage writes with no barrier between the steps
+// of one dispatch, and its width loop never ends on a zero width. The replacement keeps the
+// merge and the buffer toggling and adds the group barrier; off until an A/B proves it.
+constexpr ReplacementShader InfReplacementShaders[] = {
+    {
+        .pgm_hash = 0xa16fa93aull,
+        .env = "BB_INF_PARTICLE_SORT",
+        .name = "infamous particle sort",
+        .spirv = INF_PARTICLE_SORT_COMP,
+        .spirv_words = std::size(INF_PARTICLE_SORT_COMP),
+        .expected_buffers = 5,
+        .verify_env = "BB_INF_PARTICLE_SORT_VERIFY",
+        .verify_spirv = INF_PARTICLE_SORT_VERIFY_COMP,
+        .verify_words = std::size(INF_PARTICLE_SORT_VERIFY_COMP),
+    },
+};
+} // namespace
+
+extern const Profile InfamousProfile = {
+    .name = "inFAMOUS Second Son",
+    .serials = Serials,
+    // The v2 compute modules write wrong buffer data here: BB_SHADER_V2=verify on the bridge
+    // reports, for example, cs 58652d72: 2596 of 3936 written bytes differ, one buffer's dwords
+    // get stray high bits (old 00000051, v2 2b380051). With compute v2 the game dies within
+    // seconds of the bridge level load (guest signal 11 at a fixed offset with a garbage address,
+    // or a host fault in BufferCache::GetArena); BB_SHADER_V2_COMPUTE=0 stops it. A deny list
+    // built from the crashing run does not: the compute program hashes differ between runs.
+    // Keep the game's dispatches on the old pipeline until the translation is fixed;
+    // BB_SHADER_V2_COMPUTE=1 forces them back for a bisection.
+    .shader_v2_compute = false,
+    .replacement_shaders = InfReplacementShaders,
+    .display_fsr1 = true,
+    .display_bgra = true,
+};
+
+} // namespace Game

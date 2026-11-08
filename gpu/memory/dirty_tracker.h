@@ -17,17 +17,13 @@
 
 #include "bbport_toggles.h"
 #include "core/emulator_settings.h"
+#include "memory/chunk_epoch.h"
 #include "memory/page_lock.h"
 #include "memory/page_watch.h"
 
 namespace BbMem {
 
 enum class Side { Cpu, Gpu };
-
-/// Counts every change that marks pages CPU-modified anywhere (bumped before the bits are set,
-/// as a guest write's fault comes before its store): a reading binding found settled at one
-/// value needs no upload check while it holds (BufferCache's binding memo).
-inline std::atomic<u64> cpu_change_epoch{0};
 
 /// The page state of one region.
 class Region {
@@ -36,6 +32,7 @@ public:
         watch = watch_;
         base = base_;
         cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
+        ChunkEpoch::Bump(base, RegionSize);
         cpu.Fill(); // never uploaded: all of it is the CPU's
         gpu.Clear();
         writable.Fill();
@@ -75,6 +72,7 @@ public:
         }
         if constexpr (side == Side::Cpu && set) {
             cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
+            ChunkEpoch::Bump(base + first * PageSize, (last - first) * PageSize);
             CountWriteFaults(first, last);
         }
         auto& bits = Bits<side>();
@@ -102,6 +100,7 @@ public:
             return;
         }
         cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
+        ChunkEpoch::Bump(base + first * PageSize, (last - first) * PageSize);
         cpu |= add;
         UpdateWatch<false, false>();
     }
@@ -215,6 +214,7 @@ private:
             return;
         }
         cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
+        ChunkEpoch::Bump(base + first * PageSize, (last - first) * PageSize);
         cpu |= RegionPages(hot, first, last);
     }
 

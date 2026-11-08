@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 
 #include <boost/container/static_vector.hpp>
 
@@ -301,6 +302,60 @@ private:
     }
 
 public:
+    /// BB_V2_SERIES_CENSUS: every value a draw reads from the dynamic state. Two draws with the same
+    /// key can share one recorded state; any difference ends a series.
+    [[nodiscard]] u64 SeriesKey() const {
+        u64 h = 0x9E3779B97F4A7C15ull;
+        const auto mix = [&h](u64 v) {
+            h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            h *= 0xFF51AFD7ED558CCDull;
+        };
+        const auto mix_f = [&mix](float v) { mix(u64(std::bit_cast<u32>(v))); };
+        for (const auto& v : viewports) {
+            mix_f(v.x);
+            mix_f(v.y);
+            mix_f(v.width);
+            mix_f(v.height);
+            mix_f(v.minDepth);
+            mix_f(v.maxDepth);
+        }
+        for (const auto& s : scissors) {
+            mix(u64(u32(s.offset.x)));
+            mix(u64(u32(s.offset.y)));
+            mix(u64(s.extent.width));
+            mix(u64(s.extent.height));
+        }
+        mix(u64(depth_test) | (u64(depth_write) << 1) | (u64(depth_bounds_test) << 2) |
+            (u64(depth_bias_enable) << 3) | (u64(stencil_test) << 4) |
+            (u64(primitive_restart) << 5) | (u64(rasterizer_discard) << 6) |
+            (u64(feedback_loop) << 7));
+        mix(u64(depth_compare));
+        mix_f(depth_bounds[0]);
+        mix_f(depth_bounds[1]);
+        mix_f(depth_bias[0]);
+        mix_f(depth_bias[1]);
+        mix_f(depth_bias[2]);
+        for (const auto& ops : stencil_ops) {
+            mix(u64(ops.fail_op) | (u64(ops.pass_op) << 8) | (u64(ops.depth_fail_op) << 16) |
+                (u64(ops.compare_op) << 24));
+        }
+        for (u32 i = 0; i < 2; ++i) {
+            mix(stencil_reference[i]);
+            mix(stencil_write_mask[i]);
+            mix(stencil_compare_mask[i]);
+        }
+        mix(static_cast<u64>(static_cast<VkCullModeFlags>(cull_mode)));
+        mix(u64(front_face));
+        for (const float v : blend_constants) {
+            mix_f(v);
+        }
+        for (const auto mask : color_write_masks) {
+            mix(static_cast<u64>(static_cast<VkColorComponentFlags>(mask)));
+        }
+        mix_f(line_width);
+        return h;
+    }
+
     const Scissors& CurrentScissors() const {
         return scissors;
     }

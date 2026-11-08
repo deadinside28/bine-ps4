@@ -29,4 +29,12 @@ bool ConstantsInPlace() {
     return on != BbToggle::Experiment(1);
 }
 
+bool SmallReadsInPlace(bool integrated_gpu) {
+    static const int forced = [] {
+        const char* env = bb_env("BB_SMALL_READS_IN_PLACE");
+        return env && *env ? (env[0] == '1' ? 1 : 0) : -1;
+    }();
+    return forced >= 0 ? forced == 1 : integrated_gpu;
+}
+
 } // namespace VideoCore

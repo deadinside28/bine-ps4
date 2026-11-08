@@ -22,6 +22,11 @@ void CheckSubmission(const std::uint32_t* commands, std::uint64_t dwords);
 /// combine it with BB_GNM_WRITES_TRACE=1 to retain per-thread native write histories.
 void ReportDriverWrites(std::uintptr_t begin, std::uint64_t bytes);
 
+/// BB_GNM_OBSERVE: the offset of the API function whose call wrote the packet at `address`
+/// (as seen by CheckSubmission). 0 when no hooked call marked it, 0xFFFFFFFF when it was changed
+/// after that call (an inline fill); useful to attribute shadow-state mismatches.
+std::uint32_t WriterOffset(std::uintptr_t address);
+
 /// BB_GNM_OBSERVE: packets our GnmDriver writes into space the game reserved ([commands,
 /// commands + dwords)), marked when the guard goes out of scope.
 struct DriverWrite {

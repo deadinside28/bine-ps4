@@ -150,6 +150,9 @@ public:
     u32 MaxPushDescriptors() const {
         return max_push_descriptors;
     }
+    u32 MaxPushConstants() const {
+        return properties.limits.maxPushConstantsSize;
+    }
     u32 GetMaxViewportWidth() const {
         return properties.limits.maxViewportDimensions[0];
     }
@@ -201,6 +204,14 @@ public:
     bool IsShaderInt16Supported() const {
         return features.shaderInt16;
     }
+    /// VK_EXT_descriptor_indexing enabled for the v2 bindless set (BB_V2_BINDLESS).
+    bool SupportsBindless() const {
+        return bindless;
+    }
+    /// VK_KHR_buffer_device_address enabled for the v2 per-draw table (BB_V2_TABLE).
+    bool SupportsBufferDeviceAddress() const {
+        return vk12_features.bufferDeviceAddress;
+    }
     bool IsOcclusionQueryPrecise() const {
         return features.occlusionQueryPrecise;
     }
@@ -247,8 +258,12 @@ public:
     bool IsSubgroupSizeControlEnabled() const {
         return vk13_features.subgroupSizeControl;
     }
-    bool IsSubgroupSize64Supported() const {
-        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+    /// requiredSubgroupSize=64 is only valid for the stages the implementation lists (AMD:
+    /// compute, and on some drivers fragment; never the vertex/geometry/tessellation stages).
+    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits stage) const {
+        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 64 &&
+               vk13_props.maxSubgroupSize >= 64 &&
+               bool(vk13_props.requiredSubgroupSizeStages & stage);
     }
 
     // Extensions.
@@ -398,8 +413,41 @@ public:
     /// `format`, or a stand-in with the features when it lacks them.
     [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,
                                                 vk::FormatFeatureFlags2 flags) const;
+    /// vkGetPhysicalDeviceImageFormatProperties2 by its arguments: the driver call does not
+    /// return quickly and a format's answer does not change, while an image of one is made for
+    /// every guest surface (textures/image.cpp).
+    [[nodiscard]] vk::ResultValue<vk::ImageFormatProperties2> GetImageFormatProperties(
+        vk::Format format, vk::ImageType type, vk::ImageTiling tiling, vk::ImageUsageFlags usage,
+        vk::ImageCreateFlags flags) const;
 
 private:
+    struct ImageFormatKey {
+        vk::Format format;
+        vk::ImageType type;
+        vk::ImageTiling tiling;
+        vk::ImageUsageFlags usage;
+        vk::ImageCreateFlags flags;
+        bool operator==(const ImageFormatKey&) const = default;
+    };
+    struct ImageFormatKeyHash {
+        std::size_t operator()(const ImageFormatKey& key) const noexcept {
+            const auto mix = [](std::size_t hash, u32 value) {
+                return hash ^ (std::size_t(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2));
+            };
+            std::size_t hash = 0;
+            hash = mix(hash, u32(key.format));
+            hash = mix(hash, u32(key.type));
+            hash = mix(hash, u32(key.tiling));
+            hash = mix(hash, u32(static_cast<VkImageUsageFlags>(key.usage)));
+            hash = mix(hash, u32(static_cast<VkImageCreateFlags>(key.flags)));
+            return hash;
+        }
+    };
+    struct ImageFormatValue {
+        vk::Result result;
+        vk::ImageFormatProperties properties;
+    };
+
     Instance(const Frontend::WindowSystemInfo& window_info, s32 device_index, bool validation,
              bool crash_diagnostic);
     void PickPhysicalDevice(s32 device_index);
@@ -449,6 +497,7 @@ private:
     Extensions ext{};
     // Features of extensions the renderer checks one by one.
     bool dynamic_color_write_mask = false;
+    bool bindless = false;
     bool list_restart = false;
     bool patch_list_restart = false;
     bool atomic_float_buffer_minmax = false;
@@ -461,6 +510,9 @@ private:
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
+    mutable std::mutex image_format_mutex;
+    mutable std::unordered_map<ImageFormatKey, ImageFormatValue, ImageFormatKeyHash>
+        image_format_cache;
     std::vector<u32> counted_heaps; ///< the heaps of the usage and budget figures
     u64 total_memory_budget = 0;
 };

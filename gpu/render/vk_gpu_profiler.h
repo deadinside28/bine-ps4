@@ -92,6 +92,14 @@ private:
     };
     std::unordered_map<u64, Total> totals;
     static constexpr u64 SubmissionGapKey = 0x5B317ull; ///< Scheduler's "between submissions"
+    /// Scheduler's labels for time between submissions: the presenter's own submission may run
+    /// there too (same queue), and the rest is the GPU waiting for the next draw submission.
+    static constexpr u64 PresenterGapKey = 0x5B319ull;
+    static constexpr u64 BetweenSubmissionsKey = 0x5B320ull; ///< + submission number, below 16
+    [[nodiscard]] static bool IsIdleKey(u64 key) noexcept {
+        return key == PresenterGapKey ||
+               (key >= BetweenSubmissionsKey && key < BetweenSubmissionsKey + 16);
+    }
     std::vector<double> gaps;
     u64 frames = 0;
     u64 current = 0;

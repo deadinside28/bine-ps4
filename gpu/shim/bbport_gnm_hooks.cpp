@@ -5,9 +5,11 @@
 #include "common/types.h"
 #include "bbport_gnm_hooks.h"
 #include "bbport_guest_code_hooks.h"
+#include "gnm_state.h"
 #include "cp/cp_diagnostics.h"
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <atomic>
 #include <chrono>
@@ -20,6 +22,9 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <x86intrin.h>
+#endif
 
 namespace BbGnmHooks {
 namespace {
@@ -81,6 +86,7 @@ constexpr Entry Table[] = {
 #include "bbport_gnm_table.inc"
 };
 constexpr std::size_t Count = sizeof(Table) / sizeof(Table[0]);
+std::array<u8, Count> shadow_entry{};
 
 /// Hook stub per function: `lock inc qword [rip+counter]`, the moved prologue, `jmp` back past it.
 constexpr std::size_t SlotSize = 256; // observing stubs are ~190 bytes
@@ -116,6 +122,8 @@ bool Rel32(const u8* from_next, const void* to, std::int32_t& rel) {
 /// came from known API calls, which from elsewhere, which were changed after the call wrote them.
 bool observe = false;
 bool native_trace_only = false;
+bool shadow = false;
+bool census_on = false;
 u8* exit_thunk = nullptr;
 
 struct Frame {
@@ -123,7 +131,9 @@ struct Frame {
     u64 cb;
     u64 before;
     u64 ret;
-    u64 args[6]; // rdi, rsi, rdx, rcx, r8, r9 (BB_GNM_TRACE)
+    u64 args[6]; // rdi, rsi, rdx, rcx, r8, r9 (BB_GNM_TRACE, BB_GNM_SHADOW)
+    bool shadow;
+    bool timed;
 };
 /// BB_GNM_TRACE=offset[:count]: prints the arguments, the caller and the packets written by the
 /// first `count` (default 40) calls of that function.
@@ -158,6 +168,37 @@ std::uint32_t* ShadowPage(u64 va, bool create) {
         }
     }
     auto* page = table[l2].load(std::memory_order_acquire);
+    if (!page && create) {
+        auto* fresh = new std::uint32_t[1024]();
+        if (!table[l2].compare_exchange_strong(page, fresh)) {
+            delete[] fresh;
+        } else {
+            page = fresh;
+        }
+    }
+    return page;
+}
+
+/// The writer kept past submission for BB_GNM_SHADOW's mismatch report: one word per command
+/// buffer dword, same two-level layout as the coverage shadow above but never cleared.
+std::atomic<std::atomic<std::uint32_t*>*> writer_l1[1 << L1Bits];
+
+std::uint32_t* WriterPage(u64 va, bool create) {
+    const u64 l1 = (va >> 26) & ((1 << L1Bits) - 1);
+    const u64 l2 = (va >> 12) & ((1 << L2Bits) - 1);
+    auto* table = writer_l1[l1].load(std::memory_order_acquire);
+    if (!table) {
+        if (!create) {
+            return nullptr;
+        }
+        auto* fresh = new std::atomic<std::uint32_t*>[1 << L2Bits]();
+        if (!writer_l1[l1].compare_exchange_strong(table, fresh)) {
+            delete[] fresh;
+        } else {
+            table = fresh;
+        }
+    }
+    std::uint32_t* page = table[l2].load(std::memory_order_acquire);
     if (!page && create) {
         auto* fresh = new std::uint32_t[1024]();
         if (!table[l2].compare_exchange_strong(page, fresh)) {
@@ -307,18 +348,27 @@ void Mark(std::uint32_t index, u64 before, u64 after, u64 cb = 0, u64 caller = 0
 }
 
 extern "C" void PS4_SYSV_ABI BbGnmEnter(std::uint32_t index, u64 cb, u64* slot) {
-    __atomic_fetch_add(CounterAt(index), 1, __ATOMIC_RELAXED);
+    if (census_on || observe) {
+        __atomic_fetch_add(CounterAt(index), 1, __ATOMIC_RELAXED);
+    }
     if (depth == MaxDepth) {
         overflow.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     Frame& f = frames[depth++];
     // A traced function that is not a command buffer method: no write pointer to note.
-    f = {index, cb, Table[index].cb_method ? *reinterpret_cast<const u64*>(cb + 0x10) : 0, *slot, {}};
-    if (index == trace_index) {
+    f = {index, cb, Table[index].cb_method ? *reinterpret_cast<const u64*>(cb + 0x10) : 0, *slot, {},
+         shadow_entry[index] != 0, false};
+    if (index == trace_index || f.shadow) {
         // The stub saved rdi..r9 just below the return address slot.
         f.args[0] = slot[-1]; f.args[1] = slot[-2]; f.args[2] = slot[-3];
         f.args[3] = slot[-4]; f.args[4] = slot[-5]; f.args[5] = slot[-6];
+    }
+    if (f.shadow) {
+        static thread_local u32 samples = 0;
+        if ((++samples & 15) == 0) {
+            f.timed = true;
+        }
     }
     *slot = reinterpret_cast<u64>(exit_thunk);
 }
@@ -354,8 +404,17 @@ extern "C" u64 PS4_SYSV_ABI BbGnmLeave() {
     if (!cb_method) {
         return f.ret;
     }
-    Mark(f.index, f.before, *reinterpret_cast<const u64*>(f.cb + 0x10), f.cb,
-         f.ret - image_base);
+    const u64 after = *reinterpret_cast<const u64*>(f.cb + 0x10);
+    if (f.shadow) {
+        if (f.timed) {
+            const u64 t1 = __rdtsc();
+            BbGnmShadow::RecordCall(Table[f.index].offset, f.cb, f.args, f.before, after);
+            BbGnmShadow::NoteHookCost(__rdtsc() - t1);
+        } else {
+            BbGnmShadow::RecordCall(Table[f.index].offset, f.cb, f.args, f.before, after);
+        }
+    }
+    Mark(f.index, f.before, after, f.cb, f.ret - image_base);
     return f.ret;
 }
 
@@ -521,44 +580,57 @@ void ReportObserve() {
 void ReportLoop() {
     std::vector<u64> last(Count, 0);
     auto t0 = std::chrono::steady_clock::now();
+    double tsc_hz = 0.0;
     for (;;) {
+        const u64 ticks0 = __rdtsc();
         std::this_thread::sleep_for(std::chrono::seconds(5));
+        const u64 ticks1 = __rdtsc();
         const auto t1 = std::chrono::steady_clock::now();
         const double s = std::chrono::duration<double>(t1 - t0).count();
         t0 = t1;
-        std::vector<std::pair<u64, std::size_t>> rates;
-        u64 total = 0;
-        std::size_t used = 0;
-        for (std::size_t i = 0; i < Count; ++i) {
-            const u64 now = __atomic_load_n(CounterAt(i), __ATOMIC_RELAXED);
-            const u64 d = now - last[i];
-            last[i] = now;
-            total += d;
-            used += now != 0;
-            if (d) {
-                rates.emplace_back(d, i);
-            }
+        if (tsc_hz == 0.0 && s > 0.0) {
+            tsc_hz = double(ticks1 - ticks0) / s;
         }
-        std::sort(rates.rbegin(), rates.rend());
-        // BB_GNM_CENSUS_FILE: every function's total calls so far (offset, calls, cb method, PM4).
-        if (const char* path = bb_env("BB_GNM_CENSUS_FILE")) {
-            if (FILE* f = std::fopen(path, "w")) {
-                for (std::size_t i = 0; i < Count; ++i) {
-                    std::fprintf(f, "0x%07llx %llu %d %s\n", (unsigned long long)Table[i].offset,
-                                 (unsigned long long)last[i], int(Table[i].cb_method), Table[i].pm4);
+        if (census_on) {
+            std::vector<std::pair<u64, std::size_t>> rates;
+            u64 total = 0;
+            std::size_t used = 0;
+            for (std::size_t i = 0; i < Count; ++i) {
+                const u64 now = __atomic_load_n(CounterAt(i), __ATOMIC_RELAXED);
+                const u64 d = now - last[i];
+                last[i] = now;
+                total += d;
+                used += now != 0;
+                if (d) {
+                    rates.emplace_back(d, i);
                 }
-                std::fclose(f);
             }
-        }
-        std::printf("Gnm census: %.0f calls/s, %zu of %zu functions called so far\n", total / s,
-                    used, Count);
-        for (std::size_t k = 0; k < std::min<std::size_t>(rates.size(), 40); ++k) {
-            const auto& e = Table[rates[k].second];
-            std::printf("  0x%07llx %9.0f/s  %s\n", static_cast<unsigned long long>(e.offset),
-                        rates[k].first / s, e.pm4);
+            std::sort(rates.rbegin(), rates.rend());
+            // BB_GNM_CENSUS_FILE: every function's total calls so far (offset, calls, cb method, PM4).
+            if (const char* path = bb_env("BB_GNM_CENSUS_FILE")) {
+                if (FILE* f = std::fopen(path, "w")) {
+                    for (std::size_t i = 0; i < Count; ++i) {
+                        std::fprintf(f, "0x%07llx %llu %d %s\n",
+                                     (unsigned long long)Table[i].offset,
+                                     (unsigned long long)last[i], int(Table[i].cb_method),
+                                     Table[i].pm4);
+                    }
+                    std::fclose(f);
+                }
+            }
+            std::printf("Gnm census: %.0f calls/s, %zu of %zu functions called so far\n",
+                        total / s, used, Count);
+            for (std::size_t k = 0; k < std::min<std::size_t>(rates.size(), 40); ++k) {
+                const auto& e = Table[rates[k].second];
+                std::printf("  0x%07llx %9.0f/s  %s\n",
+                            static_cast<unsigned long long>(e.offset), rates[k].first / s, e.pm4);
+            }
         }
         if (observe) {
             ReportObserve();
+        }
+        if (shadow) {
+            BbGnmShadow::Report(tsc_hz);
         }
         std::fflush(stdout);
     }
@@ -582,6 +654,7 @@ void CheckSubmission(const std::uint32_t* commands, std::uint64_t dwords) {
         const std::uint32_t e = page ? page[(va >> 2) & 1023] : 0;
         ++packets;
         const int op = (*w >> 30) == 3 ? int((*w >> 8) & 0xff) : 0;
+        std::uint32_t* writer = WriterPage(va, true);
         if (e == 0) {
             uncovered_after[std::min<std::uint32_t>(previous, 1023)].fetch_add(1, std::memory_order_relaxed);
             uncovered_by_op[op].fetch_add(1, std::memory_order_relaxed);
@@ -593,12 +666,24 @@ void CheckSubmission(const std::uint32_t* commands, std::uint64_t dwords) {
             if (op == 0x10 && n > 1) {
                 nop_tags[w[1] >> 28].fetch_add(1, std::memory_order_relaxed);
             }
+            if (writer) {
+                __atomic_store_n(writer + ((va >> 2) & 1023), 0u, __ATOMIC_RELAXED);
+            }
         } else if ((e & 0x3fffff) != Checksum(w, n)) {
             ++changed;
             changed_by_fn[std::min<std::uint32_t>(e >> 22, 1023)].fetch_add(1, std::memory_order_relaxed);
+            if (writer) {
+                __atomic_store_n(writer + ((va >> 2) & 1023), 0xFFFFFFFFu, __ATOMIC_RELAXED);
+            }
         } else {
             ++covered;
             covered_dw += n;
+            const std::uint32_t index = e >> 22;
+            if (writer) {
+                __atomic_store_n(
+                    writer + ((va >> 2) & 1023),
+                    index >= 1 && index <= Count ? Table[index - 1].offset : 0u, __ATOMIC_RELAXED);
+            }
         }
         if (e) {
             previous = e >> 22;
@@ -615,6 +700,14 @@ void CheckSubmission(const std::uint32_t* commands, std::uint64_t dwords) {
     changed_packets.fetch_add(changed, std::memory_order_relaxed);
 }
 
+std::uint32_t WriterOffset(std::uintptr_t address) {
+    if (!observe) {
+        return 0;
+    }
+    auto* page = WriterPage(address, false);
+    return page ? __atomic_load_n(page + ((address >> 2) & 1023), __ATOMIC_RELAXED) : 0;
+}
+
 void PatchImage(unsigned char* image, std::uint64_t size) {
     image_base = reinterpret_cast<u64>(image);
     if (const char* env = bb_env("BB_GNM_RACE_STACKS"); env && env[0] == '1') {
@@ -624,9 +717,12 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         std::fprintf(stderr, "Gnm main context observer: %s\n", ok ? "on" : "unavailable");
     }
     const char* env = bb_env("BB_GNM_CENSUS");
+    census_on = env != nullptr && env[0] == '1';
     native_trace_only = bb_env_on("BB_GNM_NATIVE_ONLY");
     observe = native_trace_only || (bb_env_on("BB_GNM_OBSERVE"));
-    if (!observe && (!env || env[0] != '1')) {
+    BbGnmShadow::Init(image, size);
+    shadow = BbGnmShadow::Enabled();
+    if (!observe && !census_on && !shadow) {
         return;
     }
     const std::size_t stub_bytes = (Count + 1) * SlotSize; // + the shared exit thunk
@@ -668,9 +764,11 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         }
         u8* s = stubs + i * SlotSize;
         u8* counter = counters + i * CounterStride;
+        const bool want_shadow = shadow && e.cb_method && BbGnmShadow::WantsOffset(e.offset);
+        shadow_entry[i] = want_shadow ? 1 : 0;
         std::int32_t rel;
         u8* body;
-        if (observe && (e.cb_method || i == trace_index)) {
+        if ((observe && (e.cb_method || i == trace_index)) || want_shadow) {
             body = WriteObserveStub(s, std::uint32_t(i));
         } else {
             // lock inc qword [rip+rel]
@@ -713,8 +811,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         ++patched;
     }
     mprotect(stubs, code_bytes, PROT_READ | PROT_EXEC);
-    std::printf("Gnm census: %zu of %zu libGnm entry points hooked (%zu do not match the 1.09 eboot)%s\n",
-                patched, Count, mismatched, observe ? "; command buffer methods observed" : "");
+    std::printf("Gnm census: %zu of %zu libGnm entry points hooked (%zu do not match the 1.09 eboot)%s%s\n",
+                patched, Count, mismatched, observe ? "; command buffer methods observed" : "",
+                shadow ? "; draw state shadow on (BB_GNM_SHADOW)" : "");
     std::thread(ReportLoop).detach();
 }
 } // namespace BbGnmHooks

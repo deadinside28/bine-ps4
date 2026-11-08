@@ -7,6 +7,9 @@
  * Paths containing ".." components are rejected rather than normalized. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_archive.h"
+#include "runtime_mods.h"
+#include "../gpu/bbgpu.h"
 #include "../gpu/shim/bb_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,6 +123,7 @@ int runtime_savedata_active_slot(char *dir, size_t size) {
 void runtime_file_configure(const char *app0,const char *user) {
     char path[600];
     snprintf(user_root,sizeof(user_root),"%s",user);
+    runtime_archive_configure(user);
     runtime_file_mount("/app0",app0);
     runtime_file_mount("/hostapp",app0);
     runtime_remote_configure(app0);
@@ -147,7 +151,11 @@ static int translate(const char *guest,char *out,size_t size) {
         if (!strncmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
     }
     int result=0;
+    /* Mods stand over the game's /app0 and /hostapp (src/runtime_mods.c): the file a mod
+     * provides is chosen before the packet's own file is looked at. */
+    const int game_mount = m && (!strcmp(m->guest,"/app0") || !strcmp(m->guest,"/hostapp"));
     if (!m) result=ENOENT;
+    else if (game_mount && runtime_mods_translate(buffer,out,size)) result=0;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
     pthread_mutex_unlock(&lock);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
@@ -202,34 +210,64 @@ static int host_flags(int flags) {
     return r|O_CLOEXEC;
 }
 static void free_listing(Listing *l) { if (l) { free(l->names); free(l->offsets); free(l->types); free(l); } }
-static Listing *list_directory(const char *path) {
+typedef struct { Listing *list; size_t capacity, bytes, cap_names; const char *guest; } ListingBuild;
+static int archive_container_guest(const char *guest);
+static void listing_add(ListingBuild *b,const char *name,unsigned char type) {
+    Listing *l=b->list;
+    size_t n=strlen(name)+1;
+    if (l->count==b->capacity) {
+        b->capacity=b->capacity ? b->capacity*2 : 64;
+        l->offsets=realloc(l->offsets,b->capacity*sizeof(size_t));
+        l->types=realloc(l->types,b->capacity);
+    }
+    if (b->bytes+n>b->cap_names) { b->cap_names=(b->bytes+n)*2; l->names=realloc(l->names,b->cap_names); }
+    if (!l->offsets || !l->types || !l->names) { fputs("Out of memory listing directory\n",stderr); exit(1); }
+    memcpy(l->names+b->bytes,name,n);
+    l->offsets[l->count]=b->bytes;
+    l->types[l->count]=type;
+    ++l->count; b->bytes+=n;
+}
+/* A directory listing is the game's own entries plus the names mods add there; the game's
+ * spelling wins when both provide a name. */
+static void add_mod_entry(void *context,const char *name,int is_dir) {
+    ListingBuild *b=context;
+    const unsigned char type=is_dir ? 4 : 8;
+    for (size_t i=0;i<b->list->count;++i)
+        if (!strcasecmp(b->list->names+b->list->offsets[i],name)) {
+            if (b->list->types[i]!=type) {
+                /* A folder standing for a game archive keeps the file's entry: its files replace
+                 * entries inside the archive, they do not turn it into a folder. */
+                if (type==4 && b->guest) {
+                    char child[1024];
+                    if (*b->guest) snprintf(child,sizeof(child),"%s/%s",b->guest,name);
+                    else snprintf(child,sizeof(child),"%s",name);
+                    if (archive_container_guest(child)) return;
+                }
+                /* A mod may turn a file into a folder: the listing must say what opening it does. */
+                b->list->types[i]=type;
+            }
+            return;
+        }
+    listing_add(b,name,type);
+}
+static Listing *list_directory(const char *path,const char *guest) {
     DIR *d=opendir(path);
     if (!d) return NULL;
     Listing *l=calloc(1,sizeof(*l));
-    size_t capacity=0,bytes=0,cap_names=0;
+    ListingBuild build={l,0,0,0,guest};
     struct dirent *e;
     while (l && (e=readdir(d))) {
         if (temp_name(e->d_name)) continue;
-        size_t n=strlen(e->d_name)+1;
-        if (l->count==capacity) {
-            capacity=capacity ? capacity*2 : 64;
-            l->offsets=realloc(l->offsets,capacity*sizeof(size_t));
-            l->types=realloc(l->types,capacity);
-        }
-        if (bytes+n>cap_names) { cap_names=(bytes+n)*2; l->names=realloc(l->names,cap_names); }
-        if (!l->offsets || !l->types || !l->names) { fputs("Out of memory listing directory\n",stderr); exit(1); }
-        memcpy(l->names+bytes,e->d_name,n);
-        l->offsets[l->count]=bytes;
         unsigned char type=e->d_type;
         if (type==DT_LNK || type==DT_UNKNOWN) {
             struct stat entry;
             if (!fstatat(dirfd(d),e->d_name,&entry,0))
                 type=S_ISDIR(entry.st_mode) ? DT_DIR : S_ISREG(entry.st_mode) ? DT_REG : type;
         }
-        l->types[l->count]=type==DT_DIR ? 4 : type==DT_REG ? 8 : type==DT_LNK ? 10 : 0;
-        ++l->count; bytes+=n;
+        listing_add(&build,e->d_name,type==DT_DIR ? 4 : type==DT_REG ? 8 : type==DT_LNK ? 10 : 0);
     }
     closedir(d);
+    if (l && guest) runtime_mods_list_dir(guest,&build,add_mod_entry);
     return l;
 }
 static void convert_stat(const struct stat *s,GuestStat *g) {
@@ -256,6 +294,44 @@ static int game_path(const char *p) {
     if (*p!='/') return 1;
     return (!strncmp(p,"/app0",5) && (!p[5] || p[5]=='/')) ||
            (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/'));
+}
+/* 1 when the file at +guest+ starts as a DCX/BND archive (retail archives are DCX). */
+static int archive_file_magic(const char *guest) {
+    char path[1024];
+    if (translate(guest,path,sizeof(path))) return 0;
+    if (access(path,F_OK) && !fix_case(path)) return 0;
+    if (runtime_remote_fetch(path)) return 0;
+    int fd=open(path,O_RDONLY|O_CLOEXEC);
+    if (fd<0) return 0;
+    unsigned char magic[4];
+    const ssize_t n=read(fd,magic,sizeof(magic));
+    close(fd);
+    if (n!=(ssize_t)sizeof(magic)) return 0;
+    return !memcmp(magic,"DCX\0",4) || !memcmp(magic,"BND4",4) || !memcmp(magic,"BND3",4);
+}
+/* 1 when files a mod puts below +guest+ replace entries of a real archive, not a folder: the
+ * game's file (or the .dcx-less spelling of it) must itself be an archive. */
+static int archive_container_guest(const char *guest) {
+    if (!game_path(guest) || save_path(guest) || !runtime_archive_implied(guest)) return 0;
+    if (archive_file_magic(guest)) return 1;
+    char with_dcx[1024];
+    const size_t n=strlen(guest);
+    if (n+4>=sizeof(with_dcx)) return 0;
+    memcpy(with_dcx,guest,n);
+    memcpy(with_dcx+n,".dcx",5);
+    return archive_file_magic(with_dcx);
+}
+/* A mod's files inside this archive (src/runtime_archive.c): the game's own file is unpacked,
+ * the entries are replaced and the result is cached; the cache path replaces +path+. */
+static int archive_override(const char *guest,char *path,size_t size) {
+    if (!archive_container_guest(guest)) return 0;
+    char source[1024],cached[1024];
+    snprintf(source,sizeof(source),"%s",path);
+    if (access(source,F_OK) && !fix_case(source)) return 0;
+    if (runtime_remote_fetch(source)) return 0;
+    if (!runtime_archive_prepare(guest,source,cached,sizeof(cached))) return 0;
+    snprintf(path,size,"%s",cached);
+    return 1;
 }
 /* Saves (/savedataN): see File. The copy starts as the old file unless the open truncates. */
 static unsigned temp_serial;
@@ -467,6 +543,7 @@ int runtime_file_host_path(const char *guest,char *out,size_t size) {
     const int e=translate(guest,out,size);
     if (e) return e;
     if (access(out,F_OK)!=0 && !fix_case(out)) return ENOENT;
+    archive_override(guest,out,size);
     return runtime_remote_fetch(out);
 }
 static int64_t do_open(const char *guest,int flags,int mode) {
@@ -477,6 +554,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     char *commit=NULL, *temp=NULL, current[1024];
     snprintf(current,sizeof(current),"%s",path);
     if (save_path(guest)) current_copy(current,sizeof(current),0);
+    else if (game_path(guest)) archive_override(guest,current,sizeof(current));
     int host;
     if (save_path(guest) && (flags&3)) {
         host=open_for_commit(path,current,flags,mode,&commit,&temp);
@@ -488,6 +566,28 @@ static int64_t do_open(const char *guest,int flags,int mode) {
             if (game_path(guest) && (e=runtime_remote_fetch(current))) return -e;
             host=open(current,host_flags(flags),mode ? mode : 0644);
             snprintf(path,sizeof(path),"%s",current); // the directory listing below uses it
+        }
+        /* A folder a mod adds that the game package does not have: open any mod's real
+         * folder for it, the listing below merges the other mods' entries. */
+        if (host<0 && errno==ENOENT && !save_path(guest) && game_path(guest) &&
+            !archive_container_guest(guest)) {
+            char moddir[1024];
+            if (runtime_mods_host_dir(guest,moddir,sizeof(moddir))) {
+                host=open(moddir,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+                if (host>=0) snprintf(path,sizeof(path),"%s",moddir);
+            }
+        }
+    }
+    /* A mod adds files below a path the game package has as a file: the folder wins. */
+    if (host>=0 && game_path(guest) && runtime_mods_dir_implied(guest) &&
+        !archive_container_guest(guest)) {
+        struct stat mod_stat;
+        char moddir[1024];
+        if (!fstat(host,&mod_stat) && S_ISREG(mod_stat.st_mode) &&
+            runtime_mods_host_dir(guest,moddir,sizeof(moddir))) {
+            close(host);
+            host=open(moddir,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+            if (host>=0) snprintf(path,sizeof(path),"%s",moddir);
         }
     }
     if (host>=0 && !(flags&3) && game_path(guest)) host=menu_layout_file(guest,host);
@@ -501,7 +601,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     struct stat s;
     Listing *dir=NULL;
-    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path,guest);
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
@@ -581,7 +681,7 @@ static ssize_t read_retrying(int h,void *buffer,uint64_t size,int64_t offset,int
     }
     return n;
 }
-static int64_t do_read(int fd,void *buffer,uint64_t size) {
+static int64_t do_read_caller(int fd,void *buffer,uint64_t size,uintptr_t caller) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     runtime_memory_note_write((uintptr_t)buffer,size);
@@ -594,10 +694,12 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     if (n>0) runtime_memory_note_cpu_write((uintptr_t)buffer,(uint64_t)n);
+    if (n>0 && bbgpu_coherence_census) bbgpu_coherence_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_COHERENCE_FILE);
+    if (n>0 && bbgpu_writer_census) bbgpu_writer_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_WRITE_FILE,caller);
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
-static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
+static int64_t do_pread_caller(int fd,void *buffer,uint64_t size,int64_t offset,uintptr_t caller) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     runtime_memory_note_write((uintptr_t)buffer,size);
@@ -610,6 +712,8 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     if (n>0) runtime_memory_note_cpu_write((uintptr_t)buffer,(uint64_t)n);
+    if (n>0 && bbgpu_coherence_census) bbgpu_coherence_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_COHERENCE_FILE);
+    if (n>0 && bbgpu_writer_census) bbgpu_writer_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_WRITE_FILE,caller);
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
@@ -665,9 +769,18 @@ static int64_t do_stat(const char *guest,GuestStat *out) {
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),0);
+    else if (game_path(guest)) archive_override(guest,path,sizeof(path));
     if (!out) return -EFAULT;
     int r=stat(path,&s) ? -errno : 0;
     if (r==-ENOENT && !save_path(guest) && fix_case(path)) r=stat(path,&s) ? -errno : 0;
+    if (game_path(guest) && (r==-ENOENT || (!r && S_ISREG(s.st_mode))) &&
+        runtime_mods_dir_implied(guest) && !archive_container_guest(guest)) {
+        char moddir[1024];
+        if (runtime_mods_host_dir(guest,moddir,sizeof(moddir)) && !stat(moddir,&s)) {
+            r=0;
+            snprintf(path,sizeof(path),"%s",moddir);
+        }
+    }
     if (save_trace() && save_path(guest)) printf("Save trace: stat(%s) -> %d, %lld bytes\n",guest,r,r ? -1LL : (long long)s.st_size);
     if (r) return r;
     convert_stat(&s,out);
@@ -744,8 +857,13 @@ static int64_t do_access(const char *guest,int mode) {
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),0);
+    else if (game_path(guest)) archive_override(guest,path,sizeof(path));
     int r=access(path,mode&7) ? -errno : 0;
     if (r==-ENOENT && !save_path(guest) && fix_case(path)) r=access(path,mode&7) ? -errno : 0;
+    if (r==-ENOENT && game_path(guest) && !archive_container_guest(guest)) {
+        char moddir[1024];
+        if (runtime_mods_host_dir(guest,moddir,sizeof(moddir)) && !access(moddir,mode&7)) r=0;
+    }
     return r;
 }
 
@@ -757,8 +875,20 @@ static int64_t posix(int64_t r) { if (r<0) { *runtime_errno()=runtime_guest_errn
     static ABI int64_t posix_##name params { return posix(do_##name args); }
 PAIR(open,(const char *p,int f,int m),(p,f,m))
 PAIR(close,(int fd),(fd))
-PAIR(read,(int fd,void *b,uint64_t n),(fd,b,n))
-PAIR(pread,(int fd,void *b,uint64_t n,int64_t o),(fd,b,n,o))
+/* The writer census needs the game instruction that asked for the read: the wrapper's return
+ * address (the PAIR macro would hide it behind do_read). */
+static ABI int64_t sce_read(int fd,void *b,uint64_t n) {
+    return sce(do_read_caller(fd,b,n,(uintptr_t)__builtin_return_address(0)));
+}
+static ABI int64_t posix_read(int fd,void *b,uint64_t n) {
+    return posix(do_read_caller(fd,b,n,(uintptr_t)__builtin_return_address(0)));
+}
+static ABI int64_t sce_pread(int fd,void *b,uint64_t n,int64_t o) {
+    return sce(do_pread_caller(fd,b,n,o,(uintptr_t)__builtin_return_address(0)));
+}
+static ABI int64_t posix_pread(int fd,void *b,uint64_t n,int64_t o) {
+    return posix(do_pread_caller(fd,b,n,o,(uintptr_t)__builtin_return_address(0)));
+}
 PAIR(write,(int fd,const void *b,uint64_t n),(fd,b,n))
 PAIR(pwrite,(int fd,const void *b,uint64_t n,int64_t o),(fd,b,n,o))
 PAIR(lseek,(int fd,int64_t o,int w),(fd,o,w))
@@ -804,8 +934,8 @@ uintptr_t runtime_file_resolve(const char *name) { return RUNTIME_LOOKUP(exports
 /* Host-side helpers for other modules (e.g. SaveData, Fios). */
 int64_t runtime_file_open(const char *p,int f,int m) { return do_open(p,f,m); }
 int64_t runtime_file_close(int fd) { return do_close(fd); }
-int64_t runtime_file_read(int fd,void *b,uint64_t n) { return do_read(fd,b,n); }
-int64_t runtime_file_pread(int fd,void *b,uint64_t n,int64_t o) { return do_pread(fd,b,n,o); }
+int64_t runtime_file_read(int fd,void *b,uint64_t n) { return do_read_caller(fd,b,n,0); }
+int64_t runtime_file_pread(int fd,void *b,uint64_t n,int64_t o) { return do_pread_caller(fd,b,n,o,0); }
 int64_t runtime_file_write(int fd,const void *b,uint64_t n) { return do_write(fd,b,n); }
 int64_t runtime_file_lseek(int fd,int64_t o,int w) { return do_lseek(fd,o,w); }
 int64_t runtime_file_stat(const char *p,void *s) { return do_stat(p,s); }

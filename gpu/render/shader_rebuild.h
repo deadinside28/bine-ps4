@@ -38,6 +38,12 @@ int MergeMetas(const char* cache_dir, const char* pack, const char* game_dir, co
 /// specialization, new ones appended, its pipeline keys renamed to the merged permutations.
 int MergePacks(const char* cache_dir, const char* pack_a, const char* pack_b, const char* game_dir,
                const char* out_pack, const char* work_dir, u32 jobs);
+/// A pack cut down to the programs `keep_file` names (one hash a line, `#` starts a comment):
+/// their permutations, the pipeline keys that use only them (as ExportRecipes filters keys) and
+/// the pack's `.where` index, filtered with the same list. For a pack shipped to a slow machine:
+/// only the programs a scene was seen to need are imported, so the translation is short and the
+/// merge's background pipeline queue is smaller than the full pack's.
+int FilterRecipes(const char* pack, const char* keep_file, const char* out_pack);
 int MetaReconstructTest(const char* cache_dir, const char* pack, const char* game_dir, u32 jobs);
 int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir, u64 motion_params,
                   u64 motion_positions);

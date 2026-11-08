@@ -8,6 +8,7 @@
 
 #include "common/logging/log.h"
 #include "common/number_utils.h"
+#include "render/rate_limit.h"
 
 namespace Vulkan::GcnToVk {
 
@@ -31,10 +32,13 @@ vk::StencilOp StencilOp(Gcn::StencilFunc op) {
         eKeep, eZero, eReplace, eReplace, eReplace, eIncrementAndClamp, eDecrementAndClamp,
         eInvert, eIncrementAndWrap, eDecrementAndWrap, eKeep, eKeep, eKeep, eKeep, eKeep, eKeep,
     };
+    static RateLimitedLog report{std::chrono::seconds{10}};
     if (op == Gcn::StencilFunc::Ones) {
-        LOG_WARNING(Render_Vulkan, "Unsupported stencil op {}, using Replace.", u32(op));
+        LOG_WARNING_RATE(report, Render_Vulkan, "Unsupported stencil op {}, using Replace.",
+                         u32(op));
     } else if (u32(op) >= u32(Gcn::StencilFunc::And)) {
-        LOG_WARNING(Render_Vulkan, "Unsupported bitwise stencil op {}, using Keep.", u32(op));
+        LOG_WARNING_RATE(report, Render_Vulkan, "Unsupported bitwise stencil op {}, using Keep.",
+                         u32(op));
     }
     return Lookup(table, u32(op), "stencil op");
 }
@@ -89,9 +93,12 @@ vk::PrimitiveTopology PrimitiveType(Gcn::PrimitiveType type) {
         return T::eTriangleFan;
     case TriangleStrip:
         return T::eTriangleStrip;
-    case QuadStrip:
-        LOG_WARNING(Render_Vulkan, "Unimplemented primitive type, using TriangleStrip.");
+    case QuadStrip: {
+        static RateLimitedLog report{std::chrono::seconds{10}};
+        LOG_WARNING_RATE(report, Render_Vulkan, "Unimplemented primitive type, using "
+                                                 "TriangleStrip.");
         return T::eTriangleStrip;
+    }
     case AdjLineList:
         return T::eLineListWithAdjacency;
     case AdjLineStrip:
@@ -181,8 +188,9 @@ vk::LogicOp LogicOp(Gcn::ColorControl::LogicOp op) {
         {G::Set, eSet},
     }};
     if (op == G::BrushXor) {
-        LOG_WARNING(Render_Vulkan, "Unimplemented logic op {:#x}, using closest equivalent",
-                    u32(op));
+        static RateLimitedLog report{std::chrono::seconds{10}};
+        LOG_WARNING_RATE(report, Render_Vulkan, "Unimplemented logic op {:#x}, using closest "
+                                                 "equivalent", u32(op));
     }
     for (const auto& entry : table) {
         if (entry.rop == op) {
@@ -201,8 +209,9 @@ vk::SamplerAddressMode ClampMode(Gcn::ClampMode mode) {
                                          eClampToBorder,    eMirrorClampToEdge};
     if (mode == Gcn::ClampMode::ClampHalfBorder || mode == Gcn::ClampMode::MirrorOnceHalfBorder ||
         mode == Gcn::ClampMode::MirrorOnceBorder) {
-        LOG_WARNING(Render_Vulkan, "Unimplemented clamp mode {}, using closest equivalent.",
-                    u32(mode));
+        static RateLimitedLog report{std::chrono::seconds{10}};
+        LOG_WARNING_RATE(report, Render_Vulkan, "Unimplemented clamp mode {}, using closest "
+                                                 "equivalent.", u32(mode));
     }
     return Lookup(table, u32(mode), "clamp mode");
 }

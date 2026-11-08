@@ -282,9 +282,20 @@ bool TemporalUpscaler::OnFrameStart() {
     if (applied_upscaler != upscaler) fsr4_failed = false; // retry after a menu change
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
+    // Without depth proxies the scene keeps the game's size (see the constructor). Decided before
+    // the size is set: setting the reduced size and then the game's every frame waited for the
+    // GPU twice a frame and dropped every proxy and texture set (inFAMOUS on a Steam Deck with
+    // an output of 1680x1050: 20 size changes a second).
+    const auto scene_size = [&](SceneResolution::Size wanted) {
+        const auto native = scene_targets.Native();
+        return BbSettings::Get().scene_proxies.load(std::memory_order_relaxed) ||
+                       native.width == 0
+                   ? wanted
+                   : native;
+    };
     if (!scaled_session) {
-        scene_targets.SetSize(SceneResolution::ForPreset(active ? preset : 0,
-                                                        {target_width, target_height}));
+        scene_targets.SetSize(scene_size(SceneResolution::ForPreset(active ? preset : 0,
+                                                                   {target_width, target_height})));
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
     } else if (hybrid) {
@@ -315,11 +326,10 @@ bool TemporalUpscaler::OnFrameStart() {
         const bool native_scene = (wanted == startup_preset && output == startup_output) ||
                                   (scene.width == native_width && scene.height == native_height);
         scene_targets.SetSize(native_scene ? SceneResolution::Size{native_width, native_height}
-                                           : scene);
+                                           : scene_size(scene));
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
     }
-    // Without depth proxies the scene keeps the game's size (see the constructor).
     if (!BbSettings::Get().scene_proxies.load(std::memory_order_relaxed) && scene_targets.Reduced()) {
         scene_targets.SetSize(scene_targets.Native());
         render_width = scene_targets.Size().width;

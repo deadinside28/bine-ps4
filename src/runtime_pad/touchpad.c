@@ -6,6 +6,28 @@
 static uint16_t touch_axis(float v, int max) {
     return (uint16_t)(v<=0.0f ? 0 : v>=1.0f ? max : (int)(v*max+0.5f));
 }
+/* Two touchpads as the DualShock 4's one panel (1920x943): the left one is the left half, the
+ * right one the right half; pad_touch_split=full gives each one the whole panel (long swipes
+ * that the half would cut), auto takes the halves when the pad has two touchpads. The finger's
+ * 0..1 read becomes panel pixels. */
+enum { TOUCH_SPLIT_AUTO, TOUCH_SPLIT_HALF, TOUCH_SPLIT_FULL };
+static int touch_split_setting=TOUCH_SPLIT_AUTO; /* bbport.ini pad_touch_split */
+static int touch_split_mode(int touchpads) {
+    int mode=touch_split_setting;
+    const char *env=bb_env("BB_PAD_TOUCH_SPLIT"); /* wins over bbport.ini */
+    if (env && *env) {
+        if (!strcmp(env,"half")) mode=TOUCH_SPLIT_HALF;
+        else if (!strcmp(env,"full")) mode=TOUCH_SPLIT_FULL;
+        else mode=TOUCH_SPLIT_AUTO;
+    }
+    if (mode==TOUCH_SPLIT_AUTO) return touchpads>=2 ? TOUCH_SPLIT_HALF : TOUCH_SPLIT_FULL;
+    return mode;
+}
+static void touch_split_point(int pad, float x, float y, int mode, uint16_t *out_x, uint16_t *out_y) {
+    *out_x=touch_axis(x,mode==TOUCH_SPLIT_FULL ? 1919 : 959);
+    if (mode!=TOUCH_SPLIT_FULL && pad>0) *out_x=(uint16_t)(960+*out_x);
+    *out_y=touch_axis(y,942);
+}
 /* A finger on the left or right half of the touchpad (both keys: two fingers). */
 static void touch_click(PadData *d, int right) {
     d->buttons|=BTN_TOUCHPAD;

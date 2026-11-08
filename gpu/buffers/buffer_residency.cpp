@@ -843,8 +843,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlace(VAddr add
         bool clamp_huge = false;
         std::pair<const Buffer*, u64> result{};
     };
-    thread_local auto memo = std::make_unique<std::array<Memo, 1024>>(); // heap: see LayerBind
-    auto& m = (*memo)[((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> 54];
+    // 16384 slots: a frame of inFAMOUS binds ~20k ranges (1024 held a small part of them).
+    thread_local auto memo = std::make_unique<std::array<Memo, 16384>>(); // heap: see LayerBind
+    auto& m = (*memo)[((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> 50];
     const u64 unmaps = unmaps_queued.load(std::memory_order_acquire) + 1;
     if (m.address == address && m.size == size && m.unmaps == unmaps &&
         m.clamp_huge == clamp_huge) {

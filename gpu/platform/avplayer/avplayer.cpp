@@ -53,13 +53,13 @@ void NoteCreated(Player* player) {
 }
 
 /// From the file name's extension (a URI's query and fragment ignored).
-AvPlayerSourceType SourceTypeOf(std::string_view path) {
+SourceFormat SourceTypeOf(std::string_view path) {
     if (path.find("://") != std::string_view::npos) {
         path = path.substr(0, path.find_first_of("?#"));
     }
     const auto dot = path.rfind('.');
     if (dot == std::string_view::npos) {
-        return AvPlayerSourceType::Unknown;
+        return SourceFormat::Unknown;
     }
     std::string_view extension = path.substr(dot);
     extension = extension.substr(0, extension.find('/'));
@@ -69,61 +69,61 @@ AvPlayerSourceType SourceTypeOf(std::string_view path) {
         });
     };
     if (is(".mp4") || is(".m4v") || is(".m3d") || is(".m4a") || is(".mov")) {
-        return AvPlayerSourceType::FileMp4;
+        return SourceFormat::Mp4;
     }
-    return is(".m3u8") ? AvPlayerSourceType::Hls : AvPlayerSourceType::Unknown;
+    return is(".m3u8") ? SourceFormat::Hls : SourceFormat::Unknown;
 }
 
-bool HasAllocators(const AvPlayerMemAllocator& allocator) {
-    return allocator.allocate && allocator.deallocate && allocator.allocate_texture &&
-           allocator.deallocate_texture;
+bool HasAllocators(const AllocatorHooks& allocator) {
+    return allocator.allocate && allocator.release && allocator.allocate_texture &&
+           allocator.release_texture;
 }
 
 s32 Result(bool ok) {
     return ok ? BbErr::Ok : ErrorOperationFailed;
 }
 
-s32 AddSource(Handle player, std::string_view path, AvPlayerSourceType type) {
-    if (type == AvPlayerSourceType::Unknown) {
+s32 AddSource(Handle player, std::string_view path, SourceFormat type) {
+    if (type == SourceFormat::Unknown) {
         type = SourceTypeOf(path);
     }
-    if (type == AvPlayerSourceType::Hls) {
+    if (type == SourceFormat::Hls) {
         LOG_ERROR(Lib_AvPlayer, "HTTP live streaming is not supported");
         return ErrorNotSupported;
     }
     return Result(player->AddSource(path));
 }
 
-Handle PS4_SYSV_ABI sceAvPlayerInit(AvPlayerInitData* data) {
-    if (!data || !HasAllocators(data->memory_replacement)) {
+Handle PS4_SYSV_ABI sceAvPlayerInit(InitData* data) {
+    if (!data || !HasAllocators(data->allocator)) {
         LOG_ERROR(Lib_AvPlayer, "sceAvPlayerInit needs all four allocators");
         return nullptr;
     }
     auto* player = new Player(*data);
     NoteCreated(player);
-    Trace("Init -> %p (auto start %d, events %d)", (void*)player, int(data->auto_start),
-          data->event_replacement.event_callback != nullptr);
+    Trace("Init -> %p (auto start %d, events %d)", (void*)player, int(data->autostart),
+          data->events.handler != nullptr);
     return player;
 }
 
-s32 PS4_SYSV_ABI sceAvPlayerInitEx(const AvPlayerInitDataEx* data, Handle* player) {
-    if (!data || !player || !HasAllocators(data->memory_replacement)) {
+s32 PS4_SYSV_ABI sceAvPlayerInitEx(const InitDataEx* data, Handle* player) {
+    if (!data || !player || !HasAllocators(data->allocator)) {
         return ErrorInvalidParams;
     }
-    AvPlayerInitData init{};
-    init.memory_replacement = data->memory_replacement;
-    init.file_replacement = data->file_replacement;
-    init.event_replacement = data->event_replacement;
-    init.default_language = data->default_language;
-    init.num_output_video_framebuffers = data->num_output_video_framebuffers;
-    init.auto_start = data->auto_start;
+    InitData init{};
+    init.allocator = data->allocator;
+    init.files = data->files;
+    init.events = data->events;
+    init.language = data->language;
+    init.video_buffers = data->video_buffers;
+    init.autostart = data->autostart;
     *player = new Player(init);
     NoteCreated(*player);
-    Trace("InitEx -> %p (auto start %d)", (void*)*player, int(data->auto_start));
+    Trace("InitEx -> %p (auto start %d)", (void*)*player, int(data->autostart));
     return BbErr::Ok;
 }
 
-s32 PS4_SYSV_ABI sceAvPlayerPostInit(Handle player, AvPlayerPostInitData* data) {
+s32 PS4_SYSV_ABI sceAvPlayerPostInit(Handle player, PostInitData* data) {
     return player && data ? BbErr::Ok : ErrorInvalidParams; // decoder choices: FFmpeg's
 }
 
@@ -146,18 +146,18 @@ s32 PS4_SYSV_ABI sceAvPlayerAddSource(Handle player, const char* path) {
     if (!player || !path) {
         return ErrorInvalidParams;
     }
-    const s32 result = AddSource(player, path, AvPlayerSourceType::Unknown);
+    const s32 result = AddSource(player, path, SourceFormat::Unknown);
     Trace("AddSource %p %s -> %#x", (void*)player, path, unsigned(result));
     return result;
 }
 
-s32 PS4_SYSV_ABI sceAvPlayerAddSourceEx(Handle player, AvPlayerUriType uri_type,
-                                        AvPlayerSourceDetails* details) {
-    if (!player || uri_type != AvPlayerUriType::Source || !details) {
+s32 PS4_SYSV_ABI sceAvPlayerAddSourceEx(Handle player, SourceKind kind,
+                                        SourceRequest* request) {
+    if (!player || kind != SourceKind::Address || !request) {
         return ErrorInvalidParams;
     }
-    return AddSource(player, std::string_view(details->uri.name, details->uri.length),
-                     details->source_type);
+    return AddSource(player, std::string_view(request->address.text, request->address.length),
+                     request->format);
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerStreamCount(Handle player) {
@@ -169,16 +169,16 @@ s32 PS4_SYSV_ABI sceAvPlayerStreamCount(Handle player) {
     return count < 0 ? ErrorOperationFailed : count;
 }
 
-s32 PS4_SYSV_ABI sceAvPlayerGetStreamInfo(Handle player, u32 index, AvPlayerStreamInfo* info) {
+s32 PS4_SYSV_ABI sceAvPlayerGetStreamInfo(Handle player, u32 index, TrackInfo* info) {
     if (!player || !info) {
         return ErrorInvalidParams;
     }
     const s32 result = Result(player->StreamInfo(index, *info));
-    const char* language = info->type == AvPlayerStreamType::Audio ? info->details.audio.language_code
-                           : info->type == AvPlayerStreamType::Video ? info->details.video.language_code
-                                                                     : info->details.subs.language_code;
+    const char* language = info->kind == TrackKind::Audio ? info->details.audio.language
+                           : info->kind == TrackKind::Video ? info->details.video.language
+                                                                     : info->details.subtitles.language;
     Trace("GetStreamInfo %p %u -> %#x: type %d, duration %llu, language '%.4s'", (void*)player, index,
-          unsigned(result), int(info->type), (unsigned long long)info->duration, language);
+          unsigned(result), int(info->kind), (unsigned long long)info->duration_ms, language);
     return result;
 }
 
@@ -228,7 +228,7 @@ s32 PS4_SYSV_ABI sceAvPlayerSetTrickSpeed(Handle player, s32 speed) {
     return player ? BbErr::Ok : ErrorInvalidParams;
 }
 
-s32 PS4_SYSV_ABI sceAvPlayerSetAvSyncMode(Handle player, AvPlayerAvSyncMode mode) {
+s32 PS4_SYSV_ABI sceAvPlayerSetAvSyncMode(Handle player, SyncPolicy mode) {
     if (!player) {
         return ErrorInvalidParams;
     }
@@ -240,15 +240,15 @@ s32 PS4_SYSV_ABI sceAvPlayerSetLooping(Handle player, bool looping) {
     return player ? Result(player->SetLooping(looping)) : ErrorInvalidParams;
 }
 
-bool PS4_SYSV_ABI sceAvPlayerGetAudioData(Handle player, AvPlayerFrameInfo* info) {
+bool PS4_SYSV_ABI sceAvPlayerGetAudioData(Handle player, FrameInfo* info) {
     return player && info && player->GetAudioData(*info);
 }
 
-bool PS4_SYSV_ABI sceAvPlayerGetVideoData(Handle player, AvPlayerFrameInfo* info) {
+bool PS4_SYSV_ABI sceAvPlayerGetVideoData(Handle player, FrameInfo* info) {
     return player && info && player->GetVideoData(*info);
 }
 
-bool PS4_SYSV_ABI sceAvPlayerGetVideoDataEx(Handle player, AvPlayerFrameInfoEx* info) {
+bool PS4_SYSV_ABI sceAvPlayerGetVideoDataEx(Handle player, FrameInfoEx* info) {
     return player && info && player->GetVideoData(*info);
 }
 
@@ -270,7 +270,7 @@ u64 PS4_SYSV_ABI sceAvPlayerCurrentTime(Handle player) {
 }
 
 /// The library's own log goes nowhere here.
-s32 PS4_SYSV_ABI sceAvPlayerSetLogCallback(AvPlayerLogCallback, void*) {
+s32 PS4_SYSV_ABI sceAvPlayerSetLogCallback(LogCallback, void*) {
     return BbErr::Ok;
 }
 

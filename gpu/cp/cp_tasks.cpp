@@ -4,6 +4,7 @@
 // (Rasterizer::RunInOrder; here, after a drain, when the draw pipeline is off): fences, memory
 // writes and copies, occlusion results, flips.
 
+#include "memory/chunk_epoch.h"
 #include <chrono>
 #include "shim/bb_env.h"
 #include <cstdlib>
@@ -274,6 +275,7 @@ void GpuClockCopyTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const u64 value = GpuClock64();
     if (!rasterizer.WriteDataOnGpu(target, &value, sizeof(value))) {
         std::memcpy(reinterpret_cast<void*>(target), &value, sizeof(value));
+        BbMem::ChunkEpoch::Bump(target, sizeof(value));
     }
 }
 
@@ -293,9 +295,13 @@ void WriteDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // Copies deferred to the recording thread that read the range precede the write; so do the
     // fences deferred to it (the guest sees this write).
     rasterizer.WaitHostCopiesFor(address, bytes);
+    // Draws bound over these bytes in place (small constants, BB_SUBM_CONSTS) read them when the
+    // GPU runs the draw: a CPU store waits for the GPU as the DumpConstRam path does.
+    rasterizer.WaitForInPlaceReadsOf(address, bytes);
     BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
     BbWriteLog::Note(address, values, bytes, BbWriteLog::WriteData);
     std::memcpy(reinterpret_cast<void*>(address), values, bytes);
+    BbMem::ChunkEpoch::Bump(address, bytes);
     rasterizer.NoteCommandWrite(address, values, bytes, true);
 }
 

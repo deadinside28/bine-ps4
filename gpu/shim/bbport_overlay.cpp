@@ -24,6 +24,7 @@
 
 #include <SDL3/SDL.h>
 #include <fmt/format.h>
+#include "bbport_frame_debugger.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_frame_rate.h"
 #include "bbport_settings.h"
@@ -315,6 +316,12 @@ void Menu() {
         BbSettings::Save();
     }
     ImGui::TextUnformatted(FpsText().c_str());
+    if (const u64 replaced = BbStats::tex_replace_images.load(std::memory_order_relaxed)) {
+        ImGui::Text(BbSettings::MenuText("Texture replacements: %llu, %.1f MiB",
+                                         "Подмены текстур: %llu, %.1f МиБ"),
+                    static_cast<unsigned long long>(replaced),
+                    BbStats::tex_replace_bytes.load(std::memory_order_relaxed) / 1048576.0);
+    }
     ToyPadSection();
 
     const bool taa = UpscalerSection(s);
@@ -328,6 +335,10 @@ void Menu() {
 
     ImGui::SeparatorText(BbSettings::MenuText("Other", "Прочее"));
     Checkbox(BbSettings::MenuText("FPS counter in corner", "Счётчик FPS в углу"), s.show_fps);
+    if (ImGui::Button(BbSettings::MenuText("Frame debugger (F8)", "Отладчик кадра (F8)"))) {
+        FrameDebugger::SetOpen(true);
+    }
+    ModsSection();
     ShadersSection();
 
     ImGui::Spacing();
@@ -633,6 +644,30 @@ void ScriptedKeys() {
         SetOpen(!menu_open);
         return;
     }
+    if (token == "framedebug") {
+        FrameDebugger::Toggle();
+        return;
+    }
+    if (token == "capture") {
+        FrameDebugger::CaptureNextFrame();
+        return;
+    }
+    if (token == "pick") {
+        FrameDebugger::ArmPick();
+        return;
+    }
+    if (token == "hide") {
+        FrameDebugger::ApplySelectionFilter(FrameDebugger::SelectionFilter::Hide);
+        return;
+    }
+    if (token == "isolate") {
+        FrameDebugger::ApplySelectionFilter(FrameDebugger::SelectionFilter::Isolate);
+        return;
+    }
+    if (token == "showall") {
+        FrameDebugger::ApplySelectionFilter(FrameDebugger::SelectionFilter::Off);
+        return;
+    }
     // "click X Y": the left button pressed at display pixel X, Y and released the frame after.
     if (token == "click" && queue.size() >= 2) {
         const float x = std::strtof(queue[0].c_str(), nullptr), y = std::strtof(queue[1].c_str(), nullptr);
@@ -749,14 +784,26 @@ bool HandleEvent(const SDL_Event& event) {
         return false;
     }
     ImGuiIO& io = ImGui::GetIO();
-    const bool is_open = menu_open;
+    const bool menu = menu_open;
+    const bool is_open = menu || FrameDebugger::Open();
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
-        if (down && !event.key.repeat &&
-            (event.key.key == SDLK_INSERT || (is_open && event.key.key == SDLK_ESCAPE))) {
-            SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
+        if (down && !event.key.repeat && event.key.key == SDLK_INSERT) {
+            SetOpen(!menu);
+            return true;
+        }
+        if (down && !event.key.repeat && event.key.key == SDLK_F8) {
+            FrameDebugger::Toggle();
+            return true;
+        }
+        if (down && !event.key.repeat && event.key.key == SDLK_ESCAPE && is_open) {
+            if (FrameDebugger::Open()) {
+                FrameDebugger::SetOpen(false);
+            } else {
+                SetOpen(false);
+            }
             return true;
         }
         if (!is_open) {
@@ -782,6 +829,7 @@ bool HandleEvent(const SDL_Event& event) {
         if (l3_down && r3_down) {
             if (down && is_open) {
                 SetOpen(false);
+                FrameDebugger::SetOpen(false);
                 return true;
             }
             if (down && l3r3_since.load() == 0) {
@@ -872,17 +920,22 @@ bool Visible() {
         open_requested = true;
     }
     const bool shader_progress = ShaderProgressShown();
-    return initialized && (menu_open || open_requested || prompt_active || banner_active ||
-                           trophy_active || BbSettings::Get().show_fps || shader_progress);
+    // BB_MENU_KEYS_FILE is a scripted test: its tokens are read in Render(), so the overlay must
+    // be rendered even while everything is closed (the token is what opens the window).
+    static const bool scripted = bb_env("BB_MENU_KEYS_FILE") != nullptr;
+    return initialized &&
+           (scripted || menu_open || FrameDebugger::Open() || open_requested || prompt_active ||
+            banner_active || trophy_active || BbSettings::Get().show_fps || shader_progress);
 }
 
 bool MenuOpen() {
-    return menu_open;
+    // Our UI is open: the mouse is not captured for the game (the frame debugger needs it too).
+    return menu_open || FrameDebugger::Open();
 }
 
 bool CapturesInput() {
     // The text dialog too: keys typed into it (Backspace is the touchpad) stay out of the game.
-    return menu_open || prompt_active;
+    return menu_open || FrameDebugger::Open() || prompt_active;
 }
 
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
@@ -944,7 +997,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (menu_open) {
         Menu();
     }
-    if (BbSettings::Get().show_fps && !menu_open) {
+    if (FrameDebugger::Open()) {
+        FrameDebugger::Render();
+    }
+    if (BbSettings::Get().show_fps && !menu_open && !FrameDebugger::Open()) {
         FpsCounter();
     }
     if (prompt_active && !menu_open) {

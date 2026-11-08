@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The texture cache: construction, lookup, overlap resolution, bindings and samplers.
 #include "textures/texture_cache.h"
+#include "gnm_lib/bbport_gnm_census.h"
 #include "shim/bb_env.h"
 #include "textures/image_spares.h"
 
@@ -162,7 +163,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                image.guest_info.guest_size == info.guest_size && image.guest_info.size == info.size &&
                image.guest_info.pixel_format == info.pixel_format;
     };
-    if ((found.generation == registry_generation.load(std::memory_order_relaxed) ||
+    if ((found.generation == RangeGeneration(info.guest_address, info.guest_size) ||
          still_exact()) &&
         found.address == info.guest_address && found.size == info.guest_size &&
         found.extent == info.size && found.format == info.pixel_format &&
@@ -280,7 +281,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .binding = desc.type,
         .levels = info.resources.levels,
         .layers = info.resources.layers,
-        .generation = registry_generation.load(std::memory_order_relaxed),
+        .generation = RangeGeneration(info.guest_address, info.guest_size),
         .image_id = image_id,
         .view_mip = view_mip,
         .view_slice = view_slice,
@@ -327,6 +328,13 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
     info.UpdateSize();
     const ImageId new_id = InsertImage(info);
     Image& image = slot_images[new_id];
+    if (cached.HasReplacement()) {
+        // The copy is guest-to-guest: use the guest image, and do not put a replacement back.
+        cached.suppress_replacement = true;
+        DropTextureReplacement(cached, "recreated as another image");
+        RefreshImage(cached);
+        cached.suppress_replacement = false;
+    }
     image.usage = cached.usage;
     image.flags &= ~ImageFlagBits::Dirty;
     // A depth buffer made from another image is not cleared on first use.
@@ -429,9 +437,19 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& info
                 FreeImage(cache_id);
                 return {merged_id, -1, -1};
             }
-            // Copied into the larger image once there is one.
+            // Copied into the larger image once there is one. Both sides are guest-to-guest
+            // copies: a mod's host image must not stand in for either of them.
             if (merged_id) {
-                runtime.CopyMip(&cached, &slot_images[merged_id], mip, slice);
+                Image& merged = slot_images[merged_id];
+                for (Image* image : {&cached, &merged}) {
+                    if (image->HasReplacement()) {
+                        image->suppress_replacement = true;
+                        DropTextureReplacement(*image, "merged with another guest image");
+                        RefreshImage(*image);
+                        image->suppress_replacement = false;
+                    }
+                }
+                runtime.CopyMip(&cached, &merged, mip, slice);
                 FreeImage(cache_id);
             }
         }
@@ -443,8 +461,18 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     const ImageId new_id = InsertImage(info);
     Image& source = slot_images[image_id];
     Image& image = slot_images[new_id];
+    if (source.HasReplacement()) {
+        // The copy is guest-to-guest and of the guest's size: drop the host image first, and keep
+        // the new one from installing its own until the copy is done.
+        source.suppress_replacement = true;
+        DropTextureReplacement(source, "expanded to a larger guest image");
+        RefreshImage(source);
+        source.suppress_replacement = false;
+    }
+    image.suppress_replacement = true;
     RefreshImage(image);
     runtime.CopyImage(&source, &image);
+    image.suppress_replacement = false;
     if (source.binding.is_bound || source.binding.is_target) {
         source.binding.needs_rebind = 1;
     }
@@ -508,6 +536,12 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
     Image& image = slot_images[image_id];
     WatchImage(image, refresh ? "texture (refresh)" : "texture (no refresh)");
     if (desc.type == BindingType::Storage) {
+        // Before the upload: a replacement must not be installed for an image the shader writes.
+        image.usage.storage = 1;
+        if (image.HasReplacement()) {
+            DropTextureReplacement(image, "bound as a storage image");
+            UpdateImage(image_id); // the guest copy again, before the view is made
+        }
         image.flags |= ImageFlagBits::GpuModified;
         image.gpu_write_tick = CurrentTick();
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
@@ -536,6 +570,21 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
     if (refresh) {
         UpdateImage(image_id, whole_chain);
     }
+    // A mod file edited while the game runs: reload it on the next bind (the generation moves in
+    // the 0.5 s poll), then the following draws sample the new data.
+    if (image.HasReplacement() &&
+        image.replacement->generation != TextureReplace::Generation()) {
+        std::scoped_lock lock{mutex};
+        if (image.HasReplacement() &&
+            image.replacement->generation != TextureReplace::Generation()) {
+            ReloadTextureReplacement(image);
+        }
+    }
+    // A replaced image's views live in its replacement: the guest view memo (keyed by `backing`)
+    // must not hand out a view of the guest image, whose ids may not even exist.
+    if (image.HasReplacement()) {
+        return image.FindView(desc.view_info);
+    }
     // Levels not uploaded yet are not sampled: the view starts at the first one there (its min
     // LOD), and no memo keeps it past the rest's upload.
     if (image.resident_level != 0 && whole_chain) {
@@ -561,7 +610,11 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
 
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    BbGnmCensus::NoteGpuTarget(image.info.guest_address, image.info.guest_size);
     WatchImage(image, "render target");
+    if (image.HasReplacement()) {
+        DropTextureReplacement(image, "bound as a render target");
+    }
     image.flags |= ImageFlagBits::GpuModified;
     image.gpu_write_tick = CurrentTick();
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
@@ -583,7 +636,11 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    BbGnmCensus::NoteGpuTarget(image.info.guest_address, image.info.guest_size);
     WatchImage(image, "depth target");
+    if (image.HasReplacement()) {
+        DropTextureReplacement(image, "bound as a depth target");
+    }
     image.flags |= ImageFlagBits::GpuModified;
     image.gpu_write_tick = CurrentTick();
     image.usage.depth_target = 1;

@@ -107,7 +107,13 @@ const Packet* Cursor::Next() {
             sink.OnBadPacket({}, "indirect buffers nested too deep", depth);
         } else if (const auto nested = sink.ResolveIndirectBuffer(pending_address, pending_dwords);
                    !nested.empty()) {
-            levels.push_back({nested, depth});
+            if (pending_chain) {
+                // The chain bit makes the called buffer replace this one: the rest of the
+                // current buffer is never returned to.
+                levels.back().rest = nested;
+            } else {
+                levels.push_back({nested, depth});
+            }
         }
     }
     while (!levels.empty()) {
@@ -150,6 +156,7 @@ const Packet* Cursor::Next() {
                 pending = true;
                 pending_address = packet.Word(0) | u64(packet.Word(1) & 0xFFFF) << 32;
                 pending_dwords = packet.Word(2) & 0xFFFFF;
+                pending_chain = (packet.Word(2) & (1u << 20)) != 0;
             }
         }
         return &current;

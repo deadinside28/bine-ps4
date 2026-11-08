@@ -18,6 +18,7 @@
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_tasks.h"
+#include "gnm_lib/bbport_gnm_verify.h"
 #include "platform/interrupts.h"
 #include "render/vk_draw_pipe.h"
 #include "render/rasterizer.h"
@@ -33,6 +34,20 @@ constexpr u32 DispatchDimsBytes = 3 * sizeof(u32);
 bool MemSemaphoreInOrder() {
     static const bool on = !bb_env_off("BB_MEM_SEMAPHORE_ORDER");
     return on;
+}
+
+/// BB_CP_CENSUS: the compute queues' packets, per virtual queue (diagnostics only).
+bool CpCensus() {
+    static const bool on = bb_env_on("BB_CP_CENSUS");
+    return on;
+}
+
+void NoteAsc(u32 queue, std::atomic<u64>& total,
+             std::array<std::atomic<u64>, BbStats::AscCensusQueues>& per_queue) {
+    total.fetch_add(1, std::memory_order_relaxed);
+    if (queue < per_queue.size()) {
+        per_queue[queue].fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 /// RELEASE_MEM's write and interrupt (`rasterizer` copies GDS words; null on the GPU's signal).
@@ -215,6 +230,12 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     const u32* body = packet + 1;
     const Op op = Header{packet[0]}.Opcode();
     auto& ring = asc_queues[Common::SlotId{work.queue - 1}];
+    // BB_CP_CENSUS: a packet that returned Wait is tried again; count it once.
+    const bool census = CpCensus();
+    const bool retry = census && work.waiting_at == packet;
+    if (census && !retry) {
+        work.waiting_at = nullptr;
+    }
     // The graphics queue's draws go on being recorded while compute packets are decoded (a game
     // with compute queues interleaves them every frame); only the rest waits for them.
     if (rasterizer && !Pipelined(op, body)) {
@@ -222,11 +243,21 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     }
     switch (op) {
     case Op::Nop:
-    case Op::AcquireMem:
     case Op::EventWrite:
+        break;
+    case Op::AcquireMem:
+        if (CpCensus()) {
+            BbStats::asc_acquires.fetch_add(1, std::memory_order_relaxed);
+        }
         break;
     case Op::IndirectBuffer: {
         const auto ib = IndirectBuffer::From(body);
+        // A chained buffer replaces the called one; the queue's own ring (level 0) is not a
+        // called buffer, so its read pointer keeps its meaning and the chain nests as before.
+        if (ib.Chain() && level.depth > 0) {
+            work.walk.Replace({ib.Address(), ib.Dwords()});
+            return Step::Moved;
+        }
         level.at += 1 + body_words;
         work.walk.Push({ib.Address(), ib.Dwords()}, level.depth + 1);
         return Step::Moved;
@@ -269,7 +300,11 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         break;
     case Op::SetShReg: {
         const u32 offset = body[0] & 0xFFFF;
-        const u32 bytes = (body_words - 1) * sizeof(u32);
+        const u32 count = body_words - 1;
+        const u32 bytes = count * sizeof(u32);
+        const u64 guest_pkt =
+            (packet >= level.begin && packet < level.end) ? GuestPacket(level, packet) : 0;
+        BbGnmVerify::OnRegisterPacket(Bank::Sh + offset, body + 1, count, guest_pkt);
         if (offset >= ComputeShOffset && offset <= ComputeShOffset + ComputeWords) {
             ASSERT(bytes <= sizeof(ComputeProgram));
             auto* state = reinterpret_cast<u32*>(&queues[work.queue].cs_state);
@@ -293,6 +328,9 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         if (const auto it = std::ranges::find(work.patches, packet, &Work::IndirectPatch::packet);
             it != work.patches.end()) {
             rasterizer->DispatchIndirect(it->args, 0, DispatchDimsBytes);
+            if (CpCensus()) {
+                NoteAsc(work.queue, BbStats::asc_dispatches, BbStats::asc_queue_dispatches);
+            }
             break;
         }
         auto& cs = GetCsRegs();
@@ -301,6 +339,9 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         cs.dim_z = body[2];
         cs.dispatch_initiator = body[3];
         if (rasterizer && (cs.dispatch_initiator & 1)) {
+            if (CpCensus()) {
+                NoteAsc(work.queue, BbStats::asc_dispatches, BbStats::asc_queue_dispatches);
+            }
             const void* at = packet;
             const u32 vqid = work.queue - 1;
             rasterizer->ScopeMarker("asc[{}]:{}:DispatchDirect", fmt::make_format_args(vqid, at),
@@ -312,6 +353,9 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         // The compute rings' form: the arguments' address in the packet.
         const VAddr args = body[0] | u64(body[1] & 0xFFFF) << 32;
         if (rasterizer && (GetCsRegs().dispatch_initiator & 1)) {
+            if (CpCensus()) {
+                NoteAsc(work.queue, BbStats::asc_dispatches, BbStats::asc_queue_dispatches);
+            }
             const void* at = packet;
             const u32 vqid = work.queue - 1;
             rasterizer->ScopeMarker("asc[{}]:{}:DispatchIndirect",
@@ -343,6 +387,9 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     case Op::MemSemaphore: {
         const auto semaphore = MemSemaphore::From(body);
         if (semaphore.Signals()) {
+            if (census) {
+                NoteAsc(work.queue, BbStats::asc_sem_signals, BbStats::asc_queue_sem_signals);
+            }
             // In stream order: after the dispatches recorded before it.
             if (rasterizer && MemSemaphoreInOrder()) {
                 rasterizer->RunInOrder(&Tasks::MemSemaphoreSignalTask, &semaphore,
@@ -351,6 +398,9 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
                 semaphore.Signal();
             }
             break;
+        }
+        if (census && !retry) {
+            NoteAsc(work.queue, BbStats::asc_sem_waits, BbStats::asc_queue_sem_waits);
         }
         while (!semaphore.Signaled()) {
             // A signal still on the recording thread (or waiting for unsubmitted work).
@@ -361,7 +411,13 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             if (rasterizer && rasterizer->HasUnsubmittedSignals()) {
                 rasterizer->Flush();
             }
+            if (census) {
+                work.waiting_at = packet;
+            }
             return Step::Wait;
+        }
+        if (census) {
+            work.waiting_at = nullptr;
         }
         semaphore.Take();
         break;
@@ -372,7 +428,16 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         // A fence handed to the recording thread counts as written (stream order).
         if (u32 value; wait.Memory() && !BbToggle::Disabled(BbToggle::PendingFenceWaits) &&
                        PendingFenceValue(wait.Address(), value) && wait.TestValue(value)) {
+            if (census && !retry) {
+                NoteAsc(work.queue, BbStats::asc_waits, BbStats::asc_queue_waits);
+            }
+            if (census) {
+                work.waiting_at = nullptr;
+            }
             break;
+        }
+        if (census && !retry) {
+            NoteAsc(work.queue, BbStats::asc_waits, BbStats::asc_queue_waits);
         }
         while (!wait.Test(regs.reg_array.data())) {
             if (rasterizer && !rasterizer->DrawPipeIdle()) {
@@ -383,12 +448,24 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             if (rasterizer && rasterizer->HasUnsubmittedSignals()) {
                 rasterizer->Flush();
             }
+            if (census) {
+                work.waiting_at = packet;
+                if (!retry) {
+                    NoteAsc(work.queue, BbStats::asc_wait_blocks, BbStats::asc_queue_wait_blocks);
+                }
+            }
             return Step::Wait;
+        }
+        if (census) {
+            work.waiting_at = nullptr;
         }
         break;
     }
     case Op::ReleaseMem: {
         const auto release = ReleaseMem::From(body);
+        if (census) {
+            NoteAsc(work.queue, BbStats::asc_releases, BbStats::asc_queue_releases);
+        }
         if (release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64) {
             Diagnostics::NoteLabel(Diagnostics::LabelStep::ComputeDecoded, release.Address(),
                                    release.Value64(), release.Data() == DataSel::Data32 ? 4 : 8);

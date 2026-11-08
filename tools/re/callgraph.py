@@ -10,7 +10,8 @@ split into callers inside and outside the range.
 import struct, sys, bisect, collections
 
 def load(path):
-    f = open(path, 'rb').read()
+    with open(path, 'rb') as stream:
+        f = stream.read()
     phoff, = struct.unpack_from('<Q', f, 0x20); phnum, = struct.unpack_from('<H', f, 0x38)
     segs = [struct.unpack_from('<IIQQQQQQ', f, phoff + 56 * i) for i in range(phnum)]
     text = next(s for s in segs if s[0] == 1 and s[1] & 1)
@@ -68,4 +69,6 @@ def main():
             for fn in sorted(allext):
                 o.write(f'0x{fn:08x} {sizes[fn]}\n')
 
-main()
+
+if __name__ == "__main__":
+    main()

@@ -133,9 +133,12 @@ public:
     /// which replay the stream): the blocks written go to `dirty`, the packet into `checksum`
     /// (equal checksums at a draw mean equal register files).
     /// `touched`: also marks the blocks there (the reset of a CLEAR_STATE then restores only them).
+    /// `packet_guest`: where the packet is in guest memory (the walk may see a copy); 0 when the
+    /// caller only replays a copy and must not feed the BB_GNM_SHADOW writer attribution.
     static void ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet, u64& checksum,
                                             RegDirty* dirty = nullptr,
-                                            Gcn::RegTouched* touched = nullptr, bool hash = true);
+                                            Gcn::RegTouched* touched = nullptr, bool hash = true,
+                                            u64 packet_guest = 0);
     static u64 HashRegisterPacket(u64 checksum, const u32* words, u32 count);
 
     Regs regs{};
@@ -160,15 +163,35 @@ private:
         const u32* prev_at = nullptr; ///< the packet walked before this one, and the header it was walked with
         u32 prev_header = 0;
         int recoveries = 0;
+        const u32* guest_begin = nullptr; ///< `begin` in guest memory (the buffer may be a copy)
     };
+    /// Guest address of a packet in a level (the walk may see a copy of the buffer).
+    static u64 GuestPacket(const Level& level, const u32* packet) {
+        return reinterpret_cast<u64>(level.guest_begin) +
+               u64(packet - level.begin) * sizeof(u32);
+    }
     /// A command buffer and the indirect buffers it called, as a stack.
     struct Walk {
         std::array<Level, 10> levels;
         int top = -1;
-        void Push(std::span<const u32> buffer, int depth, bool prepared = false) {
+        void Push(std::span<const u32> buffer, int depth, bool prepared = false,
+                  const u32* guest = nullptr) {
             ASSERT_MSG(top + 1 < int(levels.size()), "indirect buffers nested too deep");
             const u32* begin = buffer.data();
-            levels[++top] = {begin, begin, begin + buffer.size(), depth, prepared, false, nullptr, 0, 0};
+            levels[++top] = {begin, begin, begin + buffer.size(), depth, prepared, false, nullptr, 0, 0,
+                             guest ? guest : begin};
+        }
+        /// A chained INDIRECT_BUFFER replaces the buffer being walked at the same level: the
+        /// command processor does not return to the dwords after the chain packet.
+        void Replace(std::span<const u32> buffer, const u32* guest = nullptr) {
+            ASSERT(top >= 0);
+            Level& level = levels[top];
+            level.begin = buffer.data();
+            level.at = level.begin;
+            level.end = level.begin + buffer.size();
+            level.prev_at = nullptr;
+            level.prev_header = 0;
+            level.guest_begin = guest ? guest : level.begin;
         }
         bool Done() const {
             return top < 0;
@@ -214,6 +237,14 @@ private:
     enum class Status { Done, Wait };
     enum class Step { Next, Moved, Wait };
 
+public:
+    /// BB_CP_FASTPATH: Off (the regular walk), On (batched register packets and padding),
+    /// Verify (On, every packet also applied the regular way and the results compared).
+    enum class CpFastPath : u8 { Off, On, Verify };
+    static CpFastPath FastPathMode();
+
+private:
+
     struct Queue {
         std::mutex mutex;
         std::deque<std::unique_ptr<Work>> works;
@@ -239,6 +270,9 @@ private:
     void BeginGraphics(Work& work);
     void EndGraphics(Work& work);
     Step Graphics(Work& work, Level& level, const u32* packet, u32 body_words);
+    /// BB_CP_FASTPATH: consumes the run of filler, NOP and register-only packets at
+    /// `level.at`; false when the packet there needs the regular walk (it is left untouched).
+    bool FastPackets(Work& work, Level& level, CpFastPath mode);
     Status RunConstantEngine(Work& work);
     void SetContextRegHints(const u32* body, u32 body_words);
     void Draw(Level& level, Op op, const u32* packet, u32 body_words);

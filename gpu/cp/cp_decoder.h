@@ -247,6 +247,7 @@ private:
     u64 pending_address = 0; ///< an indirect buffer to descend into on the next call
     u32 pending_dwords = 0;
     bool pending = false;
+    bool pending_chain = false; ///< ...and its chain bit: it replaces the current buffer
     Packet current{};
 };
 

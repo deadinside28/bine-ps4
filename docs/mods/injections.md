@@ -1,0 +1,113 @@
+# Shader injections
+
+An injection adds a small program to the end of one **vertex** shader. It sees the final
+clip-space position of the vertex and may change it. This is enough for effects like swaying
+grass, a breathing overlay, or a subtle wobble; it is not a full shader language and cannot
+replace the game's shaders.
+
+Injections are only used by the v2 shader translator. Start the game with
+`BB_SHADER_V2=on`; with `off`, `verify` or `shadow` the old path draws and the log says the
+injection is skipped. They are not part of the release default; they are for modding.
+
+## Files
+
+```text
+mods/Shader Sway/
+  mod.toml
+  shaders/
+    000000000b0acf50.vs.inject.glsl
+```
+
+The file name before `.vs.inject.glsl` is either:
+
+- the vertex program hash (the frame debugger's **Copy VS hash** button; 1–16 hex digits, a
+  leading `0x` is accepted); or
+- `@name`, where the active game profile supplies `render.<name>_vs` (or `render.<name>`). For
+  example `@grass.vs.inject.glsl` asks Bloodborne's profile for `render.grass_vs`, so the mod
+  carries no game hash and can work in another game whose profile uses the same name.
+
+One file per program. A name that is neither a hash nor a known alias is ignored with a message.
+The code runs after the program's epilogue, so `clip` is the position the game wrote after the
+port's depth-range and clip-space conversions. The injection cannot read varyings, textures or
+the game's memory.
+
+## The language
+
+The file is a sequence of semicolon-terminated statements. There is no control flow, no loops and
+no functions of your own.
+
+Values and inputs:
+
+| Name | Type | Meaning |
+|---|---|---|
+| `clip` | `vec4` | the final clip-space position; assign to it to move the vertex |
+| `params[0]`..`params[3]` | `vec4` | the 16 numbers from `[shader_inject]` |
+| `time` | `float` | seconds since the port started |
+| `float`, `vec2`, `vec3`, `vec4` | types | declared locals: `vec4 p = clip;` |
+
+Operators: `+ - * /`, unary `-`, swizzles (`p.xy`, `clip.xyz`), compound assignments
+(`p.x += 1.0;`, `clip.xy = ...;`). A declaration must match its initializer's type exactly.
+Constructors: `vec2(...)`, `vec3(...)`, `vec4(...)`; their arguments must add up to the target's
+number of components. `float(x)` is accepted.
+
+Functions: `sin`, `cos`, `abs`, `sqrt`, `floor`, `fract` (one argument, same type back),
+`dot` (two vectors of the same size), `length` (vector to float), `normalize` (vector to a vector),
+`mix` (two equal values and a float or the same vector), `min`, `max` (two equal types), `clamp`
+(three equal types).
+
+Comments are `// ...` and `/* ... */`. A source is limited to 64 KiB and an expression to 64
+levels of nesting. An empty file is an error.
+
+```glsl
+// A sine sway of this vertex program. params[0] = (x amplitude, y amplitude,
+// spatial frequency, time frequency).
+vec4 p = clip;
+float phase = time * params[0].w + p.x * params[0].z;
+p.x += sin(phase) * params[0].x * p.w;
+p.y += cos(phase * 0.7) * params[0].y * p.w;
+clip = p;
+```
+
+`p.w` is the clip-space `w`; multiplying by it makes the on-screen movement independent of
+distance. Keep amplitudes small (a few percent) or the geometry will visibly break.
+
+## Parameters
+
+The manifest's `[shader_inject]` table supplies up to 16 numbers, four per `params[i]`:
+
+```toml
+[shader_inject]
+params = [0.06, 0.04, 3.0, 1.5]
+```
+
+Missing numbers are zero. The parameters and the source text are part of the program's identity:
+editing either one rebuilds that program's module and pipeline on the next frame. The file is
+polled at most every 400 ms. The injected pipeline itself is not written to the pipeline cache
+(its parameters come from the manifest at run time); the generated module is cached by content.
+
+## Cost and requirements
+
+A program with an injection costs one extra push-constant block per draw: 80 bytes (four `vec4`
+parameters and the clock) after the port's own 128-byte block. A program without an injection
+pays nothing. The Vulkan device must report at least 208 bytes of push constants.
+
+The translator must be v2 (`BB_SHADER_V2=on`). The port logs what it did:
+
+```text
+Mod shader inject: loaded /.../shaders/@grass.vs.inject.glsl (program 9da6aacb)
+Mod shader inject: /.../shaders/@unknown.vs.inject.glsl: the game profile has no render.unknown_vs or render.unknown hash
+Mod shader inject: /.../shaders/bad.vs.inject.glsl: line 2: unknown name 'foo'
+Mod shader inject: 1 injection(s) loaded, but injections need BB_SHADER_V2=on
+```
+
+## Ready example
+
+[`examples/mods/02-injection-sway`](../../examples/mods/02-injection-sway) is a complete sway
+with `@grass` and four parameters. In Bloodborne:
+
+```sh
+BB_SHADER_V2=on BB_MODS_DIR=$PWD/examples/mods bash run.sh
+```
+
+The other examples in that folder are applied too; copy only this folder to an empty mods folder
+if you want to isolate it ([README](README.md#ready-examples)).

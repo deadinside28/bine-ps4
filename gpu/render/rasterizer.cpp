@@ -4,11 +4,20 @@
 // draw recording thread (raster_pipe.cpp), and the per-frame bookkeeping.
 
 #include <mutex>
+#include <optional>
 #include "shim/bb_env.h"
 #include <set>
 #include <string>
 #include <filesystem>
 #include "render/raster_internal.h"
+#include "render/bindless.h"
+#include "memory/writer_census.h"
+#include "render/shader_v2.h"
+#include "render/v2_table.h"
+#include "render/v2_series.h"
+#include "render/shader_v2_real_verify.h"
+#include "render/shader_v2_verify.h"
+#include "upscale/inf_display_fsr1.h"
 #include <vk_mem_alloc.h>
 
 namespace Vulkan {
@@ -22,6 +31,29 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+    // BB_V2_BINDLESS: the set-1 arrays exist before the first v2 module is compiled (the
+    // selection asks Bindless::Available()).
+    if (Bindless::Requested()) {
+        Bindless::Initialize(instance);
+    }
+    // BB_V2_TABLE: the set-2 row buffer exists before the first v2 module is compiled.
+    if (V2Table::Requested()) {
+        V2Table::Initialize(instance, buffer_cache);
+    }
+    // BB_SHADER_V2=verify: the scratch targets and the per-program comparison (raster_verify.cpp).
+    if (ShaderV2::Verify()) {
+        v2_verify = std::make_unique<ShaderV2::Verifier>(instance, scheduler);
+        std::printf("V2 verify: BB_SHADER_V2=verify, every v2 draw is drawn again by the old "
+                    "pipeline and compared on the host\n");
+    }
+    // BB_SHADER_V2=verify2: the real pass copied and compared per program (raster_verify_real.cpp).
+    if (ShaderV2::Verify2()) {
+        v2_real_verify = std::make_unique<ShaderV2::RealVerifier>(instance, scheduler, runtime);
+        std::printf("V2 verify2: BB_SHADER_V2=verify2, every v2 draw is run once with the v2 "
+                    "modules and once with the old pipeline into the real targets; the old result "
+                    "stays in the frame%s\n",
+                    v2_real_verify->All() ? " (every draw; VERIFY2_ALL=1)" : "");
+    }
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     // A program (or fetch shader) that does not look like one yet: the game may have copied it
@@ -46,6 +78,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
+    inf_taa_fsr = std::make_unique<InfTaaFsr>(instance, scheduler, texture_cache, runtime);
+    inf_display_fsr1 =
+        std::make_unique<InfDisplayFsr1>(instance, scheduler, texture_cache, runtime);
+    upscaler->display_override = [this](VAddr address, TemporalUpscaler::Display& display) {
+        return InfDisplayOverride(address, display);
+    };
     vbao = std::make_unique<Vbao>(instance, scheduler, texture_cache, runtime, *camera_motion);
     upscaler->on_upscaled = [this](vk::Image output, u32 width, u32 height) {
         vbao->OnUpscaled(output, width, height);
@@ -77,6 +115,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         // Without resolve workers stage A is the only thread noting reads (PendingReads::Raise).
         pending_reads.single_writer = resolvers == 0;
         pending_resolve.single_writer = true;
+        // The in-place reads are noted by the stage B hook only (it checks OnStageB), so one
+        // thread writes this table too.
+        gpu_reads.single_writer = true;
         if (resolvers != 0) {
             for (u32 i = 0; i < resolvers; ++i) {
                 worker_rings.push_back(std::make_unique<ConstantRing>(instance, scheduler));
@@ -94,6 +135,22 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 Rasterizer::~Rasterizer() = default;
+
+bool Rasterizer::InfDisplayOverride(VAddr address, TemporalUpscaler::Display& display) {
+    if (!inf_display_fsr1) {
+        return false;
+    }
+    InfDisplayFsr1::Display image;
+    if (!inf_display_fsr1->Override(address, image)) {
+        return false;
+    }
+    // BB_PRESENT_DUMP_TRIGGER: this path bypasses the upscaler's own dump of a scaled frame.
+    if (upscaler->PresentDumpDue()) {
+        upscaler->DumpPresented(image.image, image.width, image.height, image.format);
+    }
+    display = {image.image, image.format, image.width, image.height};
+    return true;
+}
 
 namespace {
 // bbport: the pipeline's own type (optional<const ...>): the other one made each draw copy it,
@@ -149,11 +206,189 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
+    if (pipeline->V2Stages() != 0) {
+        BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
+    }
     if (pipelined && FilterDrawPasses()) {
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;
     }
     DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
+}
+
+void Rasterizer::NoteDrawCensus(const GraphicsPipeline* pipeline, const RenderState& state,
+                                bool pass_begins, bool is_indexed, u32 first_vertex,
+                                u32 first_instance, const DrawBindingContext& ctx) {
+    const auto hash = [](const void* data, std::size_t size, u64 seed) {
+        return XXH3_64bits_withSeed(data, size, seed);
+    };
+    DrawCensus::Parts parts;
+    const auto* pipe = pipeline;
+    parts.pipe = hash(&pipe, sizeof(pipe), hash(&state, sizeof(state), 0));
+    for (const auto& info : ctx.image_infos) {
+        const std::array<u64, 3> words{u64(VkSampler(info.sampler)), u64(VkImageView(info.imageView)),
+                                       u64(info.imageLayout)};
+        parts.textures = hash(words.data(), sizeof(words), parts.textures);
+    }
+    // The constant ring's and the stream buffer's bindings are per-draw copies (constants: their
+    // bytes, the first 256); every other buffer a resource the draw reads in place.
+    const auto ring_of = [&](vk::Buffer buffer) -> std::span<u8> {
+        if (buffer == constant_ring->Handle()) {
+            return {constant_ring->Data(0), constant_ring->Data(0) + 1};
+        }
+        for (const auto& ring : worker_rings) {
+            if (buffer == ring->Handle()) {
+                return {ring->Data(0), ring->Data(0) + 1};
+            }
+        }
+        if (auto& stream = buffer_cache.GetStreamBuffer(); buffer == stream.Handle()) {
+            return stream.mapped_data;
+        }
+        return {};
+    };
+    for (const auto& info : ctx.buffer_infos) {
+        parts.sizes = hash(&info.range, sizeof(info.range), parts.sizes);
+        if (const auto copy = ring_of(info.buffer); !copy.empty()) {
+            ++(copy.size() == 1 ? parts.ring_bindings : parts.stream_bindings);
+            if (info.range != VK_WHOLE_SIZE && copy.data()) {
+                parts.constants =
+                    hash(copy.data() + info.offset, std::min<u64>(info.range, 256), parts.constants);
+            }
+            continue;
+        }
+        ++parts.buffer_bindings;
+        const std::array<u64, 3> words{u64(VkBuffer(info.buffer)), u64(info.offset), u64(info.range)};
+        parts.buffers = hash(words.data(), sizeof(words), parts.buffers);
+    }
+    for (u32 i = 0; i < ctx.vertex_binds.num_buffers; ++i) {
+        ++parts.vertex_bindings;
+        const std::array<u64, 2> size{u64(ctx.vertex_binds.host_sizes[i]), u64(ctx.vertex_binds.host_strides[i])};
+        parts.sizes = hash(size.data(), sizeof(size), parts.sizes);
+        const std::array<u64, 2> where{u64(VkBuffer(ctx.vertex_binds.host_buffers[i])),
+                                       u64(ctx.vertex_binds.host_offsets[i])};
+        parts.vertices = hash(where.data(), sizeof(where), parts.vertices);
+    }
+    if (is_indexed) {
+        parts.sizes = hash(&ctx.index_bind.type, sizeof(ctx.index_bind.type), parts.sizes);
+        const std::array<u64, 2> where{u64(VkBuffer(ctx.index_bind.handle)), ctx.index_bind.offset};
+        parts.vertices = hash(where.data(), sizeof(where), parts.vertices);
+    }
+    parts.guest_vertices = ctx.census_guest_vertices ^ (is_indexed ? ctx.census_guest_index * 0x9E3779B97F4A7C15ull : 0);
+    const auto& regs = Regs();
+    const std::array<u32, 4> counts{regs.num_indices, regs.num_instances.NumInstances(),
+                                    first_vertex, first_instance};
+    parts.params = hash(counts.data(), sizeof(counts), 0);
+    const std::array<float, 4> scale{ctx.push_data.xscale, ctx.push_data.xoffset, ctx.push_data.yscale,
+                                     ctx.push_data.yoffset};
+    parts.params = hash(scale.data(), sizeof(scale), parts.params);
+    const auto& dynamic = scheduler.GetDynamicState();
+    const auto& viewports = dynamic.CurrentViewports();
+    const auto& scissors = dynamic.CurrentScissors();
+    parts.params = hash(viewports.data(), viewports.size() * sizeof(viewports[0]), parts.params);
+    parts.params = hash(scissors.data(), scissors.size() * sizeof(scissors[0]), parts.params);
+    parts.constants = hash(ctx.push_data.ud_regs.data(), sizeof(ctx.push_data.ud_regs), parts.constants);
+    parts.constants =
+        hash(ctx.push_data.buf_offsets.data(), sizeof(ctx.push_data.buf_offsets), parts.constants);
+    DrawCensus::Note(parts, pass_begins,
+                     BbStats::gpu_frames.load(std::memory_order_relaxed));
+}
+
+void Rasterizer::NoteV2SeriesCensus(const GraphicsPipeline* pipeline, bool pass_begins,
+                                    const DrawBindingContext& ctx) {
+    const auto hash = [](const void* data, std::size_t size, u64 seed) {
+        return XXH3_64bits_withSeed(data, size, seed);
+    };
+    V2Series::Draw draw;
+    draw.table = pipeline->UsesTable();
+    if (!draw.table) {
+        V2Series::Note(draw, BbStats::gpu_frames.load(std::memory_order_relaxed));
+        return;
+    }
+    draw.pass_begins = pass_begins;
+    draw.barrier = ctx.needs_barrier;
+    draw.pipeline = u64(VkPipeline(pipeline->Handle()));
+    draw.dynamic = scheduler.GetDynamicState().SeriesKey();
+    // The descriptor set: writes by binding, images by view/sampler/layout, buffers by content
+    // when they are the CPU-written rings (a per-draw copy of identical bytes is one state) and
+    // by handle/offset/range otherwise.
+    u64 descriptors = 0;
+    const auto buffer_key = [&](const vk::DescriptorBufferInfo& info) -> u64 {
+        u8* base = nullptr;
+        u64 available = ~0ull;
+        if (info.buffer == constant_ring->Handle()) {
+            base = constant_ring->Data(0);
+        } else {
+            for (const auto& ring : worker_rings) {
+                if (info.buffer == ring->Handle()) {
+                    base = ring->Data(0);
+                    break;
+                }
+            }
+            if (base == nullptr) {
+                if (auto& stream = buffer_cache.GetStreamBuffer(); info.buffer == stream.Handle()) {
+                    base = stream.mapped_data.data();
+                    available = stream.mapped_data.size();
+                }
+            }
+        }
+        if (base != nullptr && info.range != VK_WHOLE_SIZE && info.range <= 4096 &&
+            info.offset + info.range <= available) {
+            return hash(base + info.offset, size_t(info.range), 0x5171E5ull);
+        }
+        if (base != nullptr) {
+            draw.oversized = true;
+        }
+        const std::array<u64, 3> where{u64(VkBuffer(info.buffer)), u64(info.offset),
+                                       u64(info.range)};
+        return hash(where.data(), sizeof(where), 0xB0FFE4ull);
+    };
+    const u64 write_count = ctx.set_writes.size();
+    descriptors = hash(&write_count, sizeof(write_count), descriptors);
+    for (const auto& write : ctx.set_writes) {
+        const std::array<u64, 4> fields{u64(write.dstBinding), u64(write.dstArrayElement),
+                                        u64(write.descriptorCount),
+                                        static_cast<u64>(write.descriptorType)};
+        descriptors = hash(fields.data(), sizeof(fields), descriptors);
+        for (u32 i = 0; i < write.descriptorCount; ++i) {
+            if (write.pImageInfo) {
+                const auto& image = write.pImageInfo[i];
+                const std::array<u64, 3> words{u64(VkSampler(image.sampler)),
+                                               u64(VkImageView(image.imageView)),
+                                               u64(image.imageLayout)};
+                descriptors = hash(words.data(), sizeof(words), descriptors);
+            }
+            if (write.pBufferInfo) {
+                const u64 key = buffer_key(write.pBufferInfo[i]);
+                descriptors = hash(&key, sizeof(key), descriptors);
+            }
+        }
+    }
+    descriptors = hash(&ctx.sampler_lod_bias, sizeof(ctx.sampler_lod_bias), descriptors);
+    draw.descriptors = descriptors;
+    u64 vertices = 0;
+    const std::array<u64, 1> vertex_count{u64(ctx.vertex_binds.num_buffers)};
+    vertices = hash(vertex_count.data(), sizeof(vertex_count), vertices);
+    for (u32 i = 0; i < ctx.vertex_binds.num_buffers; ++i) {
+        const std::array<u64, 4> where{
+            u64(VkBuffer(ctx.vertex_binds.host_buffers[i])),
+            u64(ctx.vertex_binds.host_offsets[i]),
+            u64(ctx.vertex_binds.host_sizes[i]),
+            u64(ctx.vertex_binds.host_strides[i]),
+        };
+        vertices = hash(where.data(), sizeof(where), vertices);
+    }
+    draw.vertices = vertices;
+    const std::array<u64, 3> index{u64(VkBuffer(ctx.index_bind.handle)), ctx.index_bind.offset,
+                                   u64(ctx.index_bind.type)};
+    draw.index = hash(index.data(), sizeof(index), 0x1DE8ull);
+    const bool bindless = pipeline->HasBindless();
+    const bool mod = pipeline->HasModPush();
+    draw.push = bindless || mod;
+    u64 push = hash(&bindless, sizeof(bindless), hash(&mod, sizeof(mod), 0x9055ull));
+    push = hash(&ctx.bindless_push, sizeof(ctx.bindless_push), push);
+    push = hash(&ctx.mod_push, sizeof(ctx.mod_push), push);
+    draw.push_data = push;
+    V2Series::Note(draw, BbStats::gpu_frames.load(std::memory_order_relaxed));
 }
 
 /// The guest memory a draw reads, in its breadcrumb: a GPU stuck in the draw is reported with it
@@ -339,7 +574,10 @@ void Rasterizer::NoteInPlaceVertexReads(const GraphicsPipeline* pipeline, bool i
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
+    auto& ctx = draw_bindings;
+    const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
+    FlushForIdleGpu();
     buffer_cache.NewPacket();
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
@@ -350,23 +588,45 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // Frame generation goes after the display pass's draw, so on leaving this function.
     struct AfterDisplayPass {
         Rasterizer* self = nullptr;
+        bool display_pass = false;
         ~AfterDisplayPass() {
             if (self) {
                 self->RecordPendingFrameGeneration();
+                if (self->inf_taa_fsr) {
+                    self->inf_taa_fsr->OnDisplayPassDrawn();
+                }
+                // Without the draw pipe stage A is this thread: the frame's phase ends here.
+                if (display_pass && !DrawPipe::OnStageB()) {
+                    ++self->inf_jitter_phase;
+                    self->inf_jitter_copies = 0;
+                }
             }
         }
     } after_display_pass;
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
-    if (camera_motion->Enabled() && regs.color_buffers[0] &&
-        FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+    const bool display_pass = regs.color_buffers[0] &&
+                              FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address());
+    // BB_GPU_PROFILE: the display pass is the frame boundary. It used to be NoteFrameStart's
+    // job, but that runs only with camera motion (an upscaler), so with BB_UPSCALER=none the
+    // profile's slices never rotated and never printed.
+    if (display_pass) {
+        if (auto* profiler = GpuProfiler::Get()) {
+            profiler->BeginFrame();
+        }
+    }
+    if (display_pass && (camera_motion->Enabled() || inf_taa_fsr->Enabled() ||
+                         inf_taa_fsr->SceneJitterEnabled())) {
         after_display_pass.self = this;
+        after_display_pass.display_pass = true;
+    }
+    if (camera_motion->Enabled() && regs.color_buffers[0] && display_pass) {
         scene_started = false;
         DumpTracedInputs();
         DumpPassImages('p');
         upscaler->OnDisplayPassStart(regs.color_buffers[0].Address());
-        vbao->OnDisplayPass(cb_descs[0].first);
-        camera_motion->OnDisplayPass(cb_descs[0].first);
+        vbao->OnDisplayPass(ctx.cb_descs[0].first);
+        camera_motion->OnDisplayPass(ctx.cb_descs[0].first);
         if (upscaler->OnFrameStart()) {
             object_motion->InvalidateHistory();
             camera_motion->InvalidateHistory();
@@ -377,6 +637,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         static const char* scene_debug = bb_env("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
         scene_targets->debug = scene_debug_frame;
+    }
+    // bbport: the game's display pass replaced by FSR 1 over the finished frame (inFAMOUS,
+    // BB_INF_FSR1=1): the previous draw's target is the frame, the host image is presented.
+    // One upscaler at a time: with the generic upscaler on, its (possibly reduced) scene is not
+    // the finished frame this path expects, so leave the display pass alone (as the TAA hook).
+    if (inf_display_fsr1 && regs.color_buffers[0] && display_pass &&
+        !upscaler->Accumulating() && !upscaler->RasterScaling()) {
+        const VideoCore::ImageInfo display_info{regs.color_buffers[0], CbExtent(0)};
+        if (inf_display_fsr1->OnDisplayDraw(regs.color_buffers[0].Address(), ctx.cb_descs[0].first,
+                                            display_info.pixel_format)) {
+            if (!camera_motion->Enabled()) {
+                NoteFrameStart();
+            }
+            return;
+        }
     }
     // BB_SKIP_PS=hash[,hash...] (diagnostics): draws with these pixel shaders are left out.
     static const std::vector<u64> skipped_ps = [] {
@@ -399,9 +674,24 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (IsNoopDraw(regs, pipeline)) {
         return;
     }
+    // BB_SHADER_V2=verify2: once a program pair agreed, its later draws run the old pipeline
+    // only (the frame keeps the old result, and the pair pays no copies again). The old pipeline
+    // was selected by the GPU command thread for the v2 pipeline pointer.
+    const bool verify2_candidate = ShaderV2::Verify2() && v2_real_verify != nullptr &&
+                                   pipeline->V2Stages() != 0;
+    if (verify2_candidate) {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+        const u64 ps_hash = ps != nullptr ? ps->pgm_hash : 0;
+        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, {}, false);
+            old != nullptr && v2_real_verify->DrawDone(vs_hash, ps_hash)) {
+            pipeline = old;
+            used_prepared = nullptr;
+        }
+    }
     // bbport: the key guide icons for the device in use (a change: uploaded before this draw).
     prompts->Update();
-    bind_prepared = used_prepared;
+    ctx.bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
 
@@ -465,15 +755,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &all});
         });
     }
-    PrepareRenderState(pipeline);
+    const size_t prepared_before = split_verify ? scheduler.CurrentRecordBytes() : 0;
+    PrepareRenderState(pipeline, ctx);
     // BB_SKIP_EMPTY_DRAWS=1 (experiment): a draw without a pixel shader, colour targets or a depth
     // or stencil test writes nothing here (the game's depth decompress and resummarize passes:
     // full-screen, a 16384x16384 area; 1.75 ms a frame on a Steam Deck). Their samples still
     // reach the occlusion count otherwise; skipped, they do not.
     static const bool skip_empty = bb_env_on("BB_SKIP_EMPTY_DRAWS");
     const bool empty_draw =
-        !pipeline->GetStages()[u32(Shader::SwStage::Fragment)] && !db_desc.first &&
-        std::ranges::none_of(std::span{cb_descs}.first(std::bit_width(
+        !pipeline->GetStages()[u32(Shader::SwStage::Fragment)] && !ctx.db_desc.first &&
+        std::ranges::none_of(std::span{ctx.cb_descs}.first(std::bit_width(
                                  pipeline->GetGraphicsKey().mrt_mask)),
                              [](const auto& cb) { return bool(cb.first); });
     // The game's depth decompress passes (DB_RENDER_CONTROL compress disables, resummarize,
@@ -486,23 +777,91 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                  render_control.stencil_compress_disable ||
                                  render_control.resummarize_enable || render_control.decompress_enable;
     if (empty_draw && (skip_empty || (decompress_pass && !keep_decompress))) {
-        bind_prepared = nullptr;
+        ctx.bind_prepared = nullptr;
         return;
     }
-    NoteUpscalerDraw(pipeline);
-    const PreparedDraw* draw_prepared = bind_prepared;
+    NoteUpscalerDraw(pipeline, ctx);
+    const PreparedDraw* draw_prepared = ctx.bind_prepared;
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
-    draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+    ctx.draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
     read_draw = {pipeline, index_offset, is_indexed};
     ui_trace_draw = {index_offset, is_indexed};
-    const bool bound = BindResources(pipeline);
-    bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
-    const bool inputs_resolved = draw_inputs.resolved;
-    draw_inputs.pending = false;
+    // The frame debugger's key must describe this draw only: ResolveVertexBuffers leaves these
+    // alone when a draw has no vertex bindings, and a non-indexed draw would inherit the index
+    // address of the previous one.
+    ctx.census_guest_vertices = 0;
+    ctx.census_guest_index = 0;
+    // Without the draw pipe, this thread packs and records the draw: pick the pass's jitter
+    // before its constants are copied. With it, PostDraw did so on stage A.
+    if (!DrawPipe::OnStageB()) {
+        UpdateJitterPass(pipeline);
+    }
+    const bool bound = BindResources(pipeline, ctx);
+    if (split_verify && scheduler.CurrentRecordBytes() != prepared_before) {
+        split_prepare_records.fetch_add(1, std::memory_order_relaxed);
+    }
+    ctx.bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
+    bool inputs_resolved = ctx.draw_inputs.resolved;
+    ctx.draw_inputs.pending = false;
     if (!bound) {
         read_draw = {};
         return;
+    }
+    // bbport frame debugger: hide this draw, or isolate one. A display pass always goes through:
+    // skipping it would leave the presented image unchanged. The key is computed only while a
+    // capture or a filter is on (`WantsDraws` is two relaxed loads otherwise).
+    u64 debug_key = 0;
+    if (FrameCapture::WantsDraws()) {
+        const auto [debug_vertex, debug_instance] = GetDrawOffsets(
+            regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
+        debug_key = FrameDebugKey(pipeline, ctx, is_indexed, index_offset, regs.num_indices,
+                                  regs.num_instances.NumInstances(), debug_vertex, debug_instance);
+        if (!display_pass && FrameCapture::ShouldSkip(debug_key)) {
+            read_draw = {};
+            ResetBindings(false, ctx);
+            scheduler.KickRecording();
+            return;
+        }
+    }
+    // bbport: FSR 3 in place of inFAMOUS's own TAA resolve (BB_INF_TAA_FSR=1). The compute
+    // dispatch lands where the guest draw would; its colour and depth are already bound.
+    // One temporal upscaler at a time: with the generic upscaler on, its (possibly reduced)
+    // scene is not the input this module expects, so leave the game's resolve alone.
+    if (inf_taa_fsr->Enabled() && !upscaler->Accumulating() && !upscaler->RasterScaling() &&
+        std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1 && !ctx.db_desc.first) {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        // The phase its packet carried on stage A: the scene draws of this frame had the same,
+        // and so did the camera copies (the count says whether any were actually shifted).
+        const u32 jitter_phase =
+            DrawPipe::OnStageB() ? packet_jitter_phase : inf_jitter_phase;
+        const u32 jitter_copies =
+            DrawPipe::OnStageB() ? packet_jitter_copies : inf_jitter_copies;
+        const std::array<float, 2> game_jitter =
+            DrawPipe::OnStageB() ? packet_game_jitter : inf_game_jitter;
+        // BB_PASS_DUMP=scene-color0,scene-depth: at the display pass the game may already have
+        // cleared or reused the scene targets (the native TAA resolve in modes 3/4 does not keep
+        // the depth alive the way the FSR replacement does). The TAA resolve draw still has them.
+        if (ps && inf_taa_fsr->IsTaaResolve(ps->pgm_hash)) {
+            static const bool log_jitter = bb_env_on("BB_INF_JITTER_LOG_TARGETS");
+            static u64 logged_frame = ~0ull;
+            const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
+            if (log_jitter && frame != logged_frame) {
+                logged_frame = frame;
+                std::printf("Inf jitter: copies %u packet %u phase %u\n", inf_jitter_copies,
+                            jitter_copies, jitter_phase);
+            }
+            DumpPassImages('t');
+        }
+        if (ps && inf_taa_fsr->OnTaaDraw(ps->pgm_hash, ctx.cb_descs[0].first, ctx.bound_images,
+                                         jitter_phase, jitter_copies, game_jitter)) {
+            ctx.bind_prepared = nullptr;
+            ctx.draw_inputs = {};
+            read_draw = {};
+            ResetBindings(false, ctx);
+            scheduler.KickRecording();
+            return;
+        }
     }
     // BB_EXP_EXTRA_BREAKS=N (experiment): the render pass ended before every Nth draw, to measure
     // what a break costs.
@@ -519,28 +878,49 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     ++work_total;
-    const auto state = BeginRendering(pipeline);
+    const auto& state = BeginRendering(pipeline, ctx);
+
+    // BB_SHADER_V2=verify2: a pass the copies cannot represent (MSAA, layers, a feedback loop,
+    // an upscaler/reduced proxy, an unsupported format) runs the old pipeline for this draw, so
+    // the frame stays the old one. The v2 pair is retried on a later draw of the same pair.
+    bool verify2_draw = verify2_candidate && pipeline->V2Stages() != 0;
+    if (verify2_draw && !Verify2CanCapture(state, ctx)) {
+        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, {}, false)) {
+            ResetBindings(false, ctx);
+            pipeline = old;
+            used_prepared = nullptr;
+            ctx.bind_prepared = nullptr;
+            ctx.draw_inputs = {pipeline, nullptr, index_offset, is_indexed, true, false};
+            read_draw = {pipeline, index_offset, is_indexed};
+            if (!BindResources(pipeline, ctx)) {
+                ResetBindings(false, ctx);
+                return;
+            }
+            inputs_resolved = ctx.draw_inputs.resolved;
+        }
+        verify2_draw = false;
+    }
 
     if (!inputs_resolved) {
-        ResolveVertexBuffers(pipeline, draw_prepared);
+        ResolveVertexBuffers(pipeline, draw_prepared, ctx);
         if (is_indexed) {
-            ResolveIndexBuffer(index_offset);
+            ResolveIndexBuffer(index_offset, ctx);
         }
     }
     read_draw = {};
-    EmitVertexBuffers();
+    EmitVertexBuffers(ctx);
     if (is_indexed) {
-        EmitIndexBuffer();
+        EmitIndexBuffer(ctx);
     }
     if (VertexInPlaceDiag() && !in_place_streams.empty()) {
         NoteInPlaceVertexReads(pipeline, is_indexed, index_offset);
     }
 
-    if (needs_barrier) {
+    if (ctx.needs_barrier) {
         runtime.FlushBarriers();
     }
 
-    ScaleToTarget(pipeline);
+    ScaleToTarget(pipeline, ctx);
     if (motion_draw && motion_geometry) {
         BB_SECTION(Motion);
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -614,7 +994,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
             std::printf("\n");
         }
-        push_data.motion_param = 0;
+        ctx.push_data.motion_param = 0;
         bool moving = !gated;
         if (!moving) {
             BB_SECTION(MotionGate);
@@ -656,7 +1036,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
             }
             BB_SECTION(MotionPrepare);
-            push_data.motion_param = object_motion->PrepareDraw({
+            ctx.push_data.motion_param = object_motion->PrepareDraw({
                 .shader = vs.pgm_hash,
                 .geometry = motion_geometry,
                 .indices = index_address,
@@ -689,29 +1069,50 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }();
         trace_inputs && pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == trace_inputs) {
         traced_inputs.clear();
-        for (const auto& info : buffer_infos) {
+        for (const auto& info : ctx.buffer_infos) {
             if (info.buffer && info.range != VK_WHOLE_SIZE && info.range <= 65536) {
                 traced_inputs.push_back({info.buffer, info.offset, info.range});
             }
         }
-        for (u32 i = 0; i < vertex_binds.num_buffers; ++i) {
-            if (vertex_binds.host_buffers[i] && vertex_binds.host_sizes[i] <= 65536) {
-                traced_inputs.push_back({vertex_binds.host_buffers[i], vertex_binds.host_offsets[i],
-                                         vertex_binds.host_sizes[i]});
+        for (u32 i = 0; i < ctx.vertex_binds.num_buffers; ++i) {
+            if (ctx.vertex_binds.host_buffers[i] && ctx.vertex_binds.host_sizes[i] <= 65536) {
+                traced_inputs.push_back({ctx.vertex_binds.host_buffers[i], ctx.vertex_binds.host_offsets[i],
+                                         ctx.vertex_binds.host_sizes[i]});
             }
         }
         traced_inputs_frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
     }
-    BeginDraw(pipeline, state, is_indexed,
-              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1);
-
+    const bool census_pass_begins = DrawCensus::Enabled() && scheduler.WillBeginRendering(state);
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
+    const u32 num_indices = regs.num_indices;
+    const u32 num_instances = regs.num_instances.NumInstances();
+    const u32 first_vertex = vertex_offset;
+    const u32 first_instance = instance_offset;
+    VerifyDraw verify{};
+    const bool verify_draw =
+        (ShaderV2::Verify() || verify2_draw) && pipeline->V2Stages() != 0;
+    if (verify_draw) {
+        verify.num_indices = num_indices;
+        verify.num_instances = num_instances;
+        verify.first_vertex = first_vertex;
+        verify.first_instance = first_instance;
+    }
+    BeginDraw(pipeline, state, is_indexed,
+              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx,
+              verify_draw ? &verify : nullptr);
+
+    if (DrawCensus::Enabled()) {
+        NoteDrawCensus(pipeline, state, census_pass_begins, is_indexed, vertex_offset,
+                       instance_offset, ctx);
+    }
+    if (V2Series::CensusEnabled()) {
+        NoteV2SeriesCensus(pipeline, scheduler.WillBeginRendering(state), ctx);
+    }
 
     // The handle is taken where the draw is recorded: a deferred compile may still run.
     const Pipeline* const pipe = pipeline;
-    const u32 num_indices = regs.num_indices;
     // BB_TRACE_PIPELINE=vs hash (diagnostics, the flicker): its pipeline handle and push data,
     // printed when they differ from its previous draw.
     if (static const u64 traced_pipeline = [] {
@@ -721,8 +1122,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         traced_pipeline && vs_info.pgm_hash == traced_pipeline) {
         static VkPipeline last_handle{};
         static std::array<float, 4> last_push{};
-        const std::array<float, 4> push{push_data.xscale, push_data.xoffset, push_data.yscale,
-                                        push_data.yoffset};
+        const std::array<float, 4> push{ctx.push_data.xscale, ctx.push_data.xoffset, ctx.push_data.yscale,
+                                        ctx.push_data.yoffset};
         static u32 prints = 0;
         const vk::Pipeline handle = pipeline->Handle();
         if ((VkPipeline(handle) != last_handle || push != last_push) && prints++ < 2000) {
@@ -736,9 +1137,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             last_push = push;
         }
     }
-    const u32 num_instances = regs.num_instances.NumInstances();
-    const u32 first_vertex = vertex_offset;
-    const u32 first_instance = instance_offset;
     const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     Breadcrumbs::Crumb crumb{
         .kind = is_indexed ? Breadcrumbs::Kind::DrawIndexed : Breadcrumbs::Kind::Draw,
@@ -782,6 +1180,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
         }
     });
+    // BB_SHADER_V2=verify2: the draw above ran with the v2 modules into the real targets. Copy its
+    // result, restore the pre-draw targets, replay the old pipeline and compare; the old result
+    // is what the frame keeps.
+    if (verify2_draw) {
+        Verify2End(pipeline, state, is_indexed, ctx, verify);
+    }
     // BB_TRACE_SHADER with BB_GPU_PROFILE: a mark right after the traced vertex shader's draws,
     // so the profile splits their pass into the draw and what follows it unlabeled.
     if (auto* profiler = GpuProfiler::Get()) {
@@ -799,15 +1203,67 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (ps_info->images.size() > 1) {
             const auto& res = ps_info->images[1];
             const auto& entry = CachedImageDescEntry(res.GetSharp(*ps_info), res);
-            if (entry.found_generation == texture_cache.RegistryGeneration()) {
+            if (texture_cache.HoldsRangeGeneration(entry.found_generation,
+                                                   entry.desc.info.guest_address,
+                                                   entry.desc.info.guest_size)) {
                 normals = entry.found_id;
             }
         }
-        vbao->OnAoPass(cb_descs[0].first, normals, upscaler->Accumulating());
+        vbao->OnAoPass(ctx.cb_descs[0].first, normals, upscaler->Accumulating());
     }
     if (FrameCapture::Active()) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        FrameCapture::Draw(vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices, num_instances);
+        // The frame picker replays the draw with the game's depth (EQUAL, no write): a fragment
+        // owns the pixel only if its depth equals what the real draw left there, so a pass with
+        // the depth test off (post, HUD) cannot win and a surface hidden behind another fails.
+        // The depth write is not required (a prepass may have written it and the colour pass tests
+        // without writing); a draw whose visible fragments do not match the stored depth (drawn
+        // before it was written) gets no ID. The ID target is 1080p and single sampled like the
+        // picked pass (the replay shares its depth attachment). Display-buffer passes are kept:
+        // Bloodborne renders its scene into the VideoOut buffers.
+        const auto& gkey = pipeline->GetGraphicsKey();
+        const bool pickable =
+            state.num_color_attachments > 0 && state.num_layers == 1 &&
+            state.depth_stencil_attachment.has_depth && gkey.depth_samples == 1 &&
+            state.width == FrameCapture::PickTargetWidth &&
+            state.height == FrameCapture::PickTargetHeight && regs.depth_control.depth_enable;
+        // BB_PICK_DEBUG=1: one line per distinct draw state of each pick capture, so the frame's
+        // pass layout is visible without flooding the log.
+        static const bool pick_debug = bb_env_on("BB_PICK_DEBUG");
+        static u64 pick_seen = 0;
+        static u32 pick_states = 0;
+        if (!FrameCapture::PickRecording()) {
+            pick_seen = 0;
+            pick_states = 0;
+        } else if (pick_debug && pick_states < 64) {
+            const u64 signature =
+                (u64(state.width) << 32) | (u64(state.height) << 16) |
+                (u64(state.num_color_attachments) << 12) | (u64(state.num_layers) << 8) |
+                (u64(state.depth_stencil_attachment.has_depth) << 7) |
+                (u64(gkey.depth_samples) << 5) | (u64(display_pass) << 4) |
+                (u64(regs.depth_control.depth_enable) << 3) |
+                (u64(regs.depth_control.depth_write_enable) << 2) | u64(pickable);
+            if (signature != pick_seen) {
+                pick_seen = signature;
+                ++pick_states;
+                std::printf("Frame picker: state display %d colours %u layers %u %ux%u depth %d "
+                            "samples %u z %d zw %d pickable %d vs %016llx idx %u\n",
+                            int(display_pass), state.num_color_attachments, state.num_layers,
+                            state.width, state.height,
+                            int(state.depth_stencil_attachment.has_depth), gkey.depth_samples,
+                            int(regs.depth_control.depth_enable),
+                            int(regs.depth_control.depth_write_enable), int(pickable),
+                            static_cast<unsigned long long>(vs_info.pgm_hash), num_indices);
+            }
+        }
+        const u32 pick_id =
+            FrameCapture::Draw(debug_key, std::hash<GraphicsPipelineKey>{}(gkey),
+                               vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices,
+                               num_instances, first_vertex, first_instance, pickable);
+        if (pick_id != 0) {
+            RecordPickDraw(pipeline, state, is_indexed, num_indices, num_instances, first_vertex,
+                           first_instance, pick_id);
+        }
         if (const auto& bc = regs.blend_control[0]; bc.enable && regs.color_buffers[0]) {
             char note[128];
             std::snprintf(note, sizeof(note), "\n  blend ps %08x idx %u: src %u dst %u func %u z %u%u",
@@ -818,7 +1274,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             FrameCapture::Note(note);
         }
         // Shadow maps and clears: where the draw lands in its depth target and how it clears.
-        if (db_desc.first && (texture_cache.GetImage(db_desc.first).info.size.width >= 2048 ||
+        if (ctx.db_desc.first && (texture_cache.GetImage(ctx.db_desc.first).info.size.width >= 2048 ||
                               regs.depth_render_control.depth_clear_enable ||
                               regs.depth_render_control.stencil_clear_enable)) {
             const auto& vp = regs.viewports[0];
@@ -834,7 +1290,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                           u32(regs.depth_render_control.stencil_clear_enable),
                           u32(state.depth_stencil_attachment.depth_clear),
                           (unsigned long long)regs.depth_htile_data_base.GetAddress(),
-                          u32(db_desc.second.view_info.range.base.layer),
+                          u32(ctx.db_desc.second.view_info.range.base.layer),
                           u32(regs.depth_control.depth_func),
                           u32(regs.depth_control.depth_enable),
                           u32(regs.depth_control.depth_write_enable),
@@ -845,40 +1301,91 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     static const bool watch = bb_env_on("BB_DRAW_WATCH");
     if (watch) {
-        WatchDraw(pipeline, state);
+        WatchDraw(pipeline, state, ctx);
     }
 
     BB_SECTION(Kick);
-    ResetBindings(false);
+    ResetBindings(false, ctx);
     scheduler.KickRecording();
 }
 
-void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline) {
+void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
+                                 const DrawBindingContext& ctx) {
     // Single-target passes: the upscaler looks for the scene's and the UI's (UiComposition).
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
-                         cb_descs[0].first, db_desc.first,
+                         ctx.cb_descs[0].first, ctx.db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
 }
 
-void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
-    UiEdgeStretch(pipeline);
+void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline, DrawBindingContext& ctx) {
+    UiEdgeStretch(pipeline, ctx);
     // Screen-space (clip disabled) draws into the upscaler's output-size images.
-    push_data.xscale *= target_scale[0];
-    push_data.xoffset *= target_scale[0];
-    push_data.yscale *= target_scale[1];
-    push_data.yoffset *= target_scale[1];
+    ctx.push_data.xscale *= target_scale[0];
+    ctx.push_data.xoffset *= target_scale[0];
+    ctx.push_data.yscale *= target_scale[1];
+    ctx.push_data.yoffset *= target_scale[1];
 }
 
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
-                           bool is_indexed, bool jitter_eligible) {
-    // The upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
+                           bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx,
+                           const VerifyDraw* verify) {
+    // BB_DRAW_SPLIT=verify: this is the record phase; everything before it (BindResources,
+    // BeginRendering, the vertex/index resolves, ScaleToTarget, the motion parameters) is
+    // preparation and may fill the context. The record phase must only read it. The snapshot
+    // and the check are out of line: when the split is not being verified, the record path
+    // pays one predictable branch.
+    const bool split_verify = draw_split_verify;
+    if (split_verify) {
+        CaptureDrawSplit(ctx);
+    }
     draw_jitter = {};
-    if (jitter_eligible && upscaler->Enabled() && db_desc.first &&
-        db_desc.first == camera_motion->Depth()) {
+    // BB_INF_TAA_JITTER: the scene's sub-pixel shift is a viewport offset, not a changed
+    // projection matrix. It moves every rasterized draw by the same fraction of a pixel, whether
+    // its vertex shader builds clip.xy from the camera constant buffer or from a per-instance
+    // MVP that already contains the camera; the depth prepass and the G-buffer therefore land on
+    // the same pixel grid. Stage A marked the scene draws; the packet carries the frame's phase.
+    const bool stage_b = DrawPipe::OnStageB();
+    const u32 jitter_phase = stage_b ? packet_jitter_phase : inf_jitter_phase;
+    const bool scene_draw = stage_b ? packet_jitter_scene != 0 : jitter_scene_draw;
+
+    if (scene_draw && inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled()) {
+        draw_jitter = inf_taa_fsr->JitterForPhase(jitter_phase);
+    } else if (jitter_eligible && upscaler->Enabled() && ctx.db_desc.first &&
+               ctx.db_desc.first == camera_motion->Depth()) {
+        // The generic upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
         draw_jitter = upscaler->Jitter();
+    }
+    // BB_SHADER_V2=verify2: the pass's clears were stored when it began; the snapshot and the
+    // replay must not clear again. The caller's `state` still carries them for its own uses.
+    const bool verify2 = verify != nullptr && ShaderV2::Verify2();
+    // The cleared copy only exists for verify2: a 300-byte copy per draw for nothing was ~1 %
+    // of the draw thread.
+    RenderState verify_state;
+    const RenderState* draw_state_ptr = &state;
+    if (verify2) {
+        verify_state = state;
+        for (u32 i = 0; i < verify_state.num_color_attachments; ++i) {
+            verify_state.color_attachments[i].is_clear = 0;
+        }
+        verify_state.depth_stencil_attachment.depth_clear = false;
+        verify_state.depth_stencil_attachment.stencil_clear = false;
+        draw_state_ptr = &verify_state;
+    }
+    const RenderState& draw_state = *draw_state_ptr;
+    // BB_SHADER_V2=verify: the same draw with the old modules and with the v2 pair into scratch
+    // targets, compared after a finish. Before this draw's own state is recorded: the finish
+    // starts a new command buffer, so the vertex binds and the pass are recorded again below.
+    // verify2: snapshot the real pass's targets here (after its clears, before the v2 draw) and
+    // reopen the pass without clears; the draw below is the real one.
+    if (verify != nullptr) {
+        if (verify2) {
+            Verify2Begin(pipeline, state, is_indexed, ctx, *verify);
+        } else {
+            VerifyV2Draw(pipeline, state, is_indexed, ctx, *verify);
+        }
     }
     // A new render pass sets its viewports and scissors again, even when the state tracker has
     // them already: single frames were drawn with the 960x540 viewport of the passes before (the
@@ -887,10 +1394,10 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
     if (dynamic_always) {
         scheduler.GetDynamicState().Invalidate();
-    } else if (scheduler.WillBeginRendering(state)) {
+    } else if (scheduler.WillBeginRendering(draw_state)) {
         scheduler.GetDynamicState().InvalidateViewports();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+    UpdateDynamicState(pipeline, is_indexed, ctx);
     // BB_DISPLAY_WATCH=1 (diagnostics): every draw into a display buffer, with its sizes and state.
     static const bool display_watch = bb_env("BB_DISPLAY_WATCH") != nullptr;
     // BB_DISPLAY_WATCH_TARGET=addr: also every draw into that color target.
@@ -904,31 +1411,31 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         const auto& rvp = Regs().viewports[0];
         std::printf("Display watch regs: vp0 %g %g %g %g vte %#x jitter %g,%g new pass %d\n", rvp.xscale,
                     rvp.xoffset, rvp.yscale, rvp.yoffset, std::bit_cast<u32>(Regs().viewport_control),
-                    draw_jitter[0], draw_jitter[1], int(scheduler.WillBeginRendering(state)));
+                    draw_jitter[0], draw_jitter[1], int(scheduler.WillBeginRendering(draw_state)));
         const auto& ds = scheduler.GetDynamicState();
         const auto& vps = ds.CurrentViewports();
         const auto& scs = ds.CurrentScissors();
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        const auto& image = texture_cache.GetImage(cb_descs[0].first).info;
+        const auto& image = texture_cache.GetImage(ctx.cb_descs[0].first).info;
         std::printf("Display watch: gpu frame %llu flips %llu vs %08x ps %08x pass %ux%u image %ux%u scale %g,%g "
                     "vp %g,%g %gx%g sc %d,%d %ux%u clipoff %d push %g,%g,%g,%g\n",
                     (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed),
                     (unsigned long long)FrameCapture::Flips(),
                     u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), u32(ps ? ps->pgm_hash : 0),
-                    state.width, state.height, image.size.width, image.size.height, target_scale[0],
+                    draw_state.width, draw_state.height, image.size.width, image.size.height, target_scale[0],
                     target_scale[1], vps.empty() ? 0.f : vps[0].x, vps.empty() ? 0.f : vps[0].y,
                     vps.empty() ? 0.f : vps[0].width, vps.empty() ? 0.f : vps[0].height,
                     scs.empty() ? 0 : scs[0].offset.x, scs.empty() ? 0 : scs[0].offset.y,
                     scs.empty() ? 0u : scs[0].extent.width, scs.empty() ? 0u : scs[0].extent.height,
-                    int(Regs().IsClipDisabled()), push_data.xscale, push_data.xoffset,
-                    push_data.yscale, push_data.yoffset);
+                    int(Regs().IsClipDisabled()), ctx.push_data.xscale, ctx.push_data.xoffset,
+                    ctx.push_data.yscale, ctx.push_data.yoffset);
     }
-    MarkPass(pipeline, state);
-    const bool pass_begins = scheduler.WillBeginRendering(state);
+    MarkPass(pipeline, draw_state, ctx);
+    const bool pass_begins = scheduler.WillBeginRendering(draw_state);
     if (occlusion) {
         occlusion->SetPassScale(target_scale[0] * target_scale[1]); // samples at the game's size
     }
-    scheduler.BeginRendering(state);
+    scheduler.BeginRendering(draw_state);
     // BB_GPU_PROFILE_DRAWS=1: the pass's beginning (what its boundary recorded, its load ops) apart
     // from its draws.
     if (auto* profiler = GpuProfiler::Get(); profiler && pass_begins) {
@@ -941,10 +1448,9 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // dispatch (OcclusionQueries::Suspend), and the driver keeps one set of push constants for
     // compute and graphics. Its 8 bytes over xoffset/yoffset drew single frames shifted by half the
     // screen (docs/Flicker_2026-10-18.ru.md).
-    {
-        BB_SECTION(PipelineBind);
-        pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
-                                {buffer_infos.data(), buffer_infos.size()});
+    RecordDrawBindings(*pipeline, ctx);
+    if (split_verify) {
+        CheckDrawSplit(ctx);
     }
 }
 
@@ -1013,9 +1519,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .vertex_sgpr_offset = vertex_sgpr_offset,
         .instance_sgpr_offset = instance_sgpr_offset,
     };
+    indirect_params = params;
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
     if (!pipeline) {
         return;
+    }
+    if (pipeline->V2Stages() != 0) {
+        BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
     const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count};
     if (pipelined) {
@@ -1027,15 +1537,32 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
                                     const IndirectDraw& indirect) {
+    auto& ctx = draw_bindings;
+    const bool split_verify = draw_split_verify;
     ++work_after_early;
     ++work_total;
     buffer_cache.NewPacket();
+    if (V2Series::CensusEnabled()) {
+        V2Series::NoteOther();
+    }
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
     if (IsNoopDraw(Regs(), pipeline)) {
         return;
+    }
+    // BB_SHADER_V2=verify2: an already compared pair runs the old pipeline only.
+    const bool verify2_candidate = ShaderV2::Verify2() && v2_real_verify != nullptr &&
+                                   pipeline->V2Stages() != 0;
+    if (verify2_candidate) {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+        const u64 ps_hash = ps != nullptr ? ps->pgm_hash : 0;
+        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, indirect_params, true);
+            old != nullptr && v2_real_verify->DrawDone(vs_hash, ps_hash)) {
+            pipeline = old;
+        }
     }
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
@@ -1044,14 +1571,23 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // Indirect arguments may be GPU-written: leave these draws on camera fallback.
     motion_draw = false;
     motion_geometry = 0;
-    PrepareRenderState(pipeline);
-    NoteUpscalerDraw(pipeline);
-    if (!BindResources(pipeline)) {
+    const size_t prepared_before = split_verify ? scheduler.CurrentRecordBytes() : 0;
+    PrepareRenderState(pipeline, ctx);
+    NoteUpscalerDraw(pipeline, ctx);
+    // Without the draw pipe this thread classifies the draw as DrawRecord does; otherwise the
+    // packet's stage-A flag is used by BeginDraw.
+    if (!DrawPipe::OnStageB()) {
+        UpdateJitterPass(pipeline);
+    }
+    if (!BindResources(pipeline, ctx)) {
         return;
+    }
+    if (split_verify && scheduler.CurrentRecordBytes() != prepared_before) {
+        split_prepare_records.fetch_add(1, std::memory_order_relaxed);
     }
     const auto [buffer, base] =
         buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
+    ctx.needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
     // The arguments checked on the GPU first (vk_indirect_guard.h): a dispatch, outside the
     // render pass.
     vk::Buffer checked_args = buffer->Handle();
@@ -1060,34 +1596,63 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (!indirect_guard) {
             indirect_guard = std::make_unique<IndirectGuard>(instance, scheduler);
         }
-        if (needs_barrier) {
+        if (ctx.needs_barrier) {
             runtime.FlushBarriers();
-            needs_barrier = false;
+            ctx.needs_barrier = false;
         }
         scheduler.EndRendering();
         std::tie(checked_args, checked_offset) =
             indirect_guard->CheckDrawArgs(*buffer, base, stride, max_count, is_indexed);
     }
-    const auto state = BeginRendering(pipeline);
+    const auto& state = BeginRendering(pipeline, ctx);
 
-    BindVertexBuffers(pipeline);
+    // BB_SHADER_V2=verify2: an unrepresentable pass runs the old pipeline for this draw.
+    bool verify2_draw = verify2_candidate && pipeline->V2Stages() != 0;
+    if (verify2_draw && !Verify2CanCapture(state, ctx)) {
+        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, indirect_params, true)) {
+            ResetBindings(false, ctx);
+            pipeline = old;
+            ctx.bind_prepared = nullptr;
+            ctx.draw_inputs = {};
+            if (!BindResources(pipeline, ctx)) {
+                ResetBindings(false, ctx);
+                return;
+            }
+        }
+        verify2_draw = false;
+    }
+
+    BindVertexBuffers(pipeline, ctx);
     if (is_indexed) {
-        BindIndexBuffer();
+        BindIndexBuffer(0, ctx);
     }
 
     const VideoCore::Buffer* count_buffer;
     u64 count_offset;
     if (count_address != 0) {
         std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4, false);
-        needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
+        ctx.needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
     }
 
-    if (needs_barrier) {
+    if (ctx.needs_barrier) {
         runtime.FlushBarriers();
     }
 
-    ScaleToTarget(pipeline);
-    BeginDraw(pipeline, state, is_indexed, true);
+    ScaleToTarget(pipeline, ctx);
+    VerifyDraw verify{};
+    const bool verify_draw =
+        (ShaderV2::Verify() || verify2_draw) && pipeline->V2Stages() != 0;
+    if (verify_draw) {
+        verify.indirect = true;
+        verify.args = checked_args;
+        verify.args_offset = checked_offset;
+        verify.stride = stride;
+        verify.max_count = max_count;
+        verify.counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
+        verify.counts_offset = count_address != 0 ? count_offset : 0;
+        verify.params = indirect_params;
+    }
+    BeginDraw(pipeline, state, is_indexed, true, ctx, verify_draw ? &verify : nullptr);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
@@ -1132,8 +1697,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
+    // BB_SHADER_V2=verify2: compare the real pass (see DrawRecord).
+    if (verify2_draw) {
+        Verify2End(pipeline, state, is_indexed, ctx, verify);
+    }
 
-    ResetBindings(false);
+    ResetBindings(false, ctx);
     scheduler.KickRecording();
 }
 
@@ -1195,18 +1764,23 @@ void Rasterizer::NewGuestWorkInOrder() {
 }
 
 void Rasterizer::OnSubmit(u64 started_stamp) {
+    BB_SECTION(SubmitOn);
     DrainDrawPipe();
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
     }
     texture_cache.ProcessDownloadImages();
-    buffer_cache.ProcessDeadImages(started_stamp);
+    {
+        BB_SECTION(DeadImages);
+        buffer_cache.ProcessDeadImages(started_stamp);
+    }
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
 }
 
-void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& state) {
+void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& state,
+                         const DrawBindingContext& ctx) {
     auto* profiler = GpuProfiler::Get();
     if (!profiler || !scheduler.WillBeginRendering(state)) {
         return;
@@ -1217,35 +1791,33 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
     parts[0] = state.width | u64(state.height) << 32;
     parts[1] = vs.pgm_hash;
     parts[2] = ps ? ps->pgm_hash : 0;
-    parts[3] = db_desc.first ? u64(texture_cache.GetImage(db_desc.first).info.pixel_format) : 0;
+    parts[3] = ctx.db_desc.first ? u64(texture_cache.GetImage(ctx.db_desc.first).info.pixel_format) : 0;
     for (u32 cb = 0; cb < state.num_color_attachments && cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-        parts[4 + cb] = cb_descs[cb].first
-                            ? u64(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format) + 1
+        parts[4 + cb] = ctx.cb_descs[cb].first
+                            ? u64(texture_cache.GetImage(ctx.cb_descs[cb].first).info.pixel_format) + 1
                             : 0;
     }
     const u64 key = XXH3_64bits(parts.data(), sizeof(parts));
     profiler->Mark(key, [&] {
         std::string targets;
         for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
-            targets += cb_descs[cb].first
-                           ? vk::to_string(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format)
+            targets += ctx.cb_descs[cb].first
+                           ? vk::to_string(texture_cache.GetImage(ctx.cb_descs[cb].first).info.pixel_format)
                            : std::string{"-"};
             targets += ' ';
         }
         return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width,
                            state.height, targets,
-                           db_desc.first ? vk::to_string(
-                                               texture_cache.GetImage(db_desc.first).info.pixel_format)
+                           ctx.db_desc.first ? vk::to_string(
+                                               texture_cache.GetImage(ctx.db_desc.first).info.pixel_format)
                                          : std::string{"-"},
                            vs.pgm_hash, ps ? ps->pgm_hash : 0);
     });
 }
 
 void Rasterizer::NoteFrameStart() {
-    if (auto* profiler = GpuProfiler::Get()) {
-        profiler->BeginFrame();
-    }
     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    BbMem::WriterCensus::OnFrame(frame);
     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread
     // starts a frame — the lag that decides whether guest memory can be read in place.
     static const bool stats = bb_env_on("BB_BUFFER_STATS");

@@ -24,6 +24,8 @@
 #include <thread>
 #include <unordered_set>
 
+#include <fmt/format.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -69,27 +71,10 @@ namespace Vulkan {
 
 namespace {
 /// The fetch shader a vertex program calls (through a pointer in its user data) decodes up to
-/// its s_setpc_b64: the parse asserts on anything else. Memory the game is still filling, or
-/// reused, holds garbage there (another game: "illegal instruction" while loading).
-/// Its length in dwords through the s_setpc_b64 (0: it does not decode).
+/// its s_setpc_b64: the parse cannot read past it, and memory the game is still filling (or
+/// reused) holds garbage there (another game: "illegal instruction" while loading).
 u32 FetchCodeDwords(const u32* code) {
-    const u32* pc = code;
-    for (u32 i = 0; i < 512; ++i) {
-        const auto encoding = GcnIsa::EncodingOf(*pc);
-        if (encoding == GcnIsa::InstEncoding::ILLEGAL) {
-            return 0;
-        }
-        const bool vector = encoding == GcnIsa::InstEncoding::VOP1 ||
-                            encoding == GcnIsa::InstEncoding::VOP2 ||
-                            encoding == GcnIsa::InstEncoding::VOPC;
-        if (vector && ((*pc & 0x1FF) == 0xF9 || (*pc & 0x1FF) == 0xFA)) {
-            return 0; // SDWA/DPP: not in a PS4 program
-        }
-        if (GcnIsa::Decode(pc).opcode == GcnIsa::Opcode::S_SETPC_B64) {
-            return u32(pc - code);
-        }
-    }
-    return 0;
+    return Shader::Gcn::FetchShaderDwords(code);
 }
 
 /// Checked on every draw of a vertex program: decoded once per code (cached per thread by address
@@ -213,16 +198,19 @@ bool PipelineCache::LooksLikeProgram(const u32* code, HwStage stage, bool may_sy
 
 /// A new program decodes whole before it is translated. A program the GPU copied into place
 /// (DMA_DATA, CP DMA) may not be in the CPU's view of the memory yet: then what the GPU wrote is
-/// read back once and the program decoded again. Still not decoding: the draw is skipped.
+/// read back once and the program decoded again. Still not decoding: the draw is skipped. The
+/// fetch shader a vertex program calls (S_SWAPPC_B64, a pointer in the user data) is code in the
+/// same state: a draw needs both to decode (the parse has no moves for garbage).
 bool PipelineCache::ProgramDecodes(const Shader::ShaderParams& params, HwStage stage) {
+    const u32* fetch = nullptr;
+    bool fetch_pointer_bad = false;
     const auto first_illegal = [&]() -> s64 {
+        fetch = nullptr;
+        fetch_pointer_bad = false;
         const u32* pc = params.code.data();
         const u32* const end = pc + params.code.size();
         while (pc < end) {
             const auto encoding = GcnIsa::EncodingOf(*pc);
-            if (encoding == GcnIsa::InstEncoding::ILLEGAL) {
-                return pc - params.code.data();
-            }
             // SDWA (0xF9) and DPP (0xFA) operands came with later GCN generations: in a PS4
             // program such a word is garbage, not an instruction.
             const bool vector = encoding == GcnIsa::InstEncoding::VOP1 ||
@@ -231,31 +219,69 @@ bool PipelineCache::ProgramDecodes(const Shader::ShaderParams& params, HwStage s
             if (vector && ((*pc & 0x1FF) == 0xF9 || (*pc & 0x1FF) == 0xFA)) {
                 return pc - params.code.data();
             }
-            GcnIsa::Decode(pc);
+            GcnIsa::GcnInst inst;
+            if (!GcnIsa::TryDecode(pc, inst)) {
+                return pc - params.code.data();
+            }
+            if (inst.opcode == GcnIsa::Opcode::S_SWAPPC_B64 && fetch == nullptr) {
+                const u32 sgpr_base = inst.src[0].code;
+                if (sgpr_base + 1 >= params.user_data.size()) {
+                    fetch_pointer_bad = true;
+                } else {
+                    std::memcpy(&fetch, &params.user_data[sgpr_base], sizeof(fetch));
+                }
+            }
         }
         return -1;
     };
     s64 bad = first_illegal();
-    if (bad < 0) {
-        return true;
+    if (bad >= 0) {
+        const VAddr address = reinterpret_cast<VAddr>(params.code.data());
+        const u64 bytes = params.code.size_bytes();
+        const u32 word = params.code[bad];
+        const s64 at = bad;
+        if (SyncProgramMemory(address, bytes)) {
+            bad = first_illegal(); // the fetch shader's pointer and code with it
+        }
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(Render_Vulkan,
+                        "stage {} program {:#x} at {:#x} ({} bytes): word {:#010x} at dword {} "
+                        "does not decode; {}",
+                        u32(stage), params.hash, address, bytes, word, at,
+                        bad < 0 ? "decodes after reading back what the GPU wrote"
+                                : "still not after a read back: draw skipped");
+        }
+        if (bad >= 0) {
+            return false;
+        }
     }
-    const VAddr address = reinterpret_cast<VAddr>(params.code.data());
-    const u64 bytes = params.code.size_bytes();
-    const u32 word = params.code[bad];
-    const s64 at = bad;
-    if (SyncProgramMemory(address, bytes)) {
-        bad = first_illegal();
+    if (fetch_pointer_bad || (fetch != nullptr && !FetchCodeDecodes(fetch))) {
+        if (fetch != nullptr) {
+            // A copy into place still on the GPU: read back what the GPU wrote, the parse is
+            // tried again on the next draw.
+            SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
+        }
+        if (fetch_pointer_bad || !FetchCodeDecodes(fetch)) {
+            const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 8) {
+                if (fetch_pointer_bad) {
+                    LOG_WARNING(Render_Vulkan,
+                                "vertex program {:#x}: its S_SWAPPC_B64 pointer is outside the "
+                                "user data: draw skipped ({} so far)",
+                                params.hash, count);
+                } else {
+                    LOG_WARNING(Render_Vulkan,
+                                "vertex program {:#x}: its fetch shader at {:#x} does not decode "
+                                "({:#010x} {:#010x}): draw skipped ({} so far)",
+                                params.hash, reinterpret_cast<VAddr>(fetch), fetch[0], fetch[1],
+                                count);
+                }
+            }
+            return false;
+        }
     }
-    static std::atomic<u32> reported{0};
-    if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
-        LOG_WARNING(Render_Vulkan,
-                    "stage {} program {:#x} at {:#x} ({} bytes): word {:#010x} at dword {} does "
-                    "not decode; {}",
-                    u32(stage), params.hash, address, bytes, word, at,
-                    bad < 0 ? "decodes after reading back what the GPU wrote"
-                            : "still not after a read back: draw skipped");
-    }
-    return bad < 0;
+    return true;
 }
 
 PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
@@ -305,6 +331,44 @@ PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
     return {&info, it->module, it->spec.fetch_shader_data, HashCombine(params.hash, perm_idx)};
 }
 
+bool PipelineCache::RefreshProgramInfo(Program& program, const Shader::ShaderParams& params,
+                                       bool worker) {
+    auto& info = program.info;
+    info.pgm_base = params.Base(); // the inline constant buffer addresses depend on it
+    info.user_data = params.user_data;
+    info.RefreshFlatBuf();
+    const u32* fetch = info.has_fetch_shader
+                           ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
+                           : nullptr;
+    if (info.has_fetch_shader && fetch == nullptr) {
+        const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "program {:#x}: its fetch shader SGPR pair s[{}] is outside the user "
+                        "data: draw skipped ({} so far)",
+                        params.hash, info.fetch_shader_sgpr_base, count);
+        }
+        return false;
+    }
+    if (fetch && !worker && program_write_sync) {
+        program_write_sync(reinterpret_cast<VAddr>(fetch), 256);
+    }
+    if (fetch && !FetchCodeDecodes(fetch)) {
+        SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
+        if (!FetchCodeDecodes(fetch)) {
+            const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "program {:#x}: its fetch shader at {} does not decode "
+                            "({:#010x} {:#010x}): draw skipped ({} so far)",
+                            params.hash, fmt::ptr(fetch), fetch[0], fetch[1], count);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
@@ -318,9 +382,29 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 
     const auto found = program_cache.find(params.hash); // this thread is the only writer
     if (found == program_cache.end()) {
+        if (bb_env_on("BB_CACHE_TRACE") != 0) {
+            const std::string meta = fmt::format("{:#018x}", HashCombine(params.hash, 0));
+            const auto dir = BbCache::BlobStore::Instance().Directory();
+            std::error_code ec;
+            std::printf("Cache trace: new program %#llx stage %u at %p: meta %s exists %d, spv "
+                        "exists %d, words %08x %08x %08x %08x\n",
+                        (unsigned long long)params.hash, u32(hw_stage),
+                        (const void*)params.code.data(), meta.c_str(),
+                        int(std::filesystem::exists(dir / (meta + ".meta"), ec)),
+                        int(std::filesystem::exists(dir / (meta + "_0.spv"), ec)),
+                        params.code.size() > 0 ? params.code[0] : 0,
+                        params.code.size() > 1 ? params.code[1] : 0,
+                        params.code.size() > 2 ? params.code[2] : 0,
+                        params.code.size() > 3 ? params.code[3] : 0);
+        }
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         const auto start = binding;
         const auto module = CompileModule(new_program->info, runtime_info, params.code, 0, binding);
+        if (!module) {
+            // Its fetch shader did not decode: the draw is skipped, nothing is cached.
+            fetch_shader_skips.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        }
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         const u64 perm_hash = HashCombine(params.hash, 0);
         PipelineStore::SaveShaderMeta(new_program->info, spec, perm_hash, 0);
@@ -341,29 +425,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         program.info_template = std::make_unique<Shader::Info>(program.info);
     }
     auto& info = program.info;
-    info.pgm_base = params.Base(); // the inline constant buffer addresses depend on it
-    info.user_data = params.user_data;
-    info.RefreshFlatBuf();
-    const u32* fetch = info.has_fetch_shader
-                           ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
-                           : nullptr;
-    if (fetch && !sel.worker && program_write_sync) {
-        program_write_sync(reinterpret_cast<VAddr>(fetch), 256);
-    }
-    if (fetch) {
-        if (!FetchCodeDecodes(fetch)) {
-            SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
-            if (!FetchCodeDecodes(fetch)) {
-                static std::atomic<u32> reported{0};
-                if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    LOG_WARNING(Render_Vulkan,
-                                "program {:#x}: its fetch shader at {} does not decode "
-                                "({:#010x} {:#010x}): draw skipped",
-                                params.hash, fmt::ptr(fetch), fetch[0], fetch[1]);
-                }
-                return {};
-            }
-        }
+    if (!RefreshProgramInfo(program, params, sel.worker != nullptr)) {
+        return {};
     }
     auto& modules = program.modules;
     // A known permutation, compared without building the specialization (Matches; the
@@ -373,8 +436,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (match_in_place && sw_stage != SwStage::TessellationControl &&
         sw_stage != SwStage::TessellationEval) {
         const auto* fetch_data = Shader::Gcn::ParseFetchShaderRef(info);
+        Shader::DrawSharps* capture =
+            Shader::DrawSharpsEnabled() ? &Shader::CurrentDrawSharps() : nullptr;
         const auto matches = [&](size_t i) {
-            return modules[i].spec.Matches(info, runtime_info, profile, binding, fetch_data);
+            return modules[i].spec.Matches(info, runtime_info, profile, binding, fetch_data,
+                                           capture);
         };
         size_t found = modules.size();
         if (program.last_used < modules.size() && matches(program.last_used)) {
@@ -432,6 +498,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = modules.size();
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         const auto module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        if (!module) {
+            // Its fetch shader did not decode: the draw is skipped.
+            fetch_shader_skips.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        }
         PipelineStore::SaveShaderMeta(info, spec, HashCombine(params.hash, perm_idx), perm_idx);
         std::unique_lock lk{programs_mutex};
         program.AddPermut(module, std::move(spec));

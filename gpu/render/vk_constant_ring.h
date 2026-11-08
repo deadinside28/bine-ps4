@@ -11,7 +11,7 @@
 #include <array>
 #include "shim/bb_env.h"
 #include <atomic>
-#include <map>
+#include <vector>
 
 #include "common/assert.h"
 #include "common/types.h"
@@ -35,12 +35,18 @@ public:
 
     ConstantRing(const Instance& instance, Scheduler& scheduler_)
         : Capacity{CapacityFor(instance)}, scheduler{scheduler_},
-          buffer{instance, 0, Capacity, VideoCore::MemoryType::Stream, "bbport constant ring"} {
+          buffer{instance, 0, Capacity, VideoCore::MemoryType::Stream, "bbport constant ring"},
+          holds((Capacity >> 16) + 1) {
         ASSERT(!buffer.mapped_data.empty());
     }
 
     [[nodiscard]] vk::Buffer Handle() const noexcept {
         return buffer.Handle();
+    }
+    /// BB_V2_TABLE: the ring's device address; a table entry is the address plus the region's
+    /// ring offset.
+    [[nodiscard]] vk::DeviceAddress Address() const noexcept {
+        return buffer.BufferDeviceAddress();
     }
 
     /// Stage A: `size` bytes at `alignment`; returns the ring offset, or nullopt when the ring is
@@ -59,14 +65,18 @@ public:
         }
         // Copies read again by later packets (Reuse): their 64 KiB are overwritten only once the
         // GPU is past the last packet that read them.
-        while (!holds.empty() && (holds.begin()->first << 16) + Capacity < at + size) {
-            if (retired < holds.begin()->second) {
+        for (; (next_hold << 16) + Capacity < at + size; ++next_hold) {
+            Hold& hold = holds[next_hold % holds.size()];
+            if (hold.key != next_hold) {
+                continue;
+            }
+            if (retired < hold.until) {
                 Retire();
-                if (retired < holds.begin()->second) {
+                if (retired < hold.until) {
                     return std::nullopt;
                 }
             }
-            holds.erase(holds.begin());
+            hold.key = ~0ull;
         }
         position = at + size;
         last_at = at;
@@ -86,8 +96,11 @@ public:
         if (at + size > position || at + Capacity / 4 < position) {
             return std::nullopt;
         }
-        u64& until = holds[at >> 16];
-        until = std::max(until, position + 1);
+        Hold& hold = holds[(at >> 16) % holds.size()];
+        if (hold.key != at >> 16) {
+            hold = {at >> 16, 0};
+        }
+        hold.until = std::max(hold.until, position + 1);
         return at % Capacity;
     }
 
@@ -152,8 +165,15 @@ private:
     u64 retired = 0;      ///< stage A: the GPU is done with everything before this
     u64 last_at = 0;      ///< stage A: LastAllocated
     /// Stage A (Reuse): 64 KiB of the ring (monotonic position >> 16) -> the position `retired`
-    /// must pass before they are overwritten.
-    std::map<u64, u64> holds;
+    /// must pass before they are overwritten. A slot per 64 KiB of the ring (a map was 4 % of
+    /// inFAMOUS's GPU command thread on a Steam Deck): a region's hold is released before the
+    /// ring comes round to the region sharing its slot.
+    struct Hold {
+        u64 key = ~0ull; ///< position >> 16, ~0: none
+        u64 until = 0;
+    };
+    std::vector<Hold> holds;
+    u64 next_hold = 0; ///< the first region whose hold Allocate has not released yet
     u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< stage B
     std::array<StampEntry, 1024> stamps{};
     alignas(64) std::atomic<u64> stamps_head{0}; ///< stage B writes

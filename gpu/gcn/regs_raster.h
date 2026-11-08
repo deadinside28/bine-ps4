@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "common/types.h"
+#include "gcn/regs_gfx7.inc"
 
 namespace Gcn {
 
@@ -25,19 +26,7 @@ enum class PrimKillCond : u32 {
 
 /// PA_CL_CLIP_CNTL.
 struct ClipperControl {
-    u32 user_clip_plane_enable : 6;
-    u32 : 10;
-    u32 clip_disable : 1;
-    u32 : 2;
-    ClipSpace clip_space : 1;
-    u32 : 1;
-    PrimKillCond vtx_kill_or : 1;
-    u32 dx_rasterization_kill : 1;
-    u32 : 1;
-    u32 dx_linear_attr_clip_enable : 1;
-    u32 : 1;
-    u32 zclip_near_disable : 1;
-    u32 zclip_far_disable : 1;
+    GCN_FIELDS_ClipperControl
 
     /// Depth clipping on at both planes (one plane alone cannot be expressed: off).
     bool ZclipEnable() const {
@@ -70,21 +59,7 @@ enum class FrontFace : u32 {
 
 /// PA_SU_SC_MODE_CNTL.
 struct PolygonControl {
-    u32 cull_front : 1;
-    u32 cull_back : 1;
-    FrontFace front_face : 1;
-    u32 enable_polygon_mode : 2;
-    PolygonMode polygon_mode_front : 3;
-    PolygonMode polygon_mode_back : 3;
-    u32 enable_polygon_offset_front : 1;
-    u32 enable_polygon_offset_back : 1;
-    u32 enable_polygon_offset_para : 1;
-    u32 : 2;
-    u32 enable_window_offset : 1;
-    u32 : 2;
-    ProvokingVtxLast provoking_vtx_last : 1;
-    u32 persp_corr_dis : 1;
-    u32 multi_prim_ib_ena : 1;
+    GCN_FIELDS_PolygonControl
 
     PolygonMode PolyMode() const {
         return enable_polygon_mode ? polygon_mode_front : PolygonMode::Fill;
@@ -100,18 +75,7 @@ struct PolygonControl {
 
 /// PA_CL_VS_OUT_CNTL.
 struct VsOutputControl {
-    u32 clip_distance_enable : 8;
-    u32 cull_distance_enable : 8;
-    u32 use_vtx_point_size : 1;
-    u32 use_vtx_edge_flag : 1;
-    u32 use_vtx_render_target_idx : 1;
-    u32 use_vtx_viewport_idx : 1;
-    u32 use_vtx_kill_flag : 1;
-    u32 vs_out_misc_enable : 1;
-    u32 vs_out_ccdist0_enable : 1;
-    u32 vs_out_ccdist1_enable : 1;
-    u32 vs_out_misc_side_bus_ena : 1;
-    u32 use_vtx_gs_cut_flag : 1;
+    GCN_FIELDS_VsOutputControl
 
     bool IsClipDistEnabled(u32 index) const {
         return (clip_distance_enable >> index) & 1;
@@ -132,10 +96,7 @@ struct LineControl {
 
 /// PA_SC_MODE_CNTL_0.
 struct ModeControl {
-    u32 msaa_enable : 1;
-    u32 vport_scissor_enable : 1;
-    u32 line_stripple_enable : 1;
-    u32 send_unlit_stiles_to_pkr : 1;
+    GCN_FIELDS_ModeControl
 };
 
 /// PA_SC_SCREEN_SCISSOR_TL/BR: signed corners.
@@ -204,17 +165,7 @@ struct ViewportBounds {
 
 /// PA_CL_VTE_CNTL.
 struct ViewportControl {
-    u32 xscale_enable : 1;
-    u32 xoffset_enable : 1;
-    u32 yscale_enable : 1;
-    u32 yoffset_enable : 1;
-    u32 zscale_enable : 1;
-    u32 zoffset_enable : 1;
-    u32 : 2;
-    u32 xy_transformed : 1;
-    u32 z_transformed : 1;
-    u32 w_transformed : 1;
-    u32 perfcounter_ref : 1;
+    GCN_FIELDS_ViewportControl
 };
 
 /// PA_CL_UCP_n_X..W.
@@ -227,15 +178,7 @@ struct ClipUserData {
 
 /// PA_SC_AA_CONFIG.
 struct AaConfig {
-    u32 msaa_num_samples : 3; ///< log2
-    u32 : 1;
-    u32 aa_mask_centroid_dtmn : 1;
-    u32 : 8;
-    u32 max_sample_dst : 4;
-    u32 : 3;
-    u32 msaa_exposed_samples : 3;
-    u32 : 1;
-    u32 detail_to_exposed_mode : 2;
+    GCN_FIELDS_AaConfig
 
     u32 NumSamples() const {
         return 1u << msaa_num_samples;

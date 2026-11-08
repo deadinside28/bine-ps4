@@ -212,6 +212,27 @@ void CursorObserverAndOwnerStorage() {
     assert(storage[Bank::Sh + 0x200] == 0 && storage[Bank::Context + 0x20] == 0);
 }
 
+void ChainedIndirectBuffer() {
+    Decoder decoder;
+    Recorder sink;
+    Stream chained;
+    chained.Packet(Op::DrawIndexAuto, {7, 0x2});
+    Stream top;
+    top.Packet(Op::DrawIndexAuto, {5, 0x1})
+        .Packet(Op::IndirectBuffer, {u32(reinterpret_cast<u64>(chained.words.data())),
+                                     u32(reinterpret_cast<u64>(chained.words.data()) >> 32),
+                                     u32(chained.words.size()) | (1u << 20)})
+        .Packet(Op::DrawIndexAuto, {9, 0x1}); // after the chain: never reached
+    decoder.Decode(top.words, sink);
+    // The chained buffer replaces the submitted one: same depth, and the rest of the submitted
+    // buffer does not run.
+    const std::vector<std::string> expected = {"packet 45 depth 0", "draw 2 count 5",
+                                               "packet 63 depth 0", "packet 45 depth 0",
+                                               "draw 2 count 7"};
+    assert(sink.events == expected);
+    assert(decoder.Stats().draws == 2 && decoder.Stats().indirect_buffers == 1);
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +241,7 @@ int main() {
     ConditionalExecution();
     MalformedBuffers();
     CursorObserverAndOwnerStorage();
+    ChainedIndirectBuffer();
     std::puts("PASS: cp decoder: registers, draws, dispatches, indirect buffers, COND_EXEC, "
               "malformed buffers, cursor, observer");
 }

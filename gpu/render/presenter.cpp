@@ -21,6 +21,7 @@
 #include "textures/image.h"
 #include "textures/texture_cache.h"
 #include "bbport_settings.h"
+#include "render/bindless.h"
 #include "render/vk_low_latency.h"
 #include "upscale/vk_frame_generation.h"
 #include "upscale/vk_temporal_upscaler.h"
@@ -98,7 +99,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)},
       texture_cache{rasterizer->GetTextureCache()},
-      encode_pass{instance.GetDevice(), swapchain.GetSurfaceFormat().format} {
+      encode_pass{instance.GetDevice(), swapchain.GetSurfaceFormat().format},
+      mod_passes{instance.GetDevice()} {
     const vk::Device device = instance.GetDevice();
     const u32 count = swapchain.GetImageCount();
     frames.resize(count);
@@ -124,6 +126,7 @@ Presenter::~Presenter() {
             vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         }
         DestroyInterpolated(frame);
+        DestroyPostImages(frame);
         device.destroyFence(frame.present_done);
     }
 }
@@ -140,6 +143,20 @@ void Presenter::DestroyInterpolated(Frame& frame) {
         frame.interp_allocation[i] = {};
     }
     frame.interp_count = 0;
+}
+
+void Presenter::DestroyPostImages(Frame& frame) {
+    const vk::Device device = instance.GetDevice();
+    for (u32 i = 0; i < Frame::MaxPostImages; ++i) {
+        device.destroyImageView(frame.post_view[i]);
+        if (frame.post_image[i]) {
+            vmaDestroyImage(instance.GetAllocator(), frame.post_image[i],
+                            frame.post_allocation[i]);
+        }
+        frame.post_image[i] = vk::Image{};
+        frame.post_view[i] = vk::ImageView{};
+        frame.post_allocation[i] = {};
+    }
 }
 
 void Presenter::SetHDR(bool enable) {
@@ -169,6 +186,7 @@ void Presenter::RecreateFrame(Frame& frame, u32 width, u32 height) {
     if (frame.image) {
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
     }
+    DestroyPostImages(frame);
     const vk::Format format = swapchain.GetSurfaceFormat().format;
     const VkImageCreateInfo image_info = vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
@@ -195,6 +213,32 @@ void Presenter::RecreateFrame(Frame& frame, u32 width, u32 height) {
         .subresourceRange = ColorRange,
     }));
     SetObjectName(device, frame.image, "frame {}", frame.id);
+    // Mod passes' scratch images: the encode target and the ping-pong partner.
+    for (u32 i = 0; i < Frame::MaxPostImages; ++i) {
+        const VkImageCreateInfo post_info = vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eColorAttachment |
+                     vk::ImageUsageFlagBits::eSampled,
+        };
+        VkImage post_image{};
+        const VkResult post_result =
+            vmaCreateImage(instance.GetAllocator(), &post_info, &alloc_info, &post_image,
+                           &frame.post_allocation[i], nullptr);
+        Check<"allocate a mod pass image">(vk::Result(post_result));
+        frame.post_image[i] = post_image;
+        frame.post_view[i] = Check<"create a mod pass view">(device.createImageView({
+            .image = frame.post_image[i],
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = ColorRange,
+        }));
+        SetObjectName(device, frame.post_image[i], "frame {} mod pass {}", frame.id, i);
+    }
     // Frame generation's frames (made with the first ones generated: most sessions never need
     // them).
     DestroyInterpolated(frame);
@@ -262,7 +306,11 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     vk::Extent2D source_size{};
     if (upscaled) {
         const vk::Device device = instance.GetDevice();
+        // Only sampled here: an image the upscaler wrote through a storage view may have an
+        // SRGB view format without storage support (image usage alone would make this invalid).
+        const vk::ImageViewUsageCreateInfo sampled{.usage = vk::ImageUsageFlagBits::eSampled};
         source = Check(device.createImageView({
+            .pNext = &sampled,
             .image = display.image,
             .viewType = vk::ImageViewType::e2D,
             .format = view_info.format,
@@ -316,6 +364,10 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
                        ? std::clamp(BbSettings::Get().sharpness.load(), 0.0f, 2.0f)
                        : 0.0f,
     };
+    // A mod's full-screen pass on the finished frame (docs/MODDING.md): empty without mods, so
+    // the plain encode path below is unchanged.
+    ModPasses::PassList mod_frame =
+        mod_passes.BeginFrame(swapchain.GetSurfaceFormat().format);
     // Numbered here, in command order; marked where the commands are recorded.
     const u32 stream = draw_scheduler.CrumbStream();
     const u32 crumb = Breadcrumbs::Enabled()
@@ -323,7 +375,8 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
                           : 0;
     // The encode pass holds no state: frames of different submissions may be recorded on two
     // threads at once.
-    draw_scheduler.Record([this, frame, source, encode, stream, crumb](vk::CommandBuffer cmdbuf) {
+    draw_scheduler.Record([this, frame, source, encode, passes = std::move(mod_frame), stream,
+                           crumb](vk::CommandBuffer cmdbuf) {
         if (crumb) {
             Breadcrumbs::Mark(cmdbuf, stream, crumb, false);
         }
@@ -339,7 +392,53 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
             .subresourceRange = ColorRange,
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_attachment});
-        encode_pass.Render(cmdbuf, source, frame->image_view, size, encode);
+        if (passes.empty()) {
+            encode_pass.Render(cmdbuf, source, frame->image_view, size, encode);
+        } else {
+            const vk::ImageMemoryBarrier2 scratch_to_attachment{
+                .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .image = frame->post_image[0],
+                .subresourceRange = ColorRange,
+            };
+            cmdbuf.pipelineBarrier2(
+                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &scratch_to_attachment});
+            encode_pass.Render(cmdbuf, source, frame->post_view[0], size, encode);
+            std::array<vk::ImageLayout, Frame::MaxPostImages> layouts{
+                vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eUndefined};
+            vk::Image input_image = frame->post_image[0];
+            vk::ImageView input_view = frame->post_view[0];
+            vk::ImageLayout input_layout = layouts[0];
+            for (size_t i = 0; i < passes.size(); ++i) {
+                const bool last = i + 1 == passes.size();
+                vk::Image output_image{};
+                vk::ImageView output_view{};
+                vk::ImageLayout output_layout = vk::ImageLayout::eColorAttachmentOptimal;
+                u32 output_index = 0;
+                if (last) {
+                    output_image = frame->image;
+                    output_view = frame->image_view;
+                } else {
+                    output_index = i % 2 == 0 ? 1 : 0;
+                    output_image = frame->post_image[output_index];
+                    output_view = frame->post_view[output_index];
+                    output_layout = layouts[output_index];
+                }
+                mod_passes.Render(cmdbuf, *passes[i], input_image, input_view, input_layout,
+                                  output_image, output_view, output_layout, size);
+                const u32 input_index = i == 0 ? 0 : (i % 2 == 0 ? 0 : 1);
+                layouts[input_index] = vk::ImageLayout::eShaderReadOnlyOptimal;
+                if (!last) {
+                    layouts[output_index] = vk::ImageLayout::eColorAttachmentOptimal;
+                    input_image = output_image;
+                    input_view = output_view;
+                    input_layout = vk::ImageLayout::eColorAttachmentOptimal;
+                }
+            }
+        }
         // Read by the present blit (or a dump) in the general layout, after a semaphore wait.
         const vk::ImageMemoryBarrier2 to_general{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -648,6 +747,9 @@ void Presenter::RecordPresent(vk::CommandBuffer cmdbuf, const Frame* frame, vk::
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
     BbTimeline::Note(BbTimeline::PresentBegin);
+    // BB_V2_BINDLESS: the GPU passed frames' set-1 slots are reusable (the read is the
+    // timeline semaphore's throttled one).
+    Bindless::PollGpu(draw_scheduler);
     const auto release = [&] {
         if (!is_reusing_frame) {
             ReleaseFrame(frame);

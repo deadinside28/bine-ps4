@@ -149,6 +149,9 @@ public:
         u32 width, height;
     };
     bool DisplayOverride(VAddr address, Display& display);
+    /// A game profile's own display upscaler (inFAMOUS display FSR 1): asked when no scaled
+    /// frame's display buffer is at `address`. Set by the rasterizer.
+    std::function<bool(VAddr, Display&)> display_override;
     /// The game's display pass of `address` begins (recording thread): frame generation
     /// interpolates this frame now, its scene with the UI complete.
     void OnDisplayPassStart(VAddr address);

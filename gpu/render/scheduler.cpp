@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "bbport_copy.h"
+#include "bbport_sections.h"
 #include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "bbport_wait_trace.h"
@@ -962,6 +963,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 void Scheduler::SubmitAsync(SubmitInfo& info) {
     const u64 tick = work_semaphore.NextTick();
     if (on_submit) {
+        BB_SECTION(SubmitCallback);
         on_submit(info);
     }
     EndRendering();
@@ -983,13 +985,16 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
     resume_rendering = false;
     // Every segment's command buffer is ended by its recording thread (the pool is its own);
     // MaybeSplit ended the earlier ones. A direct segment is this thread's.
-    if (direct_segment) {
-        Check(current_cmdbuf.end());
-        current_cmdbuf = vk::CommandBuffer{};
-        direct_mode = false;
-        direct_segment = false;
-    } else {
-        Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+    {
+        BB_SECTION(SubmitRecord);
+        if (direct_segment) {
+            Check(current_cmdbuf.end());
+            current_cmdbuf = vk::CommandBuffer{};
+            direct_mode = false;
+            direct_segment = false;
+        } else {
+            Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+        }
     }
     // Guest memory copies into staging this submission reads: on the copy threads by then.
     BbCopy::FlushBatch();
@@ -1015,8 +1020,14 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         std::scoped_lock lk{recorder_mutex};
         free_batches.push_back(submitted);
     });
-    KickRecording(true);
-    AllocateWorkerCommandBuffers();
+    {
+        BB_SECTION(SubmitKick);
+        KickRecording(true);
+    }
+    {
+        BB_SECTION(SubmitAlloc);
+        AllocateWorkerCommandBuffers();
+    }
     // BB_GPU_PROFILE: the next submission's first command, so that the gap above holds only the
     // GPU's time between submissions; what comes before its first mark is the work recorded
     // outside passes and dispatches (copies, uploads, barriers).
@@ -1026,7 +1037,10 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         });
     }
     CarryResume(false);
-    PopPendingOperations();
+    {
+        BB_SECTION(SubmitPop);
+        PopPendingOperations();
+    }
 }
 
 void Scheduler::PriorityOpsThread(std::stop_token stop) {

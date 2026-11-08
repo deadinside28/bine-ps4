@@ -45,6 +45,7 @@
 #include "render/pipeline.h"
 #include "render/pipeline_store.h"
 #include "render/shader_capture.h"
+#include "shader/abi_v2/spec_constants.h"
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -160,7 +161,8 @@ std::optional<PredictedSpec> SpecWith(const BbShaderCapture::Input& donor, u64 h
         Shader::Pools pools;
         auto info_runtime = runtime_info;
         (void)Shader::TranslateProgram(guest_code, pools, *out.info, info_runtime, profile);
-        ok = out.info->srt_info.flattened_bufsize_dw == in.flat.size() || in.flat.empty();
+        ok = !out.info->fetch_shader_invalid &&
+             (out.info->srt_info.flattened_bufsize_dw == in.flat.size() || in.flat.empty());
         predict_fail = ok ? 0 : 4;
         if (ok) {
             out.info->RefreshFlatBuf();
@@ -232,7 +234,11 @@ u32 SpecDiff(const Shader::StageSpecialization& a, const Shader::StageSpecializa
         }
     }
     if (a.fmasks != b.fmasks) mask |= 256;
-    if (b.bitset.any() && !(a.start == b.start)) mask |= 512;
+    if ((b.bitset.any() || !b.buffers.empty() || !b.images.empty() || !b.samplers.empty() ||
+         !b.fmasks.empty() || (b.info && b.info->ud_mask.NumRegs() != 0)) &&
+        !(a.start == b.start)) {
+        mask |= 512;
+    }
     return mask;
 }
 
@@ -1123,12 +1129,35 @@ int MergePacks(const char* cache_dir, const char* pack_a, const char* pack_b, co
         std::printf("merge: a pack is not for this build\n");
         return 1;
     }
-    GameShaders game;
-    game.Load(game_dir, nullptr);
+    // A pack's programs can live in the game's containers (PSARC on inFAMOUS): the pack's
+    // `.where` (ExportRecipes) says where, as for the import. Only the wanted programs are kept:
+    // the whole set (10k programs, most of them large) pushes the host heap over the guest
+    // addresses the translation maps its records at.
     std::unordered_map<u64, size_t> program_index;
+    std::unordered_set<u64> wanted_a, wanted_b;
+    const auto add_wanted = [](const RecipeProgram& program, std::unordered_set<u64>& wanted) {
+        wanted.insert(program.hash);
+        for (const auto& perm : program.perms) {
+            for (const auto& ref : perm.refs) {
+                wanted.insert(ref.hash);
+            }
+        }
+    };
     for (size_t p = 0; p < programs.size(); ++p) {
         program_index[programs[p].hash] = p;
+        add_wanted(programs[p], wanted_a);
     }
+    for (const auto& program : more) {
+        add_wanted(program, wanted_b);
+    }
+    GameShaders game;
+    const auto index_of = [](const char* pack) {
+        std::error_code ec;
+        const fs::path index = fs::path{pack}.string() + ".where";
+        return fs::exists(index, ec) ? index : fs::path{};
+    };
+    game.Load(game_dir, &wanted_a, index_of(pack_a));
+    game.Load(game_dir, &wanted_b, index_of(pack_b));
     fs::create_directories(work_dir);
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) {
         signal(sig, PredictSignal);
@@ -1281,13 +1310,36 @@ int SpecCensus(const char* cache_dir) {
     std::array<u32, 16> by_bit{};
     std::map<u32, u32> by_mask;
     std::map<size_t, u32> by_count;
-    u32 perms = 0, extra = 0;
+    u32 cached_perms = 0, perms = 0, extra = 0;
     std::array<u32, 8> start_parts{};
     std::array<u32, 8> image_fields{};
     std::array<u32, 16> rt_fields{};
+    std::array<u32, 17> ps_fields{};
+    std::array<u32, 8> vs_fields{};
+    std::array<u32, 8> buffer_fields{};
+    std::array<u32, 4> resource_fields{};
     std::array<u32, 16> start_stages{};
+    std::array<u32, 8> rt_combo{};
+    std::map<std::pair<u32, u32>, u32> image_type_pairs;
     for (auto& [hash, p] : programs) {
         std::ranges::sort(p.perms, {}, &MetaTarget::perm_idx);
+        cached_perms += u32(p.perms.size());
+        if (Shader::AbiV2::Enabled()) {
+            // The color-export fields are specialization constants: permutations that differ
+            // only in them are one module. A cache rebuilt after the stage-0 normalization also
+            // holds entries that are already identical; they collapse here too.
+            std::vector<MetaTarget> unique;
+            unique.reserve(p.perms.size());
+            for (auto& perm : p.perms) {
+                Shader::AbiV2::NormalizeRuntimeInfo(perm.spec.runtime_info);
+                if (std::ranges::none_of(unique, [&](const MetaTarget& other) {
+                        return other.spec == perm.spec;
+                    })) {
+                    unique.push_back(std::move(perm));
+                }
+            }
+            p.perms = std::move(unique);
+        }
         perms += u32(p.perms.size());
         ++by_count[p.perms.size()];
         for (size_t i = 1; i < p.perms.size(); ++i) {
@@ -1307,6 +1359,12 @@ int SpecCensus(const char* cache_dir) {
                         rt_fields[3] += c.export_format != d.export_format;
                         rt_fields[4] += c.blend_self_scale != d.blend_self_scale;
                         rt_fields[5] += !(c.swizzle == d.swizzle);
+                        ps_fields[0] += c.data_format != d.data_format;
+                        ps_fields[1] += c.num_format != d.num_format;
+                        ps_fields[2] += c.num_conversion != d.num_conversion;
+                        ps_fields[3] += c.export_format != d.export_format;
+                        ps_fields[4] += c.blend_self_scale != d.blend_self_scale;
+                        ps_fields[5] += !(c.swizzle == d.swizzle);
                     }
                     rt_fields[6] += x.num_samples != y.num_samples;
                     rt_fields[7] += x.mrtz_mask != y.mrtz_mask || x.z_export_format != y.z_export_format;
@@ -1314,6 +1372,32 @@ int SpecCensus(const char* cache_dir) {
                                     x.front_face_all_bits != y.front_face_all_bits ||
                                     x.clip_distance_emulation != y.clip_distance_emulation;
                     rt_fields[9] += x.motion_vectors != y.motion_vectors;
+                    ps_fields[6] += x.num_samples != y.num_samples;
+                    ps_fields[7] += x.z_export_format != y.z_export_format;
+                    ps_fields[8] += x.mrtz_mask != y.mrtz_mask;
+                    ps_fields[9] += x.front_face_all_bits != y.front_face_all_bits;
+                    ps_fields[10] += x.dual_source_blending != y.dual_source_blending;
+                    ps_fields[11] += x.clip_distance_emulation != y.clip_distance_emulation;
+                    ps_fields[12] += x.motion_vectors != y.motion_vectors;
+                    ps_fields[13] += !(x.en_flags == y.en_flags);
+                    ps_fields[14] += !(x.addr_flags == y.addr_flags);
+                    ps_fields[15] += x.num_inputs != y.num_inputs;
+                    ps_fields[16] += x.num_inputs == y.num_inputs &&
+                                     !std::equal(x.inputs.begin(),
+                                                 x.inputs.begin() + x.num_inputs,
+                                                 y.inputs.begin());
+                    const bool clip = x.clip_distance_emulation != y.clip_distance_emulation;
+                    const bool motion = x.motion_vectors != y.motion_vectors;
+                    const bool io = x.num_inputs != y.num_inputs ||
+                                    (x.num_inputs == y.num_inputs &&
+                                     !std::equal(x.inputs.begin(),
+                                                 x.inputs.begin() + x.num_inputs,
+                                                 y.inputs.begin()));
+                    rt_combo[0] += clip && !motion;
+                    rt_combo[1] += motion && !clip;
+                    rt_combo[2] += clip && motion;
+                    rt_combo[3] += io && !clip && !motion;
+                    rt_combo[4] += !clip && !motion && !io;
                 } else if (a.hw_stage == Shader::HwStage::Vertex) {
                     const auto& x = a.hw.vs;
                     const auto& y = b.hw.vs;
@@ -1322,6 +1406,17 @@ int SpecCensus(const char* cache_dir) {
                     rt_fields[12] += x.user_clip_plane_mask != y.user_clip_plane_mask;
                     rt_fields[13] += x.motion_vectors != y.motion_vectors;
                     rt_fields[14] += x.num_outputs != y.num_outputs || x.outputs != y.outputs;
+                    vs_fields[0] += x.emulate_depth_negative_one_to_one != y.emulate_depth_negative_one_to_one;
+                    vs_fields[1] += x.clip_disable != y.clip_disable;
+                    vs_fields[2] += x.user_clip_plane_mask != y.user_clip_plane_mask;
+                    vs_fields[3] += x.motion_vectors != y.motion_vectors;
+                    vs_fields[4] += x.num_outputs != y.num_outputs;
+                    vs_fields[5] += x.num_outputs == y.num_outputs && x.outputs != y.outputs;
+                    const bool vs_motion = x.motion_vectors != y.motion_vectors;
+                    const bool vs_clip = x.clip_disable != y.clip_disable;
+                    rt_combo[5] += vs_motion && !vs_clip;
+                    rt_combo[6] += vs_clip && !vs_motion;
+                    rt_combo[7] += !vs_motion && !vs_clip;
                 }
             }
             if (mask & 64) { // image types: which field
@@ -1336,7 +1431,32 @@ int SpecCensus(const char* cache_dir) {
                     image_fields[5] += !(a[k].dst_select == b[k].dst_select);
                     image_fields[6] += !(a[k].num_conversion == b[k].num_conversion);
                     image_fields[7] += a[k].num_bindings != b[k].num_bindings;
+                    if (a[k].type != b[k].type) {
+                        ++image_type_pairs[{u32(b[k].type), u32(a[k].type)}];
+                    }
                 }
+            }
+            if (mask & 32) { // buffer formats: which field
+                const auto& a = p.perms[i].spec.buffers;
+                const auto& b = p.perms[0].spec.buffers;
+                for (size_t k = 0; k < std::min(a.size(), b.size()); ++k) {
+                    buffer_fields[0] += a[k].stride != b[k].stride;
+                    buffer_fields[1] += a[k].is_formatted != b[k].is_formatted;
+                    buffer_fields[2] += a[k].data_format != b[k].data_format;
+                    buffer_fields[3] += a[k].num_format != b[k].num_format;
+                    buffer_fields[4] += !(a[k].dst_select == b[k].dst_select);
+                    buffer_fields[5] += !(a[k].num_conversion == b[k].num_conversion);
+                    buffer_fields[6] += a[k].swizzle_enable != b[k].swizzle_enable;
+                    buffer_fields[7] += a[k].paged != b[k].paged;
+                }
+            }
+            if (mask & 16) {
+                const auto& a = p.perms[i].spec;
+                const auto& b = p.perms[0].spec;
+                resource_fields[0] += a.bitset != b.bitset;
+                resource_fields[1] += a.buffers.size() != b.buffers.size();
+                resource_fields[2] += a.images.size() != b.images.size();
+                resource_fields[3] += a.samplers.size() != b.samplers.size();
             }
             if (mask == 512) { // start bindings only: which counter, and in which stage
                 const auto& a = p.perms[i].spec.start;
@@ -1354,6 +1474,10 @@ int SpecCensus(const char* cache_dir) {
     }
     std::printf("Spec census %s: %zu programs, %u permutations (%u beyond the first), %u unreadable\n",
                 cache_dir, programs.size(), perms, extra, unreadable);
+    if (Shader::AbiV2::Enabled()) {
+        std::printf("  BB_SPEC_CONST=1: %u cached permutations collapse to %u modules\n",
+                    cached_perms, perms);
+    }
     for (const auto& [n, c] : by_count) {
         std::printf("  programs with %zu permutation(s): %u\n", n, c);
     }
@@ -1374,6 +1498,29 @@ int SpecCensus(const char* cache_dir) {
                 "dst_select %u, num_conversion %u, bindings %u\n",
                 image_fields[0], image_fields[1], image_fields[2], image_fields[3], image_fields[4],
                 image_fields[5], image_fields[6], image_fields[7]);
+    std::printf("  ps fields: color df %u nf %u nc %u exp %u self %u swz %u; samples %u z_export %u "
+                "mrtz %u front %u dual %u clip_emul %u motion %u; io en %u addr %u n %u inputs %u\n",
+                ps_fields[0], ps_fields[1], ps_fields[2], ps_fields[3], ps_fields[4], ps_fields[5],
+                ps_fields[6], ps_fields[7], ps_fields[8], ps_fields[9], ps_fields[10], ps_fields[11],
+                ps_fields[12], ps_fields[13], ps_fields[14], ps_fields[15], ps_fields[16]);
+    std::printf("  vs fields: depth -1..1 %u, clip_disable %u, clip planes %u, motion %u, "
+                "num_outputs %u, outputs %u\n",
+                vs_fields[0], vs_fields[1], vs_fields[2], vs_fields[3], vs_fields[4], vs_fields[5]);
+    std::printf("  ps other-hw combinations: clip %u, motion %u, both %u, io only %u, rest %u; "
+                "vs: motion %u, clip_disable %u, other %u\n",
+                rt_combo[0], rt_combo[1], rt_combo[2], rt_combo[3], rt_combo[4], rt_combo[5],
+                rt_combo[6], rt_combo[7]);
+    std::printf("  buffer fields differing: stride %u, formatted %u, data_format %u, num_format %u, "
+                "dst_select %u, num_conversion %u, swizzle %u, paged %u\n",
+                buffer_fields[0], buffer_fields[1], buffer_fields[2], buffer_fields[3],
+                buffer_fields[4], buffer_fields[5], buffer_fields[6], buffer_fields[7]);
+    std::printf("  resource set fields differing: bitset %u, buffers %u, images %u, samplers %u\n",
+                resource_fields[0], resource_fields[1], resource_fields[2], resource_fields[3]);
+    for (const auto& [pair, count] : image_type_pairs) {
+        std::printf("  image type %s -> %s: %u\n",
+                    std::string(::Gcn::NameOf(::Gcn::ImageType(pair.first))).c_str(),
+                    std::string(::Gcn::NameOf(::Gcn::ImageType(pair.second))).c_str(), count);
+    }
     std::printf("  start-only: descriptor/buffer/user data differing (bits 1/2/4):");
     for (u32 k = 1; k < 8; ++k) {
         if (start_parts[k]) {

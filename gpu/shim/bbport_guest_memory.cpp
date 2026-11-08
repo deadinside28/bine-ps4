@@ -347,19 +347,21 @@ std::vector<std::uint32_t> RetiredChunks() {
     return indices;
 }
 
-void DestroyRetiredChunks() {
+std::function<void()> TakeDroppedChunks() {
     std::vector<Chunk*> chunks_now;
     {
         std::scoped_lock lk{mutex};
         chunks_now.swap(dropped_chunks);
     }
-    for (Chunk* chunk : chunks_now) {
-        device.destroyBuffer(chunk->buffer);
-        device.freeMemory(chunk->memory);
-        // Windows: the pages the import held go back to the system now that it let them go.
-        runtime_memory_discard_direct(chunk->phys, chunk->size);
-        delete chunk;
-    }
+    return [chunks_now = std::move(chunks_now)] {
+        for (Chunk* chunk : chunks_now) {
+            device.destroyBuffer(chunk->buffer);
+            device.freeMemory(chunk->memory);
+            // Windows: the pages the import held go back to the system now that it let them go.
+            runtime_memory_discard_direct(chunk->phys, chunk->size);
+            delete chunk;
+        }
+    };
 }
 
 WrittenBinding::WrittenBinding(bool written) : previous{written_binding} {

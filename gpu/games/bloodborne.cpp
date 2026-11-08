@@ -29,6 +29,14 @@ constexpr CodeRange DynamicWriters[] = {
     {ImageBase + 0x20858a0, ImageBase + 0x2085e20},
 };
 
+/// The pad device's analog getter (0x26917d0: rdi the device, esi the axis; the prologue does not
+/// touch memory and is safe to call from any thread). A mod hooking it sees the first six integer
+/// arguments; the example mod counts its calls (tests/mods/example-sdk-lua).
+constexpr NamedCode ModFunctions[] = {
+    {"bloodborne.analog_getter",
+     "C5 F8 57 C0 83 FE ?? 77 ?? 48 63 C6 C5 FA 10 84 87 E4 01 00 00 C3"},
+};
+
 void InstallHooks(const CoreServices& services) {
     // The resource loaders' copies, the GPU memory range allocator and the heap (bbport_guest_hooks).
     BbGuestHooks::Install(services.fresh_range, services.dead_range, services.live_range);
@@ -54,6 +62,7 @@ extern const Profile BloodborneProfile = {
     // 4 GraphicsPrivate, 5 GraphicsPrivateB, 10 (8 MiB, its type 3).
     .host_only_allocations = (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 6) | (1ull << 7) |
                              (1ull << 8) | (1ull << 9) | (1ull << 11) | (1ull << 12),
+    .mod_functions = ModFunctions,
 };
 
 } // namespace Game

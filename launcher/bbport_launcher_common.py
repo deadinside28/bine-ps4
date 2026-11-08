@@ -28,7 +28,6 @@ PORT_DIR = Path(__file__).resolve().parent.parent  # native_probe (or the packag
 sys.path.insert(0, str(PORT_DIR / 'scripts'))
 from mods import discover as discover_mods  # noqa: E402
 import game_check  # noqa: E402
-import online  # noqa: E402  (the online module: addresses and the connection test)
 import trophy_list  # noqa: E402  (the Trophies page: what the port keeps in the user folder)
 from patches import external_patches  # noqa: E402
 # Packaged (AppImage): generated files, saves and bbport.ini live in BB_DATA_DIR.
@@ -209,24 +208,6 @@ DEFAULTS = {
     # The player's trophy key (32 hex digits, as shadPS4 asks for): the game decrypts the trophy
     # names with it (BB_TROPHY_KEY, gpu/shim/bbport_trophies.cpp). Never in the repository.
     "trophy_key": "",
-    # Online play (Online page, the online module gpu/bbnet20): off by default; Seamless Hunt's
-    # servers (BBSC's: shadNet, its WebAPI and the game server).
-    "online": False,
-    # BBSC, Bloodborne seamless co-op (seamlesshunt.com): needs a server running its
-    # game server next to shadNet (Seamless Hunt's does).
-    "online_bbsc": True,
-    "online_community": online.COMMUNITY_SERVER,
-    "online_server": online.SHADNET_SERVER,
-    "online_webapi": online.WEBAPI_SERVER,
-    "online_npid": "",
-    "online_password": "",
-    "online_upnp": True,
-    # The pool, both in the online module gpu/bbnet20: "seamless" (shadNet with BBSC) or "huntersdream"
-    # (The Hunter's Dream, bbhost's protocol; the account comes from the Discord sign-in).
-    "online_pool": "seamless",
-    "thd_server": "",
-    "thd_online_id": "",
-    "thd_token": "",
 }
 
 # bbport.ini keys the launcher edits; the rest of the file is kept.
@@ -262,18 +243,13 @@ def load_settings():
         settings.update(json.loads(CONFIG_FILE.read_text(encoding='utf-8')))
     except (OSError, ValueError):
         pass
-    # Addresses saved as the old defaults (shadPS4's public shadNet, which accepts only shadPS4's
-    # own builds since 2026-10-12, and The Hunter's Dream) become the new ones.
-    for key, old_values in online.OLD_DEFAULTS.items():
-        if str(settings.get(key, '')).strip() in old_values:
-            settings[key] = DEFAULTS[key]
     return settings
 
 
 def save_settings(settings):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.touch(mode=0o600)
-    CONFIG_FILE.chmod(0o600)  # it holds the shadNet password
+    CONFIG_FILE.chmod(0o600)  # it holds the player's settings and keys
     CONFIG_FILE.write_text(json.dumps(settings, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
@@ -406,16 +382,6 @@ def fsr411_build_command(upscaler, loader=None):
     return command + ([str(loader)] if loader else []), env
 
 
-def online_module(pool="seamless"):
-    """The online module beside the GPU library (gpu/bbnet20, both pools; a build without its
-    libraries has none), or the one BB_NET_MODULE names (the folder package's online/)."""
-    forced = os.environ.get("BB_NET_MODULE", "")
-    if forced:
-        return Path(forced).is_file()
-    name = "libbbnet20.so"
-    return (PORT_DIR / ("bin" if PACKAGED else "out") / "gpu" / name).is_file()
-
-
 def game_environment(s):
     """Environment for run.sh from the launcher settings."""
     env = dict(os.environ)
@@ -469,25 +435,6 @@ def game_environment(s):
         env["BB_GPU_PROFILE"] = "1"
     if s["vk_validation"]:
         env["BB_VK_VALIDATION"] = "1"
-    pool = "huntersdream" if s.get("online_pool") == "huntersdream" else "seamless"
-    if s.get("online") and online_module(pool):
-        server = s["online_server"].strip() or online.SHADNET_SERVER
-        community = online.community_address(s["online_community"])
-        env["BB_ONLINE"] = "1"
-        env["BB_SHADNET_SERVER"] = server
-        env["BB_SHADNET_WEBAPI"] = online.webapi_setting(s["online_webapi"], server, community)
-        env["BB_SHADNET_NPID"] = s["online_npid"].strip()
-        env["BB_SHADNET_PASSWORD"] = s["online_password"]
-        env["BB_UPNP"] = "1" if s["online_upnp"] else "0"
-        env["BB_COMMUNITY_SERVER"] = community
-        if pool == "seamless" and s.get("online_bbsc"):
-            env["BB_BBSC"] = "1"
-        if pool == "huntersdream":
-            # run.sh turns these into the backend's addresses and the host overrides.
-            env["BB_NET_BACKEND"] = "thd"
-            env["BB_COMMUNITY_SERVER"] = online.thd_base(s.get("thd_server", ""))
-            env["BB_THD_ONLINE_ID"] = s.get("thd_online_id", "")
-            env["BB_THD_TOKEN"] = s.get("thd_token", "")
     if trophy_list.valid_key(s.get("trophy_key", "")):
         env["BB_TROPHY_KEY"] = s["trophy_key"].strip()
     for item in s["extra_env"].split():
@@ -573,8 +520,7 @@ def open_folder(window, path):
 
 
 SETTINGS_SCHEMA = json.loads((Path(__file__).resolve().parent / "settings_schema.json").read_text(encoding="utf-8"))
-# The sections with items for Linux (the Windows launcher's Online section is its own here: the
-# Online page).
+# The sections with items for Linux.
 LINUX_SECTIONS = [section for section in SETTINGS_SCHEMA["sections"]
                   if any("linux" in item.get("platforms", ["linux"]) for item in section["items"])]
 SECTION_ICONS = {"game": "input-gaming-symbolic", "display": "video-display-symbolic",

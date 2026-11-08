@@ -22,27 +22,27 @@ namespace BbAvPlayer {
 
 class Player final : public SourceListener {
 public:
-    explicit Player(const AvPlayerInitData& init);
+    explicit Player(const InitData& init);
     ~Player() override;
 
     bool AddSource(std::string_view path);
     s32 StreamCount();
-    bool StreamInfo(u32 index, AvPlayerStreamInfo& info);
+    bool StreamInfo(u32 index, TrackInfo& info);
     bool EnableStream(u32 index);
     bool Start();
     bool Stop();
     bool Pause();
     bool Resume();
-    void SetSyncMode(AvPlayerAvSyncMode mode);
+    void SetSyncMode(SyncPolicy mode);
     bool SetLooping(bool looping);
-    bool GetAudioData(AvPlayerFrameInfo& info);
-    bool GetVideoData(AvPlayerFrameInfo& info);
-    bool GetVideoData(AvPlayerFrameInfoEx& info);
+    bool GetAudioData(FrameInfo& info);
+    bool GetVideoData(FrameInfo& info);
+    bool GetVideoData(FrameInfoEx& info);
     bool IsActive();
     u64 CurrentTime();
 
     // SourceListener (any thread).
-    AvPlayerAvSyncMode SyncMode() override {
+    SyncPolicy SyncMode() override {
         return sync_mode;
     }
     void OnWarning(s32 code) override;
@@ -74,7 +74,7 @@ private:
 
     bool SetState(State state);
     bool CanEnter(State state) const;
-    void Emit(AvPlayerEvents event, void* data = nullptr);
+    void Emit(PlayerEvent event, void* data = nullptr);
     void Announce(State state);
     void Post(Event event);
     void ControllerThread(std::stop_token stop);
@@ -82,11 +82,11 @@ private:
     void CheckBuffering();
     void AutoStart();
 
-    AvPlayerInitData init;
-    AvPlayerEventReplacement game_events{};
+    InitData init;
+    EventHooks game_events{};
     bool auto_start = false;
     char default_language[4]{};
-    std::atomic<AvPlayerAvSyncMode> sync_mode{AvPlayerAvSyncMode::Default};
+    std::atomic<SyncPolicy> sync_mode{SyncPolicy::FollowClock};
 
     std::shared_mutex source_mutex;
     std::unique_ptr<Source> source;

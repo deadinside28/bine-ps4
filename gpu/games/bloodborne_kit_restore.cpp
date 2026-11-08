@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Bloodborne (1.09): BBSC's hunter's kit undone when BBSC is off (bloodborne_kit_restore.h).
 //
-// Reverse engineering: BBSC's (gpu/bbnet20/bbsc/core/bloodborne_re.cpp, "The BBSC hunter's kit"),
+// Reverse engineering: BBSC's (its bloodborne_re.cpp, "The BBSC hunter's kit"),
 // addresses are offsets in the 1.09 executable, image at 0x800000000:
 //  - 0x1308dc0 IsValidSos.Update: called every frame in the game; BBSC's game tick.
 //  - [0x553e878] + 0x60: the local player character (+0x410 readable while it exists); its HP at
@@ -488,9 +488,6 @@ void PS4_SYSV_ABI OnGameTick(std::uint64_t, const Core::GuestRegisterSnapshot*) 
 void Install() {
     if (bb_env_off("BB_KIT_RESTORE")) {
         return;
-    }
-    if (bb_env_on("BB_ONLINE") && bb_env_on("BB_BBSC")) {
-        return; // BBSC runs and hooks the same tick
     }
     if (!Core::InstallGuestCodeHook(reinterpret_cast<void*>(At(GameTick)), GameTickEntry, 0,
                                     OnGameTick)) {

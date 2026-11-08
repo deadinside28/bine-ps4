@@ -5,11 +5,11 @@
 // (only what changed is recorded), and debug markers.
 
 #include <mutex>
-#include <set>
 #include "shim/bb_env.h"
 #include <unordered_map>
 
 #include "render/raster_internal.h"
+#include "render/rate_limit.h"
 
 namespace Vulkan {
 
@@ -87,13 +87,14 @@ bool UsesOpValue(Gcn::StencilFunc fail, Gcn::StencilFunc zpass, Gcn::StencilFunc
 
 } // namespace
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
+                                    const DrawBindingContext& ctx) const {
     BB_SECTION(UpdateDynamicState);
     UpdateViewportScissorState();
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
     UpdateRasterizationState();
-    UpdateColorBlendingState(pipeline);
+    UpdateColorBlendingState(pipeline, ctx);
     scheduler.GetDynamicState().CommitWith(
         instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
         instance.IsAttachmentFeedbackLoopLayoutSupported(),
@@ -137,6 +138,28 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.y = (yoffset - yscale) * target_scale[1] + draw_jitter[1];
             viewport.width = xscale * 2.0f * target_scale[0];
             viewport.height = yscale * 2.0f * target_scale[1];
+        }
+        // BB_INF_JITTER_LOG_TARGETS=1 (diagnostics): the viewport a scene draw actually gets.
+        static const bool log_vp = bb_env_on("BB_INF_JITTER_LOG_TARGETS");
+        if (log_vp && (draw_jitter[0] != 0.0f || draw_jitter[1] != 0.0f)) {
+            static std::array<std::array<float, 6>, 8> seen{};
+            static u32 seen_count = 0;
+            const std::array<float, 6> now{draw_jitter[0], draw_jitter[1], viewport.x,
+                                           viewport.y, viewport.width, viewport.height};
+            bool known = false;
+            for (u32 s = 0; s < seen_count; ++s) {
+                known |= seen[s] == now;
+            }
+            if (!known && seen_count < seen.size()) {
+                seen[seen_count++] = now;
+                std::printf("Inf viewport: jitter %g,%g vp %g,%g %gx%g color0 %#llx depth %#llx\n",
+                            draw_jitter[0], draw_jitter[1], viewport.x, viewport.y,
+                            viewport.width, viewport.height,
+                            (unsigned long long)(regs.color_buffers[0]
+                                                     ? regs.color_buffers[0].Address()
+                                                     : 0),
+                            (unsigned long long)regs.depth_buffer.DepthAddress());
+            }
         }
         viewports.push_back(viewport);
 
@@ -283,15 +306,20 @@ void Rasterizer::UpdateDepthStencilState() const {
             return (test & compare) | (value & write & ~compare);
         }
         static std::mutex told_mutex;
-        static std::set<u32> told;
+        static std::map<u32, RateLimitedLog> told;
         const u32 key = u32(func) | test << 8 | value << 16 | (compare & write) << 24;
         std::scoped_lock lk{told_mutex};
-        if (told.size() < 16 && told.insert(key).second) {
-            LOG_WARNING(Render_Vulkan,
-                        "Stencil test against {:#x} and replace with {:#x} conflict in bits {:#x}: "
-                        "the test uses {:#x}",
-                        test, value, (test ^ value) & compare & write, value);
+        auto it = told.find(key);
+        if (it == told.end()) {
+            if (told.size() >= 16) {
+                return value; // enough combinations named; the rest are the same conflict
+            }
+            it = told.try_emplace(key, std::chrono::seconds{10}).first;
         }
+        LOG_WARNING_RATE(it->second, Render_Vulkan,
+                         "Stencil test against {:#x} and replace with {:#x} conflict in bits {:#x}: "
+                         "the test uses {:#x}",
+                         test, value, (test ^ value) & compare & write, value);
         return value;
     };
     dynamic_state.SetStencilReferences(reference(front_op, depth.stencil_ref_func, front),
@@ -327,11 +355,12 @@ void Rasterizer::UpdateRasterizationState() const {
     scheduler.GetDynamicState().SetLineWidth(Regs().line_control.Width());
 }
 
-void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
+void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline,
+                                            const DrawBindingContext& ctx) const {
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetBlendConstants(Regs().blend_constants);
     dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
-    dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
+    dynamic_state.SetAttachmentFeedbackLoopEnabled(ctx.attachment_feedback_loop);
 }
 
 namespace {

@@ -8,6 +8,7 @@
 
 #include "common/assert.h"
 #include "common/types.h"
+#include "gcn/regs_gfx7.inc"
 #include "gcn/formats.h"
 #include "gcn/tiling.h"
 
@@ -49,16 +50,7 @@ struct BlendControl {
         ReverseSubtract = 4,
     };
 
-    BlendFactor color_src_factor : 5;
-    BlendFunc color_func : 3;
-    BlendFactor color_dst_factor : 5;
-    u32 : 3;
-    BlendFactor alpha_src_factor : 5;
-    BlendFunc alpha_func : 3;
-    BlendFactor alpha_dst_factor : 5;
-    u32 separate_alpha_blend : 1;
-    u32 enable : 1;
-    u32 disable_rop3 : 1;
+    GCN_FIELDS_BlendControl
 
     bool operator==(const BlendControl& other) const = default;
 };
@@ -94,12 +86,7 @@ struct ColorControl {
         Set = 0xFF,
     };
 
-    u32 disable_dual_quad : 1;
-    u32 : 2;
-    u32 degamma_enable : 1;
-    OperationMode mode : 3;
-    u32 : 9;
-    LogicOp rop3 : 8;
+    GCN_FIELDS_ColorControl
 };
 
 /// CB_TARGET_MASK / CB_SHADER_MASK: four component bits per target.
@@ -142,61 +129,34 @@ struct ColorBuffer {
 
     u32 base_address; ///< 256-byte units
     struct {
-        u32 tile_max : 11; ///< pitch / 8 - 1
-        u32 : 9;
-        u32 fmask_tile_max : 11;
+        GCN_FIELDS_ColorBuffer_pitch
     } pitch;
     struct {
-        u32 tile_max : 22; ///< pitch * height / 64 - 1
+        GCN_FIELDS_ColorBuffer_slice
     } slice;
     struct {
-        u32 slice_start : 11;
-        u32 : 2;
-        u32 slice_max : 11;
+        GCN_FIELDS_ColorBuffer_view
     } view;
     union Color0Info {
         u32 raw;
         struct {
-            EndianSwap endian : 2;
-            u32 format : 5;
-            u32 linear_general : 1;
-            u32 number_type : 3;
-            SwapMode comp_swap : 2;
-            u32 fast_clear : 1;
-            u32 compression : 1;
-            u32 blend_clamp : 1;
-            u32 blend_bypass : 1;
-            u32 simple_float : 1;
-            RoundMode round_mode : 1;
-            u32 cmask_is_linear : 1;
-            u32 blend_opt_dont_rd_dst : 3;
-            u32 blend_opt_discard_pixel : 3;
-            u32 fmask_compression_disable_ci : 1;
-            u32 fmask_compress_1frag_only : 1;
-            u32 dcc_enable : 1;
-            u32 cmask_addr_type : 2;
-            u32 alt_tile_mode : 1;
+            GCN_FIELDS_ColorBuffer_Color0Info
         };
     } info;
     union Color0Attrib {
         u32 raw;
         struct {
-            TileMode tile_mode_index : 5;
-            u32 fmask_tile_mode_index : 5;
-            u32 fmask_bank_height : 2;
-            u32 num_samples_log2 : 3;
-            u32 num_fragments_log2 : 2;
-            u32 force_dst_alpha_1 : 1;
+            GCN_FIELDS_ColorBuffer_Color0Attrib
         };
     } attrib;
     u32 pad0;
     u32 cmask_base_address;
     struct {
-        u32 tile_max : 14;
+        GCN_FIELDS_ColorBuffer_cmask_slice
     } cmask_slice;
     u32 fmask_base_address;
     struct {
-        u32 tile_max : 14;
+        GCN_FIELDS_ColorBuffer_fmask_slice
     } fmask_slice;
     u32 clear_word0;
     u32 clear_word1;
@@ -311,19 +271,7 @@ enum class ConservativeDepth : u32 {
 
 /// DB_SHADER_CONTROL.
 struct DepthShaderControl {
-    u32 z_export_enable : 1;
-    u32 stencil_test_val_export_enable : 1;
-    u32 stencil_op_val_export_enable : 1;
-    u32 : 1;
-    ZOrder z_order : 2;
-    u32 kill_enable : 1;
-    u32 coverage_to_mask_enable : 1;
-    u32 mask_export_enable : 1;
-    u32 exec_on_hier_fail : 1;
-    u32 exec_on_noop : 1;
-    u32 alpha_to_mask_disable : 1;
-    u32 depth_before_shader : 1;
-    ConservativeDepth conservative_z_export : 2;
+    GCN_FIELDS_DepthShaderControl
 };
 
 enum class CompareFunc : u32 {
@@ -339,18 +287,7 @@ enum class CompareFunc : u32 {
 
 /// DB_DEPTH_CONTROL.
 struct DepthControl {
-    u32 stencil_enable : 1;
-    u32 depth_enable : 1;
-    u32 depth_write_enable : 1;
-    u32 depth_bounds_enable : 1;
-    CompareFunc depth_func : 3;
-    u32 backface_enable : 1;
-    CompareFunc stencil_ref_func : 3;
-    u32 : 9;
-    CompareFunc stencil_bf_func : 3;
-    u32 : 7;
-    u32 enable_color_writes_on_depth_fail : 1;
-    u32 disable_color_writes_on_depth_pass : 1;
+    GCN_FIELDS_DepthControl
 };
 
 enum class StencilFunc : u32 {
@@ -374,12 +311,7 @@ enum class StencilFunc : u32 {
 
 /// DB_STENCIL_CONTROL.
 struct StencilControl {
-    StencilFunc stencil_fail_front : 4;
-    StencilFunc stencil_zpass_front : 4;
-    StencilFunc stencil_zfail_front : 4;
-    StencilFunc stencil_fail_back : 4;
-    StencilFunc stencil_zpass_back : 4;
-    StencilFunc stencil_zfail_back : 4;
+    GCN_FIELDS_StencilControl
 };
 
 /// DB_STENCILREFMASK / _BF.
@@ -392,25 +324,12 @@ struct StencilRefMask {
 
 /// DB_RENDER_CONTROL.
 struct DepthRenderControl {
-    u32 depth_clear_enable : 1;
-    u32 stencil_clear_enable : 1;
-    u32 depth_copy : 1;
-    u32 stencil_copy : 1;
-    u32 resummarize_enable : 1;
-    u32 stencil_compress_disable : 1;
-    u32 depth_compress_disable : 1;
-    u32 copy_centroid : 1;
-    u32 copy_sample : 1;
-    u32 decompress_enable : 1;
+    GCN_FIELDS_DepthRenderControl
 };
 
 /// DB_DEPTH_VIEW.
 struct DepthView {
-    u32 slice_start : 11;
-    u32 : 2;
-    u32 slice_max : 11;
-    u32 z_read_only : 1;
-    u32 stencil_read_only : 1;
+    GCN_FIELDS_DepthView
 
     u32 NumSlices() const {
         return slice_max + 1;
@@ -432,50 +351,12 @@ enum class ForceSumm : u32 {
 
 /// DB_RENDER_OVERRIDE.
 struct DepthRenderOverride {
-    ForceEnable force_hiz_enable : 2;
-    ForceEnable force_his_enable0 : 2;
-    ForceEnable force_his_enable1 : 2;
-    u32 force_shader_z_order : 1;
-    u32 fast_z_disable : 1;
-    u32 fast_stencil_disable : 1;
-    u32 noop_cull_disable : 1;
-    u32 force_color_kill : 1;
-    u32 force_z_read : 1;
-    u32 force_stencil_read : 1;
-    ForceEnable force_full_z_range : 2;
-    u32 force_qc_smask_conflict : 1;
-    u32 disable_viewport_clamp : 1;
-    u32 ignore_sc_zrange : 1;
-    u32 disable_fully_covered : 1;
-    ForceSumm force_z_limit_summ : 2;
-    u32 max_tiles_in_dtt : 5;
-    u32 disable_tile_rate_tiles : 1;
-    u32 force_z_dirty : 1;
-    u32 force_stencil_dirty : 1;
-    u32 force_z_valid : 1;
-    u32 force_stencil_valid : 1;
-    u32 preserve_compression : 1;
+    GCN_FIELDS_DepthRenderOverride
 };
 
 /// DB_EQAA.
 struct Eqaa {
-    u32 max_anchor_samples : 1;
-    u32 : 3;
-    u32 ps_iter_samples : 3;
-    u32 : 1;
-    u32 mask_export_num_samples : 3;
-    u32 : 1;
-    u32 alpha_to_mask_num_samples : 3;
-    u32 : 1;
-    u32 high_quality_intersections : 1;
-    u32 incoherent_eqaa_reads : 1;
-    u32 interpolate_comp_z : 1;
-    u32 interpolate_src_z : 1;
-    u32 static_anchor_associations : 1;
-    u32 alpha_to_mask_eqaa_disable : 1;
-    u32 : 2;
-    u32 overrasterization_amount : 3;
-    u32 enable_postz_overrasterization : 1;
+    GCN_FIELDS_Eqaa
 };
 
 /// DB_Z_INFO..DB_DEPTH_SLICE: the depth and stencil target.
@@ -491,32 +372,20 @@ struct DepthBuffer {
     };
 
     struct ZInfo {
-        ZFormat format : 2;
-        u32 num_samples : 2; ///< log2
-        u32 : 9;
-        u32 tile_split : 3;
-        u32 : 4;
-        u32 tile_mode_index : 3;
-        u32 decompress_on_n_zplanes : 4;
-        u32 allow_expclear : 1;
-        u32 read_size : 1;
-        u32 tile_surface_enable : 1;
-        u32 clear_disallowed : 1;
-        u32 zrange_precision : 1;
+        GCN_FIELDS_DepthBuffer_ZInfo
     } z_info;
     struct {
-        StencilFormat format : 1;
+        GCN_FIELDS_DepthBuffer_stencil_info
     } stencil_info;
     u32 z_read_base; ///< 256-byte units, as the bases below
     u32 stencil_read_base;
     u32 z_write_base;
     u32 stencil_write_base;
     struct {
-        u32 pitch_tile_max : 11;
-        u32 height_tile_max : 11;
+        GCN_FIELDS_DepthBuffer_depth_size
     } depth_size;
     struct {
-        u32 tile_max : 22;
+        GCN_FIELDS_DepthBuffer_depth_slice
     } depth_slice;
 
     u64 DepthAddress() const {

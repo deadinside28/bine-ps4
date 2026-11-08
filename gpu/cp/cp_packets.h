@@ -345,13 +345,17 @@ struct CondExec : Body<CondExec, 3> {
     }
 };
 
-/// INDIRECT_BUFFER (and _CONST): a command buffer called from this one.
+/// INDIRECT_BUFFER (and _CONST): a command buffer called from this one. With the chain bit it
+/// replaces the current buffer: the command processor never returns to the rest of it.
 struct IndirectBuffer : Body<IndirectBuffer, 3> {
     const u32* Address() const {
         return reinterpret_cast<const u32*>(Body::Address(0, 1, 16));
     }
     u32 Dwords() const {
         return Bits(2, 0, 20);
+    }
+    bool Chain() const {
+        return Bits(2, 20, 1) != 0;
     }
 };
 

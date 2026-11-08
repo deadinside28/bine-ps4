@@ -3,6 +3,7 @@
 // bbport render: Rasterizer, fences, labels, timestamps and occlusion results the guest observes, written
 // when the GPU has done the work before them, and the GPU watchdog.
 
+#include "memory/chunk_epoch.h"
 #include <fmt/format.h>
 #include "shim/bb_env.h"
 
@@ -136,6 +137,7 @@ bool Rasterizer::WriteGuestMemory(VAddr address, const void* data, u32 size) {
         return false;
     }
     runtime.UpdateBuffer(buffer, offset, {static_cast<const u8*>(data), size});
+    BbMem::ChunkEpoch::Bump(address, size);
     return true;
 }
 
@@ -158,6 +160,7 @@ bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
         runtime.UpdateBuffer(mirror->first, mirror->second, {static_cast<const u8*>(data), size});
     }
     runtime.UpdateBuffer(target->first, target->second, {static_cast<const u8*>(data), size});
+    BbMem::ChunkEpoch::Bump(address, size); // the game's memory in place changed
     // Bulk WRITE_DATA can initialize texture memory (including the private FX-history
     // clears). A cached Vulkan image at this address must be reuploaded from the new
     // buffer contents if fully overwritten. Otherwise a reload can keep the previous owner's image despite
@@ -344,7 +347,10 @@ void Rasterizer::SubmitForSignals() {
 }
 
 void Rasterizer::SubmitForSignalsNow() {
-    PublishSignals(); // the end of a guest submission
+    {
+        BB_SECTION(SignalPublish);
+        PublishSignals(); // the end of a guest submission
+    }
     static const auto interval = std::chrono::microseconds([] {
         const char* env = bb_env("BB_HONEST_FLUSH_US");
         return env ? std::strtoll(env, nullptr, 10) : 2000ll;
@@ -365,10 +371,6 @@ void Rasterizer::SubmitForSignalsNow() {
         const char* env = bb_env("BB_HONEST_IDLE_BACKLOG");
         return env ? std::strtoull(env, nullptr, 10) : u64(64 * 1024);
     }();
-    const bool gpu_idle =
-        idle_flush &&
-        (!draw_pipe || !DrawPipe::OnStageB() || draw_pipe->Backlog() < idle_backlog) &&
-        scheduler.IsFree(scheduler.CurrentTick() - 1);
     // BB_HONEST_DRAIN_FLUSH (default on): also at once when the GPU is on the last submission
     // (everything before it finished): it would run dry before the next batch, and the frame's
     // work recorded meanwhile waited for the interval (~1 ms of GPU idle a frame).
@@ -376,11 +378,19 @@ void Rasterizer::SubmitForSignalsNow() {
         const char* env = bb_env("BB_HONEST_DRAIN_FLUSH");
         return !env || env[0] != '0';
     }();
+    bool gpu_idle, gpu_draining;
+    {
+        BB_SECTION(SignalFree);
+        gpu_idle =
+            idle_flush &&
+            (!draw_pipe || !DrawPipe::OnStageB() || draw_pipe->Backlog() < idle_backlog) &&
+            scheduler.IsFree(scheduler.CurrentTick() - 1);
+        gpu_draining = drain_flush && !gpu_idle && scheduler.CurrentTick() >= 2 &&
+                       scheduler.IsFree(scheduler.CurrentTick() - 2);
+    }
     const auto since_flush = std::chrono::nanoseconds(
         std::chrono::steady_clock::now().time_since_epoch().count() -
         last_flush_ns.load(std::memory_order_relaxed));
-    const bool gpu_draining = drain_flush && !gpu_idle && scheduler.CurrentTick() >= 2 &&
-                              scheduler.IsFree(scheduler.CurrentTick() - 2);
     if (!gpu_idle && !gpu_draining && since_flush < interval) {
         return;
     }
@@ -390,6 +400,28 @@ void Rasterizer::SubmitForSignalsNow() {
     if (gpu_idle) {
         BbStats::idle_flushes.fetch_add(1, std::memory_order_relaxed);
     }
+    {
+        BB_SECTION(SignalFlush);
+        Flush();
+    }
+}
+
+void Rasterizer::FlushForIdleGpu() {
+    // BB_IDLE_FLUSH_DRAWS=N (0 off): checked every N draws and dispatches recorded. A guest
+    // submission went to the GPU only whole: the GPU, done with the one before, waited while a
+    // long one was recorded (inFAMOUS on a Steam Deck: 9 ms a frame of 37). Default 64 on
+    // integrated GPUs (measured there); off on discrete ones until measured (a fast GPU is idle
+    // more often, and a submission costs the recording thread ~65 us).
+    static const u32 every =
+        u32(bb_env_int("BB_IDLE_FLUSH_DRAWS", instance.IsIntegrated() ? 64 : 0));
+    if (every == 0 || !DrawPipe::OnStageB() || ++recorded_since_flush < every) {
+        return;
+    }
+    recorded_since_flush = 0;
+    if (!scheduler.IsFree(scheduler.CurrentTick() - 1)) {
+        return; // the GPU still has work: the submission ends as before
+    }
+    BbStats::idle_flushes.fetch_add(1, std::memory_order_relaxed);
     Flush();
 }
 

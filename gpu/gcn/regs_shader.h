@@ -10,6 +10,7 @@
 
 #include "common/assert.h"
 #include "common/types.h"
+#include "gcn/regs_gfx7.inc"
 #include "shader/params.h"
 
 namespace Gcn {
@@ -62,20 +63,7 @@ enum class FpDenormMode : u32 {
 struct ShaderProgram {
     u64 address : 40; ///< 256-byte units
     struct {
-        u32 num_vgprs : 6;
-        u32 num_sgprs : 4;
-        u32 priority : 2;
-        FpRoundMode fp_round_mode32 : 2;
-        FpRoundMode fp_round_mode64 : 2;
-        FpDenormMode fp_denorm_mode32 : 2;
-        FpDenormMode fp_denorm_mode64 : 2;
-        u32 : 4;
-        u32 vgpr_comp_cnt : 2;
-        u32 : 6;
-        u32 scratch_en : 1;
-        u32 num_user_regs : 5;
-        u32 : 1;
-        u32 oc_lds_en : 1;
+        GCN_FIELDS_ShaderProgram_settings
     } settings;
     UserData user_data;
 
@@ -91,9 +79,7 @@ struct ShaderProgram {
 
 /// SPI_VS_OUT_CONFIG.
 struct VsOutputConfig {
-    u32 : 1;
-    u32 export_count_min_one : 5;
-    u32 half_pack : 1;
+    GCN_FIELDS_VsOutputConfig
 
     u32 NumExports() const {
         return export_count_min_one + 1;
@@ -102,39 +88,19 @@ struct VsOutputConfig {
 
 /// SPI_PS_INPUT_CNTL_n.
 struct PsInputControl {
-    u32 input_offset : 5;
-    u32 use_default : 1;
-    u32 : 2;
-    u32 default_value : 2;
-    u32 flat_shade : 1;
+    GCN_FIELDS_PsInputControl
 };
 
 /// SPI_PS_INPUT_ENA / SPI_PS_INPUT_ADDR.
 struct PsInput {
-    u32 persp_sample_ena : 1;
-    u32 persp_center_ena : 1;
-    u32 persp_centroid_ena : 1;
-    u32 persp_pull_model_ena : 1;
-    u32 linear_sample_ena : 1;
-    u32 linear_center_ena : 1;
-    u32 linear_centroid_ena : 1;
-    u32 line_stipple_tex_ena : 1;
-    u32 pos_x_float_ena : 1;
-    u32 pos_y_float_ena : 1;
-    u32 pos_z_float_ena : 1;
-    u32 pos_w_float_ena : 1;
-    u32 front_face_ena : 1;
-    u32 ancillary_ena : 1;
-    u32 sample_coverage_ena : 1;
-    u32 pos_fixed_pt_ena : 1;
+    GCN_FIELDS_PsInput
 
     bool operator==(const PsInput&) const = default;
 };
 
 /// SPI_BARYC_CNTL.
 struct BarycentricControl {
-    u32 : 24;
-    u32 front_face_all_bits : 1;
+    GCN_FIELDS_BarycentricControl
 };
 static_assert(sizeof(BarycentricControl) == sizeof(u32));
 
@@ -148,10 +114,7 @@ enum class ShaderExportComp : u32 {
 
 /// SPI_SHADER_POS_FORMAT.
 struct ShaderPosFormat {
-    ShaderExportComp pos0 : 4;
-    ShaderExportComp pos1 : 4;
-    ShaderExportComp pos2 : 4;
-    ShaderExportComp pos3 : 4;
+    GCN_FIELDS_ShaderPosFormat
 };
 
 enum class ShaderExportFormat : u32 {
@@ -194,20 +157,7 @@ struct ComputeProgram {
     u64 address : 40; ///< 256-byte units
     std::array<u32, 4> pad1;
     struct {
-        u32 num_vgprs : 6;
-        u32 num_sgprs : 4;
-        u32 : 2;
-        FpRoundMode fp_round_mode32 : 2;
-        FpRoundMode fp_round_mode64 : 2;
-        FpDenormMode fp_denorm_mode32 : 2;
-        FpDenormMode fp_denorm_mode64 : 2;
-        u32 : 12;
-        u32 scratch_en : 1;
-        u32 num_user_regs : 5;
-        u32 : 1;
-        u32 tgid_enable : 3;
-        u32 : 5;
-        u32 lds_dwords : 9; ///< 128-dword units
+        GCN_FIELDS_ComputeProgram_settings
     } settings;
     u32 pad2;
     u32 resource_limits;
