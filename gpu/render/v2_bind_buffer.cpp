@@ -145,6 +145,11 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         BbGnmObjects::CountVsharp(address, u32(sharp.GetDataFmt()), sharp.GetStride(),
                                   sharp.num_records);
     }
+    // The vertex program's camera and instance matrices (motion plan): where they are.
+    if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex &&
+        pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
+        NoteV2Motion(pipeline, stage, resource, address, size, sharp.GetStride(), false);
+    }
     // Stage A copied a small read-only buffer into the ring, and the old path binds that copy
     // (renaming: the guest bytes may be the next draw's already). Fall back to the guest range
     // the way BindGuestBuffer does, with its cache flags.
