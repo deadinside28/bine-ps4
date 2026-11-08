@@ -56,6 +56,8 @@ bool Finish(Camera& out) {
     }
     out.inv_view = CameraMatrices::InverseAffine(out.view);
     out.valid = true;
+    out.translation_known =
+        std::abs(out.view[3]) + std::abs(out.view[7]) + std::abs(out.view[11]) > 1e-3f;
     return true;
 }
 
@@ -203,6 +205,18 @@ float MaxReprojectionError(const Camera& a_current, const Camera& a_previous,
     if (!a_current.valid || !a_previous.valid || !b_current.valid || !b_previous.valid) {
         return 0.0f;
     }
+    if (!a_current.translation_known || !a_previous.translation_known ||
+        !b_current.translation_known || !b_previous.translation_known) {
+        const auto rotation_only = [](Camera camera) {
+            camera.view[3] = camera.view[7] = camera.view[11] = 0.0f;
+            camera.inv_view = CameraMatrices::InverseAffine(camera.view);
+            camera.translation_known = true;
+            return camera;
+        };
+        return MaxReprojectionError(rotation_only(a_current), rotation_only(a_previous),
+                                    rotation_only(b_current), rotation_only(b_previous), width,
+                                    height);
+    }
     float worst = 0.0f;
     for (const float depth : {2.0f, 20.0f, 200.0f}) {
         for (const float nx : {-0.9f, 0.0f, 0.9f}) {
@@ -232,6 +246,14 @@ float MaxReprojectionError(const Camera& a_current, const Camera& a_previous,
                     continue;
                 }
                 worst = std::max(worst, std::hypot(a[0] - b[0], a[1] - b[1]));
+                // Where the point lands this frame: a camera standing still has no motion to
+                // differ in, but its two sources must still agree on the pixel.
+                const Projected at_a = Project(a_current, world);
+                const Projected at_b = Project(b_current, world);
+                if (at_a.ok && at_b.ok) {
+                    worst = std::max(worst, std::hypot((at_a.x - at_b.x) * 0.5f * width,
+                                                       (at_a.y - at_b.y) * 0.5f * height));
+                }
             }
         }
     }

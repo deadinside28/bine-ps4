@@ -948,6 +948,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 instance_plan = plan;
             }
         }
+        // BB_V2_MOTION_LOG=1: the first instanced draws that have an instance matrix in the plan.
+        static const bool motion_log = bb_env_on("BB_V2_MOTION_LOG");
+        if (motion_log && instances > 1) {
+            static u32 told = 0;
+            const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+            if (plan != nullptr && plan->has_instance_matrix && told++ < 24) {
+                std::printf("V2 instance motion: vs %016llx instances %u first %u bones %d "
+                            "procedural %d hashed %d (stride %u, buffer %llu bytes)\n",
+                            (unsigned long long)vs.pgm_hash, instances, first_instance,
+                            int(plan->has_bone_palette), int(plan->has_procedural_vertex_offset),
+                            int(instance_plan != nullptr), v2_motion.instance_stride,
+                            (unsigned long long)v2_motion.instance_size);
+            }
+        }
         bool gated = !all_motion && instance_plan == nullptr;
         u64 palette = 0, instance_data = 0;
         Motion::Anchor anchor{};

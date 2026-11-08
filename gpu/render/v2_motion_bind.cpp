@@ -8,6 +8,8 @@
 // object motion history (BB_V2_INSTANCE_MOTION).
 #include "render/raster_internal.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 
 #include "render/pipeline.h"
@@ -43,7 +45,13 @@ void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stag
     if (plan->has_instance_matrix && !table && is(plan->instance_slot)) {
         v2_motion.instance_address = address;
         v2_motion.instance_size = size;
-        v2_motion.instance_stride = stride != 0 ? stride : plan->instance_stride;
+        // The record of one instance: what the program's index expression shows, else the V#'s
+        // stride; a 16-byte-stride constant buffer holds 3x4 matrices of 48 bytes (as the old
+        // object motion path assumes for foliage).
+        v2_motion.instance_stride = plan->instance_stride != 0 ? plan->instance_stride
+                                    : stride >= 48            ? stride
+                                    : size % 48 == 0          ? 48
+                                                              : 0;
         v2_motion.has_instance = true;
     }
     if (!universal_camera_draw || v2_motion.camera_sent || !plan->Valid()) {
@@ -84,9 +92,12 @@ void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stag
                                                           v2_motion.projection.data(), camera);
     // BB_V2_MOTION_LOG=1: the plan's camera of the first draws that have one.
     static const bool log = bb_env_on("BB_V2_MOTION_LOG");
+    static std::array<u64, 128> logged_programs{};
     static u32 logged = 0;
-    if (log && logged < 24) {
-        ++logged;
+    if (log && logged < logged_programs.size() &&
+        std::find(logged_programs.begin(), logged_programs.begin() + logged, stage.pgm_hash) ==
+            logged_programs.begin() + logged) {
+        logged_programs[logged++] = stage.pgm_hash;
         std::printf("V2 motion: vs %016llx camera %s slot %u +%u (projection slot %u +%u) -> %s",
                     (unsigned long long)stage.pgm_hash, GcnV2::Plan::CameraLayoutName(plan->camera_layout),
                     plan->camera_slot, plan->camera_offset, plan->projection_slot,
@@ -95,8 +106,14 @@ void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stag
             std::printf(" proj %.4f %.4f %.5f %.5f", camera.proj[0], camera.proj[1], camera.proj[2],
                         camera.proj[3]);
         }
-        std::printf("; instance matrix %d bones %d procedural %d\n", int(plan->has_instance_matrix),
-                    int(plan->has_bone_palette), int(plan->has_procedural_vertex_offset));
+        std::printf("\n  matrix");
+        for (u32 i = 0; i < (plan->camera_layout == GcnV2::Plan::CameraLayout::ViewProjection4x4 ? 16u : 12u); ++i) {
+            std::printf(" %.5f", v2_motion.camera[i]);
+        }
+        std::printf("; instance matrix %d (slot %u +%u stride %u) bones %d (stride %u) procedural %d\n",
+                    int(plan->has_instance_matrix), plan->instance_slot, plan->instance_offset,
+                    plan->instance_stride, int(plan->has_bone_palette), plan->bone_stride,
+                    int(plan->has_procedural_vertex_offset));
     }
     if (!ok) {
         return;
