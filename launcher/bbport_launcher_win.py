@@ -169,28 +169,6 @@ def game_environment(s):
     env['BB_MODS_DIR'] = str(s.get('mods_dir') or DATA_DIR / 'mods')
     env['BB_MODS_ENABLED'] = '0' if s.get('mods_enabled') in (False, '0', 0) else '1'
     env['BB_PATCHES_DIR'] = str(s.get('patches_dir') or DATA_DIR / 'patches')
-    # Online play (Bloodborne.exe's Online section; game_environment of the Linux launcher): two
-    # pools, Seamless Hunt's shadNet server (with BBSC, seamless co-op, when chosen) and The
-    # Hunter's Dream (Discord sign-in). run.py adds the module and the servers' addresses.
-    if s.get('online') in (True, '1', 1):
-        import online
-        server = str(s.get('online_server') or '').strip() or online.SHADNET_SERVER
-        community = online.community_address(s.get('online_community'))
-        env['BB_ONLINE'] = '1'
-        env['BB_SKIP_NETWORK_CHOICE'] = '0'  # the game's online / offline choice is needed
-        env['BB_SHADNET_SERVER'] = server
-        env['BB_SHADNET_WEBAPI'] = online.webapi_setting(s.get('online_webapi'), server, community)
-        env['BB_SHADNET_NPID'] = str(s.get('online_npid') or '').strip()
-        env['BB_SHADNET_PASSWORD'] = str(s.get('online_password') or '')
-        env['BB_UPNP'] = '0' if s.get('online_upnp') in (False, '0', 0) else '1'
-        env['BB_COMMUNITY_SERVER'] = community
-        if s.get('online_pool') == 'huntersdream':
-            env['BB_NET_BACKEND'] = 'thd'
-            env['BB_COMMUNITY_SERVER'] = online.thd_base(s.get('thd_server', ''))
-            env['BB_THD_ONLINE_ID'] = str(s.get('thd_online_id') or '')
-            env['BB_THD_TOKEN'] = str(s.get('thd_token') or '')
-        elif s.get('online_bbsc', True) not in (False, '0', 0):
-            env['BB_BBSC'] = '1'
     trophy_key = str(s.get('trophy_key') or '').strip()
     if re.fullmatch(r'[0-9A-Fa-f]{32}', trophy_key):
         env['BB_TROPHY_KEY'] = trophy_key

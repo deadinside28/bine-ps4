@@ -98,6 +98,7 @@ static uint8_t connected_count;
 #include "runtime_pad/touchpad.c"
 #include "runtime_pad/gamepad.c"
 #include "runtime_pad/bindings.c"
+#include "runtime_pad/deck_imu.c"
 #include "runtime_pad/prompts.c"
 #include "runtime_pad/motion.c"
 #include "runtime_pad/sample.c"
@@ -115,11 +116,14 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
     pthread_mutex_unlock(&lock);
     if (already) return ERR_ALREADY_OPENED;
     puts("Runtime: pad opened for user 1 (SDL gamepad or keyboard)");
+    deck_imu_probe(); /* the Steam Deck's hidraw scan, once and outside the sample path */
     return PAD_HANDLE;
 }
 static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    opened=0; return 0;
+    opened=0;
+    deck_imu_disable();
+    return 0;
 }
 /* Reverse engineering: hardware watchpoints on the game's memory (runtime_rewatch.c). */
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads);
@@ -183,15 +187,98 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     return 0;
 }
 static ABI int32_t pad_ok_handle(int32_t handle) { return handle==PAD_HANDLE && opened ? 0 : ERR_INVALID_HANDLE; }
-static ABI int32_t pad_ok_handle_flag(int32_t handle, uint8_t flag) { (void)flag; return pad_ok_handle(handle); }
+static ABI int32_t pad_reset_orientation(int32_t handle) {
+    pthread_mutex_lock(&lock);
+    const int32_t result=pad_ok_handle(handle);
+    if (!result) pad_motion_reset();
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+static ABI int32_t pad_set_motion_state(int32_t handle, uint8_t flag) {
+    const int32_t result=pad_ok_handle(handle);
+    if (!result) pad_motion_set_enabled(flag);
+    return result;
+}
+static ABI int32_t pad_set_tilt_correction(int32_t handle, uint8_t flag) {
+    const int32_t result=pad_ok_handle(handle);
+    if (!result) pad_motion_set_tilt(flag);
+    return result;
+}
+static ABI int32_t pad_set_angular_deadband(int32_t handle, uint8_t flag) {
+    const int32_t result=pad_ok_handle(handle);
+    if (!result) pad_motion_set_deadband(flag);
+    return result;
+}
 
 static const RuntimeExport exports[]={
     {"scePadInit",pad_init}, {"scePadOpen",pad_open}, {"scePadClose",pad_close},
     {"scePadReadState",pad_read_state}, {"scePadRead",pad_read},
     {"scePadGetControllerInformation",pad_info}, {"scePadSetVibration",pad_vibration},
-    {"scePadResetOrientation",pad_ok_handle},
-    {"scePadSetAngularVelocityDeadbandState",pad_ok_handle_flag}, {"scePadSetTiltCorrectionState",pad_ok_handle_flag},
-    {"scePadSetMotionSensorState",pad_ok_handle_flag},
+    {"scePadResetOrientation",pad_reset_orientation},
+    {"scePadSetAngularVelocityDeadbandState",pad_set_angular_deadband},
+    {"scePadSetTiltCorrectionState",pad_set_tilt_correction},
+    {"scePadSetMotionSensorState",pad_set_motion_state},
 };
 uintptr_t runtime_pad_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_pad_report(void) { printf("Runtime: pad reads=%zu, gamepad=%s\n",reads,gamepad ? SDL_GetGamepadName(gamepad) : "none"); }
+
+/* bb-probe --pad-test [seconds]: the pad as the game sees it, with no game: the touchpad's
+ * fingers on the DS4's 1920x943 panel and the sensors in the DS4's units (acceleration in g,
+ * angular velocity in rad/s, the orientation quaternion). For checking a Steam Deck over ssh:
+ * at rest |accel| is about 1 g and the gyro about 0; fingers and motion are the player's test. */
+int runtime_pad_test(int seconds) {
+    if (seconds<=0) seconds=10;
+    setvbuf(stdout,NULL,_IONBF,0);
+    if (!SDL_Init(SDL_INIT_GAMEPAD|SDL_INIT_EVENTS)) {
+        fprintf(stderr,"Pad test: SDL_Init: %s\n",SDL_GetError());
+        return 1;
+    }
+    if (pad_init()!=0 || pad_open(1,0,0,NULL)!=PAD_HANDLE) {
+        fprintf(stderr,"Pad test: the pad could not be opened\n");
+        SDL_Quit();
+        return 1;
+    }
+    /* A pad that is still connecting: wait for it, but not forever. */
+    const uint64_t wait_start=now_us();
+    while (!current_gamepad() && now_us()-wait_start<2000000u) {
+        SDL_PumpEvents(); SDL_UpdateGamepads(); SDL_Delay(50);
+    }
+    if (!bindings_ready) { load_bindings(); bindings_ready=1; }
+    SDL_Gamepad *g=current_gamepad();
+    const int touchpads=g ? SDL_GetNumGamepadTouchpads(g) : 0;
+    const int sensors_mode=pad_sensors_setting();
+    printf("Pad test: gamepad %s; touchpads %d (split %s); accel %s; gyro %s; pad_sensors %s\n",
+           g ? SDL_GetGamepadName(g) : "(none)", touchpads,
+           touch_split_mode(touchpads)==TOUCH_SPLIT_FULL ? "full" : "half",
+           g && SDL_GamepadHasSensor(g,SDL_SENSOR_ACCEL) ? "yes" : "no",
+           g && SDL_GamepadHasSensor(g,SDL_SENSOR_GYRO) ? "yes" : "no",
+           sensors_mode==PAD_SENSORS_OFF ? "0" : sensors_mode==PAD_SENSORS_ON ? "1" : "auto");
+    const uint64_t start=now_us();
+    uint64_t printed=0;
+    while (now_us()-start<(uint64_t)seconds*1000000u) {
+        SDL_PumpEvents(); SDL_UpdateGamepads();
+        PadData d;
+        if (pad_read_state(PAD_HANDLE,&d)==0 && now_us()-start-printed>=250000u) {
+            printed=now_us()-start;
+            char touches[160]="none"; size_t used=0;
+            for (int i=0;i<d.touch_count && i<2;++i) {
+                const int n=snprintf(touches+used,sizeof(touches)-used,"%s(%u,%u) id%u",
+                                     i ? " " : "",d.touches[i].x,d.touches[i].y,d.touches[i].id);
+                if (n<0 || (size_t)n>=sizeof(touches)-used) break;
+                used+=(size_t)n;
+            }
+            const float ax=d.acceleration[0], ay=d.acceleration[1], az=d.acceleration[2];
+            printf("Pad test %6.2fs: touch %d %s | buttons 0x%x | accel %+.3f %+.3f %+.3f g "
+                   "(|a|=%.3f) | gyro %+.3f %+.3f %+.3f rad/s | quat %+.3f %+.3f %+.3f %+.3f\n",
+                   (double)(now_us()-start)*1e-6,d.touch_count,touches,d.buttons,
+                   ax,ay,az,sqrtf(ax*ax+ay*ay+az*az),
+                   d.angular_velocity[0],d.angular_velocity[1],d.angular_velocity[2],
+                   d.orientation[0],d.orientation[1],d.orientation[2],d.orientation[3]);
+        }
+        SDL_Delay(10);
+    }
+    pad_close(PAD_HANDLE);
+    SDL_Quit();
+    puts("Pad test: done");
+    return 0;
+}

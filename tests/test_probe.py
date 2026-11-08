@@ -35,6 +35,33 @@ def native_package(name='fixture-native', binding_address=4112, binding_kind=1,
             + struct.pack('<8Q',32,1,0,0,40,1,1,0) + image)
 
 
+def gap_package(cave=0x2000):
+    # LOAD 0 [0, 0x1000) is RX and calls the cave (default: 0x2000 in the gap);
+    # LOAD 1 [0x3000, 0x4000) is RW.
+    image = bytearray(0x4000)
+    image[:5] = b'\xe8' + struct.pack('<i', cave - 5)  # call cave
+    image[5:7] = b'\x0f\x0b'                           # ud2
+    header = struct.pack('<8sQQQQQ', b'BBPROBE1', len(image), 0, 2, 0, 0)
+    segments = struct.pack('<QQQ', 0, 0x1000, 5) + struct.pack('<QQQ', 0x3000, 0x1000, 6)
+    return header + segments + image
+
+
+def partial_page_package():
+    # LOAD 0 [0, 0x1800) is RX and ends inside the 0x1000 page; the cave at 0x1900 is in the gap
+    # on that same page, which the final protection of LOAD 0 rounds up to RX.
+    image = bytearray(0x4000)
+    image[:5] = b'\xe8' + struct.pack('<i', 0x1900 - 5)  # call 0x1900
+    image[5:7] = b'\x0f\x0b'                              # ud2
+    header = struct.pack('<8sQQQQQ', b'BBPROBE1', len(image), 0, 2, 0, 0)
+    segments = struct.pack('<QQQ', 0, 0x1800, 5) + struct.pack('<QQQ', 0x3000, 0x1000, 6)
+    return header + segments + image
+
+
+def patch_file(offset, data):
+    return (struct.pack('<8sQQ', b'BBPATCH2', 0x400000, 1) +
+            struct.pack('<QQ', offset, len(data)) + data)
+
+
 @unittest.skipUnless(EXE.exists(), 'build native probe first')
 class LoaderTests(unittest.TestCase):
     def test_invalid_content_profile_is_rejected(self):
@@ -54,6 +81,27 @@ class LoaderTests(unittest.TestCase):
             path.write_bytes(data)
             return subprocess.run([str(EXE.resolve()), str(path), '--cpu-only', *options],
                                   capture_output=True, text=True, timeout=5)
+
+    def test_patch_cave_in_image_gap_runs_and_is_rwx(self):
+        # The cave is patched into the zero-filled gap between the segments; it writes to itself
+        # (RW) and returns (X), then the UD2 after the call faults at offset 5.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'patches.bin'
+            # mov byte [rip-6], 1 (writes into the cave page); ret
+            path.write_bytes(patch_file(0x2000, b'\xc6\x05\xfa\xff\xff\xff\x01\xc3'))
+            r = self.run_image(gap_package(), '--patches', str(path))
+            self.assertEqual(r.returncode, 132, r.stdout + r.stderr)
+            self.assertIn('Guest fault (signal 4) at guest offset 0x5', r.stderr)
+
+    def test_patch_cave_on_a_page_shared_with_the_rx_segment_is_rwx(self):
+        # The page is already executable (LOAD 0's protection rounds up), but the cave's self-write
+        # needs W too; without it the write faults (signal 11) before the UD2 at offset 5.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'patches.bin'
+            path.write_bytes(patch_file(0x1900, b'\xc6\x05\xfa\xff\xff\xff\x01\xc3'))
+            r = self.run_image(partial_page_package(), '--patches', str(path))
+            self.assertEqual(r.returncode, 132, r.stdout + r.stderr)
+            self.assertIn('Guest fault (signal 4) at guest offset 0x5', r.stderr)
 
     def test_original_instruction_reaches_named_import(self):
         # jmp [rip+2]; two padding bytes; relocated function pointer at +8

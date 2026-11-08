@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
 from paths import ROOT
+import contextlib
+import io
 import struct
 import tempfile
 import unittest
@@ -182,6 +184,39 @@ class ExternalPatchTests(unittest.TestCase):
 
     def test_built_in_file_is_not_external(self):
         self.assertEqual(external_patches(XML.parent), [])
+
+
+CAVE = """<?xml version="1.0"?>
+<Patch>
+  <TitleID><ID>CUSA03173</ID></TitleID>
+  <Metadata Title="Bloodborne" Name="Cave" Author="x" PatchVer="1.0" AppVer="01.09" AppElf="eboot.bin" isEnabled="true">
+    <PatchList><Line Type="bytes" Address="0x00401800" Value="9090"/></PatchList>
+  </Metadata>
+</Patch>"""
+GAPPED = [(0, 0x1000, 5), (0x2000, 0x3000, 6)]
+
+
+class CavePatchTests(unittest.TestCase):
+    def writes(self, address):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'cave.xml').write_text(CAVE.replace('0x00401800', address))
+            found = external_patches(folder)
+            out, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+                writes = compile_external(external_selection(found, None), GAPPED)
+            return writes, out.getvalue(), errors.getvalue()
+
+    def test_write_in_gap_between_segments_is_applied(self):
+        writes, log, _ = self.writes('0x00401800')
+        self.assertEqual(writes, [(0x1800, bytes.fromhex('9090'))])
+        self.assertIn('cave.xml/Cave: 2 bytes in data segment pages made executable', log)
+
+    def test_write_beyond_the_image_is_rejected(self):
+        writes, log, errors = self.writes('0x00403000')
+        self.assertEqual(writes, [])
+        self.assertNotIn('made executable', log)
+        self.assertIn('outside the eboot', errors)
 
 
 class FrameRateTests(unittest.TestCase):

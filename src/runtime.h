@@ -11,6 +11,9 @@
 extern __thread sigjmp_buf *runtime_fault_recover;
 /* Restarts the game (in-game settings menu, render resolution change). */
 void runtime_restart(void);
+/* The floating-point state a PS4 gives its threads: MXCSR 0x9fc0, x87 control word 0x037f
+ * (runtime_thread.c; BB_GUEST_FPU=0 keeps the host state). */
+void runtime_orbis_fpu(void);
 #define ABI __attribute__((sysv_abi))
 /* The clock of the runtime's condition variable deadlines: monotonic on Linux; winpthreads'
  * conditions take only CLOCK_REALTIME deadlines. */
@@ -41,6 +44,9 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 void runtime_memory_note_write(uintptr_t address, uint64_t size);
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size);
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size);
+/* bbport BB_CHUNK_COHERENCE: the GPU side's chunk change counters (gpu/memory/chunk_epoch.h). */
+void runtime_memory_set_chunk_bump_hook(void (*hook)(uintptr_t address, uint64_t size));
+int runtime_memory_trap_covered(uintptr_t address, uint64_t size);
 /* bbport (frame stats): a guest thread was blocked `ns` in the runtime (0 cond, 1 mutex, 2 sema, 3 sleep). */
 void runtime_wait_note(int kind, uint64_t ns);
 void runtime_wait_report(double frames);
@@ -81,16 +87,8 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
 uintptr_t runtime_kernel_resolve(const char *name);
 uintptr_t runtime_file_resolve(const char *name);
 uintptr_t runtime_services_resolve(const char *name);
-/* Online play (runtime_net.c, BB_ONLINE=1): the online module answers the network and PSN imports. */
-void runtime_net_configure(const char *app0, const char *serial, const char *title, const char *version);
-int runtime_net_enabled(void);
-int runtime_net_symbol(const char *symbol);
-uintptr_t runtime_net_resolve(const char *name);
-void runtime_net_image_ready(uintptr_t base, uint64_t size);
-void runtime_net_image_mapped(uint8_t *image, uint64_t size);
-void runtime_net_start(void);
 __attribute__((noreturn)) void runtime_thread_exit(void *value);
-/* Guest threads for host code (the online module's NP threads); 0 or a positive errno value. */
+/* Guest threads for host code; 0 or a positive errno value. */
 int32_t runtime_thread_spawn(void **thread, void *(ABI *entry)(void *), void *argument, uint64_t stack, const char *name);
 int32_t runtime_thread_join_spawned(void *thread, void **result);
 void runtime_file_report(void);
@@ -121,6 +119,8 @@ uintptr_t runtime_audio_resolve(const char *name);
 void runtime_audio_report(void);
 uintptr_t runtime_pad_resolve(const char *name);
 void runtime_pad_report(void);
+/* bb-probe --pad-test: the pad's touches and DS4 units without a game. */
+int runtime_pad_test(int seconds);
 uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
 /* A guest path ("/app0/...") as the host file it maps to: 0, or an errno. */

@@ -7,6 +7,7 @@
 
 
 #include <chrono>
+#include "memory/chunk_epoch.h"
 #include "shim/bb_env.h"
 #include <array>
 #include <map>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
 #include "shader/profile.h"
+#include "gnm_lib/bbport_gnm_census.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_sections.h"
@@ -193,6 +195,8 @@ void BufferCache::NoteLateCommandWrite(VAddr addr, const void* data, u64 size) {
     if (size == 0) {
         return;
     }
+    BbMem::ChunkEpoch::Bump(addr, size);
+    BbGnmCensus::NoteWrite(addr, size, BbGnmCensus::Command);
     const auto* bytes = static_cast<const u8*>(data);
     std::scoped_lock lk{late_writes_mutex};
     late_writes.emplace_back(addr, std::vector<u8>(bytes, bytes + size));
@@ -288,6 +292,7 @@ void BufferCache::NotePreciseUpload(VAddr addr, u64 size) {
     if (size == 0) {
         return;
     }
+    BbMem::ChunkEpoch::Bump(addr, size);
     if (LayerMode()) {
         LayerNoteCpuWrite(addr, size);
     }
@@ -638,7 +643,16 @@ bool BufferCache::UpdateGpuWritten(VAddr addr, std::span<const u8> data) {
 }
 
 void BufferCache::NoteGpuWrite(VAddr addr, u64 size) {
-    if (size == 0 || gpu_written_bytes.Contains(addr, addr + size)) {
+    const u64 census = BbGnmCensus::BeginAccounting();
+    if (size == 0) {
+        BbGnmCensus::EndAccounting(census, addr, size);
+        return;
+    }
+    // A range already known to be GPU-written still gets fresh GPU writes, and gpu-only/static
+    // age from the last one: count every event, not only the one that claimed the range.
+    BbGnmCensus::NoteWrite(addr, size, BbGnmCensus::Gpu);
+    if (gpu_written_bytes.Contains(addr, addr + size)) {
+        BbGnmCensus::EndAccounting(census, addr, size);
         return;
     }
     // Only what the GPU writes regularly (in 3 frames of 60) is its data, like a default heap: a
@@ -657,6 +671,7 @@ void BufferCache::NoteGpuWrite(VAddr addr, u64 size) {
             std::erase_if(gpu_write_frames,
                           [frame](const auto& entry) { return frame - entry.second.first > Window; });
         }
+        BbGnmCensus::EndAccounting(census, addr, size);
         return;
     }
     gpu_written_bytes.Add({addr, addr + size});
@@ -669,6 +684,7 @@ void BufferCache::NoteGpuWrite(VAddr addr, u64 size) {
             promote_candidates.Add({block, block + 1});
         }
     }
+    BbGnmCensus::EndAccounting(census, addr, size);
 }
 
 void BufferCache::QueueCopyBacks(u64 submitted) {

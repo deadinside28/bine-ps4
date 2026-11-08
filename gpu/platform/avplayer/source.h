@@ -33,7 +33,7 @@ namespace BbAvPlayer {
 class SourceListener {
 public:
     virtual ~SourceListener() = default;
-    virtual AvPlayerAvSyncMode SyncMode() = 0;
+    virtual SyncPolicy SyncMode() = 0;
     virtual void OnWarning(s32 code) = 0;
     virtual void OnError() = 0;
     virtual void OnEndOfFile() = 0;
@@ -42,7 +42,7 @@ public:
 /// A buffer from the game's allocator, given back when dropped.
 class GuestBuffer {
 public:
-    GuestBuffer(const AvPlayerMemAllocator& allocator, u32 align, u32 size, bool texture);
+    GuestBuffer(const AllocatorHooks& allocator, u32 align, u32 size, bool texture);
     ~GuestBuffer();
     GuestBuffer(GuestBuffer&& other) noexcept;
     GuestBuffer& operator=(GuestBuffer&& other) noexcept;
@@ -57,7 +57,7 @@ public:
     }
 
 private:
-    const AvPlayerMemAllocator* allocator;
+    const AllocatorHooks* allocator;
     u8* data = nullptr;
     u64 size = 0;
     bool texture = false;
@@ -65,7 +65,7 @@ private:
 
 struct Frame {
     GuestBuffer buffer;
-    AvPlayerFrameInfoEx info;
+    FrameInfoEx info;
 };
 
 /// A queue shared by two threads, with a wait for "not empty".
@@ -131,11 +131,11 @@ public:
 
     /// Opens `path`: through the game's file callbacks when it gave them, else from the port's
     /// file system.
-    bool Open(const AvPlayerInitData& init, std::string_view path);
+    bool Open(const InitData& init, std::string_view path);
     /// Reads the container's streams (the playable ones: H.264, HEVC, AAC).
     bool FindStreams();
     s32 StreamCount() const;
-    bool StreamInfo(u32 index, AvPlayerStreamInfo& info) const;
+    bool StreamInfo(u32 index, TrackInfo& info) const;
     bool EnableStream(u32 index);
     void SetLooping(bool looping);
     /// More than `count` video packets are waiting (or the file ended).
@@ -146,9 +146,9 @@ public:
     void Pause();
     void Resume();
 
-    bool GetAudioData(AvPlayerFrameInfo& info);
-    bool GetVideoData(AvPlayerFrameInfo& info);
-    bool GetVideoData(AvPlayerFrameInfoEx& info);
+    bool GetAudioData(FrameInfo& info);
+    bool GetVideoData(FrameInfo& info);
+    bool GetVideoData(FrameInfoEx& info);
     /// Playback time in milliseconds (the audio clock when there is audio).
     u64 CurrentTime();
     /// Packets or frames are still to come.
@@ -166,7 +166,7 @@ private:
 
     struct StreamEntry {
         int ffmpeg_index;
-        AvPlayerStreamInfo info;
+        TrackInfo info;
     };
     /// An enabled stream and its decoder.
     struct Track {
@@ -193,8 +193,8 @@ private:
     void ResetPlayback();
 
     SourceListener& listener;
-    AvPlayerMemAllocator allocator{};
-    AvPlayerFileReplacement file{};
+    AllocatorHooks allocator{};
+    FileHooks file{};
     int file_fd = -1;
     u64 file_size = 0;
     u64 file_position = 0;

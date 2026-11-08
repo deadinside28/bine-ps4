@@ -4,6 +4,7 @@
 // bbport BB_LAYER_MEMORY: binding the game's memory for a draw (LayerBind: a mirror, the chunk
 // in place, or the page table), its per-thread memo, and which blocks are watched for promotion.
 // Split out of buffer_cache_layer.cpp (2026-10-26); shared helpers in buffer_cache_layer_internal.h.
+#include "memory/chunk_epoch.h"
 #include <algorithm>
 #include "shim/bb_env.h"
 #include <bit>
@@ -345,7 +346,8 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
             LayerVerifyMirror(address, size, is_texel_buffer);
         }
         // Read before the upload check: a CPU change during it makes the memo stale at once.
-        const u64 epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        // (BB_CHUNK_COHERENCE: after Maintain()/LayerProcessTraps(), before the upload check.)
+        const auto epoch = BindMemoStampNow(address, size);
         // Uploads what the CPU changed there since (announced writes), images aliasing it.
         SynchronizeMemory(mirror, address, static_cast<u32>(size), is_written, is_texel_buffer);
         if (!is_written && !is_texel_buffer && may_promote && !layer_volatile.Overlaps(first, end)) {
@@ -386,7 +388,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
         }
     }
     const bool pure_in_place = resolution.kind == Kind::InPlace;
-    const u64 epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+    const auto epoch = BindMemoStampNow(address, size);
     // In place (huge bindings over several chunks are cut at the end of the first).
     const auto in_place = LayerInPlace(address, size, true);
     if (!in_place) {
@@ -431,27 +433,119 @@ bool BufferCache::BindMemoOn() {
     return on;
 }
 
-BufferCache::BindMemo& BufferCache::BindMemoSlot(VAddr address, u64 size) {
-    // On the heap: static TLS is reserved on every thread's stack, the game's small ones too.
-    thread_local auto memo = std::make_unique<std::array<BindMemo, 4096>>();
-    return (*memo)[((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> 52];
+BufferCache::BindMemoStamp BufferCache::BindMemoStampNow(VAddr address, u64 size) {
+    BindMemoStamp stamp{.global = BbMem::cpu_change_epoch.load(std::memory_order_acquire)};
+    if (BbMem::ChunkEpoch::GetMode() != BbMem::ChunkEpoch::Mode::Off &&
+        BbMem::ChunkEpoch::Covers(address, size)) {
+        stamp.digest = BbMem::ChunkEpoch::Digest(address, size);
+        stamp.chunks = true;
+    }
+    return stamp;
 }
 
-void BufferCache::StoreBindMemo(VAddr address, u64 size, u64 epoch, const Buffer* buffer,
-                                u64 offset, bool vram) {
+BufferCache::BindMemoSlotRef BufferCache::BindMemoSlot(VAddr address, u64 size) {
+    // BB_BIND_MEMO_SLOTS=2^n (default 32768, was 4096): one table per thread. 4096 held less than
+    // a frame of inFAMOUS's ~20k bindings (3600 draws): most missed into the full LayerBind.
+    static const u32 bits = [] {
+        const u64 slots = std::clamp<u64>(bb_env_int("BB_BIND_MEMO_SLOTS", 32768), 256, 1u << 20);
+        return u32(std::bit_width(slots) - 1);
+    }();
+    // On the heap: static TLS is reserved on every thread's stack, the game's small ones too.
+    // The key a probe checks and the payload a hit returns are separate: probes touch 1 MiB of
+    // keys, not 1.8 MiB of whole entries.
+    thread_local auto keys = std::make_unique<BindMemoKey[]>(size_t{1} << bits);
+    thread_local auto values = std::make_unique<BindMemoValue[]>(size_t{1} << bits);
+    thread_local auto shadows = BbMem::ChunkEpoch::GetMode() == BbMem::ChunkEpoch::Mode::Shadow
+                                    ? std::make_unique<u64[]>(size_t{1} << bits)
+                                    : nullptr;
+    const u64 slot =
+        ((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> (64 - bits);
+    return {keys[slot], values[slot], shadows ? &shadows[slot] : nullptr};
+}
+
+namespace {
+/// BB_CHUNK_COHERENCE=shadow: a lookup the chunk epochs would have served and the global epoch
+/// did not, to be compared with what the full path then binds (at StoreBindMemo).
+struct ShadowPending {
+    bool valid = false;
+    VAddr address = 0;
+    u64 size = 0, offset = 0, uploads = 0;
+    const Buffer* buffer = nullptr;
+};
+thread_local ShadowPending shadow_pending;
+} // namespace
+
+bool BufferCache::BindMemoHolds(const BindMemoKey& key, VAddr address, u64 size) {
+    return BbMem::ChunkEpoch::StampHolds(key.epoch, address, size);
+}
+
+void BufferCache::ShadowBindMemo(const BindMemoSlotRef& memo, VAddr address, u64 size, bool global_hit,
+                                 bool others_match) {
+    namespace CE = BbMem::ChunkEpoch;
+    auto& stats = CE::Shadow();
+    if (shadow_pending.valid) {
+        stats.unresolved.fetch_add(1, std::memory_order_relaxed);
+        shadow_pending.valid = false;
+    }
+    if (!memo.shadow || !others_match) {
+        return;
+    }
+    const u64 stored = *memo.shadow;
+    const bool chunk_hit = (stored & CE::GlobalFlag)
+                               ? stored == (BbMem::cpu_change_epoch.load(std::memory_order_acquire) |
+                                            CE::GlobalFlag)
+                               : CE::Covers(address, size) && CE::Trapped(address, size) &&
+                                     stored == CE::Digest(address, size);
+    if ((stats.lookups.fetch_add(1, std::memory_order_relaxed) + 1) % (1u << 20) == 0) {
+        CE::PrintShadow("running");
+    }
+    if (global_hit) {
+        stats.global_hits.fetch_add(1, std::memory_order_relaxed);
+        (chunk_hit ? stats.chunk_hits : stats.chunk_stricter).fetch_add(1, std::memory_order_relaxed);
+    } else if (chunk_hit) {
+        stats.chunk_hits.fetch_add(1, std::memory_order_relaxed);
+        stats.extra_hits.fetch_add(1, std::memory_order_relaxed);
+        shadow_pending = {true, address, size, memo.value.offset, CE::uploads_seen, memo.value.buffer};
+    }
+}
+
+void BufferCache::StoreBindMemo(VAddr address, u64 size, const BindMemoStamp& stamp,
+                                const Buffer* buffer, u64 offset, bool vram) {
+    namespace CE = BbMem::ChunkEpoch;
     if (!BindMemoOn()) {
         return;
     }
-    BindMemoSlot(address, size) = {
+    auto memo = BindMemoSlot(address, size);
+    const auto mode = CE::GetMode();
+    // The digest was read before the trap check: a trap lifted in between bumps (after the lift),
+    // so a digest stored for a trapped range is outdated by any later store to it.
+    const u64 chunk_epoch = mode == CE::Mode::Off ? stamp.global
+                            : stamp.chunks && CE::Trapped(address, size)
+                                ? stamp.digest
+                                : (stamp.global | CE::GlobalFlag);
+    if (mode == CE::Mode::Shadow && shadow_pending.valid && shadow_pending.address == address &&
+        shadow_pending.size == size) {
+        auto& stats = CE::Shadow();
+        stats.resolved.fetch_add(1, std::memory_order_relaxed);
+        if (shadow_pending.buffer != buffer || shadow_pending.offset != offset) {
+            stats.mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (shadow_pending.uploads != CE::uploads_seen) {
+            stats.uploads.fetch_add(1, std::memory_order_relaxed);
+        }
+        shadow_pending.valid = false;
+    }
+    memo.key = {
         .address = address,
-        .size = size,
         .generation = layer_generation,
-        .epoch = epoch,
-        .offset = offset,
-        .buffer = buffer,
+        .size = u32(size),
         .second = BbStats::coarse_second.load(std::memory_order_relaxed),
-        .vram = vram,
+        .epoch = mode == CE::Mode::On ? chunk_epoch : stamp.global,
     };
+    if (memo.shadow) {
+        *memo.shadow = chunk_epoch;
+    }
+    memo.value = {.buffer = buffer, .offset = offset, .vram = vram};
 }
 
 bool BufferCache::LayerEligible(u64 block) {

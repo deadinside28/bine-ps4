@@ -31,6 +31,7 @@
 #include "bbport_toggles.h"
 #include "buffers/buffer_cache.h"
 #include "memory/dirty_tracker.h"
+#include "memory/writer_census.h"
 #include "common/signal_context.h"
 #include "core/signals.h"
 #include "vulkan/instance.h"
@@ -75,7 +76,9 @@ bool LayerTrapHandler(void* context, void* fault_address) {
         // everywhere, 2026-10-14).
         LayerUnprotect(block); // the write runs again, now through
         const auto* g = static_cast<const ucontext_t*>(context)->uc_mcontext.gregs;
-        layer_trap_hits.emplace_back(block, u64(g[REG_RIP]));
+        const u64 rip = u64(g[REG_RIP]);
+        BbMem::WriterCensus::NoteLayerFault(rip, reinterpret_cast<u64>(fault_address));
+        layer_trap_hits.emplace_back(block, rip);
     }
     layer_trap_faults.fetch_add(1, std::memory_order_relaxed);
     layer_trap_pending.store(true, std::memory_order_release);

@@ -374,12 +374,18 @@ void BufferCache::UnmapInPlace(VAddr addr, u64 size) {
 
 void BufferCache::Maintain() {
     maintained_epoch = packet_epoch;
-    // A heap's pieces given back 3 s ago: their chunk buffers go, then their memory.
+    // A heap's pieces given back 3 s ago: their chunk buffers go, then their memory, once the
+    // GPU finished what was recorded so far (the time alone guaranteed nothing).
     if (const auto retired = BbGuestMemory::RetiredChunks(); !retired.empty()) {
+        std::vector<std::unique_ptr<Buffer>> buffers;
         for (const std::uint32_t index : retired) {
-            chunk_buffers[index % chunk_buffers.size()].reset();
+            buffers.push_back(std::move(chunk_buffers[index % chunk_buffers.size()]));
         }
-        BbGuestMemory::DestroyRetiredChunks();
+        scheduler.DeferOperation(
+            [buffers = std::move(buffers), destroy = BbGuestMemory::TakeDroppedChunks()]() mutable {
+                buffers.clear();
+                destroy();
+            });
     }
     if (VramTrapsEnabled()) {
         ReportVramTraps();

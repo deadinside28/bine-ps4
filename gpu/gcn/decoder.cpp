@@ -360,17 +360,20 @@ void DecodeEXP(GcnInst& inst, u64 word) {
 /// The instruction being decoded (decode_failure).
 thread_local const u32* decoding_at = nullptr;
 
-/// Counts, types and class from the instruction's format.
-void ApplyFormat(GcnInst& inst, InstEncoding encoding) {
+/// Counts, types and class from the instruction's format; false where the decoder knows neither
+/// (`fatal` is Decode's: it reports and stops, TryDecode returns).
+bool ApplyFormat(GcnInst& inst, InstEncoding encoding, bool fatal) {
     const auto& format = FormatOf(encoding, NumberIn(encoding, inst.opcode));
-    if ((format.src_type == ScalarType::Undefined || format.dst_type == ScalarType::Undefined) &&
-        decode_failure) {
-        decode_failure(decoding_at, "instruction not in the format table");
+    if (format.src_type == ScalarType::Undefined || format.dst_type == ScalarType::Undefined) {
+        if (!fatal) {
+            return false;
+        }
+        if (decode_failure) {
+            decode_failure(decoding_at, "instruction not in the format table");
+        }
+        ASSERT_MSG(false, "instruction {} ({}) not in the format table, encoding {:#x}",
+                   NameOf(inst.opcode), u32(inst.opcode), u32(encoding));
     }
-    ASSERT_MSG(format.src_type != ScalarType::Undefined &&
-                   format.dst_type != ScalarType::Undefined,
-               "instruction {} ({}) not in the format table, encoding {:#x}",
-               NameOf(inst.opcode), u32(inst.opcode), u32(encoding));
     inst.inst_class = format.inst_class;
     inst.category = format.inst_category;
     inst.encoding = encoding;
@@ -387,6 +390,7 @@ void ApplyFormat(GcnInst& inst, InstEncoding encoding) {
     if (inst.dst_count >= 1 && inst.dst[0].type == ScalarType::Undefined) {
         inst.dst[0].type = format.dst_type;
     }
+    return true;
 }
 
 /// A 32-bit literal after the instruction: an extra source for SOPK's S_SETREG_IMM32_B32 and
@@ -497,13 +501,22 @@ void FixOperandTypes(GcnInst& inst) {
 
 } // namespace
 
-GcnInst Decode(const u32*& code) {
+namespace {
+
+/// `fatal`: Decode's checks (report and stop); otherwise a failure returns false from DecodeImpl.
+GcnInst DecodeImpl(const u32*& code, bool fatal, bool& valid) {
+    valid = false;
     decoding_at = code;
     const InstEncoding encoding = EncodingOf(code[0]);
-    if (encoding == InstEncoding::ILLEGAL && decode_failure) {
-        decode_failure(code, "illegal instruction");
+    if (encoding == InstEncoding::ILLEGAL) {
+        if (fatal) {
+            if (decode_failure) {
+                decode_failure(code, "illegal instruction");
+            }
+            ASSERT_MSG(false, "illegal instruction {:#x}", code[0]);
+        }
+        return {};
     }
-    ASSERT_MSG(encoding != InstEncoding::ILLEGAL, "illegal instruction {:#x}", code[0]);
     GcnInst inst{};
     if (EncodingLength(encoding) == 4) {
         const u32 word = *code++;
@@ -571,7 +584,9 @@ GcnInst Decode(const u32*& code) {
             break;
         }
     }
-    ApplyFormat(inst, encoding);
+    if (!ApplyFormat(inst, encoding, fatal)) {
+        return {};
+    }
     // Only 32-bit encodings carry literals and SDWA/DPP dwords.
     if (EncodingLength(encoding) == 4) {
         ReadLiteral(inst, encoding, code);
@@ -579,7 +594,25 @@ GcnInst Decode(const u32*& code) {
         ReadDpp(inst, code);
     }
     FixOperandTypes(inst);
+    valid = true;
     return inst;
+}
+
+} // namespace
+
+GcnInst Decode(const u32*& code) {
+    bool valid;
+    return DecodeImpl(code, true, valid);
+}
+
+bool TryDecode(const u32*& code, GcnInst& inst) {
+    const u32* const start = code;
+    bool valid = false;
+    inst = DecodeImpl(code, false, valid);
+    if (!valid) {
+        code = start;
+    }
+    return valid;
 }
 
 } // namespace GcnIsa

@@ -39,11 +39,13 @@ const char* Directory() {
 }
 
 /// Bytes of a program at `code` up to and including its s_setpc_b64 (fetch shaders return so).
+/// The code is guest memory and may be garbage or change while being read: no fatal decode.
 size_t ProgramBytes(const u8* code) {
     const auto* start = reinterpret_cast<const u32*>(code);
     const u32* pc = start;
     for (u32 i = 0; i < 1024; ++i) {
-        if (GcnIsa::Decode(pc).opcode == GcnIsa::Opcode::S_SETPC_B64) {
+        GcnIsa::GcnInst inst;
+        if (!GcnIsa::TryDecode(pc, inst) || inst.opcode == GcnIsa::Opcode::S_SETPC_B64) {
             break;
         }
     }

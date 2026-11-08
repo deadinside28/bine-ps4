@@ -33,6 +33,8 @@ typedef void *(ABI *TlsAddress)(const uint64_t *);
 typedef void *(ABI *ThreadSelf)(void);
 typedef int32_t (ABI *ThreadGetAttr)(void *,void **);
 typedef int32_t (ABI *ThreadAffinity)(void **,uint64_t *);
+typedef int32_t (ABI *ThreadCreate)(void **,void **,void *(ABI *)(void *),void *,const char *);
+typedef int32_t (ABI *ThreadJoin)(void *,void **);
 static void *main_identity;
 static void *tls_worker(void *unused) {
     (void)unused;
@@ -394,11 +396,58 @@ static void rw_timeouts(void) {
     assert(rw_unlock(&f.lock)==0);
     fixture_destroy(&f);
 }
+/* The PS4's floating-point state: MXCSR 0x9fc0 (flush to zero, denormals are zero) and the x87
+ * control word 0x037f, on the main thread and on each guest thread (BB_GUEST_FPU=0: host state).
+ * Based on SpartanPort@1fe20cd by ayozetr, GPL-2.0-or-later. */
+static atomic_int guest_fpu_ok;
+static void *ABI guest_fpu_thread(void *unused) {
+    (void)unused;
+    unsigned mxcsr; unsigned short cw;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    atomic_store(&guest_fpu_ok,mxcsr==0x9fc0 && cw==0x037f);
+    return NULL;
+}
+static void guest_fpu(void) {
+    unsigned saved_mxcsr; unsigned short saved_cw;
+    __asm__ volatile("stmxcsr %0" : "=m"(saved_mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(saved_cw));
+    unsetenv("BB_GUEST_FPU");
+    runtime_orbis_fpu();
+    unsigned mxcsr; unsigned short cw;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    assert(mxcsr==0x9fc0 && cw==0x037f);
+    volatile float tiny=1e-39f; /* a denormal: zero with DAZ */
+    volatile float two=2.0f;    /* not *1: the multiply cannot be folded into a load */
+    assert(tiny*two==0.0f);
+    void *thread=NULL;
+    ThreadCreate create=GET(ThreadCreate,"6UgtwV+0zb4#p#J");
+    ThreadJoin join=GET(ThreadJoin,"onNY9Byn-W8#p#J");
+    assert(create(&thread,NULL,guest_fpu_thread,NULL,"fpu")==0);
+    void *result=NULL;
+    assert(join(thread,&result)==0);
+    assert(atomic_load(&guest_fpu_ok));
+    /* The rollback: the host state is left as it is (x87 CW 0x027f is not the PS4's 0x037f). */
+    unsigned host=0x1f80;
+    unsigned short host_cw=0x027f;
+    __asm__ volatile("ldmxcsr %0" : : "m"(host));
+    __asm__ volatile("fldcw %0" : : "m"(host_cw));
+    assert(setenv("BB_GUEST_FPU","0",1)==0);
+    runtime_orbis_fpu();
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    assert(mxcsr==0x1f80 && cw==0x027f);
+    unsetenv("BB_GUEST_FPU");
+    __asm__ volatile("ldmxcsr %0" : : "m"(saved_mxcsr));
+    __asm__ volatile("fldcw %0" : : "m"(saved_cw));
+}
 int main(int argc,char **argv) {
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#q#q",0)==0);
     runtime_start(1);
     /* The NID alone decides, whatever library letters the import carries (runtime_nid_is). */
     assert(runtime_resolve("bzQExy189ZI#wrong#module",0)!=0);
+    assert(runtime_resolve("clVvL4ZDntw#A#B",0)!=0); /* scePadSetMotionSensorState */
     assert(runtime_resolve("unknown",0)==0);
     assert(runtime_resolve("8zTFvBIAIN8#q#q",1)==0);
     assert(runtime_resolve("f7uOxY9mM1U#p#J",0)==0);
@@ -421,7 +470,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
     libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); write_traps(); memory_primitives();
-    rw_lifecycle(); rw_concurrency(); rw_timeouts();
-    puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope");
+    rw_lifecycle(); rw_concurrency(); rw_timeouts(); guest_fpu();
+    puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope, guest FPU state");
     return 0;
 }

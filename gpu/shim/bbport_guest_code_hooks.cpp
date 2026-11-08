@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -36,7 +37,7 @@ constexpr std::size_t AreaSize = 4u << 20; // trampolines (~400 bytes each)
 constexpr std::int64_t JumpReach = 0x7000'0000; // inside a rel32 jump's 2 GiB
 
 std::mutex hook_mutex;
-std::set<std::uintptr_t> hooked_sites; // first bytes of installed hooks
+std::map<std::uintptr_t, std::uintptr_t> hooked_sites; // [first, past last) of installed hooks
 
 /// An executable area within reach of its code, mapped on first use.
 struct Area {
@@ -124,16 +125,10 @@ void KeepGuestCodeWritable() {
     code_writable.store(true, std::memory_order_release);
 }
 
-bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected, std::uint64_t tag,
-                          GuestCodeHook hook, const std::uint8_t* skip_flag) {
-    constexpr std::size_t SnapshotOffset = 0;
-    constexpr std::size_t ScratchR11Offset = sizeof(GuestRegisterSnapshot);
-    constexpr std::size_t ScratchRflagsOffset = ScratchR11Offset + sizeof(std::uint64_t);
-    constexpr std::size_t FrameReserve =
-        (ScratchRflagsOffset + sizeof(std::uint64_t) + GuestRedZoneBytes + 15) & ~std::size_t(15);
-
+bool InstallTrampoline(void* address, std::span<const std::uint8_t> expected,
+                       std::size_t skip_bytes, const TrampolineEmitter& emit) {
     auto* code = static_cast<std::uint8_t*>(address);
-    if (!hook || expected.size() < NearJumpBytes) {
+    if (!emit || expected.size() < NearJumpBytes || skip_bytes > expected.size()) {
         return false;
     }
     std::scoped_lock lock{hook_mutex};
@@ -141,12 +136,16 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
         std::fprintf(stderr, "Guest code hook at %p: the code differs (another build?)\n", address);
         return false;
     }
-    if (!WholeAndAbsolute(code, expected.size())) {
+    // The instructions the trampoline does not run (skip_bytes) are emulated by the hook and may
+    // address memory relative to the instruction pointer; the copied tail may not.
+    if (!WholeAndAbsolute(code + skip_bytes, expected.size() - skip_bytes)) {
         return false;
     }
     const auto begin = reinterpret_cast<std::uintptr_t>(code);
-    const auto overlap = hooked_sites.lower_bound(begin > 16 ? begin - 16 : 0);
-    if (overlap != hooked_sites.end() && *overlap < begin + expected.size()) {
+    const auto end = begin + expected.size();
+    const auto next = hooked_sites.lower_bound(begin);
+    if ((next != hooked_sites.end() && next->first < end) ||
+        (next != hooked_sites.begin() && std::prev(next)->second > begin)) {
         std::fprintf(stderr, "Guest code hook at %p overlaps another one\n", address);
         return false;
     }
@@ -157,8 +156,45 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
     }
     const std::size_t start_offset = t->getSize();
     const auto* trampoline = t->getCurr();
-    const auto snapshot = [](std::size_t field) { return qword[rsp + SnapshotOffset + field]; };
     try {
+        emit(*t);
+        // The replaced instructions, then back into the function.
+        t->db(expected.data() + skip_bytes, expected.size() - skip_bytes);
+        t->jmp(reinterpret_cast<const void*>(code + expected.size()),
+               Xbyak::CodeGenerator::LabelType::T_NEAR);
+    } catch (const Xbyak::Error& error) {
+        t->setSize(start_offset);
+        std::fprintf(stderr, "Guest code hook at %p: trampoline failed (%s)\n", address,
+                     error.what());
+        return false;
+    }
+    // The site: a jump to the trampoline, the rest of the span filled with nops.
+    std::vector<std::uint8_t> patch(expected.size(), 0x90);
+    const std::int64_t rel = std::int64_t(reinterpret_cast<std::uintptr_t>(trampoline)) -
+                             std::int64_t(begin + NearJumpBytes);
+    patch[0] = 0xe9;
+    const std::int32_t rel32 = std::int32_t(rel);
+    std::memcpy(patch.data() + 1, &rel32, 4);
+    WriteCode(code, patch.data(), patch.size());
+    hooked_sites.emplace(begin, end);
+    return true;
+}
+
+bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected, std::uint64_t tag,
+                          GuestCodeHook hook, const std::uint8_t* skip_flag,
+                          std::size_t skip_bytes, bool skip_in_snapshot) {
+    constexpr std::size_t SnapshotOffset = 0;
+    constexpr std::size_t ScratchR11Offset = sizeof(GuestRegisterSnapshot);
+    constexpr std::size_t ScratchRflagsOffset = ScratchR11Offset + sizeof(std::uint64_t);
+    constexpr std::size_t FrameReserve =
+        (ScratchRflagsOffset + sizeof(std::uint64_t) + GuestRedZoneBytes + 15) & ~std::size_t(15);
+
+    if (!hook) {
+        return false;
+    }
+    const auto snapshot = [](std::size_t field) { return qword[rsp + SnapshotOffset + field]; };
+    return InstallTrampoline(address, expected, skip_bytes, [&](Xbyak::CodeGenerator& t_) {
+        Xbyak::CodeGenerator* t = &t_;
         t->lea(rsp, ptr[rsp - FrameReserve]); // past the game's red zone
         t->mov(qword[rsp + ScratchR11Offset], r11);
         t->pushfq();
@@ -191,6 +227,10 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
             t->vmovdqu(yword[rsp + SnapshotOffset + offsetof(GuestRegisterSnapshot, ymm) + i * 32],
                        Xbyak::Ymm(i));
         }
+        constexpr std::size_t SkipOffset = SnapshotOffset + offsetof(GuestRegisterSnapshot, skip_original);
+        if (skip_in_snapshot) {
+            t->mov(byte[rsp + SkipOffset], 0);
+        }
         // The aligned snapshot in a callee-saved register across the call.
         t->mov(r12, rsp);
         t->mov(rdi, tag);
@@ -217,13 +257,23 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
         t->mov(r13, snapshot(offsetof(GuestRegisterSnapshot, r13)));
         t->mov(r14, snapshot(offsetof(GuestRegisterSnapshot, r14)));
         t->mov(r15, snapshot(offsetof(GuestRegisterSnapshot, r15)));
+        if (skip_in_snapshot) {
+            // r11 is not live at a function entry; it carries the hook's answer past the frame.
+            t->movzx(r11d, byte[rsp + SkipOffset]);
+        }
         t->mov(rax, snapshot(offsetof(GuestRegisterSnapshot, rflags)));
         t->push(rax);
         t->popfq();
         t->mov(rax, snapshot(offsetof(GuestRegisterSnapshot, rax)));
         t->mov(rsp, snapshot(offsetof(GuestRegisterSnapshot, rsp)));
         Xbyak::Label run_original;
-        if (skip_flag) {
+        if (skip_in_snapshot) {
+            // Function entries only: [rsp] is the return address. The hook's answer lives in the
+            // call's own frame, so concurrent threads cannot take each other's.
+            t->test(r11b, r11b);
+            t->jz(run_original, Xbyak::CodeGenerator::LabelType::T_NEAR);
+            t->ret();
+        } else if (skip_flag) {
             // Function entries only: [rsp] is the return address, flags are not live across a
             // call; a set flag (cleared here) returns from the game's function at once.
             t->push(rax);
@@ -235,25 +285,7 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
             t->ret();
         }
         t->L(run_original);
-        t->db(expected.data(), expected.size());
-        t->jmp(reinterpret_cast<const void*>(code + expected.size()),
-               Xbyak::CodeGenerator::LabelType::T_NEAR);
-    } catch (const Xbyak::Error& error) {
-        t->setSize(start_offset);
-        std::fprintf(stderr, "Guest code hook at %p: trampoline failed (%s)\n", address,
-                     error.what());
-        return false;
-    }
-    // The site: a jump to the trampoline, the rest of the span filled with nops.
-    std::vector<std::uint8_t> patch(expected.size(), 0x90);
-    const std::int64_t rel = std::int64_t(reinterpret_cast<std::uintptr_t>(trampoline)) -
-                             std::int64_t(begin + NearJumpBytes);
-    patch[0] = 0xe9;
-    const std::int32_t rel32 = std::int32_t(rel);
-    std::memcpy(patch.data() + 1, &rel32, 4);
-    WriteCode(code, patch.data(), patch.size());
-    hooked_sites.insert(begin);
-    return true;
+    });
 }
 
 } // namespace Core

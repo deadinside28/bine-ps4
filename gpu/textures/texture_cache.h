@@ -23,6 +23,7 @@
 #include <tsl/robin_map.h>
 
 #include "bbport_toggles.h"
+#include "textures/range_generations.h"
 #include "common/lru_cache.h"
 #include "common/slot_vector.h"
 #include "shader/resource.h"
@@ -145,6 +146,17 @@ public:
     /// Changes whenever an image is registered or unregistered.
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
         return registry_generation.load(std::memory_order_acquire);
+    }
+    /// Changes whenever an image over [address, address + size) is (un)registered or its views
+    /// change (RangeGenerations): the validity of a memoized lookup of a T# there.
+    [[nodiscard]] u64 RangeGeneration(VAddr address, u64 size) const noexcept {
+        return range_generations.Of(address, size);
+    }
+    /// Whether a memoized found_generation (a RangeGeneration, never the registry-wide counter)
+    /// still holds for the image's memory.
+    [[nodiscard]] bool HoldsRangeGeneration(u64 generation, VAddr address,
+                                            u64 size) const noexcept {
+        return range_generations.Holds(generation, address, size);
     }
     /// A memoized lookup found the image: its access tick (FindImage's), the LRU touch comes
     /// with UpdateImage.
@@ -327,6 +339,16 @@ private:
     void UploadRemainingLevels(Image& image, bool partial_ok);
     /// RefreshImage's upload: `copies` of levels from `first_level` on, detiled from there.
     void UploadImageLevels(Image& image, u32 first_level, std::span<vk::BufferImageCopy> copies);
+    /// Texture replacement (texture_cache_replace.cpp): hash the guest's level 0 after a full
+    /// upload, dump it once, and install/refresh the host image a mod provides.
+    void MaybeTextureReplacement(Image& image);
+    void ApplyTextureReplacement(Image& image, const TextureReplace::Key& key);
+    void ReloadTextureReplacement(Image& image);
+    /// Gives up the host image (a target/storage bind or a guest-to-guest copy): the guest copy is
+    /// uploaded again before the next use.
+    void DropTextureReplacement(Image& image, const char* why);
+    /// Uploads all levels of `texture` into the image's replacement host image.
+    void UploadReplacementLevels(Image& image, const TextureReplace::ReplacedTexture& texture);
     /// Addresses whose textures stay whole (bound otherwise than sampled, or viewed in part).
     std::unordered_set<VAddr> whole_textures;
 
@@ -338,6 +360,9 @@ private:
 
     // Memory (texture_cache_memory.cpp).
     void DownloadImageMemory(ImageId image_id, bool sync);
+    /// The collector: whether the image holds GPU data its memory lacks (written back first).
+    /// `compare`: a maybe CPU-written one is checked against its bytes (else counted as such).
+    bool KeepsGpuData(const Image& image, bool compare);
     void GarbageCollectImages();
     void GarbageCollectSamplers();
     /// The collector's marks from `budget` (0: the startup budget).
@@ -355,6 +380,12 @@ private:
     ImageRegistry registry;
     std::mutex mutex;
     std::atomic<u64> registry_generation{0};
+    RangeGenerations range_generations;
+    /// The images over this one's memory changed: both generations move.
+    void NoteImagesChanged(const Image& image) {
+        ++registry_generation;
+        range_generations.Bump(image.info.guest_address, image.info.guest_size);
+    }
     const bool readback_linear_images;
 
     /// FindImage results while the registry is unchanged (under `mutex`).

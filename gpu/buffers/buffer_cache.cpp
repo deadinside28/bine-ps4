@@ -345,6 +345,23 @@ void NoteHotUse(VAddr address, u32 size) {
 u64 RegionKey(VAddr address) {
     return (address >> 28) == 0x104 ? (address >> 20) | (1ull << 40) : address >> 28;
 }
+/// BB_FRAME_STATS: the binding memo's hits, every 2^20 lookups of a thread.
+/// `why`: 0 hit; misses: 1 another binding in the slot (or none), 2 the layer changed, 3 a new
+/// second, 4 the CPU marked memory modified.
+static void NoteBindMemo(u32 why) {
+    thread_local std::array<u64, 5> counts{};
+    thread_local u64 lookups = 0;
+    ++counts[why];
+    if ((++lookups & 0xFFFFF) == 0 && BbStats::enabled) {
+        const auto pct = [&](u32 i) { return 100.0 * double(counts[i]) / double(lookups); };
+        std::printf("Bind memo: %.1f%% of reading bindings hit; misses: other slot %.1f%%, layer "
+                    "%.1f%%, second %.1f%%, CPU writes %.1f%%\n",
+                    pct(0), pct(1), pct(2), pct(3), pct(4));
+        counts = {};
+        lookups = 0;
+    }
+}
+
 bool BufferStatsEnabled() {
     static const bool enabled = bb_env_on("BB_BUFFER_STATS");
     return enabled;
@@ -440,20 +457,48 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
         BbStats::write_shadow_hits.fetch_add(1, std::memory_order_relaxed);
         return *shadow;
     };
-    if (LayerMode() && !is_written && !is_texel_buffer && !stats && BindMemoOn()) {
+    // BB_SUBM_CONSTS=1: a small constant whose slice slides along a ring misses the memo every
+    // time, and the miss costs a trap pass and a full LayerBind; the in-place lookup below is
+    // memoized by range and already what such a binding takes.
+    if (LayerMode() && !is_written && !is_texel_buffer && !stats && BindMemoOn() &&
+        !in_place_direct) {
         // A reading binding resolved before, with nothing changed since (BindMemo).
         if (maintained_epoch != packet_epoch) {
             Maintain();
         }
         LayerProcessTraps();
-        const BindMemo& memo = BindMemoSlot(device_addr, size);
-        if (memo.address == device_addr && memo.size == size &&
-            memo.generation == layer_generation &&
-            memo.second == BbStats::coarse_second.load(std::memory_order_relaxed) &&
-            memo.epoch == BbMem::cpu_change_epoch.load(std::memory_order_acquire)) {
-            (memo.vram ? BbStats::bound_vram_bytes : BbStats::bound_in_place_bytes)
+        const auto memo = BindMemoSlot(device_addr, size);
+        const bool others_match = memo.key.address == device_addr && memo.key.size == size &&
+                                  memo.key.generation == layer_generation &&
+                                  memo.key.second ==
+                                      BbStats::coarse_second.load(std::memory_order_relaxed);
+        if (memo.shadow) {
+            ShadowBindMemo(memo, device_addr, size,
+                           others_match && memo.key.epoch == BbMem::cpu_change_epoch.load(
+                                                                 std::memory_order_acquire),
+                           others_match);
+        }
+        if (others_match && BindMemoHolds(memo.key, device_addr, size)) {
+            (memo.value.vram ? BbStats::bound_vram_bytes : BbStats::bound_in_place_bytes)
                 .fetch_add(size, std::memory_order_relaxed);
-            return small_to_vram({memo.buffer, memo.offset});
+            NoteBindMemo(0);
+            return small_to_vram({memo.value.buffer, memo.value.offset});
+        }
+        NoteBindMemo(memo.key.address != device_addr || memo.key.size != size ? 1
+                     : memo.key.generation != layer_generation               ? 2
+                     : memo.key.second != BbStats::coarse_second.load(std::memory_order_relaxed) ? 3
+                                                                                                  : 4);
+    }
+    if (in_place_direct && maintained_epoch != packet_epoch) {
+        Maintain(); // what the memo above does first: residency changes queued since
+    }
+    // Unified memory: a small reading binding where the game's memory is (memory_model.h).
+    static const bool small_in_place = SmallReadsInPlace(instance.IsIntegrated());
+    if (small_in_place && LayerMode() && !is_written && !is_texel_buffer && !stats &&
+        size <= STREAM_THRESHOLD && !LayerMirrored(device_addr, size)) {
+        if (const auto bound = LayerInPlace(device_addr, size)) {
+            BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
+            return *bound;
         }
     }
     if (LayerMode() && (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
@@ -786,6 +831,17 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     // Arenas cover whole 4 GiB pages of the address space; a binding lies in at most two pages.
     const u64 first_page = first_block >> blocks_per_arena_page_shift;
     const u64 last_page = last_block >> blocks_per_arena_page_shift;
+    // A guest address from corrupted data (a list the game built from a buffer the GPU wrote)
+    // lands outside the 40-bit table: indexing it read past address_space and crashed in here,
+    // far from the writer. Stop with the address, the size and the call stack instead.
+    ASSERT_MSG(first_page < NUM_ARENA_PAGES && last_page < NUM_ARENA_PAGES,
+               "guest buffer {:#x}+{:#x} (blocks {:#x}..{:#x}, pages {}..{}) is outside the "
+               "{}-page arena table",
+               (unsigned long long)(first_block << block_shift),
+               (unsigned long long)((last_block - first_block + 1) << block_shift),
+               (unsigned long long)first_block, (unsigned long long)last_block,
+               (unsigned long long)first_page, (unsigned long long)last_page,
+               (unsigned long long)NUM_ARENA_PAGES);
     ASSERT_MSG(last_page - first_page <= 1, "a binding over more than two arena pages");
     const Buffer* first = address_space[first_page];
     const Buffer* last = address_space[last_page];
@@ -997,5 +1053,33 @@ void BufferCache::NoteBindingWriteTick(VAddr address, u64 size) {
             WatchGpuWrite(from, to - from, __LINE__), PreciseTicks().Note(from, to - from, scheduler.CurrentTick());
         }
     }
+}
+
+bool BufferCache::IsReadBindingReusable(const Buffer* buffer, VAddr address, u64 size) const {
+    if (!buffer || size == 0) {
+        return false;
+    }
+    if (buffer == &stream_buffer) {
+        return true;
+    }
+    if (!LayerMode() || buffer == shadow_buffer.get()) {
+        return false;
+    }
+    for (const auto& arena : arenas) {
+        if (&arena == buffer) {
+            return false;
+        }
+    }
+    const u64 first = address >> block_shift;
+    const u64 end = ((address + size - 1) >> block_shift) + 1;
+    if (layer_volatile.Overlaps(first, end)) {
+        return false;
+    }
+    for (const auto& chunk : chunk_buffers) {
+        if (chunk.get() == buffer) {
+            return !LayerMirrored(address, size);
+        }
+    }
+    return true;
 }
 } // namespace VideoCore

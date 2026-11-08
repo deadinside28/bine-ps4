@@ -16,17 +16,48 @@
 namespace Vulkan {
 
 namespace {
-/// BB_PASS_DUMP=addr,addr (hex guest addresses of render targets) with BB_PASS_DUMP_TRIGGER=<file>
+/// BB_PASS_DUMP=addr[@WxH],scene-color0,scene-depth,... with BB_PASS_DUMP_TRIGGER=<file>
 /// (diagnostics, the flicker): while the file exists, every 8th row of those images is saved at
-/// each display pass (BB_DUMP_DIR/pNNNNN_<addr>_<w>x<h>_<bits>.raw), little enough not to change
-/// the frame's timing much.
-std::vector<VAddr> PassDumpAddresses() {
-    std::vector<VAddr> out;
-    if (const char* env = bb_env("BB_PASS_DUMP")) {
-        for (const char* at = env; *at;) {
-            char* end = nullptr;
-            out.push_back(std::strtoull(at, &end, 16));
-            at = *end ? end + 1 : end;
+/// each display pass (BB_DUMP_DIR/pNNNNN_<addr or name>_<w>x<h>_<bits>.raw), little enough not
+/// to change the frame's timing much. The optional extent picks one of the views that share the
+/// guest address (without it the largest is taken). scene-color0 and scene-depth resolve to the
+/// targets recorded by the last scene pass of the same run: the guest allocator gives different
+/// addresses from run to run, so a fixed address can name an unrelated view.
+struct PassDumpTarget {
+    VAddr address = 0;
+    u32 width = 0;
+    u32 height = 0;
+    std::string name;
+};
+
+std::vector<PassDumpTarget> PassDumpAddresses() {
+    std::vector<PassDumpTarget> out;
+    const char* env = bb_env("BB_PASS_DUMP");
+    if (env) {
+        const std::string tokens = env;
+        for (size_t at = 0; at <= tokens.size();) {
+            const size_t comma = tokens.find(',', at);
+            const std::string token =
+                tokens.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            PassDumpTarget target;
+            if (token == "scene-color0" || token == "scene-depth") {
+                target.name = token;
+            } else {
+                char* end = nullptr;
+                target.address = std::strtoull(token.c_str(), &end, 16);
+                if (end && *end == '@') {
+                    char* size_end = nullptr;
+                    target.width = std::strtoul(end + 1, &size_end, 10);
+                    if (size_end && *size_end == 'x') {
+                        target.height = std::strtoul(size_end + 1, nullptr, 10);
+                    }
+                }
+            }
+            out.push_back(target);
+            if (comma == std::string::npos) {
+                break;
+            }
+            at = comma + 1;
         }
     }
     return out;
@@ -96,9 +127,9 @@ void Rasterizer::DumpTracedInputs() {
 }
 
 void Rasterizer::DumpPassImages(char tag) {
-    static const std::vector<VAddr> addresses = PassDumpAddresses();
+    static const std::vector<PassDumpTarget> targets = PassDumpAddresses();
     static const char* trigger = bb_env("BB_PASS_DUMP_TRIGGER");
-    if (addresses.empty() || !trigger || !std::filesystem::exists(trigger)) {
+    if (targets.empty() || !trigger || !std::filesystem::exists(trigger)) {
         return;
     }
     static const std::string dir = [] {
@@ -110,14 +141,51 @@ void Rasterizer::DumpPassImages(char tag) {
     std::printf("Pass dump %c %u: GPU frame %llu\n", tag, n,
                 (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed));
     scheduler.EndRendering();
-    for (const VAddr address : addresses) {
+    for (const PassDumpTarget& cached : targets) {
+        PassDumpTarget target = cached;
+        if (target.name == "scene-color0") {
+            target.address = inf_scene_color0.load(std::memory_order_relaxed);
+            target.width = inf_scene_record_width.load(std::memory_order_relaxed);
+            target.height = inf_scene_record_height.load(std::memory_order_relaxed);
+        } else if (target.name == "scene-depth") {
+            target.address = inf_scene_depth.load(std::memory_order_relaxed);
+            target.width = inf_scene_record_width.load(std::memory_order_relaxed);
+            target.height = inf_scene_record_height.load(std::memory_order_relaxed);
+        }
+        const VAddr address = target.address;
+        if (!address || (target.width && !target.height)) {
+            continue;
+        }
         VideoCore::Image* found = nullptr;
-        texture_cache.ForEachImageInRegion(address, 1, [&](VideoCore::ImageId, VideoCore::Image& image) {
-            if (image.info.guest_address == address &&
-                (!found || image.info.size.width > found->info.size.width)) {
-                found = &image;
-            }
-        });
+        // The image the pass itself bound, when the dump target is a scene name: this avoids
+        // taking another view that shares the guest address.
+        const u32 bound_id = target.name == "scene-color0" ? inf_scene_color0_id.load(
+                                 std::memory_order_relaxed)
+                             : target.name == "scene-depth" ? inf_scene_depth_id.load(
+                                 std::memory_order_relaxed)
+                                                             : 0xFFFFFFFFu;
+        if (bound_id != 0xFFFFFFFFu) {
+            // The id is the pass's own image; the recorded address may name a different view of
+            // the same allocation, which the address-only search would take first. The uid
+            // rejects an id the cache reused after the scene's image was retired.
+            const u64 bound_uid = target.name == "scene-color0" ? inf_scene_color0_uid.load(
+                                      std::memory_order_relaxed)
+                                  : target.name == "scene-depth" ? inf_scene_depth_uid.load(
+                                      std::memory_order_relaxed)
+                                                                 : 0;
+            found = texture_cache.TryGetImage(VideoCore::ImageId{bound_id}, bound_uid);
+        }
+        if (!found) {
+            texture_cache.ForEachImageInRegion(address, 1, [&](VideoCore::ImageId, VideoCore::Image& image) {
+                const bool extent_matches =
+                    target.width == 0 || (image.info.size.width == target.width &&
+                                          image.info.size.height == target.height);
+                if (image.info.guest_address == address && extent_matches &&
+                    (!found || image.info.size.width > found->info.size.width)) {
+                    found = &image;
+                }
+            });
+        }
         if (!found || found->info.num_bits == 0) {
             continue;
         }
@@ -160,9 +228,15 @@ void Rasterizer::DumpPassImages(char tag) {
             }
             cmd.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, buffer, regions);
         });
+        char label[64];
+        if (target.name.empty()) {
+            std::snprintf(label, sizeof(label), "%llx", (unsigned long long)address);
+        } else {
+            std::snprintf(label, sizeof(label), "%s", target.name.c_str());
+        }
         char path[512];
-        std::snprintf(path, sizeof(path), "%s/%c%05u_%llx_%ux%u_%u.raw", dir.c_str(), tag, n,
-                      (unsigned long long)address, width, rows, found->info.num_bits);
+        std::snprintf(path, sizeof(path), "%s/%c%05u_%s_%ux%u_%u.raw", dir.c_str(), tag, n, label,
+                      width, rows, found->info.num_bits);
         scheduler.DeferPriorityOperation([allocator = instance.GetAllocator(), buffer, allocation,
                                           info, size, file = std::string{path}] {
             vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
@@ -175,14 +249,15 @@ void Rasterizer::DumpPassImages(char tag) {
     }
 }
 
-void Rasterizer::WatchDraw(const GraphicsPipeline* pipeline, const RenderState& state) {
+void Rasterizer::WatchDraw(const GraphicsPipeline* pipeline, const RenderState& state,
+                           const DrawBindingContext& ctx) {
     // GPU thread only. Per (vs, ps, first target): the last fields seen and how many draws in a
     // row had them. A change after a stable run is printed with the frame number, and so is the
     // change back, which marks a one-frame anomaly (docs/Flicker_video_2026-10-17.ru.md).
     const auto& regs = Regs();
     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    const VAddr target = cb_descs[0].first ? texture_cache.GetImage(cb_descs[0].first).info.guest_address : 0;
+    const VAddr target = ctx.cb_descs[0].first ? texture_cache.GetImage(ctx.cb_descs[0].first).info.guest_address : 0;
     const u64 key = vs.pgm_hash * 0x9E3779B97F4A7C15ull ^ (ps ? ps->pgm_hash : 0) ^ target;
     const auto bits = [](float f) { return u64(std::bit_cast<u32>(f)); };
     std::vector<u64> fields;
@@ -194,10 +269,10 @@ void Rasterizer::WatchDraw(const GraphicsPipeline* pipeline, const RenderState& 
     fields.push_back(u64(u16(sc.top_left_x)) << 48 | u64(u16(sc.top_left_y)) << 32 |
                      u64(u16(sc.bottom_right_x)) << 16 | u16(sc.bottom_right_y));
     fields.push_back(bits(target_scale[0]) << 32 | bits(target_scale[1]));
-    fields.push_back(bits(push_data.xoffset) << 32 | bits(push_data.yoffset));
+    fields.push_back(bits(ctx.push_data.xoffset) << 32 | bits(ctx.push_data.yoffset));
     fields.push_back(u64(state.width) << 32 | state.height);
     static const bool textures = bb_env("BB_DRAW_WATCH_TEXTURES") != nullptr;
-    for (const auto id : textures ? bound_images : decltype(bound_images){}) {
+    for (const auto id : textures ? ctx.bound_images : decltype(ctx.bound_images){}) {
         const auto& info = texture_cache.GetImage(id).info;
         fields.push_back(info.guest_address);
         fields.push_back(u64(info.size.width) << 32 | info.size.height);

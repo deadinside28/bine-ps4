@@ -4,6 +4,7 @@
  * #included by runtime_pad.c in order (one translation unit: it shares that file's
  * statics); not compiled on its own. */
 #include "../../gpu/shim/bb_env.h"
+#include "imu_math.h"
 static void quat_mul(const float a[4], const float b[4], float out[4]) { /* x y z w */
     out[0]=a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1];
     out[1]=a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0];
@@ -60,6 +61,120 @@ static int motion_on(void) {
                    "right stick, View+right stick swipes, View+left stick two fingers)\n");
     }
     return motion_enabled>0;
+}
+/* ---- The controller's real sensors ---------------------------------------------------------
+ * A DualShock 4, a DualSense or a Steam Deck reports acceleration (m/s², gravity in the pad's
+ * frame) and angular velocity (rad/s); games read the DS4's units: acceleration in g, the
+ * angular velocity as it is, and the orientation as a quaternion. pad_sensors=auto (default)
+ * uses them whenever the pad has them; 0 leaves them off (motion emulation, pad_motion, is the
+ * fallback); 1 requires them. The Steam Deck needs deck_imu.c before its firmware sends them.
+ * scePadSetMotionSensorState, ResetOrientation, SetTiltCorrectionState and the angular velocity
+ * deadband are implemented here. */
+enum { PAD_SENSORS_AUTO=-1, PAD_SENSORS_OFF=0, PAD_SENSORS_ON=1 };
+static atomic_int pad_sensor_enabled=1, pad_tilt_correction=1, pad_angular_deadband=0;
+static struct {
+    SDL_Gamepad *pad;
+    SDL_JoystickID id;
+    float q[4];
+    int started;
+    uint64_t zero_since_us;
+} sensors={.q={0,0,0,1}};
+static int pad_sensors_setting(void) {
+    int mode=sensors_setting;
+    const char *env=bb_env("BB_PAD_SENSORS");
+    if (env && *env) {
+        if (!strcmp(env,"auto")) mode=PAD_SENSORS_AUTO;
+        else mode=atoi(env)!=0 ? PAD_SENSORS_ON : PAD_SENSORS_OFF;
+    }
+    return mode;
+}
+static int steam_deck_pad(SDL_Gamepad *g) {
+    static SDL_Gamepad *checked;
+    static SDL_JoystickID checked_id;
+    static int deck;
+    const SDL_JoystickID id=g ? SDL_GetGamepadID(g) : 0;
+    if (checked!=g || checked_id!=id) {
+        checked=g; checked_id=id;
+        const char *name=g ? SDL_GetGamepadName(g) : NULL;
+        deck=name && strstr(name,"Steam Deck");
+    }
+    return deck;
+}
+static int sensor_vector_zero(const float v[3], float limit) {
+    return sqrtf(v[0]*v[0]+v[1]*v[1]+v[2]*v[2])<limit;
+}
+static void sensor_output_zeros(PadData *d) {
+    memset(d->orientation,0,sizeof d->orientation);
+    memset(d->acceleration,0,sizeof d->acceleration);
+    memset(d->angular_velocity,0,sizeof d->angular_velocity);
+}
+/* 1 when the pad's sensors gave the sample; 0 asks sample_host for the emulation instead. */
+static int motion_from_sensors(PadData *d, SDL_Gamepad *g, float dt, uint64_t now) {
+    /* A pad without sensors falls through to the emulation; MotionSensorState(0) there must not
+     * take the emulation's View clicks and swipes away with the sensor data. */
+    if (!SDL_GamepadHasSensor(g,SDL_SENSOR_ACCEL) && !SDL_GamepadHasSensor(g,SDL_SENSOR_GYRO))
+        return 0;
+    if (!atomic_load_explicit(&pad_sensor_enabled,memory_order_relaxed)) {
+        sensor_output_zeros(d);
+        return 1;
+    }
+    const SDL_JoystickID id=SDL_GetGamepadID(g);
+    if (sensors.pad!=g || sensors.id!=id) {
+        sensors.pad=g; sensors.id=id; sensors.started=0; sensors.zero_since_us=0;
+        SDL_SetGamepadSensorEnabled(g,SDL_SENSOR_ACCEL,true);
+        SDL_SetGamepadSensorEnabled(g,SDL_SENSOR_GYRO,true);
+    }
+    float accel[3]={0,0,0}, gyro[3]={0,0,0};
+    const int have_accel=SDL_GetGamepadSensorData(g,SDL_SENSOR_ACCEL,accel,3);
+    const int have_gyro=SDL_GetGamepadSensorData(g,SDL_SENSOR_GYRO,gyro,3);
+    const int zero=(!have_accel || sensor_vector_zero(accel,0.1f)) &&
+                   (!have_gyro || sensor_vector_zero(gyro,0.03f));
+    if (steam_deck_pad(g)) deck_imu_ensure(now,zero);
+    if (zero) {
+        /* Before deck_imu.c's setting takes effect the firmware sends nothing: keep the flat 1 g
+         * for a second, then let pad_motion (when on, and unless pad_sensors=1) take over. */
+        if (!sensors.zero_since_us) sensors.zero_since_us=now;
+        if (now-sensors.zero_since_us>1000000u) return 0;
+        return 1;
+    }
+    sensors.zero_since_us=0;
+    if (!have_accel && !have_gyro) return 0;
+    if (dt>0.05f) dt=0.05f; /* a stalled frame must not spin the orientation */
+    const float accel_len=sqrtf(accel[0]*accel[0]+accel[1]*accel[1]+accel[2]*accel[2]);
+    if (have_accel && accel_len>0.2f) {
+        if (!sensors.started) { imu_quat_from_up(accel,sensors.q); sensors.started=1; }
+        else {
+            imu_quat_integrate(sensors.q,gyro,dt);
+            if (atomic_load_explicit(&pad_tilt_correction,memory_order_relaxed))
+                imu_tilt_correct(sensors.q,accel,1.0f-expf(-dt/0.5f));
+        }
+    } else if (sensors.started && have_gyro) {
+        imu_quat_integrate(sensors.q,gyro,dt);
+    }
+    for (int i=0;i<4;++i) d->orientation[i]=sensors.q[i];
+    for (int i=0;i<3;++i) d->acceleration[i]=have_accel ? accel[i]/9.80665f : 0.0f;
+    const int deadband=atomic_load_explicit(&pad_angular_deadband,memory_order_relaxed);
+    for (int i=0;i<3;++i) {
+        float v=have_gyro ? gyro[i] : 0.0f;
+        if (deadband && fabsf(v)<0.05f) v=0.0f;
+        d->angular_velocity[i]=v;
+    }
+    return 1;
+}
+static void pad_motion_reset(void) {
+    sensors.started=0; sensors.zero_since_us=0;
+    sensors.q[0]=sensors.q[1]=sensors.q[2]=0.0f; sensors.q[3]=1.0f;
+    /* The emulated aim too (the spray can's): ResetOrientation puts it back to the middle. */
+    motion.yaw=motion.pitch=motion.prev_yaw=motion.prev_pitch=0.0f;
+}
+static void pad_motion_set_enabled(int on) {
+    atomic_store_explicit(&pad_sensor_enabled,on!=0,memory_order_relaxed);
+}
+static void pad_motion_set_tilt(int on) {
+    atomic_store_explicit(&pad_tilt_correction,on!=0,memory_order_relaxed);
+}
+static void pad_motion_set_deadband(int on) {
+    atomic_store_explicit(&pad_angular_deadband,on!=0,memory_order_relaxed);
 }
 static void set_sideways(int on) {
     motion.sideways=on; motion.yaw=motion.pitch=motion.prev_yaw=motion.prev_pitch=0.0f;
@@ -209,5 +324,7 @@ static void motion_report(PadData *d, float dt) {
     d->angular_velocity[0]=dt>0.0f ? (motion.pitch-motion.prev_pitch)/dt : 0.0f;
     d->angular_velocity[1]=dt>0.0f ? (motion.yaw-motion.prev_yaw)/dt : 0.0f;
     d->angular_velocity[2]=0.0f;
+    if (atomic_load_explicit(&pad_angular_deadband,memory_order_relaxed))
+        for (int i=0;i<3;++i) if (fabsf(d->angular_velocity[i])<0.05f) d->angular_velocity[i]=0.0f;
     motion.prev_yaw=motion.yaw; motion.prev_pitch=motion.pitch;
 }

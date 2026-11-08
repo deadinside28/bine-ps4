@@ -264,8 +264,23 @@ static void run_guest(void *p) {
     if (!setjmp(t->exit_jump)) t->result=t->entry(t->argument);
 }
 void runtime_re_watch_thread(void);
+/* The PS4 runs its threads with flush-to-zero and denormals-are-zero set in MXCSR (0x9fc0) and
+ * the x87 control word at 0x037f; a Linux or Windows thread starts with both flags clear (MXCSR
+ * 0x1f80). With them clear, denormal results stay denormal (the console returns 0) and their
+ * arithmetic is slow on x86. Based on SpartanPort@1fe20cd by ayozetr (also Ratchet@0fc83c8 by
+ * Tyler South for the main thread), GPL-2.0-or-later. BB_GUEST_FPU=0 keeps the host state. */
+void runtime_orbis_fpu(void) {
+    if (bb_env_off("BB_GUEST_FPU")) return;
+#if defined(__x86_64__)
+    const uint32_t mxcsr=0x9fc0;
+    const uint16_t fpucw=0x037f;
+    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+    __asm__ volatile("fldcw %0" : : "m"(fpucw));
+#endif
+}
 static void *host_start(void *p) {
     GuestThread *t=p;
+    runtime_orbis_fpu();
     attach(t);
     runtime_re_watch_thread();
     set_host_name(t->name);
@@ -343,7 +358,7 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     /* No host unwinder: guest frames have no registered FDEs. */
     longjmp(t->exit_jump,1);
 }
-/* pthread_exit for the online module's threads (gpu/bbnet20). */
+/* pthread_exit for host-created guest threads. */
 __attribute__((noreturn)) void runtime_thread_exit(void *value) { thread_exit(value); }
 static ABI int32_t thread_yield(void) { sched_yield(); return 0; }
 static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {

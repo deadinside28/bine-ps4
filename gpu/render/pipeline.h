@@ -21,6 +21,9 @@
 
 #include "gcn/regs_raster.h"
 #include "gcn/regs_targets.h"
+#include "render/shader_v2.h"
+#include "shader/abi_v2/bindless.h"
+#include "shader/abi_v2/mod_params.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
@@ -96,17 +99,74 @@ public:
         return *stages[u32(stage)];
     }
 
+    /// BB_SHADER_V2=on: the stages whose descriptors are the v2 layout (Plan slots and the
+    /// user-data SSBO) rather than the old backend's fixed bindings.
+    [[nodiscard]] u32 V2Stages() const noexcept {
+        return v2_stages;
+    }
+
+    /// The v2 stages (as a `1 << sw_stage` mask) whose module reads a flat user-data record; the
+    /// others bind none. A compute stage always counts.
+    [[nodiscard]] u32 V2FlatStages() const noexcept {
+        return (v2_stages & Shader::AbiV2::FlatStageMask) >> Shader::AbiV2::FlatStageShift;
+    }
+
+    /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).
+    [[nodiscard]] std::span<const ShaderV2::DescriptorBinding> V2Descriptors(
+        u32 sw_stage) const noexcept {
+        return v2_descriptors[sw_stage];
+    }
+
     bool IsCompute() const {
         return is_compute;
+    }
+
+    /// BB_SHADER_V2 mod injection: the vertex module reads AbiV2::ModPushData from the second
+    /// push range (there is one only on such a pipeline).
+    [[nodiscard]] bool HasModPush() const noexcept {
+        return has_mod_push;
+    }
+    /// BB_V2_BINDLESS: at least one v2 stage reads the set-1 arrays; the layout then has a
+    /// second set and the push range covers the per-draw indices at AbiV2::BindlessPushOffset.
+    [[nodiscard]] bool HasBindless() const noexcept {
+        return has_bindless;
+    }
+    /// BB_V2_TABLE: the v2 stages read PushData and their V# buffers from the set-2 row named
+    /// by the push constant; the layout has no buffer descriptors and a 4-byte push range (the
+    /// bindless indices keep their offset when HasBindless()).
+    [[nodiscard]] bool UsesTable() const noexcept {
+        return uses_table;
+    }
+    /// BB_V2_BINDLESS census: the first reason this pipeline's draw is not read from set 1
+    /// (`None` when HasBindless()). Set from the stage and its plan descriptors at creation.
+    [[nodiscard]] ShaderV2::BindlessRefusal BindlessRefusalReason() const noexcept {
+        return bindless_refusal;
+    }
+    /// The mod's parameters with a zero clock; the caller writes the frame's seconds.
+    [[nodiscard]] Shader::AbiV2::ModPushData ModPush() const noexcept {
+        Shader::AbiV2::ModPushData data{};
+        for (size_t i = 0; i < data.params.size() && i < mod_params.size(); ++i) {
+            data.params[i] = mod_params[i];
+        }
+        return data;
     }
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     /// Records the push data and the descriptors. `image_infos` and `buffer_infos`: the arrays
     /// the writes point into, if known (their descriptors are then copied for the recording
-    /// thread in one piece each).
+    /// thread in one piece each); `table_infos` is the v2 binder's separate constant-table array
+    /// (also copied in one piece, so a v2 draw takes the bulk path too). `mod_push`: this draw's
+    /// AbiV2::ModPushData when HasModPush(). `bindless_push`: this draw's
+    /// AbiV2::BindlessPushData when HasBindless().
+    /// `table_row`: this draw's row in the set-2 per-draw table when UsesTable(); the push
+    /// constant then carries the row index instead of the PushData block.
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
                        std::span<const vk::DescriptorImageInfo> image_infos = {},
-                       std::span<const vk::DescriptorBufferInfo> buffer_infos = {}) const;
+                       std::span<const vk::DescriptorBufferInfo> buffer_infos = {},
+                       std::span<const vk::DescriptorBufferInfo> table_infos = {},
+                       const Shader::AbiV2::ModPushData* mod_push = nullptr,
+                       const Shader::AbiV2::BindlessPushData* bindless_push = nullptr,
+                       u32 table_row = ~0u) const;
 
 protected:
     void WaitCompiled() const;
@@ -132,6 +192,14 @@ protected:
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;
+    u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
+    bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
+    bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
+    bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
+    vk::UniqueDescriptorSetLayout table_gap_layout; ///< an empty set 1 between set 0 and the table
+    ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
+    std::array<float, 16> mod_params{}; ///< the injection's params[0..3]
+    std::array<std::vector<ShaderV2::DescriptorBinding>, Shader::MaxStageTypes> v2_descriptors;
     std::atomic<bool> compiled{true};
     bool deferred = false;
     mutable std::mutex compile_mutex;
@@ -158,15 +226,21 @@ public:
     };
 
     /// `preloading`: recreated from the pipeline cache (a driver rejection is corrupt data).
+    /// `v2_descriptors` (BB_SHADER_V2=on): the module came from the v2 translator, so the layout is
+    /// the v2 ABI's (the user-data SSBO and the Plan slots), not the backend's fixed bindings.
     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
                     ComputePipelineKey compute_key, const Shader::Info& info,
                     vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
-                    const Deferral* deferral = nullptr);
+                    const Deferral* deferral = nullptr,
+                    const std::vector<ShaderV2::DescriptorBinding>* v2_descriptors = nullptr);
     ~ComputePipeline() override;
 
 private:
     ComputePipelineKey compute_key;
+    /// A host replacement's module (games/<game>.cpp, render/shader_replace): the pipeline holds
+    /// it for as long as the driver's pipeline may refer to it.
+    vk::UniqueShaderModule replacement_module;
 };
 
 /// The fixed-function state baked into a graphics pipeline (compared bytewise).
@@ -185,6 +259,7 @@ struct GraphicsPipelineKey {
     std::array<u8, Gcn::NUM_COLOR_BUFFERS> color_samples;
     u32 mrt_mask;
     u32 motion_vectors = 0;
+    u32 v2_stages = 0; ///< BB_SHADER_V2=on: stages whose modules came from the v2 translator
     struct {
         Gcn::DepthBuffer::ZFormat z_format : 2;
         Gcn::DepthBuffer::StencilFormat stencil_format : 1;
@@ -223,6 +298,10 @@ public:
         std::vector<u32> tcs{};
         std::vector<u32> tes{};
         std::vector<u32> fragment{};
+        /// BB_SHADER_V2: per v2 stage, the old permutation hash (ShaderMeta) its selection came
+        /// from. The module is keyed by the v2 stage hash; preloading needs the old program for
+        /// the rasterizer's fetch/vertex-input state and the motion check.
+        std::array<u64, MaxShaderStages> v2_backing{};
 
         void Serialize(Serialization::Archive& ar) const;
         bool Deserialize(Serialization::Archive& ar);
@@ -236,7 +315,10 @@ public:
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
                      bool preloading, const Deferral* deferral = nullptr,
-                     std::function<void(const SerializationSupport&)> on_compiled = {});
+                     std::function<void(const SerializationSupport&)> on_compiled = {},
+                     std::array<const std::vector<ShaderV2::DescriptorBinding>*,
+                                MaxShaderStages> v2_descriptors = {},
+                     bool mod_push = false, const std::array<float, 16>& mod_params = {});
     ~GraphicsPipeline() override;
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
@@ -246,6 +328,12 @@ public:
     const GraphicsPipelineKey& GetGraphicsKey() const {
         return key;
     }
+
+    /// bbport frame picker: this pipeline's ID variant, created once. The same vertex (and
+    /// tessellation) stages, the pipeline layout and vertex input; one R32_UINT colour target
+    /// and a flat fragment shader that writes the draw ID pushed at PushData::scene_size (an
+    /// offset no vertex stage reads). Null when the driver refuses it.
+    vk::Pipeline GetPickPipeline() const;
 
     /// The vertex input attributes and bindings of the fetch shader's attributes. `sharps`,
     /// when given, are their V#s as the GPU command thread read them (in the draw packet): the
@@ -265,6 +353,12 @@ private:
 
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
+    // bbport frame picker: what its ID variant recreates from (the vertex input and the
+    // generated rect/quad tessellation), the stage modules, and the driver pipeline cache.
+    SerializationSupport pick_support{};
+    std::array<vk::ShaderModule, MaxShaderStages> pick_modules{};
+    vk::PipelineCache driver_cache{};
+    mutable vk::UniquePipeline pick_pipeline;
 };
 
 struct ClipDistanceShaderKey {

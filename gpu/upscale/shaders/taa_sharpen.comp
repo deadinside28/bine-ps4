@@ -6,10 +6,15 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(binding = 0, rgba32f) uniform readonly image2D resolved_img;
 #ifdef LDR_OUTPUT
+#if defined(INPUT_RGBA16F)
+layout(binding = 0, rgba16f) uniform readonly image2D resolved_img;
+#else
+layout(binding = 0, rgba32f) uniform readonly image2D resolved_img;
+#endif
 layout(binding = 1, rgba8) uniform writeonly image2D result_img;
 #else
+layout(binding = 0, rgba32f) uniform readonly image2D resolved_img;
 layout(binding = 1, rgba16f) uniform writeonly image2D result_img;
 #endif
 layout(push_constant) uniform Params { float strength; };

@@ -285,6 +285,12 @@ public:
                !BbToggle::Disabled(BbToggle::ThreadedRecording);
     }
 
+    /// Bytes recorded into the current chunk (BB_DRAW_SPLIT=verify: did preparation record?).
+    /// Producer thread only.
+    [[nodiscard]] size_t CurrentRecordBytes() const noexcept {
+        return record_chunk ? record_chunk->Size() : 0;
+    }
+
     /// Makes room for `bytes` of RecordData() plus the command that uses them in the current
     /// chunk: data and command must share a chunk, which is recycled once executed.
     void ReserveRecordData(size_t bytes) {

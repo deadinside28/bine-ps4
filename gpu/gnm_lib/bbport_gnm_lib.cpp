@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "gnm_lib/bbport_gnm_lib.h"
+
+#include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_gnm_objects.h"
+#include "gnm_lib/bbport_gnm_signatures.h"
+#include "shim/bb_env.h"
+#include "shim/bbport_guest_code_hooks.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <span>
+#include <thread>
+#include <vector>
+
+namespace BbGnmLib {
+namespace {
+
+// The subset of libGnm the draw path calls, from the Bloodborne census: a signature table entry
+// is "needed" when the game calls it per frame. The community report at load counts these, not
+// all 515 functions (a variant that only exists for an unused helper does not help a game).
+struct NeededEntry {
+    std::uint64_t bb_offset;
+    const char* name;
+};
+constexpr NeededEntry kNeeded[] = {
+#include "gnm_lib/bbport_gnm_needed.inc"
+};
+constexpr std::size_t kNeededCount = sizeof(kNeeded) / sizeof(kNeeded[0]);
+
+// Needed methods a game may call through the driver instead of its own libGnm copy. The NIDs are
+// the entries of gpu/platform/gnm/gnm_driver.cpp's export table.
+struct ImportedNeeded {
+    const char* name;
+    const char* nid;
+};
+constexpr ImportedNeeded kImportedNeeded[] = {
+    {"dcb.drawIndex", "HlTPoZ-oY7Y"},
+    {"dcb.drawIndexAuto", "GGsn7jMTxw4"},
+    {"dcb.drawIndexOffset", "oYM+YzfCm2Y"},
+    {"dcb.drawIndexIndirect", "ED9-Fjr8Ta4"},
+    {"dcb.drawIndirect", "4v+otIIdjqg"},
+    {"dcb.dispatch", "0BzLGljcwBo"},
+    {"dcb.dispatchIndirect", "Z43vKp5k7r0"},
+};
+constexpr std::uint32_t kImportedNeededCount =
+    sizeof(kImportedNeeded) / sizeof(kImportedNeeded[0]);
+std::uint32_t g_imported_mask = 0;
+
+// Needed functions whose code is not a separate hook in one SDK build. The rows are the same
+// as in bbport_gnm_coverage.inc; see that file for how each reason was established.
+enum CoveredReason : std::uint8_t { kCoveredInline, kCoveredAtUse, kNotNeeded };
+struct CoveredElsewhere {
+    std::uint32_t sdk;
+    const char* name;
+    std::uint8_t reason;
+};
+constexpr CoveredElsewhere kCoveredElsewhere[] = {
+#include "gnm_lib/bbport_gnm_coverage.inc"
+};
+constexpr std::uint32_t kCoveredElsewhereCount =
+    sizeof(kCoveredElsewhere) / sizeof(kCoveredElsewhere[0]);
+
+// bbport_gnm_needed.inc has 42 entries; every one may become an implementation.
+constexpr std::uint32_t kMaxImplementations = 64;
+static_assert(kMaxImplementations >= kNeededCount,
+              "kMaxImplementations must hold all entries of bbport_gnm_needed.inc");
+Implementation g_implementations[kMaxImplementations];
+std::uint32_t g_implementation_count = 0;
+bool g_replace[kMaxImplementations]{};
+bool g_hooked[kMaxImplementations]{};
+std::uint32_t g_matched_sdk[kMaxImplementations]{};
+CoverageStats g_last_coverage{0, std::uint32_t(kNeededCount), 0, 0, 0, 0, 0, 0};
+
+void Dispatch(std::uint64_t tag, const Core::GuestRegisterSnapshot* registers) {
+    if (tag >= g_implementation_count) {
+        return;
+    }
+    const Implementation& implementation = g_implementations[tag];
+    if (g_replace[tag] && implementation.replace &&
+        implementation.replace(std::uint32_t(tag),
+                               *const_cast<Core::GuestRegisterSnapshot*>(registers))) {
+        // Per call, in the trampoline's frame: a global byte per function raced between threads.
+        const_cast<Core::GuestRegisterSnapshot*>(registers)->skip_original = 1;
+        return;
+    }
+    if (implementation.observe) {
+        implementation.observe(std::uint32_t(tag), *registers);
+    }
+}
+
+/// "name,name2": a function not named keeps the observe mode.
+bool NameInList(const char* list, const char* name) {
+    if (!list) {
+        return false;
+    }
+    const std::size_t name_length = std::strlen(name);
+    for (const char* token = list; token && *token;) {
+        const char* end = std::strchr(token, ',');
+        const std::size_t length = end ? std::size_t(end - token) : std::strlen(token);
+        if (length == name_length && std::memcmp(token, name, name_length) == 0) {
+            return true;
+        }
+        token = end ? end + 1 : nullptr;
+    }
+    return false;
+}
+
+/// BB_GNM_LIB_REPLACE names the functions to replace; BB_GNM_LIB_MODE=replace replaces every one
+/// that has a replacement, and name=replace in BB_GNM_LIB_MODE names them one by one.
+bool ReplacementRequested(const char* name) {
+    if (const char* names = bb_env("BB_GNM_LIB_REPLACE")) {
+        return NameInList(names, name);
+    }
+    const char* list = bb_env("BB_GNM_LIB_MODE");
+    if (!list) {
+        return false;
+    }
+    if (std::strcmp(list, "replace") == 0) {
+        return true;
+    }
+    const std::size_t name_length = std::strlen(name);
+    for (const char* token = list; token && *token;) {
+        const char* end = std::strchr(token, ',');
+        const std::size_t length = end ? std::size_t(end - token) : std::strlen(token);
+        const char* equals = static_cast<const char*>(std::memchr(token, '=', length));
+        if (equals && std::size_t(equals - token) == name_length &&
+            std::memcmp(token, name, name_length) == 0) {
+            const char* mode = equals + 1;
+            const std::size_t mode_length = std::size_t(token + length - mode);
+            return mode_length == 7 && std::memcmp(mode, "replace", 7) == 0;
+        }
+        token = end ? end + 1 : nullptr;
+    }
+    return false;
+}
+
+const BbGnmSignatures::Match* FindMatch(const std::vector<BbGnmSignatures::Match>& matches,
+                                        const Implementation& implementation, std::uint32_t sdk) {
+    if (implementation.bb_offset) {
+        for (const BbGnmSignatures::Match& match : matches) {
+            if (match.bb_offset == implementation.bb_offset) {
+                return &match;
+            }
+        }
+        return nullptr;
+    }
+    const BbGnmSignatures::Match* best = nullptr;
+    for (const BbGnmSignatures::Match& match : matches) {
+        if (!match.name || std::strcmp(match.name, implementation.name) != 0) {
+            continue;
+        }
+        // The same name exists in the 2.00 base and in a hand-checked variant; the entry
+        // recorded for this game's SDK wins when both match (identical bytes across versions).
+        if (!best || (match.sdk == sdk && best->sdk != sdk)) {
+            best = &match;
+        }
+    }
+    return best;
+}
+
+bool CoveredByImport(const char* name) {
+    for (std::uint32_t i = 0; i < kImportedNeededCount; ++i) {
+        if (std::strcmp(kImportedNeeded[i].name, name) == 0) {
+            return (g_imported_mask & (1u << i)) != 0;
+        }
+    }
+    return false;
+}
+
+const CoveredElsewhere* FindCoveredElsewhere(const char* name, std::uint32_t sdk) {
+    for (std::uint32_t i = 0; i < kCoveredElsewhereCount; ++i) {
+        if (kCoveredElsewhere[i].sdk == sdk && std::strcmp(kCoveredElsewhere[i].name, name) == 0) {
+            return &kCoveredElsewhere[i];
+        }
+    }
+    return nullptr;
+}
+
+bool IsHookedByName(const char* name) {
+    for (std::uint32_t i = 0; i < g_implementation_count; ++i) {
+        if (g_hooked[i] && g_implementations[i].name &&
+            std::strcmp(g_implementations[i].name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void UpdateActiveCoverage(std::uint32_t sdk) {
+    CoverageStats stats{};
+    stats.sdk = sdk;
+    stats.needed_total = std::uint32_t(kNeededCount);
+    for (const NeededEntry& needed : kNeeded) {
+        if (IsHookedByName(needed.name)) {
+            ++stats.hooked_needed;
+            continue;
+        }
+        if (CoveredByImport(needed.name)) {
+            ++stats.by_import;
+            continue;
+        }
+        const CoveredElsewhere* elsewhere = FindCoveredElsewhere(needed.name, sdk);
+        if (!elsewhere) {
+            ++stats.missing;
+            continue;
+        }
+        switch (elsewhere->reason) {
+        case kCoveredInline: ++stats.inline_covered; break;
+        case kCoveredAtUse: ++stats.at_use_covered; break;
+        case kNotNeeded: ++stats.not_needed; break;
+        }
+    }
+    g_last_coverage = stats;
+}
+
+void ReportCoverage(const std::vector<BbGnmSignatures::Match>& matches, std::uint32_t sdk) {
+    std::size_t found = 0;
+    std::size_t unique = 0;
+    std::size_t context = 0;
+    std::size_t by_import = 0;
+    std::size_t inline_covered = 0;
+    std::size_t at_use_covered = 0;
+    std::size_t not_needed = 0;
+    std::vector<const char*> missing;
+    for (const NeededEntry& needed : kNeeded) {
+        const BbGnmSignatures::Match* best = nullptr;
+        for (const BbGnmSignatures::Match& match : matches) {
+            if (!match.name || std::strcmp(match.name, needed.name) != 0) {
+                continue;
+            }
+            if (!best || (match.sdk == sdk && best->sdk != sdk)) {
+                best = &match;
+            }
+        }
+        if (!best) {
+            if (CoveredByImport(needed.name)) {
+                ++by_import;
+                continue;
+            }
+            const CoveredElsewhere* elsewhere = FindCoveredElsewhere(needed.name, sdk);
+            if (!elsewhere) {
+                missing.push_back(needed.name);
+                continue;
+            }
+            switch (elsewhere->reason) {
+            case kCoveredInline: ++inline_covered; break;
+            case kCoveredAtUse: ++at_use_covered; break;
+            case kNotNeeded: ++not_needed; break;
+            }
+            continue;
+        }
+        ++found;
+        if (best->by_context) {
+            ++context;
+        } else {
+            ++unique;
+        }
+    }
+    std::printf("libGnm coverage: SDK 0x%08x, %zu of %zu needed functions found "
+                "(%zu unique, %zu by anchor), %zu covered by import, %zu inline, "
+                "%zu at first use, %zu not needed by this game",
+                sdk, found, kNeededCount, unique, context, by_import, inline_covered,
+                at_use_covered, not_needed);
+    if (missing.empty()) {
+        std::printf(", missing: none\n");
+        return;
+    }
+    std::printf(", missing %zu:", missing.size());
+    for (const char* name : missing) {
+        std::printf(" %s", name);
+    }
+    std::printf("\n");
+}
+
+void StartReporter() {
+    const long long seconds = bb_env_int("BB_GNM_LIB_REPORT", 5);
+    if (seconds <= 0) {
+        return;
+    }
+    std::thread([seconds] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(seconds));
+            if (!Enabled()) {
+                return;
+            }
+            BbGnmObjects::Report();
+        }
+    }).detach();
+}
+
+} // namespace
+
+void SetImportedNames(const char* names, std::uint64_t stride, std::uint64_t count) {
+    g_imported_mask = 0;
+    for (std::uint64_t index = 0; index < count; ++index) {
+        const char* name = names + index * stride;
+        const char* hash = std::strchr(name, '#');
+        const std::size_t length = hash ? std::size_t(hash - name) : std::strlen(name);
+        for (std::uint32_t needed = 0; needed < kImportedNeededCount; ++needed) {
+            if (length == std::strlen(kImportedNeeded[needed].nid) &&
+                std::memcmp(name, kImportedNeeded[needed].nid, length) == 0) {
+                g_imported_mask |= 1u << needed;
+            }
+        }
+    }
+}
+
+void RegisterImplementation(const Implementation& implementation) {
+    if (g_implementation_count < kMaxImplementations) {
+        g_implementations[g_implementation_count++] = implementation;
+    } else {
+        std::printf("libGnm: %s dropped, more than %u implementations\n", implementation.name,
+                    kMaxImplementations);
+    }
+}
+
+void EnsureRegistered() {
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        BbGnmObjects::RegisterImplementations();
+        BbGnmDcb::RegisterImplementations();
+    }
+}
+
+bool Enabled() {
+    static const bool enabled = bb_env_on("BB_GNM_LIB");
+    return enabled;
+}
+
+bool VerifyEnabled() {
+    static const bool verify = Enabled() && bb_env_on("BB_GNM_LIB_VERIFY");
+    return verify;
+}
+
+bool FastHooks() {
+    static const bool fast = Enabled() && bb_env_int("BB_GNM_FAST_HOOKS", 1) != 0;
+    return fast;
+}
+
+std::uint32_t MatchedSdk(std::uint64_t tag) {
+    return tag < kMaxImplementations ? g_matched_sdk[tag] : 0u;
+}
+
+void SetMatchedSdkForTest(std::uint64_t tag, std::uint32_t sdk) {
+    if (tag < kMaxImplementations) {
+        g_matched_sdk[tag] = sdk;
+    }
+}
+
+std::uint32_t MaxImplementations() {
+    return kMaxImplementations;
+}
+
+std::uint32_t ImplementationCount() {
+    return g_implementation_count;
+}
+
+const Implementation* GetImplementation(std::uint32_t index) {
+    return index < g_implementation_count ? &g_implementations[index] : nullptr;
+}
+
+const Implementation* FindImplementation(const char* name) {
+    if (!name) {
+        return nullptr;
+    }
+    for (std::uint32_t i = 0; i < g_implementation_count; ++i) {
+        if (g_implementations[i].name && std::strcmp(g_implementations[i].name, name) == 0) {
+            return &g_implementations[i];
+        }
+    }
+    return nullptr;
+}
+
+std::uint32_t FindImplementationTag(const char* name) {
+    if (!name) {
+        return ~0u;
+    }
+    for (std::uint32_t i = 0; i < g_implementation_count; ++i) {
+        if (g_implementations[i].name && std::strcmp(g_implementations[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return ~0u;
+}
+
+std::size_t NeededCount() {
+    return kNeededCount;
+}
+
+const char* NeededName(std::size_t index) {
+    return index < kNeededCount ? kNeeded[index].name : nullptr;
+}
+
+CoverageStats LastCoverage() {
+    return g_last_coverage;
+}
+
+void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
+                const ImageRange* ranges, std::uint64_t range_count) {
+    std::vector<BbGnmSignatures::Range> executable;
+    if (ranges && range_count) {
+        executable.reserve(range_count);
+        for (std::uint64_t i = 0; i < range_count; ++i) {
+            executable.push_back({ranges[i].address, ranges[i].size});
+        }
+    } else {
+        executable.push_back({0, size});
+    }
+    std::vector<BbGnmSignatures::Match> matches(1024);
+    const BbGnmSignatures::Stats stats = BbGnmSignatures::Identify(
+        image, size, executable.data(), executable.size(), matches.data(), matches.size());
+    matches.resize(stats.matched < matches.size() ? stats.matched : matches.size());
+    ReportCoverage(matches, sdk);
+    if (!Enabled()) {
+        return;
+    }
+    EnsureRegistered();
+    std::printf("libGnm: %zu signatures, SDK 0x%08x: %zu matched in the executable image "
+                "(%zu unique, %zu by anchor context)\n",
+                stats.entries, sdk, stats.matched, stats.unique, stats.context);
+
+    std::uint32_t installed = 0;
+    for (std::uint32_t index = 0; index < g_implementation_count; ++index) {
+        g_hooked[index] = false;
+        g_matched_sdk[index] = 0;
+        const Implementation& implementation = g_implementations[index];
+        const BbGnmSignatures::Match* match = FindMatch(matches, implementation, sdk);
+        if (!match) {
+            std::printf("libGnm: %s not found in this image\n", implementation.name);
+            continue;
+        }
+        g_matched_sdk[index] = match->sdk;
+        const bool requested = ReplacementRequested(implementation.name);
+        const bool replace = requested && implementation.replace;
+        g_replace[index] = replace;
+        if (requested && !implementation.replace) {
+            std::printf("libGnm: %s has no replacement, observing it\n", implementation.name);
+        }
+        const std::span<const std::uint8_t> prologue(match->hook, match->hook_length);
+        std::uint8_t* const site = image + match->address;
+        const bool fast_wanted = FastHooks() && implementation.observe_fast && !g_replace[index];
+        bool fast = false;
+        if (fast_wanted) {
+            fast =
+                Core::InstallFastGuestEntryHook(site, prologue, index, implementation.observe_fast);
+            if (!fast) {
+                std::printf("libGnm: %s: the fast entry hook was refused, using the full one\n",
+                            implementation.name);
+            }
+        }
+        if (fast || Core::InstallGuestCodeHook(site, prologue, index, &Dispatch, nullptr,
+                                               g_replace[index] ? match->hook_length : 0,
+                                               g_replace[index])) {
+            ++installed;
+            g_hooked[index] = true;
+            std::printf("libGnm: %s at 0x%llx (%s)\n", implementation.name,
+                        static_cast<unsigned long long>(match->address),
+                        g_replace[index] ? "replace" : (fast ? "observe, fast" : "observe"));
+        } else {
+            std::printf("libGnm: hook for %s at 0x%llx failed\n", implementation.name,
+                        static_cast<unsigned long long>(match->address));
+        }
+    }
+    UpdateActiveCoverage(sdk);
+    const CoverageStats& cov = g_last_coverage;
+    const std::uint32_t covered =
+        cov.hooked_needed + cov.by_import + cov.inline_covered + cov.at_use_covered + cov.not_needed;
+    std::printf("libGnm: %u of %u implementations hooked; active frame-path coverage %u/%u "
+                "(hooked %u, import %u, inline %u, at-use %u, unused %u, missing %u)\n",
+                installed, g_implementation_count, covered, cov.needed_total, cov.hooked_needed,
+                cov.by_import, cov.inline_covered, cov.at_use_covered, cov.not_needed, cov.missing);
+    StartReporter();
+}
+
+} // namespace BbGnmLib

@@ -195,7 +195,7 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
         if (munmap((void *)a,b-a)) return INVALID;
     }
     drop_range(start,end);
-    trap_forget(start,end);
+    trap_forget(start,end,1);
     return 0;
 }
 static ABI int32_t direct_unmap(void *address, uint64_t size) {

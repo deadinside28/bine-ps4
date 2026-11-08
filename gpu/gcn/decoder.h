@@ -11,6 +11,10 @@ namespace GcnIsa {
 /// included).
 GcnInst Decode(const u32*& code);
 
+/// Decodes without stopping on what Decode does not know: for code the game supplies at run time
+/// (a fetch shader) that may not be code. False, `inst` zeroed, `code` at the instruction.
+bool TryDecode(const u32*& code, GcnInst& inst);
+
 /// Called before an instruction the decoder does not know stops the program (`code`: where it
 /// starts, `why`: the message): who decodes it says what program that was (diagnostics).
 using DecodeFailure = void (*)(const u32* code, const char* why);

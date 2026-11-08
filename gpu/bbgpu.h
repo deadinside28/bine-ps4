@@ -16,6 +16,25 @@ typedef struct {
     uint32_t psf_attributes;    /* param.sfo ATTRIBUTE */
     int32_t width, height;      /* initial window size */
 } BbGpuConfig;
+/* BB_COHERENCE_CENSUS=1: the write paths the C runtime knows (guest libc copies, file reads) are
+ * attributed in the census (gpu/gnm_lib/bbport_gnm_census.cpp). 0 otherwise: the runtime checks the
+ * flag before calling. */
+enum {
+    BBGPU_COHERENCE_LIBC = 0,
+    BBGPU_COHERENCE_FILE = 1,
+};
+extern int bbgpu_coherence_census;
+void bbgpu_coherence_note_write(uintptr_t address, uint64_t size, int source);
+/* BB_WRITER_CENSUS=1: who writes the GPU-visible memory (memory/writer_census.cpp). Declared
+ * copies pass their source and the guest caller; 0 otherwise: the runtime checks the flag. */
+enum {
+    BBGPU_WRITE_LIBC = 0,
+    BBGPU_WRITE_FILE = 1,
+    BBGPU_WRITE_DMA = 2,
+    BBGPU_WRITE_DIRECT = 3,
+};
+extern int bbgpu_writer_census;
+void bbgpu_writer_note_write(uintptr_t address, uint64_t size, int source, uintptr_t caller);
 /* Registers kernel event queues (needed with or without graphics). */
 void bbgpu_register_kernel(void);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
@@ -89,6 +108,15 @@ int bbgpu_merge_shader_metas(const char *cache_dir, const char *pack, const char
 int bbgpu_meta_reconstruct_test(const char *cache_dir, const char *pack, const char *game_dir);
 /* bb-probe --spec-census CACHE_DIR: what makes shader permutations differ. */
 int bbgpu_spec_census(const char *cache_dir);
+/* bb-probe --scan-shaders GAME_DIR [--out CSV]: the shader programs in the game's files (render/
+ * shader_scan.h): "OrbShdr" blocks, DCX inflated, no game running. */
+int bbgpu_scan_shaders(const char *game_dir, const char *out_csv);
+/* bb-probe --precompile GAME_DIR [CACHE_DIR]: translate the shader recipes and every cache
+ * input without SPIR-V (no game running; the cache profile.bin selects the GPU). */
+int bbgpu_precompile(const char *cache_dir, const char *pack, const char *game_dir);
+/* bb-probe --shader-stats CACHE_DIR OUT_CSV: the driver's per-stage statistics of the cache's
+ * pipelines (a temporary copy; BB_SHADER_OPT=1 rebuilds it with SPIRV-Tools -O first). */
+int bbgpu_shader_stats(const char *cache_dir, const char *out_csv);
 int bbgpu_merge_shader_packs(const char *cache_dir, const char *pack_a, const char *pack_b,
                              const char *game_dir, const char *out_pack, const char *work_dir, int jobs);
 /* Shader recipes (render/shader_rebuild.h): bb-probe --export-shader-recipes CACHE_DIR GAME_DIR OUT
@@ -97,12 +125,43 @@ int bbgpu_merge_shader_packs(const char *cache_dir, const char *pack_a, const ch
 int bbgpu_export_shader_recipes(const char *cache_dir, const char *game_dir, const char *out_path);
 int bbgpu_import_shader_recipes(const char *cache_dir, const char *pack, const char *game_dir,
                                 unsigned long long motion_params, unsigned long long motion_positions);
+/* bb-probe --filter-shader-recipes PACK KEEP_FILE OUT: the pack cut down to the programs
+ * KEEP_FILE names (their permutations and the pipeline keys that use only them). */
+int bbgpu_filter_shader_recipes(const char *pack, const char *keep_file, const char *out_pack);
 /* 1 while the free camera (the community patch) is on: the mouse drives it through the right stick. */
 int bbgpu_free_camera(void);
 /* The game's current camera state (its projection parameters at +0x50), 0 until known. */
 uint64_t bbgpu_camera_state(void);
+/* The loader's imported symbols ("NID#lib#mod", `stride` bytes each), read before patching so the
+ * libGnm coverage line counts draw commands called through the driver (inFAMOUS) as covered. */
+void bbgpu_gnm_imports(const char *names, uint64_t stride, uint64_t count);
 /* Patches the loaded image before the game runs (image still writable): libGnm entry hooks. */
 void bbgpu_patch_image(unsigned char *image, uint64_t size);
+/* The same, with the image's executable ranges (segment flags & 1) and the SDK version from
+ * procparam: the libGnm signature matcher scans only those, for any game, not just 1.09. */
+typedef struct {
+    uint64_t address, size;
+} BbGpuImageRange;
+void bbgpu_patch_image_ranges(unsigned char *image, uint64_t size,
+                              const BbGpuImageRange *ranges, uint64_t range_count,
+                              uint32_t sdk_version);
+
+/* CPU without SSE4a: the loader's SIGILL handler emulates EXTRQ/INSERTQ/MOVNTSS/MOVNTSD for the
+ * sites the fast trampolines could not take. 1 when the faulting instruction was emulated. */
+int bbgpu_handle_illegal_instruction(void *ucontext);
+/* CPU without SSE4a (or BB_FORCE_SSE4A_EMU=1): replaces EXTRQ/INSERTQ in an executable segment
+ * with trampolines that emulate them; sites that cannot be hooked fall back to the SIGILL handler
+ * (with BB_FORCE_SSE4A_EMU=1 they become UD2 and keep their original bytes). */
+void bbgpu_patch_sse4a(unsigned char *code, uint64_t size);
+/* CPU without F16C (or BB_FORCE_F16C_EMU=1): every VCVTPH2PS/VCVTPS2PH in an executable segment
+ * becomes a trampoline. Returns the number of F16C instructions found; *installed and *unhookable
+ * (either may be NULL) say how many were replaced and how many must stay native. */
+uint64_t bbgpu_patch_f16c(unsigned char *code, uint64_t size, uint64_t *installed,
+                          uint64_t *unhookable);
+/* Execution counts of the installed F16C trampolines (stderr). */
+void bbgpu_f16c_report(void);
+/* Execution counts of bbgpu_handle_illegal_instruction (stderr). */
+void bbgpu_sse4a_report(void);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
 #ifdef __cplusplus

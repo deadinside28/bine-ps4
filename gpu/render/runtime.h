@@ -80,8 +80,11 @@ public:
         u64 resume = 0;
     };
 
+    /// `format` (when not undefined) is the format of `copies`' image, which may differ from the
+    /// guest's (texture replacement): the staging-buffer range tracking needs the copy's own.
     void UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
-                     std::span<const vk::BufferImageCopy> copies);
+                     std::span<const vk::BufferImageCopy> copies,
+                     vk::Format format = vk::Format::eUndefined);
     void DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                        std::span<const vk::BufferImageCopy> copies);
     /// All common levels (and layers or depth slices) of `src` into `dst`.

@@ -112,6 +112,38 @@ void GpuProfiler::Print() {
     }
     std::printf("GPU profile: %.2f ms/frame over %llu frames, %zu labels\n", sum / frames,
                 static_cast<unsigned long long>(frames), sorted.size());
+    // BB_GPU_PROFILE_SPLIT=1: the same stamps split into time the draw queue was executing and
+    // the gaps between its submissions, with the heaviest work labels (the list below mixes both).
+    if (bb_env_on("BB_GPU_PROFILE_SPLIT")) {
+        double work = 0, presenter = 0, between = 0;
+        u64 work_segments = 0;
+        std::vector<std::pair<u64, Total>> work_labels;
+        for (const auto& [key, total] : totals) {
+            if (IsIdleKey(key)) {
+                (key == PresenterGapKey ? presenter : between) += total.ms;
+            } else {
+                work += total.ms;
+                work_segments += total.segments;
+                work_labels.emplace_back(key, total);
+            }
+        }
+        const double idle = presenter + between;
+        const double span = work + idle;
+        const double n = double(frames);
+        std::printf("  split: frame span %.2f ms = GPU work %.2f (%.1f%%) + gaps %.2f "
+                    "(%.1f%%: presenter %.2f, between submissions %.2f); %.1f work segments/frame\n",
+                    span / n, work / n, span > 0 ? 100.0 * work / span : 0.0, idle / n,
+                    span > 0 ? 100.0 * idle / span : 0.0, presenter / n, between / n,
+                    double(work_segments) / n);
+        std::ranges::sort(work_labels, [](const auto& a, const auto& b) {
+            return a.second.ms > b.second.ms;
+        });
+        for (size_t i = 0; i < std::min<size_t>(work_labels.size(), 10); ++i) {
+            const auto& [key, total] = work_labels[i];
+            std::printf("    work %6.3f ms/frame %5.1f/frame  %s\n", total.ms / n,
+                        double(total.segments) / n, described[key].c_str());
+        }
+    }
     // BB_GPU_PROFILE_TOP=n: the n heaviest labels (30).
     static const size_t top = [] {
         const char* env = bb_env("BB_GPU_PROFILE_TOP");

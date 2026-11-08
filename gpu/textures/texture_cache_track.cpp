@@ -13,6 +13,7 @@
 #include "common/assert.h"
 #include "memory/fault_sites.h"
 #include "memory/page_watch.h"
+#include "render/bindless.h"
 #include "render/scheduler.h"
 
 namespace VideoCore {
@@ -22,7 +23,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "image registered twice");
     image.flags |= ImageFlagBits::Registered;
-    ++registry_generation;
+    NoteImagesChanged(image);
     const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
     total_used_memory += bytes;
     BbStats::live_image_bytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -37,7 +38,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered), "image not registered");
     image.flags &= ~ImageFlagBits::Registered;
-    ++registry_generation;
+    NoteImagesChanged(image);
     lru_cache.Free(image.lru_id);
     const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
     total_used_memory -= bytes;
@@ -155,6 +156,13 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
         image.hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
                                  image.info.guest_size);
     }
+    // GPU-written: its bytes as they are now, before writes into them go unseen. The collector
+    // writes the GPU's data back only if they stayed so.
+    if (True(image.flags & ImageFlagBits::GpuModified) &&
+        False(image.flags & ImageFlagBits::MaybeCpuDirty)) {
+        image.maybe_dirty_hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
+                                             image.info.guest_size);
+    }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
 }
@@ -186,6 +194,17 @@ void TextureCache::DeleteImage(ImageId image_id) {
         Image& dead = slot_images[image_id];
         for (const auto& backing : dead.backing_images) {
             for (const ImageViewId view_id : backing.image_view_ids) {
+                // BB_V2_BINDLESS: the view's set-1 slot must not outlive the handle.
+                Vulkan::Bindless::ReleaseView(u64(view_id.index) + 1);
+                slot_image_views.erase(view_id);
+            }
+        }
+        if (dead.replacement) {
+            BbStats::tex_replace_bytes.fetch_sub(dead.replacement->bytes,
+                                                 std::memory_order_relaxed);
+            BbStats::tex_replace_images.fetch_sub(1, std::memory_order_relaxed);
+            for (const ImageViewId view_id : dead.replacement->view_ids) {
+                Vulkan::Bindless::ReleaseView(u64(view_id.index) + 1);
                 slot_image_views.erase(view_id);
             }
         }

@@ -1,0 +1,1071 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport translator v2, step 3: ALU semantics against hand-written ISA tables, SSA phi and
+// uniform/varying checks, and the fallback/memory node shapes. The corpus is checked by ir-check.
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "shader/v2/decode/isa.h"
+#include "shader/v2/ir/build.h"
+#include "shader/v2/ir/interp.h"
+
+namespace {
+
+using namespace GcnV2;
+using namespace GcnV2::Ir;
+using GcnInst = GcnV2::Inst;
+
+int failures = 0;
+
+void Expect(bool condition, std::string_view what) {
+    if (!condition) {
+        std::printf("FAIL: %s\n", std::string(what).c_str());
+        ++failures;
+    }
+}
+
+void ExpectEq(u64 got, u64 want, std::string_view what) {
+    if (got != want) {
+        std::printf("FAIL: %s: got 0x%llx, want 0x%llx\n", std::string(what).c_str(),
+                    (unsigned long long)got, (unsigned long long)want);
+        ++failures;
+    }
+}
+
+void ExpectF32(u64 got, f32 want, std::string_view what) {
+    f32 value;
+    const u32 bits = u32(got);
+    std::memcpy(&value, &bits, sizeof(value));
+    if (std::isnan(value) || std::isnan(want) ? !(std::isnan(value) && std::isnan(want))
+                                              : value != want) {
+        std::printf("FAIL: %s: got %.9g, want %.9g\n", std::string(what).c_str(), value, want);
+        ++failures;
+    }
+}
+
+GcnInst Make(std::string_view name, Encoding encoding, InstCategory category) {
+    GcnInst inst;
+    inst.name = name.data();
+    inst.encoding = encoding;
+    inst.length = 4;
+    inst.format.inst_category = category;
+    inst.format.inst_class = category == InstCategory::ScalarALU ? InstClass::ScalarArith
+                                                                 : InstClass::VectorFpArith32;
+    return inst;
+}
+
+void Src(GcnInst& inst, u32 index, OperandField field, u32 code, ScalarType type = ScalarType::Uint32) {
+    inst.src[index].field = field;
+    inst.src[index].code = code;
+    inst.src[index].type = type;
+    inst.src_count = std::max(inst.src_count, index + 1);
+}
+
+void Dst(GcnInst& inst, u32 index, OperandField field, u32 code, ScalarType type = ScalarType::Uint32) {
+    inst.dst[index].field = field;
+    inst.dst[index].code = code;
+    inst.dst[index].type = type;
+    inst.dst_count = std::max(inst.dst_count, index + 1);
+}
+
+GcnInst Scalar(std::string_view name, Encoding encoding = Encoding::SOP2) {
+    return Make(name, encoding, InstCategory::ScalarALU);
+}
+
+GcnInst Vector(std::string_view name, Encoding encoding = Encoding::VOP2) {
+    return Make(name, encoding, InstCategory::VectorALU);
+}
+
+GcnInst Compare(std::string_view name) {
+    GcnInst inst = Make(name, Encoding::VOPC, InstCategory::VectorALU);
+    inst.src[0].type = ScalarType::Float32;
+    inst.src[1].type = ScalarType::Float32;
+    inst.src_count = 2;
+    inst.dst[1].field = OperandField::VccLo;
+    inst.dst[1].code = u32(OperandField::VccLo);
+    inst.dst[1].type = ScalarType::Uint64;
+    inst.dst_count = 1;
+    return inst;
+}
+
+bool Build(const std::vector<GcnInst>& insts, Program& program) {
+    BuildError error;
+    if (!BuildFromInstructions(insts, program, &error)) {
+        std::printf("FAIL: build: %s at pc %u\n", error.message.c_str(), error.pc);
+        ++failures;
+        return false;
+    }
+    return true;
+}
+
+bool Run(const std::vector<GcnInst>& insts, MachineState& state, Program& program) {
+    if (!Build(insts, program)) {
+        return false;
+    }
+    if (program.blocks.empty()) {
+        std::printf("FAIL: no IR block\n");
+        ++failures;
+        return false;
+    }
+    Interpreter interp{program};
+    std::string error;
+    if (!interp.RunBlock(0, state, &error)) {
+        std::printf("FAIL: interpreter: %s\n", error.c_str());
+        ++failures;
+        return false;
+    }
+    return true;
+}
+
+void TestScalar() {
+    {
+        MachineState state;
+        state.sgpr[0] = 0xffffffffu;
+        state.sgpr[1] = 1;
+        GcnInst inst = Scalar("S_ADD_U32");
+        Src(inst, 0, OperandField::ScalarGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[2], 0, "S_ADD_U32 result");
+            Expect(state.scc, "S_ADD_U32 carry");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[0] = 0x7fffffffu;
+        state.sgpr[1] = 1;
+        GcnInst inst = Scalar("S_ADD_I32");
+        Src(inst, 0, OperandField::ScalarGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[2], 0x80000000u, "S_ADD_I32 result");
+            Expect(state.scc, "S_ADD_I32 signed overflow");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[0] = 0;
+        state.sgpr[1] = 1;
+        GcnInst inst = Scalar("S_SUB_U32");
+        Src(inst, 0, OperandField::ScalarGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[2], 0xffffffffu, "S_SUB_U32 result");
+            Expect(state.scc, "S_SUB_U32 borrow");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[0] = 0x80000001u;
+        state.sgpr[1] = 1;
+        GcnInst inst = Scalar("S_LSHL_B32");
+        Src(inst, 0, OperandField::ScalarGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[2], 2, "S_LSHL_B32 result");
+            Expect(state.scc, "S_LSHL_B32 SCC");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[0] = 0x12345678u;
+        state.sgpr[1] = 8 | (8u << 16); // offset 8, width 8
+        GcnInst inst = Scalar("S_BFE_U32");
+        Src(inst, 0, OperandField::ScalarGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[2], 0x56, "S_BFE_U32 result");
+            Expect(state.scc, "S_BFE_U32 SCC");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[0] = 0;
+        GcnInst inst = Scalar("S_MOVK_I32", Encoding::SOPK);
+        inst.control.sopk.simm = s16(0x8000);
+        Dst(inst, 0, OperandField::ScalarGPR, 0);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[0], 0xffff8000u, "S_MOVK_I32 sign extension");
+        }
+    }
+    {
+        MachineState state;
+        state.scc = true;
+        state.sgpr[0] = 11;
+        state.sgpr[1] = 22;
+        GcnInst inst = Scalar("S_CSELECT_B32");
+        Src(inst, 0, OperandField::ScalarGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[2], 11, "S_CSELECT_B32 SCC true");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[0] = 0xdeadbeefu;
+        GcnInst mov = Scalar("S_MOV_B32", Encoding::SOP1);
+        Src(mov, 0, OperandField::ScalarGPR, 0);
+        Dst(mov, 0, OperandField::ScalarGPR, 1);
+        GcnInst copy = Scalar("S_MOV_B32", Encoding::SOP1);
+        Src(copy, 0, OperandField::ScalarGPR, 1);
+        Dst(copy, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({mov, copy}, state, program)) {
+            ExpectEq(state.sgpr[2], 0xdeadbeefu, "S_MOV_B32 copy chain");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[5] = 10;
+        GcnInst inst = Scalar("S_CMPK_LT_U32", Encoding::SOPK);
+        inst.control.sopk.simm = 16;
+        Dst(inst, 0, OperandField::ScalarGPR, 5);
+        Program program;
+        if (Run({inst}, state, program)) {
+            Expect(state.scc, "S_CMPK_LT_U32 10 < 16");
+        }
+    }
+    {
+        MachineState state;
+        state.sgpr[5] = 20;
+        GcnInst inst = Scalar("S_CMPK_LT_U32", Encoding::SOPK);
+        inst.control.sopk.simm = 16;
+        Dst(inst, 0, OperandField::ScalarGPR, 5);
+        Program program;
+        if (Run({inst}, state, program)) {
+            Expect(!state.scc, "S_CMPK_LT_U32 20 < 16");
+        }
+    }
+}
+
+void TestVector() {
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_ADD_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(1.5f);
+        state.vgpr[1][0] = std::bit_cast<u32>(2.25f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], 3.75f, "V_ADD_F32");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_SUBREV_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(3.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(8.0f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], 5.0f, "V_SUBREV_F32");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_MUL_LEGACY_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(0.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(INFINITY);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], 0.0f, "V_MUL_LEGACY_F32 zero wins");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_MAC_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(2.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(3.0f);
+        state.vgpr[2][0] = std::bit_cast<u32>(10.0f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], 16.0f, "V_MAC_F32 reads old destination");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_FMA_F32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Src(inst, 2, OperandField::VectorGPR, 2, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 3, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(2.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(3.0f);
+        state.vgpr[2][0] = std::bit_cast<u32>(4.0f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[3][0], 10.0f, "V_FMA_F32");
+        }
+    }
+    {
+        // GCN's V_SIN takes revolutions (the old frontend multiplies by 2π before OpSin): a
+        // quarter turn is exactly 1, where the raw-radian reading would give sin(0.25) = 0.247.
+        MachineState state;
+        GcnInst inst = Vector("V_SIN_F32", Encoding::VOP1);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 1, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(0.25f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[1][0], 1.0f, "V_SIN_F32 takes revolutions");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_COS_F32", Encoding::VOP1);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 1, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(0.5f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[1][0], -1.0f, "V_COS_F32 takes revolutions");
+        }
+    }
+    {
+        // V_MADAK_F32 is V_FMA with a literal addend: the old frontend fuses it (FPFma).
+        // (1+2^-23)*(1-2^-23)-1 is -2^-46 fused and 0 when the product is rounded first.
+        MachineState state;
+        GcnInst inst = Vector("V_MADAK_F32", Encoding::VOP2);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Src(inst, 2, OperandField::LiteralConst, 0xbf800000u, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(1.0f + std::ldexp(1.0f, -23));
+        state.vgpr[1][0] = std::bit_cast<u32>(1.0f - std::ldexp(1.0f, -23));
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], -std::ldexp(1.0f, -46), "V_MADAK_F32 is fused");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_CNDMASK_B32");
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        state.vgpr[0][0] = 0x11;
+        state.vgpr[1][0] = 0x22;
+        state.vgpr[0][1] = 0x11;
+        state.vgpr[1][1] = 0x22;
+        state.vcc = 1;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0x22, "V_CNDMASK_B32 true lane");
+            ExpectEq(state.vgpr[2][1], 0x11, "V_CNDMASK_B32 false lane");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Compare("V_CMP_LT_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(NAN);
+        state.vgpr[1][0] = std::bit_cast<u32>(1.0f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vcc, 0, "V_CMP_LT_F32 NaN is false");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Compare("V_CMP_U_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(NAN);
+        state.vgpr[1][0] = std::bit_cast<u32>(1.0f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            Expect(state.vcc != 0, "V_CMP_U_F32 NaN is true");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Make("V_CMPX_EQ_I32", Encoding::VOPC, InstCategory::VectorALU);
+        inst.src[0].type = ScalarType::Sint32;
+        inst.src[1].type = ScalarType::Sint32;
+        inst.src_count = 2;
+        inst.dst[1].field = OperandField::VccLo;
+        inst.dst[1].code = u32(OperandField::VccLo);
+        inst.dst[1].type = ScalarType::Uint64;
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        state.vgpr[0][0] = 5;
+        state.vgpr[1][0] = 5;
+        state.exec = 0b1010;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vcc, 0b1010, "V_CMPX_EQ_I32 VCC mask");
+            ExpectEq(state.exec, 0b1010, "V_CMPX_EQ_I32 EXEC mask");
+        }
+    }
+}
+
+void TestLane() {
+    {
+        MachineState state;
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            state.vgpr[0][lane] = 0x100 + lane;
+        }
+        state.sgpr[1] = 3;
+        GcnInst inst = Vector("V_READLANE_B32");
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::ScalarGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[2], 0x103, "V_READLANE_B32");
+        }
+    }
+    {
+        MachineState state;
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            state.vgpr[0][lane] = lane;
+        }
+        state.exec = 1ull << 5;
+        GcnInst inst = Vector("V_READFIRSTLANE_B32", Encoding::VOP1);
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Dst(inst, 0, OperandField::ScalarGPR, 1);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[1], 5, "V_READFIRSTLANE_B32");
+        }
+    }
+    {
+        MachineState state;
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            state.vgpr[0][lane] = 7;
+        }
+        state.sgpr[0] = 9;
+        state.sgpr[1] = 2;
+        GcnInst inst = Vector("V_WRITELANE_B32");
+        Src(inst, 0, OperandField::ScalarGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 0);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[0][2], 9, "V_WRITELANE_B32 written lane");
+            ExpectEq(state.vgpr[0][3], 7, "V_WRITELANE_B32 untouched lane");
+        }
+    }
+    {
+        MachineState state;
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            state.vgpr[0][lane] = 0b1011;
+            state.vgpr[1][lane] = 5;
+        }
+        GcnInst inst = Vector("V_MBCNT_LO_U32_B32");
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][4], 8, "V_MBCNT_LO_U32_B32");
+            ExpectEq(state.vgpr[2][40], 8, "V_MBCNT_LO_U32_B32 upper half counts all bits");
+        }
+    }
+    {
+        MachineState state;
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            state.vgpr[0][lane] = 0b1011;
+            state.vgpr[1][lane] = 5;
+        }
+        GcnInst inst = Vector("V_MBCNT_HI_U32_B32");
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][4], 5, "V_MBCNT_HI_U32_B32 low half is addend");
+            ExpectEq(state.vgpr[2][36], 8, "V_MBCNT_HI_U32_B32");
+        }
+    }
+    {
+        MachineState state;
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            state.vgpr[0][lane] = 0;
+            state.vgpr[1][lane] = 0;
+        }
+        state.vcc = 0b1010;
+        GcnInst inst = Vector("V_ADDC_U32");
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0, "V_ADDC_U32 carry-in lane 0");
+            ExpectEq(state.vgpr[2][1], 1, "V_ADDC_U32 carry-in lane 1");
+            ExpectEq(state.vgpr[2][2], 0, "V_ADDC_U32 carry-in lane 2");
+            ExpectEq(state.vgpr[2][3], 1, "V_ADDC_U32 carry-in lane 3");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Compare("V_CMP_T_I32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Uint32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Uint32);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vcc, ~u64{0}, "V_CMP_T_I32 all lanes");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Compare("V_CMP_O_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        state.vgpr[0][0] = std::bit_cast<u32>(1.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(2.0f);
+        state.vgpr[0][1] = std::bit_cast<u32>(std::nanf(""));
+        state.vgpr[1][1] = std::bit_cast<u32>(2.0f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            Expect((state.vcc & 3) == 1, "V_CMP_O_F32 ordered vs NaN");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Compare("V_CMP_CLASS_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::ScalarGPR, 0, ScalarType::Uint32);
+        state.vgpr[0][0] = std::bit_cast<u32>(std::nanf(""));
+        state.sgpr[0] = 0x3; // quiet + signalling NaN
+        Program program;
+        if (Run({inst}, state, program)) {
+            Expect((state.vcc & 1) != 0, "V_CMP_CLASS_F32 mask intersection");
+        }
+    }
+}
+
+void TestIntegerAndConversions() {
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_BFE_U32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::ScalarGPR, 1);
+        Src(inst, 2, OperandField::ScalarGPR, 2);
+        Dst(inst, 0, OperandField::VectorGPR, 3);
+        state.vgpr[0][0] = 0x12345678;
+        state.sgpr[1] = 8;
+        state.sgpr[2] = 8;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[3][0], 0x56, "V_BFE_U32");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_MUL_HI_U32");
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        state.vgpr[0][0] = 0xffffffffu;
+        state.vgpr[1][0] = 0xffffffffu;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0xfffffffeu, "V_MUL_HI_U32");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_SAD_U32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Src(inst, 2, OperandField::VectorGPR, 2);
+        Dst(inst, 0, OperandField::VectorGPR, 3);
+        state.vgpr[0][0] = 10;
+        state.vgpr[1][0] = 3;
+        state.vgpr[2][0] = 1;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[3][0], 8, "V_SAD_U32");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_CVT_F32_U32", Encoding::VOP1);
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Dst(inst, 0, OperandField::VectorGPR, 1, ScalarType::Float32);
+        state.vgpr[0][0] = 3;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[1][0], 3.0f, "V_CVT_F32_U32");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_CVT_I32_F32", Encoding::VOP1);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 1);
+        state.vgpr[0][0] = std::bit_cast<u32>(-3.9f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[1][0], 0xfffffffdu, "V_CVT_I32_F32 truncation");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_CVT_PKRTZ_F16_F32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        state.vgpr[0][0] = std::bit_cast<u32>(1.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(2.0f);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0x40003c00u, "V_CVT_PKRTZ_F16_F32");
+        }
+    }
+    {
+        // An exact tie rounds to even (0), as the old frontend's RoundEven does; adding 0.5 and
+        // truncating produced 1.
+        MachineState state;
+        GcnInst inst = Vector("V_CVT_PK_U8_F32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Src(inst, 2, OperandField::VectorGPR, 2);
+        Dst(inst, 0, OperandField::VectorGPR, 3);
+        state.vgpr[0][0] = std::bit_cast<u32>(0.5f);
+        state.vgpr[1][0] = 0;
+        state.vgpr[2][0] = 0xabcdef00u;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[3][0], 0xabcdef00u, "V_CVT_PK_U8_F32 ties to even");
+        }
+    }
+    {
+        // GLSL packSnorm2x16 scales -1.0 by 32767, not by -32768.
+        MachineState state;
+        GcnInst inst = Vector("V_CVT_PKNORM_I16_F32", Encoding::VOP2);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        state.vgpr[0][0] = std::bit_cast<u32>(-1.0f);
+        state.vgpr[1][0] = 0;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0x00008001u, "V_CVT_PKNORM_I16_F32 -1.0");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_CVT_PK_I16_I32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        state.vgpr[0][0] = 0x00012345u;
+        state.vgpr[1][0] = 0xffff8000u;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0x80002345u, "V_CVT_PK_I16_I32 truncates");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_CVT_F32_F16", Encoding::VOP1);
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Dst(inst, 0, OperandField::VectorGPR, 1, ScalarType::Float32);
+        state.vgpr[0][0] = 0x3c00;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[1][0], 1.0f, "V_CVT_F32_F16");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_ADD_I32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        inst.dst[1].field = OperandField::VccLo;
+        inst.dst[1].code = u32(OperandField::VccLo);
+        inst.dst[1].type = ScalarType::Uint64;
+        inst.dst_count = 2;
+        state.vgpr[0][0] = 0xffffffffu;
+        state.vgpr[1][0] = 1;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0, "V_ADD_I32 result");
+            Expect(state.vcc != 0, "V_ADD_I32 carry");
+        }
+    }
+    {
+        MachineState state;
+        GcnInst inst = Vector("V_MUL_I32_I24");
+        Src(inst, 0, OperandField::VectorGPR, 0);
+        Src(inst, 1, OperandField::VectorGPR, 1);
+        Dst(inst, 0, OperandField::VectorGPR, 2);
+        state.vgpr[0][0] = 0xfffffffeu; // -2 in 24 bits
+        state.vgpr[1][0] = 3;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.vgpr[2][0], 0xfffffffau, "V_MUL_I32_I24");
+        }
+    }
+}
+
+void TestSccAndModifiers() {
+    {
+        MachineState state;
+        state.vcc = 0;
+        state.exec = 0b101;
+        state.sgpr[1] = 0b110;
+        GcnInst inst = Scalar("S_AND_SAVEEXEC_B64", Encoding::SOP1);
+        Src(inst, 0, OperandField::ScalarGPR, 1, ScalarType::Uint64);
+        Dst(inst, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[0] | (u64(state.sgpr[1]) << 32), 0b101, "SAVEEXEC old EXEC");
+            ExpectEq(state.exec, 0b100, "SAVEEXEC new EXEC");
+            Expect(state.scc, "SAVEEXEC SCC");
+        }
+    }
+    {
+        // S_ORN2_SAVEEXEC_B64 is EXEC = S0 | ~EXEC: the negated operand is the old EXEC, not
+        // S0. The old frontend's S_SAVEEXEC_B64 negates `exec` for NegateMode::Src1.
+        MachineState state;
+        state.exec = 0b1010;
+        state.sgpr[2] = 0b0011;
+        state.sgpr[3] = 0;
+        GcnInst inst = Scalar("S_ORN2_SAVEEXEC_B64", Encoding::SOP1);
+        Src(inst, 0, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+        Dst(inst, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectEq(state.sgpr[0] | (u64(state.sgpr[1]) << 32), 0b1010,
+                     "ORN2_SAVEEXEC old EXEC");
+            ExpectEq(state.exec, ~u64{0b1010} | 0b0011, "ORN2_SAVEEXEC new EXEC = S0 | ~EXEC");
+            Expect(state.scc, "ORN2_SAVEEXEC SCC");
+        }
+    }
+    {
+        MachineState state;
+        state.vgpr[0][0] = std::bit_cast<u32>(-2.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(3.0f);
+        GcnInst inst = Vector("V_MUL_F32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        inst.src[0].input_modifier.abs = true;
+        inst.dst[0].output_modifier.multiplier = 0.5f;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], 3.0f, "VOP3 abs + omod");
+        }
+    }
+    {
+        MachineState state;
+        state.vgpr[0][0] = std::bit_cast<u32>(10.0f);
+        state.vgpr[1][0] = std::bit_cast<u32>(10.0f);
+        GcnInst inst = Vector("V_ADD_F32", Encoding::VOP3);
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        inst.dst[0].output_modifier.clamp = true;
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], 1.0f, "VOP3 clamp");
+        }
+    }
+    {
+        MachineState state;
+        state.vgpr[0][0] = std::bit_cast<u32>(1.5f);
+        GcnInst inst = Vector("V_ADD_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::LiteralConst, std::bit_cast<u32>(2.0f), ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[1][0], 3.5f, "V_ADD_F32 literal");
+        }
+    }
+    {
+        MachineState state;
+        state.vgpr[0][0] = std::bit_cast<u32>(NAN);
+        state.vgpr[1][0] = std::bit_cast<u32>(5.0f);
+        GcnInst inst = Vector("V_MIN_LEGACY_F32");
+        Src(inst, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(inst, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(inst, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        Program program;
+        if (Run({inst}, state, program)) {
+            ExpectF32(state.vgpr[2][0], 5.0f, "V_MIN_LEGACY_F32 NaN");
+        }
+    }
+}
+
+void TestPartialExecWrite() {
+    // GCN masks a vector instruction's writeback by EXEC. After s_and_saveexec leaves only the
+    // lanes of the saved mask, v0 must keep its old value in every other lane. The structured
+    // branch around such a scope is uniform (EXEC is wave-wide), so the masked write itself has
+    // to carry the per-lane select.
+    MachineState state;
+    // Distinct per-lane values catch a lane taking another lane's result, not only a value
+    // that stayed behind.
+    for (u32 lane = 0; lane < WaveLanes; ++lane) {
+        state.vgpr[0][lane] = std::bit_cast<u32>(f32(lane));
+    }
+    state.exec = ~u64{0};
+    state.sgpr[4] = 0xffffffffu;
+    state.sgpr[5] = 0;
+
+    GcnInst save = Scalar("S_AND_SAVEEXEC_B64", Encoding::SOP1);
+    Src(save, 0, OperandField::ScalarGPR, 4, ScalarType::Uint64);
+    Dst(save, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+
+    GcnInst add = Vector("V_ADD_F32");
+    Src(add, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+    Src(add, 1, OperandField::LiteralConst, std::bit_cast<u32>(1.0f), ScalarType::Float32);
+    Dst(add, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+
+    GcnInst restore = Scalar("S_OR_B64");
+    Src(restore, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+    Src(restore, 1, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+    Dst(restore, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+
+    Program program;
+    if (Run({save, add, restore}, state, program)) {
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            ExpectF32(state.vgpr[0][lane], lane < 32 ? f32(lane) + 1.0f : f32(lane),
+                      "partial EXEC: active lanes get the new value, the rest keep the old");
+        }
+        ExpectEq(state.exec, ~u64{0}, "partial EXEC: restore");
+    }
+}
+
+void TestSsa() {
+    {
+        std::vector<GcnInst> insts;
+        GcnInst cond = Make("S_CBRANCH_SCC1", Encoding::SOPP, InstCategory::FlowControl);
+        cond.control.sopp.simm = 2; // target pc 12
+        insts.push_back(cond);
+
+        GcnInst left = Scalar("S_MOV_B32", Encoding::SOP1);
+        Src(left, 0, OperandField::LiteralConst, 1);
+        Dst(left, 0, OperandField::ScalarGPR, 0);
+        insts.push_back(left);
+
+        GcnInst jump = Make("S_BRANCH", Encoding::SOPP, InstCategory::FlowControl);
+        jump.control.sopp.simm = 1; // pc 8 -> 16
+        insts.push_back(jump);
+
+        GcnInst right = Scalar("S_MOV_B32", Encoding::SOP1);
+        Src(right, 0, OperandField::LiteralConst, 2);
+        Dst(right, 0, OperandField::ScalarGPR, 0);
+        insts.push_back(right);
+
+        GcnInst merge = Scalar("S_MOV_B32", Encoding::SOP1);
+        Src(merge, 0, OperandField::LiteralConst, 3);
+        Dst(merge, 0, OperandField::ScalarGPR, 1);
+        insts.push_back(merge);
+
+        Program program;
+        if (Build(insts, program)) {
+            ExpectEq(program.blocks.size(), 4, "diamond IR blocks");
+            const u32 merge_block = program.block_of_cfg[3];
+            Expect(merge_block != NoBlock, "diamond merge block exists");
+            if (merge_block != NoBlock) {
+                bool found = false;
+                for (const Phi& phi : program.blocks[merge_block].phis) {
+                    if (VariableOf(phi.var).kind == VarKind::Sgpr &&
+                        VariableOf(phi.var).index == 0) {
+                        found = true;
+                        ExpectEq(phi.incoming.size(), 4, "phi incoming slots");
+                        Expect(phi.incoming[1] != NoValue && phi.incoming[2] != NoValue,
+                               "phi has both predecessors");
+                        Expect(phi.incoming[1] != phi.incoming[2], "phi inputs differ");
+                    }
+                }
+                Expect(found, "phi for s0 at merge");
+            }
+        }
+    }
+    {
+        // A buffer load defines vdata (src[1], not dst[0]); defs.cpp and EmitOpaque must agree,
+        // otherwise the merge has no phi for the loaded VGPR.
+        std::vector<GcnInst> insts;
+        GcnInst cond = Make("S_CBRANCH_SCC1", Encoding::SOPP, InstCategory::FlowControl);
+        cond.control.sopp.simm = 2; // target pc 12
+        insts.push_back(cond);
+
+        const auto buffer_load = [] {
+            GcnInst load = Make("BUFFER_LOAD_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+            load.control.mubuf.count = 1;
+            Src(load, 0, OperandField::VectorGPR, 0);
+            Src(load, 1, OperandField::VectorGPR, 5);
+            Src(load, 2, OperandField::ScalarGPR, 0);
+            Dst(load, 0, OperandField::VectorGPR, 4);
+            return load;
+        };
+        insts.push_back(buffer_load());
+        GcnInst jump = Make("S_BRANCH", Encoding::SOPP, InstCategory::FlowControl);
+        jump.control.sopp.simm = 1; // pc 8 -> 16
+        insts.push_back(jump);
+        insts.push_back(buffer_load());
+        GcnInst use = Vector("V_ADD_F32");
+        Src(use, 0, OperandField::VectorGPR, 5, ScalarType::Float32);
+        Src(use, 1, OperandField::VectorGPR, 5, ScalarType::Float32);
+        Dst(use, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        insts.push_back(use);
+
+        Program program;
+        if (Build(insts, program)) {
+            const u32 merge_block = program.block_of_cfg[3];
+            bool found = false;
+            if (merge_block != NoBlock) {
+                for (const Phi& phi : program.blocks[merge_block].phis) {
+                    if (VariableOf(phi.var).kind == VarKind::Vgpr &&
+                        VariableOf(phi.var).index == 5) {
+                        found = true;
+                        Expect(phi.incoming[1] != NoValue && phi.incoming[2] != NoValue,
+                               "buffer-load phi has both predecessors");
+                    }
+                }
+            }
+            Expect(found, "phi for buffer-load vdata");
+        }
+    }
+    {
+        GcnInst scalar = Scalar("S_ADD_U32");
+        Src(scalar, 0, OperandField::ScalarGPR, 0);
+        Src(scalar, 1, OperandField::ScalarGPR, 1);
+        Dst(scalar, 0, OperandField::ScalarGPR, 2);
+        GcnInst vector = Vector("V_ADD_F32");
+        Src(vector, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(vector, 1, OperandField::VectorGPR, 1, ScalarType::Float32);
+        Dst(vector, 0, OperandField::VectorGPR, 2, ScalarType::Float32);
+        Program program;
+        if (Build({scalar, vector}, program)) {
+            bool saw_sgpr = false;
+            bool saw_vgpr = false;
+            for (const ValueInfo& value : program.values) {
+                if (value.var == NoVar) {
+                    continue;
+                }
+                const VarRef var = VariableOf(value.var);
+                if (var.kind == VarKind::Sgpr && var.index == 2) {
+                    saw_sgpr = true;
+                    Expect(value.uniform, "SGPR value is uniform");
+                }
+                if (var.kind == VarKind::Vgpr && var.index == 2) {
+                    saw_vgpr = true;
+                    Expect(!value.uniform, "VGPR value is varying");
+                }
+            }
+            Expect(saw_sgpr && saw_vgpr, "both destination classes present");
+        }
+    }
+    {
+        GcnInst unsupported = Vector("V_PK_ADD_F16", Encoding::VOP3P);
+        Src(unsupported, 0, OperandField::VectorGPR, 0);
+        Src(unsupported, 1, OperandField::VectorGPR, 1);
+        Dst(unsupported, 0, OperandField::VectorGPR, 2);
+        Program program;
+        if (Build({unsupported}, program)) {
+            ExpectEq(program.alu_unsupported, 1, "unsupported ALU counted");
+            Expect(!program.unsupported.empty(), "unsupported name recorded");
+        }
+    }
+    {
+        GcnInst load = Make("BUFFER_LOAD_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+        Src(load, 0, OperandField::VectorGPR, 0);
+        Src(load, 1, OperandField::VectorGPR, 1);
+        Src(load, 2, OperandField::ScalarGPR, 0);
+        Dst(load, 0, OperandField::VectorGPR, 4);
+        Program program;
+        if (Build({load}, program)) {
+            ExpectEq(program.memory_nodes, 1, "memory node counted");
+            bool found = false;
+            for (const GcnV2::Ir::Inst& inst : program.blocks[0].insts) {
+                if (inst.op == Op::BufferLoad) {
+                    found = true;
+                    ExpectEq(program.mem[inst.imm].kind == MemKind::BufferLoad, 1,
+                             "buffer load payload is typed");
+                }
+            }
+            Expect(found, "memory instruction is a typed buffer load");
+        }
+    }
+    {
+        // SMRD with SQ_SRC_LITERAL: offset=0xFF means src[1] is the dword offset, not SGPR 255.
+        // Before the fix this indexed the SSA stacks out of bounds and ir-check crashed.
+        GcnInst load = Make("S_LOAD_DWORDX8", Encoding::SMRD, InstCategory::ScalarMemory);
+        load.control.smrd.offset = 0xFF;
+        load.control.smrd.imm = false;
+        load.control.smrd.count = 8;
+        Src(load, 0, OperandField::ScalarGPR, 6);
+        Src(load, 1, OperandField::LiteralConst, 264);
+        Dst(load, 0, OperandField::ScalarGPR, 48);
+        Program program;
+        if (Build({load}, program)) {
+            ExpectEq(program.memory_nodes, 1, "SMRD literal offset: one memory instruction");
+            u32 words = 0;
+            for (const GcnV2::Ir::Inst& inst : program.blocks[0].insts) {
+                if (inst.op == Op::ScalarLoad) {
+                    ++words;
+                    const MemInfo& mem = program.mem[inst.imm];
+                    ExpectEq(mem.offset, 264 * 4, "SMRD literal offset: dword offset in bytes");
+                    ExpectEq(mem.word, words - 1, "SMRD literal offset: result word index");
+                }
+            }
+            ExpectEq(words, 8, "SMRD literal offset: eight typed words");
+        }
+    }
+    {
+        // An operand register outside the GCN file is malformed input, not a reason to read
+        // past the per-variable SSA stacks.
+        GcnInst bad = Vector("V_MOV_B32", Encoding::VOP1);
+        Src(bad, 0, OperandField::ScalarGPR, 120);
+        Dst(bad, 0, OperandField::ScalarGPR, 121);
+        Program program;
+        if (Build({bad}, program)) {
+            ExpectEq(program.alu_translated, 1, "out-of-range operand still builds");
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    TestScalar();
+    TestVector();
+    TestLane();
+    TestIntegerAndConversions();
+    TestSccAndModifiers();
+    TestPartialExecWrite();
+    TestSsa();
+    if (failures == 0) {
+        std::printf("PASS: gcn IR ALU semantics, SSA, uniform/varying and opaque nodes\n");
+        return 0;
+    }
+    std::printf("FAIL: %d checks\n", failures);
+    return 1;
+}

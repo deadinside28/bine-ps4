@@ -8,24 +8,221 @@
 #include "render/raster_internal.h"
 #include "shim/bb_env.h"
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <vector>
+
 namespace Vulkan {
 
 namespace {
 
-/// The shader's own buffers: the page table the info collection pass appends to every shader
-/// with guest buffers (BB_LAYER_MEMORY) does not count.
-size_t ShaderBufferCount(const Shader::Info& info) {
-    size_t count = info.buffers.size();
-    if (count != 0 && !info.uses_dma &&
-        info.buffers.back().buffer_type == Shader::BufferType::BdaPagetable) {
-        --count;
+/// The two buffers the shader copies or clears, and whether a flattened user-data buffer is
+/// among them. The flat buffer holds only constants; the sharp values the detectors use are
+/// already read from it, so it does not take part in the copy or clear.
+struct DataBuffers {
+    u32 first = 0;
+    u32 second = 0;
+    bool flatbuf = false;
+};
+
+/// The shader's own data buffers, ignoring the metadata the translator appends: the page table
+/// of the paged/DMA bindings and the flattened user-data buffer.
+std::optional<DataBuffers> FindDataBuffers(const Shader::Info& info) {
+    DataBuffers out{};
+    u32 count = 0;
+    for (u32 i = 0; i < info.buffers.size(); ++i) {
+        switch (info.buffers[i].buffer_type) {
+        case Shader::BufferType::Guest:
+            if (count == 2) {
+                return std::nullopt;
+            }
+            (count == 0 ? out.first : out.second) = i;
+            ++count;
+            break;
+        case Shader::BufferType::Flatbuf:
+            out.flatbuf = true;
+            break;
+        case Shader::BufferType::BdaPagetable:
+            if (info.uses_dma) {
+                return std::nullopt; // the shader reaches memory through it: not a plain copy
+            }
+            break;
+        default:
+            return std::nullopt; // GDS, shared memory, clip planes, faults: not a copy or clear
+        }
     }
-    return count;
+    if (count != 2 || !info.images.empty()) {
+        return std::nullopt;
+    }
+    return out;
 }
 
 /// 64 threads, two own buffers, no images: the copy and clear shaders' shape.
-bool IsTwoBufferShader(const Gcn::ComputeProgram& cs, const Shader::Info& info) {
-    return cs.num_thread_x.full == 64 && ShaderBufferCount(info) == 2 && info.images.empty();
+std::optional<DataBuffers> IsTwoBufferShader(const Gcn::ComputeProgram& cs,
+                                             const Shader::Info& info) {
+    if (cs.num_thread_x.full != 64) {
+        return std::nullopt;
+    }
+    return FindDataBuffers(info);
+}
+
+bool FlatbufHleEnabled() {
+    static const bool on = !bb_env_off("BB_HLE_FLATBUF");
+    return on;
+}
+
+u32 FlatbufVerifyLimit() {
+    static const u32 limit = static_cast<u32>(bb_env_int("BB_HLE_FLATBUF_VERIFY", 0));
+    return limit;
+}
+
+/// A flatbuf-shaped copy/clear the switch left to the real shader: counted for BB_HLE_STATS.
+/// `count`: the copy detector runs first for every dispatch, so only it counts a shape.
+bool TakeFlatbufCandidate(const DataBuffers& buffers, u32& reason, bool count = false) {
+    if (!buffers.flatbuf || FlatbufHleEnabled()) {
+        return true;
+    }
+    reason = 6;
+    if (count) {
+        BbStats::hle_flatbuf_blocked.fetch_add(1, std::memory_order_relaxed);
+    }
+    return false;
+}
+
+/// Guest bytes of level 0 of an image in its linear layout, downloaded for the verify mode.
+std::vector<u8> DownloadImageBytes(Rasterizer& rasterizer, VideoCore::Image& image) {
+    auto& runtime = rasterizer.GetRuntime();
+    const VideoCore::ImageInfo& info = image.info;
+    if (info.num_samples != 1 || info.pitch == 0 || info.size.width == 0 || info.props.is_block) {
+        return {};
+    }
+    const u32 bytes_per_pixel = info.num_bits / 8;
+    if (bytes_per_pixel == 0 || u64(info.pitch) < u64(info.size.width)) {
+        return {};
+    }
+    // `pitch` is in texels: the buffer's row length is that value and its bytes grow by the
+    // pixel size, as VkBufferImageCopy means them.
+    const u64 bytes =
+        u64(info.pitch) * bytes_per_pixel * info.size.height * info.size.depth * info.resources.layers;
+    if (bytes == 0 || bytes > info.guest_size) {
+        return {};
+    }
+    auto staging =
+        runtime.GetStagingPool().Request(bytes, VideoCore::MemoryType::HostCached, 16, true);
+    if (staging.mapped == nullptr) {
+        runtime.GetStagingPool().FreeDeferred(staging);
+        return {};
+    }
+    const vk::BufferImageCopy copy{
+        .bufferOffset = staging.offset,
+        .bufferRowLength = info.pitch,
+        .bufferImageHeight = info.size.height,
+        .imageSubresource{
+            .aspectMask = info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
+                                              : vk::ImageAspectFlagBits::eColor,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = info.resources.layers,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {info.size.width, info.size.height, info.size.depth},
+    };
+    runtime.DownloadImage(&image, staging.buffer, {&copy, 1});
+    runtime.GetScheduler().Finish();
+    staging.Invalidate();
+    std::vector<u8> out(bytes);
+    std::memcpy(out.data(), staging.mapped, bytes);
+    runtime.GetStagingPool().FreeDeferred(staging);
+    return out;
+}
+
+/// Compares the bytes of the pixels of two same-shaped images (row padding excluded).
+bool SamePixelBytes(const VideoCore::ImageInfo& a, std::span<const u8> a_bytes,
+                    const VideoCore::ImageInfo& b, std::span<const u8> b_bytes, u64& mismatch) {
+    const u32 bytes_per_pixel = a.num_bits / 8;
+    const u64 row_bytes = u64(a.size.width) * bytes_per_pixel;
+    if (a.pitch != b.pitch || a.size.height != b.size.height || a.size.depth != b.size.depth ||
+        a.resources.layers != b.resources.layers || row_bytes > u64(a.pitch) * bytes_per_pixel) {
+        return false;
+    }
+    const u64 row_stride = u64(a.pitch) * bytes_per_pixel;
+    const u64 rows = u64(a.size.height) * a.size.depth * a.resources.layers;
+    for (u64 row = 0; row < rows; ++row) {
+        const u64 offset = row * row_stride;
+        if (offset + row_bytes > a_bytes.size() || offset + row_bytes > b_bytes.size()) {
+            return false;
+        }
+        if (std::memcmp(a_bytes.data() + offset, b_bytes.data() + offset, row_bytes) != 0) {
+            mismatch = offset;
+            for (u64 i = 0; i < row_bytes; ++i) {
+                if (a_bytes[offset + i] != b_bytes[offset + i]) {
+                    mismatch = offset + i;
+                    break;
+                }
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+/// R11G11B10's unsigned-float encoding, as the clear shader's SPIR-V does it.
+u32 EncodeUfloat5(float value, u32 mantissa_bits) {
+    const u32 raw = std::bit_cast<u32>(value);
+    const int exponent = int((raw >> 23) & 0xFF) < 128 ? int((raw >> 23) & 0xFF)
+                                                      : int((raw >> 23) & 0xFF) - 256;
+    const u32 sign = raw >> 31;
+    const bool is_zero = raw == 0 || sign != 0;
+    const bool is_nan = std::isnan(value);
+    const bool is_inf = std::isinf(value);
+    const bool is_denorm = exponent <= -15;
+    const u32 denorm_mantissa =
+        static_cast<u32>(std::nearbyint(value * float(1 << (mantissa_bits + 14))));
+    const bool denorm_overflow = (denorm_mantissa >> mantissa_bits) != 0;
+    const u32 denorm = denorm_overflow ? (1u << mantissa_bits) : denorm_mantissa;
+    const u32 norm_mantissa =
+        static_cast<u32>(std::nearbyint(std::ldexp(value, int(mantissa_bits) - exponent)));
+    const bool norm_overflow = norm_mantissa >= (2u << mantissa_bits);
+    const u32 norm_final_mantissa =
+        (norm_overflow ? norm_mantissa >> 1 : norm_mantissa) & ((1u << mantissa_bits) - 1);
+    const u32 norm_final_exponent =
+        static_cast<u32>((norm_overflow ? exponent + 1 : exponent) + 15) & 0x1F;
+    const u32 norm = norm_final_mantissa | (norm_final_exponent << mantissa_bits);
+    if (is_zero) {
+        return 0;
+    }
+    if (is_nan) {
+        return (31u << mantissa_bits) | 1u;
+    }
+    if (is_inf) {
+        return 31u << mantissa_bits;
+    }
+    return is_denorm ? denorm : norm;
+}
+
+std::optional<u32> ExpectedClearWord(vk::Format format, const float* color) {
+    const auto unorm = [](float v) {
+        return static_cast<u32>(std::clamp(std::nearbyint(v * 255.0f), 0.0f, 255.0f));
+    };
+    switch (format) {
+    case vk::Format::eB10G11R11UfloatPack32:
+        return EncodeUfloat5(color[0], 6) | (EncodeUfloat5(color[1], 6) << 11) |
+               (EncodeUfloat5(color[2], 5) << 22);
+    case vk::Format::eR32Sfloat:
+        return std::bit_cast<u32>(color[0]);
+    case vk::Format::eR8G8B8A8Unorm:
+        return unorm(color[0]) | (unorm(color[1]) << 8) | (unorm(color[2]) << 16) |
+               (unorm(color[3]) << 24);
+    case vk::Format::eB8G8R8A8Unorm:
+        return unorm(color[2]) | (unorm(color[1]) << 8) | (unorm(color[0]) << 16) |
+               (unorm(color[3]) << 24);
+    default:
+        return std::nullopt;
+    }
 }
 
 } // namespace
@@ -86,11 +283,16 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
     // between the memory of two images of the same layout.
     const auto& cs = CsRegs();
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-    if (!IsTwoBufferShader(cs, info)) {
+    const auto data = IsTwoBufferShader(cs, info);
+    if (!data) {
         return false;
     }
-    const auto& desc0 = info.buffers[0];
-    const auto& desc1 = info.buffers[1];
+    u32 flatbuf_reason = 0;
+    if (!TakeFlatbufCandidate(*data, flatbuf_reason, true)) {
+        return reject(int(flatbuf_reason), 0, 0, 0);
+    }
+    const auto& desc0 = info.buffers[data->first];
+    const auto& desc1 = info.buffers[data->second];
     if (!desc0.is_formatted || !desc1.is_formatted || desc0.is_written == desc1.is_written) {
         return false;
     }
@@ -173,8 +375,50 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
     // Reduced presets: the proxies are copied, not the native images (a resolve each).
     const auto src_id = desc0.is_written ? image1_id : image0_id;
     const auto dst_id = desc0.is_written ? image0_id : image1_id;
-    if (!scene_targets->CopyProxy(src_id, dst_id)) {
+    // BB_HLE_FLATBUF_VERIFY=N (diagnostics): the source and destination bytes of the first N
+    // flatbuf copies, after each image is downloaded, must be equal (the shader is dst[i] =
+    // src[i]; the flat buffer only carries constants).
+    std::vector<u8> verify_source;
+    if (data->flatbuf && FlatbufVerifyLimit() != 0) {
+        static std::atomic<u32> checked{0};
+        if (checked.fetch_add(1, std::memory_order_relaxed) < FlatbufVerifyLimit()) {
+            verify_source = DownloadImageBytes(*this, src);
+        }
+    }
+    const bool direct_copy = !scene_targets->CopyProxy(src_id, dst_id);
+    if (direct_copy) {
         runtime.CopyColorAndDepth(&src, &dst);
+    } else if (!verify_source.empty()) {
+        LOG_WARNING(Render_Vulkan, "HLE flatbuf verify: copy via a reduced-preset proxy, skipped");
+    }
+    if (direct_copy && !verify_source.empty()) {
+        if (src.info.pixel_format != dst.info.pixel_format ||
+            src.info.props.is_depth != dst.info.props.is_depth) {
+            LOG_WARNING(Render_Vulkan,
+                        "HLE flatbuf verify: copy {:#x} -> {:#x} changes format or depth/colour, "
+                        "not byte-compared",
+                        (unsigned long long)src.info.guest_address,
+                        (unsigned long long)dst.info.guest_address);
+        } else {
+            const auto destination = DownloadImageBytes(*this, dst);
+            u64 mismatch = 0;
+            if (destination.empty() ||
+                !SamePixelBytes(src.info, verify_source, dst.info, destination, mismatch)) {
+                LOG_WARNING(Render_Vulkan,
+                            "HLE flatbuf verify: copy {:#x} -> {:#x} differs at byte {} of {} "
+                            "(source {} bytes, destination {} bytes)",
+                            (unsigned long long)src.info.guest_address,
+                            (unsigned long long)dst.info.guest_address,
+                            (unsigned long long)mismatch, (unsigned long long)image_size,
+                            verify_source.size(), destination.size());
+            } else {
+                LOG_WARNING(Render_Vulkan,
+                            "HLE flatbuf verify: copy {:#x} -> {:#x}, {} bytes equal",
+                            (unsigned long long)src.info.guest_address,
+                            (unsigned long long)dst.info.guest_address,
+                            (unsigned long long)image_size);
+            }
+        }
     }
     // Before: the shader ran (5 times a frame over the light shafts), writing 2.3 MiB into the
     // game's memory each time (in place: those blocks are dynamic), the target then uploaded
@@ -187,6 +431,10 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
         const vk::BufferCopy copy{src_offset, dst_offset, tail};
         runtime.CopyBuffer(src_buffer, dst_buffer, {&copy, 1});
         texture_cache.InvalidateMemoryFromGPU(dst_tail, tail);
+    }
+    if (data->flatbuf) {
+        BbStats::hle_flatbuf_copy.fetch_add(1, std::memory_order_relaxed);
+        BbStats::hle_flatbuf_bytes.fetch_add(image_size, std::memory_order_relaxed);
     }
     return true;
 }
@@ -215,11 +463,16 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     // elements per workgroup: a clear of that image to the vec4.
     const auto& cs = CsRegs();
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-    if (!IsTwoBufferShader(cs, info)) {
+    const auto data = IsTwoBufferShader(cs, info);
+    if (!data) {
         return RejectClear(++reason, cs.dim_x);
     }
-    const auto& value_desc = info.buffers[0];
-    const auto& target_desc = info.buffers[1];
+    u32 flatbuf_reason = 0;
+    if (!TakeFlatbufCandidate(*data, flatbuf_reason)) {
+        return RejectClear(int(flatbuf_reason), cs.dim_x);
+    }
+    const auto& value_desc = info.buffers[data->first];
+    const auto& target_desc = info.buffers[data->second];
     if (value_desc.is_formatted || !target_desc.is_formatted || value_desc.is_written ||
         !target_desc.is_written) {
         return RejectClear(++reason, cs.dim_x);
@@ -278,6 +531,67 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         FrameCapture::Note(note);
     }
     runtime.ClearImage(&image, range, clear);
+    if (data->flatbuf && FlatbufVerifyLimit() != 0) {
+        static std::atomic<u32> checked{0};
+        if (checked.fetch_add(1, std::memory_order_relaxed) < FlatbufVerifyLimit()) {
+            const auto bytes = DownloadImageBytes(*this, image);
+            const u32 bytes_per_pixel = image.info.num_bits / 8;
+            const auto expected = ExpectedClearWord(image.info.pixel_format, color);
+            const u32 first_layer = one_layer ? layer : 0;
+            const u32 layers = one_layer ? 1 : image.info.resources.layers;
+            u64 bad = ~0ull, pixels = 0;
+            u32 first_word = 0;
+            if (!bytes.empty() && bytes_per_pixel == 4) {
+                for (u32 l = 0; l < layers; ++l) {
+                    const u64 layer = u64(first_layer + l) * image.info.size.depth;
+                    for (u32 z = 0; z < image.info.size.depth; ++z) {
+                        const u64 slice = layer + z;
+                        for (u32 y = 0; y < image.info.size.height; ++y) {
+                            const u64 row =
+                                (slice * image.info.size.height + y) * u64(image.info.pitch) * 4;
+                            for (u32 x = 0; x < image.info.size.width; ++x) {
+                                const u64 at = row + u64(x) * 4;
+                                if (at + 4 > bytes.size()) {
+                                    bad = at;
+                                    break;
+                                }
+                                u32 word;
+                                std::memcpy(&word, bytes.data() + at, 4);
+                                if (pixels++ == 0) {
+                                    first_word = word;
+                                }
+                                if (word != (expected ? *expected : first_word)) {
+                                    bad = at;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (bytes.empty() || bytes_per_pixel != 4) {
+                LOG_WARNING(Render_Vulkan,
+                            "HLE flatbuf verify: clear {:#x} ({} bits), not byte-checkable",
+                            (unsigned long long)image.info.guest_address, image.info.num_bits);
+            } else if (bad != ~0ull) {
+                LOG_WARNING(Render_Vulkan,
+                            "HLE flatbuf verify: clear {:#x} differs at byte {} of {} ({})",
+                            (unsigned long long)image.info.guest_address,
+                            (unsigned long long)bad, (unsigned long long)bytes.size(),
+                            expected ? "expected value" : "non-uniform fill");
+            } else {
+                LOG_WARNING(Render_Vulkan,
+                            "HLE flatbuf verify: clear {:#x}, {} pixels equal ({})",
+                            (unsigned long long)image.info.guest_address,
+                            (unsigned long long)pixels,
+                            expected ? "expected value" : "uniform fill");
+            }
+        }
+    }
+    if (data->flatbuf) {
+        BbStats::hle_flatbuf_clear.fetch_add(1, std::memory_order_relaxed);
+        BbStats::hle_flatbuf_bytes.fetch_add(target.GetSize(), std::memory_order_relaxed);
+    }
     return true;
 }
 

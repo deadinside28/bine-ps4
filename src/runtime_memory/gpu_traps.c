@@ -3,6 +3,16 @@
 /* runtime_memory.c part: GPU hooks, CPU write notes and write traps, writes and reads through the backing view, region queries for the GPU, the report.
  * #included by runtime_memory.c in order (one translation unit: it shares that file's
  * statics); not compiled on its own. */
+/* bbport BB_CHUNK_COHERENCE: the GPU side's per-64-KiB-chunk change counters (gpu/memory/chunk_epoch.h),
+ * bumped wherever CPU-side data may have changed under a binding memo: every libc/file/host write
+ * (before any watch bit is looked at), and each lift of a write trap (a store may follow it with
+ * no fault). NULL until the GPU side installs it. */
+static GpuRange hook_chunk_bump;
+void runtime_memory_set_chunk_bump_hook(GpuRange hook) { __atomic_store_n(&hook_chunk_bump,hook,__ATOMIC_RELEASE); }
+static void chunk_bump(uintptr_t address, uint64_t size) {
+    GpuRange hook=__atomic_load_n(&hook_chunk_bump,__ATOMIC_ACQUIRE);
+    if (hook && size) hook(address,size);
+}
 void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
     const char *toggles=bb_env("BB_TOGGLE_FILE");
     static pthread_t watcher;
@@ -19,6 +29,7 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
  * nothing to catch there. */
 void runtime_memory_set_note_write_hook(GpuRange note) { hook_note_write=note; }
 void runtime_memory_note_write(uintptr_t address, uint64_t size) {
+    chunk_bump(address,size);
     if (!hook_invalidate || !size) return;
     uintptr_t starts[8], ends[8];
     int n=0;
@@ -55,6 +66,7 @@ void runtime_memory_set_cpu_write_hook(GpuRange hook) {
 }
 void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch) {
     if (!write_watch || !size || address>=WATCH_LIMIT) return;
+    if (!watch) chunk_bump(address,size); /* before the bits go: a store may follow with no report */
     uint64_t first=address>>12, last=(address+size-1)>>12;
     if (last>=(WATCH_LIMIT>>12)) last=(WATCH_LIMIT>>12)-1;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
@@ -65,6 +77,7 @@ void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch)
     }
 }
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
+    chunk_bump(address,size); /* after the store, unconditionally: guest_memset/memcpy/memmove, file reads */
     if (!write_watch || !size || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
     const uint64_t first=address>>12, last=(address+size-1)>>12;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
@@ -100,12 +113,14 @@ static void trap_apply(uintptr_t a, uintptr_t b, int level) {
     }
 }
 /* No traps in [start, end) any more: a mapping replaced or gone (runtime lock held). */
-static void trap_forget(uintptr_t start, uintptr_t end) {
+static void trap_forget(uintptr_t start, uintptr_t end, int had_mapping) {
     if (!trap_reasons || start>=TRAP_LIMIT) return;
     if (end>TRAP_LIMIT) end=TRAP_LIMIT;
     pthread_mutex_lock(&trap_mutex);
-    memset(trap_reasons+(start>>12),0,((end+4095)>>12)-(start>>12));
+    for (uintptr_t p=start>>12, pe=(end+4095)>>12; p<pe; ++p)
+        __atomic_store_n(&trap_reasons[p],0,__ATOMIC_RELEASE);
     pthread_mutex_unlock(&trap_mutex);
+    if (had_mapping || end-start<=(256ull<<20)) chunk_bump(start,end-start); /* larger without mapping: a reservation */
 }
 /* Pages with traps in [start, end) read-only (or no access) again after the game changed their
  * protection (runtime lock held). */
@@ -148,23 +163,45 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
         if (!__atomic_compare_exchange_n(&trap_reasons,&expected,(uint8_t *)bytes,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
             munmap(bytes,TRAP_LIMIT>>12);
     }
-    uintptr_t end=address+size>TRAP_LIMIT ? TRAP_LIMIT : address+size;
+    uintptr_t end=size>TRAP_LIMIT-address ? TRAP_LIMIT : address+size;
     const uint64_t t0=trap_now_ns();
     read_lock();
     pthread_mutex_lock(&trap_mutex);
     const uint64_t t1=trap_now_ns();
-    /* Runs of pages whose trap level changes, one mprotect each. */
+    /* Runs of pages whose trap level changes, one mprotect each.
+     * Ordering when a trap lifts: trap_reasons=0 (release) -> chunk_bump (acq_rel) -> mprotect:
+     * a memo stored while trapped has its digest outdated by chunk_bump before any store can pass
+     * mprotect; a memo stored after trap_reasons=0 sees !Trapped() and stays on GlobalFlag.
+     * Ordering when a trap arms: trap_reasons!=0 (release) -> mprotect -> chunk_bump (acq_rel):
+     * fault handlers see trap_reasons!=0 at once, while any store that completed before mprotect's
+     * TLB shootdown is ordered before chunk_bump and cannot leave stale bytes under the new digest. */
     uintptr_t run=0; int run_level=0;
     uint64_t changed=0;
+    uintptr_t lifted_first=~(uintptr_t)0, lifted_last=0; /* pages that become writable */
+    uintptr_t armed_first=~(uintptr_t)0, armed_last=0;   /* pages that gain their first trap */
     const uintptr_t first=address>>12, last=(end-1)>>12;
     for (uintptr_t p=first; p<=last; ++p) {
         const uint8_t old=trap_reasons[p], now=on ? (uint8_t)(old|reason) : (uint8_t)(old & ~reason);
-        if (old!=now) trap_reasons[p]=now;
+        if (old!=now) __atomic_store_n(&trap_reasons[p],now,__ATOMIC_RELEASE);
+        if (old && !now) { if (p<lifted_first) lifted_first=p; lifted_last=p; }
+        if (!old && now) { if (p<armed_first) armed_first=p; armed_last=p; }
         const int level=trap_level(now), change=trap_level(old)!=level;
-        if (run && (!change || level!=run_level)) { changed+=(p<<12)-run; trap_apply(run,p<<12,run_level); run=0; }
+        if (run && (!change || level!=run_level)) {
+            if (lifted_first<=lifted_last) {
+                chunk_bump(lifted_first<<12,(lifted_last+1-lifted_first)<<12);
+                lifted_first=~(uintptr_t)0; lifted_last=0;
+            }
+            changed+=(p<<12)-run; trap_apply(run,p<<12,run_level); run=0;
+            if (armed_first<=armed_last) {
+                chunk_bump(armed_first<<12,(armed_last+1-armed_first)<<12);
+                armed_first=~(uintptr_t)0; armed_last=0;
+            }
+        }
         if (change && !run) { run=p<<12; run_level=level; }
     }
+    if (lifted_first<=lifted_last) chunk_bump(lifted_first<<12,(lifted_last+1-lifted_first)<<12);
     if (run) { changed+=((last+1)<<12)-run; trap_apply(run,(last+1)<<12,run_level); }
+    if (armed_first<=armed_last) chunk_bump(armed_first<<12,(armed_last+1-armed_first)<<12);
     pthread_mutex_unlock(&trap_mutex);
     read_unlock();
     const uint64_t t2=trap_now_ns();
@@ -188,6 +225,14 @@ void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
 unsigned runtime_memory_trap_reasons(uintptr_t address) {
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
     return table && address<TRAP_LIMIT ? __atomic_load_n(&table[address>>12],__ATOMIC_ACQUIRE) : 0;
+}
+/* bbport BB_CHUNK_COHERENCE: 1 when every page of [address, address+size) has a write trap. */
+int runtime_memory_trap_covered(uintptr_t address, uint64_t size) {
+    const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
+    if (!table || !size || address>=TRAP_LIMIT || size>TRAP_LIMIT-address) return 0;
+    for (uint64_t p=address>>12; p<=(address+size-1)>>12; ++p)
+        if (!__atomic_load_n(&table[p],__ATOMIC_ACQUIRE)) return 0;
+    return 1;
 }
 /* bbport: where direct memory at a guest address lives (the GPU uses the game's
  * memory where it is): its offset in direct memory and the end of the mapping, which is contiguous
@@ -256,7 +301,8 @@ static void private_store(unsigned char *dst, const unsigned char *src, uint64_t
 int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
     read_lock();
     int ok=1;
-    for (uintptr_t at=address, end=address+size; at<end && ok;) {
+    uintptr_t at=address;
+    for (uintptr_t end=address+size; at<end && ok;) {
         size_t i=vma_index(at);
         if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
         uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
@@ -266,6 +312,7 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
         at+=n;
     }
     read_unlock();
+    if (at>address) chunk_bump(address,at-address);
     return ok;
 }
 /* Reads through the backing view: the host's copies of guest memory (uploads), which the GPU's

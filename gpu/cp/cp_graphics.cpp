@@ -3,6 +3,7 @@
 // bbport cp: graphics submissions: the draw command buffer with the indirect buffers it calls,
 // and the constant engine's buffer beside it.
 
+#include "memory/chunk_epoch.h"
 #include <chrono>
 #include "shim/bb_env.h"
 #include <thread>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include <sys/resource.h>
 
@@ -17,6 +19,7 @@
 
 #include "bbport_ce_stats.h"
 #include "bbport_free_check.h"
+#include "bbport_sections.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
 #include "common/assert.h"
@@ -27,6 +30,8 @@
 #include "cp/cp_packets.h"
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
+#include "gnm_lib/bbport_gnm_verify.h"
+#include "shim/gnm_state.h"
 #include "platform/interrupts.h"
 #include "platform/videoout/videoout.h"
 #include "render/vk_draw_pipe.h"
@@ -48,6 +53,52 @@ constexpr u32 NopHeader = 0xC0001000; ///< a NOP with one body dword
 
 constexpr u32 ComputeShOffset = 0x200;
 constexpr u32 ComputeWords = sizeof(ComputeProgram) / 4;
+
+bool InComputeRange(u32 offset) {
+    return offset >= ComputeShOffset && offset <= ComputeShOffset + ComputeWords;
+}
+
+/// BB_CP_FASTPATH: the register words of a SET_*_REG packet, copied without the libc call the
+/// variable-length memcpy becomes (they are a handful of dwords).
+inline void FastCopyWords(u32* dst, const u32* src, u32 count) {
+    switch (count) {
+    case 1:
+        dst[0] = src[0];
+        return;
+    case 2:
+        std::memcpy(dst, src, 2 * sizeof(u32));
+        return;
+    case 3:
+        std::memcpy(dst, src, 3 * sizeof(u32));
+        return;
+    case 4:
+        std::memcpy(dst, src, 4 * sizeof(u32));
+        return;
+    case 5:
+    case 6:
+    case 7:
+    case 8:
+        std::memcpy(dst, src, count * sizeof(u32));
+        return;
+    default:
+        std::memcpy(dst, src, count * sizeof(u32));
+        return;
+    }
+}
+
+/// The blocks of a write in both masks at once (the regular path marks them separately).
+inline void FastMarkWords(Gcn::RegDirty& dirty, Gcn::RegTouched& touched, u32 index, u32 count) {
+    if (count == 0 || index >= Gcn::Regs::NumRegs) {
+        return;
+    }
+    const u32 last = std::min(index + count, Gcn::Regs::NumRegs) - 1;
+    const u32 first_block = index / Gcn::RegDirty::BlockWords;
+    const u32 last_block = last / Gcn::RegDirty::BlockWords;
+    for (u32 block = first_block; block <= last_block; ++block) {
+        dirty.blocks.set(block);
+        touched.marks.blocks.set(block);
+    }
+}
 
 
 bool MemSemaphoreInOrder() {
@@ -160,7 +211,8 @@ void CommandProcessor::BeginGraphics(Work& work) {
     if (!selftest.after.empty()) {
         work.walk.Push(selftest.after, 1);
     }
-    work.walk.Push(work.dcb, 0, top);
+    const u32* guest_dcb = work.copy ? work.copy->guest_dcb : work.dcb.data();
+    work.walk.Push(work.dcb, 0, top, guest_dcb);
     work.walk.levels[work.walk.top].entered = true; // scanned and reset above
     if (!selftest.before.empty()) {
         work.walk.Push(selftest.before, 1);
@@ -198,13 +250,244 @@ void CommandProcessor::EndGraphics(Work& work) {
 
 // ---- The walk --------------------------------------------------------------------------------
 
+CommandProcessor::CpFastPath CommandProcessor::FastPathMode() {
+    static const CpFastPath mode = [] {
+        const char* value = bb_env("BB_CP_FASTPATH");
+        if (value != nullptr &&
+            (value[0] == '0' || std::strcmp(value, "off") == 0 ||
+             std::strcmp(value, "false") == 0)) {
+            return CpFastPath::Off;
+        }
+        return value != nullptr && std::strcmp(value, "verify") == 0 ? CpFastPath::Verify
+                                                                      : CpFastPath::On;
+    }();
+    return mode;
+}
+
+bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
+    const u32* at = level.at;
+    const u32* const end = level.end;
+    // A packet that waited is tried again where the walk stopped; anywhere else the note is
+    // stale (the game rewrote the packet the walk waited at away).
+    if (work.waiting_at != nullptr && at != work.waiting_at) {
+        work.waiting_at = nullptr;
+    }
+    const bool hash = rasterizer && rasterizer->GetDrawPreparation().Enabled();
+    bool any = false;
+
+    // Verify mode: the regular path's results, and the values before the packet (to restore).
+    static thread_local std::vector<u32> saved_values;
+    static thread_local std::vector<u32> wanted_values;
+
+    const auto consume = [&](const u32* packet, u32 header, u32 words) {
+        level.prev_at = packet;
+        level.prev_header = header; // as read and walked, not as memory holds it now
+        at = packet + words;
+        any = true;
+    };
+    const auto fast_write = [&](u32 index, const u32* values, u32 count) {
+        FastCopyWords(regs.reg_array.data() + index, values, count);
+        FastMarkWords(pipe_dirty, gfx_touched, index, count);
+    };
+    const auto apply = [&](const u32* packet, u32 body_words, u32 index, const u32* values,
+                           u32 count, bool hints) {
+        if (mode == CpFastPath::Verify) {
+            u32* const dst = count != 0 ? regs.reg_array.data() + index : nullptr;
+            saved_values.resize(count);
+            if (count != 0) {
+                std::memcpy(saved_values.data(), dst, count * sizeof(u32));
+            }
+            const Gcn::RegDirty saved_dirty = pipe_dirty;
+            const Gcn::RegTouched saved_touched = gfx_touched;
+            const u64 saved_checksum = gfx_reg_checksum;
+            const auto saved_cb = last_cb_extent;
+            const auto saved_db = last_db_extent;
+            // The regular path, as the reference.
+            ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty, &gfx_touched,
+                                        hash, GuestPacket(level, packet));
+            if (hints) {
+                SetContextRegHints(packet + 1, body_words);
+            }
+            wanted_values.resize(count);
+            if (count != 0) {
+                std::memcpy(wanted_values.data(), dst, count * sizeof(u32));
+            }
+            const Gcn::RegDirty wanted_dirty = pipe_dirty;
+            const Gcn::RegTouched wanted_touched = gfx_touched;
+            const u64 wanted_checksum = gfx_reg_checksum;
+            const auto wanted_cb = last_cb_extent;
+            const auto wanted_db = last_db_extent;
+            // Back to the state before the packet, then the fast path.
+            if (count != 0) {
+                std::memcpy(dst, saved_values.data(), count * sizeof(u32));
+            }
+            pipe_dirty = saved_dirty;
+            gfx_touched = saved_touched;
+            gfx_reg_checksum = saved_checksum;
+            last_cb_extent = saved_cb;
+            last_db_extent = saved_db;
+            if (count != 0) {
+                fast_write(index, values, count);
+                BbGnmShadow::NoteRegisterPacket(index, count, GuestPacket(level, packet));
+            }
+            if (hash) {
+                gfx_reg_checksum =
+                    HashRegisterPacket(gfx_reg_checksum, packet, body_words + 1);
+            }
+            if (hints) {
+                SetContextRegHints(packet + 1, body_words);
+            }
+            const bool values_same =
+                count == 0 ||
+                std::memcmp(dst, wanted_values.data(), count * sizeof(u32)) == 0;
+            const bool dirty_same = pipe_dirty.blocks == wanted_dirty.blocks &&
+                                    pipe_dirty.reset == wanted_dirty.reset;
+            const bool touched_same = gfx_touched.marks.blocks == wanted_touched.marks.blocks &&
+                                      gfx_touched.all == wanted_touched.all;
+            const bool checksum_same = gfx_reg_checksum == wanted_checksum;
+            const bool hints_same =
+                std::memcmp(&last_cb_extent, &wanted_cb, sizeof(last_cb_extent)) == 0 &&
+                last_db_extent.raw == wanted_db.raw;
+            if (!(values_same && dirty_same && touched_same && checksum_same && hints_same)) {
+                // The regular path is the reference: leave its result in place.
+                if (count != 0) {
+                    std::memcpy(dst, wanted_values.data(), count * sizeof(u32));
+                }
+                pipe_dirty = wanted_dirty;
+                gfx_touched = wanted_touched;
+                gfx_reg_checksum = wanted_checksum;
+                last_cb_extent = wanted_cb;
+                last_db_extent = wanted_db;
+                static std::atomic<bool> reported{false};
+                if (!reported.exchange(true)) {
+                    std::fprintf(stderr,
+                                 "BB_CP_FASTPATH=verify: mismatch in %#x (%u words), index %#x+%u: "
+                                 "values %d, dirty %d, touched %d, checksum %d, hints %d\n",
+                                 packet[0], body_words + 1, index, count, int(values_same),
+                                 int(dirty_same), int(touched_same), int(checksum_same),
+                                 int(hints_same));
+                }
+            }
+            return;
+        }
+        if (count != 0) {
+            fast_write(index, values, count);
+            const u64 pkt_guest = GuestPacket(level, packet);
+            BbGnmShadow::NoteRegisterPacket(index, count, pkt_guest);
+            BbGnmVerify::OnRegisterPacket(index, values, count, pkt_guest);
+        }
+        if (hash) {
+            gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum, packet, body_words + 1);
+        }
+        if (hints) {
+            SetContextRegHints(packet + 1, body_words);
+        }
+    };
+    const auto apply_one = [&](const u32* packet, u32 body_words, u32 index, u32 value) {
+        apply(packet, body_words, index, &value, 1, false);
+    };
+
+    while (at < end) {
+        // Commands and a packet waiting to be tried again are the regular walk's work.
+        if (num_commands.load(std::memory_order_relaxed) != 0 || at == work.waiting_at) {
+            break;
+        }
+        const u32 header = *at;
+        const u32 type = header >> 30;
+        if (type == 2) { // filler padding, one dword
+            ++at;
+            any = true;
+            continue;
+        }
+        if (type != 3) {
+            break;
+        }
+        const Header h{header};
+        const u32 body_words = h.BodyWords();
+        if (at + 1 + body_words > end) {
+            break;
+        }
+        const u32* body = at + 1;
+        bool stop = false;
+        switch (h.Opcode()) {
+        case Op::Nop:
+            if (body_words == 1) {
+                consume(at, header, 2);
+                continue;
+            }
+            // A NOP with a payload the driver and the translator agree on does work (markers,
+            // the flip): only the plain padding is skipped here.
+            if (body[0] != NopPayload::PatchedFlip && body[0] != NopPayload::MarkerPush &&
+                body[0] != NopPayload::ColorMarkerPush && body[0] != NopPayload::MarkerPop) {
+                consume(at, header, 1 + body_words);
+                continue;
+            }
+            stop = true;
+            break;
+        case Op::ContextControl:
+        case Op::AcquireMem:
+        case Op::PfpSyncMe:
+            consume(at, header, 1 + body_words);
+            continue;
+        case Op::SetConfigReg:
+        case Op::SetContextReg:
+        case Op::SetShReg:
+        case Op::SetUconfigReg: {
+            const Op op = h.Opcode();
+            const u32 bank = op == Op::SetConfigReg ? Bank::Config
+                             : op == Op::SetContextReg ? Bank::Context
+                             : op == Op::SetShReg     ? Bank::Sh
+                                                      : Bank::Uconfig;
+            if (op == Op::SetShReg && InComputeRange(body[0] & 0xFFFF)) {
+                stop = true;
+                break;
+            }
+            const u32 index = bank + (body[0] & 0xFFFF);
+            const u32 count = body_words - 1;
+            if (count != 0 && index + count > Gcn::Regs::NumRegs) {
+                stop = true;
+                break;
+            }
+            apply(at, body_words, index, body + 1, count, op == Op::SetContextReg);
+            consume(at, header, 1 + body_words);
+            continue;
+        }
+        case Op::IndexType:
+            apply_one(at, body_words, Reg::VgtDmaIndexType, body[0]);
+            consume(at, header, 1 + body_words);
+            continue;
+        case Op::NumInstances:
+            apply_one(at, body_words, Reg::VgtNumInstances, body[0]);
+            consume(at, header, 1 + body_words);
+            continue;
+        case Op::IndexBufferSize:
+            apply_one(at, body_words, Reg::VgtNumIndices, body[0]);
+            consume(at, header, 1 + body_words);
+            continue;
+        default:
+            stop = true;
+            break;
+        }
+        if (stop) {
+            break;
+        }
+    }
+    if (!any) {
+        return false;
+    }
+    level.at = at;
+    return true;
+}
+
 CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
     if (!work.started) {
         BeginGraphics(work);
     }
     Walk& walk = work.walk;
+    const CpFastPath fast_mode = FastPathMode();
     while (!walk.Done()) {
         RunCommands();
+        BB_SECTION(CParse);
         Level& level = walk.levels[walk.top];
         if (!level.entered) {
             // An indirect (or test) buffer begins.
@@ -217,6 +500,16 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         if (level.at >= level.end) {
             --walk.top;
             continue;
+        }
+        if (fast_mode != CpFastPath::Off) {
+            bool handled;
+            {
+                BB_SECTION(CRegs);
+                handled = FastPackets(work, level, fast_mode);
+            }
+            if (handled) {
+                continue;
+            }
         }
         const u32 header = *level.at;
         const u32 type = header >> 30;
@@ -276,7 +569,12 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             level.at = level.end;
             continue;
         }
-        switch (Graphics(work, level, level.at, body_words)) {
+        Step step;
+        {
+            BB_SECTION(CDispatch);
+            step = Graphics(work, level, level.at, body_words);
+        }
+        switch (step) {
         case Step::Next:
             level.at += 1 + body_words;
             break;
@@ -307,8 +605,12 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     const bool retry = work.waiting_at == packet;
     if (!retry) {
         // The checksum only matters to prepared draws (none without preparation workers).
-        ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty, &gfx_touched,
-                                    rasterizer && rasterizer->GetDrawPreparation().Enabled());
+        {
+            BB_SECTION(CRegs);
+            ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty, &gfx_touched,
+                                        rasterizer && rasterizer->GetDrawPreparation().Enabled(),
+                                        GuestPacket(level, packet));
+        }
         // Not before earlier fences either: these may write guest memory.
         if (rasterizer && !Pipelined(op) &&
             !(op == Op::DmaData && DmaData::From(body).DstLow() == 0x3022C)) {
@@ -378,10 +680,13 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     case Op::SetShReg: {
         const u32 offset = body[0] & 0xFFFF;
         if (offset >= ComputeShOffset && offset <= ComputeShOffset + ComputeWords) {
-            const u32 bytes = (body_words - 1) * sizeof(u32);
+            const u32 count = body_words - 1;
+            const u32 bytes = count * sizeof(u32);
             ASSERT(bytes <= sizeof(ComputeProgram));
             auto* state = reinterpret_cast<u32*>(&queues[GfxQueueId].cs_state);
             std::memcpy(state + (offset - ComputeShOffset), body + 1, bytes);
+            BbGnmVerify::OnRegisterPacket(Bank::Sh + offset, body + 1, count,
+                                          GuestPacket(level, packet));
         }
         break;
     }
@@ -589,6 +894,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     case Op::IndirectBuffer: {
         const auto ib = IndirectBuffer::From(body);
+        if (ib.Chain()) {
+            work.walk.Replace({ib.Address(), ib.Dwords()});
+            return Step::Moved;
+        }
         level.at += 1 + body_words;
         work.walk.Push({ib.Address(), ib.Dwords()}, level.depth + 1);
         return Step::Moved;
@@ -645,7 +954,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     }
     default:
-        UNREACHABLE_MSG("PM4 opcode {:#x} ({} dwords) not handled", u32(op), body_words);
+        // A garbage dword whose type bits read 3 (the "unknown PM4 type 3 opcode" that stopped a
+        // long session) or an opcode this walk does not implement: skip the packet by its
+        // header's length instead of stopping the game. Rate-limited: garbage would flood the
+        // log. Based on yharnam-pc@0e95d8e by Jgamrot, GPL-2.0-or-later.
+        if (static std::atomic<u32> reported{0};
+            reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(Render, "PM4 opcode {:#x} ({} dwords) not handled at dword +{:#x}: skipped",
+                        u32(op), body_words, u32(packet - level.begin));
+        }
+        break;
     }
     return Step::Next;
 }
@@ -697,6 +1015,11 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
             level.prepared ? rasterizer->GetDrawPreparation().NextDraw() : nullptr;
         if (PredicationSkips(header) || skip_repaired_work) {
             return;
+        }
+        if (BbGnmShadow::Enabled()) {
+            const u32* guest = level.guest_begin + (packet - level.begin);
+            BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
+                                     regs.reg_array.data());
         }
         switch (op) {
         case Op::DrawIndex2:
@@ -1006,8 +1329,11 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             WatchCommandWrite("DumpConstRam", address, bytes, from);
             BbFreeCheck::Check(address, bytes, from, BbFreeCheck::ConstRam);
             std::memcpy(reinterpret_cast<void*>(address), from, bytes);
-            // The caches hear of it (in order, on the recording thread).
+            BbMem::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
+            // The caches hear of it (in order, on the recording thread). The ring memo hears of it
+            // here: a copy made before this write must not be reused for a later draw.
             if (rasterizer) {
+                rasterizer->NoteStreamWrite(address, bytes);
                 rasterizer->NoteCommandWriteInOrder(address, from, bytes);
             }
             break;
@@ -1022,6 +1348,11 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             break;
         case Op::IndirectBufferConst: {
             const auto ib = IndirectBuffer::From(body);
+            // The chain bit replaces the constant engine's buffer: the rest of it never runs.
+            if (ib.Chain()) {
+                walk.Replace({ib.Address(), ib.Dwords()});
+                continue;
+            }
             level.at += 1 + body_words;
             walk.Push({ib.Address(), ib.Dwords()}, level.depth + 1);
             continue;

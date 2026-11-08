@@ -1,8 +1,8 @@
 # Games other than Bloodborne
 
 Each folder here is one game: `games/run.sh <folder>` prepares its image and starts it.
-In the AppImage: `Bloodborne-bbport-x86_64.AppImage --game <folder>` (data in
-`$BB_DATA_DIR/games/<folder>`, `~/.local/share/bbport` by default).
+In the AppImage: `bine-x86_64.AppImage --game <folder>` (data in
+`$BB_DATA_DIR/games/<folder>`, `~/.local/share/bine` by default).
 
 | File | What |
 |---|---|
@@ -48,5 +48,6 @@ and their pipelines compiled, so the game does not stop for them.
 - **LEGO Dimensions** (CUSA01176, 1.24): runs at 60 FPS (vsync), Toy Pad in the menu, DLC
   packs; Steam Deck 44-60 FPS in the intro. Recipes: 63 of 168 programs (the rest are in compressed TT `.DAT` archives).
 - **inFAMOUS Second Son** (CUSA00004, 1.07): PC 60 FPS in the tunnel (3600 draws a frame, stage B
-  ~78 % busy); Steam Deck ~21 FPS (GPU at 1040 MHz and the CPU stages both near their limit).
+  ~78 % busy); Steam Deck 28-30 FPS with the game rendering at 1280x720 (patch "Render at 1280x720",
+  on by itself on Valve hardware; 20 FPS at 1080p, the GPU at 1040 MHz was the limit).
   Patch: the game's usleep spun on rdtsc (a whole core).

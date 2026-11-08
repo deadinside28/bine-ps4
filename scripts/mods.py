@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -55,6 +56,49 @@ def content_root(folder):
     return None
 
 
+def manifest(folder):
+    """The mod.toml of a folder mod (or None): these are applied by the game's runtime
+    (src/runtime_mods.c), not by the launcher's overlay."""
+    path = child(folder, 'mod.toml')
+    return path if path.is_file() else None
+
+
+def manifest_enabled(folder):
+    path = manifest(folder)
+    if not path:
+        return True
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return True
+    for line in text.splitlines():
+        line = line.split('#', 1)[0].strip()
+        if line.startswith('enabled') and '=' in line:
+            value = line.split('=', 1)[1].strip().lower()
+            if value in ('true', 'false'):
+                return value == 'true'
+    return True
+
+
+def toml_array(text, key):
+    match = re.search(rf'(?m)^\s*{key}\s*=\s*\[(.*?)\]', text, re.S)
+    if not match:
+        return []
+    return re.findall(r'"((?:\\.|[^"\\])*)"', match.group(1))
+
+
+def runtime_state(root):
+    """enabled.toml written by the game's Mods page: (enabled, disabled) folder names."""
+    path = Path(root) / 'enabled.toml'
+    if not path.is_file():
+        return set(), set()
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return set(), set()
+    return set(toml_array(text, 'enabled')), set(toml_array(text, 'disabled'))
+
+
 def discover(root):
     """Named mods: folders of `root` with an accepted layout (content_root)."""
     root = Path(root)
@@ -65,7 +109,12 @@ def discover(root):
 
 
 def selected(root, config):
-    available = discover(root)
+    # Manifest mods are the runtime's; the launcher must not merge a second copy.  The root
+    # itself can be such a mod (dvdroot_ps4/ beside mod.toml): discover() would otherwise find
+    # its inner dvdroot_ps4 as a loose mod.
+    if manifest(root):
+        return []
+    available = [name for name in discover(root) if not manifest(Path(root) / name)]
     if not config or not Path(config).is_file():
         return available
     settings = json.loads(Path(config).read_text(encoding='utf-8'))
@@ -226,6 +275,26 @@ def backup_saves(saves, state, mods):
     state.write_text(now, encoding='utf-8')
 
 
+def manifest_selected(root):
+    """Manifest mods the runtime will apply (mod.toml enabled, overridden by enabled.toml).
+    They are not merged here, but the save backup must see them as part of the mod set."""
+    enabled_state, disabled_state = runtime_state(root)
+    applied = []
+    folders = [Path(root)] if manifest(root) else [Path(root) / name for name in discover(root)]
+    for folder in folders:
+        if not manifest(folder):
+            continue
+        name = folder.name
+        on = manifest_enabled(folder)
+        if name in enabled_state:
+            on = True
+        if name in disabled_state:
+            on = False
+        if on:
+            applied.append(name)
+    return applied
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('game', type=Path)
@@ -237,19 +306,21 @@ def main():
     parser.add_argument('--state', type=Path, help='where the last launch\'s set of mods is kept')
     args = parser.parse_args()
     layers = []
+    applied = []
     if args.enabled == '1':
         # shadPS4's loose overlay convention, beside the original game.
         legacy = Path(str(args.game.resolve()) + '-mods')
         if legacy.is_dir():
             layers.append((legacy.name, legacy))
-        # A directly selected loose overlay is also accepted.
-        if child(args.mods_dir, 'dvdroot_ps4').is_dir():
+        # A directly selected loose overlay is also accepted; a manifest mod is the runtime's.
+        if child(args.mods_dir, 'dvdroot_ps4').is_dir() and not manifest(args.mods_dir):
             layers.append((args.mods_dir.name, args.mods_dir))
         else:
             for name in selected(args.mods_dir, args.config):
                 layers.append((name, args.mods_dir / name))
+        applied = [name for name, _ in layers] + manifest_selected(args.mods_dir)
     if args.saves and args.state:
-        backup_saves(args.saves, args.state, [name for name, _ in layers])
+        backup_saves(args.saves, args.state, applied)
     print(build_overlay(args.game, args.out, layers))
 
 

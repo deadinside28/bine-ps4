@@ -45,6 +45,7 @@
 #include "upscale/vk_smaa.h"
 #include "render/vk_frame_capture.h"
 #include "vulkan/instance.h"
+#include "render/bindless.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "textures/texture_cache.h"
@@ -65,6 +66,9 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
     ui_width = w;
     ui_height = h;
     if (new_color) {
+        for (const auto& entry : ui_views) {
+            Bindless::ReleaseExternalView(*entry.view);
+        }
         ui_views.clear();
         ui_view.reset();
         ui_storage_view.reset();

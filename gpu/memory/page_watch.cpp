@@ -24,6 +24,7 @@
 #include "core/memory.h"
 #include "core/signals.h"
 #include "memory/fault_sites.h"
+#include "memory/writer_census.h"
 #include "memory/page_lock.h"
 #include "buffers/buffer.h"
 #include "render/rasterizer.h"
@@ -282,6 +283,10 @@ bool PageWatch::Impl::OnFault(void* context, void* fault_address) {
     const auto address = reinterpret_cast<VAddr>(fault_address);
     const u64 rip = u64(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
     FaultSites::Note(context, address);
+    if (WriterCensus::OnFault(context, address)) {
+        FaultSites::Done();
+        return true;
+    }
     // The draw recording thread handles its faults inline too.
     const bool gpu_thread = rasterizer->IsGpuSideThread();
     if (gpu_thread) {

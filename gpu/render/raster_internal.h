@@ -36,6 +36,7 @@
 #include "render/rasterizer.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/draw_census.h"
 #include "render/shader_hle.h"
 #include "render/vk_button_prompts.h"
 #include "render/vk_frame_capture.h"

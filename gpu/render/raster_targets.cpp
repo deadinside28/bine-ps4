@@ -4,7 +4,9 @@
 // copies), target lookup, the render pass (BeginRendering) and the UI placement.
 
 #include <bit>
+#include "gnm_lib/bbport_gnm_objects.h"
 #include "render/raster_internal.h"
+#include "render/rate_limit.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan {
@@ -137,13 +139,18 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     return image_id;
 }
 
-void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, DrawBindingContext& ctx) {
+    auto& cb_descs = ctx.cb_descs;
+    auto& db_desc = ctx.db_desc;
+    auto& bound_images = ctx.bound_images;
+    auto& push_data = ctx.push_data;
     BB_SECTION(PrepareRenderState);
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
     if (regs.color_control.degamma_enable) {
-        LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
+        static RateLimitedLog report{std::chrono::seconds{10}};
+        LOG_WARNING_RATE(report, Render_Vulkan, "Color buffers require gamma correction");
     }
 
     const bool skip_cb_binding =
@@ -156,6 +163,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             image_id = {};
             continue;
         }
+        if (BbGnmObjects::Enabled()) {
+            BbGnmObjects::NoteColorTarget(col_buf.Address());
+        }
         const auto& hint = CbExtent(cb);
         const u32 tag = 1;
         image_id = bound_images.emplace_back(FindTargetMemoized(
@@ -167,6 +177,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
 
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
         (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
+        if (BbGnmObjects::Enabled() && regs.depth_control.depth_enable &&
+            regs.depth_buffer.DepthValid()) {
+            BbGnmObjects::NoteDepthTarget(regs.depth_buffer.DepthAddress());
+        }
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
         const auto& hint = DbExtent();
         auto& [image_id, desc] = db_desc;
@@ -241,7 +255,10 @@ void Rasterizer::EliminateFastClear() {
                 });
 }
 
-Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline* pipeline) const {
+Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(
+    const GraphicsPipeline* pipeline, const DrawBindingContext& ctx) const {
+    const auto& cb_descs = ctx.cb_descs;
+    const auto& db_desc = ctx.db_desc;
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
     BeginSignature sig;
@@ -263,6 +280,7 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     sig.scene_started = scene_started;
     sig.raster_scaling = upscaler->RasterScaling();
     sig.upscaler_state = upscaler->RedirectState();
+    sig.inf_taa_state = inf_taa_fsr->RedirectState();
     sig.generation = texture_cache.RegistryGeneration();
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
@@ -274,7 +292,10 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     return sig;
 }
 
-RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline,
+                                              DrawBindingContext& ctx) {
+    auto& push_data = ctx.push_data;
+    auto& attachment_feedback_loop = ctx.attachment_feedback_loop;
     BB_SECTION(BeginRendering);
     // bbport: RenderStateMemo (see BeginMemo).
     const bool memo_on = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
@@ -289,15 +310,21 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                     "other %llu\n",
                     (unsigned long long)texture_set_why[0], (unsigned long long)texture_set_why[1],
                     (unsigned long long)texture_set_why[2], (unsigned long long)texture_set_why[3]);
+        std::printf("  texture sets not remembered: storage %llu, general layout %llu, render "
+                    "target %llu, bindings missing %llu\n",
+                    (unsigned long long)texture_set_unstored[0],
+                    (unsigned long long)texture_set_unstored[1],
+                    (unsigned long long)texture_set_unstored[2],
+                    (unsigned long long)texture_set_unstored[3]);
+        texture_set_unstored = {};
         std::printf("  scene proxies sampled directly: %llu bindings\n",
                     static_cast<unsigned long long>(proxy_samples));
         proxy_samples = 0;
         texture_set_why = {};
         begin_memo_hits = begin_memo_misses = texture_set_hits = texture_set_misses = 0;
     }
-    BeginSignature signature;
     if (memo_on) {
-        signature = MakeBeginSignature(pipeline);
+        const BeginSignature signature = MakeBeginSignature(pipeline, ctx);
         const auto& regs = Regs();
         bool usable = begin_memo.valid && scheduler.IsRenderingWith(begin_memo.state) &&
                       !regs.depth_render_control.depth_clear_enable &&
@@ -320,25 +347,27 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         ++begin_memo_misses;
     }
     begin_memo.valid = false;
-    RenderState state = BeginRenderingFull(pipeline);
+    current_state = BeginRenderingFull(pipeline, ctx);
     if (memo_on && !attachment_feedback_loop) {
         // (is_clear of the depth attachment shares its bytes with has_depth.)
-        bool clears = state.depth_stencil_attachment.depth_clear ||
-                      state.depth_stencil_attachment.stencil_clear;
-        for (u32 i = 0; i < state.num_color_attachments; ++i) {
-            clears |= state.color_attachments[i].is_clear != 0;
+        bool clears = current_state.depth_stencil_attachment.depth_clear ||
+                      current_state.depth_stencil_attachment.stencil_clear;
+        for (u32 i = 0; i < current_state.num_color_attachments; ++i) {
+            clears |= current_state.color_attachments[i].is_clear != 0;
         }
         if (!clears) {
             // Recomputed after the full path: it may have started the scene (scene_started).
-            begin_memo = {true, MakeBeginSignature(pipeline), state, push_data.scene_size,
-                          target_scale, ui_placement};
+            begin_memo = {true, MakeBeginSignature(pipeline, ctx), current_state,
+                          push_data.scene_size, target_scale, ui_placement};
         }
     }
-    return state;
+    return current_state;
 }
 
-bool Rasterizer::ReducedPass(const GraphicsPipeline* pipeline,
+bool Rasterizer::ReducedPass(const GraphicsPipeline* pipeline, const DrawBindingContext& ctx,
                              std::optional<SceneResolution::Size>& pass_size) {
+    const auto& cb_descs = ctx.cb_descs;
+    const auto& db_desc = ctx.db_desc;
     const auto& key = pipeline->GetGraphicsKey();
     // A proxy attachment cannot represent MSAA or a feedback loop that reads the same image
     // through the guest's native descriptor during this draw.
@@ -409,7 +438,12 @@ bool Rasterizer::ReducedPass(const GraphicsPipeline* pipeline,
 }
 
 void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipelineKey& key,
-                                      bool reduced, TargetRedirect& redirect) {
+                                      bool reduced, TargetRedirect& redirect,
+                                      DrawBindingContext& ctx) {
+    auto& cb_descs = ctx.cb_descs;
+    auto& bound_images = ctx.bound_images;
+    auto& needs_barrier = ctx.needs_barrier;
+    auto& attachment_feedback_loop = ctx.attachment_feedback_loop;
     const auto& regs = Regs();
     state.num_color_attachments = std::bit_width(key.mrt_mask);
     for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
@@ -482,7 +516,16 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
             attachment.image_layout = target.layout;
         }
         image->usage.render_target = 1u;
-        if (cb == 0 && upscaler->Enabled()) {
+        if (cb == 0 && inf_taa_fsr->Enabled() &&
+            inf_taa_fsr->RedirectColor(image_id, desc.view_info, redirect.target)) {
+            redirect.color = true;
+            redirect.guest_extent = {image->info.size.width, image->info.size.height};
+            redirect.original_color = {attachment.image_view, attachment.image_layout};
+            attachment.image_view = redirect.target.view;
+            attachment.image_layout = redirect.target.layout;
+            attachment.is_clear = 0;
+            attachment.clear_value = {};
+        } else if (cb == 0 && upscaler->Enabled()) {
             redirect.color = upscaler->RedirectColor(image_id, desc.view_info, redirect.target);
             if (redirect.color) {
                 redirect.guest_extent = {image->info.size.width, image->info.size.height};
@@ -497,7 +540,10 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
     }
 }
 
-void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRedirect& redirect) {
+void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRedirect& redirect,
+                                    DrawBindingContext& ctx) {
+    auto& db_desc = ctx.db_desc;
+    auto& needs_barrier = ctx.needs_barrier;
     auto& attachment = state.depth_stencil_attachment;
     const auto image_id = db_desc.first;
     if (!image_id) {
@@ -569,8 +615,25 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
         std::span{state.color_attachments}.first(state.num_color_attachments),
         [](const auto& color) { return bool(color.image_view); });
     const auto& cb0 = regs.color_buffers[0];
-    const bool other_target = depth_only && cb0 && !upscaler->IsUiColorAddress(cb0.Address());
-    if (upscaler->Enabled() && !other_target) {
+    const bool other_target =
+        depth_only && cb0 && !(upscaler->IsUiColorAddress(cb0.Address()) ||
+                               inf_taa_fsr->IsUiColorAddress(cb0.Address()));
+    // A pass whose colour goes to the FSR output needs an output-size depth; so does a depth-only
+    // mask written for that colour target. Any other pass keeps the game's depth (and matches its
+    // render-size colour target).
+    bool inf_depth = false;
+    if (inf_taa_fsr->Enabled() && !other_target && (redirect.color || depth_only)) {
+        TemporalUpscaler::Target depth_target;
+        if (inf_taa_fsr->RedirectDepth(image_id, depth_target)) {
+            inf_depth = true;
+            redirect.depth = true;
+            redirect.guest_extent = {image.info.size.width, image.info.size.height};
+            attachment.image_view = depth_target.view;
+            attachment.image_layout = depth_target.layout;
+            redirect.target = depth_target;
+        }
+    }
+    if (!inf_depth && upscaler->Enabled() && !other_target) {
         TemporalUpscaler::Target depth_target;
         redirect.depth = upscaler->RedirectDepth(image_id, depth_target);
         if (redirect.depth) {
@@ -582,7 +645,10 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
     }
 }
 
-void Rasterizer::ApplyTargetRedirect(RenderState& state, const TargetRedirect& redirect) {
+void Rasterizer::ApplyTargetRedirect(RenderState& state, const TargetRedirect& redirect,
+                                         const DrawBindingContext& ctx) {
+    const auto& cb_descs = ctx.cb_descs;
+    const auto& db_desc = ctx.db_desc;
     // A pass drawn into the upscaler's output-size images (UI, display pass): every attachment
     // must be redirected; viewports and scissors are scaled.
     target_scale = {1.0f, 1.0f};
@@ -648,7 +714,13 @@ void Rasterizer::ApplyTargetRedirect(RenderState& state, const TargetRedirect& r
     }
 }
 
-RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline,
+                                              DrawBindingContext& ctx) {
+    auto& cb_descs = ctx.cb_descs;
+    auto& db_desc = ctx.db_desc;
+    auto& push_data = ctx.push_data;
+    auto& needs_barrier = ctx.needs_barrier;
+    auto& attachment_feedback_loop = ctx.attachment_feedback_loop;
     attachment_feedback_loop = false;
     const auto& key = pipeline->GetGraphicsKey();
     // The G-buffer pass of an eligible scene starts the scene (reduced to the proxies from
@@ -658,17 +730,45 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         scene_started = true;
     }
     std::optional<SceneResolution::Size> pass_size;
-    const bool reduced = ReducedPass(pipeline, pass_size);
+    const bool reduced = ReducedPass(pipeline, ctx, pass_size);
     push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->ShaderSceneSize()) : 0;
+    // BB_PASS_DUMP=scene-color0,scene-depth: the exact images this G-buffer pass binds. The
+    // guest address can name another view, so the dump needs the image ids. Recorded here
+    // (after binding, before any redirect) and not gated by the jitter: the jitter-0 reference
+    // dumps its own run's targets too.
+    if (std::popcount(key.mrt_mask) >= 5 && db_desc.first) {
+        if (cb_descs[0].first) {
+            const auto& color = texture_cache.GetImage(cb_descs[0].first);
+            inf_scene_color0_id.store(cb_descs[0].first.index, std::memory_order_relaxed);
+            inf_scene_color0_uid.store(color.image_uid, std::memory_order_relaxed);
+            inf_scene_color0.store(color.info.guest_address, std::memory_order_relaxed);
+            inf_scene_record_width.store(color.info.size.width, std::memory_order_relaxed);
+            inf_scene_record_height.store(color.info.size.height, std::memory_order_relaxed);
+        }
+        const auto& depth = texture_cache.GetImage(db_desc.first);
+        inf_scene_depth_id.store(db_desc.first.index, std::memory_order_relaxed);
+        inf_scene_depth_uid.store(depth.image_uid, std::memory_order_relaxed);
+        inf_scene_depth.store(depth.info.guest_address, std::memory_order_relaxed);
+        if (!cb_descs[0].first) {
+            inf_scene_record_width.store(depth.info.size.width, std::memory_order_relaxed);
+            inf_scene_record_height.store(depth.info.size.height, std::memory_order_relaxed);
+        }
+    }
+    // bbport: the main G-buffer starts a frame for the inFAMOUS TAA replacement: it ends the
+    // previous frame's UI redirect (the game reuses the TAA output's address here) and gives the
+    // scene depth the game's velocity was computed with.
+    if (inf_taa_fsr->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first) {
+        inf_taa_fsr->OnGBuffer(db_desc.first);
+    }
 
     RenderState state;
     state.width = instance.GetMaxFramebufferWidth();
     state.height = instance.GetMaxFramebufferHeight();
     state.num_layers = std::numeric_limits<u16>::max();
     TargetRedirect redirect{};
-    BindColorAttachments(state, key, reduced, redirect);
-    BindDepthAttachment(state, reduced, redirect);
-    ApplyTargetRedirect(state, redirect);
+    BindColorAttachments(state, key, reduced, redirect, ctx);
+    BindDepthAttachment(state, reduced, redirect, ctx);
+    ApplyTargetRedirect(state, redirect, ctx);
     ui_trace_draw.redirect = (redirect.color ? 1u : 0u) | (redirect.depth ? 2u : 0u) |
                              (state.depth_stencil_attachment.has_stencil ? 4u : 0u);
     if (state.num_layers == std::numeric_limits<u16>::max()) {
@@ -692,7 +792,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             }
         }
         const auto* depth = db_desc.first ? &texture_cache.GetImage(db_desc.first).info : nullptr;
-        FrameCapture::BeginPass(colors.data(), state.num_color_attachments, depth);
+        if (FrameCapture::BeginPass(colors.data(), state.num_color_attachments, depth) ==
+            FrameCapture::PassEvent::Ended) {
+            FinishPickCapture();
+        }
     }
     if (key.motion_vectors) {
         object_motion->Attach(state, state.width, state.height); // the G-buffer's motion target
@@ -700,7 +803,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     return state;
 }
 
-void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline) {
+void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline, DrawBindingContext& ctx) {
+    auto& push_data = ctx.push_data;
+    const auto& cb_descs = ctx.cb_descs;
+    const auto& db_desc = ctx.db_desc;
     // BB_UI_DRAWS=<file>: while it exists, one frame's UI draws (on another aspect ratio, or in
     // the upscaler's UI phase) are logged (then it is removed).
     static const char* trace_file = bb_env("BB_UI_DRAWS");

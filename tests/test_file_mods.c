@@ -10,6 +10,15 @@ int32_t runtime_guest_errno(int e) { return e; }
 void runtime_memory_note_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
+/* The census lives in libbbgpu, which this test does not link. */
+int bbgpu_coherence_census;
+void bbgpu_coherence_note_write(uintptr_t address, uint64_t size, int source) {
+    (void)address; (void)size; (void)source;
+}
+int bbgpu_writer_census;
+void bbgpu_writer_note_write(uintptr_t address, uint64_t size, int source, uintptr_t caller) {
+    (void)address; (void)size; (void)source; (void)caller;
+}
 uintptr_t runtime_lookup(const RuntimeExport *table,size_t n,const char *name) {
     for (size_t i=0;i<n;++i) if (!strcmp(table[i].name,name)) return (uintptr_t)table[i].function;
     return 0;
@@ -29,7 +38,7 @@ int main(void) {
     for (int i=0;i<3;++i) {
         const char *path=i==0 ? "/app0/asset.dcx" : i==1 ? "/hostapp/asset.dcx" : "asset.dcx";
         int fd=(int)do_open(path,0,0); assert(fd>=3);
-        char content[8]={0}; assert(do_read(fd,content,6)==6 && !strcmp(content,"modded"));
+        char content[8]={0}; assert(do_read_caller(fd,content,6,0)==6 && !strcmp(content,"modded"));
         GuestStat info; assert(!do_stat(path,&info) && info.size==6);
         assert(!do_close(fd));
         assert(do_open(path,2,0)==-EROFS);

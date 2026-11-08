@@ -137,6 +137,37 @@ class ModTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mods.selected(self.moddir, config)
 
+    def test_manifest_mods_are_left_to_the_runtime(self):
+        a = self.mod('Manifest')
+        (a / 'mod.toml').write_text('name = "Manifest"\npriority = 10\n')
+        self.mod('Loose')
+        self.moddir.joinpath('Loose/dvdroot_ps4/chr/a.dcx').write_bytes(b'loose')
+        self.assertEqual(mods.selected(self.moddir, None), ['Loose'])
+        result = mods.build_overlay(self.game, self.root / 'out', [('Loose', self.moddir / 'Loose')])
+        self.assertEqual((result / 'dvdroot_ps4/chr/a.dcx').read_bytes(), b'loose')
+
+    def test_single_manifest_root_is_not_merged(self):
+        root = self.moddir / 'One'
+        (root / 'dvdroot_ps4' / 'chr').mkdir(parents=True)
+        (root / 'dvdroot_ps4' / 'chr' / 'a.dcx').write_bytes(b'one')
+        (root / 'mod.toml').write_text('name = "One"\nenabled = false\n')
+        self.assertEqual(mods.selected(root, None), [])
+        self.assertEqual(mods.manifest_selected(root), [])
+        (root / 'mod.toml').write_text('name = "One"\n')
+        self.assertEqual(mods.manifest_selected(root), ['One'])
+
+    def test_manifest_enabled_state_for_save_backup(self):
+        for name, enabled in [('A', True), ('B', False), ('C', True)]:
+            folder = self.moddir / name
+            folder.mkdir(parents=True)
+            (folder / 'mod.toml').write_text(
+                f'name = "{name}"\nenabled = {"true" if enabled else "false"}\n')
+            (folder / 'dvdroot_ps4').mkdir()
+        self.assertEqual(mods.manifest_selected(self.moddir), ['A', 'C'])
+        (self.moddir / 'enabled.toml').write_text(
+            'enabled = ["B"]\ndisabled = ["C"]\n')
+        self.assertEqual(mods.manifest_selected(self.moddir), ['A', 'B'])
+
     def test_run_uses_overlay_propagates_exit_and_cleans_view(self):
         self.mod('A')
         python = self.root / 'python'

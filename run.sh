@@ -18,6 +18,9 @@ fi
 data=${BB_DATA_DIR:-.}
 out=$data/out
 mkdir -p "$out"
+# The runtime reads the same folder as scripts/mods.py (a manifest mod is applied there, a
+# loose one is merged before the game starts).
+export BB_MODS_DIR=${BB_MODS_DIR:-$data/mods}
 export BB_CONFIG=${BB_CONFIG:-$data/bbport.ini}
 # GPU paths are initialized when libbbgpu is loaded, before bbgpu_init receives --user.
 # Select the same user directory now, including for an AppImage or a separate save profile.
@@ -55,8 +58,6 @@ if [[ ${BB_SAVE_LOG:-} == 1 ]]; then
     # Bash builtins only (the AppImage's PATH has no tee).
     exec > >(while IFS= read -r line || [[ -n $line ]]; do printf '%s\n' "$line"; printf '%s\n' "$line" >&$log_fd; done) 2>&1
 fi
-# The port's version (VERSION, issue #307), first in every log.
-[[ -f VERSION ]] && echo "bbport $(<VERSION)"
 if [[ -z ${PYTHON:-} ]]; then
     PYTHON=$(command -v python3 || true)
     if [[ -z $PYTHON ]]; then
@@ -66,10 +67,36 @@ if [[ -z ${PYTHON:-} ]]; then
     fi
 fi
 if [[ -z ${PYTHON:-} ]]; then echo 'Install Python 3 or set PYTHON.' >&2; exit 1; fi
+# The build's identity (scripts/build_identity.py, issue #307), first in every log: the version,
+# the commit and whether this is an official signed build or a fork/self-built one.
+version=unknown
+[[ -f VERSION ]] && version=$(<VERSION)
+identity=
+if [[ -f scripts/build_identity.py ]]; then
+    if [[ -n ${BB_PREBUILT:-} ]]; then
+        # stderr is dropped: a failing helper must not put its error above the identity line.
+        identity=$("$PYTHON" scripts/build_identity.py line --root "$PWD" 2>/dev/null) || identity=
+    else
+        # The source build below regenerates this manifest: create it now so the first line names
+        # the build this run is about to produce, not the previous one.
+        if ! identity=$("$PYTHON" scripts/build_identity.py create --root "$PWD" --out out/build-id 2>/dev/null); then
+            identity=
+            # Show the real error (for example a missing BINE_SIGNING_KEY) and stop: the build
+            # below would fail the same way.
+            "$PYTHON" scripts/build_identity.py create --root "$PWD" --out out/build-id >&2
+            exit 1
+        fi
+    fi
+fi
+[[ -n $identity ]] || identity="bine $version (unknown) unofficial build (fork/self-built)"
+echo "$identity"
 # BB_GAME_DIR: the game's folder (eboot.bin, sce_module, ...); default next to this directory.
 game=${BB_GAME_DIR:-../CUSA03173}
 if [[ ! -f $game/eboot.bin ]]; then echo "No eboot.bin in $game (set BB_GAME_DIR)." >&2; exit 1; fi
 original_game=$game
+# The runtime applies manifest mods itself (src/runtime_mods.c) after the game starts; this
+# script keeps merging the old loose mods and tells the runtime which ones are already in place.
+export BB_MODS_LEGACY_MERGED=1
 game=$("$PYTHON" scripts/mods.py "$game" --out "$out" \
     --mods-dir "${BB_MODS_DIR:-$data/mods}" --config "${BB_MODS_CONFIG:-$data/mods.json}" \
     --enabled "${BB_MODS_ENABLED:-1}" \
@@ -238,67 +265,6 @@ else
     bash build.sh
     probe=${BB_PROBE:-out/bb-probe}  # BB_PROBE: a wrapper (gdb) around it
 fi
-# Online play (BB_ONLINE=1, launcher: Online; the online module gpu/bbnet20): the game's own server
-# goes to the community server, summon signs to the shadNet WebAPI (scripts/online.py).
-if [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
-    # The shadPS4 0.20 module (gpu/bbnet20) answers both pools: Seamless Hunt (shadNet with BBSC) and
-    # The Hunter's Dream (BB_NET_BACKEND=thd, without BBSC).
-    if [[ ${BB_NET_BACKEND:-} == thd ]]; then
-        unset BB_BBSC
-    fi
-    if [[ -z ${BB_NET_MODULE:-} ]]; then
-        if [[ -n ${BB_PREBUILT:-} ]]; then BB_NET_MODULE=$PWD/bin/gpu/libbbnet20.so; else BB_NET_MODULE=$PWD/out/gpu/libbbnet20.so; fi
-        export BB_NET_MODULE
-    fi
-    export BB_SHADNET_SERVER=${BB_SHADNET_SERVER:-play.seamlesshunt.com:31313}
-    # HTTPS needs CA certificates: OpenSSL from Nix looks only in its own store path (the
-    # packaged wrapper brings a bundle; from source the system's is taken).
-    if [[ ! -r ${SSL_CERT_FILE:-} ]]; then
-        for bundle in "${NIX_SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem /etc/ssl/ca-bundle.pem; do
-            [[ -n $bundle && -r $bundle ]] && { export SSL_CERT_FILE=$bundle; break; }
-        done
-    fi
-    [[ -n ${BB_SHADNET_WEBAPI:-} ]] || export BB_SHADNET_WEBAPI=http://${BB_SHADNET_SERVER%:*}:31315
-    # BBSC: its game server on this PC when the server's own does not answer (online.py
-    # bbsc-local). It lives as long as the game: a watcher stops it when this process (exec'd into
-    # the game below) is gone. Messages and bloodstains are then this PC's only.
-    if [[ ${BB_BBSC:-0} == 1 && -f scripts/bbsc_gameserver/bbsc_gameserver.py ]]; then
-        bbsc_shadnet=$("$PYTHON" scripts/online.py bbsc-local) || bbsc_shadnet=
-        if [[ -n $bbsc_shadnet ]]; then
-            bbsc_dir=${BB_USER_DIR:-$data/user}/bbsc
-            mkdir -p "$bbsc_dir/logs"
-            game_pid=$$
-            if ! (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
-                ( "$PYTHON" scripts/bbsc_gameserver/bbsc_gameserver.py --shadnet "$bbsc_shadnet" \
-                      --host 127.0.0.1 --port 20443 --relay-port 0 --no-bbhost --no-playlog \
-                      --data "$bbsc_dir/online-data.json" --log-dir "$bbsc_dir/logs" \
-                      > "$bbsc_dir/logs/gameserver-console.log" 2>&1 &
-                  server_pid=$!
-                  while kill -0 "$game_pid" 2>/dev/null && kill -0 "$server_pid" 2>/dev/null; do sleep 2; done
-                  kill "$server_pid" 2>/dev/null ) &
-                echo "Co-op: BBSC game server on 127.0.0.1:20443 (summons -> $bbsc_shadnet:31315)"
-            else
-                echo "Co-op: a game server answers on 127.0.0.1:20443 already: used"
-            fi
-            export BB_COMMUNITY_SERVER=http://127.0.0.1
-        fi
-    fi
-    user_data=${BB_USER_DIR:-$data/user}
-    if [[ ${BB_NET_BACKEND:-} == thd ]]; then
-        # The Hunter's Dream (bbhost's protocol): the account comes from the launcher's Discord sign-in.
-        if [[ -z ${BB_THD_TOKEN:-} || -z ${BB_THD_ONLINE_ID:-} ]]; then
-            echo "The Hunter's Dream: not signed in (launcher: Online -> Sign in with Discord)." >&2; exit 1
-        fi
-        thd_out=$("$PYTHON" scripts/online.py thd-overrides --user "$user_data") || exit 1
-        SHADPS4_HTTP_HOST_OVERRIDES_JSON=$(sed -n 1p <<<"$thd_out")
-        thd_base=$(sed -n 2p <<<"$thd_out")
-        export SHADPS4_HTTP_HOST_OVERRIDES_JSON BB_THD_SERVER=${BB_THD_SERVER:-$thd_base:18671} BB_THD_AUTH=${BB_THD_AUTH:-$thd_base}
-        unset BB_SHADNET_SERVER BB_SHADNET_WEBAPI BB_SHADNET_NPID BB_SHADNET_PASSWORD BB_SHADNET_TOKEN
-    else
-        SHADPS4_HTTP_HOST_OVERRIDES_JSON=$("$PYTHON" scripts/online.py overrides --user "$user_data") || true
-        export SHADPS4_HTTP_HOST_OVERRIDES_JSON
-    fi
-fi
 # Shader recipes (gpu/render/shader_rebuild.h): the shaders of the recorded game, translated for
 # this GPU by a background process at start, the code read from the game's own files.
 if [[ -z ${BB_SHADER_RECIPES+set} && -f shader_recipes.bin ]]; then
@@ -311,7 +277,7 @@ if [[ -z ${BB_IMAGE_SHAPES+set} && -f image_shapes.txt ]]; then
 fi
 export BB_SHADER_GAME_DIR=${BB_SHADER_GAME_DIR:-$(realpath "$original_game")}
 # Steam overlay (#77, #217: Shift+Tab, Remote Play, the controller's Steam Input layout): the
-# packaged entry (packaging/bbport-entry.c) keeps Steam's preload out of the launcher and names it
+# packaged entry (packaging/bine-entry.c) keeps Steam's preload out of the launcher and names it
 # in BB_STEAM_OVERLAY; the game alone loads it, with its Vulkan layer. BB_STEAM_OVERLAY=0: off.
 if [[ -n ${BB_STEAM_OVERLAY:-} && $BB_STEAM_OVERLAY != 0 && -f $BB_STEAM_OVERLAY ]]; then
     export LD_PRELOAD=$BB_STEAM_OVERLAY ENABLE_VK_LAYER_VALVE_steam_overlay_1=1

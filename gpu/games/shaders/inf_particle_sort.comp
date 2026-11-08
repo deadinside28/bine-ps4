@@ -1,0 +1,257 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+// inFAMOUS Second Son: stands in for the captured particle-list merge, cs_0xa16fa93a
+// (art/cache/all_shaders.xpps, OrbShdr footer 0x77620; the game's program is a merge-path sort).
+// Ported from axylpup/shadPS4, branch second-son,
+// src/video_core/host_shaders/infamous_particle_sort.comp (GPL-2.0-or-later): the merge search,
+// the dispatch contract and the guard are theirs; the verify counters and the device-address
+// plumbing are bine's. See NOTICE.
+//
+// Why: the captured program reads lanes' storage-buffer writes with no barrier between the
+// steps it runs inside one dispatch (the two 32-lane halves of a wave64 race), and its loop
+// doubles a width the game passes in a buffer: a zero width never ends (TDR). This version keeps
+// the exact merge (including the tie rule), the widths the captured loop runs and the buffer
+// toggling, and adds the group barrier the in-group steps need; a step whose runs cross groups
+// is only ordered by the game's own barrier between dispatches (the verify counters report
+// whether the game ever puts such a step among several in one dispatch).
+// The captured loop runs the step at every width up to last_width and stops once the next
+// doubling would pass it (2 * width > last_width); last_width need not be a power of two.
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Count { uint data[]; } count_buf;
+layout(set = 0, binding = 1, std430) buffer Indirect { uint data[]; } indirect_buf;
+layout(set = 0, binding = 2, std430) readonly buffer Params { uint data[]; } params;
+layout(set = 0, binding = 3, std430) coherent buffer A { uint data[]; } a_buf;
+layout(set = 0, binding = 4, std430) coherent buffer B { uint data[]; } b_buf;
+
+// Shader::PushData: ud_regs at words 4..19, the buffers' sub-alignment offsets at words 20..29
+// (one byte per buffer), the last two words are unused by this program.
+layout(push_constant, std430) uniform Push {
+    uint words[32];
+} pc;
+
+#ifdef INF_SORT_VERIFY
+// Only the verify variant has a counter to write; its address travels in the two push words the
+// captured program never reads (INF_SORT_VERIFY's host side fills them).
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer SortGuard {
+    uint hits;        // dispatches whose widths the guard refused (0/overflow)
+    uint first;       // the refused first width
+    uint last;        // the refused last width
+    uint overflow;    // refused by the doubling wrap
+    uint checked;     // dispatches checked
+    uint in_viol;     // lanes whose input run was not sorted (the previous dispatch's writes
+                      // were not visible, or something else wrote the list)
+    uint in_groups;   // groups with any such lane
+    uint out_viol;    // lanes out of order after this dispatch's in-group step (this is wrong)
+    uint worst_width; // the largest first width that saw an input violation
+    uint count_seen;  // the element count of the last checked dispatch
+    uint multi;       // dispatches whose loop ran more than one step
+    uint wide_multi;  // those with a first width above a group's 64 (a group barrier cannot order)
+    uint steps_max;   // the most steps one dispatch ran
+    uint first_seen;  // the widths of the last checked dispatch
+    uint last_seen;
+};
+
+uvec2 guard_addr() {
+    return uvec2(pc.words[30], pc.words[31]);
+}
+
+bool guard_on() {
+    return pc.words[30] != 0u || pc.words[31] != 0u;
+}
+
+void guard_hit(uint first, uint last, bool overflow) {
+    if (!guard_on() || gl_LocalInvocationIndex != 0u || gl_WorkGroupID.x != 0u) {
+        return;
+    }
+    SortGuard g = SortGuard(guard_addr());
+    atomicAdd(g.hits, 1u);
+    g.first = first;
+    g.last = last;
+    if (overflow) {
+        atomicAdd(g.overflow, 1u);
+    }
+}
+#else
+// Without the counters nothing may dereference the push words: the plain variant leaves the
+// guard a no-op (the loop still stops where the captured one would time out).
+bool guard_on() {
+    return false;
+}
+
+void guard_hit(uint first, uint last, bool overflow) {}
+#endif
+
+// The captured program reads each guest buffer at its V# address aligned down to the device's
+// storage alignment; the shader adds the rest from PushData (zero where alignment is 4).
+uint offset_words(uint binding) {
+    return ((pc.words[20 + binding / 4] >> ((binding % 4) * 8)) & 255u) / 4;
+}
+
+uvec2 load_pair(bool from_a, uint index) {
+    uint offset = offset_words(from_a ? 3u : 4u) + index * 2;
+    if (from_a) {
+        return uvec2(a_buf.data[offset], a_buf.data[offset + 1]);
+    }
+    return uvec2(b_buf.data[offset], b_buf.data[offset + 1]);
+}
+
+void store_pair(bool to_a, uint index, uvec2 value) {
+    uint offset = offset_words(to_a ? 3u : 4u) + index * 2;
+    if (to_a) {
+        a_buf.data[offset] = value.x;
+        a_buf.data[offset + 1] = value.y;
+    } else {
+        b_buf.data[offset] = value.x;
+        b_buf.data[offset + 1] = value.y;
+    }
+}
+
+// The merge path of the captured program: the lane's rank in the merged run comes from a search
+// over the two halves of width `width`, with the same bounds, the same partial tail and the same
+// tie rule (equal keys take the right half).
+uvec2 merge_pair(bool from_a, uint index, uint count, uint width) {
+    uint rank = index & (width - 1);
+    uint start = index - rank;
+    uint half_width = width / 2;
+    uint right = start + half_width;
+    if (right >= count) {
+        return load_pair(from_a, index);
+    }
+    uint left_size = min(half_width, count - start);
+    uint right_size = min(half_width, count - right);
+    uint low = rank > right_size ? rank - right_size : 0;
+    uint high = min(rank, left_size);
+    while (low < high) {
+        uint mid = (low + high) / 2;
+        uvec2 left_item = load_pair(from_a, start + mid);
+        uvec2 right_item = load_pair(from_a, right + rank - mid - 1);
+        if (uintBitsToFloat(left_item.x) > uintBitsToFloat(right_item.x)) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    uint left_rank = low;
+    uint right_rank = rank - low;
+    if (left_rank >= left_size) {
+        return load_pair(from_a, right + right_rank);
+    }
+    if (right_rank >= right_size) {
+        return load_pair(from_a, start + left_rank);
+    }
+    uvec2 left_item = load_pair(from_a, start + left_rank);
+    uvec2 right_item = load_pair(from_a, right + right_rank);
+    return uintBitsToFloat(left_item.x) > uintBitsToFloat(right_item.x) ? left_item : right_item;
+}
+
+#ifdef INF_SORT_VERIFY
+shared uint s_group_viol;
+#endif
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint count = count_buf.data[offset_words(0)];
+    uint first_width = params.data[offset_words(2)];
+    uint last_width = params.data[offset_words(2) + 1];
+    // The captured program writes the draw's vertex count before it looks at the widths.
+    if (index == 0 && pc.words[4] > 0) {
+        indirect_buf.data[offset_words(1)] = count * 4;
+    }
+
+    // The captured loop doubles `width`; a zero (fresh memory at boot) would never end it, and a
+    // driver resets the device on the timeout. Every lane of a group takes this branch together
+    // (the widths are uniform), so no barrier is skipped. A first width above the last one is
+    // legal for the captured loop (it runs one step); the exit test below handles it.
+    if (first_width == 0u) {
+        guard_hit(first_width, last_width, false);
+        return;
+    }
+
+    bool from_a = true;
+#ifdef INF_SORT_VERIFY
+    // The dispatch contract: at the start, runs of first_width / 2 are sorted in the source
+    // buffer. Checking them before this dispatch writes tells a missing barrier between
+    // dispatches (or another writer) from a mistake of this merge.
+    const uint run = first_width / 2u;
+    if (gl_LocalInvocationIndex == 0u) {
+        s_group_viol = 0u;
+    }
+    barrier();
+    if (guard_on() && run > 1u && index + 1u < count && ((index + 1u) % run) != 0u &&
+        uintBitsToFloat(load_pair(true, index).x) <
+            uintBitsToFloat(load_pair(true, index + 1u).x)) {
+        SortGuard g = SortGuard(guard_addr());
+        atomicAdd(g.in_viol, 1u);
+        atomicMax(g.worst_width, first_width);
+        g.count_seen = count;
+        s_group_viol = 1u;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && guard_on()) {
+        SortGuard g = SortGuard(guard_addr());
+        if (gl_WorkGroupID.x == 0u) {
+            atomicAdd(g.checked, 1u);
+        }
+        if (s_group_viol != 0u) {
+            atomicAdd(g.in_groups, 1u);
+        }
+    }
+#endif
+
+    // One step per width doubling: runs of at most 64 elements lie inside this group's lanes, so
+    // a group barrier orders the step's writes before the next step's reads (the captured
+    // program has no barrier at all). A wider run spans groups; the verify counters say whether
+    // the game ever runs such a step among several in one dispatch (it dispatches them one at a
+    // time in that case).
+    uint steps = 0;
+    for (uint width = first_width;; width *= 2) {
+        if (index < count) {
+            store_pair(!from_a, index, merge_pair(from_a, index, count, width));
+        }
+        ++steps;
+        memoryBarrierBuffer();
+        barrier();
+        // As the captured loop: the step at every width up to last_width, then stop once the
+        // next doubling would pass it (2 * width > last; the widths are powers of two times the
+        // first one, and last_width need not be a power of two).
+        if (width >= last_width || width > last_width - width) {
+#ifdef INF_SORT_VERIFY
+            // The last width's runs are all this step wrote; a run that fits the group is visible
+            // after the barrier above (and only pairs in one group are compared).
+            if (guard_on() && last_width <= 64u && index + 1u < count &&
+                (index & 63u) != 63u && ((index + 1u) % last_width) != 0u &&
+                uintBitsToFloat(load_pair(!from_a, index).x) <
+                    uintBitsToFloat(load_pair(!from_a, index + 1u).x)) {
+                SortGuard g = SortGuard(guard_addr());
+                atomicAdd(g.out_viol, 1u);
+            }
+            if (guard_on() && gl_LocalInvocationIndex == 0u && gl_WorkGroupID.x == 0u) {
+                SortGuard g = SortGuard(guard_addr());
+                atomicMax(g.steps_max, steps);
+                g.first_seen = first_width;
+                g.last_seen = last_width;
+                if (steps > 1u) {
+                    atomicAdd(g.multi, 1u);
+                    // `width` is the step just run: this is the widest one in the dispatch.
+                    if (width > 64u) {
+                        atomicAdd(g.wide_multi, 1u);
+                    }
+                }
+            }
+#endif
+            break;
+        }
+        if (width >= 0x80000000u) {
+            guard_hit(first_width, last_width, true); // the doubling would wrap to zero
+            break;
+        }
+        from_a = !from_a;
+    }
+}

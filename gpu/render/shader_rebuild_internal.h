@@ -42,6 +42,7 @@
 #include "render/pipeline.h"
 #include "render/pipeline_store.h"
 #include "render/shader_capture.h"
+#include "render/shader_scan.h"
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -182,70 +183,25 @@ public:
 private:
     /// DCX: "DCX\0", "DCS\0" with the sizes (big endian), "DCP\0DFLT", "DCA\0" and a zlib stream.
     static std::vector<u8> Inflate(const std::vector<u8>& dcx) {
-        const auto find = [&](const char* tag) -> size_t {
-            const void* at = memmem(dcx.data(), std::min<size_t>(dcx.size(), 0x100), tag, 4);
-            return at ? size_t(static_cast<const u8*>(at) - dcx.data()) : dcx.size();
-        };
-        const size_t dcs = find("DCS"), dca = find("DCA");
-        if (dcx.size() < 0x4c || std::memcmp(dcx.data(), "DCX", 4) != 0 || dcs + 8 > dcx.size() ||
-            dca + 8 > dcx.size()) {
-            return {};
-        }
-        const u32 size = u32(dcx[dcs + 4]) << 24 | u32(dcx[dcs + 5]) << 16 |
-                         u32(dcx[dcs + 6]) << 8 | u32(dcx[dcs + 7]);
-        std::vector<u8> out(size);
-        mz_ulong out_size = size;
-        if (mz_uncompress(out.data(), &out_size, dcx.data() + dca + 8, dcx.size() - dca - 8) !=
-            MZ_OK) {
-            return {};
-        }
-        out.resize(out_size);
-        return out;
+        std::vector<u8> out;
+        return BbShaderScan::InflateDcx(dcx, out, 0) ? std::move(out) : std::vector<u8>{};
     }
     void Scan(const std::vector<u8>& data, const std::unordered_set<u64>* wanted) {
-        constexpr size_t BlockSize = 28; // signature, version, flags/length, hash, crc32
-        for (size_t at = 0; at + BlockSize <= data.size();) {
-            const void* found = memmem(data.data() + at, data.size() - at, "OrbShdr", 7);
-            if (!found) {
-                break;
-            }
-            const size_t pos = size_t(static_cast<const u8*>(found) - data.data());
-            at = pos + 1;
-            if (pos + BlockSize > data.size()) {
-                break;
-            }
-            u32 bits;
-            u64 hash;
-            std::memcpy(&bits, data.data() + pos + 8, sizeof(bits));
-            std::memcpy(&hash, data.data() + pos + 16, sizeof(hash));
-            const size_t length = bits >> 8;
-            if (length < 8 || length % 4 || length > pos || programs.contains(hash) ||
-                (wanted && !wanted->contains(hash))) {
+        std::vector<BbShaderScan::Program> found;
+        BbShaderScan::ScanBuffer(data, found);
+        for (const auto& program : found) {
+            if (programs.contains(program.hash) || (wanted && !wanted->contains(program.hash))) {
                 continue;
             }
-            // The program's first instruction (s_mov_b32 vcc_hi, literal) holds the block's offset,
-            // as Gcn::FindBinaryInfo reads it; padding may follow the code before the block.
-            const u8* start = nullptr;
-            for (size_t offset = length; offset <= std::min(pos, length + 1024); offset += 4) {
-                const u8* at = data.data() + pos - offset;
-                u32 words[2];
-                std::memcpy(words, at, sizeof(words));
-                if (words[0] == 0xBEEB03FFu && size_t(words[1] + 1) * 8 == offset) {
-                    start = at;
-                    break;
-                }
-            }
-            if (!start) {
-                continue;
-            }
-            std::vector<u32> code(length / sizeof(u32));
-            std::memcpy(code.data(), start, length);
+            const u8* start = data.data() + program.code_offset;
+            std::vector<u32> code(program.length / sizeof(u32));
+            std::memcpy(code.data(), start, program.length);
             u64 head;
             std::memcpy(&head, start, sizeof(head));
-            by_head.emplace(head, hash);
-            locations.emplace(hash, std::pair{source, base + pos});
-            starts.emplace(hash, base + size_t(start - data.data()));
-            programs.emplace(hash, std::move(code));
+            by_head.emplace(head, program.hash);
+            locations.emplace(program.hash, std::pair{source, base + program.header_offset});
+            starts.emplace(program.hash, base + program.code_offset);
+            programs.emplace(program.hash, std::move(code));
         }
     }
 

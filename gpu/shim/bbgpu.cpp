@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "memory/chunk_epoch.h"
 #include "bbport_affinity.h"
 #include "shim/bb_env.h"
 #include "bbport_write_log.h"
 #include "bbport_frame_rate.h"
 #include "bbport_game_menu.h"
 #include "bbport_gnm_hooks.h"
+#include "gnm_lib/bbport_gnm_lib.h"
+#include "bbport_mod_lua.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
 #include "bbport_guest_hooks.h"
@@ -33,12 +36,15 @@
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
 #include "platform/errors.h"
+#include "platform/f16c_emulation.h"
+#include "platform/sse4a_emulation.h"
 #include "core/libraries/libs.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "core/signals.h"
 #include "sdl_window.h"
 #include "render/rasterizer.h"
+#include "render/driver_pcache.h"
 #include "games/game_profile.h"
 
 extern "C" {
@@ -87,6 +93,7 @@ void SymbolsResolver::AddSymbol(const char* nid, const char* library, const char
 namespace Core {
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
     rasterizer = rasterizer_;
+    BbMem::ChunkEpoch::Init(); // BB_CHUNK_COHERENCE: before the hooks, so no bump is missed
     // Existing guest mappings are replayed by the runtime when hooks are installed.
     runtime_memory_set_gpu_hooks(
         [](uintptr_t address, uint64_t size) {
@@ -277,6 +284,9 @@ static void StartProfileWriter() {
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
     BbAffinity::Start();
+    // The user folder is part of the game profile search (profiles/<game>.toml): set it before
+    // Select reads the profile.
+    if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
     // What the translator knows about this game (games/), before anything asks for it.
     Game::Select(config->serial);
     // Its direct memory allocations the GPU never uses stay host memory (BB_HOST_ONLY_DEFAULT=0: none).
@@ -311,6 +321,8 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
             SDL_Delay(2);
         }
         LOG_INFO(Frontend, "Window closed by user");
+        // _Exit runs no destructors: the driver's pipeline cache is saved here.
+        Vulkan::DriverPcache::SaveOnExit();
         std::fflush(stdout);
         std::_Exit(0);
     });
@@ -356,10 +368,55 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
     return BbFreeCheck::OnStaleTrapFault(reinterpret_cast<std::uint64_t>(address)) ? 1 : 0;
 }
 
+extern "C" void bbgpu_gnm_imports(const char* names, uint64_t stride, uint64_t count) {
+    BbGnmLib::SetImportedNames(names, stride, count);
+}
+
 extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
+    bbgpu_patch_image_ranges(image, size, nullptr, 0, 0);
+}
+
+extern "C" void bbgpu_patch_image_ranges(unsigned char* image, uint64_t size,
+                                         const BbGpuImageRange* ranges, uint64_t range_count,
+                                         uint32_t sdk_version) {
+    static_assert(sizeof(BbGpuImageRange) == sizeof(BbGnmLib::ImageRange));
+    static_assert(offsetof(BbGpuImageRange, address) == offsetof(BbGnmLib::ImageRange, address));
+    static_assert(offsetof(BbGpuImageRange, size) == offsetof(BbGnmLib::ImageRange, size));
+    const auto* gnm_ranges = reinterpret_cast<const BbGnmLib::ImageRange*>(ranges);
+    BbGnmLib::PatchImage(image, size, sdk_version, gnm_ranges, range_count);
     BbGnmHooks::PatchImage(image, size);
     BbGameMenu::PatchImage(image, size);
     BbFrameRate::PatchImage(image, size);
+    BbModLua::PatchImage(image, size);
+}
+
+extern "C" int bbgpu_handle_illegal_instruction(void* ucontext) {
+    return Platform::HandleSse4aIllegalInstruction(ucontext) ? 1 : 0;
+}
+
+extern "C" void bbgpu_patch_sse4a(unsigned char* code, uint64_t size) {
+    Platform::InstallSse4aSites(code, size);
+    Platform::PatchSse4aSites(code, size);
+}
+
+extern "C" void bbgpu_sse4a_report(void) {
+    Platform::ReportSse4aStats();
+}
+
+extern "C" uint64_t bbgpu_patch_f16c(unsigned char* code, uint64_t size, uint64_t* installed,
+                                     uint64_t* unhookable) {
+    const Platform::F16cPatchResult result = Platform::PatchF16cSites(code, size);
+    if (installed) {
+        *installed = result.installed;
+    }
+    if (unhookable) {
+        *unhookable = result.unhookable;
+    }
+    return result.sites;
+}
+
+extern "C" void bbgpu_f16c_report(void) {
+    Platform::ReportF16cStats();
 }
 
 extern "C" unsigned bbgpu_symbol_count(void) {

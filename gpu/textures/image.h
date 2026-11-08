@@ -6,6 +6,7 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "common/types.h"
 #include "textures/image_info.h"
 #include "textures/image_view.h"
+#include "textures/texture_replace.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -89,11 +91,72 @@ struct Image {
     bool Overlaps(VAddr address, size_t size) const noexcept {
         return info.guest_address < address + size && address < info.guest_address + info.guest_size;
     }
+    /// A host replacement of the guest's texture (texture_replace.h): its own image, format, size
+    /// and mip count, which need not match the guest's; the guest's memory is not touched.
+    struct Replacement {
+        HostImage image;
+        vk::Format format = vk::Format::eUndefined;
+        Extent3D size{1, 1, 1};
+        u32 levels = 1;
+        vk::FormatFeatureFlags2 format_features{};
+        vk::ImageUsageFlags usage_flags{};
+        TextureReplace::Key key;
+        /// The file this image was uploaded from: a reload that finds the same one has nothing to do.
+        std::shared_ptr<const TextureReplace::ReplacedTexture> texture;
+        u64 generation = 0;
+        u64 bytes = 0;
+        /// The replacement image's layout state (the guest image keeps its own in `backing`).
+        vk::PipelineStageFlags2 state_stage = vk::PipelineStageFlagBits2::eAllCommands;
+        vk::AccessFlags2 state_access = vk::AccessFlagBits2::eNone;
+        vk::ImageLayout state_layout = vk::ImageLayout::eUndefined;
+        std::vector<ImageViewInfo> view_infos;
+        std::vector<ImageViewId> view_ids;
+        u32 last_view = 0;
+    };
+    Replacement& EnsureReplacement() {
+        if (!replacement) {
+            replacement = std::make_unique<Replacement>();
+        }
+        return *replacement;
+    }
+    bool HasReplacement() const {
+        return replacement != nullptr;
+    }
     vk::Image GetImage() const {
-        return backing->image.image;
+        return replacement ? vk::Image(replacement->image) : vk::Image(backing->image);
+    }
+    /// The guest's own image (a dump must read it, not the replacement).
+    vk::Image GetGuestImage() const {
+        return vk::Image(backing->image);
+    }
+    /// The layout of the image the bindings sample: the replacement keeps its own state.
+    vk::ImageLayout GetStateLayout() const {
+        return replacement ? replacement->state_layout : backing->state.layout;
+    }
+    /// BB_TEX_STATE_FAST: the whole image (no subresource parts) already has this layout, access
+    /// and stage, so a transition request would change nothing at all. Compared exactly: other
+    /// access bits or a narrower recorded stage still take the transition, which widens the stage;
+    /// the next write barrier must not miss reads recorded at another stage.
+    bool WholeInState(vk::ImageLayout layout, vk::AccessFlags2 access,
+                      vk::PipelineStageFlags2 stage) const {
+        if (replacement) {
+            return replacement->state_layout == layout && replacement->state_access == access &&
+                   replacement->state_stage == stage;
+        }
+        return backing && backing->subresource_states.empty() && backing->state.layout == layout &&
+               backing->state.access_mask == access && backing->state.pl_stage == stage;
+    }
+    vk::Format GetViewFormat() const {
+        return replacement ? replacement->format : info.pixel_format;
+    }
+    vk::FormatFeatureFlags2 GetViewFormatFeatures() const {
+        return replacement ? replacement->format_features : format_features;
+    }
+    vk::ImageUsageFlags GetViewUsage() const {
+        return replacement ? replacement->usage_flags : usage_flags;
     }
     vk::DeviceSize GetHostImageSize() const {
-        return backing->image.size_bytes;
+        return replacement ? replacement->bytes : backing->image.size_bytes;
     }
     bool IsTracked() const {
         return track_addr != 0 && track_addr_end != 0;
@@ -205,6 +268,15 @@ struct Image {
     u8 resident_level = 0;
     u64 lru_id{};
     u64 hash{};
+    /// A GPU-written image's guest bytes when it became MaybeCpuDirty (its pages given up): the
+    /// collector compares them before it writes the GPU's data back (TextureCache::KeepsGpuData).
+    u64 maybe_dirty_hash{};
+    /// The host replacement of this image, once a mod file matched its key (GetImage, views and
+    /// barriers then use it).
+    std::unique_ptr<Replacement> replacement;
+    /// The cache is re-uploading the guest copy before it copies or retargets the image: a fresh
+    /// replacement would make the copy sizes and the target usage disagree with the guest's.
+    bool suppress_replacement = false;
 
 private:
     static Common::IncrementalIdProvider<u64> next_uid;

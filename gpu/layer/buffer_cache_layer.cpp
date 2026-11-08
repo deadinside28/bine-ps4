@@ -80,17 +80,24 @@ void BufferCache::LayerPromote(const std::vector<u64>& blocks) {
         const u64 def = instance.GetTotalMemoryBudget() <= (u64{4} << 30) ? 32 : 256;
         return u64(env && *env ? std::strtoull(env, nullptr, 10) : def) << 20;
     }();
-    static u64 budget_frame = ~0ULL, spent = 0, deferred_bytes = 0;
-    const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    // The budget rolls with presented frames, not gpu_frames: that one moves only with the
+    // display pass (camera motion or the FSR 1 display path), so with BB_UPSCALER=none it stood
+    // still and the budget was spent once for the whole session. Every later copy went back into
+    // promote_candidates "for later frames" that never came: the level was read in place for
+    // minutes (84k lines, 20-25 FPS).
+    static u64 budget_frame = ~0ULL, spent = 0, deferred_this_frame = 0, reported_deferred = 0;
+    const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
     if (frame != budget_frame) {
         budget_frame = frame;
         spent = 0;
+        deferred_this_frame = 0;
+        reported_deferred = 0;
     }
     const auto promote_run = [&](u64 first, u64 end) -> u64 {
         const u64 bytes = (end - first) << block_shift;
         if (frame_budget != 0 && spent != 0 && spent + bytes > frame_budget) {
             promote_candidates.Add({first, end});
-            deferred_bytes += bytes;
+            deferred_this_frame += bytes;
             return 0;
         }
         spent += bytes;
@@ -134,12 +141,11 @@ void BufferCache::LayerPromote(const std::vector<u64>& blocks) {
         }
         promoted += moved;
     }
-    static u64 reported_deferred = 0;
-    if ((deferred_bytes >> 28) != (reported_deferred >> 28)) {
-        reported_deferred = deferred_bytes;
-        std::printf("Layer memory: %llu MiB of copies to VRAM left for later frames (budget %llu "
+    if ((deferred_this_frame >> 28) != (reported_deferred >> 28)) {
+        reported_deferred = deferred_this_frame;
+        std::printf("Layer memory: %llu MiB of copies to VRAM deferred this frame (budget %llu "
                     "MiB a frame)\n",
-                    (unsigned long long)(deferred_bytes >> 20),
+                    (unsigned long long)(deferred_this_frame >> 20),
                     (unsigned long long)(frame_budget >> 20));
     }
 }
@@ -744,7 +750,9 @@ void BufferCache::LayerDrainMirrorFrees() {
         return u64(env && *env ? std::strtoull(env, nullptr, 10) : 64) << 20;
     }();
     static u64 frame = ~0ULL, freed = 0;
-    const u64 now = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    // As LayerPromote: presented frames, which move with BB_UPSCALER=none too (gpu_frames did not,
+    // so the 64 MiB budget lasted the whole session).
+    const u64 now = BbStats::frame_number.load(std::memory_order_relaxed);
     if (now != frame) {
         frame = now;
         freed = 0;

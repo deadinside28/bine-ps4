@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (90)
+## Settings (103)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -16,10 +16,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_ANISO` | =N: anisotropic filtering of scene textures (default 16) |
 | `BB_ASYNC_PIPELINES` | =0: new pipelines of passes drawn every frame compiled at once instead of skipping a draw for a frame or two |
 | `BB_AUTO_RENDER_RES` | =1: render resolution picked from the measured frame rate |
-| `BB_BBSC` | =1: seamless co-op (BBSC), the launcher's co-op switch |
-| `BB_BBSC_LOCAL_SERVER` | =1 / auto (default) / 0: the BBSC game server on this PC (scripts/bbsc_gameserver) |
 | `BB_BUTTON_PROMPTS` | =0: the game's PlayStation button icons always |
-| `BB_COMMUNITY_SERVER` | URL of the online pool server (default: the community server) |
 | `BB_CONFIG` | =path: the controls file (default bbport.ini) |
 | `BB_CONTENT_SKU` | =full / ...: the content profile run.py prepares |
 | `BB_CURSOR` | =0: the system's mouse cursor instead of the port's |
@@ -48,10 +45,26 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_GAMES_DATA` | other games' data (saves, prepared images): BB_GAMES_DATA/<game> instead of games/<game>/data |
 | `BB_GAME_DIR` | the game's folder (with eboot.bin) |
 | `BB_GAME_MENU` | =0: no port pages in the game's System menu |
+| `BB_GAME_PATCHES` | =name;name: patches of games/<game>/patches.xml marked isEnabled="false" applied (inFAMOUS on a Steam Deck: "Render at 960x540 (test);Output 1280x720") |
+| `BB_GAME_PATCHES_OFF` | =name;name: patches of games/<game>/patches.xml left out |
+| `BB_GAME_PROFILES_DIR` | the folder of knowledge profiles (default: <data>/profiles, <user>/profiles, ./profiles) |
 | `BB_GPU_ID` | =N: the GPU to use, by Vulkan index (the launcher's) |
 | `BB_GPU_PROFILE` | =1: GPU profiler: time per labelled pass in the log (the launcher's) |
 | `BB_HDR` | =1: HDR output allowed |
 | `BB_HUD_ANCHOR` | =0: on wide screens the HUD stays in the 16:9 middle |
+| `BB_INF_FSR1` | =1: inFAMOUS Second Son: FSR 1 (EASU + RCAS) in the display pass over the game's finished frame (the profile's path; off by default; takes precedence over BB_INF_TAA_FSR) |
+| `BB_INF_PARTICLE_SORT` | =1: inFAMOUS Second Son: the profile's particle-list sort shader (cs_0xa16fa93a) runs instead of the captured one (off by default; docs/inf_particle_sort.md) |
+| `BB_INF_PARTICLE_SORT_VERIFY` | =1: inFAMOUS particle sort: the replacement's verify variant, its counters printed about once a second (needs BB_INF_PARTICLE_SORT) |
+| `BB_INF_TAA_DEPTH_INVERTED` | =0: inFAMOUS: use the normal depth convention (default: reversed-Z, 1 near, 0 far) |
+| `BB_INF_TAA_DUMP` | =trigger: dump the inFAMOUS TAA replacement's output on the display pass |
+| `BB_INF_TAA_FSR` | =1 (FSR 3) / =4 (FSR 4.1.1): inFAMOUS Second Son: an upscaler in place of the game's own TAA resolve (off) |
+| `BB_INF_TAA_FSR4_AUTO_EXPOSURE` | =1: inFAMOUS FSR 4.1.1: use the model's auto exposure (default: off, pre-exposure 1) |
+| `BB_INF_TAA_FSR4_LINEAR` | =0: inFAMOUS FSR 4.1.1: feed the game's stored colour without sRGB decode/encode |
+| `BB_INF_TAA_FSR_KIND` | =fsr3 / fsr4 / fsr4lite / fsr4navi2 / fsr4auto: the inFAMOUS TAA replacement's provider (default: FSR 3) |
+| `BB_INF_TAA_JITTER` | =1: inFAMOUS TAA replacement: Halton(2,3) scene viewport jitter + FSR; =2: FSR only (diagnostic); =3/4: constant +0.5 px X/Y viewport test, native TAA; =game (5): FSR gets the game's own two-phase projection jitter (no port shift); off |
+| `BB_INF_TAA_NO_UI` | =1: inFAMOUS TAA replacement: leave the UI in the game's render-size target (diagnostic) |
+| `BB_INF_TAA_OUTPUT` | =WxH (1920x1080): the output size of the inFAMOUS TAA replacement |
+| `BB_INF_TAA_TRACE` | =1: inFAMOUS TAA replacement: print the resolve's inputs once |
 | `BB_INTEL_TONEMAP_FIX` | =0 / 1: Intel CPU tone mapping fix patch off / on (default on on Intel) |
 | `BB_JITTER` | =0 / 1: upscaler camera jitter (the menu's) |
 | `BB_JUMP_GAP_MS` | =N (default 70): pause around a keyboard jump while running |
@@ -65,17 +78,24 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_LOW_LATENCY` | =off / on / boost: NVIDIA Reflex / AMD Anti-Lag (the menu's) |
 | `BB_MENU_LANGUAGE` | =ru / en / ...: the port's menu language (default: the launcher's, else the system's) |
 | `BB_MENU_POINTER` | =0: no mouse pointer in the game's menus |
+| `BB_MODS_DIR` | the folder of folder mods (default <user>/mods; the launcher and run.sh set it; mod.toml mods are read here by the runtime) |
 | `BB_MODS_ENABLED` | =0: no mods |
+| `BB_MOD_ARCHIVES` | =0: files a mod places inside a BND archive are not rebuilt into the game's archive |
+| `BB_MOD_CACHE_DIR` | the folder of archives rebuilt for mods (default <user>/modcache) |
+| `BB_MOD_DCX_LEVEL` | =0..9: zlib level of a rebuilt .dcx archive (default 6; 0 stores it uncompressed) |
+| `BB_MOD_LUA` | =0: no Lua mods (<mod>/scripts/*.lua, docs/MODDING.md) |
+| `BB_MOD_PASSES` | =0: no full-screen GLSL passes on the final frame (<mod>/passes/*.frag, docs/MODDING.md) |
+| `BB_MOD_REQUIRE_SIGNED` | =1: only mods with a mod.sig package signature are applied (tools/mod-install.sh verifies it; the runtime checks that the file is there) |
+| `BB_MOD_SCRIPTS` | =0: .override / .patch.hks function files are not merged into a mod's plain-text HKS base |
 | `BB_MOUSE_AUTO_ROTATE` | =1: the game's camera auto rotation also with the mouse |
 | `BB_MOUSE_DEADZONE` | =N (default 16 of 127): mouse look dead zone |
 | `BB_NATIVE_MOUSE` | =0: mouse look through the right stick instead of the camera hook |
-| `BB_NET_BACKEND` | =thd: The Hunter's Dream online pool (the launcher's online pool) |
 | `BB_OBJECT_MOTION` | =0 / 1: motion vectors of moving objects (the menu's) |
-| `BB_ONLINE` | =1: online play (the launcher's) |
-| `BB_P2P_PORT` | =N: the UDP port for P2P online traffic (default 3658, 0: any) |
 | `BB_PAD_DEADZONE` | =N (default 5): stick inner dead zone |
 | `BB_PAD_DEADZONE_OUTER` | =N (default 127): stick outer limit |
 | `BB_PAD_MOTION` | =0 / 1: motion sensor emulation (over bbport.ini pad_motion) |
+| `BB_PAD_SENSORS` | =auto / 0 / 1: the controller's real motion sensors (over bbport.ini pad_sensors) |
+| `BB_PAD_TOUCH_SPLIT` | =auto / half / full: two touchpads as the DS4 panel (over bbport.ini pad_touch_split) |
 | `BB_PATCHES` | =name,...: extra patches by name (patches.py) |
 | `BB_PROCESS_PRIORITY` | =normal / above / high: process priority on Windows (default above) |
 | `BB_REACTIVE` | =1: FSR reactive mask (the menu's) |
@@ -85,26 +105,19 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_RENDER_RES` | =WxH: render resolution through the startup patch (compatibility) |
 | `BB_SAVE_LOG` | =1: the log and frame statistics also kept in logs/ |
 | `BB_SHADER_PROGRESS` | =0: no shader compilation progress on screen |
-| `BB_SHADNET_NPID` | the shadNet account name (the launcher's) |
-| `BB_SHADNET_PASSWORD` | the shadNet account password (the launcher's) |
-| `BB_SHADNET_SERVER` | the shadNet server |
-| `BB_SHADNET_TOKEN` | the shadNet account token (the launcher's) |
-| `BB_SHADNET_WEBAPI` | the shadNet web API server |
 | `BB_SKIP_CPU_CHECK` | =1: skip the check of the CPU's bsr/bsf behaviour before the game starts |
 | `BB_SKIP_GAME_CHECK` | =1: start with game files that did not pass the check |
 | `BB_TEXTURE_QUALITY` | texture quality over bbport.ini's texture_quality |
-| `BB_THD_ONLINE_ID` | The Hunter's Dream online name (the launcher's) |
-| `BB_THD_TOKEN` | The Hunter's Dream account token (the launcher's) |
+| `BB_TEX_REPLACE` | =1: sample host textures from <mods>/<mod>/textures/<key>.dds/.png (also on when such a folder exists; =0 off) |
 | `BB_TOYPAD` | =0: no LEGO toy pad device |
 | `BB_TOYPAD_FILE` | =file: figures on the toy pad (default <user>/toypad.txt) |
 | `BB_TOYPAD_NAMES` | =file: '<id> <name>' lines naming toy pad figures (default figure_ids.txt beside the figures file) |
 | `BB_TROPHY_KEY` | the trophy data key (from the environment or the port's .env) |
-| `BB_UPNP` | =1: UPnP port forwarding for online play |
 | `BB_UPSCALER` | =none / fsr3 / fsr4 / dlss / ...: the upscaler over the menu's (scripts, A/B) |
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (233)
+## Tuning (249)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -120,7 +133,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_AVPLAYER_ASYNC_READY` | =1: movie StateReady on the controller thread, as before (crashed at 200+ FPS) |
 | `BB_BDA_DEDICATED_MB` | =N: buffers with GPU addresses get dedicated memory from N MiB |
 | `BB_BIND_MEMO` | =0: every resource binding takes the full path (no memo) |
+| `BB_BIND_MEMO_SLOTS` | =2^n: slots of the reading-binding memo per thread (default 32768) |
 | `BB_BREADCRUMBS` | =0: no GPU breadcrumbs (what the GPU was drawing at a hang) |
+| `BB_CHUNK_COHERENCE` | =1 (default) / 0 / shadow: reading binding, constant-ring and v2 buffer memos keep the digest of their own 64 KiB chunks' change counters instead of the global CPU-change epoch, for ranges whose pages all have write traps (others stay on the global epoch); =0: global epoch everywhere; =shadow: counts the extra hits on BB_BIND_MEMO and checks each against the full path (mismatches must be 0) |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
 | `BB_CHUNK_UPLOADS` | =0: uploads through CPU staging instead of binding guest memory in place |
 | `BB_COMMIT_IMPORT_LOCKED` | =1: guest memory commits import under the lock |
@@ -139,6 +154,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_SKIP_SAME` | =0: off (default on): of the game's copy shader calls only the copies that change their destinations run (checked on thread bb:CopyFilter) |
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
+| `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
@@ -146,8 +162,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_MEMORY_ACCESS` | =1: shadPS4's direct memory access mode of the shader translator |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
-| `BB_DISABLE_HTTPS` | =1: the game's HTTPS requests go out as plain HTTP (online) |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
+| `BB_DRIVER_PCACHE` | =0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache) |
+| `BB_DRIVER_PCACHE_MAX_MB` | =N (512): the driver cache file's limit in MiB (0: no limit) |
 | `BB_FAST_WRITER_FAULTS` | =1: fast path for guest write faults (off: a device loss on a GTX 1050) |
 | `BB_FAULT_WINDOW` | =KiB: window unprotected around a guest write fault (default 256) |
 | `BB_FFX_OWN_SHADERS` | =0: FSR frame generation with the packaged shaders instead of the port's own |
@@ -163,10 +180,12 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FRAME_HOOKS` | =0: the community's frame rate patches instead of the port's hooks |
 | `BB_FSR3_FP32` | =1: FSR 3.1 without its FP16 shader variants (#85) |
 | `BB_FSR3_WAVE32` | =1: FSR 3.1 without its wave64 shader variants (#85) |
+| `BB_FSR411_SCRATCH` | =bytes: FSR 4.1.1 replay scratch buffer size (default: per model; diagnostics) |
 | `BB_FSR4_LINEAR` | =0: FSR 4 gets the encoded frame as before |
 | `BB_FSR4_OPT` | =0: FSR 4 v07 passes without the optimized set (opt/) |
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
+| `BB_GCN_NAN` | =1: the PS4 GPU's rules for NaN and infinity in shaders (min/max/med3, the clamp modifier, legacy MAC/MAD, clamped rcp/rsq, negated compares) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |
 | `BB_GC_IDLE_SECONDS` | =N (default 20): unused textures evicted after N seconds |
 | `BB_GC_LIVE_BUDGET` | =0: texture cache marks from the startup budget instead of the driver's current one |
@@ -181,6 +200,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPU_WRITES_IN_PLACE` | =1: GPU-written buffers in place with write tracking, as before |
 | `BB_GPU_WRITE_TWINS` | =1: VRAM twins of GPU-written guest pages |
 | `BB_GPU_WRITE_TWINS_MAX` | =N: pages with at most N GPU-written ranges get twins (default 1024) |
+| `BB_GUEST_FPU` | =0: the main thread and guest threads keep the host's MXCSR/x87 state (default: the PS4's 0x9fc0/0x037f) |
 | `BB_GUEST_HOOKS` | =0: no guest code hooks at all (aspect ratio, HUD, mouse, fixes) |
 | `BB_GUEST_LAZY` | =1: lazy guest memory with the layer's memory module (off: broke buffers) |
 | `BB_GUEST_MEMORY` | =dmabuf / host / private: how guest memory is shared with the GPU (default per vendor) |
@@ -197,6 +217,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HEAP_SHRINK_DELAY` | =seconds (default 60): a piece free this long is given back |
 | `BB_HEAP_TOP_HOOK` | =0: without the hook on allocations from the heap's top |
 | `BB_HIT_COLLECTOR_CAP` | =N (default 65536): hits per call before the overflow fix takes over |
+| `BB_HLE_FLATBUF` | =0: the image copy/clear substitutions do not take a shader's flattened user-data buffer into account (off) |
 | `BB_HONEST_DRAIN_FLUSH` | =0: no flush when the GPU is on its last submission |
 | `BB_HONEST_FLIPS` | =1 (experiment): a flip completes once the GPU has finished the frame |
 | `BB_HONEST_FLUSH_US` | =N (default 2000): submissions batched over N microseconds while the GPU has work |
@@ -208,6 +229,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HOT_EFFECTS` | =0: effect settings applied as patches at start instead of live |
 | `BB_HOT_PAGES` | =1: hot page tracking |
 | `BB_HOT_VERTEX_COPY` | =1: vertex data bound in place copied into VRAM once per submission (no reads over the bus per pass) |
+| `BB_IDLE_FLUSH_DRAWS` | =N (default 64 on integrated GPUs, else 0 = off): every N draws recorded, the work so far goes to an idle GPU without waiting for the guest submission's end |
 | `BB_IMAGE_RECYCLE_MB` | =N (default 256, 0 off): memory of freed images kept for reuse |
 | `BB_IMAGE_RECYCLE_SECONDS` | =N (default 90): recycled images older than this go |
 | `BB_IMAGE_SPARES` | =1 / 0: spare images made ahead on a thread (default on on Windows) |
@@ -215,6 +237,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_IMAGE_TRAPS` | =0: no write traps on image memory |
 | `BB_IMPORT_GRANULE_MB` | =N (2..64, default 32): lazy guest memory import granule |
 | `BB_IMPORT_OVERLAP_MB` | =N: overlap budget of lazy imports |
+| `BB_IMPORT_PARALLEL` | =0: shader recipe import translates in one process (the old path); =1 (default): every available CPU |
+| `BB_IMPORT_THREADS` | =N (1-16): processes translating shader recipes at start (default: available CPUs minus one, at most 12) |
 | `BB_INDIRECT_GUARD` | =0: indirect draw and dispatch counts used as the game gives them |
 | `BB_INDIRECT_GUARD_MAX` | =N (default 4M): indirect dispatch groups allowed in all |
 | `BB_INDIRECT_GUARD_MAX_VERTICES` | =N (default 64M): indirect draws over this run nothing |
@@ -253,10 +277,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_MIRROR_REPROMOTE_SECONDS` | =N (default 0): blocks sent back are not copied again that soon |
 | `BB_MIRROR_UNBOUND_SECONDS` | =N (0 never): blocks no binding named for N seconds leave VRAM |
 | `BB_MIRROR_VRAM_ONLY` | =1: mirrors in VRAM or not at all |
+| `BB_MOD_LUA_RELOAD_MS` | =N: milliseconds between checks of a Lua mod script for changes (default 1000; 0: every hook call) |
 | `BB_MOTION_VERTICES_MI` | =N (1-8): object motion vertex buffer in Mi vertices |
-| `BB_NET_MODULE` | =path: the online module to load (default gpu/libbbnet20.so beside bb-probe) |
-| `BB_NP_COUNTRY` | =code: the online user's country (default us) |
-| `BB_NP_LANGUAGE` | =code: the online user's language (default en) |
 | `BB_NVIDIA_EGL` | =0: the launcher leaves the EGL vendor files as they are (#107) |
 | `BB_NVIDIA_LIB_DIR` | =dir: extra folder with NVIDIA's libraries for the package |
 | `BB_NVIDIA_MAILBOX` | set: keep Mailbox presentation on NVIDIA Windows instead of FIFO |
@@ -274,8 +296,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_HOLES` | =1 (experiment): paged reads skip memory the game never wrote |
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
+| `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
 | `BB_PIPELINE_CACHE` | =0: no pipeline cache on disk |
+| `BB_PIPELINE_MEMO` | =0: every draw selects its pipeline in full; =2: the remembered selection is checked against the full one |
 | `BB_PIPE_SIGNALS` | =0: the frame's cache work on the GPU thread instead of the recording thread |
 | `BB_PIPE_SPIN_US` | =N: microseconds the draw pipe's threads spin before sleeping |
 | `BB_PM4_RECOVER` | =0: a command buffer the game rewrote while read stops decoding, as before |
@@ -286,6 +310,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PROMOTE_MB_PER_FRAME` | =N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame |
+| `BB_RANGE_GENERATIONS` | =0: memoized texture lookups expire with any image registered anywhere instead of over their own memory |
 | `BB_READBACKS` | =0 / 1 / 2: GPU readbacks off / relaxed (default) / precise |
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
@@ -294,15 +319,20 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
 | `BB_REPAIRED_WAIT_MS` | =N (default 500): waits of repaired command buffers give up after this |
 | `BB_RESOLVE_WORKERS` | =N (0-4): threads that check and copy draw resources (stage 2) |
-| `BB_RING_DEDUP` | =0: off (default on): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
+| `BB_RING_DEDUP` | =1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
+| `BB_RING_MEMO` | =1: a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
+| `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
+| `BB_SHADER_MERGE_LOAD_MS` | =N (default 64, 0: no per-frame merging): milliseconds a loading frame (draws/frame < 600) spends merging imported shader recipes |
+| `BB_SHADER_MERGE_MS` | =N (default 2, 0: no per-frame merging): milliseconds a frame in a level spends merging imported shader recipes |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
 | `BB_SKIP_EMPTY_DRAWS` | =1 (experiment): draws that write nothing are left out |
 | `BB_SKIP_NOOP_DRAWS` | =1: draws without effect left out (#352, no gain measured) |
+| `BB_SMALL_READS_IN_PLACE` | =1 / 0: small read-only buffers read in place instead of copied per draw (default: on integrated GPUs) |
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
 | `BB_SPEC_MATCH` | =0: shader specializations always built and compared |
 | `BB_STAGE_PRIORITY` | =0 (default) / 1 / 2: draw stage thread priority off / above normal / highest |
@@ -311,15 +341,13 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_STREAM_BUFFER_MB` | =N: stream buffer size |
 | `BB_SUBMIT_AHEAD` | =N (default 2): a frame's first submissions go straight to the GPU |
 | `BB_SUBMIT_LOCK` | =frame: a frame's last submission decoded under the lock |
+| `BB_SUBM_CONSTS` | =1: small read-only constants are not copied into the constant ring but read in place until the submission's EOP (integrated GPUs, needs BB_LAYER_MEMORY; old binder only); =shadow: the copy stays, a sample of the copied bytes is compared against guest memory at bind time and at the submission's EOP, summary every 5 s; default 0 |
 | `BB_SWAPCHAIN_IMAGES` | =N: swapchain images |
 | `BB_TEXTURE_HELPER` | =0 / 1: spinning texture helper thread (default: with cores to spare) |
 | `BB_TEXTURE_UPLOAD_MB_PER_FRAME` | =N (default 32, 0 off): texture bytes uploaded a frame before new textures start small |
-| `BB_THD_AUTH` | The Hunter's Dream account service URL |
-| `BB_THD_P2P_ADDR` | our address for The Hunter's Dream peers (default: detected) |
-| `BB_THD_RULESET` | The Hunter's Dream ruleset (default vanilla) |
-| `BB_THD_SERVER` | The Hunter's Dream session service URL |
-| `BB_THD_STUN` | =host[:port] / off: STUN server (default: the server's host on 3478) |
-| `BB_THD_VERIFY_TLS` | =0: The Hunter's Dream TLS certificates not checked |
+| `BB_TEX_DUMP` | =1: write each guest texture once per key into <user>/texture_dump (<key>.dds) for making replacements |
+| `BB_TEX_REPLACE_DIR` | a folder of replacement files itself, instead of the mods' textures/ folders (tests, one pack) |
+| `BB_TEX_STATE_FAST` | =1: a texture set bound again skips transitions of images already wholly in the sampled state |
 | `BB_TILE_BIND_VRAM` | =0: tiled data read in place over the bus instead of from a VRAM copy |
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
@@ -341,10 +369,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VRAM_LIMIT_MB` | =N: the driver's VRAM budget taken as at most N MiB |
 | `BB_VRAM_PRESSURE_IDLE_SECONDS` | =N (default 10): under pressure, VRAM groups unused this long go |
 | `BB_VRAM_PROMOTE_PERCENT` | =N (default 90): no new VRAM copies past this share of the budget |
+| `BB_VSHARP_SNAPSHOT` | =1: (default off) the draw's V#s resolved by the pipeline selection are reused by the constant ring's copies and the vertex-stream notes, not read again |
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (282)
+## Diagnostics (333)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -357,13 +386,12 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_AVPLAYER_TRACE` | =1: the game's movie player calls with results and times |
 | `BB_BARRIER_STATS` | =1: images whose subresource states cost the most |
 | `BB_BARRIER_WHY` | =hash: the buffer bindings that make that shader's draws and dispatches wait for a barrier |
-| `BB_BBSC_MEMSCAN` | set: BBSC finds its sites by scanning memory instead of the known addresses |
-| `BB_BBSC_PROBE` | =address: BBSC probe of that guest address |
 | `BB_BDA_LOG` | set: GPU addresses of buffer sources, to place a GPUVM fault |
 | `BB_BIG_ALLOC_STACKS` | =1: call stacks of device memory allocations of 64 MiB and more |
 | `BB_BIG_BINDINGS` | =bytes: buffer bindings at least that large by shader and slot, every 10 s |
 | `BB_BREADCRUMB_READS` | =1 / 0: breadcrumbs of T# and V# reads everywhere / nowhere (default: NVIDIA only) |
 | `BB_BUFFER_STATS` | =1: how many frames behind the GPU is when a frame starts |
+| `BB_CACHE_TRACE` | =1: the pipeline cache preload's decisions: each metastage it skips or rejects and why (a diagnostic of stale pipelines) |
 | `BB_CAMERA_FRAME_LOG` | set: projection of every G-buffer pass's camera with its GPU frame |
 | `BB_CAMERA_INVERSE` | =own: motion vectors from the inverse of the view matrix instead of the game's stored one |
 | `BB_CAMERA_LOG` | set: camera position every 100 ms |
@@ -375,10 +403,12 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_CE_WAIT_LOG` | set: constant engine waits that were not satisfied |
 | `BB_CE_WATCH` | =hex address: constant RAM dumps and WRITE_DATA packets over that address |
 | `BB_CLOTH_STIFFNESS` | =value: cloth stiffness bound at any frame rate |
+| `BB_COHERENCE_CENSUS` | =1: memory coherence census (with BB_GNM_LIB): object classes, write paths and the cost of write tracking, printed with the registry report |
 | `BB_COMPILE_TRACE` | =1: every shader and pipeline compiled during the session |
 | `BB_CONSTRAM_WAIT_LOG` | set: constant RAM dumps that waited for the GPU, sampled |
 | `BB_COPY_SHADER_TRACE` | set: the copy shader's buffers every 2 s |
 | `BB_COPY_WHERE` | =1: the copy shader's sources and destinations per frame, VRAM or in place (log lines) |
+| `BB_CP_CENSUS` | =1: every 5 s, the compute queues' submissions, dispatches, WAIT_REG_MEM, semaphore waits/signals and releases per frame and per virtual queue |
 | `BB_DCB_STATS` | =1: structure of the graphics command buffers |
 | `BB_DEBUG_KEEP` | tools/debug_attach.sh --keep sets it: gdb detaches instead of killing the process |
 | `BB_DEBUG_MOTION` | =1: motion vectors blended over the picture |
@@ -394,6 +424,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DLSSG_MVEC_SCALE` | =f: DLSS-G motion vector scale (default 1) |
 | `BB_DLSSG_PREFILL` | =0: DLSS-G outputs not filled with the real frame first (black frames when it skips) |
 | `BB_DLSSG_SUBRECTS` | =0: DLSS-G gets no input sub-rectangles |
+| `BB_DRAW_CENSUS` | =1: every 5 s, how many draws the previous frame already had and what differs, and stage B time by draws in a render pass (render/draw_census.h) |
+| `BB_DRAW_SPLIT` | =verify: check that the prepared draw binding context is unchanged by the record phase; prints mismatches every 5 s |
 | `BB_DRAW_WATCH` | =1: draws whose viewport, targets or textures differ from the previous frame's |
 | `BB_DRAW_WATCH_TEXTURES` | set: BB_DRAW_WATCH also lists bound textures |
 | `BB_DUMP_DIR` | =dir: where upscaler dumps go (default out/dump) |
@@ -432,6 +464,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_FILE_TRACE` | =1: every guest path the game opens or checks (mods, missing files) |
 | `BB_FINAL_DUMP_TRIGGER` | =file: creating it saves the presented frame |
 | `BB_FI_CHECK` | =1: frame interpolation samples drawn as their difference to the SDK's |
+| `BB_FORCE_F16C_EMU` | =1: even on a CPU with F16C, run VCVTPH2PS/VCVTPS2PH through the trampolines (A/B; counts every 5 s) |
+| `BB_FORCE_SSE4A_EMU` | =1: even on a CPU with SSE4a, run EXTRQ/INSERTQ through the trampolines (unhookable sites: SIGILL; A/B; counts every 5 s) |
 | `BB_FPS_PRINT` | =1: the present rate every 5 s, without BB_FRAME_STATS's cost |
 | `BB_FRAME_DT_SMOOTH` | =a (0..1): the game's frame step follows the measured frame time smoothed by a |
 | `BB_FRAME_GEN_ONLY` | set: only the generated frames are shown |
@@ -445,18 +479,27 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_HUGE` | =0 (tests): no huge pages for the game's image |
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
+| `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
 | `BB_GARLIC_VRAM_RANGE` | =begin:end: VRAM copies only for guest addresses in that range |
 | `BB_GC_TRIGGER_MB` | =N: the texture collector starts at N MiB (tests) |
 | `BB_GNM_CENSUS` | =1: calls per Gnm function, printed |
 | `BB_GNM_CENSUS_FILE` | =path: every Gnm function's total calls written there |
 | `BB_GNM_CENSUS_RANGE` | =first:last: census only for those table indices (bisecting) |
+| `BB_GNM_FAST_HOOKS` | =0: with BB_GNM_LIB, the libGnm observers use the full register-snapshot trampoline and keep a registry entry for every constant-buffer slice (default 1: the cheap entry trampoline, constant-buffer slices only in the recent cache) |
+| `BB_GNM_LIB` | =1: the libGnm replacement layer: match the signature base in the loaded image and install the implementations |
+| `BB_GNM_LIB_MODE` | =replace: run every replaceable libGnm implementation instead of the game's function (default: observe) |
+| `BB_GNM_LIB_REPLACE` | =name[,name]: replace only these libGnm functions |
+| `BB_GNM_LIB_REPORT` | =seconds: object registry and T#/V# hit statistics every N seconds (default 5, 0: off) |
+| `BB_GNM_LIB_VERIFY` | =1 (with BB_GNM_LIB): compare T#, V# and render-target metadata recorded by the libGnm observers with what the PM4 decoder and draw path read, reported every BB_GNM_LIB_REPORT seconds |
 | `BB_GNM_NATIVE_ONLY` | =1: native Gnm observers without checksum analysis |
 | `BB_GNM_OBSERVE` | =1: submitted command buffers checked against the hooked API calls' packets |
 | `BB_GNM_RACE_STACKS` | =1: call stacks of racing Gnm command buffer writers |
+| `BB_GNM_SHADOW` | =1: draw state from hooked libGnm calls, compared with the PM4 register state |
 | `BB_GNM_TRACE` | =offset[:count]: arguments, caller and packets of that Gnm function |
 | `BB_GNM_WRITES_TRACE` | =1: recent Gnm builders overlapping a bad submitted buffer |
 | `BB_GPU_LOG` | =trace / debug / info / warning / error: GPU layer log level |
 | `BB_GPU_PROFILE_DRAWS` | =1: the GPU profiler times every draw |
+| `BB_GPU_PROFILE_SPLIT` | =1: the GPU profiler separates GPU work from the gaps between submissions and lists the 10 heaviest work labels |
 | `BB_GPU_PROFILE_TOP` | =N: the GPU profiler prints the N heaviest labels (default 30) |
 | `BB_GPU_WRITE_WATCH` | =hex address: GPU writes noted over the 64 KiB page holding it |
 | `BB_GUEST_HOOK_TRAPS` | =1: guest hooks stay int3 traps instead of native detours |
@@ -468,6 +511,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_HEAP_SITES` | =1: the game's malloc replacement sites |
 | `BB_HEAP_TRACE` | =1: which 16 MiB ranges the game's GPU allocators hand out, every 60 s |
 | `BB_HEAP_WALK` | =core,...: walk of the game's range allocator cores |
+| `BB_HLE_FLATBUF_VERIFY` | =N: byte-compare the first N flatbuf image copies (and check the clears) against the shader's memory result |
 | `BB_HLE_OFF` | =mask (experiment): 1 image copy, 2 metadata clear, 4 image clear run as real shaders |
 | `BB_HLE_STATS` | set: how often the compute shader substitutions fire |
 | `BB_HOST_ONLY` | =phys,... (experiment): those direct allocations in host memory only |
@@ -481,6 +525,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_IMPORT_LOG` | set: lazy import requests per 10 s |
 | `BB_IMPORT_TRACE` | =lo-hi (MiB): who asked for imports starting there |
 | `BB_IMPORT_WRITTEN_BUDGET` | =1 (tests): written bindings under the import budget too, as before |
+| `BB_INF_CAM_LOG` | =1: inFAMOUS camera position and view direction every 0.5 s (the upscaler's camera tracking; =path: written there) |
+| `BB_INF_JITTER_LOG_TARGETS` | =1: inFAMOUS: the scene pass's MRT and depth addresses and view extents (for BB_PASS_DUMP) |
 | `BB_INPLACE_READ_CHECK` | =1: checks of the GPU's in-place reads of game memory |
 | `BB_LABEL_TRAP` | =1 / 2: with BB_FREE_CHECK, read-only label pages first |
 | `BB_LANG_TABLES` | set: the sell regions' language tables (#269) |
@@ -526,12 +572,14 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PAGED_VERIFY` | =1: verify every block a paged binding reads |
 | `BB_PARTIAL_TRACE` | set: partial image refreshes |
 | `BB_PASS_BREAK_TRACE` | =1: what ended each render pass |
-| `BB_PASS_DUMP` | =addr,...: rows of those render targets at each display pass (with BB_PASS_DUMP_TRIGGER) |
+| `BB_PASS_DUMP` | =addr[@WxH],scene-color0,scene-depth,...: rows of those render targets at each display pass (with BB_PASS_DUMP_TRIGGER) |
 | `BB_PASS_DUMP_AT` | =hex address: BB_PASS_DUMP's images also before the first draw into that target |
 | `BB_PASS_DUMP_STEP` | =N (default 8): BB_PASS_DUMP every Nth row |
 | `BB_PASS_DUMP_TRIGGER` | =file: creating it starts BB_PASS_DUMP |
 | `BB_PENDING_STATS` | set: pending notes and granules a second, by level |
+| `BB_PICK_DEBUG` | =1: the frame picker logs each distinct draw state of a pick capture |
 | `BB_PIN_CLEAR_LOG` | set: large releases of GPU-pinned memory that were cleared |
+| `BB_PIPELINE_MEMO_WHY` | =1: the register words that change a draw's pipeline selection key most often |
 | `BB_PIPE_VERIFY` | =N: verify the draw pipe's results every Nth frame |
 | `BB_PM4_SELFTEST` | =1: tests of command processor packets Bloodborne never sends |
 | `BB_PM4_SELFTEST_STEPS` | =mask: the self test steps to run |
@@ -568,6 +616,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RE_WATCH_INDEX` | =N (default 62): virtual input index for BB_RE_WATCH_VIRTUAL |
 | `BB_RE_WATCH_VIRTUAL` | =1: watchpoint on the virtual right stick X |
 | `BB_RE_ZERO_VIRTUAL` | =1: virtual inputs fed from the right stick's X get 0 |
+| `BB_RING_MEMO_VERIFY` | =1 with BB_RING_MEMO: every hit compared against a shadow copy in ordinary memory (ranges up to 16 KiB; the first 4096 table slots), mismatches counted and copied again |
 | `BB_RING_REASONS` | set: why small read-only bindings were not copied, per 5 s |
 | `BB_ROBUSTNESS` | =0 (experiment): buffer and image robustness off |
 | `BB_SAMPLE_ALL` | =1: every sampled address as module+offset |
@@ -584,15 +633,33 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SEQUENCE_DUMP_COUNT` | =N (default 16): images per BB_SEQUENCE_DUMP_TRIGGER |
 | `BB_SEQUENCE_DUMP_TRIGGER` | =file: creating it saves the next images shown (frame generation checks) |
 | `BB_SHADER_CAPTURE` | =dir: shader inputs captured there |
+| `BB_SHADER_OPT` | =1: translated SPIR-V optimized with SPIRV-Tools -O (Linux builds with spirv-tools) |
+| `BB_SHADER_STATS` | =file.csv: created pipelines' driver statistics (VK_KHR_pipeline_executable_properties) written there |
+| `BB_SHADER_STATS_KEEP` | =1: bb-probe --shader-stats keeps its temporary cache copy |
+| `BB_SHADER_V2` | =shadow: every compiled program is also translated by the v2 translator and validated (the module is not used); =on: v2 modules draw; =verify: every v2 draw is drawn again by the old pipeline into scratch targets and compared on the host; =verify2: every v2 draw and compute dispatch runs once with v2 and once with the old pipeline into the real targets (copied/restored, the old result stays in the frame; slow, debug) |
+| `BB_SHADER_V2_ALLOW` | =hash,... / all / none (with BB_SHADER_V2=on): programs the v2 translator may draw; unset: all, an empty value: none (the refusal path) |
+| `BB_SHADER_V2_BUFFER` | =0 (with BB_SHADER_V2=on/verify): keep read-only V# buffers on the old path (default on: the v2 binder takes them) |
+| `BB_SHADER_V2_BUFFER_LOG` | =program hash/all (with BB_SHADER_V2=on/verify): print the V# a v2 module binds reads (once per program, bounded) |
+| `BB_SHADER_V2_COMPUTE` | =0 (with BB_SHADER_V2=on): keep compute dispatches on the old pipeline (default on; =verify and =verify2 compare their direct dispatches) |
+| `BB_SHADER_V2_DENY` | =hash,... (with BB_SHADER_V2=on/verify/verify2): replaces the built-in Bloodborne denylist (retest a subset); =none: nothing refused |
+| `BB_SHADER_V2_SPIRV_DUMP` | =dir (with BB_SHADER_V2=on/verify/shadow): write every generated v2 module there as v2_<hash>_<stage>.spv for spirv-dis |
+| `BB_SHADER_V2_TABLE_LIVE` | =1 (experiment, off): a v2 module's buffer table is bound through the buffer cache at draw time instead of the CPU snapshot, so a GPU writer earlier in the command buffer is visible |
+| `BB_SHADER_V2_VERIFY2_ALL` | =1 (with BB_SHADER_V2=verify2): compare every draw and dispatch, not once per program pair (very slow) |
+| `BB_SHADER_V2_VERIFY_CONTROL` | =1 (with BB_SHADER_V2=verify): both draw scratch passes and the second compute pass use the old pipeline (a harness control: the comparison must report zero differences) |
+| `BB_SHADER_V2_VERIFY_DISPATCHES` | =N (with BB_SHADER_V2=verify, default 16): direct compute dispatches of one program the old and v2 pipelines are both run for and compared (indirect and copy dispatches are not) |
+| `BB_SHADER_V2_VERIFY_DISPATCH_BYTES` | =N (with BB_SHADER_V2=verify, default 16777216): the most written-buffer bytes one dispatch may snapshot for the compute comparison |
+| `BB_SHADER_V2_VERIFY_DUMP` | =1 (with BB_SHADER_V2=verify/verify2): print the first differing texels of each program's first draw (old and v2 bytes) |
+| `BB_SHADER_V2_VERIFY_FRAMES` | =N (with BB_SHADER_V2=verify, default 1): print the per-program summary every N frames |
 | `BB_SKIP_PS` | =hash,...: draws with these pixel shaders left out |
 | `BB_SLOW_BIND_LOG` | =microseconds: image memory binds slower than this |
+| `BB_SPEC_CONST` | =1: color-export state passed as Vulkan specialization constants (one module per program; new cache version) |
 | `BB_SPEC_MATCH_CHECK` | set: the built specialization must find the same one |
 | `BB_STALL_REPORT` | =0: no report when the queues stop making progress |
 | `BB_STALL_THREADS` | =0: a stall report covers the command thread only |
 | `BB_STREAM_STATS` | =1: what a frame streams |
+| `BB_SUBM_CONSTS_SAMPLE` | =N with BB_SUBM_CONSTS=shadow: every Nth small constant binding is sampled (default 4) |
 | `BB_TAA_DIAGNOSTICS` | set: TAA diagnostic image dumps |
 | `BB_TEST_VPAD` | =1 (tests): a virtual Xbox-like gamepad |
-| `BB_THD_TRACE` | =1: every The Hunter's Dream datagram and callback |
 | `BB_TICK_LOG` | set: ranges marked written by the GPU most often, per 5 s |
 | `BB_TILE_BACK_LOG` | set: which shader a 'Tile back' line is for |
 | `BB_TIMELINE` | =file: a timeline of frames on their way to the GPU |
@@ -617,6 +684,15 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_UI_TRACE` | set: draws of frames that ended without the output-size UI |
 | `BB_UI_TRIGGER_VS` | =hex hash: the vertex shader that starts the UI phase |
 | `BB_UPSCALE_BEFORE_CS` | =hex hash: upscale before that compute shader |
+| `BB_V2_BINDLESS` | =1 (with BB_SHADER_V2=on and BB_V2_BINDLESS_ALLOW): sampled images and samplers of an allowed v2 fragment program come from the set-1 descriptor arrays with the per-draw index in the push block |
+| `BB_V2_BINDLESS_ALLOW` | =hash,... / all (with BB_V2_BINDLESS=1): the fragment programs whose plain 2D sampled images and samplers may use the set-1 arrays |
+| `BB_V2_COST` | =1: the recording thread's own time in the v2 draw's prepare, binder, plan resources (buffers, tables, images), flat record and the push/descriptor writes, without BB_SECTIONS' per-section atomics (printed every 5 s) |
+| `BB_V2_FLAT_STATS` | =1: how each v2 stage's flat user-data record reached stage B (the stage-A constant-ring copy, or the stream fallback) and why the ring copy was missing (printed every 5 s) |
+| `BB_V2_SERIES_CENSUS` | =1 (with BB_V2_TABLE=1): the distribution of runs of table draws a series could merge, and why a run ends |
+| `BB_V2_SET_CENSUS` | =1: count how often a v2 draw binds the same descriptor set as the previous draw of its stages (T#/S# words, V# with generations, user data), and print a summary every 65536 v2 draws |
+| `BB_V2_SET_SKIP` | =1: (default off) an identical set of the previous draw reuses its descriptor writes and only the stage's user data and flat record are refreshed |
+| `BB_V2_TABLE` | =1 (with BB_SHADER_V2=on, default off): the push constant is a row index into a set-2 storage buffer of per-draw PushData and V# {address, size}; a table pair needs both stages |
+| `BB_V2_TABLE_LOG` | =1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault) |
 | `BB_VERTEX_IN_PLACE` | =1: vertex data bound in place per frame, by why it has no VRAM copy, and what draws read of it (log lines) |
 | `BB_VK_MARKERS` | =1: the game's debug labels as Vulkan markers |
 | `BB_VK_VALIDATION` | =1: Vulkan validation layers |
@@ -627,6 +703,10 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WAIT_TRACE` | =1: where the time waiting for GPU ticks goes |
 | `BB_WARN_META_TEXTURE` | set: warn about textures read from metadata memory |
 | `BB_WATCH` | =addr:size: what the translator reads from that range |
+| `BB_WRITER_CENSUS` | =1 (with BB_GNM_LIB): who writes the GPU-visible memory: a sampled page trap per N frames names the writing instruction, the layer's trapped writes are counted too, and declared copies (libc/file/DMA) carry their guest caller; top sites printed with the registry report |
+| `BB_WRITER_CENSUS_FILE` | =path: the writer census's raw records (source, guest/host, caller or RIP, events, bytes) rewritten at every report |
+| `BB_WRITER_CENSUS_PAGES` | =N: pages protected per writer-census sample (default 64, at most 128) |
+| `BB_WRITER_CENSUS_PERIOD` | =frames: the writer census samples a new set of pages every N frames (default 30) |
 | `BB_WRITE_LOG` | =1: GPU writes to guest memory near a fault |
 | `BB_WRITE_SHADOWS` | =1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured) |
 | `BB_WRITE_SHADOW_TRACE` | =1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines) |
@@ -641,20 +721,19 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 |---|---|
 | `BB_BUNDLED_VK_DRIVER_FILES` | the package's own Vulkan driver manifests (set by the launcher) |
 | `BB_BUNDLED_VK_LAYER_PATH` | the package's own Vulkan layers, found before the host's (set by the launcher) |
-| `BB_CLIENT_VERSION` | the online client's name for the server (bbport VERSION, set by run.py) |
 | `BB_DATA_DIR` | the port's data folder (set by run.py) |
 | `BB_FSR411_OUT` | where the launcher's FSR 4.1.1 build puts its assets |
 | `BB_FSR4CAP_CLEAN` | =1: the FSR 4.1.1 build removes its work folder afterwards (set by the launcher) |
 | `BB_FSR4CAP_TOOLS` | the FSR 4.1.1 build's tools folder (set by the launcher) |
 | `BB_FSR4CAP_WORK` | the FSR 4.1.1 build's work folder (set by the launcher) |
-| `BB_GPU_USER_DIR` | the user folder as the GPU library and the online module see it (set by the runtime) |
+| `BB_GPU_USER_DIR` | the user folder as the GPU library sees it (set by the runtime) |
 | `BB_IMAGE_SHAPES` | the package's image shapes list for spare images (set by run.py) |
 | `BB_INTERNAL_HEIGHT` | the game's internal screen height (default 1080; set by run.py) |
 | `BB_INTERNAL_WIDTH` | the game's internal screen width (default 1920; set by run.py) |
 | `BB_LAUNCHER_SECTION` | the launcher page to open |
 | `BB_LIVE_RES` | =1: render resolution changes live (set by run.py) |
 | `BB_MODS_CONFIG` | the mods list (default <data>/mods.json) |
-| `BB_MODS_DIR` | the folder of enabled mods' files (set by run.py) |
+| `BB_MODS_LEGACY_MERGED` | =1: the launcher already merged the loose mods; the runtime applies only mod.toml mods |
 | `BB_MONITOR_SIZE` | =WxH: the monitor's size the startup patch was made for (set by the launcher) |
 | `BB_OUTPUT_RES` | =WxH: the output the startup patch was made for (set by run.py) |
 | `BB_PATCHES_CONFIG` | the patch choice file (default <data>/patches.json) |
@@ -663,6 +742,7 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 | `BB_PROBE` | path of bb-probe for run.py |
 | `BB_SHADER_GAME_DIR` | the game's files the shader recipes' programs come from (set by run.py) |
 | `BB_SHADER_RECIPES` | the shader recipes pack (set by run.py) |
+| `BB_SHADER_STATS_LABEL` | the cache name put in each shader statistics row (bb-probe --shader-stats) |
 | `BB_SKIP_NETWORK_CHOICE` | =1: no online choice at start (the launcher's) |
 | `BB_STALL_THREADS_DONE` | set by the port once all threads were reported |
 | `BB_STEAM_OVERLAY` | the Steam overlay's preload kept for the game (=0: off; set by the AppImage entry) |
@@ -687,6 +767,6 @@ Read by the build and packaging scripts only.
 | `BB_FSR4_TIERS` | FSR 4 v07 asset tiers to download (tools/fetch_fsr4_assets.sh) |
 | `BB_IN_NIX_SHELL` | internal to run.sh: already inside the nix shell |
 | `BB_LTO` | =1: link-time optimization (packaging) |
-| `BB_PACKAGE_FSR411` | =1: the AppImage carries FSR 4.1.1 models (never in public packages) |
-| `BB_PGO` | =generate / use: profile-guided optimization (CMake option) |
+| `BB_PGO` | =generate / use: profile-guided optimization (CMake option; refresh: docs/PGO.md) |
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
+| `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |

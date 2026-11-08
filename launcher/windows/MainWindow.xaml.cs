@@ -31,7 +31,7 @@ public partial class MainWindow : Window
     {
         ["game"] = "", ["display"] = "", ["graphics"] = "", ["effects"] = "",
         ["performance"] = "", ["controls"] = "", ["mods"] = "", ["developer"] = "",
-        ["log"] = "", ["trophies"] = "\uE734", ["online"] = "\uE774",
+        ["log"] = "", ["trophies"] = "\uE734",
     };
 
     private static readonly Dictionary<string, (string Ru, string En)> Texts = new()
@@ -233,7 +233,6 @@ public partial class MainWindow : Window
     // --- the cards ------------------------------------------------------------------------------
 
     /// The section on screen: rebuilt when a choice that other items' visible_when names changes
-    /// (the Online section's pool).
     private JsonObject? shownSection;
 
     /// An item's visible_when ({"key": ..., "value": ...}) holds now, or it has none.
@@ -482,10 +481,6 @@ public partial class MainWindow : Window
                 return DisplayCard(item);
             case "gamepad":
                 return GamepadCard(item);
-            case "thd_account":
-                return ThdAccountCard(item); // Online.cs
-            case "online_test":
-                return OnlineTestCard(item);
             case "mods":
                 return ModsCard(item); // Mods.cs
             case "patches":

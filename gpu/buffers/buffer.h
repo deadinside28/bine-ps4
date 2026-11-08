@@ -163,10 +163,17 @@ private:
     bool Prepare(u64 size, u64 alignment, bool allow_wait);
     /// The pending space is used by the current submission.
     void Advance();
+    /// The section `offset` falls in: a shift for the usual rings (a 128/32 MiB ring over 64
+    /// sections), the division for a section size that is not a power of two.
+    [[nodiscard]] u32 SectionOf(u64 offset) const noexcept {
+        return section_shift != 0xFF ? u32(offset >> section_shift)
+                                     : static_cast<u32>(offset / section_bytes);
+    }
 
     Vulkan::Scheduler& scheduler;
     vk::DeviceSize atom_size{};
     u64 section_bytes = 1;
+    u8 section_shift = 0xFF; ///< log2(section_bytes) when a power of two, else 0xFF
     std::array<u64, Sections> section_ticks{}; ///< newest submission in each (0: none)
     u32 claimed = 0;      ///< sections [0, claimed) belong to the current lap
     u64 cursor = 0;       ///< the next free byte of the current lap

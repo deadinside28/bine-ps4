@@ -100,7 +100,7 @@ ImageViewInfo::ImageViewInfo(const Gcn::DepthBuffer& buffer, Gcn::DepthView view
 ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info_,
                      const Image& image)
     : info{info_} {
-    vk::ImageViewUsageCreateInfo usage{.usage = image.usage_flags};
+    vk::ImageViewUsageCreateInfo usage{.usage = image.GetViewUsage()};
     if (!info.is_storage) {
         usage.usage &= ~vk::ImageUsageFlagBits::eStorage;
     }
@@ -134,7 +134,7 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         .pNext = &usage,
         .image = image.GetImage(),
         .viewType = ViewType(info.type),
-        .format = instance.GetSupportedFormat(format, image.format_features),
+        .format = instance.GetSupportedFormat(format, image.GetViewFormatFeatures()),
         .components = info.mapping,
         .subresourceRange{
             .aspectMask = aspect,

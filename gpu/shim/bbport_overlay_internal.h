@@ -50,6 +50,8 @@ void ReactiveMaskSection(BbSettings::Values& s, bool taa);
 void OutputSection(BbSettings::Values& s);
 void GameEffectsSection(BbSettings::Values& s);
 void FrameRateLimitSection(BbSettings::Values& s);
+/// Folder mods, their order and conflicts (bbport_overlay_mods.cpp, runtime_mods.c).
+void ModsSection();
 /// LEGO Dimensions' Toy Pad figures (bbport_overlay_toypad.cpp); nothing without BB_TOYPAD_FILE.
 void ToyPadSection();
 

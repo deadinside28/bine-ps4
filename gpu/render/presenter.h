@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "platform/videoout/videoout.h"
+#include "render/mod_passes.h"
 #include "render/present_passes.h"
 #include "vulkan/instance.h"
 #include "render/runtime.h"
@@ -63,6 +64,12 @@ struct Frame {
     std::array<FrameGeneration::Output, MaxInterp> interp_async{};
     EncodePass::Settings interp_encode{};
     vk::Format interp_view_format{};
+    /// Mod passes: two scratch images of the frame's format; the encode pass writes the first
+    /// and the chain ping-pongs between them, the last pass writing the frame image.
+    static constexpr u32 MaxPostImages = 2;
+    std::array<VmaAllocation, MaxPostImages> post_allocation{};
+    std::array<vk::Image, MaxPostImages> post_image{};
+    std::array<vk::ImageView, MaxPostImages> post_view{};
     /// Low latency: the frame's ID for the driver (0: a blank frame).
     u64 present_id = 0;
 };
@@ -108,6 +115,8 @@ private:
     void RecreateFrame(Frame& frame, u32 width, u32 height);
     /// Frees the frame's generated-frame images (RecreateFrame, the destructor).
     void DestroyInterpolated(Frame& frame);
+    /// Frees the frame's mod-pass scratch images (RecreateFrame, the destructor).
+    void DestroyPostImages(Frame& frame);
     /// The frame size: the display buffer's aspect fitted into the swapchain.
     void SetExpectedSize(u32 width, u32 height);
     /// Records the swapchain image's contents: black bars and `frame` (if any) blitted in.
@@ -130,6 +139,7 @@ private:
     std::unique_ptr<Rasterizer> rasterizer;
     VideoCore::TextureCache& texture_cache;
     EncodePass encode_pass;
+    ModPasses mod_passes;
     std::atomic<float> gamma{1.0f};
     std::atomic<bool> hdr{false};
 

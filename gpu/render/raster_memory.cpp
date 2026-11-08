@@ -9,6 +9,9 @@
 // the CPU does it in decode order.
 
 #include "render/raster_internal.h"
+#include "bbgpu.h"
+#include "gnm_lib/bbport_gnm_census.h"
+#include "memory/writer_census.h"
 
 namespace Vulkan {
 
@@ -40,6 +43,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             u32* words = std::bit_cast<u32*>(address);
             std::fill(words, words + num_bytes / sizeof(u32), value);
             BbWriteLog::Note(address, words, num_bytes, BbWriteLog::Dma);
+            BbGnmCensus::NoteWrite(address, num_bytes, BbGnmCensus::Dma);
+            if (BbMem::WriterCensus::Enabled()) {
+                BbMem::WriterCensus::NoteWrite(
+                    address, num_bytes, BBGPU_WRITE_DMA,
+                    reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+            }
             NoteAssetWrite(address, num_bytes);
             return;
         }
@@ -65,6 +74,12 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
         std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
         BbWriteLog::Note(dst, std::bit_cast<const void*>(dst), num_bytes, BbWriteLog::Dma);
+        BbGnmCensus::NoteWrite(dst, num_bytes, BbGnmCensus::Dma);
+        if (BbMem::WriterCensus::Enabled()) {
+            BbMem::WriterCensus::NoteWrite(
+                dst, num_bytes, BBGPU_WRITE_DMA,
+                reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+        }
         NoteAssetWrite(dst, num_bytes);
         return;
     }
@@ -89,8 +104,10 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
 }
 
 void Rasterizer::NoteAssetWrite(VAddr addr, u64 size) {
+    const u64 census = BbGnmCensus::BeginAccounting();
     buffer_cache.NoteAssetWrite(addr, size);
     InvalidateAfterWrite(addr, size);
+    BbGnmCensus::EndAccounting(census, addr, size);
 }
 
 void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
@@ -110,6 +127,7 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
     if (!IsMapped(addr, size)) {
         return; // the GPU does not use it
     }
+    BbGnmCensus::NoteWrite(addr, size, BbGnmCensus::Command);
     if (!recording_thread) {
         DrainDrawPipe();
     }
@@ -122,20 +140,26 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
 }
 
 void Rasterizer::OnCpuWrite(VAddr addr, u64 size) {
+    const u64 census = BbGnmCensus::BeginAccounting();
     BbStats::cpu_write_notes.fetch_add(1, std::memory_order_relaxed);
     BbStats::cpu_write_note_bytes.fetch_add(size, std::memory_order_relaxed);
     if (IsMapped(addr, size)) {
         InvalidateAfterWrite(addr, size);
         buffer_cache.NoteCpuWriteRange(addr, size);
     }
+    BbGnmCensus::EndAccounting(census, addr, size);
 }
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
+    const u64 census = BbGnmCensus::BeginAccounting();
     DrainDrawPipe();
     if (!InvalidateMemory(addr, 8, assume_locks)) {
+        BbGnmCensus::EndAccounting(census, addr, 8);
         return false;
     }
     buffer_cache.ExtendWriteFault(addr, guest_rip);
+    BbGnmCensus::NoteWrite(addr, 8, BbGnmCensus::Direct);
+    BbGnmCensus::EndAccounting(census, addr, 8);
     return true;
 }
 

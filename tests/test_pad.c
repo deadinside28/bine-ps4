@@ -36,7 +36,51 @@ static void inject(const char *path, const char *tokens) {
     usleep(25000);
 }
 
+static void assert_near(float got, float want) { assert(fabsf(got-want)<1e-3f); }
+
 int main(void) {
+    unsetenv("BB_PAD_TOUCH_SPLIT"); unsetenv("BB_PAD_SENSORS"); unsetenv("BB_PAD_MOTION");
+    /* The two touchpads as the DS4's panel: edges and the mode from the env. */
+    uint16_t tx=0, ty=0;
+    assert(touch_split_mode(1)==TOUCH_SPLIT_FULL && touch_split_mode(2)==TOUCH_SPLIT_HALF);
+    touch_split_point(0,0.0f,0.0f,TOUCH_SPLIT_HALF,&tx,&ty);
+    assert(tx==0 && ty==0);
+    touch_split_point(0,1.0f,1.0f,TOUCH_SPLIT_HALF,&tx,&ty);
+    assert(tx==959 && ty==942);
+    touch_split_point(1,0.0f,0.5f,TOUCH_SPLIT_HALF,&tx,&ty);
+    assert(tx==960 && ty==471);
+    touch_split_point(1,1.0f,0.5f,TOUCH_SPLIT_HALF,&tx,&ty);
+    assert(tx==1919);
+    touch_split_point(1,1.0f,1.0f,TOUCH_SPLIT_FULL,&tx,&ty);
+    assert(tx==1919 && ty==942);
+    touch_split_point(0,0.25f,0.5f,TOUCH_SPLIT_FULL,&tx,&ty);
+    assert(tx==480 && ty==471);
+    setenv("BB_PAD_TOUCH_SPLIT","full",1);
+    assert(touch_split_mode(2)==TOUCH_SPLIT_FULL);
+    setenv("BB_PAD_TOUCH_SPLIT","half",1);
+    assert(touch_split_mode(1)==TOUCH_SPLIT_HALF);
+    setenv("BB_PAD_TOUCH_SPLIT","auto",1);
+    assert(touch_split_mode(2)==TOUCH_SPLIT_HALF && touch_split_mode(1)==TOUCH_SPLIT_FULL);
+    unsetenv("BB_PAD_TOUCH_SPLIT");
+    /* Sensor maths: a 1 rad/s turn about Y for a second, and the tilt correction. */
+    {
+        float q[4]={0,0,0,1}, gyro[3]={0,1,0};
+        for (int i=0;i<1000;++i) imu_quat_integrate(q,gyro,0.001f);
+        assert_near(q[1],sinf(0.5f)); assert_near(q[3],cosf(0.5f));
+        float up[3], accel[3]={0,1,0};
+        imu_up_in_frame(q,up);
+        assert_near(up[1],1.0f);
+        q[0]=0; q[1]=0; q[2]=sinf(0.785398f); q[3]=cosf(0.785398f); /* rolled 90 degrees */
+        imu_up_in_frame(q,up); assert_near(up[0],1.0f);
+        for (int i=0;i<1000;++i) imu_tilt_correct(q,accel,1.0f-expf(-0.016f/0.5f));
+        imu_up_in_frame(q,up); assert_near(up[0],0.0f); assert_near(up[1],1.0f);
+        const float side[3]={1,0,0}, down[3]={0,-1,0};
+        imu_quat_from_up(side,q); imu_up_in_frame(q,up); assert_near(up[0],1.0f);
+        imu_quat_from_up(down,q); imu_up_in_frame(q,up); assert_near(up[1],-1.0f);
+        q[0]=q[1]=q[2]=0.0f; q[3]=1.0f; /* exactly upside down must stay finite */
+        imu_tilt_correct(q,down,1.0f); imu_up_in_frame(q,up); assert_near(up[1],-1.0f);
+    }
+
     char path[]="/tmp/bbport-pad-test-XXXXXX";
     int fd=mkstemp(path);
     assert(fd>=0);
@@ -47,8 +91,8 @@ int main(void) {
     int config_fd=mkstemp(config);
     assert(config_fd>=0);
     const char controls[]="upscaler=fsr3\npad.cross=b\npad.circle=a\npad.r2=rightshoulder\n"
-                          "pad.r1=righttrigger\nkey.cross=X, Space\npad.bogus=a\n"
-                          "key.l3=Left Ctrl+C, Keypad +\n";
+                          "pad.r1=righttrigger\nkey.cross=X, Space\npad.touchpad_right=misc2\n"
+                          "pad.bogus=a\nkey.l3=Left Ctrl+C, Keypad +\n";
     assert(write(config_fd,controls,sizeof(controls)-1)==(ssize_t)(sizeof(controls)-1));
     close(config_fd);
     setenv("BB_CONFIG",config,1);
@@ -85,7 +129,8 @@ int main(void) {
     inject(path,"");
     assert(pad_read_state(1,&data)==0 && data.buttons==0 && data.touch_count==0);
 
-    SDL_VirtualJoystickTouchpadDesc touch={.nfingers=2};
+    SDL_VirtualJoystickTouchpadDesc touch[2]={{.nfingers=2},{.nfingers=2}};
+    SDL_VirtualJoystickSensorDesc sensor[2]={{SDL_SENSOR_ACCEL,250.0f},{SDL_SENSOR_GYRO,250.0f}};
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type=SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -96,30 +141,51 @@ int main(void) {
     desc.name="bbport test controller";
     desc.vendor_id=0x1d50;
     desc.product_id=0x6189;
-    desc.ntouchpads=1;
-    desc.touchpads=&touch;
+    desc.ntouchpads=2; /* the Steam Deck's two trackpads */
+    desc.touchpads=touch;
+    desc.nsensors=2;
+    desc.sensors=sensor;
     SDL_JoystickID id=SDL_AttachVirtualJoystick(&desc);
     assert(id!=0);
     SDL_Joystick *joystick=SDL_OpenJoystick(id);
     assert(joystick);
+    /* The real-sensor path (the first read enables the sensors, so the data is sent after it):
+     * flat and still, then a turn about Y (the DS4's units come out). */
+    const float flat[3]={0.0f,9.80665f,0.0f}, still[3]={0.0f,0.0f,0.0f}, spin[3]={0.0f,1.0f,0.0f};
+    /* Left and right touchpads as the two halves of the DS4 panel. */
     assert(SDL_SetJoystickVirtualTouchpad(joystick,0,0,true,0.75f,0.5f,1.0f));
-    assert(SDL_SetJoystickVirtualTouchpad(joystick,0,1,true,0.25f,1.0f,1.0f));
+    assert(SDL_SetJoystickVirtualTouchpad(joystick,1,0,true,0.25f,1.0f,1.0f));
     assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_TOUCHPAD,true));
     SDL_UpdateJoysticks();
     SDL_UpdateGamepads();
     assert(pad_read_state(1,&data)==0);
     assert(gamepad && data.touch_count==2 && (data.buttons & BTN_TOUCHPAD));
-    assert(data.touches[0].x==1439 && data.touches[0].y==471 && data.touches[0].id==2);
-    assert(data.touches[1].x==480 && data.touches[1].y==942 && data.touches[1].id==3);
+    assert(data.touches[0].x==719 && data.touches[0].y==471 && data.touches[0].id==2);
+    assert(data.touches[1].x==1200 && data.touches[1].y==942 && data.touches[1].id==3);
+    /* Flat and still: 1 g up, no turn, the identity orientation, in the DS4's units. */
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_ACCEL,SDL_GetTicksNS(),flat,3));
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_GYRO,SDL_GetTicksNS(),still,3));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0);
+    assert(fabsf(data.acceleration[1]-1.0f)<0.05f && fabsf(data.acceleration[0])<0.05f);
+    assert(fabsf(data.angular_velocity[1])<0.01f && fabsf(data.orientation[3])>0.99f);
     capture=1;
     assert(pad_read_state(1,&data)==0 && data.touch_count==0 && data.buttons==0);
     capture=0;
     assert(SDL_SetJoystickVirtualTouchpad(joystick,0,0,false,0,0,0));
-    assert(SDL_SetJoystickVirtualTouchpad(joystick,0,1,false,0,0,0));
+    assert(SDL_SetJoystickVirtualTouchpad(joystick,1,0,false,0,0,0));
     SDL_UpdateJoysticks();
     SDL_UpdateGamepads();
     assert(pad_read_state(1,&data)==0 && data.touch_count==1 && data.touches[0].x==480);
+    /* The right trackpad's click (MISC2 on the Steam Deck) is the touchpad button too. */
     assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_TOUCHPAD,false));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_MISC2,true));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && (data.buttons & BTN_TOUCHPAD) &&
+           data.touch_count==1 && data.touches[0].x==1440);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_MISC2,false));
     assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_EAST,true));
     assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true));
     assert(SDL_SetJoystickVirtualAxis(joystick,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,32767));
@@ -129,6 +195,57 @@ int main(void) {
     assert(data.buttons==(BTN_CROSS|BTN_R2|BTN_R1) && data.r2==255);
     assert(bindings[IN_CROSS].key_count==2 && bindings[IN_CROSS].keys[0]==SDL_SCANCODE_X &&
            bindings[IN_CROSS].keys[1]==SDL_SCANCODE_SPACE);
+    /* A turn about Y reaches the orientation; ResetOrientation puts it back from the gravity. */
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_GYRO,SDL_GetTicksNS(),spin,3));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    SDL_Delay(40);
+    assert(pad_read_state(1,&data)==0);
+    assert(data.angular_velocity[1]>0.5f && fabsf(data.orientation[1])>0.001f &&
+           fabsf(data.acceleration[1]-1.0f)<0.05f);
+    /* Reset on its side: the orientation comes from gravity again (a 90-degree roll about Z). */
+    const float side[3]={9.80665f,0.0f,0.0f};
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_ACCEL,SDL_GetTicksNS(),side,3));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_reset_orientation(1)==0);
+    assert(pad_read_state(1,&data)==0 && fabsf(data.acceleration[0]-1.0f)<0.05f &&
+           fabsf(data.orientation[2])>0.6f);
+    assert(pad_reset_orientation(1)==0);
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_ACCEL,SDL_GetTicksNS(),flat,3));
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_GYRO,SDL_GetTicksNS(),still,3));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && fabsf(data.orientation[3])>0.99f);
+    /* scePadSetMotionSensorState(0): zeros; (1): the sensors again. */
+    assert(pad_set_motion_state(1,0)==0);
+    assert(pad_read_state(1,&data)==0 && data.orientation[3]==0.0f &&
+           data.acceleration[1]==0.0f && data.angular_velocity[1]==0.0f);
+    assert(pad_set_motion_state(1,1)==0);
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_ACCEL,SDL_GetTicksNS(),flat,3));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && fabsf(data.acceleration[1]-1.0f)<0.05f);
+    /* The angular velocity deadband, on and off around 0.01 rad/s. */
+    const float small[3]={0.0f,0.01f,0.0f};
+    assert(SDL_SendJoystickVirtualSensorData(joystick,SDL_SENSOR_GYRO,SDL_GetTicksNS(),small,3));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_set_angular_deadband(1,1)==0);
+    assert(pad_read_state(1,&data)==0 && data.angular_velocity[1]==0.0f);
+    assert(pad_set_angular_deadband(1,0)==0);
+    assert(pad_read_state(1,&data)==0 && fabsf(data.angular_velocity[1]-0.01f)<1e-4f);
+    /* A right click under a finger already on the right trackpad: one touch, not a second. */
+    assert(SDL_SetJoystickVirtualTouchpad(joystick,1,0,true,0.25f,0.5f,1.0f));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_MISC2,true));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && (data.buttons & BTN_TOUCHPAD) && data.touch_count==1 &&
+           data.touches[0].x==1200);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_MISC2,false));
+    assert(SDL_SetJoystickVirtualTouchpad(joystick,1,0,false,0,0,0));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
     SDL_CloseJoystick(joystick);
     if (gamepad) SDL_CloseGamepad(gamepad);
     gamepad=NULL;

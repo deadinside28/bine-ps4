@@ -4,6 +4,7 @@
 // bbport BB_LAYER_MEMORY: GPU data back into the game's memory (copy-back), the CPU read
 // probes and read traps, queued promotions and volatile blocks. Split out of
 // buffer_cache_layer.cpp (2026-10-26); shared helpers in buffer_cache_layer_internal.h.
+#include "memory/chunk_epoch.h"
 #include <algorithm>
 #include "shim/bb_env.h"
 #include <bit>
@@ -63,6 +64,7 @@ void BufferCache::LayerCopyBack(u64 first, u64 end) {
                 BbWriteLog::NoteMirrorCopy(w_from, w_to - w_from);
                 BbFreeCheck::NoteGpuWrite(w_from, w_to - w_from, 0, BbFreeCheck::MirrorCopyBack);
                 runtime.CopyBuffer(buffer, target->first, std::span{&copy, 1});
+                BbMem::ChunkEpoch::Bump(w_from, w_to - w_from);
                 layer_copied_back_bytes += w_to - w_from;
                 layer_copy_back_tick = scheduler.CurrentTick();
             }

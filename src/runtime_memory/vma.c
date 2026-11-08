@@ -106,7 +106,7 @@ static void drop_range(uintptr_t start, uintptr_t end) {
 }
 /* bbport: write traps (runtime_memory_trap, below), kept across the game's own changes. */
 static void trap_reapply(uintptr_t start, uintptr_t end);
-static void trap_forget(uintptr_t start, uintptr_t end);
+static void trap_forget(uintptr_t start, uintptr_t end, int had_mapping);
 /* Places a host mapping; with MAP_FIXED it replaces what the guest had there. */
 static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
                      int kind, int type, uint64_t phys) {
@@ -118,12 +118,13 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
         address=find_free(address,size,alignment);
         if (!address) return NO_MEMORY;
     }
+    const int had_mapping=overlaps(address,address+size,1);
     void *mapped = kind!=KIND_RESERVED
         ? map_phys(address,size,host_prot(prot),phys)
         : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
     if (mapped==MAP_FAILED) return NO_MEMORY;
     drop_range(address,address+size);
-    trap_forget(address,address+size); /* a new mapping starts without traps */
+    trap_forget(address,address+size,had_mapping); /* a new mapping starts without traps */
     if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
     if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
     if (kind!=KIND_RESERVED) queue_hook(HOOK_MAP,address,size);

@@ -72,6 +72,9 @@ void AppendFlattened(std::vector<u32>& out, std::span<const u32> commands, u32 d
             if (ib.Address() && ib.Dwords()) {
                 AppendFlattened(out, {ib.Address(), ib.Dwords()}, depth + 1);
             }
+            if (ib.Chain()) {
+                return; // a chained buffer replaces this one: the rest of it never runs
+            }
         } else {
             out.insert(out.end(), packet, packet + words);
         }

@@ -6,6 +6,7 @@
 // buffer_cache.cpp (2026-10-26); shared state in buffer_cache_internal.h.
 
 
+#include "memory/chunk_epoch.h"
 #include <chrono>
 #include "shim/bb_env.h"
 #include <array>
@@ -107,6 +108,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         device_addr, size, is_written,
         [&](u64 addr, u64 size) {
             copies.emplace_back(total_size_bytes, addr, size);
+            ++BbMem::ChunkEpoch::uploads_seen; // BB_CHUNK_COHERENCE=shadow
             total_size_bytes += size;
         },
         [&] {

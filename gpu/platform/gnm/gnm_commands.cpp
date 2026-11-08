@@ -10,6 +10,8 @@
 #include "bbport_gnm_hooks.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_gnm_lib.h"
 #include "platform/errors.h"
 #include "platform/gnm/gnm.h"
 #include "platform/gnm/gnm_init_state.h"
@@ -120,6 +122,9 @@ s32 PS4_SYSV_ABI sceGnmDispatchDirect(u32* cmdbuf, u32 size, u32 threads_x, u32 
     if (!cmdbuf || size != 9 || s32(threads_x | threads_y | threads_z) < 0) {
         return -1;
     }
+    if (BbGnmLib::Enabled()) {
+        BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::Dispatch, cmdbuf);
+    }
     u32* at = Emit(cmdbuf, Op::DispatchDirect, true, Predicated(flags), threads_x, threads_y,
                    threads_z, (flags & 0x18) + 1); // + ordered append mode
     EmitPadding(at, 3);
@@ -129,6 +134,9 @@ s32 PS4_SYSV_ABI sceGnmDispatchDirect(u32* cmdbuf, u32 size, u32 threads_x, u32 
 s32 PS4_SYSV_ABI sceGnmDispatchIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 flags) {
     if (!cmdbuf || size != 7) {
         return -1;
+    }
+    if (BbGnmLib::Enabled()) {
+        BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DispatchIndirect, cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DispatchIndirect, true, Predicated(flags), data_offset,
                    (flags & 0x18) + 1);
@@ -166,6 +174,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
         (flags & 0x1FFFFFFE) != 0) {
         return -1;
     }
+    if (BbGnmLib::Enabled()) {
+        BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndex, cmdbuf, index_addr);
+    }
     // DRAW_INDEX_2: max size, base, count, initiator. Never predicated.
     u32* at = Emit(cmdbuf, Op::DrawIndex2, false, false, index_count, u32(index_addr),
                    u32(index_addr >> 32), index_count, 0u);
@@ -176,6 +187,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
 s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32 flags) {
     if (!cmdbuf || size != 7 || (flags & 0x1FFFFFFE) != 0) {
         return -1;
+    }
+    if (BbGnmLib::Enabled()) {
+        BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndexAuto, cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndexAuto, false, false, index_count, 2u); // auto index
     EmitPadding(at, 3);
@@ -188,6 +202,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirect(u32* cmdbuf, u32 size, u32 data_offset,
     if (!cmdbuf || size != 9 || shader_stage >= StageCount || vertex_sgpr_offset >= 16 ||
         instance_sgpr_offset >= 16) {
         return -1;
+    }
+    if (BbGnmLib::Enabled()) {
+        BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndexIndirect, cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndexIndirect, false, Predicated(flags), data_offset,
                    UserDataSlot(shader_stage, vertex_sgpr_offset),
@@ -238,6 +255,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, 
     if (!cmdbuf || size != 9) {
         return -1;
     }
+    if (BbGnmLib::Enabled()) {
+        BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndexOffset, cmdbuf);
+    }
     u32* at = Emit(cmdbuf, Op::DrawIndexOffset2, false, Predicated(flags), index_count,
                    index_offset, index_count, 0u);
     EmitPadding(at, 3);
@@ -249,6 +269,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 
     if (!cmdbuf || size != 9 || shader_stage >= StageCount || vertex_sgpr_offset >= 16 ||
         instance_sgpr_offset >= 16) {
         return -1;
+    }
+    if (BbGnmLib::Enabled()) {
+        BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndirect, cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndirect, false, Predicated(flags), data_offset,
                    UserDataSlot(shader_stage, vertex_sgpr_offset),

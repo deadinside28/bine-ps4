@@ -152,6 +152,12 @@ public:
     }
     /// bbport: GPU writes of the bindings resolved now stay in the game's memory (no VRAM copy).
     bool force_writes_in_place = false;
+    /// BB_SUBM_CONSTS=1: the binding resolved now is a small read-only constant stage A already
+    /// checked (not GPU-written, not mirrored) and noted as read: it is looked up where the game's
+    /// memory is (LayerInPlace), without the bind memo whose key (a sliding ring address) misses.
+    /// Per thread: ObtainBuffer runs on other threads too (command, textures, guest faults), and
+    /// their bindings must not take this path.
+    inline static thread_local bool in_place_direct = false;
     /// bbport: with force_writes_in_place, the bytes the bindings now resolved really write (the copy
     /// shader's control list, CopyShaderDestinations: address, size); null: all of each binding.
     const std::vector<std::pair<unsigned long long, unsigned long long>>* precise_writes = nullptr;
@@ -169,11 +175,29 @@ public:
                                                              bool is_written,
                                                              bool is_texel_buffer = false) {
         const auto result = ObtainBufferImpl(device_addr, size, is_written, is_texel_buffer);
-        if (in_place_read_hook && result.first != &stream_buffer) {
-            in_place_read_hook(in_place_read_context, device_addr, size);
-        }
+        NoteBoundBufferRead(result.first, device_addr, size);
         return result;
     }
+    /// Replays ObtainBuffer's in-place read note when a caller reuses a memoized buffer binding.
+    void NoteBoundBufferRead(const Buffer* buffer, VAddr device_addr, u32 size) const {
+        if (in_place_read_hook && buffer != &stream_buffer) {
+            in_place_read_hook(in_place_read_context, device_addr, size);
+        }
+    }
+    /// Runs per-packet residency housekeeping and layer trap handling before checking an external
+    /// binding memo (v2 buffer memo / V2SetSkip), matching ObtainBufferImpl's own entry order.
+    void PrepareBindingLookups() {
+        if (maintained_epoch != packet_epoch) {
+            Maintain();
+        }
+        if (LayerActive()) {
+            LayerProcessTraps();
+        }
+    }
+    /// Whether an ObtainBuffer answer for a clean read (!is_written && !is_texel_buffer) may be
+    /// memoized across draws while tick, coarse_second, BindingGeneration(), !IsRegionGpuModified
+    /// and ChunkEpoch::StampHolds hold.
+    [[nodiscard]] bool IsReadBindingReusable(const Buffer* buffer, VAddr address, u64 size) const;
     /// Called for every binding the GPU will read where it is (not a stream copy): the rasterizer
     /// notes them so that a constant RAM dump over them waits for the GPU, and only those.
     void (*in_place_read_hook)(void*, VAddr, u64) = nullptr;
@@ -239,6 +263,12 @@ public:
     }
     /// Whether the range is bound to the game's own memory (no uploads, tracking or readbacks).
     [[nodiscard]] bool IsInPlace(VAddr addr, u64 size) const;
+    /// Changes whenever the residency or layer mapping behind a bound range changes. A memo of
+    /// what ObtainBuffer returned for a read-only range stays valid while this and
+    /// BbMem::cpu_change_epoch hold (the same pair the layer's binding memo uses).
+    [[nodiscard]] u64 BindingGeneration() const noexcept {
+        return ResidencyGeneration() + layer_generation;
+    }
     /// bbport: [addr, addr + size) gets data through a path
     /// the GPU side hears of (file reads, the game's resource loaders, DMA): its blocks may then
     /// keep a VRAM copy (any thread).
@@ -499,19 +529,47 @@ private:
     /// false (image uploads): a mirror only where the range is in VRAM already, none made for it.
     /// bbport: reading bindings LayerBind resolved to a whole mirror or in place, reused while
     /// nothing moved (layer_generation), the CPU marked nothing modified anywhere
-    /// (BbMem::cpu_change_epoch: no upload can be due) and within the same second (the idle
+    /// (BbMem::cpu_change_epoch: no upload can be due; with BB_CHUNK_COHERENCE=1 for a range
+    /// under write traps the digest of its own 64 KiB chunks' epochs, BbMem::ChunkEpoch) and
+    /// within the same second (the idle
     /// tracking's use marks are per second). BB_BIND_MEMO=0: every binding takes the full path.
-    struct BindMemo {
+    /// The lookup checks only the key: 32 bytes, so two of them share a cache line and probing
+    /// inFAMOUS's ~20k bindings stays in L2. The 56-byte whole entry was ~2 MB and the key load
+    /// alone was 3% of the draw thread.
+    struct BindMemoKey {
         VAddr address = 0;
-        u64 size = 0, generation = 0, epoch = 0, offset = 0;
+        u64 generation = 0;
+        u32 size = 0, second = 0;
+        u64 epoch = 0;
+    };
+    static_assert(sizeof(BindMemoKey) == 32);
+    struct BindMemoValue {
         const Buffer* buffer = nullptr;
-        u32 second = 0;
+        u64 offset = 0;
         bool vram = false;
     };
-    static BindMemo& BindMemoSlot(VAddr address, u64 size);
+    struct BindMemoSlotRef {
+        BindMemoKey& key;
+        BindMemoValue& value;
+        u64* shadow; ///< BB_CHUNK_COHERENCE=shadow: the slot's chunk stamp (else null)
+    };
+    /// What a memo's epoch is compared against, read before SynchronizeMemory (the global epoch
+    /// and, where the range has chunks, their digest).
+    struct BindMemoStamp {
+        u64 global = 0;
+        u64 digest = 0;
+        bool chunks = false; ///< `digest` valid
+    };
+    static BindMemoStamp BindMemoStampNow(VAddr address, u64 size);
+    /// Whether the key's epoch still holds (the global epoch, or the range's chunk digest).
+    static bool BindMemoHolds(const BindMemoKey& key, VAddr address, u64 size);
+    /// BB_CHUNK_COHERENCE=shadow: one lookup's decision of both rules, counted.
+    static void ShadowBindMemo(const BindMemoSlotRef& memo, VAddr address, u64 size, bool global_hit,
+                               bool others_match);
+    static BindMemoSlotRef BindMemoSlot(VAddr address, u64 size);
     static bool BindMemoOn();
-    void StoreBindMemo(VAddr address, u64 size, u64 epoch, const Buffer* buffer, u64 offset,
-                       bool vram);
+    void StoreBindMemo(VAddr address, u64 size, const BindMemoStamp& stamp, const Buffer* buffer,
+                       u64 offset, bool vram);
     std::optional<std::pair<const Buffer*, u64>> LayerBind(VAddr address, u64 size, bool is_written,
                                                            bool is_texel_buffer,
                                                            bool may_promote = true);

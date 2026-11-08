@@ -91,3 +91,5 @@
 0x1071180 Buffer.getBaseAddress
 0x1070730 Buffer.setStride
 0x10707c0 Buffer.init?
+0x10890c0 Texture.setBaseAddress?
+0x1088510 Texture.setMipLevels?

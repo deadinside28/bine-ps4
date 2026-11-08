@@ -9,6 +9,7 @@
 
 #include <vector>
 
+#include "common/hash.h"
 #include "common/types.h"
 #include "render/pipeline.h"
 
@@ -20,9 +21,67 @@ struct StageSpecialization;
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 27u; // color buffers by number class (NormalizeColorBuffers)
+constexpr u32 ShaderBinaryVersion = 30u; // BB_GCN_NAN: another translation of min/max and the rest
+/// BB_SHADER_OPT=1 writes another cache version: its modules passed SPIRV-Tools -O. The high bit
+/// keeps it out of the normal version's range (future normal versions must not collide).
+/// Switching the flag invalidates the cache; the game's startup RebuildCaches (or bb-probe's copy
+/// rebuild) regenerates it from the .in records, so the two paths do not mix modules.
+constexpr u32 ShaderBinaryVersionOpt = ShaderBinaryVersion | 0x80000000u;
+/// BB_SPEC_CONST=1: modules carry Vulkan specialization constants instead of the color-export
+/// state. A third version keeps both switches' caches apart (the bits do not overlap).
+constexpr u32 ShaderBinaryVersionSpecConst = ShaderBinaryVersion | 0x40000000u;
+/// BB_GCN_NAN=1 translates another SPIR-V for the same programs: a fourth cache version, or the
+/// first run with the switch would take the other rules' modules from the disk cache.
+constexpr u32 ShaderBinaryVersionGcnNanBit = 0x20000000u;
+constexpr u32 ShaderBinaryVersionGcnNan = ShaderBinaryVersion | ShaderBinaryVersionGcnNanBit;
 constexpr u32 ShaderMetaVersion = 8u;    // the object motion buffer addresses
-constexpr u32 PipelineKeyVersion = 5u;   // Info layout (ImageResource::needs_native)
+constexpr u32 PipelineKeyVersion = 10u;  // 7: GraphicsPipelineKey::v2_stages; 8: v2_backing; 9: v2_stages TableStageBit; 10: v2_stages FlatStageBit
+/// BB_SHADER_V2 module layout in the cache (descriptors, SPIR-V and the key's fields): bump when
+/// the v2 translator's output or the descriptor record changes. The key of a v2 stage mixes it
+/// in, so a bump makes the old modules and the pipeline keys naming them stale (they are skipped
+/// and translated again), without discarding the old translator's cache.
+// 2: FragmentInterface (inputs and VINTRP locations); 3: VM export discard (EXEC at the
+// export) and EXEC-masked vector writeback; 4: the type notes on every regenerated fragment
+// builtin; 5: the merged branch (3 and 4 were separate branches, so neither number alone names
+// this layout); 6: the state-machine fallback, which emits SPIR-V for programs that used to be
+// refused; 7: the compute descriptors carry their PushData::buf_offsets index; 8: a buffer
+// store in a divergent block is guarded by the lane's EXEC bit; 9: that guard keeps the block's
+// exit label (8 could produce an OpPhi parent naming a non-predecessor); 10: a store-only
+// compute image is a format-less storage image (the guest T# view carries the format); 11: a VM
+// export demotes only in a divergent block, so a shader with a full EXEC keeps the early-Z test
+// 12: an address with a translation-time offset names a constant access-chain index (the driver
+// combines the reads again), SGPR entry values come from PushData::ud_regs, and a device whose
+// storage alignment is 4 bytes no longer adds the (zero) PushData::buf_offsets; 13: the Sample
+// interpolation decoration declares the SampleRateShading capability; 14: buffer and LDS atomics
+// in a divergent block are guarded by the lane's EXEC bit and merge a zero result through an
+// OpPhi (an inactive lane's payload is the old, possibly undefined, register value);
+// 15: V_SIN/V_COS multiply by 2π (GCN revolutions, as the old frontend does);
+// 16: V_MADAK_F32 is fused, matching the old frontend's FPFma; 18: every module declares the
+// stage's FP execution modes (denorm/round registers and the device's signed-zero/Inf/NaN
+// preserve mode), as the old backend's modules do; a module without them runs in whatever FP
+// mode the previous shader set, and the modes are part of the module key; 20: bindless images
+// are read from one set-1 array per image type (plain 2D, 2D array/cube, depth compare).
+constexpr u32 ShaderV2ModuleVersion = 23u;
+
+/// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
+/// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
+/// exact module it was built from.
+[[nodiscard]] inline u64 ShaderV2ModuleKey(u64 stage_hash) {
+    return HashCombine(stage_hash, 0x7632000000000000ull | ShaderV2ModuleVersion);
+}
+
+/// A v2 module read from or written to the cache. `key` is ShaderV2ModuleKey's value.
+struct V2Module {
+    u64 key{};
+    std::vector<ShaderV2::DescriptorBinding> descriptors;
+    std::vector<u32> spirv;
+    ShaderV2::FragmentInterface interp;
+    bool table = false; ///< BB_V2_TABLE: the module reads the set-2 rows
+    bool uses_flat_ud = false; ///< the module reads the flat user-data record
+};
+
+/// The shader binary version this process writes and accepts (BB_SHADER_OPT picks one).
+[[nodiscard]] u32 CurrentShaderBinaryVersion();
 
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata);
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
@@ -32,5 +91,16 @@ void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization&
 void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
 /// The inputs of a permutation's compilation (shader_capture.h TakeInput).
 void SaveShaderInput(std::vector<u8>&& input, u64 pgm_hash, size_t perm_idx);
+
+/// BB_SHADER_V2=on: a module the v2 translator generated, keyed by ShaderV2ModuleKey of the
+/// stage hash the selection used (pipeline_compile.cpp CompileV2Module).
+void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
+                        std::vector<u32>&& spirv,
+                        const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+                        const ShaderV2::FragmentInterface& interp, bool table = false,
+                        bool uses_flat_ud = false);
+/// Reads one cache entry (WarmUp). False: another module version (the modules are translated
+/// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
+[[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);
 
 } // namespace Vulkan::PipelineStore

@@ -439,10 +439,13 @@ int main(int argc, char** argv) {
     to_general(motion, VK_IMAGE_ASPECT_COLOR_BIT);
     to_general(output, VK_IMAGE_ASPECT_COLOR_BIT);
     const VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    const VkClearColorValue grey{{0.4f, 0.35f, 0.3f, 1.0f}}, mv{{0.25f, -0.5f, 0.0f, 0.0f}};
+    const bool static_input = std::getenv("BENCH_STATIC") != nullptr;
+    const VkClearColorValue grey{{0.4f, 0.35f, 0.3f, 1.0f}},
+        mv = static_input ? VkClearColorValue{{0.0f, 0.0f, 0.0f, 0.0f}}
+                          : VkClearColorValue{{0.25f, -0.5f, 0.0f, 0.0f}};
     vkCmdClearColorImage(cmd, color.image, VK_IMAGE_LAYOUT_GENERAL, &grey, 1, &color_range);
     vkCmdClearColorImage(cmd, motion.image, VK_IMAGE_LAYOUT_GENERAL, &mv, 1, &color_range);
-    const VkClearDepthStencilValue far{0.5f, 0};
+    const VkClearDepthStencilValue far{static_input ? 0.0f : 0.5f, 0};
     const VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     vkCmdClearDepthStencilImage(cmd, depth.image, VK_IMAGE_LAYOUT_GENERAL, &far, 1, &depth_range);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -491,6 +494,32 @@ int main(int argc, char** argv) {
         region.bufferOffset = color_bytes + motion_bytes;
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         vkCmdCopyBufferToImage(cmd, staging.buffer, depth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                             nullptr);
+        submit();
+    }
+    if (const char* color_file = std::getenv("BENCH_COLOR")) {
+        // BENCH_COLOR=<raw RGBA16F at the render size>: the game's own frame for an A/B.
+        const VkDeviceSize bytes = VkDeviceSize(rw) * rh * 8;
+        std::vector<unsigned char> data(bytes);
+        std::ifstream in(color_file, std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(data.data()), std::streamsize(bytes))) {
+            std::fprintf(stderr, "BENCH_COLOR: cannot read %s (%llu bytes)\n", color_file,
+                         (unsigned long long)bytes);
+            return 1;
+        }
+        Buffer staging = CreateHostBuffer(gpu, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        std::memcpy(staging.data, data.data(), size_t(bytes));
+        CHECK(vkBeginCommandBuffer(cmd, &begin));
+        const VkBufferImageCopy region{.bufferOffset = 0,
+                                       .bufferRowLength = 0,
+                                       .bufferImageHeight = 0,
+                                       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageOffset = {0, 0, 0},
+                                       .imageExtent = {rw, rh, 1}};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, color.image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                               &region);
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
                              nullptr);
@@ -566,10 +595,13 @@ int main(int argc, char** argv) {
         f.ultra_performance = preset >= 4;
         f.jitter[0] = 0.25f * float((frame - 1) % 4) - 0.375f; // as fsr4cap
         f.jitter[1] = 0.125f;
-        f.sharpen = true;
+        if (std::getenv("BENCH_NO_JITTER")) {
+            f.jitter[0] = f.jitter[1] = 0.0f;
+        }
+        f.sharpen = !std::getenv("BENCH_NO_SHARPEN");
         f.sharpness = 0.5f;
         f.reset = frame == 1 || frame == switch_at + 1;
-        f.auto_exposure = true;
+        f.auto_exposure = !std::getenv("BENCH_NO_AUTOEXPOSURE");
         if (!upscaler411->Record(f)) {
             std::fprintf(stderr, "FSR 4.1.1: %s\n", upscaler411->Error().c_str());
             return 1;

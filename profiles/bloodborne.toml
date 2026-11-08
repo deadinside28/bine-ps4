@@ -1,0 +1,65 @@
+# Bloodborne (PS4, update 1.09): what a mod's names mean in this game (docs/MODDING.md).
+# Data only: no addresses and no PS4 concepts. Program hashes are the 32-bit GCN program hashes
+# the frame debugger shows (F8); the port's code profile in gpu/games/bloodborne.cpp keeps the
+# hooks and byte ranges, this file keeps the part a mod may ask for by name.
+#
+# TODO: fields left as "" (or as an empty table) are not found yet: profile.get() returns nil for
+# them. Filling one is a change to this file only.
+
+[profile]
+name = "Bloodborne"
+version = "1.09"
+# The retail releases (the same list as gpu/games/bloodborne.cpp).
+serials = ["CUSA00900", "CUSA00207", "CUSA00208", "CUSA00299", "CUSA01363",
+           "CUSA03179", "CUSA03173", "CUSA03014", "CUSA03023"]
+
+[render]
+# The player character (the frame debugger; player_vs draws the player's model).
+player_vs = "c77a0097"
+player_ps = "e21e283a"
+# Grass: the instanced vegetation vertex program and its fragment program (frame debugger).
+grass_vs = "9da6aacb"
+grass_ps = "bb10e440"
+# TODO: sky and UI programs are not identified yet.
+sky_vs = ""
+sky_ps = ""
+ui_vs = ""
+ui_ps = ""
+
+[render.pass]
+# TODO: the frame debugger's pass that writes the scene's G-buffer (name or index).
+gbuffer = ""
+
+[render.camera]
+# What is known: the game's camera object is published by the hooks
+# (gpu/games/bloodborne/hooks_camera.cpp, bbgpu_camera_state). Every frame the camera manager
+# copies four plain floats there: camera+0x50 vertical field of view, +0x54 aspect ratio,
+# +0x58 near, +0x5c far; the projection matrix itself is built in the game's camera code.
+state = "the game's camera object, published by gpu/games/bloodborne/hooks_camera.cpp"
+# TODO: the matrix (and where the projection built from +0x50..+0x5c lands).
+projection = ""
+view = ""
+position = ""
+
+[character]
+# TODO: the draw that is the player character (its vertex program hash; the frame debugger).
+player_draw = ""
+# TODO: the standard skeleton the game's rig is mapped to.
+skeleton = ""
+
+[character.bones]
+# Game bone name = standard skeleton bone name. The list is empty until the skeleton survey.
+# "Hip" = "hips"
+
+[logic]
+# Functions a mod may hook by name: hook("analog_getter", function(args) ... end). The signature
+# is scanned in the loaded image exactly like a signature typed in Lua; gpu/games/bloodborne.cpp
+# has the same function under its long name, bloodborne.analog_getter.
+analog_getter = "C5 F8 57 C0 83 FE ?? 77 ?? 48 63 C6 C5 FA 10 84 87 E4 01 00 00 C3"
+
+[formats]
+# The game's containers, as docs/MODDING.md and the runtime know them.
+archive = "BND4"
+compression = "DCX (DFLT/zlib)"
+script = "HKS (compiled byte code)"
+texture = "TGA/DDS in BND4 (TODO: the exact set)"

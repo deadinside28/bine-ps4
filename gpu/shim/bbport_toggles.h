@@ -144,6 +144,16 @@ inline std::atomic<std::uint64_t> submits_allowed_queries{0}, submits_refused{0}
 inline std::atomic<std::uint64_t> gnm_frame_waits{0}, gnm_frame_wait_ns{0};
 /// Submissions to the compute queues (sceGnmDingDong).
 inline std::atomic<std::uint64_t> asc_submits{0};
+/// BB_CP_CENSUS: what the compute queues carry, per virtual queue and per 5 s window: packets
+/// that dispatch, wait (and of those, block), signal or wait on a memory semaphore, release.
+/// Acquires never wait: they are counted in the window's total only. The queue index is the GNM
+/// virtual queue id (1..56); 64 slots are always enough.
+inline constexpr std::size_t AscCensusQueues = 64;
+inline std::array<std::atomic<std::uint64_t>, AscCensusQueues> asc_queue_submits{},
+    asc_queue_dispatches{}, asc_queue_waits{}, asc_queue_wait_blocks{}, asc_queue_sem_signals{},
+    asc_queue_sem_waits{}, asc_queue_releases{};
+inline std::atomic<std::uint64_t> asc_dispatches{0}, asc_waits{0}, asc_wait_blocks{0},
+    asc_sem_signals{0}, asc_sem_waits{0}, asc_releases{0}, asc_acquires{0};
 /// The game's submissions to any queue, numbered from 1 when made (Work::stamp), and the highest
 /// one stage A started to decode: what the game did on its CPU in between (a heap block freed)
 /// comes before every submission numbered higher.
@@ -157,6 +167,25 @@ inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
+/// BB_SHADER_V2=on: the draws whose selected pipeline has a v2 stage (per-frame rate, frame stats).
+inline std::atomic<std::uint64_t> v2_draws{0};
+/// BB_V2_BINDLESS=1: the v2 draws whose fragment stage reads the set-1 arrays (frame stats).
+inline std::atomic<std::uint64_t> v2_bindless_draws{0};
+/// BB_V2_BINDLESS step 2: draws whose image binds all reused a set-1 element (no descriptor was
+/// written for a new view or layout), binds that took another element because a known view's
+/// layout changed, and binds that found their array full (they use slot 0).
+inline std::atomic<std::uint64_t> v2_bindless_stable_draws{0}, v2_bindless_relayouts{0},
+    v2_bindless_pool_full{0};
+/// BB_V2_TABLE=1: draws recorded with a set-2 row, and those whose every V# resolved (the
+/// shader reads PushData and all buffers from the row).
+inline std::atomic<std::uint64_t> v2_table_draws{0}, v2_table_full_draws{0};
+/// BB_V2_BINDLESS census: the first refusal reason of a v2 draw whose pipeline does not read
+/// set 1, indexed by Vulkan::ShaderV2::BindlessRefusal. Frame stats prints the window's counts.
+inline std::array<std::atomic<std::uint64_t>, 16> v2_bindless_refusals{};
+/// Image copy/clear shaders taken as HLE although their data buffers are followed by a flattened
+/// user-data buffer: calls, bytes copied/cleared, and candidates left alone (BB_HLE_FLATBUF=0).
+inline std::atomic<std::uint64_t> hle_flatbuf_copy{0}, hle_flatbuf_clear{0}, hle_flatbuf_bytes{0},
+    hle_flatbuf_blocked{0};
 /// Frames the GPU command thread has started (display pass), for per-frame diagnostics.
 inline std::atomic<std::uint64_t> gpu_frames{0};
 /// Wall time spent in operations suspected of stalls (ns, all threads).
@@ -197,6 +226,12 @@ inline std::atomic<std::uint64_t> reduced_draws{0}, scene_draws{0};
 /// for host copies before a submission or fence, and for GPU ticks.
 inline std::atomic<std::uint64_t> sync_recording_ns{0}, host_copies_wait_ns{0}, tick_wait_ns{0},
     copy_threads_wait_ns{0}, host_copy_waits{0}, host_copy_waits_skipped{0};
+/// BB_STREAM_STATS: stream ring traffic: bytes and pieces reserved, laps, and the waits for a
+/// section's previous lap (the ring is a lap of in-flight data).
+inline std::atomic<std::uint64_t> stream_bytes{0}, stream_copies{0}, stream_waits{0},
+    stream_wait_ns{0}, stream_wraps{0};
+/// BB_STREAM_STATS: v2 binder copies into it (flattened user data, constant-table snapshots).
+inline std::atomic<std::uint64_t> v2_flat_bytes{0}, v2_table_bytes{0}, v2_table_copies{0};
 /// Wall time the frame preparation waited for the GPU to finish an earlier frame (BB_FRAMES_AHEAD):
 /// how GPU-bound the frames are (BB_FRAME_LOG).
 inline std::atomic<std::uint64_t> present_wait_ns{0};
@@ -215,6 +250,9 @@ inline std::atomic<std::uint64_t> device_alloc_bytes{0}, device_free_bytes{0};
 inline std::atomic<std::uint64_t> live_image_bytes{0}, live_images{0};
 /// Every Vulkan image we allocated (their memory as allocated: host sizes, mips, scene targets).
 inline std::atomic<std::uint64_t> vk_image_bytes{0};
+/// Host texture replacements installed (the mods' images sampled for guest textures) and their
+/// bytes; the dump files written.
+inline std::atomic<std::uint64_t> tex_replace_images{0}, tex_replace_bytes{0}, tex_dump_files{0};
 /// Time inside vmaCreate*/vmaDestroy* of buffers and images (ns) and their calls, always on: a
 /// device memory allocation or free on Windows (WDDM) can take tens of ms near the VRAM budget.
 inline std::atomic<std::uint64_t> t_vk_alloc{0}, t_vk_free{0}, n_vk_alloc{0}, n_vk_free{0};

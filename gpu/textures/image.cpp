@@ -348,13 +348,8 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     const vk::Format format = instance.GetSupportedFormat(info.pixel_format, format_features);
     const vk::ImageType vk_type = VulkanType(info.type);
     const auto query = [&] {
-        return instance.GetPhysicalDevice().getImageFormatProperties2(vk::PhysicalDeviceImageFormatInfo2{
-            .format = format,
-            .type = vk_type,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = usage_flags,
-            .flags = create_flags,
-        });
+        return instance.GetImageFormatProperties(format, vk_type, vk::ImageTiling::eOptimal,
+                                                 usage_flags, create_flags);
     };
     auto properties = query();
     // Storage is asked for every color and compressed image; a driver may refuse it for a format
@@ -407,8 +402,41 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
 Image::~Image() = default;
 
 ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_samples) {
-    if (ensure_guest_samples && (backing->num_samples > 1) != (info.num_samples > 1)) {
+    if (ensure_guest_samples && !replacement &&
+        (backing->num_samples > 1) != (info.num_samples > 1)) {
         runtime->SetBackingSamples(this, info.num_samples);
+    }
+    if (replacement) {
+        // The view of the host image: the guest's level/layer range clamped to the replacement's
+        // mip chain, and the replacement's format (a BC7 file may stand for a BC1 texture).
+        ImageViewInfo adjusted = view_info;
+        adjusted.format = replacement->format;
+        adjusted.type = Gcn::ImageType::Color2D;
+        adjusted.range.base.level = std::min(adjusted.range.base.level, replacement->levels - 1);
+        adjusted.range.extent.levels =
+            std::min(adjusted.range.extent.levels, replacement->levels - adjusted.range.base.level);
+        adjusted.range.base.layer = 0;
+        adjusted.range.extent.layers = 1;
+        if (adjusted.min_lod != 0) {
+            adjusted.min_lod =
+                std::min(adjusted.min_lod, (replacement->levels - 1) * 256);
+        }
+        auto& repl_infos = replacement->view_infos;
+        auto& repl_ids = replacement->view_ids;
+        if (replacement->last_view < repl_infos.size() &&
+            repl_infos[replacement->last_view] == adjusted) {
+            return (*slot_image_views)[repl_ids[replacement->last_view]];
+        }
+        if (const auto it = std::ranges::find(repl_infos, adjusted); it != repl_infos.end()) {
+            replacement->last_view = u32(it - repl_infos.begin());
+            return (*slot_image_views)[repl_ids[replacement->last_view]];
+        }
+        const ImageViewId id =
+            slot_image_views->insert(runtime->GetInstance(), adjusted, *this);
+        repl_infos.push_back(adjusted);
+        repl_ids.push_back(id);
+        replacement->last_view = u32(repl_ids.size() - 1);
+        return (*slot_image_views)[id];
     }
     auto& infos = backing->image_view_infos;
     auto& ids = backing->image_view_ids;
@@ -427,6 +455,34 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
 
 void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                         vk::PipelineStageFlags2 dst_stage, std::optional<SubresourceRange> range) {
+    // A replaced image is sampled read-only from its own host image: one whole-image state, no
+    // per-level/layer walk (its level count may differ from the guest's, so guest ranges do not
+    // apply to it).
+    if (replacement) {
+        // The guest image's state stays in `backing` (a drop back to the guest must not have
+        // forgotten its layout); the replacement tracks its own.
+        const State from{replacement->state_stage, replacement->state_access,
+                         replacement->state_layout};
+        if (NeedsBarrier(from, dst_layout, dst_mask)) {
+            out.push_back(vk::ImageMemoryBarrier2{
+                .srcStageMask = from.pl_stage,
+                .srcAccessMask = from.access_mask,
+                .dstStageMask = dst_stage,
+                .dstAccessMask = dst_mask,
+                .oldLayout = from.layout,
+                .newLayout = dst_layout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = GetImage(),
+                .subresourceRange{vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                  VK_REMAINING_ARRAY_LAYERS},
+            });
+        }
+        replacement->state_stage = dst_stage;
+        replacement->state_access = dst_mask;
+        replacement->state_layout = dst_layout;
+        return;
+    }
     auto& whole = backing->state;
     auto& parts = backing->subresource_states;
     const bool partial = range && (range->base != SubresourceBase{} ||

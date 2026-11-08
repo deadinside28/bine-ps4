@@ -60,6 +60,9 @@ struct Frame {
     bool sharpen = false;
     bool reset = false;
     bool auto_exposure = true;
+    /// 0..kFramesInFlight-1 chosen by the caller in submission order (the replay's constant ring
+    /// is then reused only when that slot's frame has finished); UINT32_MAX: the replay picks.
+    uint32_t ring_slot = UINT32_MAX;
 };
 
 class Upscaler {

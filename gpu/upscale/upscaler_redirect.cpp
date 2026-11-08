@@ -420,7 +420,7 @@ bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
     std::scoped_lock lock{display_mutex};
     const auto it = displays.find(address);
     if (it == displays.end() || !it->second.valid) {
-        return false;
+        return display_override && display_override(address, display);
     }
     display = {vk::Image(it->second.image), it->second.format, it->second.width, it->second.height};
     if (PresentDumpDue()) {

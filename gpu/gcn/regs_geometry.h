@@ -8,6 +8,7 @@
 
 #include "common/assert.h"
 #include "common/types.h"
+#include "gcn/regs_gfx7.inc"
 
 namespace Gcn {
 
@@ -102,12 +103,7 @@ union ShaderStageEnable {
 
     VgtStages raw;
     struct {
-        u32 ls_en : 2;
-        u32 hs_en : 1;
-        u32 es_en : 2;
-        u32 gs_en : 1;
-        u32 vs_en : 2;
-        u32 dynamic_hs : 1;
+        GCN_FIELDS_ShaderStageEnable
     };
 
     /// By the stage order of Regs::ProgramForStage (pixel and vertex always run).
@@ -134,8 +130,7 @@ union ShaderStageEnable {
 union GsInstances {
     u32 raw;
     struct {
-        u32 enable : 2;
-        u32 count : 6;
+        GCN_FIELDS_GsInstances
     };
 
     bool IsEnabled() const {
@@ -153,7 +148,7 @@ enum class GsOutputPrimitiveType : u32 {
 union RingOffset {
     u32 raw;
     struct {
-        u32 offset : 15;
+        GCN_FIELDS_RingOffset
     };
 
     u32 GetOffset() const {
@@ -165,12 +160,7 @@ union RingOffset {
 union GsOutPrimitiveType {
     u32 raw;
     struct {
-        GsOutputPrimitiveType outprim_type : 6;
-        GsOutputPrimitiveType outprim_type1 : 6;
-        GsOutputPrimitiveType outprim_type2 : 6;
-        GsOutputPrimitiveType outprim_type3 : 6;
-        u32 reserved : 3;
-        u32 unique_type_per_stream : 1;
+        GCN_FIELDS_GsOutPrimitiveType
     };
 
     GsOutputPrimitiveType GetPrimitiveType(u32 stream) const {
@@ -192,64 +182,35 @@ enum class GsScenario : u32 {
 
 /// VGT_GS_MODE.
 struct GsMode {
-    GsScenario mode : 3;
-    u32 : 1;
-    u32 cut_mode : 2;
-    u32 : 5;
-    u32 gs_c_pack_en : 1;
-    u32 : 1;
-    u32 es_passthru : 1;
-    u32 compute_mode : 1;
-    u32 fast_compute_mode : 1;
-    u32 element_info_en : 1;
-    u32 partial_thd_at_eoi : 1;
-    u32 suppress_cuts : 1;
-    u32 es_write_optimize : 1;
-    u32 gs_write_optimize : 1;
-    u32 onchip : 2;
+    GCN_FIELDS_GsMode
 };
 
 /// VGT_GS_ONCHIP_CNTL.
 struct GsOnchip {
-    u32 es_verts_per_subgroup : 11;
-    u32 gs_prims_per_subgroup : 11;
+    GCN_FIELDS_GsOnchip
 };
 
 /// CP_STRMOUT_CNTL.
 struct StreamOutControl {
-    u32 offset_update_done : 1;
-    u32 : 31;
+    GCN_FIELDS_StreamOutControl
 };
 
 /// VGT_STRMOUT_CONFIG.
 union StreamOutConfig {
     u32 raw;
     struct {
-        u32 streamout_0_en : 1;
-        u32 streamout_1_en : 1;
-        u32 streamout_2_en : 1;
-        u32 streamout_3_en : 1;
-        u32 rast_stream : 3;
-        u32 : 1;
-        u32 rast_stream_mask : 4;
-        u32 : 19;
-        u32 use_rast_stream_mask : 1;
+        GCN_FIELDS_StreamOutConfig
     };
 };
 
 /// VGT_STRMOUT_BUFFER_CONFIG.
 struct StreamOutBufferConfig {
-    u32 stream_0_buf_en : 4;
-    u32 stream_1_buf_en : 4;
-    u32 stream_2_buf_en : 4;
-    u32 stream_3_buf_en : 4;
+    GCN_FIELDS_StreamOutBufferConfig
 };
 
 /// VGT_LS_HS_CONFIG.
 struct LsHsConfig {
-    u32 num_patches : 8;
-    u32 hs_input_control_points : 6;
-    u32 hs_output_control_points : 6;
+    GCN_FIELDS_LsHsConfig
 };
 
 enum class TessellationType : u32 {
@@ -274,9 +235,7 @@ enum class TessellationTopology : u32 {
 
 /// VGT_TF_PARAM.
 struct TessellationConfig {
-    TessellationType type : 2;
-    TessellationPartitioning partitioning : 3;
-    TessellationTopology topology : 3;
+    GCN_FIELDS_TessellationConfig
 };
 
 /// VGT_TF_MEMORY_BASE.

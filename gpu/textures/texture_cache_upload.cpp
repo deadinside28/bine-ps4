@@ -297,9 +297,10 @@ void TextureCache::UploadRemainingLevels(Image& image, bool partial_ok) {
     WatchImage(image, "refresh: more levels of a partial upload");
     UploadImageLevels(image, from, copies);
     image.resident_level = u8(from);
-    ++registry_generation; // bindings find the view of the levels there now
+    NoteImagesChanged(image); // bindings find the view of the levels there now
     if (from == 0) {
         partial_completed.fetch_add(1, std::memory_order_relaxed);
+        MaybeTextureReplacement(image); // the whole guest image is there: dump/replace it
     }
     ReportPartialUploads();
 }
@@ -346,6 +347,13 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
         return;
     }
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
+        return;
+    }
+    // A replaced image is sampled from its host image: the guest's copy is not uploaded again
+    // (the game may still write it, but that write is not what the sampler sees).
+    if (image.replacement) {
+        image.flags &= ~ImageFlagBits::Dirty;
+        image.resident_level = 0;
         return;
     }
     BbStats::Timer timer{BbStats::t_refresh};
@@ -417,6 +425,9 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     }
     UploadImageLevels(image, first, copies);
     image.resident_level = u8(first);
+    if (first == 0) {
+        MaybeTextureReplacement(image); // hash/dump/replace the now complete guest image
+    }
     if (first != 0) {
         u64 deferred = 0;
         for (u32 level = 0; level < first; ++level) {
@@ -427,7 +438,7 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
         ReportPartialUploads();
     }
     if ((first != 0) != was_partial) {
-        ++registry_generation; // bindings find the view of the levels there now
+        NoteImagesChanged(image); // bindings find the view of the levels there now
     }
 }
 

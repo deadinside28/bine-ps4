@@ -1,0 +1,58 @@
+# inFAMOUS Second Son (CUSA00004, 1.07): a knowledge profile in progress. What the port's code
+# profile (gpu/games/infamous.cpp) already knows is repeated here where a mod can name it; the
+# rest is TODO (docs/MODDING.md).
+
+[profile]
+name = "inFAMOUS Second Son"
+version = "1.07"
+serials = ["CUSA00004"]
+
+[render]
+# TODO: the player and the scene's shaders are not named yet. The frame debugger (F8) shows the
+# hashes of the bound stages.
+player_vs = ""
+player_ps = ""
+grass_vs = ""
+grass_ps = ""
+sky_vs = ""
+sky_ps = ""
+ui_vs = ""
+ui_ps = ""
+# The particle-list merge compute shader (art/cache/all_shaders.xpps). The port replaces it with
+# its own implementation behind BB_INF_PARTICLE_SORT (gpu/games/infamous.cpp); a mod may copy
+# the hash from its journal instead of spelling it.
+particle_sort_cs = "a16fa93a"
+
+[render.pass]
+# TODO: the frame debugger's pass that writes the scene's G-buffer.
+gbuffer = ""
+# The game draws the scene and the UI into one render-size target and stretches the finished
+# frame to the video-out size (gpu/games/infamous.cpp).
+display = "the game's display pass (stretch to the video-out size)"
+
+[render.camera]
+# The game's camera is the 240-byte constant buffer the draws bind: the column-major 4x4 view
+# matrix in words 0-15, the world position in words 48-50 (gpu/render/inf_cam_log.h).
+buffer = "240-byte constant buffer"
+view = "words 0-15 of the constant buffer (column-major 4x4)"
+position = "words 48-50 of the constant buffer"
+projection = ""
+
+[character]
+# TODO: the player draw and the rig mapping are not found yet.
+player_draw = ""
+skeleton = ""
+
+[character.bones]
+# Game bone name = standard skeleton bone name.
+# "Hip" = "hips"
+
+[logic]
+# TODO: no function of the game is named yet.
+# example = "C5 F8 57 C0 ..."
+
+[formats]
+# TODO: the game's containers are not surveyed yet.
+archive = ""
+compression = ""
+script = ""
