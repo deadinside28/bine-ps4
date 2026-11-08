@@ -14,6 +14,7 @@
 
 #include "common/types.h"
 #include "shader/abi_v2/bindings.h"
+#include "shader/v2/plan/upscale_hints.h"
 
 namespace Shader {
 struct Info;
@@ -151,6 +152,10 @@ struct DescriptorBinding {
     /// binder resolves it as usual, acquires a slot and puts the index into the push block
     /// instead of writing a descriptor binding.
     bool bindless = false;
+    /// A fragment sampler every sample of which takes interpolated surface UVs
+    /// (UpscaleHints::sampler_surface_mask): only those get the upscaler's negative LOD bias
+    /// under BB_V2_SMART_MIP_BIAS. True for every other descriptor (the unchanged behaviour).
+    bool surface_uv = true;
 };
 
 inline constexpr u32 UserDataBindingVertex = 65534;
@@ -180,6 +185,8 @@ struct Generated {
     /// The module declares the flat user-data record (Translation::uses_flat_ud): only then do
     /// stage A copy it and stage B bind it.
     bool uses_flat_ud = false;
+    /// What the program says about its role in a frame (Translation::upscale).
+    GcnV2::Plan::UpscaleHints upscale;
     /// The fragment module's VINTRP interface. Bit i: the module interpolates fragment attribute
     /// i; `interp_locations[i]` is the input location it is bound at (the old backend's
     /// SPI_PS_INPUT_CNTL.OFFSET). The draw gate compares both with the old path's draw state: the
