@@ -28,6 +28,11 @@ struct Camera {
     std::array<float, 12> inv_view{};
     std::array<float, 4> proj{}; ///< x scale, y scale, z scale, z offset
     bool valid = false;
+    /// The view has a translation. A camera-relative engine (Bloodborne's G-buffer program)
+    /// multiplies positions that already have the camera subtracted: the matrix is a rotation
+    /// and a projection, the camera's position is somewhere else, and motion made of it would
+    /// miss every translation of the camera.
+    bool translation_known = false;
 };
 
 /// Bytes the plan's camera reads from its buffers: the matrix at camera_offset (48 for a
@@ -42,8 +47,9 @@ bool FromViewAndProjection(const float* view, const float* projection, Camera& o
 /// A camera from a world-to-clip 4x4 (16 floats) of a rigid view and a perspective projection.
 bool FromViewProjection(const float* view_projection, Camera& out) noexcept;
 
-/// Largest difference, in pixels, of the motion of nine frustum points between two sources of
-/// the same pair of frames (`a_*` and `b_*`: this frame's and last frame's camera).
+/// Largest difference, in pixels, of the motion and of the position of frustum points between two
+/// sources of the same pair of frames (`a_*` and `b_*`: this frame's and last frame's camera).
+/// When either source lacks a translation both are compared as rotations and projections.
 float MaxReprojectionError(const Camera& a_current, const Camera& a_previous,
                            const Camera& b_current, const Camera& b_previous, float width,
                            float height) noexcept;

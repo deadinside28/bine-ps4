@@ -348,6 +348,17 @@ void TestTrackerCamera() {
     for (int i = 0; i < 12; ++i) {
         ExpectNear(c.view[i], view[i], 1e-4f, "VP: view matrix");
     }
+    // A camera-relative matrix (the engine subtracts the camera before the view): rotation and
+    // projection only, flagged, and compared as such.
+    Expect(a.translation_known, "a camera with a position has a translation");
+    const auto relative_view = MakeView(0.4f, 0.0f, 0.0f, 0.0f);
+    const auto relative_vp = MultiplyRows(MakeProjection(1.2f, 2.1f, 1.001f, -0.1001f, false),
+                                          ViewAs4x4(relative_view));
+    Camera relative;
+    Expect(FromViewProjection(relative_vp.data(), relative), "camera-relative view-projection");
+    Expect(!relative.translation_known, "no translation in a camera-relative matrix");
+    ExpectNear(MaxReprojectionError(relative, relative, a, a, 1920, 1080), 0.0f, 0.05f,
+               "a camera-relative matrix agrees with the full camera on rotation and projection");
     // A matrix that is not a camera.
     std::array<float, 16> junk{};
     for (int i = 0; i < 16; ++i) {

@@ -402,6 +402,16 @@ void CameraMotion::OnUniversalCamera(const V2Camera::Camera& camera) {
     if (pass_has_camera) {
         return;
     }
+    if (!camera.translation_known) {
+        // A camera-relative matrix: the rotation is right, the camera's own movement is not in it.
+        static bool told_relative = false;
+        if (!told_relative) {
+            told_relative = true;
+            std::printf("Camera motion: the v2 plan's camera has no translation (camera-relative "
+                        "matrix); not used\n");
+        }
+        return;
+    }
     pass_camera.view = signed_camera.view;
     pass_camera.inv_view = signed_camera.inv_view;
     pass_camera.proj = signed_camera.proj;
@@ -448,7 +458,7 @@ void CameraMotion::VerifyUniversalCamera() {
         return;
     }
     const auto as_tracker_camera = [](const Camera& source) {
-        return V2Camera::Camera{source.view, source.inv_view, source.proj, source.valid};
+        return V2Camera::Camera{source.view, source.inv_view, source.proj, source.valid, true};
     };
     if (!verify_current.valid || !verify_previous.valid) {
         static u32 missing = 0;
@@ -464,11 +474,25 @@ void CameraMotion::VerifyUniversalCamera() {
         width, height);
     verify_worst = std::max(verify_worst, error);
     ++verify_frames;
+    static u32 dumped = 0;
+    if (error >= 0.05f && dumped++ < 2) {
+        const auto print = [](const char* name, const V2Camera::Camera& c) {
+            std::printf("Camera verify: %s view", name);
+            for (const float v : c.view) {
+                std::printf(" %.5f", v);
+            }
+            std::printf(" proj %.5f %.5f %.6f %.6f\n", c.proj[0], c.proj[1], c.proj[2], c.proj[3]);
+        };
+        print("v2 plan", verify_current);
+        print("constants", as_tracker_camera(current));
+    }
     if (verify_frames <= 4 || verify_frames % 600 == 0 || error >= 0.05f) {
         static u32 loud = 0;
         if (error < 0.05f || loud++ < 32) {
-            std::printf("Camera verify: frame %u v2 plan vs 864-byte constants: error %.5f px (worst %.5f) %s\n",
-                        verify_frames, error, verify_worst, error < 0.05f ? "OK" : "FAIL");
+            std::printf("Camera verify: frame %u v2 plan vs 864-byte constants: error %.5f px (worst %.5f) %s%s\n",
+                        verify_frames, error, verify_worst, error < 0.05f ? "OK" : "FAIL",
+                        verify_current.translation_known ? ""
+                                                         : " (rotation and projection only: the plan's matrix is camera-relative)");
         }
     }
 }
