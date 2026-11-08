@@ -798,7 +798,20 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
                 continue; // a null V#: the words alone decide
             }
             const V2SetSkip::BufferMemo& use = memo.buffers[slot.use];
-            if (use.ring != ~0u) {
+            if (use.ring == V2SetSkip::DirectUseRing) {
+                const RingBinding* ring =
+                    use.buffer_index != ~0u ? FindRingBinding(stage, use.buffer_index) : nullptr;
+                if (ring == nullptr && use.guest != 0) {
+                    ring = FindRingBinding(stage, use.guest);
+                }
+                // The next draw's stage A decides afresh: only the same direct binding (the
+                // guest bytes still proven stable) may reuse this descriptor.
+                if (ring == nullptr || ring->direct != use.buffer ||
+                    ring->direct_offset != use.ring_offset || ring->size != use.ring_size) {
+                    V2SetSkip::skip_bail_buffer.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+            } else if (use.ring != ~0u) {
                 const RingBinding* ring =
                     use.buffer_index != ~0u ? FindRingBinding(stage, use.buffer_index) : nullptr;
                 if (ring == nullptr && use.guest != 0) {
@@ -934,7 +947,8 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
         if (slot.kind == u8(V2SetSkip::SlotKind::StorageBuffer)) {
             if (slot.has_use != 0) {
                 const V2SetSkip::BufferMemo& use = memo.buffers[slot.use];
-                if (use.ring == ~0u && use.buffer != nullptr && use.bound) {
+                if ((use.ring == ~0u || use.ring == V2SetSkip::DirectUseRing) &&
+                    use.buffer != nullptr && use.bound) {
                     buffer_cache.NoteBoundBufferRead(use.buffer, use.guest, u32(use.guest_size));
                     ctx.bound_buffers.emplace_back(use.buffer, use.offset, use.guest_size, false,
                                                    use.guest);

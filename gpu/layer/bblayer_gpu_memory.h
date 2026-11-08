@@ -162,6 +162,12 @@ public:
         return valid_version.load(std::memory_order_acquire);
     }
 
+    /// Changes whenever a guest source is added or removed: a cached {source, offset} answer
+    /// (BbGnmConsts' 64-KiB chunk cache, LayerBind's memos) is stale from then on.
+    std::uint64_t SourceVersion() const {
+        return source_version.load(std::memory_order_acquire);
+    }
+
     /// Calls f(Span) for each piece of [va, va + size): pieces in place carry their source,
     /// the rest a null source (not GPU-visible game memory). In address order.
     template <typename F>
@@ -204,6 +210,7 @@ private:
     /// Sorted by base; replaced whole on each addition (readers take no lock; old lists stay
     /// allocated, a few hundred additions at most).
     std::atomic<const std::vector<MemorySource*>*> guest_sources{nullptr};
+    std::atomic<std::uint64_t> source_version{0};
 
     mutable std::shared_mutex mirror_mutex;
     std::atomic<std::uint64_t> valid_version{0};

@@ -48,6 +48,10 @@ inline bool SkipEnabled() {
     return on;
 }
 
+/// NoteBufferUse's ring field for BB_GNM_DIRECT_CONSTS: the binding is not a ring copy but the
+/// guest range itself; ring_offset then carries the direct offset and buffer the guest chunk.
+inline constexpr u32 DirectUseRing = ~1u;
+
 /// The kinds a plan slot resolves to. Encoded without the v2 plan headers so this module does not
 /// depend on them (the binders pass the value through).
 enum class SlotKind : u8 {

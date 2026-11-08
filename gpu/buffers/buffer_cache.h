@@ -311,6 +311,18 @@ public:
     /// in (no CPU copy, no VRAM buffer copy), when the range is contiguous there. Also the target
     /// of labels the GPU writes (Rasterizer::WriteLabelOnGpu). GPU side threads.
     std::optional<std::pair<const Buffer*, u64>> GuestChunkSource(VAddr address, u64 size);
+    /// bbport BB_GNM_DIRECT_CONSTS: the buffer the game's memory is bound through for a layer
+    /// guest source (the chunk's wrapper), without an ObtainBuffer lookup; null for a source
+    /// that is not a guest chunk.
+    const Buffer* GuestSourceBuffer(const BbLayer::MemorySource* source);
+    /// bbport BB_GNM_DIRECT_CONSTS: the parts of BindingGeneration a cached 64-KiB chunk answer
+    /// must be invalidated by: a queued unmap, a changed layer mapping, a new/removed source.
+    [[nodiscard]] u64 UnmapsQueued() const noexcept {
+        return unmaps_queued.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] u64 LayerGeneration() const noexcept {
+        return layer_generation;
+    }
     /// bbport BB_LAYER_MEMORY: whether the layer's memory module binds the game's memory.
     static bool LayerActive();
     /// bbport BB_LAYER_MEMORY: [addr, addr + size) touches a block with a VRAM copy (it may hold the
