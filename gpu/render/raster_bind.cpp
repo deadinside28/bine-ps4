@@ -336,6 +336,12 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, DrawBindingContext& ctx
     if (set_skip) {
         V2SetSkip::BeginDraw(&ctx, *pipeline);
     }
+    if (V2SetSkip::SkipEnabled() && pipeline->IsCompute()) {
+        // A dispatch may write guest memory or an image a later draw's descriptor names: memos
+        // captured before it must not be replayed. (Placed here so every dispatch path, v2 or
+        // old, invalidates.)
+        V2SetSkip::Invalidate();
+    }
     // The preparation phase fills the context; no command is recorded here (barriers the
     // transitions queue are flushed by the record phase at the point they were flushed before).
     // Slice 2 ownership: preparation still mutates shared state - BufferCache (ObtainBuffer,

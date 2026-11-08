@@ -690,7 +690,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_FLAT_STATS` | =1: how each v2 stage's flat user-data record reached stage B (the stage-A constant-ring copy, or the stream fallback) and why the ring copy was missing (printed every 5 s) |
 | `BB_V2_SERIES_CENSUS` | =1 (with BB_V2_TABLE=1): the distribution of runs of table draws a series could merge, and why a run ends |
 | `BB_V2_SET_CENSUS` | =1: count how often a v2 draw binds the same descriptor set as the previous draw of its stages (T#/S# words, V# with generations, user data), and print a summary every 65536 v2 draws |
-| `BB_V2_SET_SKIP` | =1: (default off) an identical set of the previous draw reuses its descriptor writes and only the stage's user data and flat record are refreshed |
+| `BB_V2_SET_SKIP` | =1: (default off) an identical descriptor set of a v2 stage (including its T#/S#/V# table words, re-read per draw) reuses its descriptor writes and only the stage's user data and flat record are refreshed |
 | `BB_V2_TABLE` | =1 (with BB_SHADER_V2=on, default off): the push constant is a row index into a set-2 storage buffer of per-draw PushData and V# {address, size}; a table pair needs both stages |
 | `BB_V2_TABLE_LOG` | =1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault) |
 | `BB_VERTEX_IN_PLACE` | =1: vertex data bound in place per frame, by why it has no VRAM copy, and what draws read of it (log lines) |
