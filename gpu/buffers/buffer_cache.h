@@ -877,6 +877,9 @@ private:
     std::atomic<bool> late_writes_pending{false};
     u64 bind_wait_tick = 0;                            ///< the next arena binds wait for it
     std::array<std::unique_ptr<Buffer>, 4096> chunk_buffers{}; ///< per guest memory chunk (Chunk::index)
+    /// The chunk index each chunk_buffers slot was made for: index % 4096 repeats, and a buffer
+    /// of another chunk in the slot would bind the wrong memory (and a wrong size).
+    std::array<std::uint64_t, 4096> chunk_buffer_owner{};
 
     u32 arena_memory_type_index{};
     /// bbport: system memory for residency when VRAM is full (4 GB cards), if sparse binding takes it
