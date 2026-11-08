@@ -18,6 +18,7 @@
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/inject.h"
 #include "upscale/motion_history.h"
+#include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 
 #include <algorithm>
@@ -1545,7 +1546,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
                                       copy_control.size);
         } else if (const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, index) : nullptr) {
-            // Copied into the constant ring by the GPU command thread (read-only).
+            // Copied into the constant ring by the GPU command thread (read-only), or
+            // BB_GNM_DIRECT_CONSTS: the guest range itself, resolved by stage A.
+            const u64 offset = ring->direct != nullptr ? ring->direct_offset : ring->offset;
+            const u64 offset_aligned = ring->direct != nullptr
+                                           ? Common::AlignDown(ring->direct_offset, alignment)
+                                           : ring->offset;
+            const u64 adjust = ring->direct != nullptr ? ring->direct_offset - offset_aligned : 0;
             if (!desc.IsSpecial()) {
                 if (ring->size == 864 && gbuffer_draw &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
@@ -1553,24 +1560,57 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 // BB_INF_CAM_LOG: the ring's copy is what the GPU reads (the game may overwrite
                 // the guest bytes before this thread reaches the draw); the worker's ring for a
-                // binding a resolve worker copied. gbuffer_draw keeps the scene's camera: other
-                // views bind the same matrix with another position in words 48-50.
+                // binding a resolve worker copied; a direct binding reads the guest bytes.
+                // gbuffer_draw keeps the scene's camera: other views bind the same matrix with
+                // another position in words 48-50.
                 if (ring->size == 240 && gbuffer_draw && InfCamLog::Enabled()) {
-                    const u8* data = ring->ring == 0
-                                         ? constant_ring->Data(ring->offset)
-                                         : worker_rings[ring->ring - 1]->Data(ring->offset);
+                    const u8* data =
+                        ring->direct != nullptr
+                            ? reinterpret_cast<const u8*>(ring->address)
+                            : (ring->ring == 0 ? constant_ring->Data(ring->offset)
+                                               : worker_rings[ring->ring - 1]->Data(ring->offset));
                     InfCamLog::OnConstant(data, ring->size);
                 }
-                push_data.AddOffset(slot, 0);
+                push_data.AddOffset(slot, adjust);
+            }
+            if (ring->direct != nullptr) {
+                const VideoCore::Buffer* buffer = ring->direct;
+                buffer_infos.emplace_back(
+                    buffer->Handle(), offset_aligned,
+                    std::min<u64>(ring->size + adjust, buffer->SizeBytes() - offset_aligned));
+                ctx.bound_buffers.emplace_back(buffer, offset, ring->size, false, ring->address);
+                ctx.needs_barrier |=
+                    runtime.IsBufferAccessed(buffer, offset, ring->size, false) ||
+                    runtime.PagedReadNeedsBarrier(ring->address, ring->size);
+                if (InPlaceReads::Enabled()) {
+                    InPlaceReads::Note(ring->address, ring->size, scheduler.CurrentTick(),
+                                       stage.pgm_hash, 0);
+                }
+                set_writes[write_index++] = vk::WriteDescriptorSet{
+                    .dstBinding = binding.unified++,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eStorageBuffer,
+                    .pBufferInfo = &buffer_infos.back(),
+                };
+                continue;
             }
             if (ring->shadow != 0) {
-                // BB_SUBM_CONSTS=shadow: this copy's sample is checked now and at the tick's EOP.
-                SubmConsts::OnBind(*memory, ring->shadow, scheduler.CurrentTick(),
-                                   [this](std::function<void()> check) {
-                                       SignalAfterGpu(std::move(check));
-                                   });
+                if ((ring->shadow & BbGnmConsts::ShadowIdBit) != 0) {
+                    // BB_GNM_DIRECT_CONSTS=shadow: check the dry-run classification with the copy.
+                    BbGnmConsts::OnShadowBind(*memory, ring->shadow, scheduler.CurrentTick(),
+                                              [this](std::function<void()> check) {
+                                                  SignalAfterGpu(std::move(check));
+                                              });
+                } else {
+                    // BB_SUBM_CONSTS=shadow: this copy's sample is checked now and at the EOP.
+                    SubmConsts::OnBind(*memory, ring->shadow, scheduler.CurrentTick(),
+                                       [this](std::function<void()> check) {
+                                           SignalAfterGpu(std::move(check));
+                                       });
+                }
             }
-            buffer_infos.emplace_back(RingHandle(ring->ring), ring->offset, ring->size);
+            buffer_infos.emplace_back(RingHandle(ring->ring), offset, ring->size);
         } else if (desc.IsSpecial()) {
             BindSpecialBuffer(desc, stage, slot, alignment, ctx);
         } else {

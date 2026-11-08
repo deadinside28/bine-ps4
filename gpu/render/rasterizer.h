@@ -1098,9 +1098,14 @@ private:
         u32 ring;   ///< 0: stage A's constant_ring, 1 + n: resolve worker n's
         u32 always_note; ///< resolve workers: note the read even when copied (HLE compute)
         u64 shadow = 0;  ///< BB_SUBM_CONSTS=shadow: the id of the sample of the copied bytes
+        /// BB_GNM_DIRECT_CONSTS: the binding reads the game's memory itself (no ring copy):
+        /// stage A resolved the chunk and the offset, stage B only writes the descriptor.
+        const VideoCore::Buffer* direct = nullptr;
+        u64 direct_offset = 0;
     };
     static constexpr u64 RingPending = ~0ull;    ///< stage A left the copy to a resolve worker
     static constexpr u64 RingNotCopied = ~1ull;  ///< the worker left it to stage B (ObtainBuffer)
+    static constexpr u64 RingDirect = ~3ull;     ///< BB_GNM_DIRECT_CONSTS: bound where it is
     /// BB_SUBM_CONSTS=1: stage A found the buffer small and read-only and noted the read, copying
     /// nothing; stage B binds the game's memory (BufferCache::in_place_direct).
     static constexpr u64 RingInPlaceDirect = ~2ull;
@@ -1374,6 +1379,9 @@ private:
                     if (ring_stages[i].bindings[j].index == index) {
                         // Left to stage B by its resolve worker: bound as without a ring.
                         const auto& binding = ring_stages[i].bindings[j];
+                        if (binding.direct != nullptr) {
+                            return &binding;
+                        }
                         return binding.offset >= RingInPlaceDirect ? nullptr : &binding;
                     }
                 }
@@ -1407,6 +1415,9 @@ private:
             for (u32 j = 0; j < ring_stages[i].count; ++j) {
                 const auto& binding = ring_stages[i].bindings[j];
                 if (binding.address == address) {
+                    if (binding.direct != nullptr) {
+                        return &binding;
+                    }
                     return binding.offset >= RingInPlaceDirect ? nullptr : &binding;
                 }
             }

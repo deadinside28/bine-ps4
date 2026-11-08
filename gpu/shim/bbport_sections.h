@@ -69,6 +69,7 @@ enum Id : std::uint32_t {
     ARingCopy,     ///< its copies (memcpy and flush)
     ARingSharp,    ///< its V# reads and range clamps
     ARingNote,     ///< its pending read notes (NotePendingRead)
+    ARingDirect,   ///< BB_GNM_DIRECT_CONSTS: its O(1) chunk resolution for a direct binding
     ADecode,       ///< decoding a whole submission (everything of stage A)
     CParse,        ///< stage A: one packet (or fast-path batch) of the graphics walk
     CRegs,         ///< stage A: its register writes (fast path: the whole batch)
@@ -86,7 +87,7 @@ inline constexpr const char* Names[Count] = {
     "submit on_submit", "dead images", "signal publish", "signal free", "signal flush",
     "submit callback", "submit record", "submit kick", "submit alloc", "submit pop",
     "A: draw", "A: pipeline", "A: prepared", "A: post", "A: ring", "A: ring checks",
-    "A: ring copy", "A: ring sharp", "A: ring note", "A: decode",
+    "A: ring copy", "A: ring sharp", "A: ring note", "A: ring direct", "A: decode",
     "A: parse", "A: registers", "A: dispatch",
 };
 inline std::array<std::atomic<std::uint64_t>, Count> cycles{};
