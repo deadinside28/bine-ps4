@@ -117,6 +117,11 @@ public:
         return v2_descriptors[sw_stage];
     }
 
+    /// The upscale hints of a v2 stage, nullptr for a stage on the old path.
+    [[nodiscard]] const GcnV2::Plan::UpscaleHints* V2Upscale(u32 sw_stage) const noexcept {
+        return (v2_stages & (1u << sw_stage)) != 0 ? &v2_upscale[sw_stage] : nullptr;
+    }
+
     bool IsCompute() const {
         return is_compute;
     }
@@ -200,6 +205,7 @@ protected:
     ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
     std::array<float, 16> mod_params{}; ///< the injection's params[0..3]
     std::array<std::vector<ShaderV2::DescriptorBinding>, Shader::MaxStageTypes> v2_descriptors;
+    std::array<GcnV2::Plan::UpscaleHints, Shader::MaxStageTypes> v2_upscale{};
     std::atomic<bool> compiled{true};
     bool deferred = false;
     mutable std::mutex compile_mutex;
@@ -318,7 +324,8 @@ public:
                      std::function<void(const SerializationSupport&)> on_compiled = {},
                      std::array<const std::vector<ShaderV2::DescriptorBinding>*,
                                 MaxShaderStages> v2_descriptors = {},
-                     bool mod_push = false, const std::array<float, 16>& mod_params = {});
+                     bool mod_push = false, const std::array<float, 16>& mod_params = {},
+                     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale = {});
     ~GraphicsPipeline() override;
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {

@@ -60,8 +60,9 @@ constexpr u32 PipelineKeyVersion = 10u;  // 7: GraphicsPipelineKey::v2_stages; 8
 // stage's FP execution modes (denorm/round registers and the device's signed-zero/Inf/NaN
 // preserve mode), as the old backend's modules do; a module without them runs in whatever FP
 // mode the previous shader set, and the modes are part of the module key; 20: bindless images
-// are read from one set-1 array per image type (plain 2D, 2D array/cube, depth compare).
-constexpr u32 ShaderV2ModuleVersion = 23u;
+// are read from one set-1 array per image type (plain 2D, 2D array/cube, depth compare);
+// 24: the record carries the upscale hints and a sampler descriptor its surface-UV flag.
+constexpr u32 ShaderV2ModuleVersion = 24u;
 
 /// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
@@ -78,6 +79,7 @@ struct V2Module {
     ShaderV2::FragmentInterface interp;
     bool table = false; ///< BB_V2_TABLE: the module reads the set-2 rows
     bool uses_flat_ud = false; ///< the module reads the flat user-data record
+    GcnV2::Plan::UpscaleHints upscale;
 };
 
 /// The shader binary version this process writes and accepts (BB_SHADER_OPT picks one).
@@ -98,7 +100,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         std::vector<u32>&& spirv,
                         const std::vector<ShaderV2::DescriptorBinding>& descriptors,
                         const ShaderV2::FragmentInterface& interp, bool table = false,
-                        bool uses_flat_ud = false);
+                        bool uses_flat_ud = false,
+                        const GcnV2::Plan::UpscaleHints& upscale = {});
 /// Reads one cache entry (WarmUp). False: another module version (the modules are translated
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
 [[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);

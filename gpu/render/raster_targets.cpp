@@ -8,6 +8,7 @@
 #include "render/raster_internal.h"
 #include "render/rate_limit.h"
 #include "shim/bb_env.h"
+#include "upscale/upscaler_hints.h"
 
 namespace Vulkan {
 
@@ -145,6 +146,8 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, DrawBindin
     auto& bound_images = ctx.bound_images;
     auto& push_data = ctx.push_data;
     BB_SECTION(PrepareRenderState);
+    UpscalerHints::NoteDraw(pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
+                            pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
@@ -219,14 +222,25 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, DrawBindin
             upscaler->OnSceneColor(cb_descs[0].first);
             // Blended geometry without depth writes (not full-screen passes): transparents and
             // effects start. Blended layers writing depth (decals, wet/blood ground) are
-            // surfaces and stay in the history.
-            if (regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass &&
-                !regs.depth_control.depth_write_enable &&
-                (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
+            // surfaces and stay in the history. A v2 draw also says what its programs are
+            // (sky, full-screen pass, translucent material); otherwise the draw's size decides.
+            switch (UpscalerHints::ClassifySceneDraw(
+                pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
+                pipeline->V2Upscale(u32(Shader::SwStage::Fragment)),
+                {.blend = regs.blend_control[0].enable &&
+                          !regs.color_buffers[0].info.blend_bypass,
+                 .depth_write = regs.depth_control.depth_write_enable,
+                 .small_draw =
+                     regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1})) {
+            case UpscalerHints::SceneDraw::Blended:
                 upscaler->OnBlendedSceneDraw();
-            } else if (regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1) {
+                break;
+            case UpscalerHints::SceneDraw::Composite:
                 // A full-screen pass over the scene (the fog composite): the transparents are in.
                 upscaler->OnSceneComposite();
+                break;
+            case UpscalerHints::SceneDraw::None:
+                break;
             }
         }
     }

@@ -724,7 +724,8 @@ GraphicsPipeline::GraphicsPipeline(
     std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
     const Deferral* deferral, std::function<void(const SerializationSupport&)> on_compiled,
     std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors_,
-    bool mod_push, const std::array<float, 16>& mod_params_)
+    bool mod_push, const std::array<float, 16>& mod_params_,
+    std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_)
     : Pipeline{instance, scheduler, desc_heap, profile, false}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     v2_stages = key.v2_stages;
@@ -734,6 +735,7 @@ GraphicsPipeline::GraphicsPipeline(
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         if (v2_descriptors_[stage] != nullptr) {
             v2_descriptors[stage] = *v2_descriptors_[stage];
+            v2_upscale[stage] = v2_upscale_[stage];
         }
     }
     std::ranges::copy(infos, stages.begin());

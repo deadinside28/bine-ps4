@@ -293,7 +293,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             copy.v2_backing = backing;
             PipelineStore::SaveGraphics(key, pipeline_hash, copy);
         },
-        sel.v2_descriptors, sel.v2_mod_push, sel.v2_mod_params);
+        sel.v2_descriptors, sel.v2_mod_push, sel.v2_mod_params, sel.v2_upscale);
     if (!slot->Deferred()) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
@@ -356,6 +356,7 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
                       runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
                       modules = selection.modules,
                       v2_descriptors = selection.v2_descriptors,
+                      v2_upscale = selection.v2_upscale,
                       v2_backing = selection.v2_backing,
                       mod_push = selection.v2_mod_push,
                       mod_params = selection.v2_mod_params]() mutable {
@@ -364,7 +365,8 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
         sdata.v2_backing = v2_backing;
         auto pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
-            fetch, modules, sdata, false, nullptr, nullptr, v2_descriptors, mod_push, mod_params);
+            fetch, modules, sdata, false, nullptr, nullptr, v2_descriptors, mod_push, mod_params,
+            v2_upscale);
         BbCompileLog::Record(BbCompileLog::Kind::Background, std::hash<GraphicsPipelineKey>{}(key),
                              start);
         std::scoped_lock lk{job->mutex};
@@ -597,11 +599,11 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     PipelineStore::SaveShaderV2Module(info, u32(info.sw_stage), stage_state,
                                       std::move(generated.spirv), generated.descriptors,
                                       generated.interp, generated.table,
-                                      generated.uses_flat_ud);
+                                      generated.uses_flat_ud, generated.upscale);
     std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors),
                                             generated.interp, generated.table,
-                                            generated.uses_flat_ud});
+                                            generated.uses_flat_ud, generated.upscale});
 }
 
 const V2ProgramModule* PipelineCache::FindV2ModuleByKey(u64 key) const {
@@ -614,6 +616,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     auto& key = selection.graphics_key;
     key.v2_stages = 0;
     selection.v2_descriptors.fill(nullptr);
+    selection.v2_upscale.fill({});
     selection.v2_backing = {};
     selection.v2_mod_push = false;
     selection.v2_mod_params = {};
@@ -768,6 +771,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             selection.v2_mod_params = injection->params;
         }
         selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = &vs_module->descriptors;
+        selection.v2_upscale[u32(Shader::SwStage::Vertex)] = vs_module->upscale;
         if (worker) {
             return;
         }
@@ -973,6 +977,12 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_descriptors[u32(Shader::SwStage::Fragment)] = fs_module != nullptr
                                                                    ? &fs_module->descriptors
                                                                    : nullptr;
+    if (vs_module != nullptr) {
+        selection.v2_upscale[u32(Shader::SwStage::Vertex)] = vs_module->upscale;
+    }
+    if (fs_module != nullptr) {
+        selection.v2_upscale[u32(Shader::SwStage::Fragment)] = fs_module->upscale;
+    }
     if (worker) {
         return; // the key is all that is prepared; the GPU thread counts and logs
     }
