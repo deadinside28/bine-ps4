@@ -239,6 +239,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     const u32 buffer_begin = buffer_infos.size();
     const u32 write_begin = write_index;
     const auto flat = stage.FlatUserData();
+    // Whether this stage pushes its flat record as the stage's first buffer info: the skip
+    // pairs the storage-buffer infos from there (a stage without the record starts at 0).
+    const bool flat_bound = (pipeline.V2FlatStages() & (1u << stage_index)) != 0;
 
     // A v2-only pipeline never calls BindTextures, whose slow path clears the overflow list and
     // advances the pin epoch. Left at epoch 0, the cache's default pinned looks pinned: every
@@ -260,7 +263,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     stage.PushUd(binding, push_data);
     // A module that never reads a SGPR outside its packed slots declares no flat record: it
     // gets no copy, no descriptor write and (table) an empty flat entry.
-    if ((pipeline.V2FlatStages() & (1u << stage_index)) != 0) {
+    if (flat_bound) {
         // The scope ends here: left at function scope it measured the whole descriptor loop
         // below (and read as a ~1 us "flat record" that was never the copy).
         BB_V2_COST_SCOPE(Flat);
@@ -295,10 +298,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // but the module also reads its V# word 1 at run time for an indexed access's stride
     // (spirv_memory.cpp BufferStride -> ConstantVar at AbiV2::ConstantTableBinding(root)). Bind
     // that stage's table range as the old SRT walker's flattened copy made the same word available.
-    struct TableRange {
-        u32 root;
-        u32 bytes;
-    };
+    using TableRange = V2SetSkip::TableBindingMemo;
     // Only [0, table_count) is read; the run fills each new slot before it is counted.
     std::array<TableRange, Shader::NUM_USER_DATA_REGS> tables;
     u32 table_count = 0;
@@ -330,7 +330,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
 
     if (descriptors.empty()) {
         if (V2SetSkip::SkipEnabled()) {
-            V2SetSkip::CaptureStage(stage_index, image_infos.data(), image_begin,
+            V2SetSkip::CaptureStage(stage_index, flat_bound,
+                                    std::span<const TableRange>(tables.data(), table_count),
+                                    image_infos.data(), image_begin,
                                     image_infos.size() - image_begin, buffer_infos.data(),
                                     buffer_begin, buffer_infos.size() - buffer_begin, write_begin,
                                     set_writes.size() - write_begin, stage.uses_dma,
@@ -852,7 +854,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // zero-descriptor write).
     set_writes.resize(write_index);
     if (V2SetSkip::SkipEnabled()) {
-        V2SetSkip::CaptureStage(stage_index, image_infos.data(), image_begin,
+        V2SetSkip::CaptureStage(stage_index, flat_bound,
+                                std::span<const TableRange>(tables.data(), table_count),
+                                image_infos.data(), image_begin,
                                 image_infos.size() - image_begin, buffer_infos.data(),
                                 buffer_begin, buffer_infos.size() - buffer_begin, write_begin,
                                 set_writes.size() - write_begin, stage.uses_dma,
