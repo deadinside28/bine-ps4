@@ -825,11 +825,43 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::GuestChunkSource(VAddr
         return std::nullopt;
     }
     auto& buffer = chunk_buffers[chunk->index % chunk_buffers.size()];
-    if (!buffer) {
+    if (!buffer || chunk_buffer_owner[chunk->index % chunk_buffers.size()] != chunk->index) {
+        // A live buffer of another chunk (indexes repeat modulo the slot count) names other
+        // memory: leave the range to the ordinary ObtainBuffer path instead.
+        if (buffer) {
+            return std::nullopt;
+        }
         buffer = std::make_unique<Buffer>(instance, chunk->size, chunk->memory,
                                           fmt::format("bbport guest memory {:#x}", chunk->phys));
+        chunk_buffer_owner[chunk->index % chunk_buffers.size()] = chunk->index;
     }
     return std::pair<const Buffer*, u64>{buffer.get(), phys - chunk->phys};
+}
+
+const Buffer* BufferCache::GuestSourceBuffer(const BbLayer::MemorySource* source) {
+    // Only chunks registered by BbGuestMemory are guest sources (AddGuestSource); its chunk
+    // buffer is the wrapper the GPU binds. The caller's offset is source-relative and the source
+    // covers exactly the chunk (source->base == chunk->phys), so it is the buffer's offset too.
+    if (source == nullptr || source->kind != BbLayer::MemorySource::Kind::Guest ||
+        source->owner == nullptr) {
+        return nullptr;
+    }
+    const auto* chunk = static_cast<const BbGuestMemory::Chunk*>(source->owner);
+    if (source->base != chunk->phys || source->size != chunk->size) {
+        return nullptr;
+    }
+    auto& buffer = chunk_buffers[chunk->index % chunk_buffers.size()];
+    if (!buffer || chunk_buffer_owner[chunk->index % chunk_buffers.size()] != chunk->index) {
+        // As in GuestChunkSource: never hand out a buffer made for a chunk whose index shares
+        // the slot, and never destroy a live one from here.
+        if (buffer) {
+            return nullptr;
+        }
+        buffer = std::make_unique<Buffer>(instance, chunk->size, chunk->memory,
+                                          fmt::format("bbport guest memory {:#x}", chunk->phys));
+        chunk_buffer_owner[chunk->index % chunk_buffers.size()] = chunk->index;
+    }
+    return buffer.get();
 }
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlace(VAddr address, u64 size,
