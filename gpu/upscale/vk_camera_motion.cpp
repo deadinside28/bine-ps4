@@ -52,27 +52,7 @@ std::array<float, 12> Multiply(const std::array<float, 12>& a, const std::array<
     return out;
 }
 
-/// The inverse of a 3x4 affine matrix [M | t]: [M^-1 | -M^-1 t].
-std::array<float, 12> InverseAffine(const std::array<float, 12>& m) {
-    const float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9],
-                i = m[10];
-    const float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    if (std::abs(det) < 1e-12f) {
-        return m;
-    }
-    const float s = 1.0f / det;
-    const std::array<float, 9> r = {(e * i - f * h) * s, (c * h - b * i) * s, (b * f - c * e) * s,
-                                    (f * g - d * i) * s, (a * i - c * g) * s, (c * d - a * f) * s,
-                                    (d * h - e * g) * s, (b * g - a * h) * s, (a * e - b * d) * s};
-    std::array<float, 12> out{};
-    for (int row = 0; row < 3; ++row) {
-        out[row * 4 + 0] = r[row * 3 + 0];
-        out[row * 4 + 1] = r[row * 3 + 1];
-        out[row * 4 + 2] = r[row * 3 + 2];
-        out[row * 4 + 3] = -(r[row * 3 + 0] * m[3] + r[row * 3 + 1] * m[7] + r[row * 3 + 2] * m[11]);
-    }
-    return out;
-}
+using CameraMatrices::InverseAffine;
 
 } // namespace
 
@@ -310,9 +290,11 @@ void CameraMotion::OnConstants(const float* data) {
     // bbport: the first constants of each G-buffer pass are its camera. A frame may have more
     // than one such pass (another camera before the main scene): the camera goes with the pass
     // whose depth the motion vectors use (CommitFrameCamera), not with the frame's first pass.
-    if (pass_has_camera || side_pass) {
+    legacy_seen = true;
+    if ((pass_has_camera && !pass_universal) || side_pass) {
         return;
     }
+    pass_universal = false;
     // BB_CAMERA_FRAME_LOG=1 (diagnostics): the projection block of every G-buffer pass's camera, with
     // the GPU frame (one-frame anomalies: docs/Flicker_video_2026-10-17.ru.md).
     static const bool frame_log = bb_env("BB_CAMERA_FRAME_LOG") != nullptr;
@@ -400,6 +382,121 @@ void CameraMotion::OnConstants(const float* data) {
     }
 }
 
+void CameraMotion::OnUniversalCamera(const V2Camera::Camera& camera) {
+    const auto mode = V2Camera::GetMode();
+    if (mode == V2Camera::Mode::Off || !camera.valid || side_pass) {
+        return;
+    }
+    // The signs of the G-buffer viewport, as OnConstants applies them to the constants'.
+    const float y_sign = gbuffer_y_sign * (BbToggle::Disabled(BbToggle::CameraYFlip) ? -1.0f : 1.0f);
+    V2Camera::Camera signed_camera = camera;
+    signed_camera.proj[0] *= gbuffer_x_sign;
+    signed_camera.proj[1] *= y_sign;
+    if (mode == V2Camera::Mode::Verify) {
+        if (!verify_pass_has) {
+            verify_pass = signed_camera;
+            verify_pass_has = true;
+        }
+        return;
+    }
+    if (pass_has_camera) {
+        return;
+    }
+    if (!camera.translation_known) {
+        // A camera-relative matrix: the rotation is right, the camera's own movement is not in it.
+        static bool told_relative = false;
+        if (!told_relative) {
+            told_relative = true;
+            std::printf("Camera motion: the v2 plan's camera has no translation (camera-relative "
+                        "matrix); not used\n");
+        }
+        return;
+    }
+    pass_camera.view = signed_camera.view;
+    pass_camera.inv_view = signed_camera.inv_view;
+    pass_camera.proj = signed_camera.proj;
+    pass_camera.valid = true;
+    if (depth_id) {
+        // The plan has no render size; the scene's depth target is the viewport's size.
+        const auto& image = texture_cache.GetImage(depth_id);
+        const std::array<u32, 2> size{u32(image.info.size.width), u32(image.info.size.height)};
+        if (size != render_size) {
+            std::printf("Camera motion: scene render size %ux%u (from the v2 plan)\n", size[0], size[1]);
+            render_size = size;
+        }
+    }
+    static bool told = false;
+    if (!told) {
+        told = true;
+        std::printf("Camera motion: v2 plan camera, projection x %.4f y %.4f z %.6f %.6f\n",
+                    camera.proj[0], camera.proj[1], camera.proj[2], camera.proj[3]);
+    }
+    pass_has_camera = true;
+    pass_universal = true;
+    frame_has_camera = true;
+}
+
+bool CameraMotion::PlausibleSceneDepth(VideoCore::ImageId depth,
+                                        const V2Camera::Camera& camera) const {
+    if (!depth || camera.proj[0] == 0.0f) {
+        return false;
+    }
+    const auto& image = texture_cache.GetImage(depth);
+    const float width = float(image.info.size.width), height = float(image.info.size.height);
+    if (width < 64.0f || height < 64.0f) {
+        return false;
+    }
+    // ys / xs of a perspective is the aspect ratio of the viewport it was made for.
+    const float wanted = std::abs(camera.proj[1] / camera.proj[0]);
+    return std::abs((width / height) / wanted - 1.0f) < 0.06f;
+}
+
+void CameraMotion::VerifyUniversalCamera() {
+    verify_previous = verify_current;
+    verify_current = verify_pass_has ? verify_pass : V2Camera::Camera{};
+    if (!current.valid || !previous.valid) {
+        return;
+    }
+    const auto as_tracker_camera = [](const Camera& source) {
+        return V2Camera::Camera{source.view, source.inv_view, source.proj, source.valid, true};
+    };
+    if (!verify_current.valid || !verify_previous.valid) {
+        static u32 missing = 0;
+        if (missing++ < 8) {
+            std::printf("Camera verify: no v2 plan camera in the pass (frame %u)\n", verify_frames);
+        }
+        return;
+    }
+    const float width = render_size[0] ? float(render_size[0]) : 1920.0f;
+    const float height = render_size[1] ? float(render_size[1]) : 1080.0f;
+    const float error = V2Camera::MaxReprojectionError(
+        verify_current, verify_previous, as_tracker_camera(current), as_tracker_camera(previous),
+        width, height);
+    verify_worst = std::max(verify_worst, error);
+    ++verify_frames;
+    static u32 dumped = 0;
+    if (error >= 0.05f && dumped++ < 2) {
+        const auto print = [](const char* name, const V2Camera::Camera& c) {
+            std::printf("Camera verify: %s view", name);
+            for (const float v : c.view) {
+                std::printf(" %.5f", v);
+            }
+            std::printf(" proj %.5f %.5f %.6f %.6f\n", c.proj[0], c.proj[1], c.proj[2], c.proj[3]);
+        };
+        print("v2 plan", verify_current);
+        print("constants", as_tracker_camera(current));
+    }
+    if (verify_frames <= 4 || verify_frames % 600 == 0 || error >= 0.05f) {
+        static u32 loud = 0;
+        if (error < 0.05f || loud++ < 32) {
+            std::printf("Camera verify: frame %u v2 plan vs 864-byte constants: error %.5f px (worst %.5f) %s%s\n",
+                        verify_frames, error, verify_worst, error < 0.05f ? "OK" : "FAIL",
+                        verify_current.translation_known ? ""
+                                                         : " (rotation and projection only: the plan's matrix is camera-relative)");
+        }
+    }
+}
+
 void CameraMotion::OnGBufferPass(VideoCore::ImageId depth, float x_sign, float y_sign) {
     if (depth == depth_id) {
         side_pass = false; // the scene's pass again (after a smaller one)
@@ -419,6 +516,8 @@ void CameraMotion::OnGBufferPass(VideoCore::ImageId depth, float x_sign, float y
         frame_depth_area = area;
         side_pass = false;
         pass_has_camera = false;
+        pass_universal = false;
+        verify_pass_has = false;
     }
     gbuffer_x_sign = x_sign;
     gbuffer_y_sign = y_sign;
@@ -431,6 +530,9 @@ void CameraMotion::CommitFrameCamera() {
     previous = current;
     current = pass_camera;
     committed = true;
+    if (V2Camera::GetMode() == V2Camera::Mode::Verify && !pass_universal) {
+        VerifyUniversalCamera();
+    }
     // BB_CAMLOG=1 (diagnostics, #325): the camera's yaw from the view matrix, when it changes.
     static const bool camlog = bb_env("BB_CAMLOG") != nullptr;
     if (camlog && current.valid) {
@@ -467,6 +569,8 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     if (!frame_has_camera) InvalidateHistory();
     frame_has_camera = false;
     pass_has_camera = false;
+    pass_universal = false;
+    verify_pass_has = false;
     committed = false;
     frame_gbuffer_passes = 0;
     depth_id = {};

@@ -939,10 +939,35 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // Instanced draws (foliage) hash their per-instance matrices into the draw's identity and
         // every draw anchors its object by the first bone's translation (Motion::Draw, Anchor).
         const u32 instances = regs.num_instances.NumInstances();
-        bool gated = !all_motion;
+        // BB_V2_INSTANCE_MOTION: a v2 program that takes a world matrix per instance and has no
+        // bones: its instances find their history by the hash of their matrices, not by their
+        // index and the draw's instance count (culling repacks them every frame).
+        const GcnV2::Plan::MotionPlan* instance_plan = nullptr;
+        if (instances > 1 && V2InstanceMotionEnabled()) {
+            const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+            if (plan != nullptr && plan->has_instance_matrix && !plan->has_bone_palette &&
+                HashV2Instances(*plan, instances, first_instance)) {
+                instance_plan = plan;
+            }
+        }
+        // BB_V2_MOTION_LOG=1: the first instanced draws that have an instance matrix in the plan.
+        static const bool motion_log = bb_env_on("BB_V2_MOTION_LOG");
+        if (motion_log && instances > 1) {
+            static u32 told = 0;
+            const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+            if (plan != nullptr && plan->has_instance_matrix && told++ < 24) {
+                std::printf("V2 instance motion: vs %016llx instances %u first %u bones %d "
+                            "procedural %d hashed %d (stride %u, buffer %llu bytes)\n",
+                            (unsigned long long)vs.pgm_hash, instances, first_instance,
+                            int(plan->has_bone_palette), int(plan->has_procedural_vertex_offset),
+                            int(instance_plan != nullptr), v2_motion.instance_stride,
+                            (unsigned long long)v2_motion.instance_size);
+            }
+        }
+        bool gated = !all_motion && instance_plan == nullptr;
         u64 palette = 0, instance_data = 0;
         Motion::Anchor anchor{};
-        {
+        if (instance_plan == nullptr) {
         BB_SECTION(MotionHash);
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
@@ -1038,6 +1063,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
             }
             BB_SECTION(MotionPrepare);
+            if (instance_plan != nullptr) {
+                ctx.push_data.motion_param = object_motion->PrepareInstancedDraw({
+                    .shader = vs.pgm_hash,
+                    .geometry = motion_geometry,
+                    .indices = index_address,
+                    .topology = topology,
+                    .index_count = regs.num_indices,
+                    .instances = instances,
+                    .first_instance = first_instance,
+                    .vertices = range,
+                }, v2_instance_hashes, !instance_plan->has_procedural_vertex_offset);
+            } else
             ctx.push_data.motion_param = object_motion->PrepareDraw({
                 .shader = vs.pgm_hash,
                 .geometry = motion_geometry,

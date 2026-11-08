@@ -64,6 +64,10 @@ struct RealAttachment;
 struct RealBufferRange;
 } // namespace ShaderV2
 
+/// BB_V2_INSTANCE_MOTION (default on): instanced draws find their object motion history by the
+/// hash of their world matrices (render/v2_motion_bind.cpp).
+bool V2InstanceMotionEnabled();
+
 class Rasterizer {
 public:
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
@@ -771,6 +775,28 @@ private:
     bool motion_draw = false;
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
+    /// BB_V2_UNIVERSAL_CAMERA: the draw's vertex program may give the scene camera through its
+    /// motion plan (PrepareRenderState); its depth target and viewport signs.
+    bool universal_camera_draw = false;
+    VideoCore::ImageId universal_depth{};
+    float universal_x_sign = 1.0f, universal_y_sign = 1.0f;
+    /// What the v2 binder noted of the draw's motion plan (render/v2_motion_bind.cpp). Reset
+    /// by PrepareRenderState.
+    struct V2MotionSources {
+        std::array<float, 16> camera{}, projection{};
+        bool has_camera = false, has_projection = false, camera_sent = false;
+        VAddr instance_address = 0;
+        u64 instance_size = 0;
+        u32 instance_stride = 0;
+        bool has_instance = false;
+    } v2_motion;
+    std::vector<u64> v2_instance_hashes;
+    void NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stage,
+                      const ShaderV2::DescriptorBinding& resource, VAddr address, u64 size,
+                      u32 stride, bool table);
+    /// The hashes of the draw's instance world matrices into v2_instance_hashes; false when the
+    /// instance buffer is not readable there.
+    bool HashV2Instances(const GcnV2::Plan::MotionPlan& plan, u32 instances, u32 first_instance);
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     /// bbport: FSR 3 in place of inFAMOUS's own TAA resolve (BB_INF_TAA_FSR).
     std::unique_ptr<InfTaaFsr> inf_taa_fsr;

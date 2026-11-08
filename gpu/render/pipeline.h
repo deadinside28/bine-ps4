@@ -117,6 +117,12 @@ public:
         return v2_descriptors[sw_stage];
     }
 
+    /// The vertex program's POS0 motion plan of a v2 stage (null for the old path or a
+    /// fragment module). The universal camera tracker and instance history read it.
+    [[nodiscard]] const GcnV2::Plan::MotionPlan* V2MotionPlan(u32 sw_stage) const noexcept {
+        return v2_motion_present[sw_stage] ? &v2_motion[sw_stage] : nullptr;
+    }
+
     bool IsCompute() const {
         return is_compute;
     }
@@ -200,6 +206,10 @@ protected:
     ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
     std::array<float, 16> mod_params{}; ///< the injection's params[0..3]
     std::array<std::vector<ShaderV2::DescriptorBinding>, Shader::MaxStageTypes> v2_descriptors;
+    /// The v2 stages' POS0 motion plans (PipelineCache::V2ProgramModule::motion), copied like the
+    /// descriptors: the module cache may be cleared while a pipeline lives.
+    std::array<GcnV2::Plan::MotionPlan, Shader::MaxStageTypes> v2_motion{};
+    std::array<bool, Shader::MaxStageTypes> v2_motion_present{};
     std::atomic<bool> compiled{true};
     bool deferred = false;
     mutable std::mutex compile_mutex;
@@ -318,6 +328,7 @@ public:
                      std::function<void(const SerializationSupport&)> on_compiled = {},
                      std::array<const std::vector<ShaderV2::DescriptorBinding>*,
                                 MaxShaderStages> v2_descriptors = {},
+                     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion = {},
                      bool mod_push = false, const std::array<float, 16>& mod_params = {});
     ~GraphicsPipeline() override;
 

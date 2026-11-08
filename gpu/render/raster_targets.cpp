@@ -200,10 +200,32 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, DrawBindin
     // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera).
     gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
+    v2_motion = {};
+    universal_camera_draw = false;
     if (gbuffer_draw) {
         const auto& vp = regs.viewports[0];
         camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
                                      vp.yscale < 0.0f ? -1.0f : 1.0f);
+    }
+    // BB_V2_UNIVERSAL_CAMERA: =verify reads the plan's camera in the same G-buffer draws as the
+    // constants'; =1 where no game constants were seen, in any pass with a color target and a
+    // depth target whose v2 vertex program has a camera in its plan (NoteV2Motion decides the
+    // scene by the target's shape).
+    if (db_desc.first && camera_motion->Enabled()) {
+        const auto mode = V2Camera::GetMode();
+        if (mode == V2Camera::Mode::Verify) {
+            universal_camera_draw = gbuffer_draw;
+        } else if (mode == V2Camera::Mode::On && !camera_motion->LegacyCameraSeen() &&
+                   std::popcount(key.mrt_mask) >= 1) {
+            const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+            universal_camera_draw = plan != nullptr && plan->Valid();
+        }
+        if (universal_camera_draw) {
+            const auto& vp = regs.viewports[0];
+            universal_depth = db_desc.first;
+            universal_x_sign = vp.xscale < 0.0f ? -1.0f : 1.0f;
+            universal_y_sign = vp.yscale < 0.0f ? -1.0f : 1.0f;
+        }
     }
     if (upscaler->Enabled() && cb_descs[0].first) {
         upscaler->OnColorTarget(cb_descs[0].first);

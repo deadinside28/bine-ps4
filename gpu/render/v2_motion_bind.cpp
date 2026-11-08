@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport translator v2, render slice: what the v2 binder learns of a draw's motion plan
+// (shader/v2/plan/motion_plan.h). The plan names the buffers a vertex program takes its camera
+// matrix and its per-instance world matrices from; the binder passes each of them here as it
+// resolves the V# (or the constant table), and the draw's camera reaches CameraMotion without the
+// 864-byte constants of Bloodborne (BB_V2_UNIVERSAL_CAMERA), and its instances' hashes reach the
+// object motion history (BB_V2_INSTANCE_MOTION).
+#include "render/raster_internal.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+
+#include "render/pipeline.h"
+#include "render/shader_v2.h"
+#include "shader/abi_v2/bindings.h"
+#include "upscale/v2_camera_tracker.h"
+
+namespace Vulkan {
+
+bool V2InstanceMotionEnabled() {
+    static const bool enabled = [] {
+        const char* value = bb_env("BB_V2_INSTANCE_MOTION");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stage,
+                              const ShaderV2::DescriptorBinding& resource, VAddr address,
+                              u64 size, u32 stride, bool table) {
+    if (stage.sw_stage != Shader::SwStage::Vertex || address == 0 ||
+        !memory->IsValidGpuMapping(address, 0)) {
+        return;
+    }
+    const GcnV2::Plan::MotionPlan* plan = pipeline.V2MotionPlan(u32(stage.sw_stage));
+    if (plan == nullptr) {
+        return;
+    }
+    const auto is = [&](u32 slot) {
+        return slot != GcnV2::Plan::NoSlot &&
+               resource.binding == Shader::AbiV2::ResourceBinding(true, slot);
+    };
+    if (plan->has_instance_matrix && !table && is(plan->instance_slot)) {
+        v2_motion.instance_address = address;
+        v2_motion.instance_size = size;
+        // The record of one instance: what the program's index expression shows, else the V#'s
+        // stride; a 16-byte-stride constant buffer holds 3x4 matrices of 48 bytes (as the old
+        // object motion path assumes for foliage).
+        v2_motion.instance_stride = plan->instance_stride != 0 ? plan->instance_stride
+                                    : stride >= 48            ? stride
+                                    : size % 48 == 0          ? 48
+                                                              : 0;
+        v2_motion.has_instance = true;
+    }
+    if (!universal_camera_draw || v2_motion.camera_sent || !plan->Valid()) {
+        return;
+    }
+    // The matrices are copied the way the constant ring copies them, not read through a raw
+    // pointer (a page may still be with the GPU). A table's extent is what the program reads;
+    // the rest of a 64-byte window is guest memory like any other.
+    const auto read = [&](u32 offset, u32 bytes, float* destination) {
+        if (!table && size < u64(offset) + bytes) {
+            return false;
+        }
+        memory->CopySparseMemory(address + offset, reinterpret_cast<u8*>(destination), bytes);
+        return true;
+    };
+    using Layout = GcnV2::Plan::CameraLayout;
+    if (is(plan->camera_slot) && !v2_motion.has_camera) {
+        v2_motion.has_camera =
+            read(plan->camera_offset, V2Camera::CameraBytes(plan->camera_layout),
+                 v2_motion.camera.data());
+    }
+    if (plan->camera_layout == Layout::View3x4Projection4x4 && is(plan->projection_slot) &&
+        !v2_motion.has_projection) {
+        v2_motion.has_projection = read(plan->projection_offset, V2Camera::ProjectionBytes,
+                                        v2_motion.projection.data());
+    }
+    const bool ready = plan->camera_layout == Layout::ViewProjection4x4
+                           ? v2_motion.has_camera
+                           : v2_motion.has_camera && v2_motion.has_projection;
+    if (!ready) {
+        return;
+    }
+    v2_motion.camera_sent = true;
+    V2Camera::Camera camera;
+    const bool ok = plan->camera_layout == Layout::ViewProjection4x4
+                        ? V2Camera::FromViewProjection(v2_motion.camera.data(), camera)
+                        : V2Camera::FromViewAndProjection(v2_motion.camera.data(),
+                                                          v2_motion.projection.data(), camera);
+    // BB_V2_MOTION_LOG=1: the plan's camera of the first draws that have one.
+    static const bool log = bb_env_on("BB_V2_MOTION_LOG");
+    static std::array<u64, 128> logged_programs{};
+    static u32 logged = 0;
+    if (log && logged < logged_programs.size() &&
+        std::find(logged_programs.begin(), logged_programs.begin() + logged, stage.pgm_hash) ==
+            logged_programs.begin() + logged) {
+        logged_programs[logged++] = stage.pgm_hash;
+        std::printf("V2 motion: vs %016llx camera %s slot %u +%u (projection slot %u +%u) -> %s",
+                    (unsigned long long)stage.pgm_hash, GcnV2::Plan::CameraLayoutName(plan->camera_layout),
+                    plan->camera_slot, plan->camera_offset, plan->projection_slot,
+                    plan->projection_offset, ok ? "camera" : "rejected");
+        if (ok) {
+            std::printf(" proj %.4f %.4f %.5f %.5f", camera.proj[0], camera.proj[1], camera.proj[2],
+                        camera.proj[3]);
+        }
+        std::printf("\n  matrix");
+        for (u32 i = 0; i < (plan->camera_layout == GcnV2::Plan::CameraLayout::ViewProjection4x4 ? 16u : 12u); ++i) {
+            std::printf(" %.5f", v2_motion.camera[i]);
+        }
+        std::printf("; instance matrix %d (slot %u +%u stride %u) bones %d (stride %u) procedural %d\n",
+                    int(plan->has_instance_matrix), plan->instance_slot, plan->instance_offset,
+                    plan->instance_stride, int(plan->has_bone_palette), plan->bone_stride,
+                    int(plan->has_procedural_vertex_offset));
+    }
+    if (!ok) {
+        return;
+    }
+    if (V2Camera::GetMode() == V2Camera::Mode::On && !gbuffer_draw) {
+        // A pass of a game without the 864-byte constants: the viewport and depth of this pass
+        // go with the camera. A square or oddly shaped target is a shadow map, not the scene.
+        if (!camera_motion->PlausibleSceneDepth(universal_depth, camera)) {
+            return;
+        }
+        camera_motion->OnGBufferPass(universal_depth, universal_x_sign, universal_y_sign);
+    }
+    camera_motion->OnUniversalCamera(camera);
+}
+
+bool Rasterizer::HashV2Instances(const GcnV2::Plan::MotionPlan& plan, u32 instances,
+                                 u32 first_instance) {
+    const u32 stride = v2_motion.instance_stride;
+    if (!v2_motion.has_instance || stride < 48 || stride > 256 || instances == 0 ||
+        instances > 16384) {
+        return false;
+    }
+    // The 3x4 world matrix; a 64-byte record is the whole 4x4.
+    const u32 bytes = std::min<u32>(stride, 64);
+    const u64 last = u64(plan.instance_offset) + (u64(first_instance) + instances - 1) * stride + bytes;
+    if (last > v2_motion.instance_size) {
+        return false;
+    }
+    const VAddr address = v2_motion.instance_address;
+    if (memory->ClampRangeSize(address, last) != last) {
+        return false;
+    }
+    const auto* data = reinterpret_cast<const u8*>(address);
+    v2_instance_hashes.resize(instances);
+    for (u32 i = 0; i < instances; ++i) {
+        v2_instance_hashes[i] = XXH3_64bits(
+            data + plan.instance_offset + (u64(first_instance) + i) * stride, bytes);
+    }
+    return true;
+}
+
+} // namespace Vulkan
