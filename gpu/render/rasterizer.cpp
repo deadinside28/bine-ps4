@@ -13,6 +13,7 @@
 #include "render/bindless.h"
 #include "memory/writer_census.h"
 #include "render/shader_v2.h"
+#include "render/v2_set_skip.h"
 #include "render/v2_table.h"
 #include "render/v2_series.h"
 #include "render/shader_v2_real_verify.h"
@@ -918,6 +919,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     if (ctx.needs_barrier) {
         runtime.FlushBarriers();
+        V2SetSkip::Invalidate();
     }
 
     ScaleToTarget(pipeline, ctx);
@@ -1436,6 +1438,11 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         occlusion->SetPassScale(target_scale[0] * target_scale[1]); // samples at the game's size
     }
     scheduler.BeginRendering(draw_state);
+    if (pass_begins) {
+        // A new render pass resolves its attachments and layouts: a memo captured in the old
+        // one must not be replayed into it.
+        V2SetSkip::Invalidate();
+    }
     // BB_GPU_PROFILE_DRAWS=1: the pass's beginning (what its boundary recorded, its load ops) apart
     // from its draws.
     if (auto* profiler = GpuProfiler::Get(); profiler && pass_begins) {
@@ -1600,6 +1607,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             runtime.FlushBarriers();
             ctx.needs_barrier = false;
         }
+        V2SetSkip::Invalidate();
         scheduler.EndRendering();
         std::tie(checked_args, checked_offset) =
             indirect_guard->CheckDrawArgs(*buffer, base, stride, max_count, is_indexed);
@@ -1636,6 +1644,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     if (ctx.needs_barrier) {
         runtime.FlushBarriers();
+        V2SetSkip::Invalidate();
     }
 
     ScaleToTarget(pipeline, ctx);
