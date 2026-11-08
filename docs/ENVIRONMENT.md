@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (252)
+## Tuning (254)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -353,7 +353,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
+| `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |
 | `BB_V2_UNIVERSAL_CAMERA` | =1 (default) / 0 / verify: the scene camera comes from the v2 vertex program's motion plan (the matrix its POS0 is built from) in a game without Bloodborne's 864-byte constants; =verify reads both in Bloodborne's G-buffer draws and prints the reprojection error of a frustum between them (Camera verify:), =0 keeps only the constants |
+| `BB_V2_UPSCALE_HINTS` | =0 (default on, with BB_SHADER_V2=on): the temporal upscaler tells sky, full-screen passes and translucent draws by the v2 programs' roles, not by draw size alone |
 | `BB_VBAO_BLUR` | =N (default 2, 0: raw): VBAO denoise taps per side |
 | `BB_VBAO_BLUR_DEPTH` | =f (default 0.05): relative depth difference that stops the VBAO blur |
 | `BB_VBAO_BLUR_NORMAL` | =f (default 8, 0 ignores normals): how sharply the VBAO blur stops at normal changes |

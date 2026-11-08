@@ -123,6 +123,11 @@ public:
         return v2_motion_present[sw_stage] ? &v2_motion[sw_stage] : nullptr;
     }
 
+    /// The upscale hints of a v2 stage, nullptr for a stage on the old path.
+    [[nodiscard]] const GcnV2::Plan::UpscaleHints* V2Upscale(u32 sw_stage) const noexcept {
+        return (v2_stages & (1u << sw_stage)) != 0 ? &v2_upscale[sw_stage] : nullptr;
+    }
+
     bool IsCompute() const {
         return is_compute;
     }
@@ -210,6 +215,7 @@ protected:
     /// descriptors: the module cache may be cleared while a pipeline lives.
     std::array<GcnV2::Plan::MotionPlan, Shader::MaxStageTypes> v2_motion{};
     std::array<bool, Shader::MaxStageTypes> v2_motion_present{};
+    std::array<GcnV2::Plan::UpscaleHints, Shader::MaxStageTypes> v2_upscale{};
     std::atomic<bool> compiled{true};
     bool deferred = false;
     mutable std::mutex compile_mutex;
@@ -329,7 +335,8 @@ public:
                      std::array<const std::vector<ShaderV2::DescriptorBinding>*,
                                 MaxShaderStages> v2_descriptors = {},
                      std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion = {},
-                     bool mod_push = false, const std::array<float, 16>& mod_params = {});
+                     bool mod_push = false, const std::array<float, 16>& mod_params = {},
+                     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale = {});
     ~GraphicsPipeline() override;
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {

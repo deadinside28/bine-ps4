@@ -897,6 +897,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     result.table = translation.table;
     result.uses_flat_ud = translation.uses_flat_ud;
     result.motion = translation.motion;
+    result.upscale = translation.upscale;
     if (!translation.ok) {
         result.reason = translation.reason;
         Note(false, result.reason);
@@ -952,6 +953,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         descriptor.dwords = u8(resource.dwords);
         descriptor.usage = u16(resource.usage);
         descriptor.sampler_edits = resource.sampler_edits;
+        if (descriptor.kind == DescriptorKind::Sampler && !vertex) {
+            descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
+        }
         if (descriptor.kind == DescriptorKind::StorageBuffer) {
             // BB_V2_TABLE: the shader's dense buffer ordinal, the order of the row's entries.
             descriptor.table_index = u8(buffer_ordinal++);

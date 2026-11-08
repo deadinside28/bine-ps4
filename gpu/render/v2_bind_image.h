@@ -24,8 +24,13 @@ struct SamplerChoice {
 /// (Plan::GatherLevelZeroSampler). The extra LOD bias the upscaler adds to scene textures is
 /// kept off depth-compare samplers (the old path's BindSamplers does the same) and off the
 /// gather clone, whose explicit LOD 0 must stay exact.
+///
+/// `surface_uv` is the descriptor's flag (every sample of the S# takes interpolated surface UVs):
+/// a screen buffer, a LUT or a shadow map sampled through the same draw does not get the bias,
+/// which would blur it instead of restoring detail.
 [[nodiscard]] SamplerChoice PrepareSampler(u32 usage, u32 sampler_edits, Gcn::Sampler sharp,
-                                           bool depth, float extra_lod_bias);
+                                           bool depth, float extra_lod_bias,
+                                           bool surface_uv = true);
 
 /// The view and layout a resolved guest image slot binds, after checking button-prompt
 /// replacements and the active upscaler's UI/display redirect (the same precedence as the old

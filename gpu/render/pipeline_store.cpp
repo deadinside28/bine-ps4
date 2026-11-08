@@ -290,7 +290,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         std::vector<u32>&& spirv,
                         const std::vector<ShaderV2::DescriptorBinding>& descriptors,
                         const ShaderV2::FragmentInterface& interp,
-                        const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud) {
+                        const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
+                        const GcnV2::Plan::UpscaleHints& upscale) {
     if (!Store().IsOpened()) {
         return;
     }
@@ -306,6 +307,7 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     writer.Write(u32(table));
     writer.Write(u32(uses_flat_ud));
     writer.Write(motion);
+    writer.Write(upscale);
     writer.Write(descriptors);
     writer.Write(spirv);
     Store().Save(BbCache::BlobType::ShaderV2Module, fmt::format("{:#018x}", key), ar.TakeOff());
@@ -334,6 +336,7 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     reader.Read(uses_flat);
     module.uses_flat_ud = uses_flat != 0;
     reader.Read(module.motion);
+    reader.Read(module.upscale);
     reader.Read(module.descriptors);
     reader.Read(module.spirv);
     // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged file.
@@ -575,6 +578,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
     sel.modules.fill(nullptr);
     sel.v2_descriptors.fill(nullptr);
     sel.v2_motion.fill(nullptr);
+    sel.v2_upscale.fill({});
     sel.fetch_shader.reset();
     sel.graphics_key.Deserialize(ar);
     GraphicsPipeline::SerializationSupport sdata{};
@@ -649,6 +653,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
             sel.modules[stage] = v2->module;
             sel.v2_descriptors[stage] = &v2->descriptors;
             sel.v2_motion[stage] = &v2->motion;
+            sel.v2_upscale[stage] = v2->upscale;
             continue;
         }
         std::vector<u8> meta;
@@ -705,11 +710,13 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
                       [this, key = sel.graphics_key, infos = sel.infos,
                        runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
                        modules = sel.modules, v2_descriptors = sel.v2_descriptors,
-                       v2_motion = sel.v2_motion, sdata = std::move(sdata)]() mutable {
+                       v2_motion = sel.v2_motion, v2_upscale = sel.v2_upscale,
+                       sdata = std::move(sdata)]() mutable {
                           return std::make_unique<GraphicsPipeline>(
                               instance, scheduler, desc_heap, profile, key, *pipeline_cache,
                               infos, runtime_infos, fetch, modules, sdata, true, nullptr,
-                              nullptr, v2_descriptors, v2_motion);
+                              nullptr, v2_descriptors, v2_motion, false,
+                              std::array<float, 16>{}, v2_upscale);
                       });
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
@@ -835,7 +842,8 @@ void PipelineCache::WarmUp() {
                                                                std::move(loaded.descriptors),
                                                                loaded.interp, loaded.motion,
                                                                loaded.table,
-                                                               loaded.uses_flat_ud});
+                                                               loaded.uses_flat_ud,
+                                                               loaded.upscale});
                 v2_checked.insert(loaded.key);
                 ++num_v2_modules;
             } catch (const std::exception& e) {

@@ -103,6 +103,7 @@ struct V2ProgramModule {
     GcnV2::Plan::MotionPlan motion;     ///< Generated::motion (vertex POS0 path)
     bool table = false; ///< BB_V2_TABLE: the module reads the set-2 per-draw row
     bool uses_flat_ud = false; ///< Generated::uses_flat_ud: the stage binds a flat record
+    GcnV2::Plan::UpscaleHints upscale; ///< Generated::upscale
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.
@@ -122,6 +123,8 @@ struct PipelineSelection {
     std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors{};
     /// The v2 stages' POS0 motion plans (PipelineCache::v2_modules entries).
     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion{};
+    /// The v2 stages' upscale hints (V2ProgramModule::upscale), kept on the Pipeline.
+    std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale{};
     /// The old permutation hash (ShaderMeta) each v2 stage's selection came from: saved with
     /// the pipeline so a preload restores the Program::info and draw state (v2_backing).
     std::array<u64, MaxShaderStages> v2_backing{};

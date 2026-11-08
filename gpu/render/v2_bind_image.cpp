@@ -31,11 +31,12 @@
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
+#include "upscale/upscaler_hints.h"
 
 namespace Vulkan::V2BindImage {
 
 SamplerChoice PrepareSampler(u32 usage, u32 sampler_edits, Gcn::Sampler sharp, bool depth,
-                             float extra_lod_bias) {
+                             float extra_lod_bias, bool surface_uv) {
     sharp = GcnV2::Plan::ApplySamplerEdits(sharp, sampler_edits);
     const bool gather_lz = (usage & u32(GcnV2::Plan::UsageGatherLevelZero)) != 0;
     if (gather_lz) {
@@ -45,7 +46,7 @@ SamplerChoice PrepareSampler(u32 usage, u32 sampler_edits, Gcn::Sampler sharp, b
     }
     // The old path's BindSamplers passes the upscaler's scene bias to plain samplers only; the
     // clone's explicit Lod 0 must not move either.
-    const bool keep_bias = !depth && !gather_lz;
+    const bool keep_bias = !depth && !gather_lz && surface_uv;
     return SamplerChoice{sharp, keep_bias ? extra_lod_bias : 0.0f};
 }
 
@@ -549,8 +550,13 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
             vk::Sampler sampler{};
             if (readable) {
+                const bool surface_uv = resource.surface_uv || !UpscalerHints::SmartMipBias();
                 const auto choice = V2BindImage::PrepareSampler(
-                    resource.usage, resource.sampler_edits, sharp, depth, ctx.sampler_lod_bias);
+                    resource.usage, resource.sampler_edits, sharp, depth, ctx.sampler_lod_bias,
+                    surface_uv);
+                if (ctx.sampler_lod_bias != 0.0f) {
+                    UpscalerHints::NoteSampler(choice.extra_lod_bias != 0.0f);
+                }
                 sharp = choice.sharp;
                 if (V2SetSkip::SkipEnabled()) {
                     // Before ForceAnisotropy: the replay redoes it, so a runtime BB_ANISO
