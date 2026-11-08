@@ -14,6 +14,7 @@
 
 #include "common/types.h"
 #include "shader/abi_v2/bindings.h"
+#include "shader/v2/plan/motion_plan.h"
 
 namespace Shader {
 struct Info;
@@ -187,6 +188,10 @@ struct Generated {
     /// empty and cannot name the inputs.
     FragmentInterface interp;
     u32 user_data_binding = UserDataBindingFragment;
+    /// The vertex program's POS0 motion plan: camera, bone palette and per-instance world
+    /// matrix sources (shader/v2/plan/motion_plan.h). The renderer's universal camera tracker
+    /// and instance history read it; empty for a fragment module.
+    GcnV2::Plan::MotionPlan motion;
 };
 
 /// The vertex program's draw state as the v2 VS module needs it: the fetch shader's attributes

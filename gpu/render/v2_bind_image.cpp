@@ -406,6 +406,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             // same size if a traced offset ever is not.
             const u32 table_size =
                 (resource.immediate[0] + u32(resource.dwords) * sizeof(u32) + 3u) & ~3u;
+            // The vertex program's camera may be a matrix in this table (motion plan).
+            if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex &&
+                pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
+                NoteV2Motion(pipeline, stage, resource, address, table_size, 0, true);
+            }
             // BB_SHADER_V2_TABLE_LIVE (experiment): bind the range the way the old path reads
             // it, through the buffer cache, so a GPU writer (compute, DMA) in this command buffer
             // is visible, instead of the CPU snapshot taken here.

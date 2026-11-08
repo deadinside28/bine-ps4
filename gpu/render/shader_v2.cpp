@@ -896,6 +896,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                          buffer_offsets, float_modes, injection, bindless, table);
     result.table = translation.table;
     result.uses_flat_ud = translation.uses_flat_ud;
+    result.motion = translation.motion;
     if (!translation.ok) {
         result.reason = translation.reason;
         Note(false, result.reason);

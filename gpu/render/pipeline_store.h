@@ -60,8 +60,10 @@ constexpr u32 PipelineKeyVersion = 10u;  // 7: GraphicsPipelineKey::v2_stages; 8
 // stage's FP execution modes (denorm/round registers and the device's signed-zero/Inf/NaN
 // preserve mode), as the old backend's modules do; a module without them runs in whatever FP
 // mode the previous shader set, and the modes are part of the module key; 20: bindless images
-// are read from one set-1 array per image type (plain 2D, 2D array/cube, depth compare).
-constexpr u32 ShaderV2ModuleVersion = 23u;
+// are read from one set-1 array per image type (plain 2D, 2D array/cube, depth compare);
+// 24: the cache entry carries the vertex program's POS0 motion plan (the universal camera and
+// instance history read it from the module; old entries have no plan and are translated again).
+constexpr u32 ShaderV2ModuleVersion = 24u;
 
 /// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
@@ -76,6 +78,7 @@ struct V2Module {
     std::vector<ShaderV2::DescriptorBinding> descriptors;
     std::vector<u32> spirv;
     ShaderV2::FragmentInterface interp;
+    GcnV2::Plan::MotionPlan motion;
     bool table = false; ///< BB_V2_TABLE: the module reads the set-2 rows
     bool uses_flat_ud = false; ///< the module reads the flat user-data record
 };
@@ -97,7 +100,8 @@ void SaveShaderInput(std::vector<u8>&& input, u64 pgm_hash, size_t perm_idx);
 void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         std::vector<u32>&& spirv,
                         const std::vector<ShaderV2::DescriptorBinding>& descriptors,
-                        const ShaderV2::FragmentInterface& interp, bool table = false,
+                        const ShaderV2::FragmentInterface& interp,
+                        const GcnV2::Plan::MotionPlan& motion, bool table = false,
                         bool uses_flat_ud = false);
 /// Reads one cache entry (WarmUp). False: another module version (the modules are translated
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.

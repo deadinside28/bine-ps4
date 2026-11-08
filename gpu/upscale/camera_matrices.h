@@ -35,6 +35,29 @@ inline Affine MultiplyAffine(const Affine& a, const Affine& b) {
     return out;
 }
 
+/// The inverse of a 3x4 affine matrix [M | t]: [M^-1 | -M^-1 t]. The input itself when M is
+/// singular.
+inline Affine InverseAffine(const Affine& m) {
+    const float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9],
+                i = m[10];
+    const float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (std::abs(det) < 1e-12f) {
+        return m;
+    }
+    const float s = 1.0f / det;
+    const std::array<float, 9> r = {(e * i - f * h) * s, (c * h - b * i) * s, (b * f - c * e) * s,
+                                    (f * g - d * i) * s, (a * i - c * g) * s, (c * d - a * f) * s,
+                                    (d * h - e * g) * s, (b * g - a * h) * s, (a * e - b * d) * s};
+    Affine out{};
+    for (int row = 0; row < 3; ++row) {
+        out[row * 4 + 0] = r[row * 3 + 0];
+        out[row * 4 + 1] = r[row * 3 + 1];
+        out[row * 4 + 2] = r[row * 3 + 2];
+        out[row * 4 + 3] = -(r[row * 3 + 0] * m[3] + r[row * 3 + 1] * m[7] + r[row * 3 + 2] * m[11]);
+    }
+    return out;
+}
+
 /// a * b for 4x4 row-major matrices.
 inline Matrix4 Multiply(const Matrix4& a, const Matrix4& b) {
     Matrix4 out{};

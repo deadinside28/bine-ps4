@@ -250,7 +250,13 @@ public:
     };
     struct Stats {
         uint64_t draws{}, stored{}, loaded{}, unmatched{}, exhausted{}, invalid{}, still{}, jumped{};
+        uint64_t instances_known{}, instances_new{}; ///< PrepareInstanced
     } stats;
+
+    /// Table entries of PrepareInstanced (what the vertex module reads per instance).
+    static constexpr uint32_t InstanceSkip = 0xFFFFFFFFu; ///< static in the world: no store, no load
+    static constexpr uint32_t InstanceNew = 0;            ///< not in last frame: store only
+    // any other value: j + 1, the instance's slot j in last frame's store of the same draw
 
     // A small skeleton (weapon, prop; most are static world pieces) only needs history
     // while its bone palette changes: with last frame's bones its motion is the camera's.
@@ -274,6 +280,8 @@ public:
     void NextFrame() {
         previous.swap(current);
         current.clear();
+        previous_hashes.swap(current_hashes);
+        current_hashes.clear();
         occurrences.clear();
         gate_previous.swap(gate_current);
         gate_current.clear();
@@ -316,6 +324,80 @@ public:
         return result;
     }
 
+    // An instanced draw whose instances are matched by the hash of their world matrices
+    // (BB_V2_INSTANCE_MOTION). The engines repack the visible instances after frustum culling, so
+    // an instance's index, the instance count and the buffer's address all change from frame to
+    // frame; the draw's identity leaves them out and the instance finds itself again by the
+    // hash. `table` receives one entry per instance:
+    //   static_world (no bones, no wind: the instance moves with the world): a hash seen last
+    //     frame is InstanceSkip, the camera's vectors are exact; a new one is InstanceNew.
+    //   otherwise (wind moves the vertices): a hash seen last frame is its slot + 1 in last
+    //     frame's store, a new one InstanceNew (valid = 0 for a frame).
+    // load/store of the result are 0 when nothing is to be loaded/stored.
+    Allocation PrepareInstanced(const Draw& draw, std::span<const uint64_t> hashes,
+                                bool static_world, std::vector<uint32_t>& table) {
+        ++stats.draws;
+        Draw identity = draw;
+        identity.instance_data = 1;
+        identity.instances = 0;
+        identity.first_instance = 0;
+        Key key{identity, 0};
+        key.occurrence = occurrences[key]++;
+        const uint64_t count = uint64_t(draw.vertices.count) * draw.instances;
+        if (!count || hashes.size() != draw.instances ||
+            uint64_t(draw.vertices.first) + draw.vertices.count - 1 > INT32_MAX ||
+            uint64_t(draw.first_instance) + draw.instances > UINT32_MAX) {
+            ++stats.invalid;
+            return {};
+        }
+        // This frame's hashes, sorted, for next frame's lookups.
+        const uint32_t begin = uint32_t(current_hashes.size());
+        for (uint32_t i = 0; i < hashes.size(); ++i) {
+            current_hashes.push_back({hashes[i], i});
+        }
+        std::sort(current_hashes.begin() + begin, current_hashes.end());
+        const auto* prev = previous.find(key);
+        table.assign(draw.instances, InstanceNew);
+        uint32_t known = 0;
+        if (prev && prev->hash_count) {
+            const auto first = previous_hashes.begin() + prev->hash_begin;
+            const auto last = first + prev->hash_count;
+            for (uint32_t i = 0; i < hashes.size(); ++i) {
+                const auto it = std::lower_bound(first, last, HashSlot{hashes[i], 0});
+                if (it != last && it->hash == hashes[i]) {
+                    table[i] = static_world ? InstanceSkip : it->slot + 1;
+                    ++known;
+                }
+            }
+        }
+        stats.instances_known += known;
+        stats.instances_new += draw.instances - known;
+        Allocation result{0, 0, draw.vertices.count, draw.instances,
+                          draw.vertices.first, draw.first_instance};
+        const bool store_needed = !static_world || known < draw.instances;
+        Stored entry{};
+        entry.hash_begin = begin;
+        entry.hash_count = uint32_t(hashes.size());
+        if (store_needed && count <= capacity - used) {
+            result.store = 1 + uint32_t(frame & 1) * capacity + used;
+            used += uint32_t(count);
+            ++stats.stored;
+            entry.store = result.store;
+        } else if (store_needed) {
+            ++stats.exhausted;
+        }
+        if (!static_world && known && prev && prev->store) {
+            result.load = prev->store;
+            ++stats.loaded;
+        } else if (!static_world) {
+            ++stats.unmatched;
+            // Nothing stored last frame to load from: every instance is new this frame.
+            std::fill(table.begin(), table.end(), InstanceNew);
+        }
+        current.emplace(key, entry);
+        return result;
+    }
+
     uint32_t Used() const { return used; }
 
 private:
@@ -340,7 +422,16 @@ private:
     struct Stored {
         uint32_t store{};
         Anchor anchor;
+        uint32_t hash_begin{}, hash_count{}; ///< PrepareInstanced: the draw's slice of the hashes
     };
+    struct HashSlot {
+        uint64_t hash{};
+        uint32_t slot{};
+        bool operator<(const HashSlot& rhs) const {
+            return hash != rhs.hash ? hash < rhs.hash : slot < rhs.slot;
+        }
+    };
+    std::vector<HashSlot> current_hashes, previous_hashes;
     FlatMap<Key, Stored, Hash> previous, current;
     FlatMap<Key, uint32_t, Hash> occurrences;
     struct GateHash {
