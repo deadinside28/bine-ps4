@@ -9,6 +9,9 @@
 #pragma once
 
 #include <array>
+#include <span>
+#include <vector>
+#include "shader/runtime_info.h"
 #include "upscale/motion_history.h"
 
 #include "common/types.h"
@@ -32,6 +35,10 @@ public:
 
     using DrawInfo = Motion::Draw;
     u32 PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor = {});
+    /// BB_V2_INSTANCE_MOTION: an instanced draw whose instances find their history by the hash
+    /// of their world matrices (Motion::History::PrepareInstanced); `static_world`: no bones and
+    /// no procedural offset in the vertex program.
+    u32 PrepareInstancedDraw(const DrawInfo& draw, std::span<const u64> hashes, bool static_world);
     /// Small skeletons: whether the bone palette changed (Motion::History::Moving).
     bool Moving(const Motion::History::GateKey& key, u64 palette, Motion::Anchor anchor = {}) {
         return history.Moving(key, palette, anchor);
@@ -102,8 +109,9 @@ private:
 
     // Parameter ring (host visible): FrameSlots frames of ParamsPerFrame entries (two u32x4),
     // element 0 all zero (motion off).
-    static constexpr u32 FrameSlots = 4;
-    static constexpr u32 ParamsPerFrame = 8192;
+    static constexpr u32 FrameSlots = Shader::MotionVectors::FrameSlots;
+    static constexpr u32 ParamsPerFrame = Shader::MotionVectors::ParamsPerFrame;
+    static constexpr u32 TableEntriesPerFrame = Shader::MotionVectors::TableEntriesPerFrame;
     // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
     // 4 Mi; 1 Mi on cards with 4 GB or less (128 MiB of VRAM there, 32: a scene draws ~1.3 Mi, the
     // rest falls back to camera motion). BB_MOTION_VERTICES_MI=N: N Mi.
@@ -123,6 +131,8 @@ private:
     u64 frame = 0;
     bool tracing = false;
     u32 params_used = 0;
+    u32 table_used = 0;
+    std::vector<u32> instance_table; ///< scratch of PrepareInstancedDraw
     std::array<Target, MaxTargets> targets;
     const Target* read_target = nullptr; ///< of the last PrepareRead
 };

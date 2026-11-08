@@ -13,6 +13,7 @@
 #include "vulkan/vk_common.h"
 #include "buffers/buffer.h"
 #include "textures/image.h"
+#include "upscale/v2_camera_tracker.h"
 
 namespace VideoCore {
 class TextureCache;
@@ -96,6 +97,20 @@ public:
     /// A bound constant buffer of 864 bytes: checks the scene constant signature.
     void OnConstants(const float* data);
 
+    /// The camera of a v2 vertex program's motion plan (V2Camera, BB_V2_UNIVERSAL_CAMERA): the
+    /// pass's camera in a game without the 864-byte constants; with =verify only compared with
+    /// them (CommitFrameCamera). The first one of each pass counts.
+    void OnUniversalCamera(const V2Camera::Camera& camera);
+    /// Whether `depth` can be the scene's target for the plan's `camera`: the target's shape is
+    /// the camera's aspect ratio (a shadow map is not).
+    [[nodiscard]] bool PlausibleSceneDepth(VideoCore::ImageId depth,
+                                           const V2Camera::Camera& camera) const;
+    /// A scene constant buffer of 864 bytes has been seen: Bloodborne's camera, which wins over
+    /// the plan's.
+    [[nodiscard]] bool LegacyCameraSeen() const noexcept {
+        return legacy_seen;
+    }
+
     /// The G-buffer pass (5+ color targets): its depth is the scene depth.
     /// `x_sign`/`y_sign`: signs of the G-buffer pass's viewport x/y scale (window = ndc * scale +
     /// offset). The motion shaders take ndc as +y down the screen, so the projection's scales are
@@ -133,6 +148,15 @@ private:
     /// camera once per frame (CommitFrameCamera: the motion pass or the display pass).
     Camera pass_camera;
     bool pass_has_camera = false;
+    bool pass_universal = false; ///< pass_camera came from OnUniversalCamera, not the constants
+    bool legacy_seen = false;
+    /// BB_V2_UNIVERSAL_CAMERA=verify: the plan's cameras of the pass and the last two frames,
+    /// in the sign convention of `current`/`previous`, and the worst reprojection error so far.
+    V2Camera::Camera verify_pass, verify_current, verify_previous;
+    bool verify_pass_has = false;
+    u32 verify_frames = 0;
+    float verify_worst = 0.0f;
+    void VerifyUniversalCamera();
     bool committed = false;
     u32 frame_gbuffer_passes = 0;
     std::array<std::array<float, 3>, 4> pass_positions{};

@@ -245,7 +245,10 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     }
     void* mapped = nullptr;
     u64 params_address = 0, positions_address = 0;
-    if (!CreateBuffers(vk::DeviceSize(1 + FrameSlots * ParamsPerFrame) * 32,
+    // The params (element 0 and the frames' entries, 32 bytes each), then the instance tables.
+    static_assert(Shader::MotionVectors::TableOffset == u64(1 + FrameSlots * ParamsPerFrame) * 32);
+    if (!CreateBuffers(vk::DeviceSize(Shader::MotionVectors::TableOffset) +
+                           vk::DeviceSize(FrameSlots) * TableEntriesPerFrame * 4,
                        vk::DeviceSize(1 + 2 * PositionsPerFrame) * 16, mapped, params_address,
                        positions_address)) {
         std::printf("Object motion: buffer creation failed, off\n");
@@ -313,6 +316,7 @@ void ObjectMotion::OnFrameStart() {
         params_ticks[slot] = 0;
     }
     params_used = 0;
+    table_used = 0;
     for (auto& target : targets) {
         target.written = false;
     }
@@ -355,6 +359,45 @@ u32 ObjectMotion::PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor) {
     param[5] = allocation.first_instance;
     param[6] = allocation.instances;
     param[7] = 0;
+    params_ticks[slot] = scheduler.CurrentTick();
+    return index;
+}
+
+u32 ObjectMotion::PrepareInstancedDraw(const DrawInfo& draw, std::span<const u64> hashes,
+                                       bool static_world) {
+    // Checked before the history sees the draw: a draw it stored positions for must have its
+    // table, or the next frame would load positions nobody wrote.
+    if (!enabled || BbToggle::Disabled(1u << 29) || params_used >= ParamsPerFrame ||
+        hashes.size() > TableEntriesPerFrame - table_used) {
+        return 0;
+    }
+    const auto allocation = history.PrepareInstanced(draw, hashes, static_world, instance_table);
+    if (tracing) {
+        std::printf("Motion trace:   -> instanced store %u load %u vertices %u+%u instances %u (%s)\n",
+                    allocation.store, allocation.load, allocation.first_vertex,
+                    allocation.vertices, allocation.instances,
+                    static_world ? "static world" : "per-instance history");
+    }
+    const u32 flags = (allocation.store ? Shader::MotionVectors::FlagStore : 0) |
+                      (allocation.load ? Shader::MotionVectors::FlagLoad : 0);
+    if (!flags) {
+        return 0;
+    }
+    const u32 slot = u32(frame % FrameSlots);
+    const u32 table_base = slot * TableEntriesPerFrame + table_used;
+    u32* table = params_mapped + Shader::MotionVectors::TableOffset / 4 + table_base;
+    std::memcpy(table, instance_table.data(), instance_table.size() * sizeof(u32));
+    table_used += u32(instance_table.size());
+    const u32 index = 1 + slot * ParamsPerFrame + params_used++;
+    u32* param = params_mapped + index * 8;
+    param[0] = allocation.store;
+    param[1] = allocation.load;
+    param[2] = allocation.vertices;
+    param[3] = flags | Shader::MotionVectors::FlagInstanceTable;
+    param[4] = allocation.first_vertex;
+    param[5] = allocation.first_instance;
+    param[6] = allocation.instances;
+    param[7] = table_base;
     params_ticks[slot] = scheduler.CurrentTick();
     return index;
 }
