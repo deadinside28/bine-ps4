@@ -26,12 +26,12 @@ using PAddr = std::uintptr_t;
 /// Calling convention of the game's code (System V on the PS4 as on Linux x86-64).
 #define PS4_SYSV_ABI __attribute__((sysv_abi))
 
-constexpr unsigned long long operator""_KB(unsigned long long n) {
-    return n << 10;
+constexpr unsigned long long operator""_KB(unsigned long long bine_n) {
+    return bine_n << 10;
 }
-constexpr unsigned long long operator""_MB(unsigned long long n) {
-    return n << 20;
+constexpr unsigned long long operator""_MB(unsigned long long bine_n) {
+    return bine_n << 20;
 }
-constexpr unsigned long long operator""_GB(unsigned long long n) {
-    return n << 30;
+constexpr unsigned long long operator""_GB(unsigned long long bine_n) {
+    return bine_n << 30;
 }
