@@ -474,6 +474,12 @@ private:
     void ScaleToTarget(const GraphicsPipeline* pipeline, DrawBindingContext& ctx);
     void BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state, bool is_indexed,
                    bool jitter_eligible, DrawBindingContext& ctx, const VerifyDraw* verify);
+    /// BB_PASS_MT: closes the previous pass and makes the deferred segment cut before the draw
+    /// records its vertex/index commands (those are per command buffer and would otherwise be
+    /// left in the previous segment). Must be called once the draw's RenderState is known.
+    void CutPendingPassBefore(const RenderState& state);
+    /// BB_PASS_MT: the BbGnmConsts chunk-resolution generation current at this pass boundary.
+    [[nodiscard]] u64 PassGeneration() const;
     /// BB_SHADER_V2=verify: draws `pipeline`'s draw into two scratch targets, once with the old
     /// pipeline and once with this one, and compares them after finishing the GPU.
     void VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderState& state, bool is_indexed,

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_timeline.h"
 #include "shim/bb_env.h"
+#include "render/pass_mt.h"
 #include "render/scheduler.h"
 #include "render/vk_low_latency.h"
 
@@ -181,8 +182,17 @@ void Scheduler::BeginRendering(const RenderState& state) {
     if (!is_rendering && render_state == state && pass_end_caller) {
         TracePassBreak(pass_end_caller);
     }
+    if (PassMt::Enabled()) {
+        PassMt::NotePass();
+    }
     resume_rendering = false;
     EndRendering();
+    // BB_PASS_MT: the previous pass closed; it is handed over whole and the new one starts in a
+    // fresh segment (MaybeSplit deferred its cut here). Draws cut earlier, before their dynamic
+    // state (CutPendingSegmentBeforePass); this covers the other BeginRendering callers. Before
+    // CarrySuspend(false): a cut resumes a non-pass carried scope there, and ending it first keeps
+    // that occlusion segment from spanning the new pass's vkCmdBeginRendering.
+    CutPendingSegmentBeforePass();
     CarrySuspend(false);
     is_rendering = true;
     render_state = state;
@@ -437,6 +447,12 @@ void Scheduler::MaybeSplit() {
     if (bytes < (is_rendering ? 2 * split_bytes : split_bytes)) {
         return;
     }
+    // BB_PASS_MT: never inside a pass; CutSegment() cuts at the next pass boundary instead.
+    if (is_rendering && PassMt::Enabled()) {
+        pass_split_pending = true;
+        return;
+    }
+    pass_split_pending = false; // this cut happens here instead
     if (is_rendering) {
         CarrySuspend(true);
         Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
@@ -459,6 +475,37 @@ void Scheduler::MaybeSplit() {
     // draw and dispatch records itself.
     dynamic_state.Invalidate();
     CarryResume(false);
+}
+
+void Scheduler::CutSegment() {
+    // BB_PASS_MT: the cut that MaybeSplit would have made inside the pass, made here instead:
+    // the pass is closed, so its command buffer is ended and handed over whole.
+    if (workers.size() < 2 || current_segment + 1 >= MaxSegments || !IsRecordingDeferred() ||
+        BbToggle::Disabled(BbToggle::ParallelRecording)) {
+        return;
+    }
+    const size_t bytes = segment_bytes + CurrentChunk().Size();
+    CarrySuspend(false);
+    if (async_submit) {
+        // Its recording thread ends the segment's command buffer (the pool is that thread's).
+        Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+    }
+    HandOver();
+    ++current_segment;
+    batch->segments[current_segment] = vk::CommandBuffer{};
+    segment_bytes = 0;
+    active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
+    dynamic_state.Invalidate();
+    CarryResume(false);
+    PassMt::NoteCut(bytes);
+}
+
+void Scheduler::CutPendingSegmentBeforePass() {
+    if (!pass_split_pending) {
+        return;
+    }
+    pass_split_pending = false;
+    CutSegment();
 }
 
 void Scheduler::HandOver() {
@@ -605,6 +652,7 @@ void Scheduler::EnterDirectMode() {
             Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
             HandOver();
             ++current_segment;
+            pass_split_pending = false; // the segment ended here (BB_PASS_MT)
         }
         if (!direct_pool) {
             direct_pool = std::make_unique<CommandPool>(instance, &work_semaphore);
@@ -642,6 +690,7 @@ void Scheduler::LeaveDirectSegment() {
     direct_mode = false;
     direct_segment = false;
     ++current_segment;
+    pass_split_pending = false; // the direct segment ended the stream (BB_PASS_MT)
     batch->segments[current_segment] = vk::CommandBuffer{};
     segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
@@ -829,6 +878,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     }
     current_segment = 0;
     segment_bytes = 0;
+    pass_split_pending = false; // a new submission: the old segment ended with the previous one
     active_worker.store(0, std::memory_order_relaxed);
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
@@ -908,6 +958,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (on_submit) {
         on_submit(info);
     }
+    pass_split_pending = false; // the submission ends this segment anyway (BB_PASS_MT)
     EndRendering();
     CarrySuspend(false);
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
@@ -966,6 +1017,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         BB_SECTION(SubmitCallback);
         on_submit(info);
     }
+    pass_split_pending = false; // the submission ends this segment anyway (BB_PASS_MT)
     EndRendering();
     CarrySuspend(false);
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
