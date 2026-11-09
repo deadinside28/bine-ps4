@@ -5,6 +5,7 @@
 #   - glslang and SPIRV-Tools are inside the bundle (SteamOS has neither),
 #   - the Lua runtime is linked into libbbgpu (it is compiled in, not a system library),
 #   - no FSR 4.1.1 model data is bundled,
+#   - the support collector and the bine-sdk headers (include/bine/*.h) are bundled,
 #   - `bine --collect-logs` runs and produces a non-empty archive.
 # BINE_CHECK_NO_RUN=1 stops after the file checks.
 set -euo pipefail
@@ -30,6 +31,11 @@ grep -q 'Lua 5\.4' "$work/libbbgpu.strings" ||
 # SPIRV-Tools is static in libbbgpu (its shared archive is not the one pkg-config links).
 grep -q 'SPIRV-Tools -O' "$work/libbbgpu.strings" ||
     { echo 'libbbgpu.so has no SPIRV-Tools optimizer' >&2; exit 1; }
+for file in tools/collect-logs.sh include/bine/sdk.h include/bine/dev_module.h \
+    include/bine/dev_inspector.h include/bine/mod_api.h; do
+    find "$root/nix/store" -path "*/share/bine/$file" -print -quit | grep -q . ||
+        { echo "Missing $file in the AppImage" >&2; exit 1; }
+done
 if find "$root" -path '*fsr4_411*' -print -quit | grep -q .; then
     echo 'FSR 4.1.1 model data is in the AppImage' >&2; exit 1
 fi

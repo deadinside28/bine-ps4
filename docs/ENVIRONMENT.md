@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (254)
+## Tuning (255)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -159,6 +159,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
+| `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_MEMORY_ACCESS` | =1: shadPS4's direct memory access mode of the shader translator |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |

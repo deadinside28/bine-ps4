@@ -340,6 +340,7 @@ void Menu() {
     }
     ModsSection();
     ShadersSection();
+    SupportSection();
 
     ImGui::Spacing();
     if (ImGui::Button(BbSettings::MenuText("Close", "Закрыть"))) {

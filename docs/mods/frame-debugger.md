@@ -101,3 +101,11 @@ Frame debugger: exported out/frame_debugger_export/draw_...
 
 `BB_MENU_KEYS_FILE` drives the scripted tests (capture the next frame, pick, filter); it is not
 needed for normal modding.
+
+## Semantic badges
+
+With `BB_SHADER_V2=on` a selected draw also shows what the v2 translator knows about its programs,
+for example `[Scene3D] [Camera: VP4x4] [Skinned] [AlphaTest] [SurfaceUV]` (the vertex role, the
+camera matrix layout, a bone palette or instance matrix, the pixel material class, and samplers
+that only read material textures). They help choosing which draw to hide or replace. The same
+data is available to tools as `BineQueryDrawSemantics()`: [DEV_SDK.md](../DEV_SDK.md).

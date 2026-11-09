@@ -1,7 +1,8 @@
 # Shader injections
 
 An injection adds a small program to the end of one **vertex** shader. It sees the final
-clip-space position of the vertex and may change it. This is enough for effects like swaying
+clip-space position of the vertex, the vertex's model-space position and the mod's parameters, and
+may change the clip position. This is enough for effects like swaying
 grass, a breathing overlay, or a subtle wobble; it is not a full shader language and cannot
 replace the game's shaders.
 
@@ -42,6 +43,8 @@ Values and inputs:
 |---|---|---|
 | `clip` | `vec4` | the final clip-space position; assign to it to move the vertex |
 | `params[0]`..`params[3]` | `vec4` | the 16 numbers from `[shader_inject]` |
+| `vertex_pos` | `vec3` | the vertex's model-space position: xyz of the first float fetch attribute, before the program's matrices (zero when the program has none) |
+| `mod_params` | `vec4[4]` | the same four vectors as `params`, under a name that says what they are |
 | `time` | `float` | seconds since the port started |
 | `float`, `vec2`, `vec3`, `vec4` | types | declared locals: `vec4 p = clip;` |
 
@@ -84,6 +87,27 @@ Missing numbers are zero. The parameters and the source text are part of the pro
 editing either one rebuilds that program's module and pipeline on the next frame. The file is
 polled at most every 400 ms. The injected pipeline itself is not written to the pipeline cache
 (its parameters come from the manifest at run time); the generated module is cached by content.
+
+## Following the player
+
+`vertex_pos` and a parameter that carries the player's position let a mod move vertices away from
+the footsteps (a trampled grass blade) in addition to a wind sway:
+
+```glsl
+// params[0] = (player x, y, z, trample radius), in the game's model/world units.
+vec3 away = vertex_pos - mod_params[0].xyz;
+float push = clamp(1.0 - length(away) / mod_params[0].w, 0.0, 1.0);
+clip.xyz += normalize(away + 0.0001) * push * clip.w * 0.25;
+```
+
+`vertex_pos` is read through the program's fetch shader (swizzle and number conversion applied).
+Which attribute is the position is a convention, not something the GPU says: it is the attribute
+with the lowest input location that converts to float, and it is model space only when the engine
+streams the position first. Check in the frame debugger with `clip.x += vertex_pos.x * 0.01;`.
+
+The manifest gives `params` their start values. A host module (the bine-dev-sdk,
+[DEV_SDK.md](../DEV_SDK.md)) can replace a vector every frame with `BineInjectSetParam(index, x, y,
+z, w)` without rebuilding any pipeline; `BineInjectClearParams()` returns to the manifest.
 
 ## Cost and requirements
 

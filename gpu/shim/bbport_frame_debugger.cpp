@@ -16,6 +16,7 @@
 #include <fmt/format.h>
 #include "imgui.h"
 #include "bbport_overlay_internal.h"
+#include "bine_dev_inspector.h"
 #include "bbport_settings.h"
 #include "render/vk_frame_capture.h"
 
@@ -231,6 +232,20 @@ void DrawDetails(const FrameCapture::Frame& frame, const FrameCapture::Pass& pas
                 static_cast<unsigned long long>(draw.ps_hash));
     ImGui::Text("indices %u  instances %u  first vertex %u  first instance %u", draw.num_indices,
                 draw.num_instances, draw.first_vertex, draw.first_instance);
+    // What the v2 translator knows about this program pair (bine-dev-sdk, docs/DEV_SDK.md).
+    BineDrawSemanticInfo semantics;
+    if (BineQueryDrawSemantics(draw.vs_hash, draw.ps_hash, &semantics)) {
+        const std::string badges = BineDev::Badges(semantics);
+        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%s",
+                           badges.empty() ? "[no semantic badges]" : badges.c_str());
+        ImGui::TextDisabled("%s %u  %s %08x", Label("descriptors", "ресурсов"),
+                            semantics.num_descriptors,
+                            Label("surface-UV samplers", "сэмплеры поверхности"),
+                            semantics.surface_uv_sampler_mask);
+    } else {
+        ImGui::TextDisabled("%s", Label("semantics: unknown (needs BB_SHADER_V2=on)",
+                                        "семантика неизвестна (нужен BB_SHADER_V2=on)"));
+    }
     if (ImGui::Button(Label("Copy VS hash", "Копировать хеш VS"))) {
         char text[32];
         std::snprintf(text, sizeof(text), "0x%016llx", static_cast<unsigned long long>(draw.vs_hash));
