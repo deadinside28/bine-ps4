@@ -202,8 +202,11 @@ void TestRoundtrip(const fs::path& dir) {
         corrupt[Cap::HeaderSize + 16 + byte] = 0; // zero GCN words
     }
     FixChecksum(corrupt);
-    Expect(!Cap::Deserialize(corrupt, scratch, &error),
+    std::string record_error;
+    Expect(!Cap::Deserialize(corrupt, scratch, &record_error),
            "a record with zero GCN words is refused after the checksum passes");
+    Expect(record_error.find("GCN code size") != std::string::npos,
+           "the refusal comes from the record parser, not the checksum");
 
     Cap::File empty;
     Expect(!Cap::Serialize(empty, bytes, &error), "an empty capture is refused");
