@@ -26,7 +26,7 @@ import tomllib
 import zipfile
 
 # Keep in step with src/mod_api.h.
-API_VERSION = 1
+API_VERSION = 2
 API_MIN = 1
 
 MAX_FILES = 20000

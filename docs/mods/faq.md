@@ -16,7 +16,7 @@ Mods: applied "My Mod" (My Mod): 12 files, priority 0
 Mods: 1 of 1 mods applied, 12 files, 0 conflicts
 ```
 
-A mod that did not load has a line with the reason (`disabled`, `needs mods API 2`, `for ...,
+A mod that did not load has a line with the reason (`disabled`, `needs mods API 3`, `for ...,
 not for this game`, `duplicate id`, a manifest error). The Mods page shows the same status.
 
 **Why does a pass/Lua/texture mod show `0 files`?**

@@ -72,6 +72,36 @@ game. The values are read from the game's memory, not from a GPU copy.
 
 The port's monotonic clock in milliseconds.
 
+### `bine.set_inject_param(index, x, y, z, w)` and `bine.clear_inject_params()`
+
+Replace one `vec4` of every loaded shader injection's `params`/`mod_params` without rebuilding a
+pipeline: `index` is 0..3 and the four numbers are the vector. A value set here wins over the
+mod's `[shader_inject] params` for every injected draw; `clear_inject_params()` returns to the
+manifest. The call only writes push-constant values, so it is cheap enough for a per-frame hook.
+An index outside 0..3 is a Lua error (`set_inject_param: index must be 0..3`). This is the Lua
+side of `BineInjectSetParam` ([DEV_SDK.md](../DEV_SDK.md)).
+
+### `bine.camera_position()` and `bine.camera_forward()`
+
+The last committed scene camera in the world, as three numbers: the render camera's position and
+the direction it looks. Both return `nil` before the first scene camera (a menu, a 2D game, or a
+build without camera motion tracking). This is the camera the motion vectors use, not the player
+character; in a third-person game a point in front of it is a usable approximation (see the
+`grass-trample` example). The values are published once per frame, so a hook sees the previous
+frame's camera at worst.
+
+```lua
+require_api(2)                 -- these four calls were added in mods API 2
+local x, y, z = bine.camera_position()
+local fx, fy, fz = bine.camera_forward()
+if x then
+    bine.set_inject_param(0, x + fx * 2.5, y, z + fz * 2.5, 1.5) -- x, y, z, radius
+end
+```
+
+The full Step 2 trail (a ring of the last three steps that fades over four seconds) is
+[`tests/mods/grass-trample`](../../tests/mods/grass-trample).
+
 ### `profile.get(dotted_key)`
 
 A value from the game's knowledge profile (`profiles/<TITLE_ID>.toml`, see
@@ -82,7 +112,8 @@ reads the already loaded file and allocates only for a value it returns.
 ### `require_api(N)` and `bine.api_version`
 
 `require_api(N)` refuses to load the script with a readable error when `N` is newer than the
-build. `bine.api_version` is the build's mods API version. Put the call at the top:
+build. `bine.api_version` is the build's mods API version (the current build implements `2` and
+supports `1..2`). Put the call at the top:
 
 ```lua
 require_api(1)

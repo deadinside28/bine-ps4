@@ -106,12 +106,14 @@ break an old mod needs a new API version, and the old version keeps working.
 api = 1
 ```
 
-The build implements version `1` and supports `1..1` (`src/mod_api.h`). A manifest without `api`
-is version 1, so mods written before the field keep loading. A mod that asks for a newer API is
-not applied; only that mod is skipped, the game starts:
+The build implements version `2` and supports `1..2` (`src/mod_api.h`). Version 2 added
+`bine.set_inject_param()`/`bine.clear_inject_params()` and
+`bine.camera_position()`/`bine.camera_forward()` ([lua.md](lua.md)). A manifest without `api` is
+version 1, so mods written before the field keep loading. A mod that asks for a newer API is not
+applied; only that mod is skipped, the game starts:
 
 ```text
-Mods: "New Mod": needs mods API 2, this build supports 1 (update bine)
+Mods: "New Mod": needs mods API 3, this build supports 2 (update bine)
 ```
 
 Lua scripts have the same contract: `bine.api_version` is the build's version, and
