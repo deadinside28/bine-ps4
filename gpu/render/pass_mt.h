@@ -23,6 +23,15 @@ void NoteCut(std::uint64_t bytes);
 void NotePass();
 void NoteDraw();
 
+/// The chunk-resolution generation a draw sees at its very start, before its first BindResources.
+/// The next NotePass makes it the starting generation of the pass that draw opens, so a move
+/// during that draw's own binding is caught too. Producer thread.
+void NotePassStart(u64 generation);
+
+/// A submission ends: the pass still open (the last of the submission, with no later boundary to
+/// close it) is closed and validated now, never left to leak into the next submission's first pass.
+void FinishSubmission();
+
 /// A guest-memory range a pass reads, captured when its descriptor/buffer plan was made. `stamp`
 /// is BbMem::ChunkEpoch::StampNow: a chunk digest while the range is write-trapped, else the
 /// global CPU-change epoch.
@@ -74,16 +83,32 @@ struct Check {
 /// next NotePass.
 void NoteSlice(VAddr address, u64 size, u64 generation);
 
+/// A pass's validation failed (counted from the pool's tasks too; see pass_worker_pool.h).
+void NotePreflightStale();
+
+/// BB_PASS_WORKERS: stage B asks whether a binding memo's stamp (`stored`, taken for exactly
+/// [address, size)) is vouched for by a recent pass's validated PassPreflightStamp whose chunk
+/// generation is `generation` (the one stage B sees now). True means ChunkEpoch::StampHolds'
+/// answer is "holds" without its trap-page walk: the digest is still compared to the memo's.
+/// False is no verdict: the caller runs the full StampHolds. Stage B thread only.
+[[nodiscard]] bool PreflightActive();
+[[nodiscard]] bool PreflightHolds(u64 stored, VAddr address, u64 size, u64 generation);
+
+/// Blocks until the pool has finished every queued preflight (tests, shutdown); no-op without it.
+void WaitPreflights();
+
 /// The BbGnmConsts chunk-resolution generation current at the next pass boundary; NotePass rejects
 /// a record whose slices were captured under another one. Call before the scheduler starts a pass.
 void NoteGeneration(u64 generation);
 
-/// Preflight counters (diagnostics; the unit test also checks the capture path). Producer thread
-/// only, like the counters it reads.
+/// Preflight counters (diagnostics; the unit test also checks the capture path). Read them on the
+/// producer thread after WaitPreflights() when workers validate asynchronously.
 struct Stats {
     std::uint64_t preflights = 0; ///< passes with slices validated
     std::uint64_t slices = 0;     ///< slices validated
     std::uint64_t stale = 0;      ///< passes rejected (a fault above)
+    std::uint64_t lookups = 0;    ///< PreflightHolds calls with a validated stamp available
+    std::uint64_t hits = 0;       ///< ... answered true (a full StampHolds skipped)
 };
 [[nodiscard]] Stats GetStats();
 
