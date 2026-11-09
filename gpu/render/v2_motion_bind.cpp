@@ -10,12 +10,49 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
+#include "render/v2_motion_bind.h"
 #include "shader/abi_v2/bindings.h"
 #include "upscale/v2_camera_tracker.h"
+
+namespace Vulkan::V2Motion {
+
+bool InstanceQuantizeEnabled() noexcept {
+    const char* value = bb_env("BB_V2_INSTANCE_QUANTIZE");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+uint64_t HashInstanceMatrix(const void* matrix, uint32_t bytes, bool quantize) noexcept {
+    if (!quantize || bytes < InstanceMatrixBytes) {
+        return XXH3_64bits(matrix, bytes);
+    }
+    // The 3x4 rows [R|t]: the first three components of a row are the 3x3 basis, the fourth
+    // is the translation. Values far outside any world are not rounded (llround would overflow).
+    constexpr float MaxQuantized = 1.0e15f;
+    std::array<int64_t, 12> q{};
+    std::array<float, 12> m{};
+    std::memcpy(m.data(), matrix, sizeof(m));
+    for (uint32_t i = 0; i < q.size(); ++i) {
+        const float value = m[i];
+        if (!std::isfinite(value) || std::abs(value) > MaxQuantized) {
+            return XXH3_64bits(matrix, bytes);
+        }
+        if (value == 0.0f) {
+            continue; // -0.0 and +0.0 are the same matrix
+        }
+        const double scale = i % 4 == 3 ? 1024.0 : 4096.0;
+        q[i] = std::llround(static_cast<double>(value) * scale);
+    }
+    return XXH3_64bits(q.data(), sizeof(q));
+}
+
+} // namespace Vulkan::V2Motion
 
 namespace Vulkan {
 
@@ -126,6 +163,10 @@ void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stag
         }
         camera_motion->OnGBufferPass(universal_depth, universal_x_sign, universal_y_sign);
     }
+    // The engine subtracted the camera from the world: with the camera moving, a static
+    // instance's matrix translation changes every frame. Its history by hash cannot be loaded
+    // then; the draw treats the instances as static in the camera (BB_V2_INSTANCE_MOTION).
+    v2_motion.camera_relative = !camera.translation_known;
     camera_motion->OnUniversalCamera(camera);
 }
 
@@ -147,10 +188,12 @@ bool Rasterizer::HashV2Instances(const GcnV2::Plan::MotionPlan& plan, u32 instan
         return false;
     }
     const auto* data = reinterpret_cast<const u8*>(address);
+    const bool quantize = V2Motion::InstanceQuantizeEnabled();
     v2_instance_hashes.resize(instances);
     for (u32 i = 0; i < instances; ++i) {
-        v2_instance_hashes[i] = XXH3_64bits(
-            data + plan.instance_offset + (u64(first_instance) + i) * stride, bytes);
+        const void* matrix =
+            data + plan.instance_offset + (u64(first_instance) + i) * stride;
+        v2_instance_hashes[i] = V2Motion::HashInstanceMatrix(matrix, bytes, quantize);
     }
     return true;
 }

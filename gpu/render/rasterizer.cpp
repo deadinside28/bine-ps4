@@ -1073,7 +1073,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     .instances = instances,
                     .first_instance = first_instance,
                     .vertices = range,
-                }, v2_instance_hashes, !instance_plan->has_procedural_vertex_offset);
+                }, v2_instance_hashes, !instance_plan->has_procedural_vertex_offset ||
+                                           v2_motion.camera_relative);
             } else
             ctx.push_data.motion_param = object_motion->PrepareDraw({
                 .shader = vs.pgm_hash,
