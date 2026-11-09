@@ -60,8 +60,7 @@ namespace {
 /// the first differing draw's dump. Off in every other mode.
 bool Verify2RecordViews() {
     static const bool on = [] {
-        const char* mode = bb_env("BB_SHADER_V2");
-        return mode != nullptr && std::strcmp(mode, "verify2") == 0;
+        return std::strcmp(bb_shader_v2_mode(), "verify2") == 0;
     }();
     return on;
 }

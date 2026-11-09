@@ -19,6 +19,7 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/thread.h"
+#include "render/pipeline_store.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
 
@@ -27,7 +28,20 @@ namespace Vulkan::DriverPcache {
 namespace {
 
 constexpr u32 FileMagic = 0x50434242u; // "BBCP"
-constexpr u16 FileVersion = 1u;
+constexpr u16 FileVersion = 2u;
+/// What the driver compiled the file's pipelines from: the translator and pipeline-key layouts of
+/// this build. The driver validates only its own header, but a cache written before an ABI or
+/// codegen change (v2 module, descriptor layout, key) crashed RADV in pipeline creation, so a file
+/// of another build is dropped and compiled again, like the pipeline store does for its entries.
+constexpr u32 StackTag = Vulkan::PipelineStore::PipelineKeyVersion |
+                         Vulkan::PipelineStore::ShaderV2ModuleVersion << 8 |
+                         Vulkan::PipelineStore::ShaderBinaryVersion << 16 |
+                         Vulkan::PipelineStore::ShaderMetaVersion << 24;
+static_assert(Vulkan::PipelineStore::PipelineKeyVersion < 256 &&
+                  Vulkan::PipelineStore::ShaderV2ModuleVersion < 256 &&
+                  Vulkan::PipelineStore::ShaderBinaryVersion < 256 &&
+                  Vulkan::PipelineStore::ShaderMetaVersion < 256,
+              "StackTag packs one byte per version");
 /// The Vulkan pipeline cache header of the specification (VkPipelineCacheHeaderVersionOne):
 /// header size, version, vendor, device, pipeline cache UUID. Its UUID changes with the driver
 /// build, so a driver update makes the file unusable, as intended.
@@ -44,10 +58,11 @@ struct FileHeader {
     u16 version;
     u16 reserved;
     u32 data_size;
+    u32 stack_tag;
     u64 data_hash;
 };
 #pragma pack(pop)
-static_assert(sizeof(FileHeader) == 20);
+static_assert(sizeof(FileHeader) == 24);
 
 u64 MaxBytes() {
     long long mb = MaxMbDefault;
@@ -124,6 +139,20 @@ std::vector<u8> LoadFile(const std::filesystem::path& path, u64 max_bytes,
     }
     FileHeader header{};
     std::memcpy(&header, bytes.data(), sizeof(header));
+    if (header.magic == FileMagic && header.version != FileVersion) {
+        // The magic and version sit at the same offsets in every layout: an older file is
+        // dropped by name instead of being reported as damaged.
+        LOG_INFO(Render, "Driver pipeline cache: {} has file layout {} (this build {}); compiling "
+                         "from scratch",
+                 path.string(), header.version, FileVersion);
+        return {};
+    }
+    if (header.magic == FileMagic && header.stack_tag != StackTag) {
+        LOG_INFO(Render, "Driver pipeline cache: {} was written by another translator/pipeline-key "
+                         "version ({:#x}, this build {:#x}); compiling from scratch",
+                 path.string(), header.stack_tag, StackTag);
+        return {};
+    }
     if (header.magic != FileMagic || header.version != FileVersion || header.data_size != data_size ||
         header.data_hash != XXH3_64bits(bytes.data() + sizeof(FileHeader), data_size)) {
         LOG_WARNING(Render, "Driver pipeline cache: damaged {}, compiling from scratch", path.string());
