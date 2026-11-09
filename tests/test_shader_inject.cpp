@@ -235,16 +235,24 @@ void TestGrassTrampleAsset() {
     GcnV2::Inject::EvalInput input;
     input.clip = {0.1f, 0.2f, 0.3f, 2.0f};
     input.params = params;
-    // The wind's phase at z = 0.5 is time * 3 + 0.85: this time leaves only the trample.
+    // The wind's phase at z = 0.5 is time * 3 + 0.85: this time zeroes the x sway, leaving a
+    // known z sway, so the trample is compared against the same blade without a radius.
     input.time = -0.85f / 3.0f;
     std::array<float, 4> out{};
 
     // A tall blade just inside the radius: pushed away (+z) and down, not sideways.
     input.vertex_pos = {0.0f, 0.8f, 0.5f};
     Expect(GcnV2::Inject::Evaluate(program, input, out), "a trampled blade evaluates");
-    Expect(out[1] < 0.2f - 0.05f, "a trampled blade bends down");
-    Expect(out[2] > 0.3f + 0.01f, "a trampled blade bends away from the centre");
-    Expect(std::fabs(out[0] - 0.1f) < 1e-4f, "the bend stays on the axis away from the centre");
+    std::array<float, 16> wind_only = params;
+    wind_only[3] = 0.0f; // the radius floor (0.05) keeps this blade outside any trample
+    input.params = wind_only;
+    std::array<float, 4> sway{};
+    Expect(GcnV2::Inject::Evaluate(program, input, sway), "the wind-only blade evaluates");
+    input.params = params;
+    Expect(out[1] < sway[1] - 0.05f, "a trampled blade bends down");
+    Expect(out[2] > sway[2] + 0.05f, "a trampled blade bends away from the centre");
+    Expect(std::fabs(out[0] - sway[0]) < 1e-4f,
+           "the bend stays on the axis away from the centre");
     const std::array<float, 4> trampled = out;
 
     // The root of the same blade: no displacement at all.

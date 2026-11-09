@@ -27,7 +27,9 @@ The file name before `.vs.inject.glsl` is either:
   example `@grass.vs.inject.glsl` asks Bloodborne's profile for `render.grass_vs`, so the mod
   carries no game hash and can work in another game whose profile uses the same name.
 
-One file per program. A name that is neither a hash nor a known alias is ignored with a message.
+One file per program. If two enabled mods name the same program, only the last scanned
+injection runs, so enable one mod per program at a time. A name that is neither a hash nor a
+known alias is ignored with a message.
 The code runs after the program's epilogue, so `clip` is the position the game wrote after the
 port's depth-range and clip-space conversions. The injection cannot read varyings, textures or
 the game's memory.
@@ -131,14 +133,16 @@ float weight = t * t * (3.0 - 2.0 * t);
 - `mod_params[1..3]` are the last three steps, `(x, y, z, weight)`, with the weight fading from 1
   to 0 over four seconds, so pressed grass stands up again after the player moves on;
 - the bend is a manual `smoothstep` in the XZ plane, away from the point and down, weighted by
-  `clamp(vertex_pos.y, 0.0, 1.0)`: a root (`vertex_pos.y == 0`) never moves and nothing sinks
-  below the model's ground plane.
+  `clamp(vertex_pos.y, 0.0, 1.0)`: a root (`vertex_pos.y == 0`) never moves, so blades stay
+  rooted.
 
 The shader is enough for a static ring. The Lua script
 (`scripts/trample.lua`) feeds the live vectors from `bine.camera_position()` and
 `bine.camera_forward()`; without a camera (a menu, a 2D game) it leaves the manifest's fallback
 values, and on a game whose profile has no `logic.analog_getter` it loads without a per-frame hook.
-Run it with `BB_SHADER_V2=on BB_MODS_DIR=$PWD/tests/mods`; the camera position is the render
+Run only this example at a time with `BB_SHADER_V2=on BB_MODS_DIR=$PWD/tests/mods/grass-trample`
+(a folder with `shaders/` is a mod root). Two enabled mods that inject the same program collide:
+only the last scanned one runs. The camera position is the render
 camera, so tune `LOOK` in the script to put the ring under the character.
 
 ## Cost and requirements

@@ -113,7 +113,7 @@ version 1, so mods written before the field keep loading. A mod that asks for a 
 applied; only that mod is skipped, the game starts:
 
 ```text
-Mods: "New Mod": needs mods API 3, this build supports 1..2 (update bine)
+Mods: "New Mod": needs mods API 3, this build supports 2 (update bine)
 ```
 
 Lua scripts have the same contract: `bine.api_version` is the build's version, and
