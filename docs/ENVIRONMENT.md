@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (256)
+## Tuning (257)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -299,6 +299,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
 | `BB_PASS_MT` | =1: cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
+| `BB_PASS_WORKERS` | =N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md) |
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
 | `BB_PIPELINE_CACHE` | =0: no pipeline cache on disk |

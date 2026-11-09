@@ -922,7 +922,7 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
                 }
                 if (!use.reusable || scheduler.CurrentTick() != use.tick || second != use.second ||
                     buffer_cache.BindingGeneration() != use.generation ||
-                    !BbMem::ChunkEpoch::StampHolds(use.epoch, use.guest, use.guest_size) ||
+                    !PassEpochHolds(use.epoch, use.guest, use.guest_size) ||
                     buffer_cache.IsRegionGpuModified(use.guest, use.guest_size)) {
                     V2SetSkip::skip_bail_buffer.fetch_add(1, std::memory_order_relaxed);
                     return false;

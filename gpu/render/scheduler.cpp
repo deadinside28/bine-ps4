@@ -949,6 +949,9 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     ProducerScope producer{*this, "SubmitExecution"};
+    if (PassMt::Enabled()) {
+        PassMt::FinishSubmission(); // the submission's last pass has no later boundary
+    }
     if (async_submit) {
         SubmitAsync(info);
         return;

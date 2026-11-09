@@ -5,6 +5,7 @@
 // in place, or the page table), its per-thread memo, and which blocks are watched for promotion.
 // Split out of buffer_cache_layer.cpp (2026-10-26); shared helpers in buffer_cache_layer_internal.h.
 #include "memory/chunk_epoch.h"
+#include "render/pass_mt.h"
 #include <algorithm>
 #include "shim/bb_env.h"
 #include <bit>
@@ -475,7 +476,14 @@ struct ShadowPending {
 thread_local ShadowPending shadow_pending;
 } // namespace
 
-bool BufferCache::BindMemoHolds(const BindMemoKey& key, VAddr address, u64 size) {
+bool BufferCache::BindMemoHolds(const BindMemoKey& key, VAddr address, u64 size) const {
+    if (Vulkan::PassMt::Enabled() && Vulkan::PassMt::PreflightActive() &&
+        Vulkan::PassMt::PreflightHolds(
+            key.epoch, address, size,
+            Vulkan::PassMt::GenerationNow(UnmapsQueued(), LayerGeneration(),
+                                          BbLayer::GpuMemory::Get().SourceVersion()))) {
+        return true;
+    }
     return BbMem::ChunkEpoch::StampHolds(key.epoch, address, size);
 }
 
