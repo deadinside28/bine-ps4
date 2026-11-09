@@ -31,6 +31,7 @@
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "gnm_lib/bbport_hot_consts.h"
 #include "shim/gnm_state.h"
 #include "platform/interrupts.h"
 #include "platform/videoout/videoout.h"
@@ -1329,6 +1330,9 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             WatchCommandWrite("DumpConstRam", address, bytes, from);
             BbFreeCheck::Check(address, bytes, from, BbFreeCheck::ConstRam);
             std::memcpy(reinterpret_cast<void*>(address), from, bytes);
+            // BB_HOT_CONSTS_CENSUS: the constant engine's data is where a small binding may
+            // read it (and, later, where the port can write it straight into its ring).
+            BbHotConsts::NoteConstRamWrite(address, bytes);
             BbMem::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
             // The caches hear of it (in order, on the recording thread). The ring memo hears of it
             // here: a copy made before this write must not be reused for a later draw.
