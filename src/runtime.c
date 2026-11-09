@@ -225,6 +225,8 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
         if (symbol && !strcmp(symbol, "__progname")) return (uintptr_t)&progname;
         return 0;
     }
+    uintptr_t dev = runtime_dev_module_resolve(name);
+    if (dev) return dev;
     /* Exact scoped imports for CUSA03173; the suffix identifies library/module. */
     if (runtime_nid_is(name, "bzQExy189ZI")) return (uintptr_t)init_env;
     if (runtime_nid_is(name, "8G2LB+A3rzg")) return (uintptr_t)guest_atexit;

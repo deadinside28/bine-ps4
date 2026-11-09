@@ -6,7 +6,8 @@
 # with user namespaces, available on SteamOS and most desktops). glslang and SPIRV-Tools are
 # dynamic dependencies of libbbgpu and are part of the closure; Lua is compiled into the library.
 # Running it opens the launcher; `--play` starts the game with the launcher's saved settings and
-# `--collect-logs` writes a support archive (tools/collect-logs.sh).
+# `--collect-logs` writes a support archive (tools/collect-logs.sh). The package also carries the
+# bine-sdk headers (include/bine/*.h, docs/DEV_SDK.md).
 # Data (generated files, saves, bbport.ini): ~/.local/share/bine (BB_DATA_DIR).
 # No FSR 4.1.1 model data is bundled: it is extracted from AMD's DLLs and never ships publicly.
 set -euo pipefail

@@ -110,6 +110,80 @@ params = [9, 9]
     Expect(!GcnV2::Inject::ReadParams("name = \"x\"\n", none), "no section: nothing read");
 }
 
+// Grass step 2: a vertex bends away from the player's footsteps. vertex_pos is the model-space
+// position, mod_params[0] = (player x, y, z, radius). The CPU reference runs the same statements
+// the SPIR-V emitter does (gcn-spirv-test validates the emitted module).
+constexpr std::string_view Trample = R"(
+vec3 away = vertex_pos - mod_params[0].xyz;
+float push = clamp(1.0 - length(away) / mod_params[0].w, 0.0, 1.0);
+vec3 dir = normalize(away + 0.0001);
+clip.xyz += dir * push * clip.w * 0.25;
+)";
+
+void TestTrampleDisplacement() {
+    std::array<float, 16> params{};
+    params[0] = 1.0f; // the player stands at (1, 0, 0) ...
+    params[1] = 0.0f;
+    params[2] = 0.0f;
+    params[3] = 2.0f; // ... with a trample radius of 2
+    GcnV2::Inject::Program program;
+    std::string error;
+    Expect(GcnV2::Inject::Parse(Trample, params, program, error), error);
+
+    GcnV2::Inject::EvalInput input;
+    input.clip = {0.1f, 0.2f, 0.3f, 2.0f};
+    input.params = params;
+    std::array<float, 4> out{};
+
+    // A blade 1 unit to the player's left: pushed further left (-x), by push 0.5 * w 2 * 0.25.
+    input.vertex_pos = {0.0f, 0.0f, 0.0f};
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "a valid program evaluates");
+    Expect(std::fabs(out[0] - (0.1f - 0.25f)) < 1e-3f, "a blade left of the player bends left");
+    Expect(std::fabs(out[1] - 0.2f) < 1e-3f && std::fabs(out[2] - 0.3f) < 1e-3f,
+           "the push stays on the axis away from the player");
+    Expect(out[3] == 2.0f, "w is untouched");
+
+    // The mirror image: a blade right of the player bends right.
+    input.vertex_pos = {2.0f, 0.0f, 0.0f};
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "mirror blade evaluates");
+    Expect(std::fabs(out[0] - (0.1f + 0.25f)) < 1e-3f, "a blade right of the player bends right");
+
+    // Outside the radius nothing moves.
+    input.vertex_pos = {10.0f, 0.0f, 0.0f};
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "far blade evaluates");
+    Expect(out[0] == 0.1f && out[1] == 0.2f && out[2] == 0.3f, "outside the radius: no push");
+
+    // The player moves: the push follows without a new program (live parameter override).
+    GcnV2::Inject::SetLiveParam(0, {10.0f, 0.0f, 0.0f, 2.0f});
+    std::array<float, 16> live = params;
+    GcnV2::Inject::ApplyLiveParams(live);
+    GcnV2::Inject::ClearLiveParams();
+    Expect(live[0] == 10.0f && live[3] == 2.0f, "a live parameter replaces params[0]");
+    std::array<float, 16> untouched = params;
+    GcnV2::Inject::ApplyLiveParams(untouched);
+    Expect(untouched == params, "cleared overrides leave the manifest's params alone");
+    input.params = live;
+    input.vertex_pos = {10.5f, 0.0f, 0.0f};
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "moved player evaluates");
+    Expect(out[0] > 0.1f, "the blade next to the moved player bends away from it");
+
+    // vertex_pos is a vec3 and params the same four vec4 under either name.
+    GcnV2::Inject::Program same;
+    Expect(GcnV2::Inject::Parse("clip.xyz += vertex_pos * params[0].x;", params, same, error),
+           "params still works next to mod_params");
+    Expect(!GcnV2::Inject::Parse("clip.w += vertex_pos.w;", params, same, error),
+           "vertex_pos has no w");
+    Expect(!GcnV2::Inject::Parse("clip = vertex_pos;", params, same, error),
+           "vertex_pos is not a vec4");
+    Expect(!GcnV2::Inject::Parse("clip.x += mod_params[4].x;", params, same, error),
+           "mod_params has four vectors");
+    GcnV2::Inject::Program other_params;
+    std::array<float, 16> moved = params;
+    moved[0] = 5.0f;
+    Expect(GcnV2::Inject::Parse(Trample, moved, other_params, error), error);
+    Expect(other_params.hash != program.hash, "the player's position is part of the key");
+}
+
 // A mod names a program by what the game profile calls it (@grass.vs.inject.glsl), and the
 // profile answers with the hash: the file name is the only place the @-name is parsed.
 void TestProfileAlias() {
@@ -160,6 +234,7 @@ void TestProfileAlias() {
 int main() {
     TestParse();
     TestReadParams();
+    TestTrampleDisplacement();
     TestProfileAlias();
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);

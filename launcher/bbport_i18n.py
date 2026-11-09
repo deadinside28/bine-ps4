@@ -9,6 +9,11 @@ otherwise).
 import os
 
 EN = {
+    "Собрать логи": "Collect logs",
+    "Собирает свежие логи, версию и железо в один .tar.gz для обращения. Сохранения, файлы игры и кэши шейдеров не включаются": "Packs the newest logs, version and hardware into one .tar.gz for an issue. Saves, game files and shader caches are not included",
+    "Не найден tools/collect-logs.sh": "tools/collect-logs.sh was not found",
+    "Не удалось собрать логи: {}": "Could not collect the logs: {}",
+    "Архив логов: {}": "Log archive: {}",
     "Качество изображения": "Image quality",
     "Библиотеки AMD и NVIDIA": "AMD and NVIDIA libraries",
     "Свои файлы AMD и NVIDIA: порт их не распространяет": "Your own AMD and NVIDIA files: the port does not ship them",
@@ -463,6 +468,11 @@ EN = {
 }
 
 PT_BR = {
+    "Собрать логи": "Coletar logs",
+    "Собирает свежие логи, версию и железо в один .tar.gz для обращения. Сохранения, файлы игры и кэши шейдеров не включаются": "Reúne os logs recentes, a versão e o hardware em um .tar.gz para um relato. Saves, arquivos do jogo e caches de shaders não são incluídos",
+    "Не найден tools/collect-logs.sh": "tools/collect-logs.sh não foi encontrado",
+    "Не удалось собрать логи: {}": "Não foi possível coletar os logs: {}",
+    "Архив логов: {}": "Arquivo de logs: {}",
     "Добавить ещё одну": "Adicionar mais uma",
     "Ярлык создан: {}": "Atalho criado: {}",
     "Не удалось создать ярлык: {}": "Não foi possível criar o atalho: {}",
@@ -833,6 +843,11 @@ PT_BR = {
 
 
 ZH_CN = {
+    "Собрать логи": "收集日志",
+    "Собирает свежие логи, версию и железо в один .tar.gz для обращения. Сохранения, файлы игры и кэши шейдеров не включаются": "将最新日志、版本和硬件信息打包成一个 .tar.gz 用于反馈。不包含存档、游戏文件和着色器缓存",
+    "Не найден tools/collect-logs.sh": "未找到 tools/collect-logs.sh",
+    "Не удалось собрать логи: {}": "无法收集日志：{}",
+    "Архив логов: {}": "日志压缩包：{}",
     "Добавить ещё одну": "再添加一个",
     "Ярлык создан: {}": "已创建快捷方式：{}",
     "Не удалось создать ярлык: {}": "无法创建快捷方式：{}",

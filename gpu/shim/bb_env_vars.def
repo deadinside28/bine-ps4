@@ -67,6 +67,7 @@ BB_ENV(BB_LOW_LATENCY, SETTING, "=off / on / boost: NVIDIA Reflex / AMD Anti-Lag
 BB_ENV(BB_MENU_LANGUAGE, SETTING, "=ru / en / ...: the port's menu language (default: the launcher's, else the system's)")
 BB_ENV(BB_MENU_POINTER, SETTING, "=0: no mouse pointer in the game's menus")
 BB_ENV(BB_MODS_DIR, SETTING, "the folder of folder mods (default <user>/mods; the launcher and run.sh set it; mod.toml mods are read here by the runtime)")
+BB_ENV(BB_DEV_MODULES, TUNING, "=a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs")
 BB_ENV(BB_MODS_ENABLED, SETTING, "=0: no mods")
 BB_ENV(BB_MOD_REQUIRE_SIGNED, SETTING, "=1: only mods with a mod.sig package signature are applied (tools/mod-install.sh verifies it; the runtime checks that the file is there)")
 BB_ENV(BB_MOD_PASSES, SETTING, "=0: no full-screen GLSL passes on the final frame (<mod>/passes/*.frag, docs/MODDING.md)")

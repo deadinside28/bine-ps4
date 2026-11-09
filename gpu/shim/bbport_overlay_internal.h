@@ -54,5 +54,8 @@ void FrameRateLimitSection(BbSettings::Values& s);
 void ModsSection();
 /// LEGO Dimensions' Toy Pad figures (bbport_overlay_toypad.cpp); nothing without BB_TOYPAD_FILE.
 void ToyPadSection();
+/// One-click support archive (tools/collect-logs.sh): the button and the archive's path
+/// (bbport_overlay_support.cpp).
+void SupportSection();
 
 } // namespace BbOverlay::detail
