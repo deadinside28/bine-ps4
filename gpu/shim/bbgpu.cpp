@@ -8,6 +8,7 @@
 #include "bbport_game_menu.h"
 #include "bbport_gnm_hooks.h"
 #include "gnm_lib/bbport_gnm_lib.h"
+#include "gnm_lib/bbport_hot_consts.h"
 #include "bbport_mod_lua.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
@@ -94,6 +95,7 @@ namespace Core {
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
     rasterizer = rasterizer_;
     BbMem::ChunkEpoch::Init(); // BB_CHUNK_COHERENCE: before the hooks, so no bump is missed
+    BbHotConsts::Init();       // BB_HOT_CONSTS_CENSUS, before the first hook or binding
     // Existing guest mappings are replayed by the runtime when hooks are installed.
     runtime_memory_set_gpu_hooks(
         [](uintptr_t address, uint64_t size) {

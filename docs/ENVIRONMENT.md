@@ -523,6 +523,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_HLE_OFF` | =mask (experiment): 1 image copy, 2 metadata clear, 4 image clear run as real shaders |
 | `BB_HLE_STATS` | set: how often the compute shader substitutions fire |
 | `BB_HOST_ONLY` | =phys,... (experiment): those direct allocations in host memory only |
+| `BB_HOT_CONSTS_CENSUS` | =1: every small read-only constant snapshot is classified by where its address comes from (command buffer, DumpConstRam target, Buffer.initAsConstantBuffer engine ring, other split by guest mapping), with bindings/bytes/time and 64-KiB top regions; Buffer.initAsConstantBuffer also counts engine-ring laps; reports every BB_GNM_LIB_REPORT seconds |
 | `BB_HUD_DX` | =f: another HUD shift |
 | `BB_IMAGE_CLEAR_LOG` | =1: why an image clear went to the real shader, once per reason |
 | `BB_IMAGE_COPY_LOG` | set: also why a large copy shader was not substituted |

@@ -5,6 +5,7 @@
 #include "gcn/sharps.h"
 #include "gnm_lib/bbport_gnm_census.h"
 #include "gnm_lib/bbport_gnm_consts.h"
+#include "gnm_lib/bbport_hot_consts.h"
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_verify.h"
@@ -329,6 +330,9 @@ void ObserveBufferInitCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi,
         BbMem::WriterCensus::NoteObject(address, rdx);
     }
     BbGnmVerify::RecordConstantBuffer(address, aligned_size);
+    // The engine's constant ring passes through here every draw: the census' class 3, and the
+    // only place a lap (the address back at the ring's start) can be seen before the draw.
+    BbHotConsts::NoteEngineConstant(address, u32(rdx));
     BbGnmConsts::NoteSlice(address, u32(rdx), BbGnmConsts::Origin::BufferInitConst);
     g_buffer_calls.fetch_add(1, std::memory_order_relaxed);
     g_buffer_init_calls.fetch_add(1, std::memory_order_relaxed);
@@ -597,6 +601,7 @@ void Report() {
                 ull(g_buffer_stride_calls), ull(g_buffer_vsharp_calls));
     BbGnmDcb::Report();
     BbGnmConsts::Report();
+    BbHotConsts::Report();
     BbGnmVerify::Report();
     BbGnmCensus::Report();
     BbMem::WriterCensus::Report();
