@@ -11,6 +11,8 @@
 #define BB_X_VALUE(name, value) name = value,
 /// A struct member with a default value.
 #define BB_X_MEMBER(type, name, init) type name = init;
+/// A plain member; an empty `init` leaves it without an initializer, as written.
+#define BB_X_DECL(type, name, init) type name init;
 /// A bitfield member (an empty name is unnamed padding).
 #define BB_X_FIELD(type, name, bits) type name : bits;
 /// A union member.
