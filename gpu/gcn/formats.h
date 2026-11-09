@@ -13,126 +13,79 @@
 
 #include "common/assert.h"
 #include "common/types.h"
+#include "gcn/xmacro.h"
 
 namespace Gcn {
 
+
+// Data and number formats: the numbers are the hardware's (Sea Islands ISA tables 8.3, 8.4).
+#define BB_FMT_DATA_FORMATS(X)                                                                   \
+    X(FormatInvalid, 0) X(Format8, 1) X(Format16, 2) X(Format8_8, 3) X(Format32, 4)               \
+    X(Format16_16, 5) X(Format10_11_11, 6) X(Format11_11_10, 7) X(Format10_10_10_2, 8)            \
+    X(Format2_10_10_10, 9) X(Format8_8_8_8, 10) X(Format32_32, 11) X(Format16_16_16_16, 12)       \
+    X(Format32_32_32, 13) X(Format32_32_32_32, 14) X(Format5_6_5, 16) X(Format1_5_5_5, 17)        \
+    X(Format5_5_5_1, 18) X(Format4_4_4_4, 19) X(Format8_24, 20) X(Format24_8, 21)                 \
+    X(FormatX24_8_32, 22) X(FormatGB_GR, 32) X(FormatBG_RG, 33) X(Format5_9_9_9, 34)              \
+    X(FormatBc1, 35) X(FormatBc2, 36) X(FormatBc3, 37) X(FormatBc4, 38) X(FormatBc5, 39)          \
+    X(FormatBc6, 40) X(FormatBc7, 41) X(FormatFmask8_S2_F1, 44) X(FormatFmask8_S4_F1, 45)         \
+    X(FormatFmask8_S8_F1, 46) X(FormatFmask8_S2_F2, 47) X(FormatFmask8_S4_F2, 48)                 \
+    X(FormatFmask8_S4_F4, 49) X(FormatFmask16_S16_F1, 50) X(FormatFmask16_S8_F2, 51)              \
+    X(FormatFmask32_S16_F2, 52) X(FormatFmask32_S8_F4, 53) X(FormatFmask32_S8_F8, 54)             \
+    X(FormatFmask64_S16_F4, 55) X(FormatFmask64_S16_F8, 56) X(Format4_4, 57) X(Format6_5_5, 58)   \
+    X(Format1, 59) X(Format1_Reversed, 60) X(Format32_As_8, 61) X(Format32_As_8_8, 62)            \
+    X(Format32_As_32_32_32_32, 63)
+
+#define BB_FMT_NUMBER_FORMATS(X)                                                                  \
+    X(Unorm, 0) X(Snorm, 1) X(Uscaled, 2) X(Sscaled, 3) X(Uint, 4) X(Sint, 5) X(SnormNz, 6)      \
+    X(Float, 7) X(Srgb, 9) X(Ubnorm, 10) X(UbnormNz, 11) X(Ubint, 12) X(Ubscaled, 13)
+
+#define BB_FMT_NUMBER_CLASSES(X) X(Float, 0) X(Sint, 1) X(Uint, 2)
+#define BB_FMT_COMP_SWIZZLES(X)                                                                   \
+    X(Zero, 0) X(One, 1) X(Red, 4) X(Green, 5) X(Blue, 6) X(Alpha, 7)
+#define BB_FMT_NUMBER_CONVERSIONS(X)                                                              \
+    X(None, 0) X(UintToUscaled, 1) X(SintToSscaled, 2) X(UnormToUbnorm, 3) X(Sint8ToSnormNz, 4)   \
+    X(Sint16ToSnormNz, 5) X(Uint32ToUnorm, 6) X(SrgbToNorm, 7)
+
+#define BB_FMT_MAPPING_FIELDS(X) X(CompSwizzle, r) X(CompSwizzle, g) X(CompSwizzle, b)            \
+    X(CompSwizzle, a)
+
 enum class DataFormat : u32 {
-    FormatInvalid = 0,
-    Format8 = 1,
-    Format16 = 2,
-    Format8_8 = 3,
-    Format32 = 4,
-    Format16_16 = 5,
-    Format10_11_11 = 6,
-    Format11_11_10 = 7,
-    Format10_10_10_2 = 8,
-    Format2_10_10_10 = 9,
-    Format8_8_8_8 = 10,
-    Format32_32 = 11,
-    Format16_16_16_16 = 12,
-    Format32_32_32 = 13,
-    Format32_32_32_32 = 14,
-    Format5_6_5 = 16,
-    Format1_5_5_5 = 17,
-    Format5_5_5_1 = 18,
-    Format4_4_4_4 = 19,
-    Format8_24 = 20,
-    Format24_8 = 21,
-    FormatX24_8_32 = 22,
-    FormatGB_GR = 32,
-    FormatBG_RG = 33,
-    Format5_9_9_9 = 34,
-    FormatBc1 = 35,
-    FormatBc2 = 36,
-    FormatBc3 = 37,
-    FormatBc4 = 38,
-    FormatBc5 = 39,
-    FormatBc6 = 40,
-    FormatBc7 = 41,
-    FormatFmask8_S2_F1 = 44,
-    FormatFmask8_S4_F1 = 45,
-    FormatFmask8_S8_F1 = 46,
-    FormatFmask8_S2_F2 = 47,
-    FormatFmask8_S4_F2 = 48,
-    FormatFmask8_S4_F4 = 49,
-    FormatFmask16_S16_F1 = 50,
-    FormatFmask16_S8_F2 = 51,
-    FormatFmask32_S16_F2 = 52,
-    FormatFmask32_S8_F4 = 53,
-    FormatFmask32_S8_F8 = 54,
-    FormatFmask64_S16_F4 = 55,
-    FormatFmask64_S16_F8 = 56,
-    Format4_4 = 57,
-    Format6_5_5 = 58,
-    Format1 = 59,
-    Format1_Reversed = 60,
-    Format32_As_8 = 61,
-    Format32_As_8_8 = 62,
-    Format32_As_32_32_32_32 = 63,
+    BB_FMT_DATA_FORMATS(BB_X_VALUE)
 };
 
 enum class NumberFormat : u32 {
-    Unorm = 0,
-    Snorm = 1,
-    Uscaled = 2,
-    Sscaled = 3,
-    Uint = 4,
-    Sint = 5,
-    SnormNz = 6,
-    Float = 7,
-    Srgb = 9,
-    Ubnorm = 10,
-    UbnormNz = 11,
-    Ubint = 12,
-    Ubscaled = 13,
+    BB_FMT_NUMBER_FORMATS(BB_X_VALUE)
 };
 
 /// How a shader sees a format's values.
 enum class NumberClass : u8 {
-    Float = 0,
-    Sint = 1,
-    Uint = 2,
+    BB_FMT_NUMBER_CLASSES(BB_X_VALUE)
 };
 
 /// A destination component's source (DST_SEL).
 enum class CompSwizzle : u8 {
-    Zero = 0,
-    One = 1,
-    Red = 4,
-    Green = 5,
-    Blue = 6,
-    Alpha = 7,
+    BB_FMT_COMP_SWIZZLES(BB_X_VALUE)
 };
 
 /// What the shaders do to a value read or written in the Vulkan format chosen for a remapped one.
 enum class NumberConversion : u32 {
-    None = 0,
-    UintToUscaled = 1,
-    SintToSscaled = 2,
-    UnormToUbnorm = 3,
-    Sint8ToSnormNz = 4,
-    Sint16ToSnormNz = 5,
-    Uint32ToUnorm = 6,
-    SrgbToNorm = 7,
+    BB_FMT_NUMBER_CONVERSIONS(BB_X_VALUE)
 };
 
 /// The four destination selects of a resource.
 union CompMapping {
     struct {
-        CompSwizzle r;
-        CompSwizzle g;
-        CompSwizzle b;
-        CompSwizzle a;
+        BB_FMT_MAPPING_FIELDS(BB_X_ALIAS)
     };
     std::array<CompSwizzle, 4> array;
 
     bool operator==(const CompMapping& other) const {
-        return array == other.array;
+        return other.array == array;
     }
 
     /// The four values a read of `data` (r, g, b, a) gives.
     template <typename T>
-    [[nodiscard]] std::array<T, 4> Apply(const std::array<T, 4>& data) const {
+    [[nodiscard]] auto Apply(const std::array<T, 4>& data) const -> std::array<T, 4> {
         std::array<T, 4> out;
         for (u32 i = 0; i < 4; ++i) {
             const u32 sel = u32(array[i]);
@@ -174,18 +127,18 @@ union CompMapping {
 };
 
 inline constexpr CompMapping IdentityMapping = {
-    .r = CompSwizzle::Red,
-    .g = CompSwizzle::Green,
-    .b = CompSwizzle::Blue,
-    .a = CompSwizzle::Alpha,
+    .r{CompSwizzle::Red},
+    .g{CompSwizzle::Green},
+    .b{CompSwizzle::Blue},
+    .a{CompSwizzle::Alpha},
 };
 
 constexpr bool IsBlockCoded(DataFormat format) {
-    return format >= DataFormat::FormatBc1 && format <= DataFormat::FormatBc7;
+    return format <= DataFormat::FormatBc7 && format >= DataFormat::FormatBc1;
 }
 
 constexpr bool IsFmask(DataFormat format) {
-    return format >= DataFormat::FormatFmask8_S2_F1 && format <= DataFormat::FormatFmask64_S16_F8;
+    return format <= DataFormat::FormatFmask64_S16_F8 && format >= DataFormat::FormatFmask8_S2_F1;
 }
 
 constexpr bool Is32BitPerComponent(DataFormat format) {
@@ -196,12 +149,12 @@ constexpr bool Is32BitPerComponent(DataFormat format) {
 /// Packed formats stored with the components in the reverse order of a Vulkan format.
 constexpr DataFormat RemapDataFormat(DataFormat format) {
     switch (format) {
-    case DataFormat::Format11_11_10:
-        return DataFormat::Format10_11_11;
-    case DataFormat::Format10_10_10_2:
-        return DataFormat::Format2_10_10_10;
     case DataFormat::Format5_5_5_1:
         return DataFormat::Format1_5_5_5;
+    case DataFormat::Format10_10_10_2:
+        return DataFormat::Format2_10_10_10;
+    case DataFormat::Format11_11_10:
+        return DataFormat::Format10_11_11;
     default:
         return format;
     }
@@ -210,26 +163,26 @@ constexpr DataFormat RemapDataFormat(DataFormat format) {
 /// The number format of the Vulkan format used (the difference made up by NumberConversion).
 constexpr NumberFormat RemapNumberFormat(NumberFormat format, DataFormat data_format) {
     switch (format) {
-    case NumberFormat::Unorm:
-        // 32-bit unorm has no Vulkan format: read as uint, scaled in the shader.
-        return Is32BitPerComponent(data_format) ? NumberFormat::Uint : format;
     case NumberFormat::Srgb:
         // BC4/BC5 hold non-color data and BC6 HDR floats: none has an sRGB Vulkan format.
         return data_format == DataFormat::FormatBc4 || data_format == DataFormat::FormatBc5 ||
                        data_format == DataFormat::FormatBc6
                    ? NumberFormat::Unorm
                    : format;
-    case NumberFormat::Uscaled:
-        return NumberFormat::Uint;
-    case NumberFormat::Sscaled:
-    case NumberFormat::SnormNz:
-        return NumberFormat::Sint;
-    case NumberFormat::Ubnorm:
-        return NumberFormat::Unorm;
     case NumberFormat::Float:
         // 8-bit float: games read the stencil of a depth-stencil image this way. As uint it
         // matches the stencil format and passes the bits through.
         return data_format == DataFormat::Format8 ? NumberFormat::Uint : format;
+    case NumberFormat::Ubnorm:
+        return NumberFormat::Unorm;
+    case NumberFormat::SnormNz:
+    case NumberFormat::Sscaled:
+        return NumberFormat::Sint;
+    case NumberFormat::Uscaled:
+        return NumberFormat::Uint;
+    case NumberFormat::Unorm:
+        // 32-bit unorm has no Vulkan format: read as uint, scaled in the shader.
+        return Is32BitPerComponent(data_format) ? NumberFormat::Uint : format;
     default:
         return format;
     }
@@ -267,29 +220,33 @@ constexpr CompMapping RemapSwizzle(DataFormat format, CompMapping swizzle) {
 }
 
 constexpr NumberConversion MapNumberConversion(NumberFormat num_fmt, DataFormat data_fmt) {
+    // These three map to one conversion whatever the data format is.
+    if (num_fmt == NumberFormat::Uscaled) {
+        return NumberConversion::UintToUscaled;
+    }
+    if (num_fmt == NumberFormat::Sscaled) {
+        return NumberConversion::SintToSscaled;
+    }
+    if (num_fmt == NumberFormat::Ubnorm) {
+        return NumberConversion::UnormToUbnorm;
+    }
     switch (num_fmt) {
-    case NumberFormat::Unorm:
-        return Is32BitPerComponent(data_fmt) ? NumberConversion::Uint32ToUnorm
-                                             : NumberConversion::None;
     case NumberFormat::Srgb:
         return data_fmt == DataFormat::FormatBc6 ? NumberConversion::SrgbToNorm
                                                  : NumberConversion::None;
-    case NumberFormat::Uscaled:
-        return NumberConversion::UintToUscaled;
-    case NumberFormat::Sscaled:
-        return NumberConversion::SintToSscaled;
-    case NumberFormat::Ubnorm:
-        return NumberConversion::UnormToUbnorm;
+    case NumberFormat::Unorm:
+        return Is32BitPerComponent(data_fmt) ? NumberConversion::Uint32ToUnorm
+                                             : NumberConversion::None;
     case NumberFormat::SnormNz:
         switch (data_fmt) {
-        case DataFormat::Format8:
-        case DataFormat::Format8_8:
-        case DataFormat::Format8_8_8_8:
-            return NumberConversion::Sint8ToSnormNz;
-        case DataFormat::Format16:
-        case DataFormat::Format16_16:
         case DataFormat::Format16_16_16_16:
+        case DataFormat::Format16_16:
+        case DataFormat::Format16:
             return NumberConversion::Sint16ToSnormNz;
+        case DataFormat::Format8_8_8_8:
+        case DataFormat::Format8_8:
+        case DataFormat::Format8:
+            return NumberConversion::Sint8ToSnormNz;
         default:
             // No real descriptor has it; a half-written one read ahead by a draw-preparation
             // worker can (#166). Nothing to convert: a specialization keyed by it never matches.
@@ -307,22 +264,22 @@ constexpr NumberClass GetNumberClass(NumberFormat nfmt) {
 }
 
 constexpr bool IsRgb(CompSwizzle swizzle) {
-    return swizzle == CompSwizzle::Red || swizzle == CompSwizzle::Green ||
-           swizzle == CompSwizzle::Blue;
+    return swizzle == CompSwizzle::Green || swizzle == CompSwizzle::Blue ||
+           swizzle == CompSwizzle::Red;
 }
 
 constexpr bool IsInteger(NumberFormat nfmt) {
-    return nfmt == NumberFormat::Sint || nfmt == NumberFormat::Uint;
+    return nfmt == NumberFormat::Uint || nfmt == NumberFormat::Sint;
 }
 
-std::string_view NameOf(DataFormat fmt);
 std::string_view NameOf(NumberFormat fmt);
+std::string_view NameOf(DataFormat fmt);
 
-/// Components, bits per block (a texel, or a 4x4 block of compressed formats) and bits per
-/// texel. Reserved formats: no components, ~0 bits.
+/// Bits per element, components and bits per block (a texel, or a 4x4 block of compressed
+/// formats). Reserved formats: no components, ~0 bits.
+u32 NumBitsPerElement(DataFormat format);
 u32 NumComponents(DataFormat format);
 u32 NumBitsPerBlock(DataFormat format);
-u32 NumBitsPerElement(DataFormat format);
 
 } // namespace Gcn
 
