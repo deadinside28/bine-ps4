@@ -25,51 +25,51 @@ namespace Vulkan {
 
 constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_3;
 
-vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
-                                  bool enable_crash_diagnostic);
-vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& window);
+vk::UniqueInstance CreateInstance(Frontend::WindowSystemType bine_windowType, bool bine_enableValidation,
+                                  bool bine_enableCrashDiagnostic);
+vk::SurfaceKHR CreateSurface(vk::Instance bine_instance, const Frontend::WindowSDL& bine_window);
 /// Validation and driver messages into the log.
-vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance);
+vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance bine_instance);
 
 template <typename T>
 concept VulkanHandleType = vk::isVulkanHandleType<T>::value;
 
 /// Names the object for debuggers and validation messages (when debug utils are there).
 template <VulkanHandleType Handle>
-void SetObjectName(vk::Device device, const Handle& handle, std::string_view name) {
-    const std::string terminated{name};
-    const vk::Result result = device.setDebugUtilsObjectNameEXT({
+void SetObjectName(vk::Device bine_device, const Handle& bine_handle, std::string_view bine_name) {
+    const std::string bine_terminated{bine_name};
+    const vk::Result bine_result = bine_device.setDebugUtilsObjectNameEXT({
         .objectType = Handle::objectType,
-        .objectHandle = reinterpret_cast<u64>(static_cast<typename Handle::NativeType>(handle)),
-        .pObjectName = terminated.c_str(),
+        .objectHandle = reinterpret_cast<u64>(static_cast<typename Handle::NativeType>(bine_handle)),
+        .pObjectName = bine_terminated.c_str(),
     });
-    if (result != vk::Result::eSuccess) {
-        LOG_DEBUG(Render_Vulkan, "Could not set object debug name: {}", vk::to_string(result));
+    if (bine_result != vk::Result::eSuccess) {
+        LOG_DEBUG(Render_Vulkan, "Could not set object debug name: {}", vk::to_string(bine_result));
     }
 }
 template <VulkanHandleType Handle, typename... Args>
-void SetObjectName(vk::Device device, const Handle& handle, const char* format,
-                   const Args&... args) {
-    SetObjectName(device, handle, std::string_view{fmt::vformat(format, fmt::make_format_args(args...))});
+void SetObjectName(vk::Device bine_device, const Handle& bine_handle, const char* bine_format,
+                   const Args&... bine_args) {
+    SetObjectName(bine_device, bine_handle, std::string_view{fmt::vformat(bine_format, fmt::make_format_args(bine_args...))});
 }
 
 /// Stops the port on a failed call (a lost device with a report of the GPU's last steps).
 template <StringLiteral what = "">
-void Check(vk::Result result) {
-    if (result == vk::Result::eErrorDeviceLost) {
+void Check(vk::Result bine_result) {
+    if (bine_result == vk::Result::eErrorDeviceLost) {
         Breadcrumbs::ReportDeviceLost("a Vulkan call");
     }
     if constexpr (what.len <= 1) {
-        ASSERT_MSG(result == vk::Result::eSuccess, "vk::Result={}", vk::to_string(result));
+        ASSERT_MSG(bine_result == vk::Result::eSuccess, "vk::Result={}", vk::to_string(bine_result));
     } else {
-        ASSERT_MSG(result == vk::Result::eSuccess, "Failed to {}: vk::Result={}", what.value,
-                   vk::to_string(result));
+        ASSERT_MSG(bine_result == vk::Result::eSuccess, "Failed to {}: vk::Result={}", what.value,
+                   vk::to_string(bine_result));
     }
 }
 template <StringLiteral what = "", typename T>
-T Check(vk::ResultValue<T> result) {
-    Check<what>(result.result);
-    return std::move(result.value);
+T Check(vk::ResultValue<T> bine_result) {
+    Check<what>(bine_result.result);
+    return std::move(bine_result.value);
 }
 
 } // namespace Vulkan

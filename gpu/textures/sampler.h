@@ -17,8 +17,8 @@ class Sampler {
 public:
     /// `is_depth`: for depth comparisons (a compare sampler read without one is undefined in
     /// Vulkan); `extra_lod_bias`: added to the S#'s (reduced-size scene rendering).
-    Sampler(const Vulkan::Instance& instance, const Gcn::Sampler& sampler,
-            Gcn::BorderColorBuffer border_color_base, bool is_depth, float extra_lod_bias = 0.0f);
+    Sampler(const Vulkan::Instance& bine_instance, const Gcn::Sampler& bine_sampler,
+            Gcn::BorderColorBuffer bine_borderColorBase, bool bine_isDepth, float bine_extraLodBias = 0.0f);
     ~Sampler();
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;

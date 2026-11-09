@@ -64,13 +64,13 @@ class TextureCache;
 template <class IV = Interval>
 class TrackedIntervalList : public IntervalList<IV> {
 public:
-    void Add(IV value) {
+    void Add(IV bine_value) {
         ++generation;
-        IntervalList<IV>::Add(value);
+        IntervalList<IV>::Add(bine_value);
     }
-    void Subtract(u64 start, u64 end) {
+    void Subtract(u64 bine_start, u64 bine_end) {
         ++generation;
-        IntervalList<IV>::Subtract(start, end);
+        IntervalList<IV>::Subtract(bine_start, bine_end);
     }
     void Clear() {
         ++generation;
@@ -79,21 +79,21 @@ public:
     static inline u64 generation = 1;
 };
 
-class BufferCache {
+class BufferCache final {
+    static constexpr u64 MIN_BLOCK_SIZE = u64{16} << 10;
     static constexpr u64 ADDRESS_SPACE_BITS = 40;
     static constexpr u64 ARENA_PAGE_BITS = 32;
-    static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
     static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
-    static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
+    static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
 
 public:
     /// Read-only bindings up to this size are copied into a stream buffer (bbport: public for
     /// the draw pipeline's constant ring).
     static constexpr u64 STREAM_THRESHOLD = 16_KB;
 
-    explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                         Vulkan::Runtime& runtime, BbCp::CommandProcessor* liverpool,
-                         TextureCache& texture_cache, BbMem::PageWatch& tracker);
+    explicit BufferCache(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
+                         Vulkan::Runtime& bine_runtime, BbCp::CommandProcessor* bine_liverpool,
+                         TextureCache& bine_textureCache, BbMem::PageWatch& bine_tracker);
     ~BufferCache();
 
     /// Returns a pointer to GDS device local buffer.
@@ -101,49 +101,41 @@ public:
         return &gds_buffer;
     }
 
+    /// Retrieves the stream buffer.
+    StreamBuffer& GetStreamBuffer() noexcept { return stream_buffer; }
+
+    /// Retrieves the fault buffer.
+    [[nodiscard]] Buffer* GetFaultBuffer() noexcept { return fault_manager->GetFaultBuffer(); }
+
     /// Retrieves the device local DBA page table buffer.
     /// The mirrors' share of the driver's VRAM budget the texture collector's mark does not take
     /// (the collector lowers its marks while they hold less).
-    static u64 LayerMirrorFloor(u64 budget);
+    static u64 LayerMirrorFloor(u64 bine_budget);
     /// At most this much of the floor is kept free for the mirrors (LayerMirrorFloor).
-    static u64 LayerMirrorHeadroom(u64 budget);
-    [[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept {
-        return bda_pagetable_buffer.get();
-    }
-
-    /// Retrieves the fault buffer.
-    [[nodiscard]] Buffer* GetFaultBuffer() noexcept {
-        return fault_manager->GetFaultBuffer();
-    }
-
-    /// Retrieves the stream buffer.
-    StreamBuffer& GetStreamBuffer() noexcept {
-        return stream_buffer;
-    }
+    static u64 LayerMirrorHeadroom(u64 bine_budget);
+    [[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return bda_pagetable_buffer.get(); }
 
     /// Returns minimum granularity of a sparse memory bind.
-    u32 GetSparsePageShift() const noexcept {
-        return block_shift;
-    }
+    u32 GetSparsePageShift() const noexcept { return block_shift; }
 
     /// Invalidates any buffer in the logical page range.
-    void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false);
+    void InvalidateMemory(VAddr bine_deviceAddr, u64 bine_size, bool bine_assumeLocks = false);
 
     /// bbport: a guest write fault at `device_addr` was handled; unprotect its neighbourhood.
-    void ExtendWriteFault(VAddr device_addr, u64 guest_rip = 0);
+    void ExtendWriteFault(VAddr bine_deviceAddr, u64 bine_guestRip = 0);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
-    void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
+    void ReadMemory(VAddr bine_deviceAddr, u64 bine_size, bool bine_isWrite = false, bool bine_assumeLocks = false);
 
     /// BB_LAYER_PROBE (diagnostics): a CPU access to a probed page, counted; the trap goes.
-    bool LayerProbeHit(VAddr address, u64 rip, bool write, bool gpu_thread);
+    bool LayerProbeHit(VAddr bine_address, u64 bine_rip, bool bine_write, bool bine_gpuThread);
     /// Who hit a read trap: a guest (or runtime) thread, the GPU command thread (stage A, the
     /// draw pipe drained) or the draw recording thread (stage B: it may not record or flush).
     enum class TrapCaller { Guest, CommandThread, RecordingThread };
     /// bbport BB_LAYER_READ_TRAPS: a CPU access hit a page whose newest data the GPU wrote into a
     /// VRAM copy only: the block's GPU data is copied back into the game's memory first (a guest's
     /// access on the GPU command thread). False: not such a page.
-    bool LayerReadTrapHit(VAddr address, TrapCaller caller);
+    bool LayerReadTrapHit(VAddr bine_address, TrapCaller bine_caller);
 
     /// bbport: a new draw or dispatch is being recorded: the per-binding housekeeping of
     /// EnsureResident (unmaps, demotions, assets, late writes) runs once for it, not per binding.
@@ -171,17 +163,17 @@ public:
     std::array<PagedRanges, 2> paged_ranges{};
 
     /// Finds a buffer for the specified region.
-    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
-                                                             bool is_written,
-                                                             bool is_texel_buffer = false) {
-        const auto result = ObtainBufferImpl(device_addr, size, is_written, is_texel_buffer);
-        NoteBoundBufferRead(result.first, device_addr, size);
-        return result;
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr bine_deviceAddr, u32 bine_size,
+                                                             bool bine_isWritten,
+                                                             bool bine_isTexelBuffer = false) {
+        const auto bine_result = ObtainBufferImpl(bine_deviceAddr, bine_size, bine_isWritten, bine_isTexelBuffer);
+        NoteBoundBufferRead(bine_result.first, bine_deviceAddr, bine_size);
+        return bine_result;
     }
     /// Replays ObtainBuffer's in-place read note when a caller reuses a memoized buffer binding.
-    void NoteBoundBufferRead(const Buffer* buffer, VAddr device_addr, u32 size) const {
-        if (in_place_read_hook && buffer != &stream_buffer) {
-            in_place_read_hook(in_place_read_context, device_addr, size);
+    void NoteBoundBufferRead(const Buffer* bine_buffer, VAddr bine_deviceAddr, u32 bine_size) const {
+        if (in_place_read_hook && bine_buffer != &stream_buffer) {
+            in_place_read_hook(in_place_read_context, bine_deviceAddr, bine_size);
         }
     }
     /// Runs per-packet residency housekeeping and layer trap handling before checking an external
@@ -197,38 +189,38 @@ public:
     /// Whether an ObtainBuffer answer for a clean read (!is_written && !is_texel_buffer) may be
     /// memoized across draws while tick, coarse_second, BindingGeneration(), !IsRegionGpuModified
     /// and ChunkEpoch::StampHolds hold.
-    [[nodiscard]] bool IsReadBindingReusable(const Buffer* buffer, VAddr address, u64 size) const;
+    [[nodiscard]] bool IsReadBindingReusable(const Buffer* bine_buffer, VAddr bine_address, u64 bine_size) const;
     /// Called for every binding the GPU will read where it is (not a stream copy): the rasterizer
     /// notes them so that a constant RAM dump over them waits for the GPU, and only those.
     void (*in_place_read_hook)(void*, VAddr, u64) = nullptr;
     void* in_place_read_context = nullptr;
-    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferImpl(VAddr device_addr, u32 size,
-                                                                 bool is_written,
-                                                                 bool is_texel_buffer);
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferImpl(VAddr bine_deviceAddr, u32 bine_size,
+                                                                 bool bine_isWritten,
+                                                                 bool bine_isTexelBuffer);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
-    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr bine_deviceAddr, u32 bine_size);
 
     /// bbport: where a command processor write (WRITE_DATA) the GPU performs in
     /// stream order lands: the arena over the game's memory, if the range is bound there in place.
     /// Not counted as a GPU write of the block (those move blocks to VRAM): it is CPU data, as a PC
     /// game's constant updates. The range counts as GPU-modified until the GPU has done it, so no
     /// copy of it is taken before (IsRegionGpuModified).
-    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> CommandWriteTarget(VAddr device_addr,
-                                                                                u32 size);
+    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> CommandWriteTarget(VAddr bine_deviceAddr,
+                                                                                u32 bine_size);
     /// bbport BB_LAYER_MEMORY: the mirror holding all of a command write's range, written along
     /// with the game's memory (the range keeps its VRAM copy); empty: none, it goes in place.
-    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> CommandWriteMirror(VAddr device_addr,
-                                                                                u32 size);
+    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> CommandWriteMirror(VAddr bine_deviceAddr,
+                                                                                u32 bine_size);
 
     /// Return true when a region is modified from the CPU
-    [[nodiscard]] bool IsRegionCpuModified(VAddr addr, size_t size);
+    [[nodiscard]] bool IsRegionCpuModified(VAddr bine_addr, size_t bine_size);
 
     /// Return true when a region is modified from the GPU
-    [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+    [[nodiscard]] bool IsRegionGpuModified(VAddr bine_addr, size_t bine_size);
     /// Diagnostics (BB_TRACE_CB): which check of IsRegionGpuModified holds: 1 the page tracker,
     /// 2 bytes the GPU wrote into a VRAM copy, 3 a GPU write not done yet, 0 none.
-    [[nodiscard]] u32 GpuModifiedWhy(VAddr addr, size_t size);
+    [[nodiscard]] u32 GpuModifiedWhy(VAddr bine_addr, size_t bine_size);
 
     /// Processes the fault buffer.
     void ProcessFaultBuffer();
@@ -237,32 +229,32 @@ public:
     void SynchronizeDmaBuffers();
 
     /// bbport (BB_GPU_WRITE_TWINS): forgets the twins of unmapped guest memory.
-    void DropTwins(VAddr addr, u64 size);
+    void DropTwins(VAddr bine_addr, u64 bine_size);
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
-    void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
+    void SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info);
     /// bbport (GPU watchdog): prints how far the GPU got with the arena binds (vkQueueBindSparse).
     void ReportArenaBinds();
 
     /// bbport: the game unmapped [addr, addr + size) (a guest thread): arena
     /// blocks bound to its memory there are unbound before the next binding (GPU side).
-    void UnmapInPlace(VAddr addr, u64 size);
+    void UnmapInPlace(VAddr bine_addr, u64 bine_size);
     /// A game allocation [addr, addr + size) the game's profile knows (a heap block): VRAM copies
     /// of data in it stay within it (one mirror per such domain, no merge across its edges).
-    void LayerDomainAdd(VAddr addr, u64 size);
+    void LayerDomainAdd(VAddr bine_addr, u64 bine_size);
     /// The game freed it: its domain goes, and its whole blocks' VRAM copies with it (queued as an
     /// unmap; the blocks it shares with neighbours stay).
-    void LayerDomainDead(VAddr addr, u64 size);
+    void LayerDomainDead(VAddr bine_addr, u64 bine_size);
     /// bbport: drops the images of ranges LayerDomainDead queued. Not under the texture cache's
     /// mutex (Rasterizer::OnSubmit; Maintain runs inside texture lookups).
     /// `started_stamp`: the highest submission stage A had started when this was queued; a range
     /// freed before it (an image there may be the new allocation's already) counts as late.
-    void ProcessDeadImages(u64 started_stamp);
+    void ProcessDeadImages(u64 bine_startedStamp);
     [[nodiscard]] bool DeadImagesPending() const noexcept {
         return dead_images_pending.load(std::memory_order_acquire);
     }
     /// Whether the range is bound to the game's own memory (no uploads, tracking or readbacks).
-    [[nodiscard]] bool IsInPlace(VAddr addr, u64 size) const;
+    [[nodiscard]] bool IsInPlace(VAddr bine_addr, u64 bine_size) const;
     /// Changes whenever the residency or layer mapping behind a bound range changes. A memo of
     /// what ObtainBuffer returned for a read-only range stays valid while this and
     /// BbMem::cpu_change_epoch hold (the same pair the layer's binding memo uses).
@@ -272,19 +264,19 @@ public:
     /// bbport: [addr, addr + size) gets data through a path
     /// the GPU side hears of (file reads, the game's resource loaders, DMA): its blocks may then
     /// keep a VRAM copy (any thread).
-    void NoteAssetWrite(VAddr addr, u64 size);
+    void NoteAssetWrite(VAddr bine_addr, u64 bine_size);
     /// bbport: the game's GPU memory allocator handed out [addr, addr + size) again (any thread): its
     /// blocks lose the asset mark and are bound in place, since what writes them next may be code
     /// the GPU side does not hear of.
-    void NoteFreshRange(VAddr addr, u64 size);
+    void NoteFreshRange(VAddr bine_addr, u64 bine_size);
     /// bbport, without write tracking: the command processor wrote `data` at addr in decode order.
     /// Where the GPU's data there lives in VRAM (GPU-modified, not in place) the same bytes are
     /// written into it in stream order and true is returned; else the caller invalidates.
-    bool UpdateGpuWritten(VAddr addr, std::span<const u8> data);
+    bool UpdateGpuWritten(VAddr bine_addr, std::span<const u8> bine_data);
     /// bbport: copies of [addr, addr + size) in VRAM (ShadowCopy) are stale from here on in stream
     /// order: the GPU or the command processor wrote there (GPU side thread).
-    void DropShadows(VAddr addr, u64 size,
-                     std::source_location caller = std::source_location::current());
+    void DropShadows(VAddr bine_addr, u64 bine_size,
+                     std::source_location bine_caller = std::source_location::current());
     /// bbport BB_LAYER_MEMORY (GPU side thread, right after a dispatch, outside any render pass):
     /// the small ranges it wrote in the game's memory are copied by the GPU into VRAM, and later
     /// small read-only bindings of them in this submission read that copy instead of the game's
@@ -292,29 +284,29 @@ public:
     /// read them across the bus, the GPU busy at low power). One copy after the writer, no render
     /// pass cut. Off by default (no gain measured on AMD); BB_WRITE_SHADOWS=1 or experiment bit
     /// 512: on.
-    void ShadowGpuWrites(std::span<const std::pair<unsigned long long, unsigned long long>> ranges);
+    void ShadowGpuWrites(std::span<const std::pair<unsigned long long, unsigned long long>> bine_ranges);
     /// A GPU write of unknown range (a paged binding): every ShadowGpuWrites copy may be stale.
     void DropWriteShadows();
     /// bbport, without write tracking (any thread): the command processor wrote these bytes into the
     /// game's memory outside the command stream (labels, timestamps, occlusion results; through
     /// the backing mapping, which nothing sees). Where VRAM holds a copy of them it gets them too, at
     /// the next binding.
-    void NoteLateCommandWrite(VAddr addr, const void* data, u64 size);
+    void NoteLateCommandWrite(VAddr bine_addr, const void* bine_data, u64 bine_size);
     /// bbport, without write tracking (any thread): the CPU wrote [addr, addr + size) next to data
     /// the GPU keeps in VRAM. Exactly those bytes are copied into VRAM from the game's memory at the
     /// next binding: no readback of the GPU's data, nothing uploaded over it.
-    void NotePreciseUpload(VAddr addr, u64 size);
+    void NotePreciseUpload(VAddr bine_addr, u64 bine_size);
     /// bbport: the CPU wrote [addr, addr + size) where the GPU side asked to hear of it (no write
     /// tracking): counted per block like a write fault, for moving per-frame data in place.
-    void NoteCpuWriteRange(VAddr addr, u64 size);
+    void NoteCpuWriteRange(VAddr bine_addr, u64 bine_size);
     /// BB_CHUNK_TEXTURES: texture data read by the GPU straight from the guest memory chunk it is
     /// in (no CPU copy, no VRAM buffer copy), when the range is contiguous there. Also the target
     /// of labels the GPU writes (Rasterizer::WriteLabelOnGpu). GPU side threads.
-    std::optional<std::pair<const Buffer*, u64>> GuestChunkSource(VAddr address, u64 size);
+    std::optional<std::pair<const Buffer*, u64>> GuestChunkSource(VAddr bine_address, u64 bine_size);
     /// bbport BB_GNM_DIRECT_CONSTS: the buffer the game's memory is bound through for a layer
     /// guest source (the chunk's wrapper), without an ObtainBuffer lookup; null for a source
     /// that is not a guest chunk.
-    const Buffer* GuestSourceBuffer(const BbLayer::MemorySource* source);
+    const Buffer* GuestSourceBuffer(const BbLayer::MemorySource* bine_source);
     /// bbport BB_GNM_DIRECT_CONSTS: the parts of BindingGeneration a cached 64-KiB chunk answer
     /// must be invalidated by: a queued unmap, a changed layer mapping, a new/removed source.
     [[nodiscard]] u64 UnmapsQueued() const noexcept {
@@ -327,73 +319,76 @@ public:
     static bool LayerActive();
     /// bbport BB_LAYER_MEMORY: [addr, addr + size) touches a block with a VRAM copy (it may hold the
     /// GPU's newest data): bound through the module, never copied from the game's memory.
-    [[nodiscard]] static bool LayerMirrored(VAddr addr, u64 size);
+    [[nodiscard]] static bool LayerMirrored(VAddr bine_addr, u64 bine_size);
     /// Paged bindings in use (BB_LAYER_PAGED=0: off); GPU-written data in VRAM (BB_LAYER_GPU_WRITES).
     static bool LayerPagedActive();
     /// BB_LAYER_GPU_WRITES: where GPU writes may land in VRAM copies: 0 nowhere (in place), 1 (the
     /// default) in blocks the CPU has not written since they were handed out (layer_cpu_blocks:
     /// render targets and other GPU-only data), 2 anywhere.
     static int LayerGpuWritesMode();
-    bool LayerGpuWriteToVram(VAddr address, u64 size);
-    bool LayerInImage(VAddr address, u64 size);
+    bool LayerGpuWriteToVram(VAddr bine_address, u64 bine_size);
+    bool LayerInImage(VAddr bine_address, u64 bine_size);
     /// A paged binding (Shader::IsPagedBuffer): the record its shader reads ({address, size,
     /// trash address}, see EmitContext::PagedPointer), with page table entries for the range.
-    std::pair<const Buffer*, u64> LayerPagedRecord(VAddr address, u64 size, bool is_written);
+    std::pair<const Buffer*, u64> LayerPagedRecord(VAddr bine_address, u64 bine_size, bool bine_isWritten);
     /// The CPU wrote [address, address + size): VRAM copies there are refreshed before paged
     /// bindings read them.
-    void LayerNoteCpuWrite(VAddr address, u64 size);
+    void LayerNoteCpuWrite(VAddr bine_address, u64 bine_size);
     /// bbport BB_LAYER_MEMORY: [address, address + size) in place as a range of its chunk's buffer,
     /// when the layer's memory module finds it whole in one chunk.
     /// clamp_huge: a binding of 64 MiB or more that runs on past its chunk is cut at the end of
     /// the part in place (the descriptor range is clamped to the buffer).
-    std::optional<std::pair<const Buffer*, u64>> LayerInPlace(VAddr address, u64 size,
-                                                              bool clamp_huge = false);
-    std::optional<std::pair<const Buffer*, u64>> LayerInPlaceUncached(VAddr address, u64 size,
-                                                                      bool clamp_huge);
+    std::optional<std::pair<const Buffer*, u64>> LayerInPlace(VAddr bine_address, u64 bine_size,
+                                                              bool bine_clampHuge = false);
+    std::optional<std::pair<const Buffer*, u64>> LayerInPlaceUncached(VAddr bine_address, u64 bine_size,
+                                                                      bool bine_clampHuge);
     /// BB_TRACE_SHADER: what a binding got: the game's memory (a chunk buffer), a copy in the
     /// stream buffer, or another buffer (VRAM mirrors, the arena).
-    [[nodiscard]] const char* BoundPlace(const Buffer* buffer) const {
-        if (buffer == &stream_buffer) {
+    [[nodiscard]] const char* BoundPlace(const Buffer* bine_buffer) const {
+        if (bine_buffer == &stream_buffer) {
             return "stream copy";
         }
-        for (const auto& chunk : chunk_buffers) {
-            if (chunk.get() == buffer) {
+        for (const auto& bine_chunk : chunk_buffers) {
+            if (bine_chunk.get() == bine_buffer) {
                 return "game memory";
             }
         }
         return "other (VRAM)";
     }
     /// Whether any part of the range is.
-    [[nodiscard]] bool IsAnyInPlace(VAddr addr, u64 size) const {
-        if (LayerActive() && size != 0) {
-            return !IsInVramLayer(addr, size); // bbport BB_LAYER_MEMORY: not all in one mirror
+    [[nodiscard]] bool IsAnyInPlace(VAddr bine_addr, u64 bine_size) const {
+        if (LayerActive() && bine_size != 0) {
+            return !IsInVramLayer(bine_addr, bine_size); // bbport BB_LAYER_MEMORY: not all in one mirror
         }
-        return size != 0 &&
-               in_place_blocks.Overlaps(addr >> block_shift, ((addr + size - 1) >> block_shift) + 1);
+        return bine_size != 0 &&
+               in_place_blocks.Overlaps(bine_addr >> block_shift, ((bine_addr + bine_size - 1) >> block_shift) + 1);
     }
     /// bbport BB_LAYER_MEMORY: [addr, addr + size) whole in one VRAM mirror.
-    [[nodiscard]] bool IsInVramLayer(VAddr addr, u64 size) const;
+    [[nodiscard]] bool IsInVramLayer(VAddr bine_addr, u64 bine_size) const;
 
 private:
-    struct ArenaBinds {
+    struct ArenaBinds final {
         const Buffer* arena;
         boost::container::small_vector<vk::SparseMemoryBind, 32> binds;
+
+        explicit ArenaBinds(const Buffer* bine_arena) : arena{bine_arena} {}
     };
 
-    ArenaBinds* BindsForArena(const Buffer* arena) {
-        auto it = std::ranges::find(pending_binds, arena, &ArenaBinds::arena);
-        if (it != pending_binds.end()) {
-            return std::addressof(*it);
+    ArenaBinds* BindsForArena(const Buffer* bine_arena) {
+        auto bine_it = std::ranges::find(pending_binds, bine_arena,
+                                         [](const ArenaBinds& bine_binds) { return bine_binds.arena; });
+        if (bine_it != pending_binds.end()) {
+            return std::addressof(*bine_it);
         }
-        return &pending_binds.emplace_back(arena);
+        return &pending_binds.emplace_back(bine_arena);
     }
 
-    const Buffer* GetArena(u64 first_block, u64 last_block);
+    const Buffer* GetArena(u64 bine_firstBlock, u64 bine_lastBlock);
 
     /// `in_place`: bind what can be in place even when Garlic (texture data, read once into an
     /// image: a VRAM copy of it would only cost an upload).
-    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
-                        bool in_place = false);
+    void EnsureResident(const Buffer* bine_arena, u64 bine_firstBlock, u64 bine_lastBlock,
+                        bool bine_inPlace = false);
     /// Binds the blocks of [start, end) that are direct memory in a guest memory
     /// chunk to that memory; the others are added to `rest` (VRAM, as before).
     struct ResidentBind {
@@ -401,8 +396,8 @@ private:
         vk::DeviceMemory memory;
         u64 offset;
     };
-    void BindInPlace(u64 start, u64 end, std::vector<ResidentBind>& out, IntervalList<>& rest,
-                     bool any_type = false);
+    void BindInPlace(u64 bine_start, u64 bine_end, std::vector<ResidentBind>& bine_out, IntervalList<>& bine_rest,
+                     bool bine_anyType = false);
     /// bbport: the housekeeping EnsureResident did before every binding (Process*), once a packet.
     void Maintain();
     u64 packet_epoch = 1, maintained_epoch = 0;
@@ -420,7 +415,7 @@ private:
     /// bbport: a write fault (guest thread). Blocks the CPU keeps writing (faults in
     /// 3 frames of 60) move from VRAM to the game's memory in place: dynamic data, like an upload
     /// heap; static data stays in VRAM, like a default heap.
-    void NoteCpuWrite(VAddr address, u64 guest_rip);
+    void NoteCpuWrite(VAddr bine_address, u64 bine_guestRip);
     /// GPU side: moves the requested blocks once the submission that may still upload into their
     /// VRAM copy was submitted; the rebind waits for it on the GPU (bind_wait_tick).
     void ProcessDemotions();
@@ -429,13 +424,13 @@ private:
     void ProcessLateWrites();
     /// BB_FRAME_STATS: GPU-written bindings over 64 KiB, reported every 5 s (where they are bound,
     /// which images lie over them).
-    void NoteLargeGpuWrite(VAddr addr, u64 size);
+    void NoteLargeGpuWrite(VAddr bine_addr, u64 bine_size);
     /// bbport on a discrete GPU: BB_SHADOWS=1 (off by default: 85 copies, 20 MB a
     /// frame in Yahar'gul cost more than reading in place, 48 -> 44 FPS): a read-only binding of data the
     /// CPU writes in place is copied once per submission by the GPU into VRAM and bound there, as a
     /// PC game copies an upload heap into a default heap: one sequential copy over PCIe instead of
     /// every shader reading it across the bus.
-    std::optional<std::pair<const Buffer*, u64>> ShadowCopy(VAddr addr, u64 size);
+    std::optional<std::pair<const Buffer*, u64>> ShadowCopy(VAddr bine_addr, u64 bine_size);
     struct Shadow {
         VAddr addr;
         u64 size, offset;
@@ -445,13 +440,13 @@ public:
     /// the depth, G-buffer and shadow passes over the bus each): copied by the CPU into the stream
     /// buffer once per guest submission and bound there (no copy command: no pass break).
     /// BB_HOT_VERTEX_COPY=1 or experiment bit 1024.
-    std::optional<std::pair<const Buffer*, u64>> HotVertexCopy(VAddr addr, u64 size);
+    std::optional<std::pair<const Buffer*, u64>> HotVertexCopy(VAddr bine_addr, u64 bine_size);
     static bool HotVertexCopyOn();
     /// BB_VERTEX_READ_COPY=1 (experiment bit 2048 inverts it): of such a range [addr, addr+size)
     /// only [lo, hi) is copied, the bytes the draw's vertex and instance range reads (~1/10 of
     /// the bound bytes); the result is where addr would be (the rest there is never read).
-    std::optional<std::pair<const Buffer*, u64>> HotVertexCopySpan(VAddr addr, u64 size, u64 lo,
-                                                                   u64 hi);
+    std::optional<std::pair<const Buffer*, u64>> HotVertexCopySpan(VAddr bine_addr, u64 bine_size, u64 bine_lo,
+                                                                   u64 bine_hi);
     static bool VertexReadCopyOn();
     void ClearHotCopies() {
         hot_copies.clear();
@@ -466,7 +461,7 @@ private:
     std::vector<Shadow> shadows; ///< this submission's copies
     u64 shadow_tick = 0;
     /// ShadowGpuWrites: the VRAM copy (in shadow_buffer) holding [addr, addr + size).
-    std::optional<std::pair<const Buffer*, u64>> GpuWriteShadow(VAddr addr, u64 size);
+    std::optional<std::pair<const Buffer*, u64>> GpuWriteShadow(VAddr bine_addr, u64 bine_size);
     struct WriteShadow {
         u64 size, offset;
         u64 stamp; ///< write_shadow_reserved when made: valid until the ring comes round
@@ -475,7 +470,7 @@ private:
     u64 write_shadow_reserved = 0;              ///< bytes ShadowGpuWrites took from the ring
     /// BB_TRACE_SIZE=bytes (diagnostics): bindings over GPU-written buffers of that size, counted by
     /// the path they take, reported every 5 s.
-    void TraceBinding(VAddr addr, u64 size, bool is_written, int kind);
+    void TraceBinding(VAddr bine_addr, u64 bine_size, bool bine_isWritten, int bine_kind);
     std::vector<std::pair<VAddr, u64>> traced_ranges;
     std::array<u64, 10> trace_counts{};
     u64 trace_texel = 0, trace_min = ~0ull, trace_max = 0;
@@ -490,52 +485,52 @@ private:
     std::unordered_map<u64, LargeWrite> large_writes;
     std::chrono::steady_clock::time_point large_writes_report{};
     /// Without write tracking: [addr, addr + size) is bound for GPU writes (GPU side thread).
-    void NoteGpuWrite(VAddr addr, u64 size);
+    void NoteGpuWrite(VAddr bine_addr, u64 bine_size);
     /// Whether a block may keep a VRAM copy without write tracking: Garlic data only loaders wrote.
-    bool VramEligible(u64 block);
+    bool VramEligible(u64 bine_block);
     /// Called as a submission goes out (its tick `submitted`): candidate blocks get VRAM for the next
     /// submission, bound once `submitted` is done on the GPU, filled from the game's memory there.
     /// Called as a submission goes out: blocks partly handed out again whose GPU data is in VRAM get
     /// that data copied back into the game's memory at its end, and are bound in place for the
     /// next submission (once `submitted` is done).
-    void QueueCopyBacks(u64 submitted);
-    void QueuePromotions(u64 submitted);
+    void QueueCopyBacks(u64 bine_submitted);
+    void QueuePromotions(u64 bine_submitted);
     void ReportInPlaceBlocks(); ///< bbport BB_RESIDENCY_REPORT (diagnostics)
     /// Arena residency memory from the 64 MiB blocks: the memory and the byte offset in it.
-    std::pair<vk::DeviceMemory, u64> AllocateResidency(u64 bytes);
+    std::pair<vk::DeviceMemory, u64> AllocateResidency(u64 bine_bytes);
     /// bbport: BbStats::residency_unused_bytes after the free list or the current block changed.
     void NoteResidencyUnused();
     /// bbport: idle VRAM blocks (see group_use).
-    void NoteUse(VAddr address, u64 size);
+    void NoteUse(VAddr bine_address, u64 bine_size);
     /// bbport BB_RESIDENCY_MIX=1 (diagnostics): bindings over blocks in VRAM and in place at once.
-    void NoteResidencyMix(u64 first_block, u64 last_block, u64 size, bool is_written);
+    void NoteResidencyMix(u64 bine_firstBlock, u64 bine_lastBlock, u64 bine_size, bool bine_isWritten);
     void ProcessIdleBlocks();
     /// A VRAM slot of a block that left it: reused by the next move to VRAM.
-    void ReleaseResidencySlot(vk::DeviceMemory memory, u64 offset);
+    void ReleaseResidencySlot(vk::DeviceMemory bine_memory, u64 bine_offset);
     /// Unbinds a VRAM block of memory the game unmapped (uploaded again if mapped and used).
-    void EvictVramBlock(u64 block);
+    void EvictVramBlock(u64 bine_block);
     /// bbport: chunks without blocks for 5 s, their rebinds long done: back to the driver.
-    void FreeEmptyChunks(u32 now);
+    void FreeEmptyChunks(u32 bine_now);
     [[nodiscard]] static u32 VramIdleSeconds();
-    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
+    void DownloadMemory(const Buffer* bine_arena, VAddr bine_deviceAddr, u64 bine_size);
 
-    bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
-                           bool is_texel_buffer);
+    bool SynchronizeMemory(const Buffer* bine_arena, VAddr bine_deviceAddr, u32 bine_size, bool bine_isWritten,
+                           bool bine_isTexelBuffer);
 
     /// bbport: batched small copies on the copy threads (BbCopy::QueueCopy).
-    static void RunGuestCopy(const BbCopy::Item& item);
-    void SmallGuestCopy(const BbCopy::Item& item);
+    static void RunGuestCopy(const BbCopy::Item& bine_item);
+    void SmallGuestCopy(const BbCopy::Item& bine_item);
 
-    const Buffer* UploadCopies(const Buffer* arena, std::span<vk::BufferCopy> copies,
-                               size_t total_size_bytes);
+    const Buffer* UploadCopies(const Buffer* bine_arena, std::span<vk::BufferCopy> bine_copies,
+                               size_t bine_totalSizeBytes);
 
     /// The image at device_addr, if any, tiled into `buffer` at `offset` (where the range is).
     /// `vram_copy`: where the shader may read the whole range instead, when the image was tiled
     /// in VRAM on its way to host memory (BB_TILE_BIND_VRAM; else left alone).
-    bool SynchronizeMemoryFromImage(const Buffer* buffer, u64 offset, VAddr device_addr, u32 size,
-                                    std::pair<const Buffer*, u64>* vram_copy = nullptr);
+    bool SynchronizeMemoryFromImage(const Buffer* bine_buffer, u64 bine_offset, VAddr bine_deviceAddr, u32 bine_size,
+                                    std::pair<const Buffer*, u64>* bine_vramCopy = nullptr);
     /// bbport BB_LAYER_MEMORY (statistics): a binding not whole in one chunk.
-    void NoteLayerMiss(VAddr address, u64 size, bool is_written);
+    void NoteLayerMiss(VAddr bine_address, u64 bine_size, bool bine_isWritten);
     /// bbport BB_LAYER_MEMORY (buffer_cache_layer.cpp): a binding through the layer's memory
     /// module: a mirror in VRAM, or in place (empty: neither; the arena takes it). may_promote
     /// false (image uploads): a mirror only where the range is in VRAM already, none made for it.
@@ -572,84 +567,84 @@ private:
         u64 digest = 0;
         bool chunks = false; ///< `digest` valid
     };
-    static BindMemoStamp BindMemoStampNow(VAddr address, u64 size);
+    static BindMemoStamp BindMemoStampNow(VAddr bine_address, u64 bine_size);
     /// Whether the key's epoch still holds (the global epoch, or the range's chunk digest). With
     /// BB_PASS_WORKERS a validated pass preflight stamp may answer it (PassMt::PreflightHolds).
-    bool BindMemoHolds(const BindMemoKey& key, VAddr address, u64 size) const;
+    bool BindMemoHolds(const BindMemoKey& bine_key, VAddr bine_address, u64 bine_size) const;
     /// BB_CHUNK_COHERENCE=shadow: one lookup's decision of both rules, counted.
-    static void ShadowBindMemo(const BindMemoSlotRef& memo, VAddr address, u64 size, bool global_hit,
-                               bool others_match);
-    static BindMemoSlotRef BindMemoSlot(VAddr address, u64 size);
+    static void ShadowBindMemo(const BindMemoSlotRef& bine_memo, VAddr bine_address, u64 bine_size, bool bine_globalHit,
+                               bool bine_othersMatch);
+    static BindMemoSlotRef BindMemoSlot(VAddr bine_address, u64 bine_size);
     static bool BindMemoOn();
-    void StoreBindMemo(VAddr address, u64 size, const BindMemoStamp& stamp, const Buffer* buffer,
-                       u64 offset, bool vram);
-    std::optional<std::pair<const Buffer*, u64>> LayerBind(VAddr address, u64 size, bool is_written,
-                                                           bool is_texel_buffer,
-                                                           bool may_promote = true);
+    void StoreBindMemo(VAddr bine_address, u64 bine_size, const BindMemoStamp& bine_stamp, const Buffer* bine_buffer,
+                       u64 bine_offset, bool bine_vram);
+    std::optional<std::pair<const Buffer*, u64>> LayerBind(VAddr bine_address, u64 bine_size, bool bine_isWritten,
+                                                           bool bine_isTexelBuffer,
+                                                           bool bine_mayPromote = true);
     /// Whether a block may get a VRAM copy (all of it loaded data, in a guest chunk).
-    bool LayerEligible(u64 block);
+    bool LayerEligible(u64 bine_block);
 public:
     /// BB_VERTEX_IN_PLACE=1 (diagnostics): vertex ranges bound in place, unique blocks per frame
     /// by why they have no VRAM copy, every 2 s.
-    void NoteVertexInPlace(VAddr address, u64 size);
+    void NoteVertexInPlace(VAddr bine_address, u64 bine_size);
     /// BB_COPY_WHERE=1 (diagnostics): where the copy shader's sources and destinations are.
-    void NoteCopyWhere(const std::vector<std::pair<unsigned long long, unsigned long long>>& src,
-                       const std::vector<std::pair<unsigned long long, unsigned long long>>& dst,
-                       u32 groups);
-    void NoteCopyGap(u64 gap);
+    void NoteCopyWhere(const std::vector<std::pair<unsigned long long, unsigned long long>>& bine_src,
+                       const std::vector<std::pair<unsigned long long, unsigned long long>>& bine_dst,
+                       u32 bine_groups);
+    void NoteCopyGap(u64 bine_gap);
 private:
     /// BB_LAYER_WATCH: whether a block with unannounced bytes may get a watched VRAM copy.
-    bool LayerWatchable(u64 block);
+    bool LayerWatchable(u64 bine_block);
     static bool LayerWatchEnabled();
     static bool LayerWatchHot();
     /// A watched block the CPU wrote: uploaded again before the next binding, trap set again.
-    void LayerRefreshWatched(u64 block);
+    void LayerRefreshWatched(u64 bine_block);
     /// Every block of [first_block, end_block) in VRAM already or eligible (LayerEligible).
-    bool LayerAllKnown(u64 first_block, u64 end_block);
+    bool LayerAllKnown(u64 bine_firstBlock, u64 bine_endBlock);
     /// Candidate blocks (sorted) copied to VRAM: mirrors created or merged.
-    void LayerPromote(const std::vector<u64>& blocks);
-    u64 LayerPromoteRun(u64 first_block, u64 end_block);
+    void LayerPromote(const std::vector<u64>& bine_blocks);
+    u64 LayerPromoteRun(u64 bine_firstBlock, u64 bine_endBlock);
     /// The end block of a mirror over [lo, hi) that grows: room above it to grow into.
-    u64 LayerGrowthEnd(u64 lo, u64 hi);
-    u64 LayerGrowthStart(u64 lo, u64 hi);
+    u64 LayerGrowthEnd(u64 bine_lo, u64 bine_hi);
+    u64 LayerGrowthStart(u64 bine_lo, u64 bine_hi);
     /// Blocks [first, end) back in place (copy_back: what the GPU wrote in VRAM first).
     /// reason (statistics): 0 written binding, 1 mixed binding, 2 command write, 3 demotion
     /// request, 4 copy back, 5 unmap, 6 idle.
-    void LayerDemote(u64 first_block, u64 end_block, bool copy_back, int reason);
+    void LayerDemote(u64 bine_firstBlock, u64 bine_endBlock, bool bine_copyBack, int bine_reason);
     /// Frees retired mirrors the GPU is done with.
     void LayerMaintain();
     /// Mirrored blocks not bound for BB_VRAM_IDLE_SECONDS go back in place.
     void LayerProcessIdle();
     /// VRAM near the texture collector's critical mark: idle mirrors go back in place.
-    void LayerYieldToImages(u32 now);
+    void LayerYieldToImages(u32 bine_now);
     /// Makes mirrors with memory left without valid blocks again over those blocks only.
-    u64 LayerCompactMirrors(u64 wanted);
+    u64 LayerCompactMirrors(u64 bine_wanted);
     /// The GPU writes [address, address + size) in the submission being recorded (write ticks).
-    void NoteWriteTick(VAddr address, u64 size);
+    void NoteWriteTick(VAddr bine_address, u64 bine_size);
     /// NoteWriteTick for a written binding: only the parts precise_writes names, when it is set.
-    void NoteBindingWriteTick(VAddr address, u64 size);
+    void NoteBindingWriteTick(VAddr bine_address, u64 bine_size);
     /// Page table entry of a block (LayerPagedRecord), its writes, and rewrites after changes.
-    u64 LayerEntry(u64 block);
-    void LayerWriteEntries(u64 first_block, u64 end_block);
-    void LayerRepublish(u64 first_block, u64 end_block);
+    u64 LayerEntry(u64 bine_block);
+    void LayerWriteEntries(u64 bine_firstBlock, u64 bine_endBlock);
+    void LayerRepublish(u64 bine_firstBlock, u64 bine_endBlock);
     /// CPU writes into blocks with VRAM copies, uploaded before paged bindings.
     void LayerFlushUploads();
     void LayerForgetGpuData();
     /// The GPU's data in mirrors over [first, end) copied into the game's memory (blocks stay).
-    void LayerCopyBack(u64 first_block, u64 end_block);
+    void LayerCopyBack(u64 bine_firstBlock, u64 bine_endBlock);
     /// Blocks of [first, end) that may go to VRAM become promotion candidates.
-    void LayerQueuePromotion(u64 first_block, u64 end_block);
+    void LayerQueuePromotion(u64 bine_firstBlock, u64 bine_endBlock);
     /// Unknown blocks (LayerEligible false) made volatile in a mirror (layer_volatile).
-    void LayerMakeVolatile(const std::vector<u64>& blocks);
+    void LayerMakeVolatile(const std::vector<u64>& bine_blocks);
     /// Write traps on blocks with VRAM copies (buffer_cache_layer.cpp): set when a block gets its
     /// copy, removed when it goes back in place or the CPU announces a write there (then it goes
     /// back in place too); hits are handled before the next binding.
-    void LayerArmTraps(u64 first_block, u64 end_block);
-    void LayerDisarmTraps(u64 first_block, u64 end_block, bool demote);
+    void LayerArmTraps(u64 bine_firstBlock, u64 bine_endBlock);
+    void LayerDisarmTraps(u64 bine_firstBlock, u64 bine_endBlock, bool bine_demote);
     void LayerProcessTraps();
     static u64 LayerTrapFaults();
     /// Before a binding of a mirror over volatile blocks: their bytes in it refreshed.
-    void LayerRefreshVolatile(VAddr address, u64 size);
+    void LayerRefreshVolatile(VAddr bine_address, u64 bine_size);
     static bool GarlicInVramForLayer();
     /// VRAM past BB_VRAM_PROMOTE_PERCENT of the budget, or within PromoteCriticalMargin of the
     /// texture collector's critical mark: no new copies of loaded blocks for now.
@@ -682,12 +677,12 @@ private:
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
 
-    std::unique_ptr<FaultBuffer> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
+    std::unique_ptr<FaultBuffer> fault_manager;
 
+    std::vector<ArenaBinds> pending_binds;
     std::array<const Buffer*, NUM_ARENA_PAGES> address_space{};
     std::deque<Buffer> arenas;
-    std::vector<ArenaBinds> pending_binds;
     Vulkan::Semaphore memory_semaphore;
     /// bbport BB_LAYER_MEMORY: mirrors by start address, retired ones with the tick to wait for.
     std::map<VAddr, std::unique_ptr<Buffer>> layer_mirrors;
@@ -695,25 +690,25 @@ private:
     std::map<VAddr, VAddr> layer_domains;
     std::mutex layer_domains_mutex;
     /// The domain holding blocks [first, end) whole: its blocks [lo, hi) (edges rounded in).
-    std::optional<std::pair<u64, u64>> LayerDomainOf(u64 first, u64 end);
+    std::optional<std::pair<u64, u64>> LayerDomainOf(u64 bine_first, u64 bine_end);
     /// BB_LAYER_DOMAINS: mirrors over [first, end), all of it valid in VRAM, merged into one.
-    bool LayerMergeAcross(u64 first, u64 end);
+    bool LayerMergeAcross(u64 bine_first, u64 bine_end);
     /// LayerPromoteRun for a run within one domain at most.
-    u64 LayerPromoteOne(u64 first, u64 end, bool domains_on);
+    u64 LayerPromoteOne(u64 bine_first, u64 bine_end, bool bine_domainsOn);
     /// LayerPromoteRun's second half: the run [first, end) into a mirror over [lo, hi) made of
     /// `touching` (the one there when it is exactly that, else a new one they are copied into).
-    u64 LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
-                         const std::vector<BbLayer::MemorySource>& touching);
+    u64 LayerPromoteInto(u64 bine_first, u64 bine_end, u64 bine_lo, u64 bine_hi,
+                         const std::vector<BbLayer::MemorySource>& bine_touching);
     std::vector<std::pair<std::unique_ptr<Buffer>, u64>> layer_retired;
     /// A mirror over [start, start + bytes): a pooled one of its size class, else a new one.
-    std::unique_ptr<Buffer> LayerNewMirror(VAddr start, u64 bytes);
+    std::unique_ptr<Buffer> LayerNewMirror(VAddr bine_start, u64 bine_bytes);
     /// Whether a new mirror of `bytes` fits in what the GPU has left (our device memory live now,
     /// not the driver's once-a-second reading): else the run waits, read in place meanwhile.
-    bool LayerRoomFor(u64 bytes);
+    bool LayerRoomFor(u64 bine_bytes);
     /// A retired mirror the GPU is done with: kept for LayerNewMirror (BB_MIRROR_POOL_MB) or freed.
-    void LayerReleaseMirror(std::unique_ptr<Buffer> mirror);
+    void LayerReleaseMirror(std::unique_ptr<Buffer> bine_mirror);
     /// Pool memory over `keep` bytes, and entries older than a minute, freed (oldest first).
-    void LayerTrimMirrorPool(u64 keep);
+    void LayerTrimMirrorPool(u64 bine_keep);
     /// When each mirror was made (by its start): young ones are not compacted (LayerCompactMirrors).
     std::unordered_map<VAddr, u32> layer_mirror_born;
     std::multimap<u64, std::pair<std::unique_ptr<Buffer>, u32>> mirror_pool; ///< by allocation size; second it came
@@ -727,11 +722,11 @@ private:
     IntervalList<> layer_published; ///< blocks whose page table entries are written
     /// BB_PAGED_VERIFY=1 (diagnostics): the current-view entries as written (block -> address).
     std::unordered_map<u64, u64> layer_shadow;
-    void LayerVerifyPaged(VAddr address, u64 size, bool is_written);
+    void LayerVerifyPaged(VAddr bine_address, u64 bine_size, bool bine_isWritten);
     /// A read binding not whole in one import of lazy guest memory: its pieces copied by the GPU,
     /// in stream order, into the stream buffer (fresh at every binding); empty when a piece is in
     /// no import or it is too large.
-    std::optional<std::pair<const Buffer*, u64>> LayerStitch(VAddr address, u64 size);
+    std::optional<std::pair<const Buffer*, u64>> LayerStitch(VAddr bine_address, u64 bine_size);
     std::mutex layer_uploads_mutex;
     std::vector<std::pair<VAddr, u64>> layer_pending_uploads;
     /// CPU writes the GPU side heard of: their bytes lose their GPU-modified marks (LayerForgetGpuData).
@@ -756,8 +751,8 @@ private:
     /// When GPU writes over a mixed range made blocks dynamic (layer_write_bounces, not the CPU's):
     /// such marks expire as the CPU's do (LayerExpireCpuMarks).
     std::unordered_map<u64, u32> layer_dynamic_second;
-    void LayerMarkCpuBlocks(u64 first, u64 end);
-    void LayerExpireCpuMarks(VAddr address, u64 size);
+    void LayerMarkCpuBlocks(u64 bine_first, u64 bine_end);
+    void LayerExpireCpuMarks(VAddr bine_address, u64 bine_size);
     /// Blocks with bytes the CPU wrote unannounced, in a mirror for reading bindings anyway
     /// (BB_LAYER_WATCH, LayerWatchable): a write trap catches the CPU's next write, the block is
     /// uploaded again before the next binding and the trap set again. The GPU never writes them
@@ -779,7 +774,7 @@ private:
     /// directly (LayerBind), or blocks there moved to VRAM. Paged bindings do not count. Stale
     /// ones go back in place first when VRAM is short (LayerYieldToImages).
     std::vector<u32> layer_group_use;
-    void NoteDirectUse(VAddr address, u64 size);
+    void NoteDirectUse(VAddr bine_address, u64 bine_size);
     /// Dynamic blocks made so by the CPU's writes (ProcessDemotions), not by the GPU's.
     IntervalList<> layer_cpu_hot;
     u64 layer_volatile_refresh_bytes = 0; ///< statistics
@@ -792,20 +787,20 @@ private:
     u64 layer_copy_back_tick = 0;
     std::atomic<u64> layer_read_trap_hits{0}, layer_read_trap_bytes{0};
     static bool LayerReadTrapsOn();
-    void LayerArmReadTraps(VAddr address, u64 size);
+    void LayerArmReadTraps(VAddr bine_address, u64 bine_size);
     /// BB_LAYER_PROBE=1 (diagnostics): which CPU code touches blocks the GPU writes in place for
     /// the CPU's sake (layer_cpu_blocks), and how soon. Nothing moves; see LayerArmProbe.
     static bool LayerProbeOn();
-    void LayerArmProbe(VAddr address, u64 size);
+    void LayerArmProbe(VAddr bine_address, u64 bine_size);
     void LayerPrintProbe();
     /// BB_LAYER_VERIFY=1 (diagnostics): a VRAM copy read while the game's bytes changed and no
     /// trap or announced write said so (a stale copy) is reported with what is known of the block.
     static bool LayerVerifyOn();
-    void LayerVerifyMirror(VAddr address, u64 size, bool is_texel_buffer);
-    void LayerVerifyForget(u64 first, u64 end);
+    void LayerVerifyMirror(VAddr bine_address, u64 bine_size, bool bine_isTexelBuffer);
+    void LayerVerifyForget(u64 bine_first, u64 bine_end);
     /// `may_record`: the scheduler may be flushed and copies recorded (not on the recording
     /// thread, which may be inside a render pass with its own commands half recorded).
-    void LayerCopyBackForCpu(VAddr address, bool may_record);
+    void LayerCopyBackForCpu(VAddr bine_address, bool bine_mayRecord);
     std::atomic<u64> layer_read_trap_stale{0}; ///< recording thread hits on unsubmitted GPU data
     u64 layer_watch_refreshes = 0;        ///< statistics: watched blocks uploaded again
     /// Statistics: trap hits announced; by the game's code on watched / other blocks; by other
@@ -817,11 +812,11 @@ private:
     struct Backing : public Interval {
         vk::DeviceMemory memory;
         u64 offset; ///< in blocks, like start and end (SubRange, CanMergeWith)
-        constexpr bool CanMergeWith(const Backing& other) const noexcept {
-            return memory == other.memory && offset + (end - start) == other.offset;
+        constexpr bool CanMergeWith(const Backing& bine_other) const noexcept {
+            return memory == bine_other.memory && offset + (end - start) == bine_other.offset;
         }
-        constexpr Backing SubRange(u64 a, u64 b) const noexcept {
-            return {{a, b}, memory, offset + (a - start)};
+        constexpr Backing SubRange(u64 bine_a, u64 bine_b) const noexcept {
+            return {{bine_a, bine_b}, memory, offset + (bine_a - start)};
         }
     };
     TrackedIntervalList<Backing> resident_ranges;
@@ -903,9 +898,9 @@ private:
     /// or unbound; they are not promoted again for BB_MIRROR_REPROMOTE_SECONDS (15): on a 2 GB card
     /// the same data went out and back in, gigabytes a session over PCIe (2026-10-24).
     std::vector<u32> group_demoted_second;
-    bool LayerRecentlyDemoted(u64 first, u64 end) const;
-    void NoteBlocksBound(u64 first, u64 end);
-    u32 BlockBoundSecond(u64 block) const;
+    bool LayerRecentlyDemoted(u64 bine_first, u64 bine_end) const;
+    void NoteBlocksBound(u64 bine_first, u64 bine_end);
+    u32 BlockBoundSecond(u64 bine_block) const;
     /// Groups with blocks moved in place for idleness, and those blocks: bound again, they get a
     /// VRAM copy again (QueuePromotions). Else the GPU kept reading them over PCIe (FPS 90 -> 55).
     std::vector<u8> group_demoted;

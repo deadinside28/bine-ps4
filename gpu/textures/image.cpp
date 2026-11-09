@@ -461,8 +461,8 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     if (replacement) {
         // The guest image's state stays in `backing` (a drop back to the guest must not have
         // forgotten its layout); the replacement tracks its own.
-        const State from{replacement->state_stage, replacement->state_access,
-                         replacement->state_layout};
+        const State from{replacement->state_layout, replacement->state_stage,
+                         replacement->state_access};
         if (NeedsBarrier(from, dst_layout, dst_mask)) {
             out.push_back(vk::ImageMemoryBarrier2{
                 .srcStageMask = from.pl_stage,
@@ -487,7 +487,7 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     auto& parts = backing->subresource_states;
     const bool partial = range && (range->base != SubresourceBase{} ||
                                    range->extent != info.resources);
-    const State target{dst_stage, dst_mask, dst_layout};
+    const State target{dst_layout, dst_stage, dst_mask};
     const auto barrier = [&](const State& from, u32 level, u32 levels, u32 layer, u32 layers) {
         out.push_back(vk::ImageMemoryBarrier2{
             .srcStageMask = from.pl_stage,
