@@ -158,6 +158,10 @@ struct Stats {
         std::map<std::string, u64> reasons;
     };
     std::map<std::pair<u64, u64>, PairDraws> pair_draws;
+    /// Draws the translator never takes by design (see ByDesignFallback): reported apart from
+    /// the refused pairs, which are the translator's work list.
+    std::map<std::string, u64> fallback_reasons;
+    std::atomic<u64> draws_fallback{0};
     std::map<u64, std::string> module_refusals;
     std::atomic<u64> draws_bound{0};
     std::atomic<u64> draws_refused{0};
@@ -170,6 +174,13 @@ struct Stats {
 Stats& State() {
     static Stats stats;
     return stats;
+}
+
+/// A draw that stays on the old pipeline because v2 replaces only the plain vertex and fragment
+/// stages (tessellation, geometry and export-shader configurations), or because a depth-only
+/// draw writes no depth for the verify scratch targets to prove: neither is a refused pair.
+bool ByDesignFallback(std::string_view reason) {
+    return reason.starts_with("stage_mode_") || reason == "missing_ps_no_depth_write";
 }
 
 void Note(bool ok, std::string_view reason) {
@@ -221,6 +232,14 @@ const char* DominantReason(const Stats::PairDraws& row) {
 /// prints the same rows every 10 s from MaybePrintRates).
 void PrintPairDrawsLocked() {
     Stats& s = State();
+    if (!s.fallback_reasons.empty()) {
+        std::printf("V2 old path by design (not refused): %llu draws;",
+                    static_cast<unsigned long long>(s.draws_fallback.load(std::memory_order_relaxed)));
+        for (const auto& [reason, draws] : s.fallback_reasons) {
+            std::printf(" %s %llu;", reason.c_str(), static_cast<unsigned long long>(draws));
+        }
+        std::printf("\n");
+    }
     if (s.pair_draws.empty()) {
         return;
     }
@@ -752,10 +771,9 @@ thread_local bool force_old_selection = false;
 
 bool Enabled() {
     static const bool enabled = [] {
-        const char* value = bb_env("BB_SHADER_V2");
-        return value != nullptr &&
-               (std::strcmp(value, "on") == 0 || std::strcmp(value, "verify") == 0 ||
-                std::strcmp(value, "verify2") == 0);
+        const char* value = bb_shader_v2_mode();
+        return std::strcmp(value, "on") == 0 || std::strcmp(value, "verify") == 0 ||
+               std::strcmp(value, "verify2") == 0;
     }();
     if (enabled) {
         Bootstrap();
@@ -765,16 +783,14 @@ bool Enabled() {
 
 bool Verify() {
     static const bool verify = [] {
-        const char* value = bb_env("BB_SHADER_V2");
-        return value != nullptr && std::strcmp(value, "verify") == 0;
+        return std::strcmp(bb_shader_v2_mode(), "verify") == 0;
     }();
     return verify && Enabled();
 }
 
 bool Verify2() {
     static const bool verify2 = [] {
-        const char* value = bb_env("BB_SHADER_V2");
-        return value != nullptr && std::strcmp(value, "verify2") == 0;
+        return std::strcmp(bb_shader_v2_mode(), "verify2") == 0;
     }();
     return verify2 && Enabled();
 }
@@ -857,10 +873,7 @@ bool ComputeEnabled() {
         // explicit opt-in and leaves an ordinary dispatch unverified. The heavy-scene frame is
         // clean with the remainder on the old path, so =on routes compute by default;
         // BB_SHADER_V2_COMPUTE=0 keeps a dispatch on the old pipeline.
-        const char* value = bb_env("BB_SHADER_V2");
-        if (value == nullptr) {
-            return false;
-        }
+        const char* value = bb_shader_v2_mode();
         return std::strcmp(value, "verify") == 0 || std::strcmp(value, "verify2") == 0 ||
                (std::strcmp(value, "on") == 0 && !bb_env_off("BB_SHADER_V2_COMPUTE"));
     }();
@@ -1075,19 +1088,21 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason.clear();
         return true;
     }
-    // Pairs the verify pass still shows above max |d| 1 stay on the old module by name until each
-    // is understood: 24042a9b/babda34d and 44072322/cfa96da9 diverge by one code (an arithmetic
-    // difference the gates2 pass left to its own task), and 8cbc58fa/2eacb983 is enabled by the
-    // fragment input layout but grows to 12-20 % of the float history target (max 1.11) although
-    // its input binding matches the old module (Location 1, smooth, vec4). This is a targeted
-    // refusal of the observed pairs, not a gate on the interpolation layout.
-    static constexpr std::array<std::array<u64, 2>, 3> verify_diff_pairs{{
+    // Pairs the verify pass showed above max |d| 1 stay on the old module by name until each is
+    // understood: 24042a9b/babda34d and 44072322/cfa96da9 diverge by one code (an arithmetic
+    // difference the gates2 pass left to its own task; neither is in the heavy Bloodborne scene,
+    // so they could not be retested). 8cbc58fa/2eacb983 left this list on 2026-11-09: after the
+    // float-mode and interpolation fixes =verify shows 0.013 % of its float history target
+    // differing by one half-float step (max 0.000488, the same class as 8747a367/32e47788, which
+    // was never refused), not the earlier 12-20 % up to 1.11.
+    static constexpr std::array<std::array<u64, 2>, 2> verify_diff_pairs{{
         {0x24042a9bu, 0xbabda34du},
         {0x44072322u, 0xcfa96da9u},
-        {0x8cbc58fau, 0x2eacb983u},
     }};
+    // BB_SHADER_V2_PAIR_DIFF=0 lifts the refusal so =verify can retest the pairs.
+    static const bool pair_diff_refusal = !bb_env_off("BB_SHADER_V2_PAIR_DIFF");
     for (const auto& pair : verify_diff_pairs) {
-        if (vs.pgm_hash == pair[0] && fs.pgm_hash == pair[1]) {
+        if (pair_diff_refusal && vs.pgm_hash == pair[0] && fs.pgm_hash == pair[1]) {
             reason = "pair_verify_diff";
             return false;
         }
@@ -1242,6 +1257,9 @@ void NotePair(bool used, std::string reason) {
         MaybePrintRates();
         return;
     }
+    if (ByDesignFallback(reason)) {
+        return; // counted by NotePairDraw, not as a refused pair
+    }
     s.pairs_refused.fetch_add(1, std::memory_order_relaxed);
     s.draws_refused.fetch_add(1, std::memory_order_relaxed);
     if (reason.empty()) {
@@ -1269,6 +1287,12 @@ void NotePairDraw(u64 vs_hash, u64 ps_hash, std::string reason) {
         return;
     }
     Stats& s = State();
+    if (ByDesignFallback(reason)) {
+        s.draws_fallback.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{s.mutex};
+        ++s.fallback_reasons[std::move(reason)];
+        return;
+    }
     {
         std::scoped_lock lock{s.mutex};
         Stats::PairDraws& row = s.pair_draws[{vs_hash, ps_hash}];

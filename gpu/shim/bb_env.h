@@ -8,6 +8,7 @@
 #define BB_ENV_H
 
 #include <stdlib.h>
+#include <string.h>
 
 /// The variable's text, or NULL when it is not set.
 static inline const char* bb_env(const char* name) {
@@ -24,6 +25,20 @@ static inline int bb_env_on(const char* name) {
 static inline int bb_env_off(const char* name) {
     const char* value = getenv(name);
     return value && value[0] == '0';
+}
+
+/// BB_SHADER_V2 with its default applied: unset or empty is "on" (the v2 translator draws);
+/// "0" and "off" select "off" (the old v1 translator, the reference of every A/B); any other value
+/// (shadow, verify, verify2) is returned as it is.
+static inline const char* bb_shader_v2_mode(void) {
+    const char* value = bb_env("BB_SHADER_V2");
+    if (!value || !value[0]) {
+        return "on";
+    }
+    if (strcmp(value, "0") == 0 || strcmp(value, "off") == 0) {
+        return "off";
+    }
+    return value;
 }
 
 /// The variable as a number (decimal, or hex after 0x), or `fallback` when it is not set or empty.
