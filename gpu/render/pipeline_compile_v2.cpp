@@ -506,4 +506,5 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
                     fs_module != nullptr ? fs_module->descriptors.size() : 0);
     }
 }
+
 } // namespace Vulkan
