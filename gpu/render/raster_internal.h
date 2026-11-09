@@ -97,6 +97,36 @@ inline bool IsKnownFormat(Gcn::DataFormat data_fmt, Gcn::NumberFormat num_fmt) {
     return d < 256 && n < 256 && tables.first[d] && tables.second[n];
 }
 
+/// The draw's vertex/instance base offsets: the registers' index offset and the fetch shader's
+/// user-data SGPRs (an indirect draw's base vertex/instance). Shared by DrawRecord and the
+/// census/diagnostic paths in raster_census.cpp.
+inline std::pair<u32, u32> GetDrawOffsets(
+    const Gcn::Regs& regs, const Shader::Info& info,
+    const std::optional<const Shader::Gcn::FetchShaderData>& fetch_shader) {
+    u32 vertex_offset = regs.index_offset;
+    u32 instance_offset = 0;
+    if (fetch_shader) {
+        if (vertex_offset == 0 && fetch_shader->vertex_offset_sgpr != -1) {
+            vertex_offset = info.UserData()[fetch_shader->vertex_offset_sgpr];
+        }
+        if (fetch_shader->instance_offset_sgpr != -1) {
+            instance_offset = info.UserData()[fetch_shader->instance_offset_sgpr];
+        }
+    }
+    return {vertex_offset, instance_offset};
+}
+
+/// BB_TIMELINE: the address FlushCaller events are relative to (raster_census.cpp's
+/// FlushAnchor; Rasterizer::Flush subtracts it).
+u64 FlushAnchorOffset();
+
+/// BB_SKIP_NOOP_DRAWS: a draw that changes nothing (raster_census.cpp).
+bool IsNoopDraw(const Gcn::Regs& regs, const GraphicsPipeline* pipeline);
+
+/// The guest memory a draw reads, in its breadcrumb (raster_census.cpp).
+void NoteCrumbReads(Breadcrumbs::Crumb& crumb, const GraphicsPipeline* pipeline,
+                    const Gcn::Regs& regs, bool is_indexed, u32 index_offset);
+
 /// BB_INPLACE_READ_CHECK=1 (diagnostics): reads the GPU makes of the game's memory when it runs a
 /// draw (stage B bindings not copied by stage A), with the tick they run in; a constant RAM dump
 /// checks after its waits that none over its bytes is still pending (a missed wait).
