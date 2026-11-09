@@ -649,9 +649,9 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.pgm = info->pgm_hash;
     std::string reason;
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
-    // the written values. The float execution modes and EXEC-guarded atomics fixed that: the
-    // 2026-11-09 verify on the bridge reports 0 differing bytes for both dispatches, so the
-    // program takes v2 like the rest and nothing is refused per program.
+    // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
+    // dispatches (32 and 56 bytes), so the built-in deny list no longer names it. An explicit
+    // BB_SHADER_V2_DENY and the per-dispatch/translate refusals below still apply.
     if (!formats) {
         // A formatted V# the old frontend cannot read cannot be part of the module key.
         reason = "format_unknown";
