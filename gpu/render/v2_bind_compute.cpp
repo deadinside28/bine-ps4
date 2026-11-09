@@ -648,16 +648,11 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.state = state;
     entry.pgm = info->pgm_hash;
     std::string reason;
-    // BB_SHADER_V2=verify on inFAMOUS (2026-11-04): the v2 module of this program writes zeroes
-    // where the old path writes the converted values (1x1x1 groups, 1 written buffer of 56 bytes,
-    // 24 bytes differ, max float 1; the read V# of both binders resolved to the same storage).
-    // Keep it on the old path until the translation is fixed.
-    static constexpr u64 kVerifiedMismatch[] = {0xcfe61c5cull};
-    const bool verified_mismatch = std::ranges::any_of(
-        kVerifiedMismatch, [&](u64 hash) { return hash == info->pgm_hash; });
-    if (verified_mismatch && !ShaderV2::Verify()) {
-        reason = "verified_mismatch"; // verify mode still studies the program
-    } else if (!formats) {
+    // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
+    // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
+    // dispatches (32 and 56 bytes), so the built-in deny list no longer names it. An explicit
+    // BB_SHADER_V2_DENY and the per-dispatch/translate refusals below still apply.
+    if (!formats) {
         // A formatted V# the old frontend cannot read cannot be part of the module key.
         reason = "format_unknown";
     } else if (instance.SubgroupSize() != 64) {
