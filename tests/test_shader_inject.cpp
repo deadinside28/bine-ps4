@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -26,6 +27,27 @@ void Expect(bool condition, std::string_view what) {
         std::printf("FAIL: %s\n", std::string(what).c_str());
         ++failures;
     }
+}
+
+/// The checkout holding tests/mods: build.sh exports BB_TEST_SOURCE_DIR, a direct run of the
+/// test binary from out/gpu falls back to the parents above it.
+std::filesystem::path SourceDir() {
+    if (const char* env = std::getenv("BB_TEST_SOURCE_DIR"); env != nullptr && *env != '\0') {
+        return std::filesystem::path{env};
+    }
+    std::error_code error;
+    for (const char* candidate : {".", "..", "../..", "../../.."}) {
+        const auto path = std::filesystem::absolute(candidate, error);
+        if (!error && std::filesystem::is_directory(path / "tests" / "mods", error)) {
+            return path;
+        }
+    }
+    return {};
+}
+
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream file{path, std::ios::binary};
+    return std::string{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
 }
 
 constexpr std::string_view Sway = R"(
@@ -184,6 +206,88 @@ void TestTrampleDisplacement() {
     Expect(other_params.hash != program.hash, "the player's position is part of the key");
 }
 
+// The shipped Step 2 example (tests/mods/grass-trample) on the CPU reference: wind outside the
+// trample radius, a bend down and away inside it, a fading trail point, and untouched roots.
+// gcn-spirv-test emits the same parsed program through the real v2 translator and validates it.
+void TestGrassTrampleAsset() {
+    const std::filesystem::path source = SourceDir();
+    Expect(!source.empty(), "the checkout with tests/mods is found");
+    if (source.empty()) {
+        return;
+    }
+    const std::filesystem::path folder = source / "tests" / "mods" / "grass-trample";
+    const std::string manifest = ReadText(folder / "mod.toml");
+    std::array<float, 16> params{};
+    Expect(!manifest.empty() && GcnV2::Inject::ReadParams(manifest, params),
+           "grass-trample's mod.toml holds shader_inject params");
+    Expect(std::fabs(params[3] - 1.6f) < 1e-6f, "grass-trample's radius comes from the manifest");
+    Expect(params[4] == 0.0f && params[5] == 0.0f && params[6] == 0.0f && params[7] == 0.0f,
+           "grass-trample's trail starts empty");
+
+    const std::string text = ReadText(folder / "shaders" / "@grass.vs.inject.glsl");
+    Expect(!text.empty(), "grass-trample's injection is readable");
+    GcnV2::Inject::Program program;
+    std::string error;
+    Expect(GcnV2::Inject::Parse(text, params, program, error),
+           std::string{"grass-trample's injection parses: "} + error);
+    Expect(program.valid && !program.statements.empty(), "the parsed program has statements");
+
+    GcnV2::Inject::EvalInput input;
+    input.clip = {0.1f, 0.2f, 0.3f, 2.0f};
+    input.params = params;
+    // The wind's phase at z = 0.5 is time * 3 + 0.85: this time leaves only the trample.
+    input.time = -0.85f / 3.0f;
+    std::array<float, 4> out{};
+
+    // A tall blade just inside the radius: pushed away (+z) and down, not sideways.
+    input.vertex_pos = {0.0f, 0.8f, 0.5f};
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "a trampled blade evaluates");
+    Expect(out[1] < 0.2f - 0.05f, "a trampled blade bends down");
+    Expect(out[2] > 0.3f + 0.01f, "a trampled blade bends away from the centre");
+    Expect(std::fabs(out[0] - 0.1f) < 1e-4f, "the bend stays on the axis away from the centre");
+    const std::array<float, 4> trampled = out;
+
+    // The root of the same blade: no displacement at all.
+    input.vertex_pos = {0.0f, 0.0f, 0.5f};
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "a root evaluates");
+    Expect(out == input.clip, "a root (vertex_pos.y == 0) does not move");
+
+    // Far from the centre a tall blade only sways: the wind moves x/z, never y.
+    input.vertex_pos = {10.0f, 0.8f, 0.0f};
+    input.time = 0.0f;
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "a far blade evaluates");
+    Expect(out[1] == 0.2f, "outside the radius nothing bends down");
+    Expect(std::fabs(out[0] - 0.1f) > 0.01f, "outside the radius the wind still sways the tip");
+    input.vertex_pos = {10.0f, 0.0f, 0.0f};
+    Expect(GcnV2::Inject::Evaluate(program, input, out), "a far root evaluates");
+    Expect(out == input.clip, "a far root neither sways nor bends");
+
+    // The trail: the current centre is far away, the first step point holds the blade.
+    std::array<float, 16> trail = params;
+    trail[0] = 10.0f;
+    trail[2] = 10.0f; // centre (10, 0, 10): out of reach
+    trail[4] = 0.0f;
+    trail[5] = 0.0f;
+    trail[6] = 0.0f;
+    trail[7] = 1.0f; // step point at the origin, full weight
+    input.params = trail;
+    input.time = -0.85f / 3.0f;
+    input.vertex_pos = {0.0f, 0.8f, 0.5f};
+    std::array<float, 4> full_weight{};
+    Expect(GcnV2::Inject::Evaluate(program, input, full_weight), "a trail point evaluates");
+    Expect(full_weight[1] < 0.2f - 0.05f, "a fading trail point still bends the blade");
+    Expect(std::fabs(full_weight[1] - trampled[1]) < 1e-5f,
+           "a fresh step bends like the live centre");
+
+    // The input holds a copy of the params: fade the weight in the copy the evaluator reads.
+    input.params[7] = 0.25f; // the same point, almost faded out
+    std::array<float, 4> faded{};
+    Expect(GcnV2::Inject::Evaluate(program, input, faded), "a faded trail point evaluates");
+    Expect(faded[1] < 0.2f && faded[1] > full_weight[1],
+           "a smaller weight bends the blade less");
+    Expect(faded[2] < full_weight[2], "a smaller weight pushes the blade less far");
+}
+
 // A mod names a program by what the game profile calls it (@grass.vs.inject.glsl), and the
 // profile answers with the hash: the file name is the only place the @-name is parsed.
 void TestProfileAlias() {
@@ -235,6 +339,7 @@ int main() {
     TestParse();
     TestReadParams();
     TestTrampleDisplacement();
+    TestGrassTrampleAsset();
     TestProfileAlias();
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);

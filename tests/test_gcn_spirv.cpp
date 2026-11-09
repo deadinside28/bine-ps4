@@ -8,7 +8,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -183,6 +187,26 @@ u32 CountOpcode(std::span<const u32> words, spv::Op opcode) {
         at += length;
     }
     return count;
+}
+
+/// The checkout holding tests/mods (build.sh exports BB_TEST_SOURCE_DIR).
+std::filesystem::path SourceDir() {
+    if (const char* env = std::getenv("BB_TEST_SOURCE_DIR"); env != nullptr && *env != '\0') {
+        return std::filesystem::path{env};
+    }
+    std::error_code error;
+    for (const char* candidate : {".", "..", "../..", "../../.."}) {
+        const auto path = std::filesystem::absolute(candidate, error);
+        if (!error && std::filesystem::is_directory(path / "tests" / "mods", error)) {
+            return path;
+        }
+    }
+    return {};
+}
+
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream file{path, std::ios::binary};
+    return std::string{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
 }
 
 bool Validate(const std::vector<u32>& words) {
@@ -3352,6 +3376,55 @@ void TestInjectionVertexPosition() {
     }
 }
 
+// The shipped Step 2 example (tests/mods/grass-trample) through the real emitter: its file and
+// manifest are read as the mod loader does, and the module must pass spirv-val. The CPU semantics
+// of the same program are checked in shader-inject-test.
+void TestGrassTrampleAsset() {
+    const std::filesystem::path source = SourceDir();
+    Expect(!source.empty(), "grass-trample: the checkout is found");
+    if (source.empty()) {
+        return;
+    }
+    const std::filesystem::path folder = source / "tests" / "mods" / "grass-trample";
+    std::array<float, 16> params{};
+    Expect(Inject::ReadParams(ReadText(folder / "mod.toml"), params),
+           "grass-trample: mod.toml supplies the injection params");
+    const std::string text = ReadText(folder / "shaders" / "@grass.vs.inject.glsl");
+    Expect(!text.empty(), "grass-trample: the injection is readable");
+    Inject::Program program;
+    std::string parse_error;
+    Expect(Inject::Parse(text, params, program, parse_error), parse_error);
+
+    GcnInst mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(mov, 0, OperandField::LiteralConst, 0x3f800000);
+    Dst(mov, 0, OperandField::VectorGPR, 8);
+    GcnInst exp = MakeExp(12, 0xf);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(exp, i, OperandField::VectorGPR, 8);
+    }
+    GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{mov, exp, end};
+
+    Spirv::VertexStageInfo vertex;
+    vertex.num_input_vgprs = 3;
+    Spirv::VertexInputAttribute attribute;
+    attribute.location = 0;
+    attribute.dest_vgpr = 4;
+    vertex.attributes.push_back(attribute);
+
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, &vertex, nullptr, false, &program)) {
+        return;
+    }
+    Expect(Validate(words), "grass-trample: the emitted module passes spirv-val");
+    Expect(CountOpcode(words, spv::Op::OpExtInst) >= 4,
+           "grass-trample: the sway's sin/cos are emitted");
+    Expect(CountOpcode(words, spv::Op::OpAccessChain) >= 4,
+           "grass-trample: the four mod_params vectors are read");
+}
+
 int main() {
     TestMultiWordScalarLoad();
     TestSelectionWithPhi();
@@ -3404,6 +3477,7 @@ int main() {
     TestVertexStageInputs();
     TestVertexMotion();
     TestInjectionVertexPosition();
+    TestGrassTrampleAsset();
     if (failures == 0) {
         std::printf("PASS: SPIR-V generation, SSA words, structured flow and refusal gates\n");
         return 0;
