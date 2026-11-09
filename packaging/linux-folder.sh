@@ -4,7 +4,9 @@
 # Builds dist/bine-<version>-linux-x86_64.tar.zst: the AppImage's content as a folder
 # (run packaging/appimage.sh first), for players who want the files open:
 #   bine.sh               opens the launcher (arguments go through: --play starts the game)
-#   app/                  the AppImage unpacked (its AppRun mounts the bundled /nix/store)
+#   app/                  the AppImage unpacked (its AppRun mounts the bundled /nix/store); the
+#                         support collector (tools/collect-logs.sh) and the bine-sdk headers
+#                         (include/bine/*.h) are inside it, under nix/store/*/share/bine/
 # Data (saves, settings, the shader cache) stay in ~/.local/share/bine, as with the AppImage.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
@@ -40,6 +42,9 @@ Other games: ./bine.sh --game <name> (the profiles are in the package).
 Support: run ./bine.sh --collect-logs, review the archive, and attach it to an issue. It leaves
 out saves, game files, the user folder and shader caches; home paths and common secret keys are
 redacted.
+
+Developers: the bine-sdk headers (<bine/sdk.h>) are in app/nix/store/*/share/bine/include; see
+docs/DEV_SDK.md in the source tree.
 TXT
 mkdir -p dist
 rm -f "dist/$name.tar.zst"

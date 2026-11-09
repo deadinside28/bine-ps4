@@ -1,0 +1,84 @@
+/* SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * bine-dev-sdk: what the v2 shader translator knows about a draw call.
+ *
+ * Every program the v2 translator builds carries a plan: its role in a frame (scene geometry,
+ * sky, full-screen pass, UI), how its pixel shader treats alpha, where the camera matrix is read
+ * from, whether the vertex positions come from a bone palette or a per-instance matrix.
+ * BineQueryDrawSemantics() returns that knowledge for a (vertex, pixel) program pair, the same
+ * pair the frame debugger (F8) lists, so an external tool or a host module can reason about a
+ * draw without decoding GCN by hand.
+ *
+ * The query is answered from the pipelines created so far: a pair that was never drawn (or ran
+ * on the old translator, BB_SHADER_V2=off) is unknown and the call returns false.  Call it from
+ * any thread; it takes a short lock and never touches the GPU. */
+#ifndef BINE_DEV_INSPECTOR_H
+#define BINE_DEV_INSPECTOR_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* BineDrawSemanticInfo::vs_role (GcnV2::Plan::VsRole). */
+enum {
+    BINE_VS_ROLE_UNKNOWN = 0,    /* no POS0 export with a w component */
+    BINE_VS_ROLE_SCENE3D = 1,    /* perspective w */
+    BINE_VS_ROLE_SKYBOX = 2,     /* POS0.z == POS0.w: geometry on the far plane */
+    BINE_VS_ROLE_FULLSCREEN = 3, /* w is 1.0 and only the vertex index feeds the exports */
+    BINE_VS_ROLE_UI2D = 4        /* w is 1.0 and vertex attributes feed the exports */
+};
+
+/* BineDrawSemanticInfo::ps_role (GcnV2::Plan::PsMaterialClass). */
+enum {
+    BINE_PS_ROLE_OPAQUE = 0,
+    BINE_PS_ROLE_ALPHA_TEST = 1,  /* a kill, or an export to the null target */
+    BINE_PS_ROLE_TRANSLUCENT = 2  /* a screen-space sample, or the colour target carries alpha */
+};
+
+/* BineDrawSemanticInfo::camera_layout (GcnV2::Plan::CameraLayout). */
+enum {
+    BINE_CAMERA_NONE = 0,
+    BINE_CAMERA_VIEW3X4_PROJECTION4X4 = 1, /* a 3x4 world-to-view matrix and a 4x4 projection */
+    BINE_CAMERA_VIEW_PROJECTION4X4 = 2     /* a single 4x4 world-to-clip matrix */
+};
+
+typedef struct BineDrawSemanticInfo {
+    uint64_t vs_hash;          /* GCN program hashes, as the frame debugger shows them */
+    uint64_t ps_hash;
+    uint64_t cs_hash;          /* compute programs are not part of a draw: zero in this query */
+    uint8_t vs_role;           /* BINE_VS_ROLE_* */
+    uint8_t ps_role;           /* BINE_PS_ROLE_* */
+    uint8_t camera_layout;     /* BINE_CAMERA_* */
+    bool has_bone_palette;     /* vertex attributes index a skinning matrix palette */
+    bool has_instance_matrix;  /* the instance index selects a world matrix */
+    bool has_procedural_vertex_offset; /* wind/wave/time uniforms move vertices (conservative) */
+    uint32_t num_descriptors;  /* resources of the vertex and pixel module together */
+    /* Bit i: the pixel program's sampler in plan slot i (slots 0..31) is only ever used with
+     * interpolated surface UVs, i.e. it samples a material texture, not a screen buffer or LUT. */
+    uint32_t surface_uv_sampler_mask;
+} BineDrawSemanticInfo;
+
+/* Fills *out for the pair; false (and *out zeroed except the hashes) when the pair is unknown.
+ * ps_hash may be 0 for a depth-only draw. */
+bool BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemanticInfo* out);
+
+/* Writes the badges the frame debugger shows ("[Scene3D] [Camera: VP4x4] [Skinned] ...") into
+ * out as a NUL-terminated string (truncated to cap); returns the full length. */
+size_t BineFormatDrawBadges(const BineDrawSemanticInfo* info, char* out, size_t cap);
+
+/* Feeds a vec4 to `params[index]` (0..3) of every shader injection, every frame, without
+ * touching the mod's manifest: for example the player's position and a trample radius
+ * (px, py, pz, radius). Only push constants change, so no pipeline is rebuilt. */
+void BineInjectSetParam(uint32_t index, float x, float y, float z, float w);
+void BineInjectClearParams(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

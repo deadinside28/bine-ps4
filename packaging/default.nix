@@ -10,12 +10,12 @@ let
   lib = pkgs.lib;
   root = ./..;
   # No FSR 4.1.1 model data: it is extracted from AMD's DLLs and never ships in a public build.
-  assetDirs = [ "scripts" "patches" "fsr4_shaders" "launcher" "tools/fsr4cap" "games" "profiles" ];
+  assetDirs = [ "scripts" "patches" "fsr4_shaders" "launcher" "tools/fsr4cap" "games" "profiles" "include" ];
   # Only what the package needs (the tree also holds builds, profiles and captures).
   wanted = [
     "run.sh" "VERSION" "LICENSE" "NOTICE" "README-PLAYER.md" "shader_recipes.bin"
     "image_shapes.txt" "out" "out/bb-probe" "out/bb-gpu-capabilities" "out/build-id" "out/gpu"
-    "out/gpu/libbbgpu.so" "tools" "tools/collect-logs.sh"
+    "out/gpu/libbbgpu.so" "tools" "tools/collect-logs.sh" "src" "src/mod_api.h"
   ] ++ assetDirs;
   # DLSS (a build with DLSS_SDK_ROOT): the bridge, NVIDIA's runtime library and its license, as
   # NVIDIA's RTX SDK license allows in an application. Without them the launcher lets the player
@@ -186,6 +186,10 @@ pkgs.stdenv.mkDerivation {
     cp -r tools/fsr4cap $d/tools/
     # The support collector is a normal player command: `bine --collect-logs`.
     install -m755 tools/collect-logs.sh $d/tools/collect-logs.sh
+    # bine-sdk (docs/DEV_SDK.md): the public headers, with the API version header next to them
+    # so that <bine/sdk.h> works outside a checkout.
+    cp -r include $d/
+    install -m644 src/mod_api.h $d/include/bine/mod_api.h
     rm -rf $d/tools/fsr4cap/__pycache__
     find $d -name __pycache__ -type d -prune -exec rm -rf {} +
     mkdir -p $d/tools/fsr4cap/bin

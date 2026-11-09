@@ -467,6 +467,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, DrawBindingContext& ctx
     push_data = MakeUserData(Regs());
     if (pipeline->HasModPush()) {
         mod_push = pipeline->ModPush();
+        GcnV2::Inject::ApplyLiveParams(mod_push.params);
         mod_push.clock[0] = GcnV2::Inject::Seconds();
     } else {
         mod_push = {};
