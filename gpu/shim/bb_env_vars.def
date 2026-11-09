@@ -285,6 +285,7 @@ BB_ENV(BB_CP_FASTPATH, TUNING, "=0: off (default on): batched PM4 walk for regis
 BB_ENV(BB_PAGED_HOLES, TUNING, "=1 (experiment): paged reads skip memory the game never wrote")
 BB_ENV(BB_PAGED_MIN_MB, TUNING, "=N (default 64): bindings from this size are paged")
 BB_ENV(BB_PAGED_READ_RANGES, TUNING, "=0: a paged read waits for a barrier after any buffer write (not only one over its range)")
+BB_ENV(BB_PASS_MT, TUNING, "=1: cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md)")
 BB_ENV(BB_PENDING_DEDUP, TUNING, "=1: repeated pending notes of one packet by the single writer are raised once")
 BB_ENV(BB_PENDING_SUMMARY, TUNING, "=0: pending checks without the summary level")
 BB_ENV(BB_PIPELINE_CACHE, TUNING, "=0: no pipeline cache on disk")

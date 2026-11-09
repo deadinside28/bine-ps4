@@ -383,6 +383,14 @@ public:
         return !(is_rendering && render_state == state);
     }
 
+    /// BB_PASS_MT: a cut was deferred to the next pass boundary.
+    [[nodiscard]] bool PendingPassCut() const noexcept { return pass_split_pending; }
+
+    /// BB_PASS_MT: makes the deferred cut now. The caller must have closed the pass first: the
+    /// draw path cuts before the new pass's dynamic state is recorded (BeginRendering alone is
+    /// too late: it records that state before it begins the pass).
+    void CutPendingSegmentBeforePass();
+
     /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
     static inline std::atomic<u64> direct_recordings{0};
     /// Command buffer segments submitted (BB_FRAME_STATS: segments per submission).
@@ -503,6 +511,9 @@ private:
     /// Cuts the command stream after the current segment when it is long enough.
     void MaybeSplit();
 
+    /// BB_PASS_MT: cuts the stream between render passes (MaybeSplit defers to it inside a pass).
+    void CutSegment();
+
     /// Hands the current segment's chunks and the ordered chunks to the recording threads.
     void HandOver();
 
@@ -591,6 +602,7 @@ private:
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
+    bool pass_split_pending = false;   ///< BB_PASS_MT: a cut waits for the current pass to end
     bool resume_rendering = false;     ///< a cut closed the render pass with render_state
     void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
     std::unique_ptr<RecordChunk> record_chunk;

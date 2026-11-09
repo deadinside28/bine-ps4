@@ -18,6 +18,7 @@
 #include "render/v2_series.h"
 #include "render/shader_v2_real_verify.h"
 #include "render/shader_v2_verify.h"
+#include "render/pass_mt.h"
 #include "upscale/inf_display_fsr1.h"
 #include <vk_mem_alloc.h>
 
@@ -578,6 +579,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     auto& ctx = draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
+    if (PassMt::Enabled()) {
+        PassMt::NoteDraw();
+    }
     FlushForIdleGpu();
     buffer_cache.NewPacket();
     if (DrawPipe::OnStageB()) {
@@ -880,6 +884,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     ++work_total;
     const auto& state = BeginRendering(pipeline, ctx);
+    CutPendingPassBefore(state);
 
     // BB_SHADER_V2=verify2: a pass the copies cannot represent (MSAA, layers, a feedback loop,
     // an upscaler/reduced proxy, an unsupported format) runs the old pipeline for this draw, so
@@ -1368,6 +1373,14 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline, DrawBindingCont
     ctx.push_data.yoffset *= target_scale[1];
 }
 
+void Rasterizer::CutPendingPassBefore(const RenderState& state) {
+    if (!scheduler.PendingPassCut() || !scheduler.WillBeginRendering(state)) {
+        return;
+    }
+    scheduler.EndRendering();
+    scheduler.CutPendingSegmentBeforePass();
+}
+
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
                            bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx,
                            const VerifyDraw* verify) {
@@ -1431,9 +1444,24 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // final picture in the top-left quarter, black around it; docs/Flicker_video_2026-10-17.ru.md).
     // BB_DYNAMIC_STATE_ALWAYS=1 (diagnostics): all dynamic state again at every draw.
     static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
+    const bool pass_starts = scheduler.WillBeginRendering(draw_state);
+    if (pass_starts && scheduler.PendingPassCut()) {
+        // BB_PASS_MT: the deferred segment cut must happen at the pass boundary but before this
+        // draw's dynamic state is recorded, or the new segment's first draws have none
+        // (validation VUID 04876...). EndRendering first: a cut inside an open pass would end the
+        // command buffer with the pass still open.
+        scheduler.EndRendering();
+        scheduler.CutPendingSegmentBeforePass();
+        // A cut that became pending after the draw's vertex/index commands were recorded leaves
+        // them in the previous segment; record them again in the new one.
+        EmitVertexBuffers(ctx);
+        if (is_indexed) {
+            EmitIndexBuffer(ctx);
+        }
+    }
     if (dynamic_always) {
         scheduler.GetDynamicState().Invalidate();
-    } else if (scheduler.WillBeginRendering(draw_state)) {
+    } else if (pass_starts) {
         scheduler.GetDynamicState().InvalidateViewports();
     }
     UpdateDynamicState(pipeline, is_indexed, ctx);
@@ -1473,6 +1501,9 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     const bool pass_begins = scheduler.WillBeginRendering(draw_state);
     if (occlusion) {
         occlusion->SetPassScale(target_scale[0] * target_scale[1]); // samples at the game's size
+    }
+    if (PassMt::Enabled()) {
+        PassMt::NoteGeneration(PassGeneration());
     }
     scheduler.BeginRendering(draw_state);
     if (pass_begins) {
@@ -1650,6 +1681,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             indirect_guard->CheckDrawArgs(*buffer, base, stride, max_count, is_indexed);
     }
     const auto& state = BeginRendering(pipeline, ctx);
+    CutPendingPassBefore(state);
 
     // BB_SHADER_V2=verify2: an unrepresentable pass runs the old pipeline for this draw.
     bool verify2_draw = verify2_candidate && pipeline->V2Stages() != 0;
