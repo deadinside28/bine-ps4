@@ -286,67 +286,6 @@ void SaveShaderInput(std::vector<u8>&& input, u64 pgm_hash, size_t perm_idx) {
     Store().Save(BbCache::BlobType::ShaderInput, BinaryName(pgm_hash, perm_idx), std::move(input));
 }
 
-void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
-                        std::vector<u32>&& spirv,
-                        const std::vector<ShaderV2::DescriptorBinding>& descriptors,
-                        const ShaderV2::FragmentInterface& interp,
-                        const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
-                        const GcnV2::Plan::UpscaleHints& upscale) {
-    if (!Store().IsOpened()) {
-        return;
-    }
-    const u64 key = ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state));
-    Serialization::Archive ar;
-    Serialization::Writer writer{ar};
-    writer.Write(ShaderV2ModuleVersion);
-    writer.Write(u64(info.pgm_hash));
-    writer.Write(sw_stage);
-    writer.Write(stage_state);
-    writer.Write(interp.inputs);
-    writer.Write(interp.locations.data(), interp.locations.size() * sizeof(u32));
-    writer.Write(u32(table));
-    writer.Write(u32(uses_flat_ud));
-    writer.Write(motion);
-    writer.Write(upscale);
-    writer.Write(descriptors);
-    writer.Write(spirv);
-    Store().Save(BbCache::BlobType::ShaderV2Module, fmt::format("{:#018x}", key), ar.TakeOff());
-}
-
-bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
-    Serialization::Archive ar{std::move(data)};
-    Serialization::Reader reader{ar};
-    u32 version{};
-    reader.Read(version);
-    if (version != ShaderV2ModuleVersion) {
-        return false; // another v2 build's: its key names a different module anyway
-    }
-    u64 pgm_hash{};
-    u32 sw_stage{};
-    u64 stage_state{};
-    reader.Read(pgm_hash);
-    reader.Read(sw_stage);
-    reader.Read(stage_state);
-    reader.Read(module.interp.inputs);
-    reader.Read(module.interp.locations.data(), module.interp.locations.size() * sizeof(u32));
-    u32 table = 0;
-    reader.Read(table);
-    module.table = table != 0;
-    u32 uses_flat = 0;
-    reader.Read(uses_flat);
-    module.uses_flat_ud = uses_flat != 0;
-    reader.Read(module.motion);
-    reader.Read(module.upscale);
-    reader.Read(module.descriptors);
-    reader.Read(module.spirv);
-    // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged file.
-    if (module.spirv.size() < 5 || module.spirv[0] != 0x07230203u) {
-        throw Serialization::CorruptData{"damaged v2 SPIR-V in the shader cache"};
-    }
-    module.key = ShaderV2ModuleKey(ShaderV2::StageHash(pgm_hash, sw_stage, stage_state));
-    return true;
-}
-
 } // namespace PipelineStore
 
 void ComputePipelineKey::Serialize(Serialization::Archive& ar) const {
@@ -816,45 +755,8 @@ void PipelineCache::WarmUp() {
     u32 num_pipelines = 0, num_total = 0, num_damaged = 0;
     // BB_SHADER_V2=on: the modules the pipeline keys name, before the keys themselves (a key
     // with v2_stages is only loaded when its modules are there).
-    u32 num_v2_modules = 0;
     if (ShaderV2::Enabled()) {
-        Store().ForEachBlob(BbCache::BlobType::ShaderV2Module, [&](std::vector<u8>&& data) {
-            try {
-                PipelineStore::V2Module loaded{};
-                if (!PipelineStore::ParseShaderV2Module(std::move(data), loaded)) {
-                    return;
-                }
-                {
-                    std::shared_lock lk{v2_mutex};
-                    if (v2_modules.contains(loaded.key)) {
-                        return; // two files of one module: the first one wins
-                    }
-                }
-                auto [result, module] = instance.GetDevice().createShaderModule(
-                    {.codeSize = loaded.spirv.size() * sizeof(u32), .pCode = loaded.spirv.data()});
-                if (result != vk::Result::eSuccess) {
-                    throw Serialization::CorruptData{"cached v2 SPIR-V rejected by the driver"};
-                }
-                SetObjectName(instance.GetDevice(), module,
-                              fmt::format("v2_{:#018x}", loaded.key));
-                std::unique_lock lk{v2_mutex};
-                v2_modules.emplace(loaded.key, V2ProgramModule{module,
-                                                               std::move(loaded.descriptors),
-                                                               loaded.interp, loaded.motion,
-                                                               loaded.table,
-                                                               loaded.uses_flat_ud,
-                                                               loaded.upscale});
-                v2_checked.insert(loaded.key);
-                ++num_v2_modules;
-            } catch (const std::exception& e) {
-                if (num_damaged++ == 0) {
-                    LOG_WARNING(Render, "Pipeline cache: damaged entry ({})", e.what());
-                }
-            }
-        });
-        if (num_v2_modules != 0) {
-            std::printf("Pipeline cache: %u v2 shader modules preloaded\n", num_v2_modules);
-        }
+        num_damaged += LoadShaderV2Modules();
     }
     std::vector<PreloadJob> jobs;
     Store().ForEachBlob(BbCache::BlobType::PipelineKey, [&](std::vector<u8>&& data) {

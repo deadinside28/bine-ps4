@@ -314,6 +314,9 @@ private:
 
     // The pipeline cache on disk (pipeline_store.cpp).
     void WarmUp();
+    /// BB_SHADER_V2=on: the v2 modules the pipeline keys name, loaded before the keys; returns
+    /// the number of damaged entries (WarmUp rebuilds the cache for them).
+    u32 LoadShaderV2Modules();
     void SaveProfile();
     void DropPreloaded();
     bool LoadComputePipeline(Serialization::Archive& ar);
