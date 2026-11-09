@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+#include <xxhash.h>
+
 #include "capture/binecap.h"
 #include "shader/v2/pipeline.h"
 
@@ -132,6 +134,16 @@ Cap::File Fixture() {
 
 // --- tests --------------------------------------------------------------------------------
 
+/// Recompute the header checksum after a deliberate payload edit, so the record parser (not the
+/// integrity check) is what rejects the file.
+void FixChecksum(std::vector<u8>& bytes) {
+    const u64 hash =
+        XXH3_64bits(bytes.data() + Cap::HeaderSize, bytes.size() - Cap::HeaderSize);
+    for (u32 byte = 0; byte < 8; ++byte) {
+        bytes[32 + byte] = u8(hash >> (byte * 8));
+    }
+}
+
 void TestRoundtrip(const fs::path& dir) {
     const Cap::File file = Fixture();
     std::vector<u8> bytes;
@@ -182,6 +194,16 @@ void TestRoundtrip(const fs::path& dir) {
     corrupt = bytes;
     corrupt[24] ^= 1; // payload size
     Expect(!Cap::Deserialize(corrupt, scratch, &error), "payload size is validated");
+
+    // With a valid checksum the rejection must come from the record parser itself: the first
+    // record starts at HeaderSize + 16, where its GCN word count lives.
+    corrupt = bytes;
+    for (u32 byte = 0; byte < 4; ++byte) {
+        corrupt[Cap::HeaderSize + 16 + byte] = 0; // zero GCN words
+    }
+    FixChecksum(corrupt);
+    Expect(!Cap::Deserialize(corrupt, scratch, &error),
+           "a record with zero GCN words is refused after the checksum passes");
 
     Cap::File empty;
     Expect(!Cap::Serialize(empty, bytes, &error), "an empty capture is refused");
@@ -290,6 +312,20 @@ void TestCli(int argc, char** argv, const fs::path& dir) {
            "CLI --diff of a file with itself");
     output = ReadLog(log);
     Expect(output.find("identical") != std::string::npos, "diff reports identical records");
+
+    // A compute program without COMPUTE_* dispatch state must be refused, not compiled with
+    // guessed LocalSize/TGID/LDS values.
+    Cap::File compute_capture;
+    compute_capture.records.push_back(
+        MakeRecord(Cap::Stage::Compute, 0x1234ull, {0xBF810000u})); // S_ENDPGM
+    const fs::path compute_file = dir / "compute.binecap";
+    std::string compute_error;
+    Expect(Cap::Save(compute_file, compute_capture, &compute_error),
+           "save a compute-only capture");
+    Expect(Run(executable, "--compile '" + compute_file.string() + "'", log) != 0,
+           "CLI --compile of a compute capture fails");
+    Expect(ReadLog(log).find("reason=compute_info") != std::string::npos,
+           "the compute refusal names the missing dispatch state");
 
     const Cap::File file = Fixture();
     const fs::path raw = dir / "vs.bin";

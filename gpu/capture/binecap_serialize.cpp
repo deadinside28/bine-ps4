@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 
 #include <xxhash.h>
 
@@ -142,6 +143,16 @@ bool CheckRecord(const Record& record, std::string* error) {
         }
     }
     return true;
+}
+
+/// The exact number of payload bytes WriteRecord() emits for a valid record.
+u64 RecordSize(const Record& record) {
+    return 76 + 4ull * record.code.size() + 4ull * record.user_data.size() +
+           40ull * record.descriptors.size() +
+           std::accumulate(record.constants.begin(), record.constants.end(), u64(0),
+                           [](u64 sum, const ConstantSlice& slice) {
+                               return sum + 12u + slice.bytes.size();
+                           });
 }
 
 void WriteRecord(Writer& out, const Record& record) {
@@ -283,11 +294,19 @@ bool Serialize(const File& file, std::vector<u8>& out, std::string* error) {
         }
         return false;
     }
+    u64 payload_bytes = 0;
     for (const Record& record : file.records) {
         std::string why;
         if (!CheckRecord(record, &why)) {
             if (error != nullptr) {
                 *error = why;
+            }
+            return false;
+        }
+        payload_bytes += RecordSize(record);
+        if (HeaderSize + payload_bytes > MaxFileBytes) {
+            if (error != nullptr) {
+                *error = "capture is larger than 256 MiB";
             }
             return false;
         }
@@ -317,6 +336,12 @@ bool Serialize(const File& file, std::vector<u8>& out, std::string* error) {
 
 bool Deserialize(std::span<const u8> data, File& out, std::string* error) {
     out.records.clear();
+    if (data.size() > MaxFileBytes) {
+        if (error != nullptr) {
+            *error = "file size is out of range";
+        }
+        return false;
+    }
     Header header;
     if (!ReadHeader(data, header, error)) {
         return false;
