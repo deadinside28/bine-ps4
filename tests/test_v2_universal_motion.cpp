@@ -8,10 +8,13 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "render/v2_motion_bind.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/plan/motion_plan.h"
@@ -462,6 +465,76 @@ void TestInstanceHistory() {
     }
 }
 
+// --- the instance matrix identity ---------------------------------------------------------
+
+void TestInstanceMatrixHash() {
+    using Vulkan::V2Motion::HashInstanceMatrix;
+    // A static 3x4 [R|t] whose components are exact multiples of 1/64: a few ULP of noise cannot
+    // cross a quantization step's rounding boundary.
+    const std::array<float, 12> base = {
+        0.703125f, 0.0f, -0.703125f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.703125f, 0.0f, 0.703125f, 0.0f,
+    };
+    std::array<float, 12> noisy = base;
+    for (float& component : noisy) {
+        component += 2e-6f; // the noise the CPU's matrix rebuild adds
+    }
+    std::array<float, 12> negative_zero = base;
+    negative_zero[1] = -0.0f;
+    negative_zero[3] = -0.0f;
+    Expect(HashInstanceMatrix(base.data(), 48, true) ==
+               HashInstanceMatrix(noisy.data(), 48, true),
+           "quantized: a few ULP of noise keep the instance's identity");
+    Expect(HashInstanceMatrix(base.data(), 48, true) ==
+               HashInstanceMatrix(negative_zero.data(), 48, true),
+           "quantized: -0.0 and +0.0 are the same matrix");
+    std::array<float, 12> moved = base;
+    moved[3] = 0.02f;
+    Expect(HashInstanceMatrix(base.data(), 48, true) !=
+               HashInstanceMatrix(moved.data(), 48, true),
+           "quantized: a 2 cm move changes the identity");
+    // BB_V2_INSTANCE_QUANTIZE=0: the raw bytes, where the same noise does change the hash.
+    Expect(HashInstanceMatrix(base.data(), 48, false) !=
+               HashInstanceMatrix(noisy.data(), 48, false),
+           "raw fallback: noise changes the hash");
+    Expect(HashInstanceMatrix(base.data(), 48, false) !=
+               HashInstanceMatrix(negative_zero.data(), 48, false),
+           "raw fallback: -0.0 is a different byte pattern");
+    // A non-finite or out-of-range component does not reach llround: the quantized hash is the
+    // same as the raw one (the fallback), so it cannot overflow or merge distinct matrices.
+    std::array<float, 12> nan = base;
+    nan[5] = std::numeric_limits<float>::quiet_NaN();
+    Expect(HashInstanceMatrix(nan.data(), 48, true) == HashInstanceMatrix(nan.data(), 48, false),
+           "quantized: a NaN matrix falls back to the raw hash");
+    std::array<float, 12> inf = base;
+    inf[7] = std::numeric_limits<float>::infinity();
+    Expect(HashInstanceMatrix(inf.data(), 48, true) == HashInstanceMatrix(inf.data(), 48, false),
+           "quantized: an infinite matrix falls back to the raw hash");
+    std::array<float, 12> huge = base;
+    huge[0] = 1e20f;
+    Expect(HashInstanceMatrix(huge.data(), 48, true) == HashInstanceMatrix(huge.data(), 48, false),
+           "quantized: an out-of-range component falls back to the raw hash");
+    // A 4x4 record: the quantized identity is the 3x4 [R|t]; the last row is ignored, while the
+    // raw fallback still hashes all 64 bytes.
+    std::array<float, 16> affine4 = {};
+    std::copy(base.begin(), base.end(), affine4.begin());
+    affine4[15] = 1.0f;
+    std::array<float, 16> other_row = affine4;
+    other_row[12] = 1.0f; // a projective row, not an affine matrix
+    Expect(HashInstanceMatrix(affine4.data(), 64, true) ==
+               HashInstanceMatrix(other_row.data(), 64, true),
+           "quantized: a 64-byte record hashes only its 3x4");
+    Expect(HashInstanceMatrix(affine4.data(), 64, false) !=
+               HashInstanceMatrix(other_row.data(), 64, false),
+           "raw fallback: a 64-byte record hashes all its bytes");
+    setenv("BB_V2_INSTANCE_QUANTIZE", "0", 1);
+    Expect(!Vulkan::V2Motion::InstanceQuantizeEnabled(), "BB_V2_INSTANCE_QUANTIZE=0 disables");
+    setenv("BB_V2_INSTANCE_QUANTIZE", "1", 1);
+    Expect(Vulkan::V2Motion::InstanceQuantizeEnabled(), "BB_V2_INSTANCE_QUANTIZE=1 enables");
+    unsetenv("BB_V2_INSTANCE_QUANTIZE");
+}
+
 } // namespace
 
 int main() {
@@ -471,6 +544,7 @@ int main() {
     TestPlanWithoutPosition();
     TestTrackerCamera();
     TestInstanceHistory();
+    TestInstanceMatrixHash();
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);
         return 1;
