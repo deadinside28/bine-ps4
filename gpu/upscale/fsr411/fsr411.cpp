@@ -133,6 +133,20 @@ uint32_t CeilDiv(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
 }
 
+/// The thread count of a border clear (_post pass), as its shader counts it: `kx` cells right of
+/// the tensor in each of its rows, one halo row above and below, and the same for `ky` rows. It is
+/// zero only when the tensor is empty (no cell of the tier's allocation to clear).
+uint32_t BorderThreads(uint32_t w, uint32_t h, uint32_t tier_w, uint32_t tier_h, uint32_t align) {
+    if (!w || !h) {
+        return 0;
+    }
+    const uint32_t tw = (tier_w + align - 1) / align * align;
+    const uint32_t kx = w <= tw ? std::min(tw + 1 - w, align + 1) : align + 1;
+    const uint32_t ky = h <= tier_h ? std::min(tier_h + 1 - h, 1u) : 1u;
+    const uint32_t row = w + 1 + kx;
+    return row + h + h * kx + row * ky;
+}
+
 uint16_t FloatToHalf(float f) {
     uint32_t x;
     std::memcpy(&x, &f, 4);
@@ -381,12 +395,17 @@ struct Upscaler::Impl {
     /// which runs the original (postpass_orig.spv). RDNA3 and later have cooperative matrices.
     /// BB_FSR411_POSTPASS=lds or orig picks one.
     bool lds_postpass = true;
+    /// BB_FSR411_SKIP_EMPTY_BORDER=0: record the _post dispatch even when its border region has no
+    /// cells (the shader's own bounds check would return every thread; for the current tiers the
+    /// halo always has cells, so the guard is inert until a model has an empty border).
+    bool skip_empty_border = true;
 
     Impl(VkPhysicalDevice p, VkDevice d, std::string dir_, Features features)
         : physical{p}, device{d}, dir{std::move(dir_)} {
         const char* postpass = bb_env("BB_FSR411_POSTPASS");
         lds_postpass = postpass && *postpass ? std::string_view{postpass} != "orig"
                                              : features.fp16_matrices;
+        skip_empty_border = !bb_env_off("BB_FSR411_SKIP_EMPTY_BORDER");
         rules = Choose(dir, features);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
         VkPhysicalDeviceProperties props;
@@ -881,6 +900,14 @@ struct Upscaler::Impl {
                 continue;
             }
             const Pass& p = passes[index];
+            if (desc.kind == Kind::Border && skip_empty_border) {
+                // A _post dispatch whose border region has no cells: nothing to bind or record.
+                const uint32_t level = desc.level;
+                if (!BorderThreads(aw >> level, ah >> level, (tier2160 ? 3840u : 1920u) >> level,
+                                   (tier2160 ? 2160u : 1080u) >> level, rules->post_align)) {
+                    continue;
+                }
+            }
             std::vector<VkWriteDescriptorSet> writes;
             std::vector<VkDescriptorImageInfo> images;
             std::vector<VkDescriptorBufferInfo> buffers;
@@ -949,13 +976,9 @@ struct Upscaler::Impl {
                 // Clears the border of a tensor: threads as the shader counts them (it stops the
                 // rest) from the tensor size and the tier's allocation (aligned).
                 const uint32_t level = desc.level;
-                const uint32_t w = aw >> level, h = ah >> level;
-                const uint32_t align = rules->post_align;
-                const uint32_t tw = ((tier2160 ? 3840u : 1920u) >> level) + align - 1;
-                const uint32_t th = (tier2160 ? 2160u : 1080u) >> level;
-                const uint32_t kx = std::min(tw / align * align + 1 - w, align + 1);
-                const uint32_t ky = std::min(th + 1 - h, 1u);
-                const uint32_t threads = (w + 1 + kx) + h + h * kx + (w + 1 + kx) * ky;
+                const uint32_t threads =
+                    BorderThreads(aw >> level, ah >> level, (tier2160 ? 3840u : 1920u) >> level,
+                                  (tier2160 ? 2160u : 1080u) >> level, rules->post_align);
                 gx = CeilDiv(threads, p.refl.local_size[0]);
                 break;
             }

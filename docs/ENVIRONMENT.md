@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (257)
+## Tuning (259)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -182,6 +182,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FSR3_FP32` | =1: FSR 3.1 without its FP16 shader variants (#85) |
 | `BB_FSR3_WAVE32` | =1: FSR 3.1 without its wave64 shader variants (#85) |
 | `BB_FSR411_SCRATCH` | =bytes: FSR 4.1.1 replay scratch buffer size (default: per model; diagnostics) |
+| `BB_FSR411_SKIP_EMPTY_BORDER` | =0: FSR 4.1.1 records model border clears (_post) that have no cells to write |
 | `BB_FSR4_LINEAR` | =0: FSR 4 gets the encoded frame as before |
 | `BB_FSR4_OPT` | =0: FSR 4 v07 passes without the optimized set (opt/) |
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
@@ -762,7 +763,7 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 | `BB_USER_DIR` | the user folder (saves, settings; set by run.py) |
 | `BB_VBLANK_HZ` | =N (default 60, 0: 480): the guest vblank rate (1000 for uncapped; set by run.py) |
 
-## Build (14)
+## Build (15)
 
 Read by the build and packaging scripts only.
 
@@ -771,6 +772,7 @@ Read by the build and packaging scripts only.
 | `BB_FSR4CAP_CHECKED` | internal to tools/fsr4cap: the tools were checked |
 | `BB_FSR4CAP_FP8` | =1: also the FP8 FSR 4.1.1 variant through Proton's emulation; 0: never |
 | `BB_FSR4CAP_ON_HOST` | set: the FSR 4.1.1 capture runs without systemd-run |
+| `BB_FSR4CAP_OPT` | =0: the FSR 4.1.1 asset build keeps AMD's SPIR-V (no bit-exact rewrites) |
 | `BB_FSR4CAP_RUNNER` | =steam: the FSR 4.1.1 capture uses Steam's runtime |
 | `BB_FSR4CAP_SHELL` | internal to tools/fsr4cap: already inside the nix shell with the tools |
 | `BB_FSR4CAP_SPOOF` | =0: the FSR 4.1.1 capture does not present an RDNA4 GPU to AMD's DLL |

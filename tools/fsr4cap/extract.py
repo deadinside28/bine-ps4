@@ -6,7 +6,8 @@
 # FP8 matrix variant).
 #
 #   extract.py <dxil-spirv> <capture root> <output dir>
-# (spirv-dis, spirv-as from SPIRV-Tools on PATH: the postpass is rewritten by postpass_lds.py.)
+# (spirv-dis, spirv-as from SPIRV-Tools on PATH: prepass, postpass and model passes are rewritten
+# by the bit-exact scripts in this directory, see fsr4opt.py; BB_FSR4CAP_OPT=0 turns that off.)
 #
 # Per (tier, model) set: the shaders of one frame translated to SPIR-V (dxil-spirv with
 # --class-bindings: binding = register + 32 * class, SRV/UAV/CBV/sampler), named after the pass,
@@ -19,7 +20,11 @@
 #
 # It also checks the rules vk_fsr411.cpp uses against every capture: the dispatch sequence, the
 # group counts, the tensor size table and the frame constants. A mismatch is an error.
-import glob, hashlib, math, os, re, struct, subprocess, sys
+import glob, hashlib, math, os, re, shutil, struct, subprocess, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fsr4opt  # noqa: E402  (the bit-exact rewrites, zgauthier2000/fsr4-shader-performance-overrides)
+
 
 dxil_spirv, root, out = sys.argv[1:4]
 FLAGS = ['--enable-shader-i8-dot', '--ssbo-uav', '--ssbo-srv', '--class-bindings', '--use-reflection-names',
@@ -229,6 +234,36 @@ def translate(path, spv, flags, env):
     return (int(wave[1]) if wave else 0), 'OpCapability CooperativeMatrixKHR' in asm
 
 
+def disassemble(spv):
+    return subprocess.run(['spirv-dis', spv], check=True, capture_output=True, text=True).stdout
+
+
+def assemble(asm, spv):
+    subprocess.run(['spirv-as', '--target-env', 'spv1.3', '-', '-o', spv], input=asm,
+                   check=True, text=True)
+
+
+def rewrite(d, name, spv):
+    """The bit-exact rewrites of zgauthier2000/fsr4-shader-performance-overrides (fsr4opt.py).
+    A pass that does not know this shader's structure keeps AMD's code: extraction never fails."""
+    if not fsr4opt.enabled():
+        return
+    original = open(spv, 'rb').read()
+
+    def keep(why):
+        print(f'{d}/{name}: kept AMD SPIR-V ({why})')
+
+    try:
+        asm = disassemble(spv)
+        new = fsr4opt.apply(name, asm, log=keep)
+        if new != asm:
+            assemble(new, spv)
+    except (OSError, subprocess.SubprocessError) as error:
+        with open(spv, 'wb') as f:
+            f.write(original)
+        keep(f'{type(error).__name__}: {error}')
+
+
 def write_set(d, entry, variant, flags, env):
     os.makedirs(d, exist_ok=True)
     for name, path in entry['dxil'].items():
@@ -239,20 +274,14 @@ def write_set(d, entry, variant, flags, env):
         if (wave == 32) != matrices or wave not in (0, 32):
             sys.exit(f'{d}/{name}: wave size heuristic {wave}, cooperative matrices {matrices}: '
                      f'vk_fsr411.cpp would pick another subgroup size')
-        if name == 'postpass' and variant in ('int8', 'navi2'):
-            # Stores through workgroup memory (bit-exact, ~2.3x faster): postpass_lds.py.
-            os.replace(spv, os.path.join(d, 'postpass_orig.spv'))
-            asm = subprocess.run(['spirv-dis', os.path.join(d, 'postpass_orig.spv')], check=True,
-                                 capture_output=True, text=True).stdout
-            # bbport-run.exe (Windows, PyInstaller) runs scripts itself: --run-script.
-            python = [sys.executable] + (['--run-script'] if getattr(sys, 'frozen', False) else [])
-            run = subprocess.run([*python, os.path.join(os.path.dirname(__file__), 'postpass_lds.py')],
-                                 input=asm, capture_output=True, text=True)
-            if run.returncode != 0:
-                sys.exit(f'postpass_lds.py failed on {d}/postpass:\n{run.stderr}')
-            lds = run.stdout
-            subprocess.run(['spirv-as', '--target-env', 'spv1.3', '-', '-o', spv], input=lds, check=True,
-                           text=True)
+        if name == 'postpass' and variant in ('int8', 'navi2', 'lite'):
+            # The original stays: vk_fsr411.cpp runs it on RDNA2, where the LDS stores are slower.
+            original = os.path.join(d, 'postpass_orig.spv')
+            os.replace(spv, original)
+            shutil.copyfile(original, spv)
+            rewrite(d, name, spv)
+        elif variant in ('int8', 'navi2', 'lite'):
+            rewrite(d, name, spv)
     open(os.path.join(d, 'initializer.bin'), 'wb').write(entry['init'])
 
 
