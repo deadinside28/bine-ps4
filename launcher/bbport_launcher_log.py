@@ -3,6 +3,7 @@
 """The launcher's log page: the game's output, copy and export."""
 
 from bbport_launcher_common import *  # noqa: F401,F403
+from bbport_launcher_support import archive_from_output, collect_command
 
 
 class LogPage:
@@ -19,6 +20,13 @@ class LogPage:
         self.log_scroller = scroller
         box.append(scroller)
         bar = Gtk.ActionBar()
+        # One click: tools/collect-logs.sh packs the newest logs, version and hardware.
+        self.collect_log_button = Gtk.Button(
+            label=tr("Собрать логи"),
+            tooltip_text=tr("Собирает свежие логи, версию и железо в один .tar.gz для обращения. "
+                            "Сохранения, файлы игры и кэши шейдеров не включаются"))
+        self.collect_log_button.connect("clicked", self.on_collect_logs)
+        bar.pack_start(self.collect_log_button)
         self.export_log_button = Gtk.Button(label=tr("Экспорт журнала…"))
         self.export_log_button.connect("clicked", self.on_export_log)
         bar.pack_end(self.export_log_button)
@@ -64,6 +72,38 @@ class LogPage:
                 return
             self.toasts.add_toast(Adw.Toast(title=tr("Журнал сохранён: {}").format(chosen.get_path())))
         dialog.save(self, None, finish)
+
+    def on_collect_logs(self, _button):
+        command = collect_command(PORT_DIR, DATA_DIR)
+        if command is None:
+            self.toasts.add_toast(Adw.Toast(title=tr("Не найден tools/collect-logs.sh")))
+            return
+        self.collect_log_button.set_sensitive(False)
+        try:
+            process = Gio.Subprocess.new(
+                command, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        except GLib.Error as error:
+            self.collect_log_button.set_sensitive(True)
+            self.toasts.add_toast(Adw.Toast(title=tr("Не удалось собрать логи: {}").format(error.message)))
+            return
+
+        def finish(process, result):
+            self.collect_log_button.set_sensitive(True)
+            try:
+                _ok, output, _err = process.communicate_utf8_finish(result)
+            except GLib.Error as error:
+                self.toasts.add_toast(Adw.Toast(
+                    title=tr("Не удалось собрать логи: {}").format(error.message)))
+                return
+            archive = archive_from_output(output or "")
+            if process.get_exit_status() != 0 or not archive:
+                lines = (output or "").strip().splitlines()
+                self.toasts.add_toast(Adw.Toast(
+                    title=tr("Не удалось собрать логи: {}").format(lines[-1] if lines else "?")))
+                return
+            self.append_log(tr("Архив логов: {}").format(archive) + "\n")
+            self.toasts.add_toast(Adw.Toast(title=tr("Архив логов: {}").format(archive)))
+        process.communicate_utf8_async(None, None, finish)
 
     def append_log(self, text):
         buffer = self.log_view.get_buffer()

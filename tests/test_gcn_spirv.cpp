@@ -36,6 +36,7 @@
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/isa.h"
+#include "shader/v2/inject.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/plan/plan.h"
@@ -108,7 +109,8 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
               const Spirv::GeometryInfo* geometry = nullptr, bool refusal_expected = false,
               const Spirv::TessellationInfo* tess = nullptr,
               const Spirv::VertexStageInfo* vertex = nullptr,
-              const Spirv::FragmentStageInfo* fragment = nullptr, bool table = false) {
+              const Spirv::FragmentStageInfo* fragment = nullptr, bool table = false,
+              const Inject::Program* injection = nullptr) {
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(insts, cfg, &cfg_error)) {
@@ -151,7 +153,7 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
     const Plan::Plan plan = Plan::BuildPlan(ir);
     if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
                          subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
-                         false, true, nullptr, nullptr, nullptr, table)) {
+                         false, true, nullptr, injection, nullptr, table)) {
         if (refusal_expected) {
             return false;
         }
@@ -3294,6 +3296,62 @@ void TestVertexMotion() {
            "vertex motion: no BDA extension without the flag");
 }
 
+// A mod injection's `vertex_pos` (docs/mods/injections.md): the first float fetch attribute's xyz
+// through the program's own VGPR path. The module must validate with and without an attribute,
+// and the injection must change the module (one more push-constant block, the position reads).
+void TestInjectionVertexPosition() {
+    GcnInst mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(mov, 0, OperandField::LiteralConst, 0x3f800000);
+    Dst(mov, 0, OperandField::VectorGPR, 8);
+    GcnInst exp = MakeExp(12, 0xf);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(exp, i, OperandField::VectorGPR, 8);
+    }
+    GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{mov, exp, end};
+
+    Inject::Program trample;
+    std::string parse_error;
+    std::array<float, 16> params{};
+    Expect(Inject::Parse("vec3 away = vertex_pos - mod_params[0].xyz;\n"
+                         "float push = clamp(1.0 - length(away) / mod_params[0].w, 0.0, 1.0);\n"
+                         "vec3 dir = normalize(away + 0.001);\n"
+                         "clip.xyz += dir * push * clip.w * 0.5;\n",
+                         params, trample, parse_error),
+           parse_error);
+
+    Spirv::VertexStageInfo vertex;
+    vertex.num_input_vgprs = 3;
+    Spirv::VertexInputAttribute attribute;
+    attribute.location = 0;
+    attribute.dest_vgpr = 4;
+    vertex.attributes.push_back(attribute);
+
+    std::vector<u32> plain_words, words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, plain_words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, &vertex)) {
+        return;
+    }
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, &vertex, nullptr, false, &trample)) {
+        return;
+    }
+    Expect(Validate(words), "injection vertex_pos: module validates");
+    Expect(words.size() > plain_words.size(), "injection vertex_pos: the injection adds code");
+    Expect(CountOpcode(words, spv::Op::OpExtInst) >= 2,
+           "injection vertex_pos: length/normalize/clamp are emitted");
+
+    // A vertex program with no float attribute: vertex_pos is the zero vector, not a failure.
+    Spirv::VertexStageInfo bare;
+    bare.num_input_vgprs = 3;
+    std::vector<u32> bare_words;
+    if (Generate(insts, Spirv::Stage::Vertex, bare_words, error, nullptr, nullptr, 64, nullptr,
+                 nullptr, false, nullptr, &bare, nullptr, false, &trample)) {
+        Expect(Validate(bare_words), "injection vertex_pos: no attribute still validates");
+    }
+}
+
 int main() {
     TestMultiWordScalarLoad();
     TestSelectionWithPhi();
@@ -3345,6 +3403,7 @@ int main() {
     TestDomainStage();
     TestVertexStageInputs();
     TestVertexMotion();
+    TestInjectionVertexPosition();
     if (failures == 0) {
         std::printf("PASS: SPIR-V generation, SSA words, structured flow and refusal gates\n");
         return 0;

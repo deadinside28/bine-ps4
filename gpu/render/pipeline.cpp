@@ -14,6 +14,7 @@
 #include "render/bindless.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline.h"
+#include "bine_dev_inspector.h"
 #include "render/scheduler.h"
 #include "render/shader_stats.h"
 #include "shader/abi_v2/bindings.h"
@@ -713,6 +714,32 @@ vk::PipelineColorBlendAttachmentState BlendAttachment(const Instance& instance,
     return state;
 }
 
+/// bine-dev-sdk: hands the pair's v2 plans to BineQueryDrawSemantics (once per pipeline).
+void NoteDevSemantics(
+    std::span<const Shader::Info*, MaxShaderStages> infos,
+    const std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages>& descriptors,
+    const std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages>& motion,
+    const std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages>& upscale) {
+    constexpr u32 vertex = u32(Shader::SwStage::Vertex);
+    constexpr u32 fragment = u32(Shader::SwStage::Fragment);
+    if (infos[vertex] == nullptr || descriptors[vertex] == nullptr) {
+        return;
+    }
+    BineDev::PipelinePlans plans;
+    plans.vs_hash = infos[vertex]->pgm_hash;
+    plans.vs_motion = motion[vertex];
+    plans.vs_hints = &upscale[vertex];
+    plans.num_descriptors = u32(descriptors[vertex]->size());
+    if (infos[fragment] != nullptr) {
+        plans.ps_hash = infos[fragment]->pgm_hash;
+        if (descriptors[fragment] != nullptr) {
+            plans.ps_hints = &upscale[fragment];
+            plans.num_descriptors += u32(descriptors[fragment]->size());
+        }
+    }
+    BineDev::NotePipeline(plans);
+}
+
 } // namespace
 
 GraphicsPipeline::GraphicsPipeline(
@@ -744,6 +771,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
     std::ranges::copy(infos, stages.begin());
+    NoteDevSemantics(infos, v2_descriptors_, v2_motion_, v2_upscale_);
     CreateLayouts(AllGraphicsStageBits, "Graphics", GetDebugString());
     const std::vector<Shader::RuntimeInfo> stage_runtime_infos(runtime_infos.begin(),
                                                                runtime_infos.end());
