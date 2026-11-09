@@ -622,6 +622,15 @@ bool Rasterizer::CopyRingMemoized(
         return false;
     }
     if (offset) {
+        // The callers of a real memo hit check LayerMirrored first; a probe runs before that
+        // check. A mirror that appeared after the entry was made (without a generation bump)
+        // makes the older ring copy unsafe to bind: fall back to the direct path's checks.
+        if (probe_only && buffer_cache.LayerMirrored(address, size)) {
+            if (hot_consts) {
+                hot_consts->Cancel();
+            }
+            return false;
+        }
         ++ring_memo_hits;
         ring_memo_saved += size;
     } else {
@@ -859,6 +868,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             memory->CopySparseMemory(address, dst, size);
         }
         constant_ring->Flush(*offset, size);
+        if (hot_consts) {
+            hot_consts->Copied(size);
+        }
         out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
         return true;
     };
@@ -1008,8 +1020,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             !constants_in_place) {
             // BB_GNM_DIRECT_CONSTS: a range already copied into the ring this tick (the memo's
             // ChunkEpoch stamp says the bytes did not change) is bound there: ~2 ns, no
-            // TryResolveDirect per binding. The direct binding only helps the first bind.
-            if (gnm_direct && RingMemoOn() &&
+            // TryResolveDirect per binding. The direct binding only helps the first bind. With
+            // resolve workers nothing is copied on this thread, so the memo cannot have an entry:
+            // a probe would only pay its checks.
+            if (gnm_direct && RingMemoOn() && !resolvers &&
                 CopyRingMemoized(index, address, size, alignment, out, /*probe_only=*/true)) {
                 continue;
             }
