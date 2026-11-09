@@ -901,9 +901,13 @@ void TestFlatInterpInput() {
 }
 
 void TestFlatMovInterp() {
-    // V_INTERP_MOV_F32 on a FLAT_SHADE slot reads the flat value through the host's Flat input:
-    // select 2 is P0 itself (no delta), selects 0/1 are the P10/P20 - P0 delta of equal values.
-    auto generate = [](u32 selector, u32 chan, std::vector<u32>& words, Spirv::Error& error) {
+    // V_INTERP_MOV_F32 on a FLAT_SHADE slot reads the flat value through the host's Flat input.
+    // The old translator reads vertex (select + 1) % 3 (select 0 = P10, 1 = P20, 2 = P0) and,
+    // for select 0/1 on a slot that is not USE_DEFAULT-passthrough, subtracts P0; every vertex of
+    // a flat slot carries one value, so v2 emits the same subtraction of that value from itself
+    // (an equal NaN pair keeps its old result) and nothing for P0 or a passthrough slot.
+    auto generate = [](u32 selector, u32 chan, bool passthrough, bool flat, bool is_default,
+                       std::vector<u32>& words, Spirv::Error& error, bool refusal_expected) {
         GcnInst mov = Make("V_INTERP_MOV_F32", Encoding::VINTRP,
                            InstCategory::VectorInterpolation);
         mov.control.vintrp.attr = 0;
@@ -916,29 +920,52 @@ void TestFlatMovInterp() {
         Spirv::FragmentStageInfo fragment;
         fragment.num_inputs = 1;
         fragment.inputs[0].location = 2;
-        fragment.inputs[0].is_flat = true;
+        fragment.inputs[0].is_flat = flat;
+        fragment.inputs[0].is_default = is_default;
+        fragment.inputs[0].is_passthrough = passthrough;
         return Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
-                        nullptr, nullptr, false, nullptr, nullptr, &fragment);
+                        nullptr, nullptr, refusal_expected, nullptr, nullptr, &fragment);
     };
+    struct Case {
+        u32 selector;
+        bool passthrough;
+        int deltas; ///< OpFSub count: the P10/P20 - P0 delta of the old translator
+        const char* name;
+    };
+    const Case cases[] = {
+        {0, false, 1, "flat MOV select 0 (P10)"},
+        {1, false, 1, "flat MOV select 1 (P20)"},
+        {2, false, 0, "flat MOV select 2 (P0)"},
+        {0, true, 0, "flat MOV select 0, passthrough"},
+        {1, true, 0, "flat MOV select 1, passthrough"},
+        {2, true, 0, "flat MOV select 2, passthrough"},
+    };
+    for (const Case& c : cases) {
+        for (u32 chan = 0; chan < 4; chan += 3) {
+            std::vector<u32> words;
+            Spirv::Error error;
+            if (!generate(c.selector, chan, c.passthrough, true, false, words, error, false)) {
+                continue;
+            }
+            Expect(Validate(words), c.name);
+            Expect(HasDecoration(words, spv::Decoration::Flat), c.name);
+            ExpectEq(CountOpcode(words, spv::Op::OpLoad), 1, c.name);
+            ExpectEq(CountOpcode(words, spv::Op::OpFSub), c.deltas, c.name);
+        }
+    }
     {
+        // A smooth slot cannot be read per vertex by this module: the pair stays on the old
+        // module instead of producing a wrong value.
         std::vector<u32> words;
         Spirv::Error error;
-        if (!generate(2, 1, words, error)) {
-            return;
-        }
-        Expect(Validate(words), "flat MOV select 2: module validates");
-        Expect(HasDecoration(words, spv::Decoration::Flat), "flat MOV: Flat decoration");
-        ExpectEq(CountOpcode(words, spv::Op::OpLoad), 1, "flat MOV select 2: one input load");
-        ExpectEq(CountOpcode(words, spv::Op::OpFSub), 0, "flat MOV select 2: no P0 delta");
+        const bool ok = generate(0, 1, false, false, false, words, error, true);
+        Expect(!ok && !error.reason.empty(), "smooth MOV is refused");
     }
     {
         std::vector<u32> words;
         Spirv::Error error;
-        if (!generate(0, 2, words, error)) {
-            return;
-        }
-        Expect(Validate(words), "flat MOV select 0: module validates");
-        ExpectEq(CountOpcode(words, spv::Op::OpFSub), 1, "flat MOV select 0: emits the delta");
+        const bool ok = generate(0, 1, false, false, true, words, error, true);
+        Expect(!ok && !error.reason.empty(), "USE_DEFAULT MOV is refused");
     }
 }
 
