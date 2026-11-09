@@ -304,7 +304,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
             if (reusable && memo.valid && memo.tick == tick && memo.second == second &&
                 memo.generation == generation && memo.size == size &&
                 std::memcmp(&memo.sharp, &sharp, sizeof(sharp)) == 0 &&
-                BbMem::ChunkEpoch::StampHolds(memo.epoch, address, size) &&
+                PassEpochHolds(memo.epoch, address, size) &&
                 !buffer_cache.IsRegionGpuModified(address, size)) {
                 buffer = memo.buffer;
                 offset = memo.offset;
