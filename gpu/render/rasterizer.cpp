@@ -948,7 +948,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // bones: its instances find their history by the hash of their matrices, not by their
         // index and the draw's instance count (culling repacks them every frame).
         const GcnV2::Plan::MotionPlan* instance_plan = nullptr;
-        if (instances > 1 && V2InstanceMotionEnabled()) {
+        if (instances > 1 && V2InstanceMotionEnabled() && object_motion->Enabled()) {
             const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
             if (plan != nullptr && plan->has_instance_matrix && !plan->has_bone_palette &&
                 HashV2Instances(*plan, instances, first_instance)) {

@@ -120,25 +120,9 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // The old path's BufferResource of this V#: it carries the cache flags (a texel buffer) and
     // the ring index the v2 plan does not have. The prepared stage's sharps are the same words
     // read by a worker from this draw's flattened user data (validated by TryPreparedPipeline),
-    // so a prepared draw skips the guest read per buffer.
-    u32 buffer_index = ~0u;
-    const Shader::BufferResource* buffer_desc = nullptr;
-    const bool prepared_sharps =
-        prepared != nullptr && prepared->buffer_sharps != nullptr &&
-        prepared->num_buffers == stage.buffers.size();
-    for (u32 i = 0; i < stage.buffers.size(); ++i) {
-        const auto& candidate = stage.buffers[i];
-        if (candidate.IsSpecial()) {
-            continue;
-        }
-        const Gcn::Buffer candidate_sharp =
-            prepared_sharps ? prepared->buffer_sharps[i] : candidate.GetSharp(stage);
-        if (std::memcmp(&candidate_sharp, &sharp, sizeof(sharp)) == 0) {
-            buffer_index = i;
-            buffer_desc = &candidate;
-            break;
-        }
-    }
+    // so a prepared draw skips the guest read per buffer. The search runs only when the range is
+    // not found in the ring: a ring-bound V# resolves by its guest address, and the candidate
+    // loop's sharps (which equal this V# to match) would name the same copy.
     const VAddr address = readable ? VAddr(sharp.base_address) : 0;
     const u64 size = readable ? memory->ClampRangeSize(address, sharp.GetSize()) : 0;
     if (address != 0 && BbGnmObjects::Enabled()) {
@@ -146,17 +130,41 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                                   sharp.num_records);
     }
     // The vertex program's camera and instance matrices (motion plan): where they are.
-    if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex &&
+    if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
         pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
         NoteV2Motion(pipeline, stage, resource, address, size, sharp.GetStride(), false);
     }
     // Stage A copied a small read-only buffer into the ring, and the old path binds that copy
     // (renaming: the guest bytes may be the next draw's already). Fall back to the guest range
     // the way BindGuestBuffer does, with its cache flags.
-    const RingBinding* ring =
-        buffer_index != ~0u ? FindRingBinding(stage, buffer_index) : nullptr;
-    if (ring == nullptr && address != 0) {
-        ring = FindRingBinding(stage, address);
+    const RingBinding* ring = address != 0 ? FindRingBinding(stage, address) : nullptr;
+    if (ring != nullptr && ring->size < size) {
+        // Another V# aliasing this address has a smaller copy: the search below names this
+        // V#'s own copy (the old path's index lookup) instead.
+        ring = nullptr;
+    }
+    u32 buffer_index = ~0u;
+    const Shader::BufferResource* buffer_desc = nullptr;
+    if (ring == nullptr || V2SetSkip::CensusEnabled() || V2SetSkip::SkipEnabled()) {
+        const bool prepared_sharps =
+            prepared != nullptr && prepared->buffer_sharps != nullptr &&
+            prepared->num_buffers == stage.buffers.size();
+        for (u32 i = 0; i < stage.buffers.size(); ++i) {
+            const auto& candidate = stage.buffers[i];
+            if (candidate.IsSpecial()) {
+                continue;
+            }
+            const Gcn::Buffer candidate_sharp =
+                prepared_sharps ? prepared->buffer_sharps[i] : candidate.GetSharp(stage);
+            if (std::memcmp(&candidate_sharp, &sharp, sizeof(sharp)) == 0) {
+                buffer_index = i;
+                buffer_desc = &candidate;
+                break;
+            }
+        }
+    }
+    if (ring == nullptr && buffer_index != ~0u) {
+        ring = FindRingBinding(stage, buffer_index);
     }
     // BB_SHADER_V2_BUFFER_LOG=<pgm hash|all>: which V# the module sees and whether the bind
     // comes from the ring.
