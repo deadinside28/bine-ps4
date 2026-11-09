@@ -6,15 +6,15 @@
 // fixed-function state that cannot be dynamic; compute pipelines by their shader permutation.
 #pragma once
 
-#include <array>
 #include <atomic>
+#include <optional>
+#include <array>
 #include <condition_variable>
 #include <functional>
-#include <mutex>
-#include <optional>
 #include <span>
 #include <string>
 #include <vector>
+#include <mutex>
 
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
@@ -45,9 +45,9 @@ class Scheduler;
 class DescriptorHeap;
 
 static constexpr auto AllGraphicsStageBits =
-    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eTessellationControl |
-    vk::ShaderStageFlagBits::eTessellationEvaluation | vk::ShaderStageFlagBits::eGeometry |
-    vk::ShaderStageFlagBits::eFragment;
+    vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eGeometry |
+    vk::ShaderStageFlagBits::eTessellationEvaluation |
+    vk::ShaderStageFlagBits::eTessellationControl | vk::ShaderStageFlagBits::eVertex;
 
 static constexpr u32 MaxShaderStages = static_cast<u32>(Shader::SwStage::NumLogicalStages);
 static constexpr u32 MaxVertexBufferCount = 32;
@@ -57,8 +57,8 @@ using VertexInputs = boost::container::static_vector<T, MaxVertexBufferCount>;
 
 class Pipeline {
 public:
-    Pipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
-             const Shader::Profile& profile, bool is_compute);
+    Pipeline(Instance const& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+             Shader::Profile const& profile, bool compute);
     virtual ~Pipeline();
 
     /// Waits for a deferred compile (the recording threads ask when they record the draw).
@@ -82,20 +82,18 @@ public:
         return deferred;
     }
 
-    vk::PipelineLayout GetLayout() const noexcept {
+    [[nodiscard]] vk::PipelineLayout GetLayout() const noexcept {
         return *pipeline_layout;
     }
 
     /// The stages present (the compute slot, or the graphics ones), null where absent.
-    auto GetStages() const {
+    [[nodiscard]] auto GetStages() const {
         static_assert(static_cast<u32>(Shader::SwStage::Compute) == Shader::MaxStageTypes - 1);
-        if (is_compute) {
-            return std::span{stages.cend() - 1, stages.cend()};
-        }
-        return std::span{stages.cbegin(), stages.cend() - 1};
+        return is_compute ? std::span{stages.cend() - 1, stages.cend()}
+                          : std::span{stages.cbegin(), stages.cend() - 1};
     }
 
-    const Shader::Info& GetStage(Shader::SwStage stage) const noexcept {
+    [[nodiscard]] const Shader::Info& GetStage(Shader::SwStage stage) const noexcept {
         return *stages[u32(stage)];
     }
 
@@ -113,22 +111,22 @@ public:
 
     /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).
     [[nodiscard]] std::span<const ShaderV2::DescriptorBinding> V2Descriptors(
-        u32 sw_stage) const noexcept {
-        return v2_descriptors[sw_stage];
+        u32 stage) const noexcept {
+        return v2_descriptors[stage];
     }
 
     /// The vertex program's POS0 motion plan of a v2 stage (null for the old path or a
     /// fragment module). The universal camera tracker and instance history read it.
-    [[nodiscard]] const GcnV2::Plan::MotionPlan* V2MotionPlan(u32 sw_stage) const noexcept {
-        return v2_motion_present[sw_stage] ? &v2_motion[sw_stage] : nullptr;
+    [[nodiscard]] const GcnV2::Plan::MotionPlan* V2MotionPlan(u32 stage) const noexcept {
+        return v2_motion_present[stage] ? &v2_motion[stage] : nullptr;
     }
 
     /// The upscale hints of a v2 stage, nullptr for a stage on the old path.
-    [[nodiscard]] const GcnV2::Plan::UpscaleHints* V2Upscale(u32 sw_stage) const noexcept {
-        return (v2_stages & (1u << sw_stage)) != 0 ? &v2_upscale[sw_stage] : nullptr;
+    [[nodiscard]] const GcnV2::Plan::UpscaleHints* V2Upscale(u32 stage) const noexcept {
+        return (v2_stages & (1u << stage)) != 0 ? &v2_upscale[stage] : nullptr;
     }
 
-    bool IsCompute() const {
+    [[nodiscard]] bool IsCompute() const {
         return is_compute;
     }
 
@@ -163,6 +161,8 @@ public:
     }
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
+    using ImageInfos = std::span<const vk::DescriptorImageInfo>;
+    using BufferInfos = std::span<const vk::DescriptorBufferInfo>;
     /// Records the push data and the descriptors. `image_infos` and `buffer_infos`: the arrays
     /// the writes point into, if known (their descriptors are then copied for the recording
     /// thread in one piece each); `table_infos` is the v2 binder's separate constant-table array
@@ -171,10 +171,9 @@ public:
     /// AbiV2::BindlessPushData when HasBindless().
     /// `table_row`: this draw's row in the set-2 per-draw table when UsesTable(); the push
     /// constant then carries the row index instead of the PushData block.
-    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
-                       std::span<const vk::DescriptorImageInfo> image_infos = {},
-                       std::span<const vk::DescriptorBufferInfo> buffer_infos = {},
-                       std::span<const vk::DescriptorBufferInfo> table_infos = {},
+    void BindResources(DescriptorWrites& writes, Shader::PushData const& push_data,
+                       ImageInfos image_infos = {}, BufferInfos buffer_infos = {},
+                       BufferInfos table_infos = {},
                        const Shader::AbiV2::ModPushData* mod_push = nullptr,
                        const Shader::AbiV2::BindlessPushData* bindless_push = nullptr,
                        u32 table_row = ~0u) const;
@@ -195,18 +194,18 @@ protected:
 
     const Instance& instance;
     Scheduler& scheduler;
-    DescriptorHeap& desc_heap;
     const Shader::Profile& profile;
-    vk::UniquePipeline pipeline;
+    DescriptorHeap& desc_heap;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
+    vk::UniquePipeline pipeline;
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
-    bool uses_push_descriptors{};
     bool is_compute;
+    bool uses_push_descriptors{};
     u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
-    bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
+    bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
     vk::UniqueDescriptorSetLayout table_gap_layout; ///< an empty set 1 between set 0 and the table
     ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
     std::array<float, 16> mod_params{}; ///< the injection's params[0..3]
@@ -216,19 +215,20 @@ protected:
     std::array<GcnV2::Plan::MotionPlan, Shader::MaxStageTypes> v2_motion{};
     std::array<bool, Shader::MaxStageTypes> v2_motion_present{};
     std::array<GcnV2::Plan::UpscaleHints, Shader::MaxStageTypes> v2_upscale{};
-    std::atomic<bool> compiled{true};
-    bool deferred = false;
     mutable std::mutex compile_mutex;
     mutable std::condition_variable compile_cv;
+    bool deferred = false;
+    std::atomic<bool> compiled{true};
 };
 
 struct ComputePipelineKey {
-    size_t value;
+    std::size_t value;
 
-    friend bool operator==(const ComputePipelineKey&, const ComputePipelineKey&) = default;
+    [[nodiscard]] friend bool operator==(const ComputePipelineKey&,
+                                        const ComputePipelineKey&) = default;
 
-    void Serialize(Serialization::Archive& ar) const;
     bool Deserialize(Serialization::Archive& ar);
+    void Serialize(Serialization::Archive& ar) const;
 };
 
 class ComputePipeline : public Pipeline {
@@ -237,19 +237,19 @@ public:
     struct SerializationSupport {
         u32 dummy{};
 
-        void Serialize(Serialization::Archive& ar) const;
         bool Deserialize(Serialization::Archive& ar);
+        void Serialize(Serialization::Archive& ar) const;
     };
 
     /// `preloading`: recreated from the pipeline cache (a driver rejection is corrupt data).
     /// `v2_descriptors` (BB_SHADER_V2=on): the module came from the v2 translator, so the layout is
     /// the v2 ABI's (the user-data SSBO and the Plan slots), not the backend's fixed bindings.
-    ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
-                    const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
-                    ComputePipelineKey compute_key, const Shader::Info& info,
-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
-                    const Deferral* deferral = nullptr,
-                    const std::vector<ShaderV2::DescriptorBinding>* v2_descriptors = nullptr);
+    ComputePipeline(Instance const& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+                    Shader::Profile const& profile, vk::PipelineCache cache,
+                    ComputePipelineKey key, const Shader::Info& program_info,
+                    vk::ShaderModule shader_module, SerializationSupport& serialization,
+                    bool from_cache, const Deferral* deferred_compile = nullptr,
+                    const std::vector<ShaderV2::DescriptorBinding>* descriptors_v2 = nullptr);
     ~ComputePipeline() override;
 
 private:
@@ -261,19 +261,19 @@ private:
 
 /// The fixed-function state baked into a graphics pipeline (compared bytewise).
 struct GraphicsPipelineKey {
-    std::array<size_t, MaxShaderStages> stage_hashes;
-    std::array<vk::Format, MaxVertexBufferCount> vertex_buffer_formats;
-    u32 patch_control_points;
-    u32 num_color_attachments;
-    std::array<Shader::PsColorBuffer, Gcn::NUM_COLOR_BUFFERS> color_buffers;
-    std::array<Gcn::BlendControl, Gcn::NUM_COLOR_BUFFERS> blend_controls;
-    std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> write_masks;
-    Gcn::ColorBufferMask cb_shader_mask;
-    Gcn::ColorControl::LogicOp logic_op;
-    u8 num_samples;
-    u8 depth_samples;
-    std::array<u8, Gcn::NUM_COLOR_BUFFERS> color_samples;
-    u32 mrt_mask;
+    std::array<std::size_t, MaxShaderStages> stage_hashes{};
+    std::array<vk::Format, MaxVertexBufferCount> vertex_buffer_formats{};
+    u32 patch_control_points{};
+    u32 num_color_attachments{};
+    std::array<Shader::PsColorBuffer, Gcn::NUM_COLOR_BUFFERS> color_buffers{};
+    std::array<Gcn::BlendControl, Gcn::NUM_COLOR_BUFFERS> blend_controls{};
+    std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> write_masks{};
+    Gcn::ColorBufferMask cb_shader_mask{};
+    Gcn::ColorControl::LogicOp logic_op{};
+    u8 num_samples{};
+    u8 depth_samples{};
+    std::array<u8, Gcn::NUM_COLOR_BUFFERS> color_samples{};
+    u32 mrt_mask{};
     u32 motion_vectors = 0;
     u32 v2_stages = 0; ///< BB_SHADER_V2=on: stages whose modules came from the v2 translator
     struct {
@@ -286,19 +286,19 @@ struct GraphicsPipelineKey {
         Gcn::PolygonMode polygon_mode : 2;
         Gcn::ClipSpace clip_space : 1;
         Gcn::ProvokingVtxLast provoking_vtx_last : 1;
-        u32 depth_clip_enable : 1;
+        u32 depth_clip_enable : 1 = 0;
     };
 
     GraphicsPipelineKey() {
-        std::memset(this, 0, sizeof(*this));
+        std::memset(static_cast<void*>(this), 0, sizeof *this);
     }
 
-    bool operator==(const GraphicsPipelineKey& key) const noexcept {
-        return std::memcmp(this, &key, sizeof(key)) == 0;
+    [[nodiscard]] bool operator==(const GraphicsPipelineKey& other) const noexcept {
+        return std::memcmp(this, &other, sizeof other) == 0;
     }
 
-    void Serialize(Serialization::Archive& ar) const;
     bool Deserialize(Serialization::Archive& ar);
+    void Serialize(Serialization::Archive& ar) const;
 };
 
 class GraphicsPipeline : public Pipeline {
@@ -307,43 +307,45 @@ public:
     /// vertex input (without dynamic vertex input), multisampling, and the generated auxiliary
     /// shaders (rect/quad tessellation, clip distance discard).
     struct SerializationSupport {
+        vk::PipelineMultisampleStateCreateInfo multisampling{};
+        VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors{};
         VertexInputs<vk::VertexInputAttributeDescription> vertex_attributes{};
         VertexInputs<vk::VertexInputBindingDescription> vertex_bindings{};
-        VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors{};
-        vk::PipelineMultisampleStateCreateInfo multisampling{};
-        std::vector<u32> tcs{};
         std::vector<u32> tes{};
+        std::vector<u32> tcs{};
         std::vector<u32> fragment{};
         /// BB_SHADER_V2: per v2 stage, the old permutation hash (ShaderMeta) its selection came
         /// from. The module is keyed by the v2 stage hash; preloading needs the old program for
         /// the rasterizer's fetch/vertex-input state and the motion check.
         std::array<u64, MaxShaderStages> v2_backing{};
 
-        void Serialize(Serialization::Archive& ar) const;
         bool Deserialize(Serialization::Archive& ar);
+        void Serialize(Serialization::Archive& ar) const;
     };
 
-    GraphicsPipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
-                     const Shader::Profile& profile, const GraphicsPipelineKey& key,
-                     vk::PipelineCache pipeline_cache,
-                     std::span<const Shader::Info*, MaxShaderStages> stages,
-                     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+    GraphicsPipeline(Instance const& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+                     Shader::Profile const& profile, const GraphicsPipelineKey& key,
+                     vk::PipelineCache driver_cache,
+                     std::span<Shader::Info const*, MaxShaderStages> infos,
+                     std::span<Shader::RuntimeInfo const, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
-                     std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading, const Deferral* deferral = nullptr,
+                     std::span<vk::ShaderModule const> stage_modules,
+                     SerializationSupport& serial_data, bool preloading,
+                     const Deferral* deferred_compile = nullptr,
                      std::function<void(const SerializationSupport&)> on_compiled = {},
                      std::array<const std::vector<ShaderV2::DescriptorBinding>*,
-                                MaxShaderStages> v2_descriptors = {},
-                     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion = {},
+                                MaxShaderStages> descriptors_v2 = {},
+                     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> motion = {},
                      bool mod_push = false, const std::array<float, 16>& mod_params = {},
-                     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale = {});
+                     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> upscale = {});
     ~GraphicsPipeline() override;
 
-    const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
+    [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()
+        const noexcept {
         return fetch_shader;
     }
 
-    const GraphicsPipelineKey& GetGraphicsKey() const {
+    [[nodiscard]] GraphicsPipelineKey const& GetGraphicsKey() const {
         return key;
     }
 
@@ -351,7 +353,7 @@ public:
     /// tessellation) stages, the pipeline layout and vertex input; one R32_UINT colour target
     /// and a flat fragment shader that writes the draw ID pushed at PushData::scene_size (an
     /// offset no vertex stage reads). Null when the driver refuses it.
-    vk::Pipeline GetPickPipeline() const;
+    [[nodiscard]] vk::Pipeline GetPickPipeline() const;
 
     /// The vertex input attributes and bindings of the fetch shader's attributes. `sharps`,
     /// when given, are their V#s as the GPU command thread read them (in the draw packet): the
@@ -367,7 +369,7 @@ private:
     /// The driver's part: the create info from the key, stages and modules, and the pipeline.
     void Build(std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                const std::array<vk::ShaderModule, MaxShaderStages>& modules,
-               SerializationSupport& sdata, vk::PipelineCache pipeline_cache, bool preloading);
+               SerializationSupport& serialization, vk::PipelineCache cache, bool from_cache);
 
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
@@ -379,33 +381,34 @@ private:
     mutable vk::UniquePipeline pick_pipeline;
 };
 
-struct ClipDistanceShaderKey {
+class ClipDistanceShaderKey {
+public:
     std::array<std::tuple<u8, u8>, 8> clip_locations;
 
-    bool operator==(const ClipDistanceShaderKey& key) const noexcept {
-        return std::memcmp(this, &key, sizeof(key)) == 0;
+    [[nodiscard]] bool operator==(const ClipDistanceShaderKey& other) const noexcept {
+        return std::memcmp(this, &other, sizeof other) == 0;
     }
 };
 
 } // namespace Vulkan
 
 template <>
-struct std::hash<Vulkan::ComputePipelineKey> {
-    std::size_t operator()(const Vulkan::ComputePipelineKey& key) const noexcept {
-        return std::hash<size_t>{}(key.value);
-    }
-};
-
-template <>
 struct std::hash<Vulkan::GraphicsPipelineKey> {
-    std::size_t operator()(const Vulkan::GraphicsPipelineKey& key) const noexcept {
-        return XXH3_64bits(&key, sizeof(key));
+    std::size_t operator()(Vulkan::GraphicsPipelineKey const& key) const noexcept {
+        return XXH3_64bits(&key, sizeof key);
     }
 };
 
 template <>
 struct std::hash<Vulkan::ClipDistanceShaderKey> {
-    std::size_t operator()(const Vulkan::ClipDistanceShaderKey& key) const noexcept {
-        return XXH3_64bits(&key, sizeof(key));
+    std::size_t operator()(Vulkan::ClipDistanceShaderKey const& key) const noexcept {
+        return XXH3_64bits(&key, sizeof key);
+    }
+};
+
+template <>
+struct std::hash<Vulkan::ComputePipelineKey> {
+    std::size_t operator()(Vulkan::ComputePipelineKey const& key) const noexcept {
+        return std::hash<std::size_t>{}(key.value);
     }
 };
