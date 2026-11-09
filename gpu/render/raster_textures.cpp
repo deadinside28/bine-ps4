@@ -22,455 +22,457 @@ namespace {
 /// BB_SHADER_V2=verify2: remember the real image/view/layout of every sampled descriptor, for
 /// the first differing draw's dump. Off in every other mode.
 bool Verify2RecordViews() {
-    static const bool on = [] {
+    static const bool bine_on = [] {
         return std::strcmp(bb_shader_v2_mode(), "verify2") == 0;
     }();
-    return on;
+    return bine_on;
+}
+
+u64 SteadyNowMs() {
+    const auto bine_now = std::chrono::steady_clock::now();
+    return u64(std::chrono::duration_cast<std::chrono::milliseconds>(bine_now.time_since_epoch()).count());
 }
 
 } // namespace
 
-Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const Gcn::Image& sharp,
-                                                                   const Shader::ImageResource& res,
-                                                                   u64 hash) {
-    std::array<u64, 4> key;
-    std::memcpy(key.data(), &sharp, sizeof(key));
-    const u32 flags = u32(res.is_written) | u32(res.is_depth) << 1 | u32(res.is_array) << 2;
+Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const Gcn::Image& bine_sharp,
+                                                                   const Shader::ImageResource& bine_res,
+                                                                   u64 bine_hash) {
+    std::array<u64, 4> bine_key;
+    std::memcpy(bine_key.data(), &bine_sharp, sizeof(bine_key));
+    const u32 bine_flags = u32(bine_res.is_written) | u32(bine_res.is_depth) << 1 | u32(bine_res.is_array) << 2;
     // Two-way set associative: a frame binds a few thousand distinct T#s.
-    auto* set = &image_desc_cache[(hash % (image_desc_cache.size() / 2)) * 2];
-    const auto matches = [&](const ImageDescCacheEntry& e) {
-        return e.flags == flags && e.sharp == key;
+    auto* bine_set = &image_desc_cache[(bine_hash % (image_desc_cache.size() / 2)) * 2];
+    const auto bine_matches = [&](const ImageDescCacheEntry& bine_e) {
+        return bine_e.flags == bine_flags && bine_e.sharp == bine_key;
     };
-    const bool disabled = BbToggle::Disabled(BbToggle::ImageDescCache);
-    ImageDescCacheEntry* slot = nullptr;
-    if (!disabled && matches(set[0])) {
-        slot = &set[0];
-    } else if (!disabled && matches(set[1])) {
-        slot = &set[1];
+    const bool bine_disabled = BbToggle::Disabled(BbToggle::ImageDescCache);
+    ImageDescCacheEntry* bine_slot = nullptr;
+    if (!bine_disabled && bine_matches(bine_set[0])) {
+        bine_slot = &bine_set[0];
+    } else if (!bine_disabled && bine_matches(bine_set[1])) {
+        bine_slot = &bine_set[1];
     } else {
         // Replace the least recently used way that no binding of this call points at.
-        slot = set[0].last_use <= set[1].last_use ? &set[0] : &set[1];
-        if (slot->pinned == bind_epoch) {
-            slot = slot == &set[0] ? &set[1] : &set[0];
+        bine_slot = bine_set[0].last_use <= bine_set[1].last_use ? &bine_set[0] : &bine_set[1];
+        if (bine_slot->pinned == bind_epoch) {
+            bine_slot = bine_slot == &bine_set[0] ? &bine_set[1] : &bine_set[0];
         }
-        if (slot->pinned == bind_epoch) {
-            slot = &image_desc_overflow.emplace_back();
+        if (bine_slot->pinned == bind_epoch) {
+            bine_slot = &image_desc_overflow.emplace_back();
         }
     }
-    slot->last_use = ++desc_use_counter;
-    auto& entry = *slot;
-    if (entry.flags != flags || entry.sharp != key ||
+    bine_slot->last_use = ++desc_use_counter;
+    auto& bine_entry = *bine_slot;
+    if (bine_entry.flags != bine_flags || bine_entry.sharp != bine_key ||
         BbToggle::Disabled(BbToggle::ImageDescCache)) {
-        entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
-        entry.sharp = key;
-        entry.flags = flags;
-        entry.found_generation = ~0ULL;
-        entry.view_memo = {};
+        bine_entry.desc = VideoCore::TextureCache::ImageDesc{bine_sharp, bine_res};
+        bine_entry.sharp = bine_key;
+        bine_entry.flags = bine_flags;
+        bine_entry.found_generation = ~0ULL;
+        bine_entry.view_memo = {};
     }
-    return entry;
+    return bine_entry;
 }
 
-bool Rasterizer::TransitSampled(VideoCore::Image& image,
-                                const VideoCore::TextureCache::ImageDesc& desc,
-                                const VideoCore::Image::Binding& binding, bool is_storage) {
+bool Rasterizer::TransitSampled(VideoCore::Image& bine_image,
+                                const VideoCore::TextureCache::ImageDesc& bine_desc,
+                                const VideoCore::Image::Binding& bine_binding, bool bine_isStorage) {
     // Also a storage image of this draw (its own descriptor) or a render target (a feedback
     // loop): the whole image in the general or feedback loop layout. Depth images are never
     // storage, and a feedback loop makes no sense for them.
-    if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
-        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
-            return runtime.Transit(&image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+    if ((bine_binding.force_general || bine_binding.is_target) && !bine_image.info.props.is_depth) {
+        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && bine_image.binding.is_target) {
+            return runtime.Transit(&bine_image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                                    vk::PipelineStageFlagBits2::eAllGraphics,
                                    vk::AccessFlagBits2::eShaderRead);
         }
-        return runtime.Transit(&image, vk::ImageLayout::eGeneral,
-                               vk::PipelineStageFlagBits2::eAllCommands,
-                               vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+        return runtime.Transit(&bine_image, (vk::ImageLayout::eGeneral),
+                               (vk::PipelineStageFlagBits2::eAllCommands),
+                               vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eNone);
     }
     // The native image as it is (SceneTargets::sampled_access).
     scene_targets->sampled_access = true;
-    bool result;
-    if (is_storage) {
-        result = runtime.Transit(&image, vk::ImageLayout::eGeneral,
-                                 vk::PipelineStageFlagBits2::eAllCommands,
+    bool bine_result;
+    if (bine_isStorage) {
+        bine_result = runtime.Transit(&bine_image, (vk::ImageLayout::eGeneral),
+                                 (vk::PipelineStageFlagBits2::eAllCommands),
                                  vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                                 desc.view_info.range);
+                                 bine_desc.view_info.range);
     } else {
-        result = runtime.Transit(&image,
-                                 image.info.props.is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+        bine_result = runtime.Transit(&bine_image,
+                                 bine_image.info.props.is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                                            : vk::ImageLayout::eShaderReadOnlyOptimal,
                                  vk::PipelineStageFlagBits2::eAllCommands,
-                                 vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+                                 vk::AccessFlagBits2::eShaderRead, bine_desc.view_info.range);
     }
     scene_targets->sampled_access = false;
-    return result;
+    return bine_result;
 }
 
 /// Bloodborne's display pass (fragment shader 0x38d65b32): image 1 is the LUT each byte of the
 /// finished frame goes through, sampler 0 reads it. Noted for frame generation's frames.
-void Rasterizer::NoteDisplayLut(const Shader::Info& stage, u32 first_image_idx,
-                                const DrawBindingContext& ctx) {
-    const auto& image_infos = ctx.image_infos;
-    constexpr u64 DisplayLutShader = 0x38d65b32;
-    if (stage.pgm_hash != DisplayLutShader || stage.images.size() != 2 ||
-        stage.samplers.size() != 1 || image_infos.size() < first_image_idx + 3) {
+void Rasterizer::NoteDisplayLut(const Shader::Info& bine_stage, u32 bine_firstImageIdx,
+                                const DrawBindingContext& bine_ctx) {
+    const auto& bine_imageInfos = bine_ctx.image_infos;
+    constexpr u64 bine_displayLutShader = 0x38d65b32;
+    if (bine_stage.pgm_hash != bine_displayLutShader || bine_stage.images.size() != 2 ||
+        bine_stage.samplers.size() != 1 || bine_imageInfos.size() < bine_firstImageIdx + 3) {
         return;
     }
-    static bool told = false;
-    if (!told) {
-        told = true;
-        const auto t = stage.images[1].GetSharp(stage);
+    static bool bine_told = false;
+    if (!bine_told) {
+        bine_told = true;
+        const auto bine_t = bine_stage.images[1].GetSharp(bine_stage);
         std::printf("Frame generation: the display LUT is a %ux%u image, type %u, %u layers, data "
                     "format %u, number format %u (array %d)\n",
-                    u32(t.width) + 1, u32(t.height) + 1, u32(t.GetType()), t.NumLayers(),
-                    u32(t.GetDataFmt()), u32(t.GetNumberFmt()), int(stage.images[1].is_array));
+                    u32(bine_t.width) + 1, u32(bine_t.height) + 1, u32(bine_t.GetType()), bine_t.NumLayers(),
+                    u32(bine_t.GetDataFmt()), u32(bine_t.GetNumberFmt()), int(bine_stage.images[1].is_array));
     }
-    if (auto* generation = upscaler->GetFrameGeneration()) {
-        generation->NoteDisplayLut(image_infos[first_image_idx + 1].imageView,
-                                   image_infos[first_image_idx + 2].sampler,
-                                   image_infos[first_image_idx + 1].imageLayout);
+    if (auto* bine_generation = upscaler->GetFrameGeneration()) {
+        bine_generation->NoteDisplayLut(bine_imageInfos[bine_firstImageIdx + 1].imageView,
+                                   bine_imageInfos[bine_firstImageIdx + 2].sampler,
+                                   bine_imageInfos[bine_firstImageIdx + 1].imageLayout);
     }
 }
 
-void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
-                              Shader::Backend::Bindings& binding, u32& write_index,
-                              bool& barrier, DrawBindingContext& ctx, bool on_helper) {
-    auto& image_infos = ctx.image_infos;
-    auto& set_writes = ctx.set_writes;
-    auto& image_bindings = ctx.image_bindings;
-    auto& image_binding_entries = ctx.image_binding_entries;
-    auto& bound_images = ctx.bound_images;
-    const float sampler_lod_bias = ctx.sampler_lod_bias;
-    const bool pipeline_is_compute = ctx.pipeline_is_compute;
+void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStage* bine_prepared,
+                              Shader::Backend::Bindings& bine_binding, u32& bine_writeIndex,
+                              bool& bine_barrier, DrawBindingContext& bine_ctx, bool bine_onHelper) {
+    auto& bine_imageInfos = bine_ctx.image_infos;
+    auto& bine_setWrites = bine_ctx.set_writes;
+    auto& bine_imageBindings = bine_ctx.image_bindings;
+    auto& bine_imageBindingEntries = bine_ctx.image_binding_entries;
+    auto& bine_boundImages = bine_ctx.bound_images;
+    const float bine_samplerLodBias = bine_ctx.sampler_lod_bias;
+    const bool bine_pipelineIsCompute = bine_ctx.pipeline_is_compute;
     BB_SECTION(BindTextures);
-    const u32 first_image_idx = image_infos.size();
+    const u32 bine_firstImageIdx = bine_imageInfos.size();
     // The T#s and their description hashes: from the prepared draw, else read here once. The
     // texture set memo needs the hashes (98 % of the PC's sets came from it); without draw
     // preparation workers (Steam Deck, 4-thread CPUs) every draw bound each texture anew.
-    const Gcn::Image* sharps = prepared ? prepared->image_sharps : nullptr;
-    const u64* hashes = prepared ? prepared->image_hashes : nullptr;
-    std::array<Gcn::Image, TextureSet::MaxImages> local_sharps;
-    std::array<u64, TextureSet::MaxImages> local_hashes;
-    if (!prepared && !on_helper && !stage.images.empty() &&
-        stage.images.size() <= TextureSet::MaxImages &&
+    const Gcn::Image* bine_sharps = bine_prepared ? bine_prepared->image_sharps : nullptr;
+    const u64* bine_hashes = bine_prepared ? bine_prepared->image_hashes : nullptr;
+    std::array<Gcn::Image, TextureSet::MaxImages> bine_localSharps;
+    std::array<u64, TextureSet::MaxImages> bine_localHashes;
+    if (!bine_prepared && !bine_onHelper && !bine_stage.images.empty() &&
+        bine_stage.images.size() <= TextureSet::MaxImages &&
         !BbToggle::Disabled(BbToggle::TextureSetMemo)) {
-        for (u32 i = 0; i < stage.images.size(); ++i) {
-            local_sharps[i] = stage.images[i].GetSharp(stage);
-            local_hashes[i] = ImageDescHash(local_sharps[i], stage.images[i]);
+        for (u32 bine_i = 0; bine_i < bine_stage.images.size(); ++bine_i) {
+            bine_localSharps[bine_i] = bine_stage.images[bine_i].GetSharp(bine_stage);
+            bine_localHashes[bine_i] = ImageDescHash(bine_localSharps[bine_i], bine_stage.images[bine_i]);
         }
-        sharps = local_sharps.data();
-        hashes = local_hashes.data();
+        bine_sharps = bine_localSharps.data();
+        bine_hashes = bine_localHashes.data();
     }
-    TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, hashes, first_image_idx, barrier, set_slot, ctx)) {
+    TextureSet* bine_setSlot = nullptr;
+    if (!bine_onHelper && BindTexturesFromSet(bine_stage, bine_hashes, bine_firstImageIdx, bine_barrier, bine_setSlot, bine_ctx)) {
         if (BbGnmObjects::Enabled()) {
-            for (u32 i = 0; i < stage.images.size(); ++i) {
-                const auto& tsharp =
-                    sharps ? sharps[i] : stage.images[i].GetSharp(stage);
-                BbGnmObjects::CountTsharp(tsharp.Address(), u32(tsharp.GetDataFmt()),
-                                          u32(tsharp.width), u32(tsharp.height),
-                                          tsharp.NumLevels());
+            for (u32 bine_i = 0; bine_i < bine_stage.images.size(); ++bine_i) {
+                const auto& bine_tsharp =
+                    bine_sharps ? bine_sharps[bine_i] : bine_stage.images[bine_i].GetSharp(bine_stage);
+                BbGnmObjects::CountTsharp(bine_tsharp.Address(), u32(bine_tsharp.GetDataFmt()),
+                                          u32(bine_tsharp.width), u32(bine_tsharp.height),
+                                          bine_tsharp.NumLevels());
             }
         }
         // Descriptor writes: one per image (no mip arrays in a memoized set).
-        for (u32 i = 0; i < stage.images.size(); ++i) {
-            set_writes[write_index++] = vk::WriteDescriptorSet{
-                .dstBinding = binding.unified++,
+        for (u32 bine_i = 0; bine_i < bine_stage.images.size(); ++bine_i) {
+            bine_setWrites[bine_writeIndex++] = vk::WriteDescriptorSet{
+                .dstBinding = bine_binding.unified++,
                 .descriptorCount = 1,
                 .descriptorType = vk::DescriptorType::eSampledImage,
-                .pImageInfo = &image_infos[first_image_idx + i],
+                .pImageInfo = &bine_imageInfos[bine_firstImageIdx + bine_i],
             };
         }
-        BindSamplers(stage, prepared, binding, write_index, ctx);
-        NoteDisplayLut(stage, first_image_idx, ctx);
+        BindSamplers(bine_stage, bine_prepared, bine_binding, bine_writeIndex, bine_ctx);
+        NoteDisplayLut(bine_stage, bine_firstImageIdx, bine_ctx);
         return;
     }
-    image_bindings.clear();
-    image_binding_entries.clear();
+    bine_imageBindings.clear();
+    bine_imageBindingEntries.clear();
     image_desc_overflow.clear();
     image_desc_storage.clear();
     ++bind_epoch;
     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
-    boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
+    boost::container::small_vector<u32, 8> bine_imageDescriptorArraySizes;
     // TextureSetMemo: what this call resolves, to remember when the set qualifies.
-    std::array<TextureSetEntry, TextureSet::MaxImages> resolved{};
-    bool set_ok = set_slot != nullptr;
+    std::array<TextureSetEntry, TextureSet::MaxImages> bine_resolved{};
+    bool bine_setOk = bine_setSlot != nullptr;
     // SampleSceneProxies: bindings that may read a reduced scene proxy instead of the native
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
-    boost::container::small_vector<bool, 16> binding_proxy_ok;
-    const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
-                                !on_helper && scene_targets->Reduced();
+    boost::container::small_vector<bool, 16> bine_bindingProxyOk;
+    const bool bine_sampleProxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
+                                !bine_onHelper && scene_targets->Reduced();
     // An invalid T# binds a null descriptor.
-    const auto bind_null = [&] {
-        image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
-        image_binding_entries.push_back(nullptr);
-        binding_proxy_ok.push_back(false);
-        image_descriptor_array_sizes.push_back(1);
+    const auto bine_bindNull = [&] {
+        bine_imageBindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
+        bine_imageBindingEntries.push_back(nullptr);
+        bine_bindingProxyOk.push_back(false);
+        bine_imageDescriptorArraySizes.push_back(1);
     };
 
-    for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
-        const auto& image_desc = stage.images[image_index];
-        const auto tsharp =
-            sharps ? sharps[image_index] : image_desc.GetSharp(stage);
+    for (u32 bine_imageIndex = 0; bine_imageIndex < bine_stage.images.size(); ++bine_imageIndex) {
+        const auto& bine_imageDesc = bine_stage.images[bine_imageIndex];
+        const auto bine_tsharp =
+            bine_sharps ? bine_sharps[bine_imageIndex] : bine_imageDesc.GetSharp(bine_stage);
         if (BbGnmObjects::Enabled()) {
-            BbGnmObjects::CountTsharp(tsharp.Address(), u32(tsharp.GetDataFmt()),
-                                      u32(tsharp.width), u32(tsharp.height),
-                                      tsharp.NumLevels());
+            BbGnmObjects::CountTsharp(bine_tsharp.Address(), u32(bine_tsharp.GetDataFmt()),
+                                      u32(bine_tsharp.width), u32(bine_tsharp.height),
+                                      bine_tsharp.NumLevels());
         }
         // bbport: a hash lookup per texture per draw for a diagnostic only.
-        static const bool warn_meta = bb_env("BB_WARN_META_TEXTURE") != nullptr;
-        if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
+        static const bool bine_warnMeta = bb_env("BB_WARN_META_TEXTURE") != nullptr;
+        if (bine_warnMeta && texture_cache.IsMeta(bine_tsharp.Address())) {
             LOG_WARNING(Render_Vulkan, "Unexpected metadata read by a shader (texture)");
         }
 
-        const auto data_fmt = tsharp.GetDataFmt();
-        const auto num_fmt = tsharp.GetNumberFmt();
-        if (tsharp.Address() == 0 || data_fmt == Gcn::DataFormat::FormatInvalid) {
-            bind_null();
+        const auto bine_dataFmt = bine_tsharp.GetDataFmt();
+        const auto bine_numFmt = bine_tsharp.GetNumberFmt();
+        if (bine_tsharp.Address() == 0 || bine_dataFmt == Gcn::DataFormat::FormatInvalid) {
+            bine_bindNull();
             continue;
         }
 
-        if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-            !IsKnownFormat(data_fmt, num_fmt)) {
+        if (!memory->IsValidGpuMapping(bine_tsharp.Address(), 0) ||
+            !IsKnownFormat(bine_dataFmt, bine_numFmt)) {
             LOG_WARNING(Render_Vulkan,
                         "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
                         "data_format={}, num_format={}",
-                        tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
-                        static_cast<u32>(num_fmt));
-            bind_null();
+                        bine_tsharp.Address(), bine_tsharp.pitch, bine_tsharp.width, static_cast<u32>(bine_dataFmt),
+                        static_cast<u32>(bine_numFmt));
+            bine_bindNull();
             continue;
         }
 
-        const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
+        const Shader::MipStorageFallbackMode bine_mipFallbackMode = bine_imageDesc.mip_fallback_mode;
         // Same as image_desc.NumBindings(stage), without fetching the T# again.
-        const u32 num_bindings =
-            mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex
-                ? static_cast<u32>(tsharp.last_level - tsharp.base_level + 1)
+        const u32 bine_numBindings =
+            bine_mipFallbackMode == Shader::MipStorageFallbackMode::DynamicIndex
+                ? static_cast<u32>(bine_tsharp.last_level - bine_tsharp.base_level + 1)
                 : 1u;
-        const bool proxy_candidate = sample_proxies && num_bindings == 1 &&
-                                     !image_desc.needs_native && !image_desc.is_written &&
-                                     mip_fallback_mode == Shader::MipStorageFallbackMode::None;
+        const bool bine_proxyCandidate = bine_sampleProxies && bine_numBindings == 1 &&
+                                     !bine_imageDesc.needs_native && !bine_imageDesc.is_written &&
+                                     bine_mipFallbackMode == Shader::MipStorageFallbackMode::None;
 
-        auto& desc_entry =
-            hashes ? CachedImageDescEntry(tsharp, image_desc, hashes[image_index])
-                     : CachedImageDescEntry(tsharp, image_desc);
+        auto& bine_descEntry =
+            bine_hashes ? CachedImageDescEntry(bine_tsharp, bine_imageDesc, bine_hashes[bine_imageIndex])
+                     : CachedImageDescEntry(bine_tsharp, bine_imageDesc);
         // BB_SCENE_DEBUG: proxied scene targets this binding reads at the native size, and why.
-        const auto debug_native = [&](const VideoCore::Image& image) {
-            if (!scene_debug_frame || proxy_candidate || !image.scene_proxy) return;
+        const auto bine_debugNative = [&](const VideoCore::Image& bine_image) {
+            if (!scene_debug_frame || bine_proxyCandidate || !bine_image.scene_proxy) return;
             std::printf("Scene native read: %s %016llx %s %ux%u needs_native %d written %d "
                         "bindings %u mip_fallback %d\n",
-                        stage.sw_stage == Shader::SwStage::Compute ? "cs" : "gfx",
-                        (unsigned long long)stage.pgm_hash,
-                        vk::to_string(image.info.pixel_format).c_str(), image.info.size.width,
-                        image.info.size.height, int(image_desc.needs_native),
-                        int(image_desc.is_written), num_bindings, int(mip_fallback_mode));
+                        bine_stage.sw_stage == Shader::SwStage::Compute ? "cs" : "gfx",
+                        (unsigned long long)bine_stage.pgm_hash,
+                        vk::to_string(bine_image.info.pixel_format).c_str(), bine_image.info.size.width,
+                        bine_image.info.size.height, int(bine_imageDesc.needs_native),
+                        int(bine_imageDesc.is_written), bine_numBindings, int(bine_mipFallbackMode));
         };
         // The image bound: a stencil image with an associated depth image is read through the
         // depth-stencil image; one bound twice and written is used in the general layout.
-        const auto mark_bound = [&](VideoCore::ImageId& image_id) {
-            auto* image = &texture_cache.GetImage(image_id);
-            if (const auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
-                image_id = depth_image_id;
-                image = &texture_cache.GetImage(image_id);
+        const auto bine_markBound = [&](VideoCore::ImageId& bine_imageId) {
+            auto* bine_image = &texture_cache.GetImage(bine_imageId);
+            if (const auto bine_depthImageId = texture_cache.GetAssociatedDepth(*bine_image)) {
+                bine_imageId = bine_depthImageId;
+                bine_image = &texture_cache.GetImage(bine_imageId);
             }
-            debug_native(*image);
-            if (image->binding.is_bound) {
-                image->binding.force_general |= image_desc.is_written;
+            bine_debugNative(*bine_image);
+            if (bine_image->binding.is_bound) {
+                bine_image->binding.force_general |= bine_imageDesc.is_written;
             }
-            image->binding.is_bound = 1u;
+            bine_image->binding.is_bound = 1u;
         };
-        for (u32 i = 0; i < num_bindings; i++) {
+        for (u32 bine_i = 0; bine_i < bine_numBindings; bine_i++) {
             // bbport: a plain binding (no mip override) of the same T# resolves to the same image
             // while no image was registered or unregistered.
-            const VAddr tsharp_address = desc_entry.desc.info.guest_address;
-            const u64 tsharp_size = desc_entry.desc.info.guest_size;
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
-                texture_cache.HoldsRangeGeneration(desc_entry.found_generation, tsharp_address,
-                                                   tsharp_size) &&
+            const VAddr bine_tsharpAddress = bine_descEntry.desc.info.guest_address;
+            const u64 bine_tsharpSize = bine_descEntry.desc.info.guest_size;
+            if (bine_mipFallbackMode == Shader::MipStorageFallbackMode::None &&
+                texture_cache.HoldsRangeGeneration(bine_descEntry.found_generation, bine_tsharpAddress,
+                                                   bine_tsharpSize) &&
                 !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
-                desc_entry.pinned = bind_epoch;
+                bine_descEntry.pinned = bind_epoch;
                 auto& [image_id, _] =
-                    image_bindings.emplace_back(desc_entry.found_id, &desc_entry.found_desc);
-                image_binding_entries.push_back(&desc_entry);
-                binding_proxy_ok.push_back(proxy_candidate);
+                    bine_imageBindings.emplace_back(bine_descEntry.found_id, &bine_descEntry.found_desc);
+                bine_imageBindingEntries.push_back(&bine_descEntry);
+                bine_bindingProxyOk.push_back(bine_proxyCandidate);
                 texture_cache.MarkFound(image_id);
-                mark_bound(image_id);
+                bine_markBound(image_id);
                 continue;
             }
-            auto& desc = image_desc_storage.emplace_back(desc_entry.desc);
-            auto& [image_id, _] = image_bindings.emplace_back(VideoCore::ImageId{}, &desc);
-            image_binding_entries.push_back(nullptr);
-            binding_proxy_ok.push_back(proxy_candidate);
+            auto& bine_desc = image_desc_storage.emplace_back(bine_descEntry.desc);
+            auto& [image_id, _] = bine_imageBindings.emplace_back(VideoCore::ImageId{}, &bine_desc);
+            bine_imageBindingEntries.push_back(nullptr);
+            bine_bindingProxyOk.push_back(bine_proxyCandidate);
 
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
-                ASSERT(num_bindings == 1);
-                desc.view_info.range.base.level += image_desc.constant_mip_index;
-                desc.view_info.range.extent.levels = 1;
-            } else if (mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
-                desc.view_info.range.base.level += i;
-                desc.view_info.range.extent.levels = 1;
+            if (bine_mipFallbackMode == Shader::MipStorageFallbackMode::ConstantIndex) {
+                ASSERT(bine_numBindings == 1);
+                bine_desc.view_info.range.base.level += bine_imageDesc.constant_mip_index;
+                bine_desc.view_info.range.extent.levels = 1;
+            } else if (bine_mipFallbackMode == Shader::MipStorageFallbackMode::DynamicIndex) {
+                bine_desc.view_info.range.base.level += bine_i;
+                bine_desc.view_info.range.extent.levels = 1;
             }
 
-            const u64 generation = texture_cache.RangeGeneration(tsharp_address, tsharp_size);
-            image_id = texture_cache.FindImage(desc);
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
-                generation == texture_cache.RangeGeneration(tsharp_address, tsharp_size) &&
-                desc_entry.pinned != bind_epoch) {
-                desc_entry.found_generation = generation;
-                desc_entry.found_id = image_id;
-                desc_entry.found_desc = desc;
-                desc_entry.view_memo = {};
+            const u64 bine_generation = texture_cache.RangeGeneration(bine_tsharpAddress, bine_tsharpSize);
+            image_id = texture_cache.FindImage(bine_desc);
+            if (bine_mipFallbackMode == Shader::MipStorageFallbackMode::None &&
+                bine_generation == texture_cache.RangeGeneration(bine_tsharpAddress, bine_tsharpSize) &&
+                bine_descEntry.pinned != bind_epoch) {
+                bine_descEntry.found_generation = bine_generation;
+                bine_descEntry.found_id = image_id;
+                bine_descEntry.found_desc = bine_desc;
+                bine_descEntry.view_memo = {};
             }
-            mark_bound(image_id);
+            bine_markBound(image_id);
         }
 
-        image_descriptor_array_sizes.push_back(num_bindings);
+        bine_imageDescriptorArraySizes.push_back(bine_numBindings);
     }
 
     // Second pass to re-bind images that were updated after binding
-    for (u32 binding_index = 0; binding_index < image_bindings.size(); ++binding_index) {
-        auto& [image_id, desc_ptr] = image_bindings[binding_index];
-        auto* memo_entry = image_binding_entries[binding_index];
-        const auto& desc = *desc_ptr;
-        bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+    for (u32 bine_bindingIndex = 0; bine_bindingIndex < bine_imageBindings.size(); ++bine_bindingIndex) {
+        auto& [image_id, desc_ptr] = bine_imageBindings[bine_bindingIndex];
+        auto* bine_memoEntry = bine_imageBindingEntries[bine_bindingIndex];
+        const auto& bine_desc = *desc_ptr;
+        bool bine_isStorage = bine_desc.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            bine_imageInfos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
             if (Verify2RecordViews()) {
-                ctx.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
+                bine_ctx.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
             }
         } else {
-            if (auto& old_image = texture_cache.GetImage(image_id);
-                old_image.binding.needs_rebind) {
-                old_image.binding = {};
-                auto& rebind_desc = image_desc_storage.emplace_back(desc);
-                desc_ptr = &rebind_desc;
-                image_id = texture_cache.FindImage(rebind_desc);
-                memo_entry = nullptr;
-                set_ok = false;
+            if (auto& bine_oldImage = texture_cache.GetImage(image_id);
+                bine_oldImage.binding.needs_rebind) {
+                bine_oldImage.binding = {};
+                auto& bine_rebindDesc = image_desc_storage.emplace_back(bine_desc);
+                desc_ptr = &bine_rebindDesc;
+                image_id = texture_cache.FindImage(bine_rebindDesc);
+                bine_memoEntry = nullptr;
+                bine_setOk = false;
             }
 
-            bound_images.emplace_back(image_id);
+            bine_boundImages.emplace_back(image_id);
 
-            auto& image = texture_cache.GetImage(image_id);
-            auto& image_view = texture_cache.FindTexture(
-                image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
-            const auto binding = image.binding;
+            auto& bine_image = texture_cache.GetImage(image_id);
+            auto& bine_imageView = texture_cache.FindTexture(
+                image_id, bine_desc, bine_memoEntry ? &bine_memoEntry->view_memo : nullptr, !bine_onHelper);
+            const auto bine_binding = bine_image.binding;
 
             // BB_PROMPT_TRACE=1: a 32x32 texture holding a key guide icon's bytes, and the image
             // the cache found for it (once per address).
-            if (static const bool trace = bb_env("BB_PROMPT_TRACE") != nullptr;
-                trace && desc.info.size.width <= 128 && desc.info.size.height <= 128) {
-                static std::mutex traced_mutex;
-                static std::unordered_set<VAddr> traced;
-                const VAddr address = desc.info.guest_address;
-                std::scoped_lock lock{traced_mutex};
-                if (traced.insert(address).second) {
+            if (static const bool bine_trace = bb_env("BB_PROMPT_TRACE") != nullptr;
+                bine_trace && bine_desc.info.size.width <= 128 && bine_desc.info.size.height <= 128) {
+                static std::mutex bine_tracedMutex;
+                static std::unordered_set<VAddr> bine_traced;
+                const VAddr bine_address = bine_desc.info.guest_address;
+                std::scoped_lock bine_lock{bine_tracedMutex};
+                if (bine_traced.insert(bine_address).second) {
                     // Uncompressed ones are saved as they are in memory (out/present/tex_*.raw).
-                    if (!desc.info.props.is_block && desc.info.num_bits == 32 &&
-                        desc.info.size.width <= 64 && desc.info.size.height <= 64) {
-                        char path[256];
-                        std::snprintf(path, sizeof(path), "out/present/tex_%llx_%ux%u_t%u.raw",
-                                      (unsigned long long)address, desc.info.size.width,
-                                      desc.info.size.height, u32(desc.info.tile_mode));
-                        if (FILE* f = std::fopen(path, "wb")) {
-                            std::fwrite(reinterpret_cast<const void*>(address), 1,
-                                        std::min<u32>(desc.info.guest_size, 64 * 64 * 4), f);
-                            std::fclose(f);
+                    if (!bine_desc.info.props.is_block && bine_desc.info.num_bits == 32 &&
+                        bine_desc.info.size.width <= 64 && bine_desc.info.size.height <= 64) {
+                        char bine_path[256];
+                        std::snprintf(bine_path, sizeof(bine_path), "out/present/tex_%llx_%ux%u_t%u.raw",
+                                      (unsigned long long)bine_address, bine_desc.info.size.width,
+                                      bine_desc.info.size.height, u32(bine_desc.info.tile_mode));
+                        if (FILE* bine_f = std::fopen(bine_path, "wb")) {
+                            std::fwrite(reinterpret_cast<const void*>(bine_address), 1,
+                                        std::min<u32>(bine_desc.info.guest_size, 64 * 64 * 4), bine_f);
+                            std::fclose(bine_f);
                         }
                     }
                     std::printf("Prompt trace: bound %#llx %ux%u %s (icon %u) -> image %#llx %ux%u "
                                 "levels %u flag %u at %llu ms\n",
-                                (unsigned long long)address, desc.info.size.width,
-                                desc.info.size.height, vk::to_string(desc.info.pixel_format).c_str(),
-                                desc.info.guest_size >= 1024 ?
-                                BbPrompts::IconOf(reinterpret_cast<const void*>(address), 1024) : 0,
-                                (unsigned long long)image.info.guest_address, image.info.size.width,
-                                image.info.size.height, image.info.resources.levels, u32(image.prompt_icon),
-                                (unsigned long long)(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count()));
+                                (unsigned long long)bine_address, bine_desc.info.size.width,
+                                bine_desc.info.size.height, vk::to_string(bine_desc.info.pixel_format).c_str(),
+                                bine_desc.info.guest_size >= 1024 ?
+                                BbPrompts::IconOf(reinterpret_cast<const void*>(bine_address), 1024) : 0,
+                                (unsigned long long)bine_image.info.guest_address, bine_image.info.size.width,
+                                bine_image.info.size.height, bine_image.info.resources.levels, u32(bine_image.prompt_icon),
+                                (unsigned long long)SteadyNowMs());
                 }
             }
             // BB_UI_TEXTURE_LOG=<file>: when the file appears, every texture the UI draws of the
             // next 2 s bind (once each), for finding what a HUD element samples.
-            if (static const char* ui_log = bb_env("BB_UI_TEXTURE_LOG");
-                ui_log && upscaler->Enabled() && upscaler->InUiPhase()) {
-                static std::atomic<u64> until_ms{0};
-                static std::mutex ui_mutex;
-                static std::unordered_set<VAddr> ui_seen;
-                const u64 now_ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count());
-                if (until_ms.load() == 0 && std::remove(ui_log) == 0) {
-                    until_ms = now_ms + 2000;
+            if (static const char* bine_uiLog = bb_env("BB_UI_TEXTURE_LOG");
+                bine_uiLog && upscaler->Enabled() && upscaler->InUiPhase()) {
+                static std::atomic<u64> bine_untilMs{0};
+                static std::mutex bine_uiMutex;
+                static std::unordered_set<VAddr> bine_uiSeen;
+                const u64 bine_nowMs = SteadyNowMs();
+                if (bine_untilMs.load() == 0 && std::remove(bine_uiLog) == 0) {
+                    bine_untilMs = bine_nowMs + 2000;
                 }
-                if (now_ms < until_ms.load()) {
-                    std::scoped_lock lock{ui_mutex};
-                    if (ui_seen.insert(desc.info.guest_address).second) {
+                if (bine_nowMs < bine_untilMs.load()) {
+                    std::scoped_lock bine_lock{bine_uiMutex};
+                    if (bine_uiSeen.insert(bine_desc.info.guest_address).second) {
                         // BC7 atlases' contents as the GPU holds them (out/present).
-                        if (desc.info.pixel_format == vk::Format::eBc7UnormBlock &&
-                            image.info.size.width >= 512) {
-                            static int dumped = 0;
+                        if (bine_desc.info.pixel_format == vk::Format::eBc7UnormBlock &&
+                            bine_image.info.size.width >= 512) {
+                            static int bine_dumped = 0;
                             scheduler.EndRendering();
-                            const vk::Image vk_image = image.GetImage();
-                            const u32 w = image.info.size.width, h = image.info.size.height;
-                            const int index = dumped++;
-                            scheduler.Record([this, vk_image, w, h, index](vk::CommandBuffer cmdbuf) {
-                                Vulkan::DumpRaw(instance, scheduler, cmdbuf, vk_image, w, h, 1, index,
+                            const vk::Image bine_vkImage = bine_image.GetImage();
+                            const u32 bine_w = bine_image.info.size.width, bine_h = bine_image.info.size.height;
+                            const int bine_index = bine_dumped++;
+                            scheduler.Record([this, bine_vkImage, bine_w, bine_h, bine_index](vk::CommandBuffer bine_cmdbuf) {
+                                Vulkan::DumpRaw(instance, scheduler, bine_cmdbuf, bine_vkImage, bine_w, bine_h, 1, bine_index,
                                                 "uiatlas", "bc7");
                             });
                         }
                         std::printf("UI texture: %#llx %ux%u levels %u %s tile %u -> image %#llx %ux%u\n",
-                                    (unsigned long long)desc.info.guest_address, desc.info.size.width,
-                                    desc.info.size.height, desc.info.resources.levels,
-                                    vk::to_string(desc.info.pixel_format).c_str(),
-                                    u32(desc.info.tile_mode),
-                                    (unsigned long long)image.info.guest_address,
-                                    image.info.size.width, image.info.size.height);
+                                    (unsigned long long)bine_desc.info.guest_address, bine_desc.info.size.width,
+                                    bine_desc.info.size.height, bine_desc.info.resources.levels,
+                                    vk::to_string(bine_desc.info.pixel_format).c_str(),
+                                    u32(bine_desc.info.tile_mode),
+                                    (unsigned long long)bine_image.info.guest_address,
+                                    bine_image.info.size.width, bine_image.info.size.height);
                     }
                 }
             }
             // BB_PROMPT_TRACE=1: larger block-compressed textures rescanned for an icon's micro
             // tile (the game may copy icons into an atlas on the GPU), every 5 s per address.
-            if (static const bool trace_atlas = bb_env("BB_PROMPT_TRACE") != nullptr;
-                trace_atlas && desc.info.props.is_block) {
-                static std::mutex scan_mutex;
-                static std::unordered_map<VAddr, u64> scanned;
-                const VAddr address = desc.info.guest_address;
-                const u64 now_ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count());
-                bool scan = false;
+            if (static const bool bine_traceAtlas = bb_env("BB_PROMPT_TRACE") != nullptr;
+                bine_traceAtlas && bine_desc.info.props.is_block) {
+                static std::mutex bine_scanMutex;
+                static std::unordered_map<VAddr, u64> bine_scanned;
+                const VAddr bine_address = bine_desc.info.guest_address;
+                const u64 bine_nowMs = SteadyNowMs();
+                bool bine_scan = false;
                 {
-                    std::scoped_lock lock{scan_mutex};
-                    auto& last = scanned[address];
-                    if (now_ms - last > 5000) {
-                        last = now_ms;
-                        scan = true;
+                    std::scoped_lock bine_lock{bine_scanMutex};
+                    auto& bine_last = bine_scanned[bine_address];
+                    if (bine_nowMs - bine_last > 5000) {
+                        bine_last = bine_nowMs;
+                        bine_scan = true;
                     }
                 }
-                if (scan) {
-                    const auto* bytes = reinterpret_cast<const u8*>(address);
+                if (bine_scan) {
+                    const auto* bine_bytes = reinterpret_cast<const u8*>(bine_address);
                     // Any 16-byte block of the cross icon (KG_Cancel, 2) with colour in it: blocks
                     // stay whole whatever the layout.
-                    if (const u8* cancel = BbPrompts::IconBytes(2)) {
-                        u32 hits = 0, first = 0;
-                        for (u32 offset = 0; offset + 16 <= desc.info.guest_size; offset += 16) {
-                            for (u32 b : {27u, 28u, 35u, 36u}) {
-                                if (std::memcmp(bytes + offset, cancel + b * 16, 16) == 0) {
-                                    if (!hits++) first = offset;
+                    if (const u8* bine_cancel = BbPrompts::IconBytes(2)) {
+                        u32 bine_hits = 0, bine_first = 0;
+                        for (u32 bine_offset = 0; bine_offset + 16 <= bine_desc.info.guest_size; bine_offset += 16) {
+                            for (u32 bine_b : {27u, 28u, 35u, 36u}) {
+                                if (std::memcmp(bine_bytes + bine_offset, bine_cancel + bine_b * 16, 16) == 0) {
+                                    if (!bine_hits++) bine_first = bine_offset;
                                 }
                             }
                         }
-                        if (hits) {
+                        if (bine_hits) {
                             std::printf("Prompt trace: %u cross blocks in bound %#llx %ux%u %s from %#x\n",
-                                        hits, (unsigned long long)address, desc.info.size.width,
-                                        desc.info.size.height,
-                                        vk::to_string(desc.info.pixel_format).c_str(), first);
+                                        bine_hits, (unsigned long long)bine_address, bine_desc.info.size.width,
+                                        bine_desc.info.size.height,
+                                        vk::to_string(bine_desc.info.pixel_format).c_str(), bine_first);
                         }
                     }
-                    for (u32 offset = 0; offset + 1024 <= desc.info.guest_size; offset += 1024) {
-                        if (const u32 icon = BbPrompts::IconOf(bytes + offset, 1024)) {
-                            std::printf("Prompt trace: icon %u in bound %#llx %ux%u %s at %#x\n", icon,
-                                        (unsigned long long)address, desc.info.size.width,
-                                        desc.info.size.height,
-                                        vk::to_string(desc.info.pixel_format).c_str(), offset);
+                    for (u32 bine_offset = 0; bine_offset + 1024 <= bine_desc.info.guest_size; bine_offset += 1024) {
+                        if (const u32 bine_icon = BbPrompts::IconOf(bine_bytes + bine_offset, 1024)) {
+                            std::printf("Prompt trace: icon %u in bound %#llx %ux%u %s at %#x\n", bine_icon,
+                                        (unsigned long long)bine_address, bine_desc.info.size.width,
+                                        bine_desc.info.size.height,
+                                        vk::to_string(bine_desc.info.pixel_format).c_str(), bine_offset);
                         }
                     }
                 }
@@ -478,129 +480,129 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // bbport: one of the game's key guide icons, drawn by the port for the device in use
             // (vk_button_prompts.h). Not remembered in the texture set: the device may change.
             // A copy the GPU made (DMA) is recognised here, by its bytes in memory.
-            if (image.MaybePromptIcon() && prompts->Active()) {
-                image.prompt_icon =
-                    u8(BbPrompts::IconOf(reinterpret_cast<const void*>(image.info.guest_address), 1024));
+            if (bine_image.MaybePromptIcon() && prompts->Active()) {
+                bine_image.prompt_icon =
+                    u8(BbPrompts::IconOf(reinterpret_cast<const void*>(bine_image.info.guest_address), 1024));
             }
-            if (image.prompt_atlas && !is_storage && prompts->Active()) {
-                if (const vk::ImageView atlas = prompts->AtlasView(runtime, image, desc.view_info)) {
-                    image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, atlas, vk::ImageLayout::eShaderReadOnlyOptimal);
+            if (bine_image.prompt_atlas && !bine_isStorage && prompts->Active()) {
+                if (const vk::ImageView bine_atlas = prompts->AtlasView(runtime, bine_image, bine_desc.view_info)) {
+                    bine_image.usage.texture = 1u;
+                    bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_atlas, vk::ImageLayout::eShaderReadOnlyOptimal);
                     if (Verify2RecordViews()) {
-                        ctx.NoteSampledView(image_id, atlas, vk::ImageLayout::eShaderReadOnlyOptimal,
-                                        &image);
+                        bine_ctx.NoteSampledView(image_id, bine_atlas, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                        &bine_image);
                     }
-                    set_ok = false;
+                    bine_setOk = false;
                     continue;
                 }
             }
-            if (image.prompt_icon && !is_storage && prompts->Active()) {
-                if (const vk::ImageView icon = prompts->View(image.prompt_icon, desc.view_info)) {
-                    image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, icon, vk::ImageLayout::eShaderReadOnlyOptimal);
+            if (bine_image.prompt_icon && !bine_isStorage && prompts->Active()) {
+                if (const vk::ImageView bine_icon = prompts->View(bine_image.prompt_icon, bine_desc.view_info)) {
+                    bine_image.usage.texture = 1u;
+                    bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_icon, vk::ImageLayout::eShaderReadOnlyOptimal);
                     if (Verify2RecordViews()) {
-                        ctx.NoteSampledView(image_id, icon, vk::ImageLayout::eShaderReadOnlyOptimal,
-                                        &image);
+                        bine_ctx.NoteSampledView(image_id, bine_icon, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                        &bine_image);
                     }
-                    set_ok = false;
+                    bine_setOk = false;
                     continue;
                 }
             }
 
             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).
-            if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
-                !binding.is_target &&
+            if (bine_bindingProxyOk[bine_bindingIndex] && !bine_isStorage && !bine_binding.force_general &&
+                !bine_binding.is_target &&
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id)) &&
                 !(inf_taa_fsr->Enabled() && inf_taa_fsr->RedirectsSampled(image_id))) {
-                if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
-                    image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
+                if (const auto bine_proxy = scene_targets->SampleProxy(bine_image, bine_desc.view_info)) {
+                    bine_image.usage.texture = 1u;
+                    bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_proxy->view, bine_proxy->layout);
                     if (Verify2RecordViews()) {
-                        ctx.NoteSampledView(image_id, proxy->view, proxy->layout, &image);
+                        bine_ctx.NoteSampledView(image_id, bine_proxy->view, bine_proxy->layout, &bine_image);
                     }
-                    if (set_ok && binding_index < resolved.size()) {
-                        resolved[binding_index] = {image_id, proxy->view, image.backing,
-                                                   desc.view_info.range, true};
+                    if (bine_setOk && bine_bindingIndex < bine_resolved.size()) {
+                        bine_resolved[bine_bindingIndex] = {image_id, bine_proxy->view, bine_image.backing,
+                                                   bine_desc.view_info.range, true};
                     }
                     ++proxy_samples;
                     continue;
                 }
             }
-            barrier |= TransitSampled(image, desc, binding, is_storage);
-            image.usage.storage |= is_storage;
-            image.usage.texture |= !is_storage;
+            bine_barrier |= TransitSampled(bine_image, bine_desc, bine_binding, bine_isStorage);
+            bine_image.usage.storage |= bine_isStorage;
+            bine_image.usage.texture |= !bine_isStorage;
             if (FrameCapture::Active()) {
-                FrameCapture::Sampled(image.info, is_storage);
-                const auto& range = desc.view_info.range;
-                if (image.info.resources.layers > 1 || range.base.layer ||
-                    desc.view_info.type != Gcn::ImageType::Color2D) {
+                FrameCapture::Sampled(bine_image.info, bine_isStorage);
+                const auto& bine_range = bine_desc.view_info.range;
+                if (bine_image.info.resources.layers > 1 || bine_range.base.layer ||
+                    bine_desc.view_info.type != Gcn::ImageType::Color2D) {
                     FrameCapture::Pending(fmt::format(
                         "  view {:#x} {}: type {} layers {}+{} of {} (image type {})",
-                        image.info.guest_address, is_storage ? "storage" : "sampled",
-                        u32(desc.view_info.type), range.base.layer, range.extent.layers,
-                        image.info.resources.layers, u32(image.info.type)));
+                        bine_image.info.guest_address, bine_isStorage ? "storage" : "sampled",
+                        u32(bine_desc.view_info.type), bine_range.base.layer, bine_range.extent.layers,
+                        bine_image.info.resources.layers, u32(bine_image.info.type)));
                 }
             }
 
-            vk::ImageView view = *image_view.image_view;
-            vk::ImageLayout layout = image.GetStateLayout();
+            vk::ImageView bine_view = *bine_imageView.image_view;
+            vk::ImageLayout bine_layout = bine_image.GetStateLayout();
             if (!(inf_taa_fsr->Enabled() &&
-                  inf_taa_fsr->RedirectSampled(image_id, image_view.info, view, layout)) &&
+                  inf_taa_fsr->RedirectSampled(image_id, bine_imageView.info, bine_view, bine_layout)) &&
                 upscaler->Enabled()) {
                 // bbport: the display pass reads the upscaled frame (scaled presets).
-                upscaler->RedirectSampled(image_id, image_view.info, view, layout);
+                upscaler->RedirectSampled(image_id, bine_imageView.info, bine_view, bine_layout);
             }
-            image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
+            bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_view, bine_layout);
             if (Verify2RecordViews()) {
-                ctx.NoteSampledView(image_id, view, layout, &image);
+                bine_ctx.NoteSampledView(image_id, bine_view, bine_layout, &bine_image);
             }
-            if (set_ok && binding_index < resolved.size()) {
-                resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
-                                           desc.view_info.range};
-                resolved[binding_index].address = desc.info.guest_address;
-                resolved[binding_index].size = desc.info.guest_size;
-                set_ok = !is_storage && !binding.force_general && !binding.is_target;
-                if (!set_ok) {
-                    ++texture_set_unstored[is_storage ? 0 : binding.force_general ? 1 : 2];
+            if (bine_setOk && bine_bindingIndex < bine_resolved.size()) {
+                bine_resolved[bine_bindingIndex] = {image_id, *bine_imageView.image_view, bine_image.backing,
+                                           bine_desc.view_info.range};
+                bine_resolved[bine_bindingIndex].address = bine_desc.info.guest_address;
+                bine_resolved[bine_bindingIndex].size = bine_desc.info.guest_size;
+                bine_setOk = !bine_isStorage && !bine_binding.force_general && !bine_binding.is_target;
+                if (!bine_setOk) {
+                    ++texture_set_unstored[bine_isStorage ? 0 : bine_binding.force_general ? 1 : 2];
                 }
             }
         }
     }
-    if (set_ok && image_bindings.size() == stage.images.size()) {
+    if (bine_setOk && bine_imageBindings.size() == bine_stage.images.size()) {
         // Remember the set: the same T#s resolve the same way while no image is (un)registered.
-        set_slot->scene_generation = scene_targets->Generation();
-        set_slot->count = static_cast<u32>(stage.images.size());
-        std::copy_n(resolved.begin(), set_slot->count, set_slot->entries.begin());
-        set_slot->generation = TextureSetGeneration(*set_slot);
-    } else if (set_slot) {
-        if (set_ok) {
+        bine_setSlot->scene_generation = scene_targets->Generation();
+        bine_setSlot->count = static_cast<u32>(bine_stage.images.size());
+        std::copy_n(bine_resolved.begin(), bine_setSlot->count, bine_setSlot->entries.begin());
+        bine_setSlot->generation = TextureSetGeneration(*bine_setSlot);
+    } else if (bine_setSlot) {
+        if (bine_setOk) {
             ++texture_set_unstored[3]; // fewer bindings than images
         }
-        set_slot->key = 0;
+        bine_setSlot->key = 0;
     }
 
     // One descriptor write per image resource: an array of single-level views for dynamic mip
     // indices.
-    u32 info_index = first_image_idx;
-    u32 binding_index = 0;
-    for (const u32 array_size : image_descriptor_array_sizes) {
-        const bool is_storage = image_bindings[binding_index].second->type ==
+    u32 bine_infoIndex = bine_firstImageIdx;
+    u32 bine_bindingIndex = 0;
+    for (const u32 bine_arraySize : bine_imageDescriptorArraySizes) {
+        const bool bine_isStorage = bine_imageBindings[bine_bindingIndex].second->type ==
                                 VideoCore::TextureCache::BindingType::Storage;
-        set_writes[write_index++] = vk::WriteDescriptorSet{
-            .dstBinding = binding.unified,
-            .descriptorCount = array_size,
+        bine_setWrites[bine_writeIndex++] = vk::WriteDescriptorSet{
+            .dstBinding = bine_binding.unified,
+            .descriptorCount = bine_arraySize,
             .descriptorType =
-                is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
-            .pImageInfo = &image_infos[info_index],
+                bine_isStorage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
+            .pImageInfo = &bine_imageInfos[bine_infoIndex],
         };
-        info_index += array_size;
-        binding_index += array_size;
-        binding.unified += array_size;
+        bine_infoIndex += bine_arraySize;
+        bine_bindingIndex += bine_arraySize;
+        bine_binding.unified += bine_arraySize;
     }
 
-    BindSamplers(stage, prepared, binding, write_index, ctx);
-    NoteDisplayLut(stage, first_image_idx, ctx);
+    BindSamplers(bine_stage, bine_prepared, bine_binding, bine_writeIndex, bine_ctx);
+    NoteDisplayLut(bine_stage, bine_firstImageIdx, bine_ctx);
 }
 
 // bbport: the PS4 build samples most scene textures with little or no anisotropic filtering.
@@ -608,192 +610,192 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 // surfaces seen at a grazing angle (stairs, floors, walls along the view) stay blurred.
 // Mipmapped linear samplers of graphics draws get BB_ANISO (16; 0 = the game's) times.
 static int ForcedAnisoRatio() {
-    static const int forced = [] {
-        const char* value = bb_env("BB_ANISO");
-        return value ? std::atoi(value) : 16;
+    static const int bine_forced = [] {
+        const char* bine_value = bb_env("BB_ANISO");
+        return bine_value ? std::atoi(bine_value) : 16;
     }();
-    return forced;
+    return bine_forced;
 }
 
 bool Rasterizer::ForceAnisoWanted() noexcept {
     return ForcedAnisoRatio() > 1 && !BbToggle::Disabled(BbToggle::ForcedAniso);
 }
 
-void Rasterizer::ForceAnisotropy(Gcn::Sampler& sharp, bool is_depth,
-                                 const DrawBindingContext& ctx) const {
-    const bool pipeline_is_compute = ctx.pipeline_is_compute;
+void Rasterizer::ForceAnisotropy(Gcn::Sampler& bine_sharp, bool bine_isDepth,
+                                 const DrawBindingContext& bine_ctx) const {
+    const bool bine_pipelineIsCompute = bine_ctx.pipeline_is_compute;
     // The toggle and the forced ratio first: the census below cost an atomic and MaxAniso() on
     // every sampler descriptor when forcing was off, which is most of what this function cost.
-    if (!ForceAnisoWanted() || is_depth || pipeline_is_compute) {
+    if (!ForceAnisoWanted() || bine_isDepth || bine_pipelineIsCompute) {
         return;
     }
     // The game's filters, once per kind: min filter, mip filter, ratio.
-    static std::atomic<u64> seen{0};
-    const u32 kind = u32(sharp.xy_min_filter) * 3 * 5 + u32(sharp.mip_filter) * 5 +
-                     u32(sharp.max_aniso);
-    if (kind < 64 && !(seen.fetch_or(1ull << kind) & (1ull << kind))) {
+    static std::atomic<u64> bine_seen{0};
+    const u32 bine_kind = u32(bine_sharp.xy_min_filter) * 3 * 5 + u32(bine_sharp.mip_filter) * 5 +
+                     u32(bine_sharp.max_aniso);
+    if (bine_kind < 64 && !(bine_seen.fetch_or(1ull << bine_kind) & (1ull << bine_kind))) {
         std::printf("Sampler: game uses min filter %u, mip filter %u, anisotropy %.0fx\n",
-                    u32(sharp.xy_min_filter), u32(sharp.mip_filter), sharp.MaxAniso());
+                    u32(bine_sharp.xy_min_filter), u32(bine_sharp.mip_filter), bine_sharp.MaxAniso());
     }
-    if (sharp.mip_filter == Gcn::MipFilter::None ||
-        (sharp.xy_min_filter != Gcn::Filter::Bilinear &&
-         sharp.xy_min_filter != Gcn::Filter::AnisoLinear)) {
+    if (bine_sharp.mip_filter == Gcn::MipFilter::None ||
+        (bine_sharp.xy_min_filter != Gcn::Filter::Bilinear &&
+         bine_sharp.xy_min_filter != Gcn::Filter::AnisoLinear)) {
         return;
     }
-    const int forced = ForcedAnisoRatio();
-    const auto ratio = forced >= 16 ? Gcn::AnisoRatio::Sixteen
-        : forced >= 8 ? Gcn::AnisoRatio::Eight
-        : forced >= 4 ? Gcn::AnisoRatio::Four : Gcn::AnisoRatio::Two;
+    const int bine_forced = ForcedAnisoRatio();
+    const auto bine_ratio = bine_forced >= 16 ? Gcn::AnisoRatio::Sixteen
+        : bine_forced >= 8 ? Gcn::AnisoRatio::Eight
+        : bine_forced >= 4 ? Gcn::AnisoRatio::Four : Gcn::AnisoRatio::Two;
     // MaxAniso()'s value without the float conversion (this comparison alone was 2.7 % of the
     // draw thread): the S# field clamped to the 16x enum, as MaxAniso does.
-    const u32 current =
-        1u << std::min<u32>(u32(sharp.max_aniso), u32(Gcn::AnisoRatio::Sixteen));
-    if (Gcn::IsAnisoFilter(sharp.xy_min_filter) && current >= u32(forced)) {
+    const u32 bine_current =
+        1u << std::min<u32>(u32(bine_sharp.max_aniso), u32(Gcn::AnisoRatio::Sixteen));
+    if (Gcn::IsAnisoFilter(bine_sharp.xy_min_filter) && bine_current >= u32(bine_forced)) {
         return;
     }
-    sharp.xy_min_filter = Gcn::Filter::AnisoLinear;
-    if (sharp.xy_mag_filter == Gcn::Filter::Bilinear) {
-        sharp.xy_mag_filter = Gcn::Filter::AnisoLinear;
+    bine_sharp.xy_min_filter = Gcn::Filter::AnisoLinear;
+    if (bine_sharp.xy_mag_filter == Gcn::Filter::Bilinear) {
+        bine_sharp.xy_mag_filter = Gcn::Filter::AnisoLinear;
     }
-    sharp.max_aniso = ratio;
+    bine_sharp.max_aniso = bine_ratio;
 }
 
-void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
-                              Shader::Backend::Bindings& binding, u32& write_index,
-                              DrawBindingContext& ctx) {
-    auto& image_infos = ctx.image_infos;
-    auto& set_writes = ctx.set_writes;
-    const float sampler_lod_bias = ctx.sampler_lod_bias;
-    const bool pipeline_is_compute = ctx.pipeline_is_compute;
-    for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
-        const auto& sampler = stage.samplers[sampler_index];
-        auto ssharp =
-            prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
+void Rasterizer::BindSamplers(const Shader::Info& bine_stage, const PreparedStage* bine_prepared,
+                              Shader::Backend::Bindings& bine_binding, u32& bine_writeIndex,
+                              DrawBindingContext& bine_ctx) {
+    auto& bine_imageInfos = bine_ctx.image_infos;
+    auto& bine_setWrites = bine_ctx.set_writes;
+    const float bine_samplerLodBias = bine_ctx.sampler_lod_bias;
+    const bool bine_pipelineIsCompute = bine_ctx.pipeline_is_compute;
+    for (u32 bine_samplerIndex = 0; bine_samplerIndex < bine_stage.samplers.size(); ++bine_samplerIndex) {
+        const auto& bine_sampler = bine_stage.samplers[bine_samplerIndex];
+        auto bine_ssharp =
+            bine_prepared ? bine_prepared->sampler_sharps[bine_samplerIndex] : bine_sampler.GetSharp(bine_stage);
         if (ForceAnisoWanted()) {
-            ForceAnisotropy(ssharp, sampler.is_depth, ctx);
+            ForceAnisotropy(bine_ssharp, bine_sampler.is_depth, bine_ctx);
         }
-        const auto vk_sampler = texture_cache.GetSampler(
-            ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
+        const auto bine_vkSampler = texture_cache.GetSampler(
+            bine_ssharp, Regs().ta_bc_base, bine_sampler.is_depth, bine_sampler.is_depth ? 0.0f : bine_samplerLodBias);
         if (Verify2RecordViews()) {
-            ctx.NoteSampledSampler(vk_sampler, ssharp, binding.unified, sampler.is_depth);
+            bine_ctx.NoteSampledSampler(bine_vkSampler, bine_ssharp, bine_binding.unified, bine_sampler.is_depth);
         }
-        image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-        auto& set_write = set_writes[write_index++];
-        set_write.dstSet = VK_NULL_HANDLE;
-        set_write.dstBinding = binding.unified++;
-        set_write.dstArrayElement = 0;
-        set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eSampler;
-        set_write.pImageInfo = &image_infos.back();
+        bine_imageInfos.emplace_back(bine_vkSampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+        auto& bine_setWrite = bine_setWrites[bine_writeIndex++];
+        bine_setWrite.dstSet = VK_NULL_HANDLE;
+        bine_setWrite.dstBinding = bine_binding.unified++;
+        bine_setWrite.dstArrayElement = 0;
+        bine_setWrite.descriptorCount = 1;
+        bine_setWrite.descriptorType = vk::DescriptorType::eSampler;
+        bine_setWrite.pImageInfo = &bine_imageInfos.back();
     }
 }
 
-u64 Rasterizer::TextureSetGeneration(const TextureSet& set) const {
-    u64 generation = 0;
-    for (u32 i = 0; i < set.count; ++i) {
-        const auto& entry = set.entries[i];
-        if (entry.id) {
-            generation += texture_cache.RangeGeneration(entry.address, entry.size);
+u64 Rasterizer::TextureSetGeneration(const TextureSet& bine_set) const {
+    u64 bine_generation = 0;
+    for (u32 bine_i = 0; bine_i < bine_set.count; ++bine_i) {
+        const auto& bine_entry = bine_set.entries[bine_i];
+        if (bine_entry.id) {
+            bine_generation += texture_cache.RangeGeneration(bine_entry.address, bine_entry.size);
         }
     }
-    return generation;
+    return bine_generation;
 }
 
-bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image_hashes,
-                                     u32 first_image_idx, bool& barrier, TextureSet*& slot,
-                                     DrawBindingContext& ctx) {
-    auto& image_infos = ctx.image_infos;
-    auto& set_writes = ctx.set_writes;
-    auto& image_bindings = ctx.image_bindings;
-    auto& image_binding_entries = ctx.image_binding_entries;
-    auto& bound_images = ctx.bound_images;
-    const u32 count = static_cast<u32>(stage.images.size());
-    if (!image_hashes || count == 0 || count > TextureSet::MaxImages ||
+bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* bine_imageHashes,
+                                     u32 bine_firstImageIdx, bool& bine_barrier, TextureSet*& bine_slot,
+                                     DrawBindingContext& bine_ctx) {
+    auto& bine_imageInfos = bine_ctx.image_infos;
+    auto& bine_setWrites = bine_ctx.set_writes;
+    auto& bine_imageBindings = bine_ctx.image_bindings;
+    auto& bine_imageBindingEntries = bine_ctx.image_binding_entries;
+    auto& bine_boundImages = bine_ctx.bound_images;
+    const u32 bine_count = static_cast<u32>(bine_stage.images.size());
+    if (!bine_imageHashes || bine_count == 0 || bine_count > TextureSet::MaxImages ||
         BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {
         return false;
     }
-    for (const auto& image : stage.images) {
-        if (image.is_written || image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
+    for (const auto& bine_image : bine_stage.images) {
+        if (bine_image.is_written || bine_image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
             return false;
         }
     }
-    u64 key = XXH3_64bits_withSeed(image_hashes, count * sizeof(u64),
-                                   reinterpret_cast<u64>(&stage));
-    key |= 1; // 0 marks an empty slot
-    auto& set = texture_sets[key % texture_sets.size()];
-    slot = &set;
-    const bool same_set = set.key == key && set.stage == &stage && set.count == count &&
-                          set.scene_generation == scene_targets->Generation() &&
-                          std::equal(set.hashes.begin(), set.hashes.begin() + count,
-                                     image_hashes);
-    const bool current = same_set && set.generation == TextureSetGeneration(set);
-    if (!current) {
-        ++texture_set_why[set.key != key ? 0 : same_set ? 1 : 3];
+    u64 bine_key = XXH3_64bits_withSeed(bine_imageHashes, bine_count * sizeof(u64),
+                                   reinterpret_cast<u64>(&bine_stage));
+    bine_key |= 1; // 0 marks an empty slot
+    auto& bine_set = texture_sets[bine_key % texture_sets.size()];
+    bine_slot = &bine_set;
+    const bool bine_sameSet = bine_set.key == bine_key && bine_set.stage == &bine_stage && bine_set.count == bine_count &&
+                          bine_set.scene_generation == scene_targets->Generation() &&
+                          std::equal(bine_set.hashes.begin(), bine_set.hashes.begin() + bine_count,
+                                     bine_imageHashes);
+    const bool bine_current = bine_sameSet && bine_set.generation == TextureSetGeneration(bine_set);
+    if (!bine_current) {
+        ++texture_set_why[bine_set.key != bine_key ? 0 : bine_sameSet ? 1 : 3];
         ++texture_set_misses;
-        set.key = key;
-        set.stage = &stage;
-        set.count = 0;
-        set.generation = ~0ull;
-        std::copy_n(image_hashes, count, set.hashes.begin());
+        bine_set.key = bine_key;
+        bine_set.stage = &bine_stage;
+        bine_set.count = 0;
+        bine_set.generation = ~0ull;
+        std::copy_n(bine_imageHashes, bine_count, bine_set.hashes.begin());
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
-    for (u32 i = 0; i < count; ++i) {
-        const auto& entry = set.entries[i];
-        if (!entry.id) {
+    for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
+        const auto& bine_entry = bine_set.entries[bine_i];
+        if (!bine_entry.id) {
             continue;
         }
-        auto& image = texture_cache.GetImage(entry.id);
+        auto& bine_image = texture_cache.GetImage(bine_entry.id);
         // A key guide icon the GPU copied in, recognised by its bytes (then not from the set).
-        if (image.MaybePromptIcon() && prompts->Active()) {
-            image.prompt_icon =
-                u8(BbPrompts::IconOf(reinterpret_cast<const void*>(image.info.guest_address), 1024));
+        if (bine_image.MaybePromptIcon() && prompts->Active()) {
+            bine_image.prompt_icon =
+                u8(BbPrompts::IconOf(reinterpret_cast<const void*>(bine_image.info.guest_address), 1024));
         }
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
-        const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
-        if (image.backing != entry.backing || image.binding.needs_rebind ||
-            image.binding.is_target || !texture_cache.IsUpToDate(entry.id) ||
-            ((image.prompt_icon || image.prompt_atlas) && prompts->Active()) ||
-            (entry.proxy ? !proxies_on ||
-                               !scene_targets->ProxyCurrent(image, entry.range.base.level,
-                                                            entry.range.extent.levels)
-                         : image.scene_proxy && proxies_on) ||
-            (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id)) ||
-            (inf_taa_fsr->Enabled() && inf_taa_fsr->RedirectsSampled(entry.id))) {
+        const bool bine_proxiesOn = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
+        if (bine_image.backing != bine_entry.backing || bine_image.binding.needs_rebind ||
+            bine_image.binding.is_target || !texture_cache.IsUpToDate(bine_entry.id) ||
+            ((bine_image.prompt_icon || bine_image.prompt_atlas) && prompts->Active()) ||
+            (bine_entry.proxy ? !bine_proxiesOn ||
+                               !scene_targets->ProxyCurrent(bine_image, bine_entry.range.base.level,
+                                                            bine_entry.range.extent.levels)
+                         : bine_image.scene_proxy && bine_proxiesOn) ||
+            (upscaler->Enabled() && upscaler->RedirectsSampled(bine_entry.id)) ||
+            (inf_taa_fsr->Enabled() && inf_taa_fsr->RedirectsSampled(bine_entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
-            set.generation = ~0ull;
+            bine_set.generation = ~0ull;
             return false;
         }
     }
     ++texture_set_hits;
-    slot = nullptr;
-    for (u32 i = 0; i < count; ++i) {
-        const auto& entry = set.entries[i];
-        if (!entry.id) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+    bine_slot = nullptr;
+    for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
+        const auto& bine_entry = bine_set.entries[bine_i];
+        if (!bine_entry.id) {
+            bine_imageInfos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
             if (Verify2RecordViews()) {
-                ctx.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
+                bine_ctx.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
             }
             continue;
         }
-        texture_cache.MarkFound(entry.id);
-        auto& image = texture_cache.GetImage(entry.id);
-        image.binding.is_bound = 1u;
-        bound_images.emplace_back(entry.id);
-        image.usage.texture = 1u;
-        if (entry.proxy) {
-            const vk::ImageLayout layout =
-                scene_targets->PrepareSample(image, entry.range.base.level);
-            image_infos.emplace_back(VK_NULL_HANDLE, entry.view, layout);
+        texture_cache.MarkFound(bine_entry.id);
+        auto& bine_image = texture_cache.GetImage(bine_entry.id);
+        bine_image.binding.is_bound = 1u;
+        bine_boundImages.emplace_back(bine_entry.id);
+        bine_image.usage.texture = 1u;
+        if (bine_entry.proxy) {
+            const vk::ImageLayout bine_layout =
+                scene_targets->PrepareSample(bine_image, bine_entry.range.base.level);
+            bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_entry.view, bine_layout);
             if (Verify2RecordViews()) {
-                ctx.NoteSampledView(entry.id, entry.view, layout, &image);
+                bine_ctx.NoteSampledView(bine_entry.id, bine_entry.view, bine_layout, &bine_image);
             }
             ++proxy_samples;
             continue;
         }
-        const auto new_layout = image.info.props.is_depth
+        const auto bine_newLayout = bine_image.info.props.is_depth
                                     ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
         // BB_TEX_STATE_FAST: the same set bound again while nothing changed its images (the common
@@ -801,20 +803,20 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image
         // call for images already wholly in the target state and access, including the stage the
         // transition would record (the bind passes eAllCommands). A scene proxy is left to
         // Transit: it may have to resolve the proxy first.
-        static const bool tex_state_fast = bb_env_on("BB_TEX_STATE_FAST");
-        if (!tex_state_fast || image.scene_proxy ||
-            !image.WholeInState(new_layout, vk::AccessFlagBits2::eShaderRead,
+        static const bool bine_texStateFast = bb_env_on("BB_TEX_STATE_FAST");
+        if (!bine_texStateFast || bine_image.scene_proxy ||
+            !bine_image.WholeInState(bine_newLayout, vk::AccessFlagBits2::eShaderRead,
                                vk::PipelineStageFlagBits2::eAllCommands)) {
-            barrier |= runtime.Transit(&image, new_layout,
+            bine_barrier |= runtime.Transit(&bine_image, bine_newLayout,
                                        vk::PipelineStageFlagBits2::eAllCommands,
-                                       vk::AccessFlagBits2::eShaderRead, entry.range);
+                                       vk::AccessFlagBits2::eShaderRead, bine_entry.range);
         }
-        image_infos.emplace_back(VK_NULL_HANDLE, entry.view, image.GetStateLayout());
+        bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_entry.view, bine_image.GetStateLayout());
         if (Verify2RecordViews()) {
-            ctx.NoteSampledView(entry.id, entry.view, image.GetStateLayout(), &image);
+            bine_ctx.NoteSampledView(bine_entry.id, bine_entry.view, bine_image.GetStateLayout(), &bine_image);
         }
     }
-    (void)first_image_idx;
+    (void)bine_firstImageIdx;
     return true;
 }
 

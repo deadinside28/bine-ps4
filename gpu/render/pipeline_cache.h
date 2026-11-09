@@ -63,12 +63,12 @@ class Saver;
 
 /// A guest shader program and its translated permutations (one per specialization).
 struct Program {
-    struct Module {
+    struct Module final {
         vk::ShaderModule module;
         Shader::StageSpecialization spec;
     };
-    static constexpr size_t MaxPermutations = 8;
-    using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
+    static constexpr std::size_t MaxPermutations = 8;
+    using ModuleList = boost::container::small_vector<Module, (MaxPermutations)>;
 
     Shader::Info info;
     ModuleList modules{};
@@ -78,18 +78,18 @@ struct Program {
     std::unique_ptr<Shader::Info> info_template;
 
     Program() = default;
-    Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)
-        : info{stage, l_stage, params} {}
+    Program(Shader::HwStage bine_stage, Shader::SwStage bine_lStage, Shader::ShaderParams bine_params)
+        : info{bine_stage, bine_lStage, bine_params} {}
 
-    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec) {
-        modules.emplace_back(module, std::move(spec));
+    void AddPermut(vk::ShaderModule bine_module, Shader::StageSpecialization&& bine_spec) {
+        modules.emplace_back(bine_module, std::move(bine_spec));
     }
 
     /// At its index as cached: permutation hashes include the index.
-    void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx) {
-        modules.resize(std::max(modules.size(), perm_idx + 1));
-        modules[perm_idx] = {module, std::move(spec)};
+    void InsertPermut(vk::ShaderModule bine_module, Shader::StageSpecialization&& bine_spec,
+                      size_t bine_permIdx) {
+        modules.resize(std::max(modules.size(), bine_permIdx + 1));
+        modules[bine_permIdx] = {bine_module, std::move(bine_spec)};
     }
 };
 
@@ -116,9 +116,9 @@ struct DrawIndirectParams {
 /// draw-preparation workers use their own with their register copies.
 struct PipelineSelection {
     const Gcn::Regs* regs{};
-    std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
-    std::array<const Shader::Info*, MaxShaderStages> infos{};
-    std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    std::array<Shader::RuntimeInfo, (MaxShaderStages)> runtime_infos{};
+    std::array<const Shader::Info*, (MaxShaderStages)> infos{};
+    std::array<vk::ShaderModule, (MaxShaderStages)> modules{};
     /// The v2 stages' draw-time descriptor sources (PipelineCache::v2_modules entries).
     std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors{};
     /// The v2 stages' POS0 motion plans (PipelineCache::v2_modules entries).
@@ -166,8 +166,8 @@ public:
     [[nodiscard]] const Instance& GetInstance() const noexcept {
         return instance;
     }
-    explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
-                           BbCp::CommandProcessor* liverpool, u32 sparse_page_shift);
+    explicit PipelineCache(const Instance& bine_instance, Scheduler& bine_scheduler,
+                           BbCp::CommandProcessor* bine_liverpool, u32 bine_sparsePageShift);
     ~PipelineCache();
 
     /// Preloads the pipeline cache on disk: after the object motion buffers exist (their
@@ -189,27 +189,27 @@ public:
 
     /// Makes what the GPU wrote over a range readable by the CPU (the rasterizer's ReadMemory):
     /// for programs the game copies into place with the GPU.
-    void SetProgramMemorySync(std::function<void(VAddr, u64)> sync) {
-        program_memory_sync = std::move(sync);
+    void SetProgramMemorySync(std::function<void(VAddr, u64)> bine_sync) {
+        program_memory_sync = std::move(bine_sync);
     }
     /// GPU command thread: before reading program code, the GPU's writes there (a copy into place
     /// queued before the draw) are waited for.
-    void SetProgramWriteSync(std::function<void(VAddr, u64)> sync) {
-        program_write_sync = std::move(sync);
+    void SetProgramWriteSync(std::function<void(VAddr, u64)> bine_sync) {
+        program_write_sync = std::move(bine_sync);
     }
 
     /// `indirect`: the draw's arguments are in memory (never skipped while compiling).
-    const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {},
-                                                const PreparedDraw* prepared = nullptr,
-                                                bool indirect = false);
+    const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams bine_params = {},
+                                                const PreparedDraw* bine_prepared = nullptr,
+                                                bool bine_indirect = false);
 
     /// Worker side of draw preparation: selects the pipeline key for `sel.regs` without
     /// creating anything. False when a program or permutation does not exist yet.
-    bool PrepareGraphicsPipeline(PipelineSelection& sel);
+    bool PrepareGraphicsPipeline(PipelineSelection& bine_sel);
 
     /// GPU-thread side: the pipeline for a prepared draw after checking that registers and
     /// flattened user data match; null to take the regular path.
-    const GraphicsPipeline* TryPreparedPipeline(const PreparedDraw& prepared);
+    const GraphicsPipeline* TryPreparedPipeline(const PreparedDraw& bine_prepared);
 
     /// The prepared draw the last GetGraphicsPipeline used, or null (regular path).
     [[nodiscard]] const PreparedDraw* UsedPrepared() const noexcept {
@@ -220,9 +220,9 @@ public:
 
     /// Registers a packet carried to the recording thread (before it clears them): what the
     /// remembered selection compares (pipeline_select_memo.h).
-    void NoteRegsSent(const Gcn::RegDirty& dirty) {
+    void NoteRegsSent(const Gcn::RegDirty& bine_dirty) {
         if (select_regs) {
-            select_regs->Accumulate(dirty);
+            select_regs->Accumulate(bine_dirty);
         }
     }
     /// The recording thread's registers were resynchronized: every register counts as changed.
@@ -233,31 +233,31 @@ public:
     }
 
     /// A stage's translation: its Info, module, fetch shader and permutation hash.
-    using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
-                              std::optional<Shader::Gcn::FetchShaderData>, u64>;
-    Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
-                      const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
+    using FetchData = std::optional<Shader::Gcn::FetchShaderData>;
+    using Result = std::tuple<const Shader::Info*, vk::ShaderModule, FetchData, u64>;
+    Result GetProgram(PipelineSelection& bine_sel, Shader::HwStage bine_stage, Shader::SwStage bine_lStage,
+                      const Shader::ShaderParams& bine_params, Shader::Backend::Bindings& bine_binding);
 
-    static std::string GetShaderName(Shader::HwStage stage, u64 hash,
-                                     std::optional<size_t> perm = {});
+    static std::string GetShaderName(Shader::HwStage bine_stage, u64 bine_hash,
+                                     std::optional<size_t> bine_perm = {});
 
     auto& GetProfile() const {
         return profile;
     }
 
 private:
-    bool RefreshGraphicsKey(PipelineSelection& sel);
-    bool RefreshGraphicsStages(PipelineSelection& sel);
+    bool RefreshGraphicsKey(PipelineSelection& bine_sel);
+    bool RefreshGraphicsStages(PipelineSelection& bine_sel);
     /// A stage's program info for this draw (its base, user data, flattened user data); false
     /// when its fetch shader does not decode (the draw is skipped).
-    bool RefreshProgramInfo(Program& program, const Shader::ShaderParams& params, bool worker);
+    bool RefreshProgramInfo(Program& bine_program, const Shader::ShaderParams& bine_params, bool bine_worker);
     /// Whether a G-buffer draw with these registers may write motion vectors, and whether its
     /// vertex stage `vs` (user data current) has a bone palette (RefreshGraphicsKey).
-    bool MotionPossible(const Gcn::Regs& regs) const;
+    bool MotionPossible(const Gcn::Regs& bine_regs) const;
     /// The key's color targets from the registers (what the fragment stage's runtime info takes);
     /// returns how many are bound.
-    static u32 FillColorTargets(const Gcn::Regs& regs, GraphicsPipelineKey& key);
-    bool MotionWanted(const Shader::Info* vs) const;
+    static u32 FillColorTargets(const Gcn::Regs& bine_regs, GraphicsPipelineKey& bine_key);
+    bool MotionWanted(const Shader::Info* bine_vs) const;
 
     // Direct draws' selections by the key of their registers, reused while their programs and
     // specializations still hold (pipeline_select_fast.cpp).
@@ -276,7 +276,7 @@ private:
     };
     static constexpr size_t RememberedSlots = 4096;
     const GraphicsPipeline* TryRememberedSelection();
-    void RememberSelection(const GraphicsPipeline* pipeline);
+    void RememberSelection(const GraphicsPipeline* bine_pipeline);
     void ForgetRemembered();
     std::unique_ptr<RememberedSelection[]> remembered;
     std::unique_ptr<RegsState> select_regs;
@@ -285,32 +285,32 @@ private:
     u64 inject_generation = 0; ///< GcnV2::Inject::Generation() the remembered slots were built under
     std::array<u64, 10> remembered_why{}; ///< statistics: misses and refusals by reason
     bool RefreshComputeKey();
-    Result LookUpProgram(PipelineSelection& sel, const Shader::RuntimeInfo& runtime_info,
-                         const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
-                         Shader::HwStage hw_stage);
+    Result LookUpProgram(PipelineSelection& bine_sel, const Shader::RuntimeInfo& bine_runtimeInfo,
+                         const Shader::ShaderParams& bine_params, Shader::Backend::Bindings& bine_binding,
+                         Shader::HwStage bine_hwStage);
 
-    void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
-                    std::string_view ext);
-    vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
-                                   std::span<const u32> code, size_t perm_idx,
-                                   Shader::Backend::Bindings& binding);
+    void DumpShader(std::span<const u32> bine_code, u64 bine_hash, Shader::HwStage bine_stage, size_t bine_permIdx,
+                    std::string_view bine_ext);
+    vk::ShaderModule CompileModule(Shader::Info& bine_info, Shader::RuntimeInfo& bine_runtimeInfo,
+                                   std::span<const u32> bine_code, size_t bine_permIdx,
+                                   Shader::Backend::Bindings& bine_binding);
     /// BB_SHADER_V2=on: translates a program for the v2 runtime adapter once and keeps the
     /// module (keyed by program, stage and the stage's draw state). Refusals are counted by
     /// ShaderV2. A vertex module needs the fetch shader state; without it the module cannot be
     /// equivalent and is not built.
-    void CompileV2Module(const Shader::Info& info, std::span<const u32> code, u64 stage_state,
-                         const GcnV2::Spirv::VertexStageInfo* vertex,
-                         const GcnV2::Spirv::FragmentStageInfo* fragment,
-                         const GcnV2::Spirv::FloatModes& float_modes,
-                         const GcnV2::Inject::Program* injection = nullptr, bool table = false);
+    void CompileV2Module(const Shader::Info& bine_info, std::span<const u32> bine_code, u64 bine_stageState,
+                         const GcnV2::Spirv::VertexStageInfo* bine_vertex,
+                         const GcnV2::Spirv::FragmentStageInfo* bine_fragment,
+                         const GcnV2::Spirv::FloatModes& bine_floatModes,
+                         const GcnV2::Inject::Program* bine_injection = nullptr, bool bine_table = false);
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
-    [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 key) const;
+    [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;
     /// The pair half of the v2 gate: both modules exist and are compatible with this draw, so
     /// the selection swaps them in and marks the pipeline key. Counts refusals by reason.
-    void TryV2Stages(PipelineSelection& sel);
-    const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
-                                                Shader::SwStage l_stage);
+    void TryV2Stages(PipelineSelection& bine_sel);
+    const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& bine_sel, Shader::HwStage bine_stage,
+                                                Shader::SwStage bine_lStage);
 
     // The pipeline cache on disk (pipeline_store.cpp).
     void WarmUp();
@@ -319,12 +319,12 @@ private:
     u32 LoadShaderV2Modules();
     void SaveProfile();
     void DropPreloaded();
-    bool LoadComputePipeline(Serialization::Archive& ar);
+    bool LoadComputePipeline(Serialization::Archive& bine_ar);
     /// A preloaded graphics pipeline still to create (WarmUp creates them on several threads).
     using PreloadJob = std::pair<GraphicsPipelineKey, std::function<std::unique_ptr<GraphicsPipeline>()>>;
-    bool LoadGraphicsPipeline(Serialization::Archive& ar, std::vector<PreloadJob>& jobs);
-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage,
-                           const Shader::StageSpecialization** spec = nullptr);
+    bool LoadGraphicsPipeline(Serialization::Archive& bine_ar, std::vector<PreloadJob>& bine_jobs);
+    bool LoadPipelineStage(Serialization::Archive& bine_ar, size_t bine_stage,
+                           const Shader::StageSpecialization** bine_spec = nullptr);
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -340,14 +340,18 @@ private:
     std::function<void(VAddr, u64)> program_write_sync;
     /// Program addresses synchronized without making them whole, and when (GPU command thread).
     std::unordered_map<VAddr, std::chrono::steady_clock::time_point> program_sync_tried;
-    bool ProgramDecodes(const Shader::ShaderParams& params, Shader::HwStage stage);
-    bool LooksLikeProgram(const u32* code, Shader::HwStage stage, bool may_sync);
-    bool SyncProgramMemory(VAddr address, u64 size);
+    bool ProgramDecodes(const Shader::ShaderParams& bine_params, Shader::HwStage bine_stage);
+    bool LooksLikeProgram(const u32* bine_code, Shader::HwStage bine_stage, bool bine_maySync);
+    bool SyncProgramMemory(VAddr bine_address, u64 bine_size);
     /// Exclusive for program/permutation insertions, shared for worker lookups.
     std::shared_mutex programs_mutex;
     const PreparedDraw* used_prepared = nullptr;
-    tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
-    tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
+    tsl::robin_map<ComputePipelineKey,
+                   std::unique_ptr<ComputePipeline, std::default_delete<ComputePipeline>>>
+        compute_pipelines;
+    tsl::robin_map<GraphicsPipelineKey,
+                   std::unique_ptr<GraphicsPipeline, std::default_delete<GraphicsPipeline>>>
+        graphics_pipelines;
     /// BB_SHADER_V2=on: modules of programs that fit the slice, by ShaderV2ModuleKey(stage
     /// hash). The GPU thread inserts; draw-preparation workers read (the entries never move and
     /// are never erased, so a returned pointer stays valid).
@@ -367,10 +371,10 @@ private:
         u32 last_frame = ~0u;
         u32 frames = 0;
     };
-    void NoteDrawTarget(const Gcn::Regs& regs);
-    bool AsyncSkippable(const PipelineSelection& sel, bool indirect);
-    const GraphicsPipeline* CompileInBackground(const PipelineSelection& sel);
-    const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& key, PendingPipeline& job);
+    void NoteDrawTarget(const Gcn::Regs& bine_regs);
+    bool AsyncSkippable(const PipelineSelection& bine_sel, bool bine_indirect);
+    const GraphicsPipeline* CompileInBackground(const PipelineSelection& bine_sel);
+    const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& bine_key, PendingPipeline& bine_job);
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>> pending_graphics;
     std::unordered_map<u64, TargetStreak> target_streaks;
     u64 last_target = 0;
@@ -383,7 +387,7 @@ private:
     /// The preloaded graphics pipelines, created in the background while the game starts (a cold
     /// driver cache: about a minute on a 4-thread laptop with NVIDIA); a draw that needs one first
     /// creates it itself (pending_graphics). BB_PRELOAD_BACKGROUND=0: before the game starts.
-    void QueuePreloaded(std::vector<PreloadJob>& jobs);
+    void QueuePreloaded(std::vector<PreloadJob>& bine_jobs);
     std::atomic<u32> preload_done{0};
     u32 preload_total = 0;
     std::chrono::steady_clock::time_point preload_start{};
@@ -396,7 +400,7 @@ private:
     void StartShaderImport();
     /// The game needs this program now (pipeline_compile.cpp): an import still translating puts
     /// it ahead of its queue.
-    void PrioritizeShaderImport(u64 hash);
+    void PrioritizeShaderImport(u64 bine_hash);
 #ifdef _WIN32
     static bool LaunchShaderImport(ShaderImport& state);
 #endif
@@ -406,18 +410,18 @@ private:
             MergeShaderImport(false);
         }
     }
-    void MergeShaderImport(bool at_start);
+    void MergeShaderImport(bool bine_atStart);
     // Its steps (pipeline_import.cpp): one program's files, the permutations of one the game
     // translated meanwhile, one pipeline key and the pipeline it names.
-    void MergeImportedProgram(ShaderImport& state, size_t index);
-    void AdoptImportedProgram(ShaderImport& state, u64 hash, std::span<const size_t> perms);
-    void MergeImportedKey(ShaderImport& state, std::vector<u8>&& bytes);
-    void QueueImportedCompute(ShaderImport& state, Serialization::Archive& ar);
-    void QueueImportedGraphics(ShaderImport& state, Serialization::Archive& ar);
+    void MergeImportedProgram(ShaderImport& bine_state, size_t bine_index);
+    void AdoptImportedProgram(ShaderImport& bine_state, u64 bine_hash, std::span<const size_t> bine_perms);
+    void MergeImportedKey(ShaderImport& bine_state, std::vector<u8>&& bine_bytes);
+    void QueueImportedCompute(ShaderImport& bine_state, Serialization::Archive& bine_ar);
+    void QueueImportedGraphics(ShaderImport& bine_state, Serialization::Archive& bine_ar);
     /// An imported permutation of a program the game translated meanwhile (programs_mutex held):
     /// its index there, the one with its specialization or a new one appended (saved under it).
-    std::optional<size_t> AdoptImportedPermutation(std::vector<u8>&& meta, std::vector<u32>&& spv,
-                                                   std::vector<u8>&& input);
+    std::optional<size_t> AdoptImportedPermutation(std::vector<u8>&& bine_meta, std::vector<u32>&& bine_spv,
+                                                   std::vector<u8>&& bine_input);
     std::atomic<bool> import_ready{false};
     std::unique_ptr<ShaderImport> import; ///< destroyed after the compiler (its jobs done)
 

@@ -29,9 +29,9 @@ struct DrawPassInfo {
     bool stencil_copy = false;
 };
 
-DrawPassInfo DrawPassOf(const Gcn::Regs& regs) {
+DrawPassInfo DrawPassOf(const Gcn::Regs& bine_regs) {
     using Mode = Gcn::ColorControl::OperationMode;
-    switch (regs.color_control.mode) {
+    switch (bine_regs.color_control.mode) {
     case Mode::EliminateFastClear:
         return {DrawPass::EliminateFastClear};
     case Mode::FmaskDecompress:
@@ -41,20 +41,20 @@ DrawPassInfo DrawPassOf(const Gcn::Regs& regs) {
     default:
         break;
     }
-    if (regs.primitive_type == Gcn::PrimitiveType::None) {
+    if (bine_regs.primitive_type == Gcn::PrimitiveType::None) {
         return {DrawPass::Skip};
     }
     // Games copy one depth/stencil surface to another with color off and the forced dirty and
     // valid bits, without a pixel shader: the copy is done here.
-    const auto& db = regs.depth_buffer;
-    const auto& force = regs.depth_render_override;
-    const bool depth_copy = force.force_z_dirty && force.force_z_valid && db.DepthValid() &&
-                            db.DepthWriteValid() && db.DepthAddress() != db.DepthWriteAddress();
-    const bool stencil_copy = force.force_stencil_dirty && force.force_stencil_valid &&
-                              db.StencilValid() && db.StencilWriteValid() &&
-                              db.StencilAddress() != db.StencilWriteAddress();
-    if (regs.color_control.mode == Mode::Disable && (depth_copy || stencil_copy)) {
-        return {DrawPass::DepthStencilCopy, depth_copy, stencil_copy};
+    const auto& bine_db = bine_regs.depth_buffer;
+    const auto& bine_force = bine_regs.depth_render_override;
+    const bool bine_depthCopy = bine_force.force_z_dirty && bine_force.force_z_valid && bine_db.DepthValid() &&
+                            bine_db.DepthWriteValid() && bine_db.DepthAddress() != bine_db.DepthWriteAddress();
+    const bool bine_stencilCopy = bine_force.force_stencil_dirty && bine_force.force_stencil_valid &&
+                              bine_db.StencilValid() && bine_db.StencilWriteValid() &&
+                              bine_db.StencilAddress() != bine_db.StencilWriteAddress();
+    if (bine_regs.color_control.mode == Mode::Disable && (bine_depthCopy || bine_stencilCopy)) {
+        return {DrawPass::DepthStencilCopy, bine_depthCopy, bine_stencilCopy};
     }
     return {DrawPass::Draw};
 }
@@ -66,8 +66,8 @@ bool Rasterizer::FilterDrawPasses() const {
 }
 
 bool Rasterizer::FilterDraw() {
-    const auto info = DrawPassOf(Regs());
-    switch (info.pass) {
+    const auto bine_info = DrawPassOf(Regs());
+    switch (bine_info.pass) {
     case DrawPass::Draw:
         return true;
     case DrawPass::Skip:
@@ -79,181 +79,181 @@ bool Rasterizer::FilterDraw() {
         Resolve();
         break;
     case DrawPass::DepthStencilCopy:
-        DepthStencilCopy(info.depth_copy, info.stencil_copy);
+        DepthStencilCopy(bine_info.depth_copy, bine_info.stencil_copy);
         break;
     }
     return false;
 }
 
 template <typename... Parts>
-VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::ImageDesc& desc,
-                                                  LastTarget& last, auto&& make_desc,
-                                                  const Parts&... parts) {
+VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::ImageDesc& bine_desc,
+                                                  LastTarget& bine_last, auto&& bine_makeDesc,
+                                                  const Parts&... bine_parts) {
     static_assert((sizeof(Parts) + ...) <= 256, "target memo key too large");
-    std::array<u8, 256> key{};
-    u32 key_size = 0;
-    const auto append = [&](const auto& part) {
-        std::memcpy(key.data() + key_size, &part, sizeof(part));
-        key_size += sizeof(part);
+    std::array<u8, 256> bine_key{};
+    u32 bine_keySize = 0;
+    const auto bine_append = [&](const auto& bine_part) {
+        std::memcpy(bine_key.data() + bine_keySize, &bine_part, sizeof(bine_part));
+        bine_keySize += sizeof(bine_part);
     };
-    (append(parts), ...);
-    const u64 generation = texture_cache.RegistryGeneration();
-    const bool memo_enabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
-    if (memo_enabled && last.generation == generation && last.key_size == key_size &&
-        std::memcmp(last.key.data(), key.data(), key_size) == 0) {
-        texture_cache.MarkFound(last.image_id);
-        return last.image_id;
+    (bine_append(bine_parts), ...);
+    const u64 bine_generation = texture_cache.RegistryGeneration();
+    const bool bine_memoEnabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
+    if (bine_memoEnabled && bine_last.generation == bine_generation && bine_last.key_size == bine_keySize &&
+        std::memcmp(bine_last.key.data(), bine_key.data(), bine_keySize) == 0) {
+        texture_cache.MarkFound(bine_last.image_id);
+        return bine_last.image_id;
     }
-    const auto remember = [&](VideoCore::ImageId image_id) {
-        last.key = key;
-        last.key_size = key_size;
-        last.generation = generation;
-        last.image_id = image_id;
+    const auto bine_remember = [&](VideoCore::ImageId bine_imageId) {
+        bine_last.key = bine_key;
+        bine_last.key_size = bine_keySize;
+        bine_last.generation = bine_generation;
+        bine_last.image_id = bine_imageId;
     };
-    u64 hash = 0xCBF29CE484222325ull;
-    for (u32 i = 0; i < key_size; i += 8) {
-        u64 word;
-        std::memcpy(&word, key.data() + i, 8);
-        hash = (hash ^ word) * 0x100000001B3ull;
-        hash ^= hash >> 29;
+    u64 bine_hash = 0xCBF29CE484222325ull;
+    for (u32 bine_i = 0; bine_i < bine_keySize; bine_i += 8) {
+        u64 bine_word;
+        std::memcpy(&bine_word, bine_key.data() + bine_i, 8);
+        bine_hash = (bine_hash ^ bine_word) * 0x100000001B3ull;
+        bine_hash ^= bine_hash >> 29;
     }
-    auto& memo = target_memo[hash % target_memo.size()];
-    if (memo.generation == generation && memo.key_size == key_size &&
-        std::memcmp(memo.key.data(), key.data(), key_size) == 0 && memo_enabled) {
-        desc = memo.desc;
-        texture_cache.MarkFound(memo.image_id);
-        remember(memo.image_id);
-        return memo.image_id;
+    auto& bine_memo = target_memo[bine_hash % target_memo.size()];
+    if (bine_memo.generation == bine_generation && bine_memo.key_size == bine_keySize &&
+        std::memcmp(bine_memo.key.data(), bine_key.data(), bine_keySize) == 0 && bine_memoEnabled) {
+        bine_desc = bine_memo.desc;
+        texture_cache.MarkFound(bine_memo.image_id);
+        bine_remember(bine_memo.image_id);
+        return bine_memo.image_id;
     }
-    make_desc();
-    const VideoCore::ImageId image_id = texture_cache.FindImage(desc);
-    if (generation == texture_cache.RegistryGeneration()) {
-        memo.key = key;
-        memo.key_size = key_size;
-        memo.generation = generation;
-        memo.image_id = image_id;
-        memo.desc = desc;
-        remember(image_id);
+    bine_makeDesc();
+    const VideoCore::ImageId bine_imageId = texture_cache.FindImage(bine_desc);
+    if (bine_generation == texture_cache.RegistryGeneration()) {
+        bine_memo.key = bine_key;
+        bine_memo.key_size = bine_keySize;
+        bine_memo.generation = bine_generation;
+        bine_memo.image_id = bine_imageId;
+        bine_memo.desc = bine_desc;
+        bine_remember(bine_imageId);
     } else {
-        last.generation = ~0ULL;
+        bine_last.generation = ~0ULL;
     }
-    return image_id;
+    return bine_imageId;
 }
 
-void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, DrawBindingContext& ctx) {
-    auto& cb_descs = ctx.cb_descs;
-    auto& db_desc = ctx.db_desc;
-    auto& bound_images = ctx.bound_images;
-    auto& push_data = ctx.push_data;
+void Rasterizer::PrepareRenderState(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
+    auto& bine_cbDescs = bine_ctx.cb_descs;
+    auto& bine_dbDesc = bine_ctx.db_desc;
+    auto& bine_boundImages = bine_ctx.bound_images;
+    auto& bine_pushData = bine_ctx.push_data;
     BB_SECTION(PrepareRenderState);
-    UpscalerHints::NoteDraw(pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
-                            pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
+    UpscalerHints::NoteDraw(bine_pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
+                            bine_pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
-    const auto& key = pipeline->GetGraphicsKey();
-    const auto& regs = Regs();
-    if (regs.color_control.degamma_enable) {
-        static RateLimitedLog report{std::chrono::seconds{10}};
-        LOG_WARNING_RATE(report, Render_Vulkan, "Color buffers require gamma correction");
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
+    const auto& bine_regs = Regs();
+    if (bine_regs.color_control.degamma_enable) {
+        static RateLimitedLog bine_report{std::chrono::seconds{10}};
+        LOG_WARNING_RATE(bine_report, Render_Vulkan, "Color buffers require gamma correction");
     }
 
-    const bool skip_cb_binding =
-        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
-    for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
-        auto& [image_id, desc] = cb_descs[cb];
-        const auto& col_buf = regs.color_buffers[cb];
-        const u32 target_mask = regs.color_target_mask.GetMask(cb);
-        if (skip_cb_binding || !col_buf || !target_mask || (key.mrt_mask & (1 << cb)) == 0) {
+    const bool bine_skipCbBinding =
+        bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    for (s32 bine_cb = 0; bine_cb < std::bit_width(bine_key.mrt_mask); ++bine_cb) {
+        auto& [image_id, desc] = bine_cbDescs[bine_cb];
+        const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
+        const u32 bine_targetMask = bine_regs.color_target_mask.GetMask(bine_cb);
+        if (bine_skipCbBinding || !bine_colBuf || !bine_targetMask || (bine_key.mrt_mask & (1 << bine_cb)) == 0) {
             image_id = {};
             continue;
         }
         if (BbGnmObjects::Enabled()) {
-            BbGnmObjects::NoteColorTarget(col_buf.Address());
+            BbGnmObjects::NoteColorTarget(bine_colBuf.Address());
         }
-        const auto& hint = CbExtent(cb);
-        const u32 tag = 1;
-        image_id = bound_images.emplace_back(FindTargetMemoized(
-            desc, last_targets[cb], [&] { std::construct_at(&desc, col_buf, hint); }, tag,
-            col_buf, hint));
-        auto& image = texture_cache.GetImage(image_id);
-        image.binding.is_target = 1u;
+        const auto& bine_hint = CbExtent(bine_cb);
+        const u32 bine_tag = 1;
+        image_id = bine_boundImages.emplace_back(FindTargetMemoized(
+            desc, last_targets[bine_cb], [&] { std::construct_at(&desc, bine_colBuf, bine_hint); }, bine_tag,
+            bine_colBuf, bine_hint));
+        auto& bine_image = texture_cache.GetImage(image_id);
+        bine_image.binding.is_target = 1u;
     }
 
-    if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
-        if (BbGnmObjects::Enabled() && regs.depth_control.depth_enable &&
-            regs.depth_buffer.DepthValid()) {
-            BbGnmObjects::NoteDepthTarget(regs.depth_buffer.DepthAddress());
+    if ((bine_regs.depth_control.depth_enable && bine_regs.depth_buffer.DepthValid()) ||
+        (bine_regs.depth_control.stencil_enable && bine_regs.depth_buffer.StencilValid())) {
+        if (BbGnmObjects::Enabled() && bine_regs.depth_control.depth_enable &&
+            bine_regs.depth_buffer.DepthValid()) {
+            BbGnmObjects::NoteDepthTarget(bine_regs.depth_buffer.DepthAddress());
         }
-        const auto htile_address = regs.depth_htile_data_base.GetAddress();
-        const auto& hint = DbExtent();
-        auto& [image_id, desc] = db_desc;
-        const u32 tag = 2;
-        image_id = bound_images.emplace_back(FindTargetMemoized(
+        const auto bine_htileAddress = bine_regs.depth_htile_data_base.GetAddress();
+        const auto& bine_hint = DbExtent();
+        auto& [image_id, desc] = bine_dbDesc;
+        const u32 bine_tag = 2;
+        image_id = bine_boundImages.emplace_back(FindTargetMemoized(
             desc, last_targets[Gcn::NUM_COLOR_BUFFERS],
             [&] {
-                std::construct_at(&desc, regs.depth_buffer, regs.depth_view, regs.depth_control,
-                                  htile_address, hint);
+                std::construct_at(&desc, bine_regs.depth_buffer, bine_regs.depth_view, bine_regs.depth_control,
+                                  bine_htileAddress, bine_hint);
             },
-            tag, regs.depth_buffer, regs.depth_view, regs.depth_control, htile_address, hint));
-        auto& image = texture_cache.GetImage(image_id);
-        image.binding.is_target = 1u;
+            bine_tag, bine_regs.depth_buffer, bine_regs.depth_view, bine_regs.depth_control, bine_htileAddress, bine_hint));
+        auto& bine_image = texture_cache.GetImage(image_id);
+        bine_image.binding.is_target = 1u;
     } else {
-        db_desc.first = {};
+        bine_dbDesc.first = {};
     }
     // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera).
-    gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
+    gbuffer_draw = camera_motion->Enabled() && std::popcount(bine_key.mrt_mask) >= 5 && bine_dbDesc.first;
     v2_motion = {};
     universal_camera_draw = false;
     if (gbuffer_draw) {
-        const auto& vp = regs.viewports[0];
-        camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
-                                     vp.yscale < 0.0f ? -1.0f : 1.0f);
+        const auto& bine_vp = bine_regs.viewports[0];
+        camera_motion->OnGBufferPass(bine_dbDesc.first, bine_vp.xscale < 0.0f ? -1.0f : 1.0f,
+                                     bine_vp.yscale < 0.0f ? -1.0f : 1.0f);
     }
     // BB_V2_UNIVERSAL_CAMERA: =verify reads the plan's camera in the same G-buffer draws as the
     // constants'; =1 where no game constants were seen, in any pass with a color target and a
     // depth target whose v2 vertex program has a camera in its plan (NoteV2Motion decides the
     // scene by the target's shape).
-    if (db_desc.first && camera_motion->Enabled()) {
-        const auto mode = V2Camera::GetMode();
-        if (mode == V2Camera::Mode::Verify) {
+    if (bine_dbDesc.first && camera_motion->Enabled()) {
+        const auto bine_mode = V2Camera::GetMode();
+        if (bine_mode == V2Camera::Mode::Verify) {
             universal_camera_draw = gbuffer_draw;
-        } else if (mode == V2Camera::Mode::On && !camera_motion->LegacyCameraSeen() &&
-                   std::popcount(key.mrt_mask) >= 1) {
-            const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
-            universal_camera_draw = plan != nullptr && plan->Valid();
+        } else if (bine_mode == V2Camera::Mode::On && !camera_motion->LegacyCameraSeen() &&
+                   std::popcount(bine_key.mrt_mask) >= 1) {
+            const auto* bine_plan = bine_pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+            universal_camera_draw = bine_plan != nullptr && bine_plan->Valid();
         }
         if (universal_camera_draw) {
-            const auto& vp = regs.viewports[0];
-            universal_depth = db_desc.first;
-            universal_x_sign = vp.xscale < 0.0f ? -1.0f : 1.0f;
-            universal_y_sign = vp.yscale < 0.0f ? -1.0f : 1.0f;
+            const auto& bine_vp = bine_regs.viewports[0];
+            universal_depth = bine_dbDesc.first;
+            universal_x_sign = bine_vp.xscale < 0.0f ? -1.0f : 1.0f;
+            universal_y_sign = bine_vp.yscale < 0.0f ? -1.0f : 1.0f;
         }
     }
-    if (upscaler->Enabled() && cb_descs[0].first) {
-        upscaler->OnColorTarget(cb_descs[0].first);
+    if (upscaler->Enabled() && bine_cbDescs[0].first) {
+        upscaler->OnColorTarget(bine_cbDescs[0].first);
     }
     // bbport: scene color: a full-size RGBA16F target drawn with the scene depth.
-    if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
-        cb_descs[0].first && std::popcount(key.mrt_mask) <= 2) {
-        const auto& color = texture_cache.GetImage(cb_descs[0].first);
-        const auto& depth = texture_cache.GetImage(db_desc.first);
-        if (color.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
-            color.info.size.width == depth.info.size.width &&
-            color.info.size.height == depth.info.size.height) {
-            upscaler->OnSceneColor(cb_descs[0].first);
+    if (upscaler->Enabled() && bine_dbDesc.first && bine_dbDesc.first == camera_motion->Depth() &&
+        bine_cbDescs[0].first && std::popcount(bine_key.mrt_mask) <= 2) {
+        const auto& bine_color = texture_cache.GetImage(bine_cbDescs[0].first);
+        const auto& bine_depth = texture_cache.GetImage(bine_dbDesc.first);
+        if (bine_color.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
+            bine_color.info.size.width == bine_depth.info.size.width &&
+            bine_color.info.size.height == bine_depth.info.size.height) {
+            upscaler->OnSceneColor(bine_cbDescs[0].first);
             // Blended geometry without depth writes (not full-screen passes): transparents and
             // effects start. Blended layers writing depth (decals, wet/blood ground) are
             // surfaces and stay in the history. A v2 draw also says what its programs are
             // (sky, full-screen pass, translucent material); otherwise the draw's size decides.
             switch (UpscalerHints::ClassifySceneDraw(
-                pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
-                pipeline->V2Upscale(u32(Shader::SwStage::Fragment)),
-                {.blend = regs.blend_control[0].enable &&
-                          !regs.color_buffers[0].info.blend_bypass,
-                 .depth_write = regs.depth_control.depth_write_enable,
+                bine_pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
+                bine_pipeline->V2Upscale(u32(Shader::SwStage::Fragment)),
+                {.blend = bine_regs.blend_control[0].enable &&
+                          !bine_regs.color_buffers[0].info.blend_bypass,
+                 .depth_write = bine_regs.depth_control.depth_write_enable,
                  .small_draw =
-                     regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1})) {
+                     bine_regs.num_indices <= 6 && bine_regs.num_instances.NumInstances() <= 1})) {
             case UpscalerHints::SceneDraw::Blended:
                 upscaler->OnBlendedSceneDraw();
                 break;
@@ -270,71 +270,71 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, DrawBindin
 
 void Rasterizer::EliminateFastClear() {
     // The fast clear color is written where the CMASK says the target is still cleared.
-    const auto& col_buf = Regs().color_buffers[0];
-    if (!col_buf || !col_buf.info.fast_clear) {
+    const auto& bine_colBuf = Regs().color_buffers[0];
+    if (!bine_colBuf || !bine_colBuf.info.fast_clear) {
         return;
     }
-    VideoCore::TextureCache::ImageDesc desc(col_buf, CbExtent(0));
-    const auto image_id = texture_cache.FindImage(desc);
-    texture_cache.FindRenderTarget(image_id, desc);
-    const VAddr cmask = col_buf.CmaskAddress();
-    if (!texture_cache.IsMetaCleared(cmask, col_buf.view.slice_start)) {
+    VideoCore::TextureCache::ImageDesc bine_desc(bine_colBuf, CbExtent(0));
+    const auto bine_imageId = texture_cache.FindImage(bine_desc);
+    texture_cache.FindRenderTarget(bine_imageId, bine_desc);
+    const VAddr bine_cmask = bine_colBuf.CmaskAddress();
+    if (!texture_cache.IsMetaCleared(bine_cmask, bine_colBuf.view.slice_start)) {
         return;
     }
-    for (u32 slice = col_buf.view.slice_start; slice <= col_buf.view.slice_max; ++slice) {
-        texture_cache.TouchMeta(cmask, slice, false);
+    for (u32 bine_slice = bine_colBuf.view.slice_start; bine_slice <= bine_colBuf.view.slice_max; ++bine_slice) {
+        texture_cache.TouchMeta(bine_cmask, bine_slice, false);
     }
-    const VAddr target = col_buf.Address();
-    ScopeMarker("EliminateFastClear:MRT={:#x}:M={:#x}", fmt::make_format_args(target, cmask), [&] {
-                    runtime.ClearImage(&texture_cache.GetImage(image_id), desc.view_info.range,
-                                       GcnToVk::ColorBufferClearValue(col_buf));
+    const VAddr bine_target = bine_colBuf.Address();
+    ScopeMarker("EliminateFastClear:MRT={:#x}:M={:#x}", fmt::make_format_args(bine_target, bine_cmask), [&] {
+                    runtime.ClearImage(&texture_cache.GetImage(bine_imageId), bine_desc.view_info.range,
+                                       GcnToVk::ColorBufferClearValue(bine_colBuf));
                 });
 }
 
 Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(
-    const GraphicsPipeline* pipeline, const DrawBindingContext& ctx) const {
-    const auto& cb_descs = ctx.cb_descs;
-    const auto& db_desc = ctx.db_desc;
-    const auto& key = pipeline->GetGraphicsKey();
-    const auto& regs = Regs();
-    BeginSignature sig;
-    const u32 num_color = std::bit_width(key.mrt_mask);
-    for (u32 cb = 0; cb < num_color && cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-        sig.ids[cb] = cb_descs[cb].first;
-        if (cb_descs[cb].first) {
-            sig.views[cb] = cb_descs[cb].second.view_info;
+    const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx) const {
+    const auto& bine_cbDescs = bine_ctx.cb_descs;
+    const auto& bine_dbDesc = bine_ctx.db_desc;
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
+    const auto& bine_regs = Regs();
+    BeginSignature bine_sig;
+    const u32 bine_numColor = std::bit_width(bine_key.mrt_mask);
+    for (u32 bine_cb = 0; bine_cb < bine_numColor && bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_sig.ids[bine_cb] = bine_cbDescs[bine_cb].first;
+        if (bine_cbDescs[bine_cb].first) {
+            bine_sig.views[bine_cb] = bine_cbDescs[bine_cb].second.view_info;
         }
-        sig.color_samples[cb] = key.color_samples[cb];
+        bine_sig.color_samples[bine_cb] = bine_key.color_samples[bine_cb];
     }
-    sig.ids[Gcn::NUM_COLOR_BUFFERS] = db_desc.first;
-    if (db_desc.first) {
-        sig.views[Gcn::NUM_COLOR_BUFFERS] = db_desc.second.view_info;
+    bine_sig.ids[Gcn::NUM_COLOR_BUFFERS] = bine_dbDesc.first;
+    if (bine_dbDesc.first) {
+        bine_sig.views[Gcn::NUM_COLOR_BUFFERS] = bine_dbDesc.second.view_info;
     }
-    sig.mrt_mask = key.mrt_mask;
-    sig.num_samples = key.num_samples;
-    sig.motion = key.motion_vectors;
-    sig.scene_started = scene_started;
-    sig.raster_scaling = upscaler->RasterScaling();
-    sig.upscaler_state = upscaler->RedirectState();
-    sig.inf_taa_state = inf_taa_fsr->RedirectState();
-    sig.generation = texture_cache.RegistryGeneration();
-    std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
-    sig.depth_valid = regs.depth_buffer.DepthValid();
-    sig.stencil_valid = regs.depth_buffer.StencilValid();
-    sig.native_viewport = UiComposition::NativeViewport(regs.viewports[0].xscale * 2,
-                                                        regs.viewports[0].yscale * 2) ||
-                          (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
-                           !regs.viewport_control.yscale_enable);
-    return sig;
+    bine_sig.mrt_mask = bine_key.mrt_mask;
+    bine_sig.num_samples = bine_key.num_samples;
+    bine_sig.motion = bine_key.motion_vectors;
+    bine_sig.scene_started = scene_started;
+    bine_sig.raster_scaling = upscaler->RasterScaling();
+    bine_sig.upscaler_state = upscaler->RedirectState();
+    bine_sig.inf_taa_state = inf_taa_fsr->RedirectState();
+    bine_sig.generation = texture_cache.RegistryGeneration();
+    std::memcpy(&bine_sig.depth_control, &bine_regs.depth_control, sizeof(u32));
+    bine_sig.depth_valid = bine_regs.depth_buffer.DepthValid();
+    bine_sig.stencil_valid = bine_regs.depth_buffer.StencilValid();
+    bine_sig.native_viewport = UiComposition::NativeViewport(bine_regs.viewports[0].xscale * 2,
+                                                        bine_regs.viewports[0].yscale * 2) ||
+                          (bine_regs.IsClipDisabled() && !bine_regs.viewport_control.xscale_enable &&
+                           !bine_regs.viewport_control.yscale_enable);
+    return bine_sig;
 }
 
-const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline,
-                                              DrawBindingContext& ctx) {
-    auto& push_data = ctx.push_data;
-    auto& attachment_feedback_loop = ctx.attachment_feedback_loop;
+const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipeline,
+                                              DrawBindingContext& bine_ctx) {
+    auto& bine_pushData = bine_ctx.push_data;
+    auto& bine_attachmentFeedbackLoop = bine_ctx.attachment_feedback_loop;
     BB_SECTION(BeginRendering);
     // bbport: RenderStateMemo (see BeginMemo).
-    const bool memo_on = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
+    const bool bine_memoOn = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
     if (BbStats::enabled && ((begin_memo_hits + begin_memo_misses) & 0x3FFFF) == 0x3FFFF) {
         std::printf("Render state memo: %llu hits, %llu misses; texture sets: %llu hits, %llu "
                     "misses\n",
@@ -359,23 +359,23 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline,
         texture_set_why = {};
         begin_memo_hits = begin_memo_misses = texture_set_hits = texture_set_misses = 0;
     }
-    if (memo_on) {
-        const BeginSignature signature = MakeBeginSignature(pipeline, ctx);
-        const auto& regs = Regs();
-        bool usable = begin_memo.valid && scheduler.IsRenderingWith(begin_memo.state) &&
-                      !regs.depth_render_control.depth_clear_enable &&
-                      !regs.depth_render_control.stencil_clear_enable &&
-                      signature == begin_memo.signature;
-        for (const auto id : signature.ids) {
-            if (usable && id) {
-                const auto& image = texture_cache.GetImage(id);
-                usable = !image.binding.is_bound && !image.binding.needs_rebind;
+    if (bine_memoOn) {
+        const BeginSignature bine_signature = MakeBeginSignature(bine_pipeline, bine_ctx);
+        const auto& bine_regs = Regs();
+        bool bine_usable = begin_memo.valid && scheduler.IsRenderingWith(begin_memo.state) &&
+                      !bine_regs.depth_render_control.depth_clear_enable &&
+                      !bine_regs.depth_render_control.stencil_clear_enable &&
+                      bine_signature == begin_memo.signature;
+        for (const auto bine_id : bine_signature.ids) {
+            if (bine_usable && bine_id) {
+                const auto& bine_image = texture_cache.GetImage(bine_id);
+                bine_usable = !bine_image.binding.is_bound && !bine_image.binding.needs_rebind;
             }
         }
-        if (usable) {
+        if (bine_usable) {
             ++begin_memo_hits;
-            attachment_feedback_loop = false;
-            push_data.scene_size = begin_memo.scene_size;
+            bine_attachmentFeedbackLoop = false;
+            bine_pushData.scene_size = begin_memo.scene_size;
             target_scale = begin_memo.target_scale;
             ui_placement = begin_memo.ui_placement;
             return begin_memo.state;
@@ -383,574 +383,575 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline,
         ++begin_memo_misses;
     }
     begin_memo.valid = false;
-    current_state = BeginRenderingFull(pipeline, ctx);
-    if (memo_on && !attachment_feedback_loop) {
+    current_state = BeginRenderingFull(bine_pipeline, bine_ctx);
+    if (bine_memoOn && !bine_attachmentFeedbackLoop) {
         // (is_clear of the depth attachment shares its bytes with has_depth.)
-        bool clears = current_state.depth_stencil_attachment.depth_clear ||
+        bool bine_clears = current_state.depth_stencil_attachment.depth_clear ||
                       current_state.depth_stencil_attachment.stencil_clear;
-        for (u32 i = 0; i < current_state.num_color_attachments; ++i) {
-            clears |= current_state.color_attachments[i].is_clear != 0;
+        for (u32 bine_i = 0; bine_i < current_state.num_color_attachments; ++bine_i) {
+            bine_clears |= current_state.color_attachments[bine_i].is_clear != 0;
         }
-        if (!clears) {
+        if (!bine_clears) {
             // Recomputed after the full path: it may have started the scene (scene_started).
-            begin_memo = {true, MakeBeginSignature(pipeline, ctx), current_state,
-                          push_data.scene_size, target_scale, ui_placement};
+            begin_memo = {true, MakeBeginSignature(bine_pipeline, bine_ctx), current_state,
+                          bine_pushData.scene_size, target_scale, ui_placement};
         }
     }
     return current_state;
 }
 
-bool Rasterizer::ReducedPass(const GraphicsPipeline* pipeline, const DrawBindingContext& ctx,
-                             std::optional<SceneResolution::Size>& pass_size) {
-    const auto& cb_descs = ctx.cb_descs;
-    const auto& db_desc = ctx.db_desc;
-    const auto& key = pipeline->GetGraphicsKey();
+bool Rasterizer::ReducedPass(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx,
+                             std::optional<SceneResolution::Size>& bine_passSize) {
+    const auto& bine_cbDescs = bine_ctx.cb_descs;
+    const auto& bine_dbDesc = bine_ctx.db_desc;
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
     // A proxy attachment cannot represent MSAA or a feedback loop that reads the same image
     // through the guest's native descriptor during this draw.
-    bool reduced = scene_started && upscaler->RasterScaling() && key.num_samples == 1;
+    bool bine_reduced = scene_started && upscaler->RasterScaling() && bine_key.num_samples == 1;
     // BB_SCENE_DEBUG=<file>: once the file exists, why the passes of one frame keep the native
     // size (see NoteFrameStart).
-    const bool debug_pass = scene_debug_frame && scene_started;
-    std::string why;
-    if (debug_pass) {
-        why = fmt::format("pass vs {:08x} ps {:08x} mrt {:#x} samples {} raster_scaling {}:",
-                          pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
-                          key.mrt_mask ? pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash
+    const bool bine_debugPass = scene_debug_frame && scene_started;
+    std::string bine_why;
+    if (bine_debugPass) {
+        bine_why = fmt::format("pass vs {:08x} ps {:08x} mrt {:#x} samples {} raster_scaling {}:",
+                          bine_pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                          bine_key.mrt_mask ? bine_pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash
                                        : 0,
-                          key.mrt_mask, u32(key.num_samples), upscaler->RasterScaling());
+                          bine_key.mrt_mask, u32(bine_key.num_samples), upscaler->RasterScaling());
     }
     // Only this pass's attachments: slots past the mask's width keep earlier passes' targets,
     // often the G-buffer images the lighting passes sample (bound), which kept those native.
-    const u32 num_attachments = BbToggle::Disabled(BbToggle::SceneAttachmentsOnly)
-                                    ? u32(cb_descs.size())
-                                    : u32(std::bit_width(key.mrt_mask));
+    const u32 bine_numAttachments = BbToggle::Disabled(BbToggle::SceneAttachmentsOnly)
+                                    ? u32(bine_cbDescs.size())
+                                    : u32(std::bit_width(bine_key.mrt_mask));
     // All attachments of a reduced pass share one proxy size (scene or half resolution).
-    const auto same_size = [&](const VideoCore::Image& image, u32 level) {
-        const auto proxy = scene_targets->ProxySize(image, level);
-        if (!pass_size) {
-            pass_size = proxy;
+    const auto bine_sameSize = [&](const VideoCore::Image& bine_image, u32 bine_level) {
+        const auto bine_proxy = scene_targets->ProxySize(bine_image, bine_level);
+        if (!bine_passSize) {
+            bine_passSize = bine_proxy;
         }
-        return *pass_size == proxy;
+        return *bine_passSize == bine_proxy;
     };
-    for (u32 cb = 0; cb < num_attachments; ++cb) {
-        const auto& [id, desc] = cb_descs[cb];
+    for (u32 bine_cb = 0; bine_cb < bine_numAttachments; ++bine_cb) {
+        const auto& [id, desc] = bine_cbDescs[bine_cb];
         if (!id) {
             continue;
         }
-        const auto& image = texture_cache.GetImage(id);
-        const auto& range = desc.view_info.range;
+        const auto& bine_image = texture_cache.GetImage(id);
+        const auto& bine_range = desc.view_info.range;
         // Mip levels of eligible chains have their own proxies (SceneTargets::Get).
-        if (!scene_targets->Eligible(image) || image.binding.is_bound ||
-            image.binding.needs_rebind || range.base.layer ||
-            !same_size(image, range.base.level)) {
-            reduced = false;
+        if (!scene_targets->Eligible(bine_image) || bine_image.binding.is_bound ||
+            bine_image.binding.needs_rebind || bine_range.base.layer ||
+            !bine_sameSize(bine_image, bine_range.base.level)) {
+            bine_reduced = false;
         }
-        if (debug_pass) {
-            why += fmt::format(" [{} {}x{} eligible {} bound {} rebind {} level {} layer {}]",
-                               vk::to_string(image.info.pixel_format), image.info.size.width,
-                               image.info.size.height, scene_targets->Eligible(image),
-                               u32(image.binding.is_bound), u32(image.binding.needs_rebind),
-                               range.base.level, range.base.layer);
+        if (bine_debugPass) {
+            bine_why += fmt::format(" [{} {}x{} eligible {} bound {} rebind {} level {} layer {}]",
+                               vk::to_string(bine_image.info.pixel_format), bine_image.info.size.width,
+                               bine_image.info.size.height, scene_targets->Eligible(bine_image),
+                               u32(bine_image.binding.is_bound), u32(bine_image.binding.needs_rebind),
+                               bine_range.base.level, bine_range.base.layer);
         }
     }
-    if (db_desc.first && (!scene_targets->Eligible(texture_cache.GetImage(db_desc.first)) ||
-                          !same_size(texture_cache.GetImage(db_desc.first), 0))) {
-        reduced = false;
+    if (bine_dbDesc.first && (!scene_targets->Eligible(texture_cache.GetImage(bine_dbDesc.first)) ||
+                          !bine_sameSize(texture_cache.GetImage(bine_dbDesc.first), 0))) {
+        bine_reduced = false;
     }
-    if (debug_pass) {
-        if (db_desc.first) {
-            const auto& depth = texture_cache.GetImage(db_desc.first);
-            why += fmt::format(" depth [{} {}x{} eligible {}]",
-                               vk::to_string(depth.info.pixel_format), depth.info.size.width,
-                               depth.info.size.height, scene_targets->Eligible(depth));
+    if (bine_debugPass) {
+        if (bine_dbDesc.first) {
+            const auto& bine_depth = texture_cache.GetImage(bine_dbDesc.first);
+            bine_why += fmt::format(" depth [{} {}x{} eligible {}]",
+                               vk::to_string(bine_depth.info.pixel_format), bine_depth.info.size.width,
+                               bine_depth.info.size.height, scene_targets->Eligible(bine_depth));
         }
-        std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
+        std::printf("Scene pass: reduced %d %s\n", bine_reduced, bine_why.c_str());
     }
     if (BbStats::enabled) {
-        BbStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
+        BbStats::reduced_draws.fetch_add(bine_reduced, std::memory_order_relaxed);
         BbStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
     }
-    return reduced;
+    return bine_reduced;
 }
 
-void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipelineKey& key,
-                                      bool reduced, TargetRedirect& redirect,
-                                      DrawBindingContext& ctx) {
-    auto& cb_descs = ctx.cb_descs;
-    auto& bound_images = ctx.bound_images;
-    auto& needs_barrier = ctx.needs_barrier;
-    auto& attachment_feedback_loop = ctx.attachment_feedback_loop;
-    const auto& regs = Regs();
-    state.num_color_attachments = std::bit_width(key.mrt_mask);
-    for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
-        auto& [image_id, desc] = cb_descs[cb];
-        auto& attachment = state.color_attachments[cb];
+void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPipelineKey& bine_key,
+                                      bool bine_reduced, TargetRedirect& bine_redirect,
+                                      DrawBindingContext& bine_ctx) {
+    auto& bine_cbDescs = bine_ctx.cb_descs;
+    auto& bine_boundImages = bine_ctx.bound_images;
+    auto& bine_needsBarrier = bine_ctx.needs_barrier;
+    auto& bine_attachmentFeedbackLoop = bine_ctx.attachment_feedback_loop;
+    const auto& bine_regs = Regs();
+    bine_state.num_color_attachments = std::bit_width(bine_key.mrt_mask);
+    for (u32 bine_cb = 0; bine_cb < bine_state.num_color_attachments; ++bine_cb) {
+        auto& [image_id, desc] = bine_cbDescs[bine_cb];
+        auto& bine_attachment = bine_state.color_attachments[bine_cb];
         if (!image_id) {
-            attachment = {};
+            bine_attachment = {};
             continue;
         }
-        auto* image = &texture_cache.GetImage(image_id);
-        if (image->binding.needs_rebind) {
-            last_targets[cb].generation = ~0ULL; // FindImage may rewrite the description
-            image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
-            image = &texture_cache.GetImage(image_id);
+        auto* bine_image = &texture_cache.GetImage(image_id);
+        if (bine_image->binding.needs_rebind) {
+            last_targets[bine_cb].generation = ~0ULL; // FindImage may rewrite the description
+            image_id = bine_boundImages.emplace_back(texture_cache.FindImage(desc));
+            bine_image = &texture_cache.GetImage(image_id);
         }
         texture_cache.UpdateImage(image_id);
-        runtime.SetBackingSamples(image, key.color_samples[cb]);
-        const auto& view = texture_cache.FindRenderTarget(image_id, desc);
-        const u32 slice = view.info.range.base.layer;
-        const u32 mip = view.info.range.base.level;
-        const auto& col_buf = regs.color_buffers[cb];
-        if (FrameCapture::Active() && (slice || image->info.resources.layers > 1)) {
-            char note[160];
-            std::snprintf(note, sizeof(note),
+        runtime.SetBackingSamples(bine_image, bine_key.color_samples[bine_cb]);
+        const auto& bine_view = texture_cache.FindRenderTarget(image_id, desc);
+        const u32 bine_slice = bine_view.info.range.base.layer;
+        const u32 bine_mip = bine_view.info.range.base.level;
+        const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
+        if (FrameCapture::Active() && (bine_slice || bine_image->info.resources.layers > 1)) {
+            char bine_note[160];
+            std::snprintf(bine_note, sizeof(bine_note),
                           "\n  color%u %#llx slice %u layers %u of %u (image type %u) view slices "
                           "%u-%u",
-                          cb, (unsigned long long)image->info.guest_address, slice,
-                          view.info.range.extent.layers, image->info.resources.layers,
-                          u32(image->info.type), u32(col_buf.view.slice_start),
-                          u32(col_buf.view.slice_max));
-            FrameCapture::Note(note);
+                          bine_cb, (unsigned long long)bine_image->info.guest_address, bine_slice,
+                          bine_view.info.range.extent.layers, bine_image->info.resources.layers,
+                          u32(bine_image->info.type), u32(bine_colBuf.view.slice_start),
+                          u32(bine_colBuf.view.slice_max));
+            FrameCapture::Note(bine_note);
         }
-        const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
-        texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+        const bool bine_isClear = texture_cache.IsMetaCleared(bine_colBuf.CmaskAddress(), bine_slice);
+        texture_cache.TouchMeta(bine_colBuf.CmaskAddress(), bine_slice, false);
 
-        constexpr auto ColorAccess =
+        constexpr auto bine_colorAccess =
             vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eColorAttachmentRead;
-        if (reduced) {
+        if (bine_reduced) {
             // The proxy is drawn; the native image is resolved when something reads it.
-        } else if (image->binding.is_bound) {
+        } else if (bine_image->binding.is_bound) {
             // Also sampled by this draw: a feedback loop.
-            ASSERT_MSG(!image->binding.force_general,
+            ASSERT_MSG(!bine_image->binding.force_general,
                        "Having image both as storage and render target is unsupported");
             runtime.FlushBarriers();
-            needs_barrier |= runtime.Transit(
-                image,
+            bine_needsBarrier |= runtime.Transit(
+                bine_image,
                 instance.IsAttachmentFeedbackLoopLayoutSupported()
                     ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
                     : vk::ImageLayout::eGeneral,
-                vk::PipelineStageFlagBits2::eColorAttachmentOutput, ColorAccess);
-            attachment_feedback_loop = true;
+                vk::PipelineStageFlagBits2::eColorAttachmentOutput, bine_colorAccess);
+            bine_attachmentFeedbackLoop = true;
         } else {
-            needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
+            bine_needsBarrier |= runtime.Transit(bine_image, vk::ImageLayout::eColorAttachmentOptimal,
                                              vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                             ColorAccess, desc.view_info.range);
+                                             bine_colorAccess, desc.view_info.range);
         }
-        state.width = std::min<u32>(state.width, std::max(image->info.size.width >> mip, 1u));
-        state.height = std::min<u32>(state.height, std::max(image->info.size.height >> mip, 1u));
-        state.num_layers = std::min<u32>(state.num_layers, view.info.range.extent.layers);
+        bine_state.width = std::min<u32>(bine_state.width, std::max(bine_image->info.size.width >> bine_mip, 1u));
+        bine_state.height = std::min<u32>(bine_state.height, std::max(bine_image->info.size.height >> bine_mip, 1u));
+        bine_state.num_layers = std::min<u32>(bine_state.num_layers, bine_view.info.range.extent.layers);
 
-        const auto clear_value =
-            is_clear ? GcnToVk::ColorBufferClearValue(col_buf) : vk::ClearValue{};
-        attachment.image_view = *view.image_view;
-        attachment.image_layout = image->backing->state.layout;
-        attachment.clear_value = clear_value.color.uint32;
-        attachment.is_clear = is_clear;
-        if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
-            attachment.image_view = target.view;
-            attachment.image_layout = target.layout;
+        const auto bine_clearValue =
+            bine_isClear ? GcnToVk::ColorBufferClearValue(bine_colBuf) : vk::ClearValue{};
+        bine_attachment.image_view = *bine_view.image_view;
+        bine_attachment.image_layout = bine_image->backing->state.layout;
+        bine_attachment.clear_value = bine_clearValue.color.uint32;
+        bine_attachment.is_clear = bine_isClear;
+        if (bine_reduced) {
+            const auto bine_target = scene_targets->Attachment(image_id, desc.view_info);
+            bine_attachment.image_view = bine_target.view;
+            bine_attachment.image_layout = bine_target.layout;
         }
-        image->usage.render_target = 1u;
-        if (cb == 0 && inf_taa_fsr->Enabled() &&
-            inf_taa_fsr->RedirectColor(image_id, desc.view_info, redirect.target)) {
-            redirect.color = true;
-            redirect.guest_extent = {image->info.size.width, image->info.size.height};
-            redirect.original_color = {attachment.image_view, attachment.image_layout};
-            attachment.image_view = redirect.target.view;
-            attachment.image_layout = redirect.target.layout;
-            attachment.is_clear = 0;
-            attachment.clear_value = {};
-        } else if (cb == 0 && upscaler->Enabled()) {
-            redirect.color = upscaler->RedirectColor(image_id, desc.view_info, redirect.target);
-            if (redirect.color) {
-                redirect.guest_extent = {image->info.size.width, image->info.size.height};
-                redirect.original_color = {attachment.image_view, attachment.image_layout};
-                attachment.image_view = redirect.target.view;
-                attachment.image_layout = redirect.target.layout;
+        bine_image->usage.render_target = 1u;
+        if (bine_cb == 0 && inf_taa_fsr->Enabled() &&
+            inf_taa_fsr->RedirectColor(image_id, desc.view_info, bine_redirect.target)) {
+            bine_redirect.color = true;
+            bine_redirect.guest_extent = {bine_image->info.size.width, bine_image->info.size.height};
+            bine_redirect.original_color = {bine_attachment.image_view, bine_attachment.image_layout};
+            bine_attachment.image_view = bine_redirect.target.view;
+            bine_attachment.image_layout = bine_redirect.target.layout;
+            bine_attachment.is_clear = 0;
+            bine_attachment.clear_value = {};
+        } else if (bine_cb == 0 && upscaler->Enabled()) {
+            bine_redirect.color = upscaler->RedirectColor(image_id, desc.view_info, bine_redirect.target);
+            if (bine_redirect.color) {
+                bine_redirect.guest_extent = {bine_image->info.size.width, bine_image->info.size.height};
+                bine_redirect.original_color = {bine_attachment.image_view, bine_attachment.image_layout};
+                bine_attachment.image_view = bine_redirect.target.view;
+                bine_attachment.image_layout = bine_redirect.target.layout;
             }
         }
     }
-    for (u32 cb = state.num_color_attachments; cb < state.color_attachments.size(); ++cb) {
-        state.color_attachments[cb] = {};
+    for (u32 bine_cb = bine_state.num_color_attachments; bine_cb < bine_state.color_attachments.size(); ++bine_cb) {
+        bine_state.color_attachments[bine_cb] = {};
     }
 }
 
-void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRedirect& redirect,
-                                    DrawBindingContext& ctx) {
-    auto& db_desc = ctx.db_desc;
-    auto& needs_barrier = ctx.needs_barrier;
-    auto& attachment = state.depth_stencil_attachment;
-    const auto image_id = db_desc.first;
-    if (!image_id) {
-        attachment = {};
+void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced, TargetRedirect& bine_redirect,
+                                    DrawBindingContext& bine_ctx) {
+    auto& bine_dbDesc = bine_ctx.db_desc;
+    auto& bine_needsBarrier = bine_ctx.needs_barrier;
+    auto& bine_attachment = bine_state.depth_stencil_attachment;
+    const auto bine_imageId = bine_dbDesc.first;
+    if (!bine_imageId) {
+        bine_attachment = {};
         return;
     }
-    const auto& regs = Regs();
-    const auto& desc = db_desc.second;
-    const auto htile_address = regs.depth_htile_data_base.GetAddress();
-    const auto& view = texture_cache.FindDepthTarget(image_id, desc);
-    auto& image = texture_cache.GetImage(image_id);
-    const u32 slice = view.info.range.base.layer;
-    const bool is_depth_clear =
-        (regs.depth_render_control.depth_clear_enable && regs.depth_control.depth_enable &&
-         regs.depth_control.depth_write_enable) ||
-        texture_cache.IsMetaCleared(htile_address, slice);
-    const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
-    texture_cache.TouchMeta(htile_address, slice, false);
-    ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
+    const auto& bine_regs = Regs();
+    const auto& bine_desc = bine_dbDesc.second;
+    const auto bine_htileAddress = bine_regs.depth_htile_data_base.GetAddress();
+    const auto& bine_view = texture_cache.FindDepthTarget(bine_imageId, bine_desc);
+    auto& bine_image = texture_cache.GetImage(bine_imageId);
+    const u32 bine_slice = bine_view.info.range.base.layer;
+    const bool bine_isDepthClear =
+        (bine_regs.depth_render_control.depth_clear_enable && bine_regs.depth_control.depth_enable &&
+         bine_regs.depth_control.depth_write_enable) ||
+        texture_cache.IsMetaCleared(bine_htileAddress, bine_slice);
+    const bool bine_isStencilClear = bine_regs.depth_render_control.stencil_clear_enable;
+    texture_cache.TouchMeta(bine_htileAddress, bine_slice, false);
+    ASSERT(bine_desc.view_info.range.extent.levels == 1 && !bine_image.binding.needs_rebind);
 
     // Read-only depth layouts unless it is also written as storage; stencil writes can be on
     // while depth writes are off.
-    const bool has_stencil = image.info.props.has_stencil;
-    const bool storage = desc.view_info.is_storage;
-    const bool stencil_write = has_stencil && regs.depth_control.stencil_enable && !storage;
-    const auto layout = storage ? (has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+    const bool bine_hasStencil = bine_image.info.props.has_stencil;
+    const bool bine_storage = bine_desc.view_info.is_storage;
+    const bool bine_stencilWrite = bine_hasStencil && bine_regs.depth_control.stencil_enable && !bine_storage;
+    const auto bine_layout = bine_storage ? (bine_hasStencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                : vk::ImageLayout::eDepthAttachmentOptimal)
-                        : stencil_write ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
-                        : has_stencil   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                        : bine_stencilWrite ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
+                        : bine_hasStencil   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                         : vk::ImageLayout::eDepthReadOnlyOptimal;
-    if (!reduced) {
-        needs_barrier |= runtime.Transit(&image, layout,
+    if (!bine_reduced) {
+        bine_needsBarrier |= runtime.Transit(&bine_image, bine_layout,
                                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                              vk::PipelineStageFlagBits2::eLateFragmentTests,
                                          vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                                              vk::AccessFlagBits2::eDepthStencilAttachmentRead,
-                                         desc.view_info.range);
+                                         bine_desc.view_info.range);
     }
-    state.width = std::min<u32>(state.width, image.info.size.width);
-    state.height = std::min<u32>(state.height, image.info.size.height);
-    state.num_layers = std::min<u32>(state.num_layers, view.info.range.extent.layers);
+    bine_state.width = std::min<u32>(bine_state.width, bine_image.info.size.width);
+    bine_state.height = std::min<u32>(bine_state.height, bine_image.info.size.height);
+    bine_state.num_layers = std::min<u32>(bine_state.num_layers, bine_view.info.range.extent.layers);
 
-    attachment.image_view = *view.image_view;
-    attachment.image_layout = image.backing->state.layout;
-    attachment.clear_value = {};
-    attachment.is_clear = 0;
-    if (regs.depth_buffer.DepthValid()) {
-        attachment.clear_value[0] = is_depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;
-        attachment.has_depth = true;
-        attachment.depth_clear = is_depth_clear;
+    bine_attachment.image_view = *bine_view.image_view;
+    bine_attachment.image_layout = bine_image.backing->state.layout;
+    bine_attachment.clear_value = {};
+    bine_attachment.is_clear = 0;
+    if (bine_regs.depth_buffer.DepthValid()) {
+        bine_attachment.has_depth = true;
+        bine_attachment.depth_clear = bine_isDepthClear;
+        bine_attachment.clear_value[0] =
+            bine_isDepthClear ? std::bit_cast<u32>(bine_regs.depth_clear) : 0U;
     }
-    if (regs.depth_buffer.StencilValid()) {
-        attachment.clear_value[1] = is_stencil_clear ? regs.stencil_clear : 0u;
-        attachment.has_stencil = true;
-        attachment.stencil_clear = is_stencil_clear;
+    if (bine_regs.depth_buffer.StencilValid()) {
+        bine_attachment.clear_value[1] = bine_isStencilClear ? bine_regs.stencil_clear : 0u;
+        bine_attachment.has_stencil = true;
+        bine_attachment.stencil_clear = bine_isStencilClear;
     }
-    if (reduced) {
-        const auto target = scene_targets->Attachment(image_id, desc.view_info);
-        attachment.image_view = target.view;
-        attachment.image_layout = target.layout;
+    if (bine_reduced) {
+        const auto bine_target = scene_targets->Attachment(bine_imageId, bine_desc.view_info);
+        bine_attachment.image_view = bine_target.view;
+        bine_attachment.image_layout = bine_target.layout;
     }
-    image.usage.depth_target = true;
+    bine_image.usage.depth_target = true;
     // A pass without a colour attachment (a Scaleform mask: colour writes off) writes the stencil
     // the next draws into the colour target still bound test: its depth goes where theirs does,
     // into the UI's only with the UI's colour target. Redirected under another target (the HUD's
     // own), the masks were lost to the draws they cut out (drawn into the guest depth): the HUD's
     // item icon strip was drawn whole, a grid of item icons over the screen (2026-10-28).
-    const bool depth_only = std::ranges::none_of(
-        std::span{state.color_attachments}.first(state.num_color_attachments),
-        [](const auto& color) { return bool(color.image_view); });
-    const auto& cb0 = regs.color_buffers[0];
-    const bool other_target =
-        depth_only && cb0 && !(upscaler->IsUiColorAddress(cb0.Address()) ||
-                               inf_taa_fsr->IsUiColorAddress(cb0.Address()));
+    const bool bine_depthOnly = std::ranges::none_of(
+        std::span{bine_state.color_attachments}.first(bine_state.num_color_attachments),
+        [](const auto& bine_color) { return bool(bine_color.image_view); });
+    const auto& bine_cb0 = bine_regs.color_buffers[0];
+    const bool bine_otherTarget =
+        bine_depthOnly && bine_cb0 && !(upscaler->IsUiColorAddress(bine_cb0.Address()) ||
+                               inf_taa_fsr->IsUiColorAddress(bine_cb0.Address()));
     // A pass whose colour goes to the FSR output needs an output-size depth; so does a depth-only
     // mask written for that colour target. Any other pass keeps the game's depth (and matches its
     // render-size colour target).
-    bool inf_depth = false;
-    if (inf_taa_fsr->Enabled() && !other_target && (redirect.color || depth_only)) {
-        TemporalUpscaler::Target depth_target;
-        if (inf_taa_fsr->RedirectDepth(image_id, depth_target)) {
-            inf_depth = true;
-            redirect.depth = true;
-            redirect.guest_extent = {image.info.size.width, image.info.size.height};
-            attachment.image_view = depth_target.view;
-            attachment.image_layout = depth_target.layout;
-            redirect.target = depth_target;
+    bool bine_infDepth = false;
+    if (inf_taa_fsr->Enabled() && !bine_otherTarget && (bine_redirect.color || bine_depthOnly)) {
+        TemporalUpscaler::Target bine_depthTarget;
+        if (inf_taa_fsr->RedirectDepth(bine_imageId, bine_depthTarget)) {
+            bine_infDepth = true;
+            bine_redirect.depth = true;
+            bine_redirect.guest_extent = {bine_image.info.size.width, bine_image.info.size.height};
+            bine_attachment.image_view = bine_depthTarget.view;
+            bine_attachment.image_layout = bine_depthTarget.layout;
+            bine_redirect.target = bine_depthTarget;
         }
     }
-    if (!inf_depth && upscaler->Enabled() && !other_target) {
-        TemporalUpscaler::Target depth_target;
-        redirect.depth = upscaler->RedirectDepth(image_id, depth_target);
-        if (redirect.depth) {
-            redirect.guest_extent = {image.info.size.width, image.info.size.height};
-            attachment.image_view = depth_target.view;
-            attachment.image_layout = depth_target.layout;
-            redirect.target = depth_target;
+    if (!bine_infDepth && upscaler->Enabled() && !bine_otherTarget) {
+        TemporalUpscaler::Target bine_depthTarget;
+        bine_redirect.depth = upscaler->RedirectDepth(bine_imageId, bine_depthTarget);
+        if (bine_redirect.depth) {
+            bine_redirect.guest_extent = {bine_image.info.size.width, bine_image.info.size.height};
+            bine_attachment.image_view = bine_depthTarget.view;
+            bine_attachment.image_layout = bine_depthTarget.layout;
+            bine_redirect.target = bine_depthTarget;
         }
     }
 }
 
-void Rasterizer::ApplyTargetRedirect(RenderState& state, const TargetRedirect& redirect,
-                                         const DrawBindingContext& ctx) {
-    const auto& cb_descs = ctx.cb_descs;
-    const auto& db_desc = ctx.db_desc;
+void Rasterizer::ApplyTargetRedirect(RenderState& bine_state, const TargetRedirect& bine_redirect,
+                                         const DrawBindingContext& bine_ctx) {
+    const auto& bine_cbDescs = bine_ctx.cb_descs;
+    const auto& bine_dbDesc = bine_ctx.db_desc;
     // A pass drawn into the upscaler's output-size images (UI, display pass): every attachment
     // must be redirected; viewports and scissors are scaled.
     target_scale = {1.0f, 1.0f};
     ui_placement = {};
-    if (!redirect.color && !redirect.depth) {
+    if (!bine_redirect.color && !bine_redirect.depth) {
         return;
     }
-    u32 color_targets = 0;
-    for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
-        color_targets += state.color_attachments[cb].image_view ? 1 : 0;
+    u32 bine_colorTargets = 0;
+    for (u32 bine_cb = 0; bine_cb < bine_state.num_color_attachments; ++bine_cb) {
+        bine_colorTargets += bine_state.color_attachments[bine_cb].image_view ? 1 : 0;
     }
-    const bool has_depth = bool(db_desc.first);
-    if ((color_targets > 0 && !redirect.color) || (has_depth && !redirect.depth) ||
-        color_targets > 1) {
-        static u32 warned = 0;
-        if (warned < 8) {
-            ++warned;
-            const auto describe = [&](VideoCore::ImageId id) {
-                if (!id) {
+    const bool bine_hasDepth = bool(bine_dbDesc.first);
+    if ((bine_colorTargets > 0 && !bine_redirect.color) || (bine_hasDepth && !bine_redirect.depth) ||
+        bine_colorTargets > 1) {
+        static u32 bine_warned = 0;
+        if (bine_warned < 8) {
+            ++bine_warned;
+            const auto bine_describe = [&](VideoCore::ImageId bine_id) {
+                if (!bine_id) {
                     return std::string{"-"};
                 }
-                const auto& info = texture_cache.GetImage(id).info;
-                return fmt::format("{:#x} {}x{} {}", info.guest_address, info.size.width,
-                                   info.size.height, vk::to_string(info.pixel_format));
+                const auto& bine_info = texture_cache.GetImage(bine_id).info;
+                return fmt::format("{:#x} {}x{} {}", bine_info.guest_address, bine_info.size.width,
+                                   bine_info.size.height, vk::to_string(bine_info.pixel_format));
             };
             std::printf("Upscaler: pass not redirected (color %s: %s, depth %s: %s, %u "
                         "targets)\n",
-                        redirect.color ? "yes" : "no", describe(cb_descs[0].first).c_str(),
-                        redirect.depth ? "yes" : "no", describe(db_desc.first).c_str(),
-                        state.num_color_attachments);
+                        bine_redirect.color ? "yes" : "no", bine_describe(bine_cbDescs[0].first).c_str(),
+                        bine_redirect.depth ? "yes" : "no", bine_describe(bine_dbDesc.first).c_str(),
+                        bine_state.num_color_attachments);
         }
         // Drawn at the game's size after all.
-        if (redirect.color) {
-            state.color_attachments[0].image_view = redirect.original_color.first;
-            state.color_attachments[0].image_layout = redirect.original_color.second;
+        if (bine_redirect.color) {
+            bine_state.color_attachments[0].image_view = bine_redirect.original_color.first;
+            bine_state.color_attachments[0].image_layout = bine_redirect.original_color.second;
         }
-        if (redirect.depth) {
-            auto& depth_image = texture_cache.GetImage(db_desc.first);
-            state.depth_stencil_attachment.image_view =
-                *texture_cache.FindDepthTarget(db_desc.first, db_desc.second).image_view;
-            state.depth_stencil_attachment.image_layout = depth_image.backing->state.layout;
+        if (bine_redirect.depth) {
+            auto& bine_depthImage = texture_cache.GetImage(bine_dbDesc.first);
+            bine_state.depth_stencil_attachment.image_view =
+                *texture_cache.FindDepthTarget(bine_dbDesc.first, bine_dbDesc.second).image_view;
+            bine_state.depth_stencil_attachment.image_layout = bine_depthImage.backing->state.layout;
         }
         return;
     }
-    const auto& regs = Regs();
-    state.width = redirect.target.width;
-    state.height = redirect.target.height;
+    const auto& bine_regs = Regs();
+    bine_state.width = bine_redirect.target.width;
+    bine_state.height = bine_redirect.target.height;
     // The UI movie viewport is 1920x1080 even when the scene is 960x540: a native viewport (or
     // native window-space UI vertices) must not be doubled again. The final display copy still
     // uses the guest render-size coordinates.
-    const auto& viewport = regs.viewports[0];
-    const bool native_coordinates =
-        redirect.target.native_ui &&
-        (UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2) ||
-         (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
-          !regs.viewport_control.yscale_enable));
-    target_scale = UiComposition::Scale(redirect.guest_extent.first, redirect.guest_extent.second,
-                                        redirect.target.width, redirect.target.height,
-                                        native_coordinates);
-    if (const auto edges = UiComposition::ScreenEdges(redirect.target.width, redirect.target.height);
-        native_coordinates && (edges[0] < 1.0f || edges[1] < 1.0f)) {
-        ui_placement = {edges[0], edges[1]};
+    const auto& bine_viewport = bine_regs.viewports[0];
+    const bool bine_nativeCoordinates =
+        bine_redirect.target.native_ui &&
+        (UiComposition::NativeViewport(bine_viewport.xscale * 2, bine_viewport.yscale * 2) ||
+         (bine_regs.IsClipDisabled() && !bine_regs.viewport_control.xscale_enable &&
+          !bine_regs.viewport_control.yscale_enable));
+    target_scale = UiComposition::Scale(bine_redirect.guest_extent.first, bine_redirect.guest_extent.second,
+                                        bine_redirect.target.width, bine_redirect.target.height,
+                                        bine_nativeCoordinates);
+    if (const auto bine_edges = UiComposition::ScreenEdges(bine_redirect.target.width, bine_redirect.target.height);
+        bine_nativeCoordinates && (bine_edges[0] < 1.0f || bine_edges[1] < 1.0f)) {
+        ui_placement = {bine_edges[0], bine_edges[1]};
     }
 }
 
-RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline,
-                                              DrawBindingContext& ctx) {
-    auto& cb_descs = ctx.cb_descs;
-    auto& db_desc = ctx.db_desc;
-    auto& push_data = ctx.push_data;
-    auto& needs_barrier = ctx.needs_barrier;
-    auto& attachment_feedback_loop = ctx.attachment_feedback_loop;
-    attachment_feedback_loop = false;
-    const auto& key = pipeline->GetGraphicsKey();
+RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* bine_pipeline,
+                                              DrawBindingContext& bine_ctx) {
+    auto& bine_cbDescs = bine_ctx.cb_descs;
+    auto& bine_dbDesc = bine_ctx.db_desc;
+    auto& bine_pushData = bine_ctx.push_data;
+    auto& bine_needsBarrier = bine_ctx.needs_barrier;
+    auto& bine_attachmentFeedbackLoop = bine_ctx.attachment_feedback_loop;
+    bine_attachmentFeedbackLoop = false;
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
     // The G-buffer pass of an eligible scene starts the scene (reduced to the proxies from
     // here on).
-    if (std::popcount(key.mrt_mask & 0x7f) >= 5 && db_desc.first &&
-        scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) {
+    if (std::popcount(bine_key.mrt_mask & 0x7f) >= 5 && bine_dbDesc.first &&
+        scene_targets->EligibleScene(texture_cache.GetImage(bine_dbDesc.first))) {
         scene_started = true;
     }
-    std::optional<SceneResolution::Size> pass_size;
-    const bool reduced = ReducedPass(pipeline, ctx, pass_size);
-    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->ShaderSceneSize()) : 0;
+    std::optional<SceneResolution::Size> bine_passSize;
+    const bool bine_reduced = ReducedPass(bine_pipeline, bine_ctx, bine_passSize);
+    bine_pushData.scene_size = bine_reduced ? SceneResolution::Pack(scene_targets->ShaderSceneSize()) : 0;
     // BB_PASS_DUMP=scene-color0,scene-depth: the exact images this G-buffer pass binds. The
     // guest address can name another view, so the dump needs the image ids. Recorded here
     // (after binding, before any redirect) and not gated by the jitter: the jitter-0 reference
     // dumps its own run's targets too.
-    if (std::popcount(key.mrt_mask) >= 5 && db_desc.first) {
-        if (cb_descs[0].first) {
-            const auto& color = texture_cache.GetImage(cb_descs[0].first);
-            inf_scene_color0_id.store(cb_descs[0].first.index, std::memory_order_relaxed);
-            inf_scene_color0_uid.store(color.image_uid, std::memory_order_relaxed);
-            inf_scene_color0.store(color.info.guest_address, std::memory_order_relaxed);
-            inf_scene_record_width.store(color.info.size.width, std::memory_order_relaxed);
-            inf_scene_record_height.store(color.info.size.height, std::memory_order_relaxed);
+    if (std::popcount(bine_key.mrt_mask) >= 5 && bine_dbDesc.first) {
+        if (bine_cbDescs[0].first) {
+            const auto& bine_color = texture_cache.GetImage(bine_cbDescs[0].first);
+            inf_scene_color0_id.store(bine_cbDescs[0].first.index, std::memory_order_relaxed);
+            inf_scene_color0_uid.store(bine_color.image_uid, std::memory_order_relaxed);
+            inf_scene_color0.store(bine_color.info.guest_address, std::memory_order_relaxed);
+            inf_scene_record_width.store(bine_color.info.size.width, std::memory_order_relaxed);
+            inf_scene_record_height.store(bine_color.info.size.height, std::memory_order_relaxed);
         }
-        const auto& depth = texture_cache.GetImage(db_desc.first);
-        inf_scene_depth_id.store(db_desc.first.index, std::memory_order_relaxed);
-        inf_scene_depth_uid.store(depth.image_uid, std::memory_order_relaxed);
-        inf_scene_depth.store(depth.info.guest_address, std::memory_order_relaxed);
-        if (!cb_descs[0].first) {
-            inf_scene_record_width.store(depth.info.size.width, std::memory_order_relaxed);
-            inf_scene_record_height.store(depth.info.size.height, std::memory_order_relaxed);
+        const auto& bine_depth = texture_cache.GetImage(bine_dbDesc.first);
+        inf_scene_depth_id.store(bine_dbDesc.first.index, std::memory_order_relaxed);
+        inf_scene_depth_uid.store(bine_depth.image_uid, std::memory_order_relaxed);
+        inf_scene_depth.store(bine_depth.info.guest_address, std::memory_order_relaxed);
+        if (!bine_cbDescs[0].first) {
+            inf_scene_record_width.store(bine_depth.info.size.width, std::memory_order_relaxed);
+            inf_scene_record_height.store(bine_depth.info.size.height, std::memory_order_relaxed);
         }
     }
     // bbport: the main G-buffer starts a frame for the inFAMOUS TAA replacement: it ends the
     // previous frame's UI redirect (the game reuses the TAA output's address here) and gives the
     // scene depth the game's velocity was computed with.
-    if (inf_taa_fsr->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first) {
-        inf_taa_fsr->OnGBuffer(db_desc.first);
+    if (inf_taa_fsr->Enabled() && std::popcount(bine_key.mrt_mask) >= 5 && bine_dbDesc.first) {
+        inf_taa_fsr->OnGBuffer(bine_dbDesc.first);
     }
 
-    RenderState state;
-    state.width = instance.GetMaxFramebufferWidth();
-    state.height = instance.GetMaxFramebufferHeight();
-    state.num_layers = std::numeric_limits<u16>::max();
-    TargetRedirect redirect{};
-    BindColorAttachments(state, key, reduced, redirect, ctx);
-    BindDepthAttachment(state, reduced, redirect, ctx);
-    ApplyTargetRedirect(state, redirect, ctx);
-    ui_trace_draw.redirect = (redirect.color ? 1u : 0u) | (redirect.depth ? 2u : 0u) |
-                             (state.depth_stencil_attachment.has_stencil ? 4u : 0u);
-    if (state.num_layers == std::numeric_limits<u16>::max()) {
-        state.num_layers = 1;
+    RenderState bine_state;
+    bine_state.width = instance.GetMaxFramebufferWidth();
+    bine_state.height = instance.GetMaxFramebufferHeight();
+    bine_state.num_layers = std::numeric_limits<u16>::max();
+    TargetRedirect bine_redirect{};
+    BindColorAttachments(bine_state, bine_key, bine_reduced, bine_redirect, bine_ctx);
+    BindDepthAttachment(bine_state, bine_reduced, bine_redirect, bine_ctx);
+    ApplyTargetRedirect(bine_state, bine_redirect, bine_ctx);
+    ui_trace_draw.redirect = (bine_redirect.color ? 1u : 0u) | (bine_redirect.depth ? 2u : 0u) |
+                             (bine_state.depth_stencil_attachment.has_stencil ? 4u : 0u);
+    if (bine_state.num_layers == std::numeric_limits<u16>::max()) {
+        bine_state.num_layers = 1;
     }
-    if (reduced) {
+    if (bine_reduced) {
         // Half-resolution passes keep the scene's factor (proxy / native = scene / native scene).
-        const auto size = scene_targets->Size();
-        const auto native = scene_targets->Native();
-        const auto proxy = pass_size.value_or(size);
-        state.width = proxy.width;
-        state.height = proxy.height;
-        target_scale = {float(size.width) / float(native.width),
-                        float(size.height) / float(native.height)};
+        const auto bine_size = scene_targets->Size();
+        const auto bine_native = scene_targets->Native();
+        const auto bine_proxy = bine_passSize.value_or(bine_size);
+        bine_state.width = bine_proxy.width;
+        bine_state.height = bine_proxy.height;
+        target_scale = {float(bine_size.width) / float(bine_native.width),
+                        float(bine_size.height) / float(bine_native.height)};
     }
     if (FrameCapture::Active()) {
-        std::array<const VideoCore::ImageInfo*, Gcn::NUM_COLOR_BUFFERS> colors{};
-        for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
-            if (cb_descs[cb].first) {
-                colors[cb] = &texture_cache.GetImage(cb_descs[cb].first).info;
+        std::array<const VideoCore::ImageInfo*, Gcn::NUM_COLOR_BUFFERS> bine_colors{};
+        for (u32 bine_cb = 0; bine_cb < bine_state.num_color_attachments; ++bine_cb) {
+            if (bine_cbDescs[bine_cb].first) {
+                bine_colors[bine_cb] = &texture_cache.GetImage(bine_cbDescs[bine_cb].first).info;
             }
         }
-        const auto* depth = db_desc.first ? &texture_cache.GetImage(db_desc.first).info : nullptr;
-        if (FrameCapture::BeginPass(colors.data(), state.num_color_attachments, depth) ==
+        const auto* bine_depth = bine_dbDesc.first ? &texture_cache.GetImage(bine_dbDesc.first).info : nullptr;
+        if (FrameCapture::BeginPass(bine_colors.data(), bine_state.num_color_attachments, bine_depth) ==
             FrameCapture::PassEvent::Ended) {
             FinishPickCapture();
         }
     }
-    if (key.motion_vectors) {
-        object_motion->Attach(state, state.width, state.height); // the G-buffer's motion target
+    if (bine_key.motion_vectors) {
+        object_motion->Attach(bine_state, bine_state.width, bine_state.height); // the G-buffer's motion target
     }
-    return state;
+    return bine_state;
 }
 
-void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline, DrawBindingContext& ctx) {
-    auto& push_data = ctx.push_data;
-    const auto& cb_descs = ctx.cb_descs;
-    const auto& db_desc = ctx.db_desc;
+void Rasterizer::UiEdgeStretch(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
+    auto& bine_pushData = bine_ctx.push_data;
+    const auto& bine_cbDescs = bine_ctx.cb_descs;
+    const auto& bine_dbDesc = bine_ctx.db_desc;
     // BB_UI_DRAWS=<file>: while it exists, one frame's UI draws (on another aspect ratio, or in
     // the upscaler's UI phase) are logged (then it is removed).
-    static const char* trace_file = bb_env("BB_UI_DRAWS");
-    if (trace_file && (ui_placement.edge_x != 0.0f || upscaler->InUiPhase())) {
-        static u64 traced_frame = ~0ull;
-        const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
-        static bool tracing = false;
-        if (frame != traced_frame) {
-            if (tracing) {
-                std::remove(trace_file);
+    static const char* bine_traceFile = bb_env("BB_UI_DRAWS");
+    if (bine_traceFile && (ui_placement.edge_x != 0.0f || upscaler->InUiPhase())) {
+        static u64 bine_tracedFrame = ~0ull;
+        const u64 bine_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        static bool bine_tracing = false;
+        if (bine_frame != bine_tracedFrame) {
+            if (bine_tracing) {
+                std::remove(bine_traceFile);
             }
-            tracing = false;
-            if (std::FILE* f = std::fopen(trace_file, "r")) {
-                std::fclose(f);
-                tracing = true;
+            bine_tracing = false;
+            if (std::FILE* bine_f = std::fopen(bine_traceFile, "r")) {
+                std::fclose(bine_f);
+                bine_tracing = true;
             }
-            traced_frame = frame;
+            bine_tracedFrame = bine_frame;
         }
-        if (tracing) {
-            const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
-            const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-            const auto& vp = Regs().viewports[0];
-            u32 tw = 0, th = 0;
-            if (ps && !ps->images.empty()) {
-                const auto tex = ps->images[0].GetSharp(*ps);
-                tw = u32(tex.width) + 1;
-                th = u32(tex.height) + 1;
+        if (bine_tracing) {
+            const auto& bine_vs = bine_pipeline->GetStage(Shader::SwStage::Vertex);
+            const auto* bine_ps = bine_pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            const auto& bine_vp = Regs().viewports[0];
+            u32 bine_tw = 0, bine_th = 0;
+            if (bine_ps && !bine_ps->images.empty()) {
+                const auto bine_tex = bine_ps->images[0].GetSharp(*bine_ps);
+                bine_tw = u32(bine_tex.width) + 1;
+                bine_th = u32(bine_tex.height) + 1;
             }
-            const auto& sc = Regs().screen_scissor;
-            const auto& wsc = Regs().window_scissor;
-            const auto& vsc = Regs().viewport_scissors[0];
+            const auto& bine_sc = Regs().screen_scissor;
+            const auto& bine_wsc = Regs().window_scissor;
+            const auto& bine_vsc = Regs().viewport_scissors[0];
             std::printf("UI draw: vs %016llx ps %016llx images %zu (%ux%u) clip %d indices %u viewport "
                         "%.0fx%.0f at %.0f,%.0f scissors screen %d,%d-%d,%d window %d,%d-%d,%d vp %d,%d-%d,%d "
                         "vport_scissor %d target %#llx %ux%u mrt %#x depth %u stencil %d/%d func %u "
-                        "ref %u mask %u wmask %u\n", (unsigned long long)vs.pgm_hash,
-                        (unsigned long long)(ps ? ps->pgm_hash : 0), ps ? ps->images.size() : 0, tw, th,
-                        Regs().IsClipDisabled() ? 0 : 1, Regs().num_indices, vp.xscale * 2, vp.yscale * 2,
-                        vp.xoffset, vp.yoffset, sc.top_left_x, sc.top_left_y, sc.bottom_right_x,
-                        sc.bottom_right_y, wsc.top_left_x, wsc.top_left_y, wsc.bottom_right_x,
-                        wsc.bottom_right_y, vsc.top_left_x, vsc.top_left_y, vsc.bottom_right_x,
-                        vsc.bottom_right_y, Regs().mode_control.vport_scissor_enable ? 1 : 0,
+                        "ref %u mask %u wmask %u\n", (unsigned long long)bine_vs.pgm_hash,
+                        (unsigned long long)(bine_ps ? bine_ps->pgm_hash : 0), bine_ps ? bine_ps->images.size() : 0, bine_tw, bine_th,
+                        Regs().IsClipDisabled() ? 0 : 1, Regs().num_indices, bine_vp.xscale * 2, bine_vp.yscale * 2,
+                        bine_vp.xoffset, bine_vp.yoffset, bine_sc.top_left_x, bine_sc.top_left_y, bine_sc.bottom_right_x,
+                        bine_sc.bottom_right_y, bine_wsc.top_left_x, bine_wsc.top_left_y, bine_wsc.bottom_right_x,
+                        bine_wsc.bottom_right_y, bine_vsc.top_left_x, bine_vsc.top_left_y, bine_vsc.bottom_right_x,
+                        bine_vsc.bottom_right_y, Regs().mode_control.vport_scissor_enable ? 1 : 0,
                         (unsigned long long)Regs().color_buffers[0].Address(),
-                        cb_descs[0].first ? texture_cache.GetImage(cb_descs[0].first).info.size.width : 0,
-                        cb_descs[0].first ? texture_cache.GetImage(cb_descs[0].first).info.size.height : 0,
-                        pipeline->GetGraphicsKey().mrt_mask, u32(db_desc.first.index),
+                        bine_cbDescs[0].first ? texture_cache.GetImage(bine_cbDescs[0].first).info.size.width : 0,
+                        bine_cbDescs[0].first ? texture_cache.GetImage(bine_cbDescs[0].first).info.size.height : 0,
+                        bine_pipeline->GetGraphicsKey().mrt_mask, u32(bine_dbDesc.first.index),
                         Regs().depth_control.stencil_enable ? 1 : 0,
                         Regs().depth_buffer.StencilValid() ? 1 : 0,
                         u32(Regs().depth_control.stencil_ref_func),
                         u32(Regs().stencil_ref_front.stencil_test_val),
                         u32(Regs().stencil_ref_front.stencil_mask),
                         u32(Regs().stencil_ref_front.stencil_write_mask));
-            u64 tex_addr = 0;
-            if (ps && !ps->images.empty()) {
-                tex_addr = ps->images[0].GetSharp(*ps).Address();
+            u64 bine_texAddr = 0;
+            if (bine_ps && !bine_ps->images.empty()) {
+                bine_texAddr = bine_ps->images[0].GetSharp(*bine_ps).Address();
             }
-            const auto& r = Regs().reg_array;
+            const auto& bine_r = Regs().reg_array;
             std::printf("UI draw:   cmask %#x blend %#x ztest %d zfunc %u tex %#llx cliprule %#x "
                         "rects %x-%x %x-%x %x-%x %x-%x generic %x-%x woff %x ui_color %u ui_depth %u "
                         "sten ops %#x db_render %#x stencil_clear %#x state %#llx redirect %u\n",
                         Regs().color_target_mask.GetMask(0), std::bit_cast<u32>(Regs().blend_control[0]),
                         Regs().depth_control.depth_enable ? 1 : 0, u32(Regs().depth_control.depth_func),
-                        (unsigned long long)tex_addr, r[0xA083], r[0xA084], r[0xA085], r[0xA086],
-                        r[0xA087], r[0xA088], r[0xA089], r[0xA08A], r[0xA08B], r[0xA090], r[0xA091],
-                        r[0xA080], u32(upscaler->RedirectState() >> 8 & 0xFFFFFFF),
-                        u32(upscaler->RedirectState() >> 36), r[0xA10B], r[0xA000], r[0xA00A],
+                        (unsigned long long)bine_texAddr, bine_r[0xA083], bine_r[0xA084], bine_r[0xA085], bine_r[0xA086],
+                        bine_r[0xA087], bine_r[0xA088], bine_r[0xA089], bine_r[0xA08A], bine_r[0xA08B], bine_r[0xA090], bine_r[0xA091],
+                        bine_r[0xA080], u32(upscaler->RedirectState() >> 8 & 0xFFFFFFF),
+                        u32(upscaler->RedirectState() >> 36), bine_r[0xA10B], bine_r[0xA000], bine_r[0xA00A],
                         (unsigned long long)(upscaler->RedirectState() & 0xFF), ui_trace_draw.redirect);
             // BB_UI_DRAWS_PS=<hex>: that pixel shader's draws also dump their vertex streams
             // and the vertex shader's first constant buffer.
-            static const u64 dump_ps = [] {
-                const char* s = bb_env("BB_UI_DRAWS_PS");
-                return s ? std::strtoull(s, nullptr, 16) : 0ull;
+            static const u64 bine_dumpPs = [] {
+                const char* bine_s = bb_env("BB_UI_DRAWS_PS");
+                return bine_s ? std::strtoull(bine_s, nullptr, 16) : 0ull;
             }();
-            if (ps && ps->pgm_hash == dump_ps) {
-                if (const auto& fetch = pipeline->GetFetchShader()) {
-                    for (const auto& attrib : fetch->attributes) {
-                        const auto vb = attrib.GetSharp(vs);
+            if (bine_ps && bine_ps->pgm_hash == bine_dumpPs) {
+                if (const auto& bine_fetch = bine_pipeline->GetFetchShader()) {
+                    for (const auto& bine_attrib : bine_fetch->attributes) {
+                        const auto bine_vb = bine_attrib.GetSharp(bine_vs);
                         std::printf("UI draw:   attr %u base %#llx stride %u records %u fmt %u/%u:",
-                                    u32(attrib.semantic), (unsigned long long)vb.base_address,
-                                    u32(vb.GetStride()), u32(vb.num_records), u32(vb.data_format),
-                                    u32(vb.num_format));
-                        const auto* f = reinterpret_cast<const u32*>(vb.base_address);
-                        for (u32 i = 0; vb.base_address && i < std::min<u32>(vb.num_records, 24); ++i) {
-                            const u32 at = i * u32(vb.GetStride()) / 4;
-                            std::printf(" (%08x %08x)", f[at], f[at + 1]);
+                                    u32(bine_attrib.semantic), (unsigned long long)bine_vb.base_address,
+                                    u32(bine_vb.GetStride()), u32(bine_vb.num_records), u32(bine_vb.data_format),
+                                    u32(bine_vb.num_format));
+                        const auto* bine_f = reinterpret_cast<const u32*>(bine_vb.base_address);
+                        for (u32 bine_i = 0; bine_vb.base_address && bine_i < std::min<u32>(bine_vb.num_records, 24); ++bine_i) {
+                            const u32 bine_at = bine_i * u32(bine_vb.GetStride()) / 4;
+                            std::printf(" (%08x %08x)", bine_f[bine_at], bine_f[bine_at + 1]);
                         }
                         std::printf("\n");
                     }
                 }
-                if (!vs.buffers.empty()) {
-                    const auto cb = vs.buffers[0].GetSharp(vs);
-                    const auto* f = reinterpret_cast<const float*>(cb.base_address);
-                    std::printf("UI draw:   vs cb %#llx:", (unsigned long long)cb.base_address);
-                    for (u32 i = 0; cb.base_address && i < 16; ++i) {
-                        std::printf(" %g", f[i]);
+                if (!bine_vs.buffers.empty()) {
+                    const auto bine_cb = bine_vs.buffers[0].GetSharp(bine_vs);
+                    const auto* bine_f = reinterpret_cast<const float*>(bine_cb.base_address);
+                    std::printf("UI draw:   vs cb %#llx:", (unsigned long long)bine_cb.base_address);
+                    for (u32 bine_i = 0; bine_cb.base_address && bine_i < 16; ++bine_i) {
+                        std::printf(" %g", bine_f[bine_i]);
                     }
                     std::printf("\n");
                 }
-                const u32 index_size =
+                const u32 bine_indexSize =
                     Regs().index_buffer_type.index_type == Gcn::IndexType::Index16 ? 2u : 4u;
-                const VAddr ib = Regs().index_base_address.Address<VAddr>() +
-                                 u64(ui_trace_draw.index_offset) * index_size;
+                const VAddr bine_ib = Regs().index_base_address.Address<VAddr>() +
+                                 u64(ui_trace_draw.index_offset) * bine_indexSize;
                 std::printf("UI draw:   indices at %#llx (offset %u, indexed %d, size %u, base vertex "
                             "%u):",
-                            (unsigned long long)ib, ui_trace_draw.index_offset,
-                            ui_trace_draw.is_indexed ? 1 : 0, index_size, Regs().index_offset);
-                for (u32 i = 0; ib && i < std::min<u32>(Regs().num_indices, 30); ++i) {
-                    std::printf(" %u", index_size == 2 ? u32(reinterpret_cast<const u16*>(ib)[i])
-                                                       : reinterpret_cast<const u32*>(ib)[i]);
+                            (unsigned long long)bine_ib, ui_trace_draw.index_offset,
+                            ui_trace_draw.is_indexed ? 1 : 0, bine_indexSize, Regs().index_offset);
+                for (u32 bine_i = 0; bine_ib && bine_i < std::min<u32>(Regs().num_indices, 30); ++bine_i) {
+                    std::printf(" %u", bine_indexSize == 2 ? u32(reinterpret_cast<const u16*>(bine_ib)[bine_i])
+                                                       : reinterpret_cast<const u32*>(bine_ib)[bine_i]);
                 }
                 std::printf("\n");
             }
@@ -960,60 +961,60 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline, DrawBindingCont
     // picture over the whole screen (the title's: 2048x1024) keeps its proportions, and so does
     // text (its glyph sheet is 2048x2048). Masked content (Scaleform's masks are stencil tests:
     // the HUD's item icons slide in a strip much taller than their slot) and the masks stay.
-    const auto& regs = Regs();
-    if (ui_placement.edge_x == 0.0f || regs.IsClipDisabled() ||
-        pipeline->GetGraphicsKey().motion_vectors ||
-        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
+    const auto& bine_regs = Regs();
+    if (ui_placement.edge_x == 0.0f || bine_regs.IsClipDisabled() ||
+        bine_pipeline->GetGraphicsKey().motion_vectors ||
+        (bine_regs.depth_control.stencil_enable && bine_regs.depth_buffer.StencilValid())) {
         return;
     }
-    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const auto* bine_ps = bine_pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     // Experiment bit 32 (BB_TOGGLE_FILE, while the game runs): big textures stretched too.
-    if (ps && !ps->images.empty() && !BbToggle::Experiment(32)) {
-        const auto texture = ps->images[0].GetSharp(*ps);
-        if (u32(texture.width) + 1 >= 2048 || u32(texture.height) + 1 >= 2048) {
+    if (bine_ps && !bine_ps->images.empty() && !BbToggle::Experiment(32)) {
+        const auto bine_texture = bine_ps->images[0].GetSharp(*bine_ps);
+        if (u32(bine_texture.width) + 1 >= 2048 || u32(bine_texture.height) + 1 >= 2048) {
             return;
         }
     }
-    push_data.motion_param = UiComposition::EdgeParam(ui_placement.edge_x, ui_placement.edge_y,
-                                                       regs.viewports[0].yscale > 0.0f);
+    bine_pushData.motion_param = UiComposition::EdgeParam(ui_placement.edge_x, ui_placement.edge_y,
+                                                       bine_regs.viewports[0].yscale > 0.0f);
 }
 
 void Rasterizer::Resolve() {
-    const auto& regs = Regs();
-    VideoCore::TextureCache::ImageDesc src_desc{regs.color_buffers[0], CbExtent(0)};
-    VideoCore::TextureCache::ImageDesc dst_desc{regs.color_buffers[1], CbExtent(1)};
-    auto& src = texture_cache.GetImage(texture_cache.FindImage(src_desc, true));
-    auto& dst = texture_cache.GetImage(texture_cache.FindImage(dst_desc, true));
-    const VAddr src_address = regs.color_buffers[0].Address();
-    const VAddr dst_address = regs.color_buffers[1].Address();
-    ScopeMarker("Resolve:MRT0={:#x}:MRT1={:#x}", fmt::make_format_args(src_address, dst_address),
+    const auto& bine_regs = Regs();
+    VideoCore::TextureCache::ImageDesc bine_srcDesc{bine_regs.color_buffers[0], CbExtent(0)};
+    VideoCore::TextureCache::ImageDesc bine_dstDesc{bine_regs.color_buffers[1], CbExtent(1)};
+    auto& bine_src = texture_cache.GetImage(texture_cache.FindImage(bine_srcDesc, true));
+    auto& bine_dst = texture_cache.GetImage(texture_cache.FindImage(bine_dstDesc, true));
+    const VAddr bine_srcAddress = bine_regs.color_buffers[0].Address();
+    const VAddr bine_dstAddress = bine_regs.color_buffers[1].Address();
+    ScopeMarker("Resolve:MRT0={:#x}:MRT1={:#x}", fmt::make_format_args(bine_srcAddress, bine_dstAddress),
                 [&] {
-                    runtime.ResolveImage(&src, &dst, src_desc.view_info.range,
-                                         dst_desc.view_info.range);
+                    runtime.ResolveImage(&bine_src, &bine_dst, bine_srcDesc.view_info.range,
+                                         bine_dstDesc.view_info.range);
                 });
 }
 
-void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+void Rasterizer::DepthStencilCopy(bool bine_isDepth, bool bine_isStencil) {
     // From the depth/stencil surface read to the one written (DB_*_READ_BASE vs WRITE_BASE).
-    const auto& regs = Regs();
-    const auto& db = regs.depth_buffer;
-    const auto desc = [&](bool write) {
-        return VideoCore::TextureCache::ImageDesc(db, regs.depth_view, regs.depth_control,
-                                                  regs.depth_htile_data_base.GetAddress(),
-                                                  DbExtent(), write);
+    const auto& bine_regs = Regs();
+    const auto& bine_db = bine_regs.depth_buffer;
+    const auto bine_desc = [&](bool bine_write) {
+        return VideoCore::TextureCache::ImageDesc(bine_db, bine_regs.depth_view, bine_regs.depth_control,
+                                                  bine_regs.depth_htile_data_base.GetAddress(),
+                                                  DbExtent(), bine_write);
     };
-    auto read_desc = desc(false);
-    auto write_desc = desc(true);
-    auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
-    auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
-    VideoCore::SubresourceRange range;
-    range.base.layer = regs.depth_view.slice_start;
-    range.extent.layers = regs.depth_view.NumSlices() - range.base.layer;
-    const VAddr depth_read = db.DepthAddress(), stencil_read = db.StencilAddress();
-    const VAddr depth_write = db.DepthWriteAddress(), stencil_write = db.StencilWriteAddress();
+    auto bine_readDesc = bine_desc(false);
+    auto bine_writeDesc = bine_desc(true);
+    auto& bine_readImage = texture_cache.GetImage(texture_cache.FindImage(bine_readDesc));
+    auto& bine_writeImage = texture_cache.GetImage(texture_cache.FindImage(bine_writeDesc));
+    VideoCore::SubresourceRange bine_range;
+    bine_range.base.layer = bine_regs.depth_view.slice_start;
+    bine_range.extent.layers = bine_regs.depth_view.NumSlices() - bine_range.base.layer;
+    const VAddr bine_depthRead = bine_db.DepthAddress(), bine_stencilRead = bine_db.StencilAddress();
+    const VAddr bine_depthWrite = bine_db.DepthWriteAddress(), bine_stencilWrite = bine_db.StencilWriteAddress();
     ScopeMarker("DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}",
-                fmt::make_format_args(depth_read, stencil_read, depth_write, stencil_write),
-                [&] { runtime.CopyDepthStencil(&read_image, &write_image, range); });
+                fmt::make_format_args(bine_depthRead, bine_stencilRead, bine_depthWrite, bine_stencilWrite),
+                [&] { runtime.CopyDepthStencil(&bine_readImage, &bine_writeImage, bine_range); });
 }
 
 } // namespace Vulkan
