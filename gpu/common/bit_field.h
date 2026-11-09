@@ -36,19 +36,19 @@ struct BitField {
                                  << Position);
 
     /// `value` placed at the field's bits (others zero).
-    [[nodiscard]] static constexpr StorageType FormatValue(const T& value) {
-        return static_cast<StorageType>(static_cast<StorageType>(value) << Position) & mask;
+    [[nodiscard]] static constexpr StorageType FormatValue(const T& bine_value) {
+        return static_cast<StorageType>(static_cast<StorageType>(bine_value) << Position) & mask;
     }
 
     /// The field's value in `storage`; signed types are sign-extended from the field's top bit.
-    [[nodiscard]] static constexpr T ExtractValue(const StorageType& storage) {
+    [[nodiscard]] static constexpr T ExtractValue(const StorageType& bine_storage) {
         if constexpr (std::is_signed_v<UnderlyingType>) {
             // Move the field to the top, then shift arithmetically back down.
-            constexpr std::size_t up = width - Position - Bits;
-            const auto top = static_cast<UnderlyingType>(static_cast<StorageType>(storage << up));
-            return static_cast<T>(static_cast<UnderlyingType>(top >> (width - Bits)));
+            constexpr std::size_t bine_up = width - Position - Bits;
+            const auto bine_top = static_cast<UnderlyingType>(static_cast<StorageType>(bine_storage << bine_up));
+            return static_cast<T>(static_cast<UnderlyingType>(bine_top >> (width - Bits)));
         } else {
-            return static_cast<T>((storage & mask) >> Position);
+            return static_cast<T>((bine_storage & mask) >> Position);
         }
     }
 
@@ -70,8 +70,8 @@ struct BitField {
     [[nodiscard]] constexpr explicit operator bool() const {
         return (storage & mask) != 0;
     }
-    constexpr void Assign(const T& value) {
-        storage = static_cast<StorageType>((storage & ~mask) | FormatValue(value));
+    constexpr void Assign(const T& bine_value) {
+        storage = static_cast<StorageType>((storage & ~mask) | FormatValue(bine_value));
     }
 
 private:
