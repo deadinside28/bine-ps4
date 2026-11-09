@@ -32,82 +32,34 @@
 namespace Vulkan {
 
 namespace {
-/// BB_VERTEX_READ_COPY: the vertices a direct draw reads, as Vulkan numbers them (index plus
-/// vertexOffset; DrawRecord passes the same offsets). None: unknown (indices written by the GPU,
-/// not mapped, or none valid).
-std::optional<Motion::VertexRange> DrawVertexRange(const Gcn::Regs& regs,
-                                                   const GraphicsPipeline& pipeline,
-                                                   bool is_indexed, u32 index_offset,
-                                                   VideoCore::BufferCache& buffer_cache,
-                                                   Core::MemoryManager& memory) {
-    const auto& vs = pipeline.GetStage(Shader::SwStage::Vertex);
-    const auto& fetch = pipeline.GetFetchShader();
-    u32 vertex_offset = regs.index_offset;
-    if (fetch && vertex_offset == 0 && fetch->vertex_offset_sgpr != -1) {
-        vertex_offset = vs.UserData()[fetch->vertex_offset_sgpr];
-    }
-    const u32 count = regs.num_indices;
-    if (count == 0) {
-        return std::nullopt;
-    }
-    if (!is_indexed) {
-        if (u64(vertex_offset) + count > u64(INT32_MAX)) {
-            return std::nullopt;
-        }
-        return Motion::VertexRange{vertex_offset, count};
-    }
-    const u32 index_size = regs.index_buffer_type.index_type == Gcn::IndexType::Index16 ? 2u : 4u;
-    const VAddr address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
-    const u64 bytes = u64(count) * index_size;
-    if (address == 0 || memory.ClampRangeSize(address, bytes) != bytes ||
-        buffer_cache.IsRegionGpuModified(address, bytes)) {
-        return std::nullopt;
-    }
-    const bool restart = regs.enable_primitive_restart != 0;
-    const auto* data = reinterpret_cast<const void*>(address);
-    const auto range =
-        index_size == 2
-            ? Motion::IndexedRange(std::span(static_cast<const u16*>(data), count),
-                                   s32(vertex_offset), restart)
-            : Motion::IndexedRange(std::span(static_cast<const u32*>(data), count),
-                                   s32(vertex_offset), restart);
-    if (range.count == 0) {
-        return std::nullopt;
-    }
-    return range;
-}
 /// The push data's viewport transform: the first viewport's (as the vertex shader applies it
 /// with clipping off; one viewport, see ViewportIndex).
-Shader::PushData MakeUserData(const Gcn::Regs& regs) {
-    const auto& ctl = regs.viewport_control;
-    const auto& vp = regs.viewports[0];
-    Shader::PushData push_data{};
-    push_data.xoffset = ctl.xoffset_enable ? vp.xoffset : 0.f;
-    push_data.xscale = ctl.xscale_enable ? vp.xscale : 1.f;
-    push_data.yoffset = ctl.yoffset_enable ? vp.yoffset : 0.f;
-    push_data.yscale = ctl.yscale_enable ? vp.yscale : 1.f;
-    return push_data;
+Shader::PushData MakeUserData(const Gcn::Regs& bine_regs) {
+    const auto& bine_ctl = bine_regs.viewport_control;
+    const auto& bine_vp = bine_regs.viewports[0];
+    Shader::PushData bine_pushData{};
+    bine_pushData.xoffset = bine_ctl.xoffset_enable ? bine_vp.xoffset : 0.f;
+    bine_pushData.xscale = bine_ctl.xscale_enable ? bine_vp.xscale : 1.f;
+    bine_pushData.yoffset = bine_ctl.yoffset_enable ? bine_vp.yoffset : 0.f;
+    bine_pushData.yscale = bine_ctl.yscale_enable ? bine_vp.yscale : 1.f;
+    return bine_pushData;
 }
 } // namespace
 
-namespace {
-void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool written,
-                        const VideoCore::BufferCache& cache, const VideoCore::Buffer* bound);
-} // namespace
 
-const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& stage,
-                                                   const DrawBindingContext& ctx) const {
+const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& bine_stage,
+                                                   const DrawBindingContext& bine_ctx) const {
     // Sharps a draw-preparation worker read from the same flattened user data.
-    if (!ctx.bind_prepared || BbToggle::Disabled(BbToggle::PreparedResources)) {
+    if (!bine_ctx.bind_prepared || BbToggle::Disabled(BbToggle::PreparedResources)) {
         return nullptr;
     }
-    for (u32 i = 0; i < ctx.bind_prepared->num_stages; ++i) {
-        const auto& candidate = ctx.bind_prepared->stages[i];
-        if (&candidate.program->info == &stage &&
-            candidate.num_images == stage.images.size() &&
-            candidate.num_samplers == stage.samplers.size() &&
-            candidate.num_buffers == stage.buffers.size()) {
-            return &candidate;
+    for (u32 bine_i = 0; bine_i < bine_ctx.bind_prepared->num_stages; ++bine_i) {
+        const auto& bine_candidate = bine_ctx.bind_prepared->stages[bine_i];
+        if (&bine_candidate.program->info == &bine_stage &&
+            bine_candidate.num_images == bine_stage.images.size() &&
+            bine_candidate.num_samplers == bine_stage.samplers.size() &&
+            bine_candidate.num_buffers == bine_stage.buffers.size()) {
+            return &bine_candidate;
         }
     }
     return nullptr;
@@ -115,34 +67,34 @@ const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& stage,
 
 bool Rasterizer::BindHelperWanted() {
     // A spinning helper pays off only with cores to spare (the recording thread spins too).
-    const char* env = bb_env("BB_TEXTURE_HELPER");
-    if (env && env[0]) {
-        return env[0] == '1';
+    const char* bine_env = bb_env("BB_TEXTURE_HELPER");
+    if (bine_env && bine_env[0]) {
+        return bine_env[0] == '1';
     }
     // Measured neutral on 16 threads (docs/parallel_gpu.md): opt-in.
     return false;
 }
 
-bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
-    if (pipeline->IsCompute() || !bind_helper.Available() || FrameCapture::Active() ||
+bool Rasterizer::HelperEligible(const Pipeline* bine_pipeline) const {
+    if (bine_pipeline->IsCompute() || !bind_helper.Available() || FrameCapture::Active() ||
         BbToggle::Disabled(BbToggle::TextureBindHelper) ||
         BbToggle::Disabled(BbToggle::TextureBindingMemo) ||
         BbToggle::Disabled(BbToggle::UpdateImageFastPath)) {
         return false;
     }
-    for (const auto* stage : pipeline->GetStages()) {
-        if (!stage) {
+    for (const auto* bine_stage : bine_pipeline->GetStages()) {
+        if (!bine_stage) {
             continue;
         }
         // Mip arrays make the descriptor layout depend on the T#s.
-        for (const auto& image : stage->images) {
-            if (image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
+        for (const auto& bine_image : bine_stage->images) {
+            if (bine_image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
                 return false;
             }
         }
         // Storage writes invalidate cached images from the buffer side.
-        for (const auto& buffer : stage->buffers) {
-            if (!buffer.IsSpecial() && buffer.is_written) {
+        for (const auto& bine_buffer : bine_stage->buffers) {
+            if (!bine_buffer.IsSpecial() && bine_buffer.is_written) {
                 return false;
             }
         }
@@ -150,70 +102,70 @@ bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
     return true;
 }
 
-bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
-                                          const PreparedStage* prepared) {
-    for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
-        const auto& image_desc = stage.images[image_index];
-        if (image_desc.is_written) {
+bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& bine_stage,
+                                          const PreparedStage* bine_prepared) {
+    for (u32 bine_imageIndex = 0; bine_imageIndex < bine_stage.images.size(); ++bine_imageIndex) {
+        const auto& bine_imageDesc = bine_stage.images[bine_imageIndex];
+        if (bine_imageDesc.is_written) {
             return false;
         }
-        const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
-        const auto data_fmt = tsharp.GetDataFmt();
-        const auto num_fmt = tsharp.GetNumberFmt();
-        if (tsharp.Address() == 0 || data_fmt == Gcn::DataFormat::FormatInvalid ||
-            !memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-            !IsKnownFormat(data_fmt, num_fmt)) {
+        const auto bine_tsharp =
+            bine_prepared ? bine_prepared->image_sharps[bine_imageIndex] : bine_imageDesc.GetSharp(bine_stage);
+        const auto bine_dataFmt = bine_tsharp.GetDataFmt();
+        const auto bine_numFmt = bine_tsharp.GetNumberFmt();
+        if (bine_tsharp.Address() == 0 || bine_dataFmt == Gcn::DataFormat::FormatInvalid ||
+            !memory->IsValidGpuMapping(bine_tsharp.Address(), 0) ||
+            !IsKnownFormat(bine_dataFmt, bine_numFmt)) {
             continue; // null descriptor
         }
-        const auto& entry =
-            prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
-                     : CachedImageDescEntry(tsharp, image_desc);
-        if (!texture_cache.HoldsRangeGeneration(entry.found_generation,
-                                                entry.desc.info.guest_address,
-                                                entry.desc.info.guest_size)) {
+        const auto& bine_entry =
+            bine_prepared ? CachedImageDescEntry(bine_tsharp, bine_imageDesc, bine_prepared->image_hashes[bine_imageIndex])
+                     : CachedImageDescEntry(bine_tsharp, bine_imageDesc);
+        if (!texture_cache.HoldsRangeGeneration(bine_entry.found_generation,
+                                                bine_entry.desc.info.guest_address,
+                                                bine_entry.desc.info.guest_size)) {
             return false;
         }
-        VideoCore::ImageId image_id = entry.found_id;
-        auto* image = &texture_cache.GetImage(image_id);
-        if (const auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
-            image_id = depth_image_id;
-            image = &texture_cache.GetImage(image_id);
+        VideoCore::ImageId bine_imageId = bine_entry.found_id;
+        auto* bine_image = &texture_cache.GetImage(bine_imageId);
+        if (const auto bine_depthImageId = texture_cache.GetAssociatedDepth(*bine_image)) {
+            bine_imageId = bine_depthImageId;
+            bine_image = &texture_cache.GetImage(bine_imageId);
         }
         // A key guide icon the GPU copied in (never uploaded, so never recognised there).
-        if (image->MaybePromptIcon() && prompts->Active()) {
-            image->prompt_icon =
-                u8(BbPrompts::IconOf(reinterpret_cast<const void*>(image->info.guest_address), 1024));
+        if (bine_image->MaybePromptIcon() && prompts->Active()) {
+            bine_image->prompt_icon =
+                u8(BbPrompts::IconOf(reinterpret_cast<const void*>(bine_image->info.guest_address), 1024));
         }
-        if (image->binding.needs_rebind || !texture_cache.IsUpToDate(image_id) ||
-            scene_targets->Tracks(image->image_uid) || ((image->prompt_icon || image->prompt_atlas) && prompts->Active()) ||
-            (upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
+        if (bine_image->binding.needs_rebind || !texture_cache.IsUpToDate(bine_imageId) ||
+            scene_targets->Tracks(bine_image->image_uid) || ((bine_image->prompt_icon || bine_image->prompt_atlas) && prompts->Active()) ||
+            (upscaler->Enabled() && upscaler->RedirectsSampled(bine_imageId))) {
             return false;
         }
     }
     return true;
 }
 
-void Rasterizer::RunTextureTask(void* context) {
-    auto& job = *static_cast<TextureTaskJob*>(context);
-    auto& self = *job.self;
-    auto& ctx = *job.ctx;
-    auto& task = ctx.texture_task;
-    for (u32 i = 0; i < task.count; ++i) {
-        auto& stage = task.stages[i];
-        if (!self.TexturesBindableOnHelper(*stage.info, stage.prepared)) {
+void Rasterizer::RunTextureTask(void* bine_context) {
+    auto& bine_job = *static_cast<TextureTaskJob*>(bine_context);
+    auto& bine_self = *bine_job.self;
+    auto& bine_ctx = *bine_job.ctx;
+    auto& bine_task = bine_ctx.texture_task;
+    for (u32 bine_i = 0; bine_i < bine_task.count; ++bine_i) {
+        auto& bine_stage = bine_task.stages[bine_i];
+        if (!bine_self.TexturesBindableOnHelper(*bine_stage.info, bine_stage.prepared)) {
             return;
         }
-        auto binding = stage.binding;
-        u32 write_index = stage.write_index;
-        self.BindTextures(*stage.info, stage.prepared, binding, write_index, task.barrier, ctx, true);
-        task.completed = i + 1;
+        auto bine_binding = bine_stage.binding;
+        u32 bine_writeIndex = bine_stage.write_index;
+        bine_self.BindTextures(*bine_stage.info, bine_stage.prepared, bine_binding, bine_writeIndex, bine_task.barrier, bine_ctx, true);
+        bine_task.completed = bine_i + 1;
     }
 }
 
-void Rasterizer::JoinBindHelper(void* context) {
+void Rasterizer::JoinBindHelper(void* bine_context) {
     if (!BindHelper::OnHelper()) {
-        static_cast<Rasterizer*>(context)->bind_helper.Join();
+        static_cast<Rasterizer*>(bine_context)->bind_helper.Join();
     }
 }
 
@@ -232,115 +184,115 @@ struct ResStats {
     std::unordered_set<u64> shaders, walker_shaders;
 };
 template <typename Fetch>
-int SharpSource(const Fetch& fetch) {
-    bool reg = false, mem = false;
-    u8 mask = fetch.load_mask;
-    for (u32 i = 0; i < fetch.offsets.size(); ++i, mask >>= 1) {
-        if (!(mask & 1)) {
+int SharpSource(const Fetch& bine_fetch) {
+    bool bine_reg = false, bine_mem = false;
+    u8 bine_mask = bine_fetch.load_mask;
+    for (u32 bine_i = 0; bine_i < bine_fetch.offsets.size(); ++bine_i, bine_mask >>= 1) {
+        if (!(bine_mask & 1)) {
             continue;
         }
-        (fetch.offsets[i] < Shader::NUM_USER_DATA_REGS ? reg : mem) = true;
+        (bine_fetch.offsets[bine_i] < Shader::NUM_USER_DATA_REGS ? bine_reg : bine_mem) = true;
     }
-    return mem ? (reg ? 2 : 1) : 0;
+    return bine_mem ? (bine_reg ? 2 : 1) : 0;
 }
-void NoteResStats(const Pipeline* pipeline) {
-    static const bool enabled = bb_env_on("BB_RES_STATS");
-    if (!enabled) {
+void NoteResStats(const Pipeline* bine_pipeline) {
+    static const bool bine_enabled = bb_env_on("BB_RES_STATS");
+    if (!bine_enabled) {
         return;
     }
-    static std::mutex mutex;
-    static ResStats s;
-    static auto window = std::chrono::steady_clock::now();
-    std::scoped_lock lk{mutex};
-    ++s.calls;
-    for (const auto* stage : pipeline->GetStages()) {
-        if (!stage) {
+    static std::mutex bine_mutex;
+    static ResStats bine_s;
+    static auto bine_window = std::chrono::steady_clock::now();
+    std::scoped_lock bine_lk{bine_mutex};
+    ++bine_s.calls;
+    for (const auto* bine_stage : bine_pipeline->GetStages()) {
+        if (!bine_stage) {
             continue;
         }
-        ++s.stages;
-        s.shaders.insert(stage->pgm_hash);
-        if (stage->srt_info.walker_func) {
-            ++s.walker_stages;
-            s.walker_shaders.insert(stage->pgm_hash);
+        ++bine_s.stages;
+        bine_s.shaders.insert(bine_stage->pgm_hash);
+        if (bine_stage->srt_info.walker_func) {
+            ++bine_s.walker_stages;
+            bine_s.walker_shaders.insert(bine_stage->pgm_hash);
         }
-        s.readconst_stages += stage->has_readconst ? 1 : 0;
-        s.dma_stages += stage->uses_dma ? 1 : 0;
-        s.flat_dwords += stage->srt_info.flattened_bufsize_dw;
-        for (const auto& b : stage->buffers) {
-            if (b.IsSpecial()) {
-                ++s.special_buffers;
+        bine_s.readconst_stages += bine_stage->has_readconst ? 1 : 0;
+        bine_s.dma_stages += bine_stage->uses_dma ? 1 : 0;
+        bine_s.flat_dwords += bine_stage->srt_info.flattened_bufsize_dw;
+        for (const auto& bine_b : bine_stage->buffers) {
+            if (bine_b.IsSpecial()) {
+                ++bine_s.special_buffers;
                 continue;
             }
-            ++s.sharps[0][SharpSource(b.sharp_fetch)];
-            s.buffers_written += b.is_written;
-            s.buffers_formatted += b.is_formatted;
+            ++bine_s.sharps[0][SharpSource(bine_b.sharp_fetch)];
+            bine_s.buffers_written += bine_b.is_written;
+            bine_s.buffers_formatted += bine_b.is_formatted;
         }
-        for (const auto& i : stage->images) {
-            ++s.sharps[1][SharpSource(i.sharp_fetch)];
-            s.images_written += i.is_written;
+        for (const auto& bine_i : bine_stage->images) {
+            ++bine_s.sharps[1][SharpSource(bine_i.sharp_fetch)];
+            bine_s.images_written += bine_i.is_written;
         }
-        for (const auto& smp : stage->samplers) {
-            ++s.sharps[2][SharpSource(smp.sharp_fetch)];
+        for (const auto& bine_smp : bine_stage->samplers) {
+            ++bine_s.sharps[2][SharpSource(bine_smp.sharp_fetch)];
         }
     }
-    const auto now = std::chrono::steady_clock::now();
-    const double seconds = std::chrono::duration<double>(now - window).count();
-    if (seconds < 5.0) {
+    const auto bine_now = std::chrono::steady_clock::now();
+    const double bine_seconds = std::chrono::duration<double>(bine_now - bine_window).count();
+    if (bine_seconds < 5.0) {
         return;
     }
-    window = now;
-    const double c = std::max<double>(1, s.calls);
+    bine_window = bine_now;
+    const double bine_c = std::max<double>(1, bine_s.calls);
     std::printf("Resource stats: %.0f binds/s, %.2f stages/bind, %.2f with SRT walker (%zu of %zu "
                 "shaders), readconst %.2f, dma %.2f, flat %.1f dw/bind; per bind: buffers "
                 "reg %.2f mem %.2f mixed %.2f (written %.2f, formatted %.2f, special %.2f), "
                 "images reg %.2f mem %.2f mixed %.2f (written %.2f), samplers reg %.2f mem %.2f "
                 "mixed %.2f\n",
-                s.calls / seconds, s.stages / c, s.walker_stages / c, s.walker_shaders.size(),
-                s.shaders.size(), s.readconst_stages / c, s.dma_stages / c, s.flat_dwords / c,
-                s.sharps[0][0] / c, s.sharps[0][1] / c, s.sharps[0][2] / c, s.buffers_written / c,
-                s.buffers_formatted / c, s.special_buffers / c, s.sharps[1][0] / c,
-                s.sharps[1][1] / c, s.sharps[1][2] / c, s.images_written / c, s.sharps[2][0] / c,
-                s.sharps[2][1] / c, s.sharps[2][2] / c);
-    s = {};
+                bine_s.calls / bine_seconds, bine_s.stages / bine_c, bine_s.walker_stages / bine_c, bine_s.walker_shaders.size(),
+                bine_s.shaders.size(), bine_s.readconst_stages / bine_c, bine_s.dma_stages / bine_c, bine_s.flat_dwords / bine_c,
+                bine_s.sharps[0][0] / bine_c, bine_s.sharps[0][1] / bine_c, bine_s.sharps[0][2] / bine_c, bine_s.buffers_written / bine_c,
+                bine_s.buffers_formatted / bine_c, bine_s.special_buffers / bine_c, bine_s.sharps[1][0] / bine_c,
+                bine_s.sharps[1][1] / bine_c, bine_s.sharps[1][2] / bine_c, bine_s.images_written / bine_c, bine_s.sharps[2][0] / bine_c,
+                bine_s.sharps[2][1] / bine_c, bine_s.sharps[2][2] / bine_c);
+    bine_s = {};
 }
 } // namespace
 
-Rasterizer::DrawBindingContext& Rasterizer::PrepareContext(u32 worker) {
-    if (worker == 0) {
+Rasterizer::DrawBindingContext& Rasterizer::PrepareContext(u32 bine_worker) {
+    if (bine_worker == 0) {
         return draw_bindings;
     }
     // A worker slot is taken by one preparation thread; the sentinel (~0u) never is.
-    ASSERT(worker < MaxPrepareWorkers);
-    std::scoped_lock lock{prepare_contexts_mutex};
-    if (worker >= prepare_contexts.size()) {
-        prepare_contexts.resize(worker + 1);
+    ASSERT(bine_worker < MaxPrepareWorkers);
+    std::scoped_lock bine_lock{prepare_contexts_mutex};
+    if (bine_worker >= prepare_contexts.size()) {
+        prepare_contexts.resize(bine_worker + 1);
     }
-    auto& context = prepare_contexts[worker];
-    if (!context) {
-        context = std::make_unique<DrawBindingContext>();
+    auto& bine_context = prepare_contexts[bine_worker];
+    if (!bine_context) {
+        bine_context = std::make_unique<DrawBindingContext>();
     }
-    return *context;
+    return *bine_context;
 }
 
-bool Rasterizer::BindResources(const Pipeline* pipeline, DrawBindingContext& ctx) {
+bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
     BB_SECTION(BindResources);
     BB_V2_COST_SCOPE(Prepare);
     // BB_V2_BINDLESS: the slot acquisitions below retire at the tick of the submission that will
     // carry this draw. Set-skip replays a stage's descriptor writes, which never name the set-1
     // arrays: a bindless stage takes the full binder instead.
-    ctx.bindless_push = {};
-    ctx.bindless_descriptor_written = false;
+    bine_ctx.bindless_push = {};
+    bine_ctx.bindless_descriptor_written = false;
     // A table draw's row has to be written from this draw's V# entries; a replayed stage would
     // name the previous draw's row half.
-    const bool set_skip =
-        V2SetSkip::SkipEnabled() && !pipeline->HasBindless() && !pipeline->UsesTable();
-    if (pipeline->HasBindless()) {
+    const bool bine_setSkip =
+        V2SetSkip::SkipEnabled() && !bine_pipeline->HasBindless() && !bine_pipeline->UsesTable();
+    if (bine_pipeline->HasBindless()) {
         Bindless::NotifyTick(scheduler.CurrentTick());
     }
-    if (set_skip) {
-        V2SetSkip::BeginDraw(&ctx, *pipeline);
+    if (bine_setSkip) {
+        V2SetSkip::BeginDraw(&bine_ctx, *bine_pipeline);
     }
-    if (V2SetSkip::SkipEnabled() && pipeline->IsCompute()) {
+    if (V2SetSkip::SkipEnabled() && bine_pipeline->IsCompute()) {
         // A dispatch may write guest memory or an image a later draw's descriptor names: memos
         // captured before it must not be replayed. (Placed here so every dispatch path, v2 or
         // old, invalidates.)
@@ -353,69 +305,69 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, DrawBindingContext& ctx
     // the Rasterizer image_desc_cache/texture_sets/target memo, queued barriers in Runtime, and
     // (uploads or BB_UI_TEXTURE_LOG) the command stream via the scheduler. They need per-thread
     // or locked access before preparation runs on another thread.
-    auto& set_write_index = ctx.set_write_index;
-    auto& set_writes = ctx.set_writes;
-    auto& buffer_infos = ctx.buffer_infos;
-    auto& image_infos = ctx.image_infos;
-    auto& push_data = ctx.push_data;
-    auto& mod_push = ctx.mod_push;
-    auto& needs_barrier = ctx.needs_barrier;
-    auto& draw_inputs = ctx.draw_inputs;
-    auto& sampler_lod_bias = ctx.sampler_lod_bias;
-    auto& pipeline_is_compute = ctx.pipeline_is_compute;
-    auto& task = ctx.texture_task;
-    NoteResStats(pipeline);
+    auto& bine_setWriteIndex = bine_ctx.set_write_index;
+    auto& bine_setWrites = bine_ctx.set_writes;
+    auto& bine_bufferInfos = bine_ctx.buffer_infos;
+    auto& bine_imageInfos = bine_ctx.image_infos;
+    auto& bine_pushData = bine_ctx.push_data;
+    auto& bine_modPush = bine_ctx.mod_push;
+    auto& bine_needsBarrier = bine_ctx.needs_barrier;
+    auto& bine_drawInputs = bine_ctx.draw_inputs;
+    auto& bine_samplerLodBias = bine_ctx.sampler_lod_bias;
+    auto& bine_pipelineIsCompute = bine_ctx.pipeline_is_compute;
+    auto& bine_task = bine_ctx.texture_task;
+    NoteResStats(bine_pipeline);
     // BB_EXP_BARRIER_ALL=1 (experiment): a full memory barrier before every draw and dispatch.
-    static const bool barrier_all = bb_env("BB_EXP_BARRIER_ALL") != nullptr;
-    if (barrier_all) {
+    static const bool bine_barrierAll = bb_env("BB_EXP_BARRIER_ALL") != nullptr;
+    if (bine_barrierAll) {
         runtime.AccessGlobal(vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderWrite);
-        needs_barrier = true;
+        bine_needsBarrier = true;
     }
     {
         // bbport BB_HLE_STATS=1 (diagnostics): how often the compute shader substitutions fire.
-        static const bool hle_stats = bb_env("BB_HLE_STATS") != nullptr;
+        static const bool bine_hleStats = bb_env("BB_HLE_STATS") != nullptr;
         // BB_HLE_OFF=mask (experiment): 1 image copy, 2 metadata clear, 4 image clear run as the
         // game's shaders.
-        static const u32 hle_off = [] {
-            const char* env = bb_env("BB_HLE_OFF");
-            return env ? u32(std::strtoul(env, nullptr, 0)) : 0u;
+        static const u32 bine_hleOff = [] {
+            const char* bine_env = bb_env("BB_HLE_OFF");
+            return bine_env ? u32(std::strtoul(bine_env, nullptr, 0)) : 0u;
         }();
-        static const bool copy_log = bb_env("BB_IMAGE_COPY_LOG") != nullptr;
-        if ((hle_off & 1) && copy_log) {
-            IsComputeImageCopy(pipeline, true);
+        static const bool bine_copyLog = bb_env("BB_IMAGE_COPY_LOG") != nullptr;
+        if ((bine_hleOff & 1) && bine_copyLog) {
+            IsComputeImageCopy(bine_pipeline, true);
         }
-        const int which = !(hle_off & 1) && IsComputeImageCopy(pipeline)   ? 1
-                          : !(hle_off & 2) && IsComputeMetaClear(pipeline) ? 2
-                          : !(hle_off & 4) && IsComputeImageClear(pipeline) ? 3
+        const int bine_which = !(bine_hleOff & 1) && IsComputeImageCopy(bine_pipeline)   ? 1
+                          : !(bine_hleOff & 2) && IsComputeMetaClear(bine_pipeline) ? 2
+                          : !(bine_hleOff & 4) && IsComputeImageClear(bine_pipeline) ? 3
                                                                              : 0;
-        if (hle_stats) {
-            static std::array<u64, 4> counts{};
-            static u64 flat_copy = 0, flat_clear = 0, flat_bytes = 0, flat_blocked = 0;
-            static auto last = std::chrono::steady_clock::now();
-            ++counts[which];
-            if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
-                last = std::chrono::steady_clock::now();
-                const u64 copy = BbStats::hle_flatbuf_copy.load(std::memory_order_relaxed);
-                const u64 clear = BbStats::hle_flatbuf_clear.load(std::memory_order_relaxed);
-                const u64 bytes = BbStats::hle_flatbuf_bytes.load(std::memory_order_relaxed);
-                const u64 blocked = BbStats::hle_flatbuf_blocked.load(std::memory_order_relaxed);
+        if (bine_hleStats) {
+            static std::array<u64, 4> bine_counts{};
+            static u64 bine_flatCopy = 0, bine_flatClear = 0, bine_flatBytes = 0, bine_flatBlocked = 0;
+            static auto bine_last = std::chrono::steady_clock::now();
+            ++bine_counts[bine_which];
+            if (std::chrono::steady_clock::now() - bine_last > std::chrono::seconds(5)) {
+                bine_last = std::chrono::steady_clock::now();
+                const u64 bine_copy = BbStats::hle_flatbuf_copy.load(std::memory_order_relaxed);
+                const u64 bine_clear = BbStats::hle_flatbuf_clear.load(std::memory_order_relaxed);
+                const u64 bine_bytes = BbStats::hle_flatbuf_bytes.load(std::memory_order_relaxed);
+                const u64 bine_blocked = BbStats::hle_flatbuf_blocked.load(std::memory_order_relaxed);
                 std::printf("HLE stats (5 s): image copy %llu, meta clear %llu, image clear %llu, "
                             "other binds %llu; flatbuf copy %llu, clear %llu, %llu bytes, "
                             "blocked %llu\n",
-                            (unsigned long long)counts[1], (unsigned long long)counts[2],
-                            (unsigned long long)counts[3], (unsigned long long)counts[0],
-                            (unsigned long long)(copy - flat_copy),
-                            (unsigned long long)(clear - flat_clear),
-                            (unsigned long long)(bytes - flat_bytes),
-                            (unsigned long long)(blocked - flat_blocked));
-                counts = {};
-                flat_copy = copy;
-                flat_clear = clear;
-                flat_bytes = bytes;
-                flat_blocked = blocked;
+                            (unsigned long long)bine_counts[1], (unsigned long long)bine_counts[2],
+                            (unsigned long long)bine_counts[3], (unsigned long long)bine_counts[0],
+                            (unsigned long long)(bine_copy - bine_flatCopy),
+                            (unsigned long long)(bine_clear - bine_flatClear),
+                            (unsigned long long)(bine_bytes - bine_flatBytes),
+                            (unsigned long long)(bine_blocked - bine_flatBlocked));
+                bine_counts = {};
+                bine_flatCopy = bine_copy;
+                bine_flatClear = bine_clear;
+                bine_flatBytes = bine_bytes;
+                bine_flatBlocked = bine_blocked;
             }
         }
-        if (which) {
+        if (bine_which) {
             return false;
         }
     }
@@ -423,117 +375,117 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, DrawBindingContext& ctx
     // bbport: G-buffer passes sample material textures for a scene rendered below the output
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
-    sampler_lod_bias = 0.0f;
-    pipeline_is_compute = pipeline->IsCompute();
-    if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
-        std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
+    bine_samplerLodBias = 0.0f;
+    bine_pipelineIsCompute = bine_pipeline->IsCompute();
+    if (!bine_pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
+        std::popcount(static_cast<const GraphicsPipeline*>(bine_pipeline)->GetGraphicsKey().mrt_mask &
                       0xff) >= 5) {
-        sampler_lod_bias = upscaler->SceneMipBias();
-        static float reported = 0.0f;
-        if (sampler_lod_bias != reported) {
-            reported = sampler_lod_bias;
-            std::printf("Upscaler: scene texture LOD bias %.2f\n", sampler_lod_bias);
+        bine_samplerLodBias = upscaler->SceneMipBias();
+        static float bine_reported = 0.0f;
+        if (bine_samplerLodBias != bine_reported) {
+            bine_reported = bine_samplerLodBias;
+            std::printf("Upscaler: scene texture LOD bias %.2f\n", bine_samplerLodBias);
         }
     }
-    ctx.ClearDescriptorWrites();
-    if (pipeline->UsesTable()) {
+    bine_ctx.ClearDescriptorWrites();
+    if (bine_pipeline->UsesTable()) {
         // Entries a stage's plan does not use (or a V# that failed below) must not name the
         // previous draw's buffer.
-        ctx.table_address.fill(0);
-        ctx.table_size.fill(0);
-        ctx.table_complete = true;
+        bine_ctx.table_address.fill(0);
+        bine_ctx.table_size.fill(0);
+        bine_ctx.table_complete = true;
     }
 
-    bool uses_dma = false;
+    bool bine_usesDma = false;
 
-    static const bool stats = bb_env("BB_FRAME_STATS") != nullptr;
-    if (stats && ((helper_full + helper_partial + helper_serial) & 1023) == 0) {
-        static auto window = std::chrono::steady_clock::now();
-        const auto now = std::chrono::steady_clock::now();
-        if (now - window >= std::chrono::seconds(5)) {
-            window = now;
-            const double forks = std::max<double>(1, helper_full + helper_partial);
+    static const bool bine_stats = bb_env("BB_FRAME_STATS") != nullptr;
+    if (bine_stats && ((helper_full + helper_partial + helper_serial) & 1023) == 0) {
+        static auto bine_window = std::chrono::steady_clock::now();
+        const auto bine_now = std::chrono::steady_clock::now();
+        if (bine_now - bine_window >= std::chrono::seconds(5)) {
+            bine_window = bine_now;
+            const double bine_forks = std::max<double>(1, helper_full + helper_partial);
             std::printf("Texture helper: %llu binds in parallel, %llu partly, %llu serial; "
                         "per fork %.0f cycles helper task, %.0f cycles GPU thread wait\n",
                         static_cast<unsigned long long>(helper_full),
                         static_cast<unsigned long long>(helper_partial),
                         static_cast<unsigned long long>(helper_serial),
-                        bind_helper.task_cycles.exchange(0) / forks,
-                        bind_helper.wait_cycles / forks);
+                        bind_helper.task_cycles.exchange(0) / bine_forks,
+                        bind_helper.wait_cycles / bine_forks);
             bind_helper.wait_cycles = 0;
             helper_full = helper_partial = helper_serial = 0;
         }
     }
 
     // Bind resource buffers and textures.
-    Shader::Backend::Bindings binding{};
-    push_data = MakeUserData(Regs());
-    if (pipeline->HasModPush()) {
-        mod_push = pipeline->ModPush();
-        GcnV2::Inject::ApplyLiveParams(mod_push.params);
-        mod_push.clock[0] = GcnV2::Inject::Seconds();
+    Shader::Backend::Bindings bine_binding{};
+    bine_pushData = MakeUserData(Regs());
+    if (bine_pipeline->HasModPush()) {
+        bine_modPush = bine_pipeline->ModPush();
+        GcnV2::Inject::ApplyLiveParams(bine_modPush.params);
+        bine_modPush.clock[0] = GcnV2::Inject::Seconds();
     } else {
-        mod_push = {};
+        bine_modPush = {};
     }
     // A replacement's verify variant counts into a buffer whose device address travels in two
     // push words the captured program never reads (the shader's SortGuard).
-    if (pipeline_is_compute &&
-        ShaderReplace::VerifyFor(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash)) {
-        const vk::DeviceAddress guard = ShaderReplace::GuardAddress(instance);
-        push_data.motion_param = static_cast<u32>(guard);
-        push_data.scene_size = static_cast<u32>(guard >> 32);
+    if (bine_pipelineIsCompute &&
+        ShaderReplace::VerifyFor(bine_pipeline->GetStage(Shader::SwStage::Compute).pgm_hash)) {
+        const vk::DeviceAddress bine_guard = ShaderReplace::GuardAddress(instance);
+        bine_pushData.motion_param = static_cast<u32>(bine_guard);
+        bine_pushData.scene_size = static_cast<u32>(bine_guard >> 32);
     }
-    if (pipeline->V2Stages() != 0 || !HelperEligible(pipeline)) {
+    if (bine_pipeline->V2Stages() != 0 || !HelperEligible(bine_pipeline)) {
         ++helper_serial;
         BB_V2_COST_SCOPE(Binder);
-        for (const auto* stage : pipeline->GetStages()) {
-            if (!stage) {
+        for (const auto* bine_stage : bine_pipeline->GetStages()) {
+            if (!bine_stage) {
                 continue;
             }
-            const u32 stage_index = u32(stage->sw_stage);
-            if ((pipeline->V2Stages() & (1u << stage_index)) != 0) {
+            const u32 bine_stageIndex = u32(bine_stage->sw_stage);
+            if ((bine_pipeline->V2Stages() & (1u << bine_stageIndex)) != 0) {
                 // One call into the v2 binder: the Plan descriptors (sampled images, samplers,
                 // constant tables), the stage's packed user-data slots and its flattened record.
                 // The user-data slots start where the old backend's do: a vertex stage from the
                 // top of the push block down, so one translation serves every pixel shader.
-                const bool vertex = stage->sw_stage == Shader::SwStage::Vertex;
-                const auto before = binding;
-                binding = Shader::Backend::StageStart(vertex, binding);
+                const bool bine_vertex = bine_stage->sw_stage == Shader::SwStage::Vertex;
+                const auto bine_before = bine_binding;
+                bine_binding = Shader::Backend::StageStart(bine_vertex, bine_binding);
                 // The worker-read sharps of this stage (docs/parallel_gpu.md): the v2 binder
                 // resolves each V# itself, but when the prepared stage validated, its sharps
                 // are the same words and save the guest read per buffer.
-                const PreparedStage* prepared = FindPreparedStage(*stage, ctx);
-                if (set_skip && !pipeline_is_compute &&
-                    V2StageReusable(ctx, *pipeline, *stage, stage_index)) {
-                    stage->PushUd(binding, push_data);
+                const PreparedStage* bine_prepared = FindPreparedStage(*bine_stage, bine_ctx);
+                if (bine_setSkip && !bine_pipelineIsCompute &&
+                    V2StageReusable(bine_ctx, *bine_pipeline, *bine_stage, bine_stageIndex)) {
+                    bine_stage->PushUd(bine_binding, bine_pushData);
                     {
                         BB_SECTION(V2Bind);
-                        V2ReplayStage(ctx, *stage, stage_index, set_write_index, uses_dma,
-                                      (pipeline->V2FlatStages() & (1u << stage_index)) != 0);
+                        V2ReplayStage(bine_ctx, *bine_stage, bine_stageIndex, bine_setWriteIndex, bine_usesDma,
+                                      (bine_pipeline->V2FlatStages() & (1u << bine_stageIndex)) != 0);
                     }
                 } else {
                     BB_SECTION(V2Bind);
-                    BindV2Descriptors(*pipeline, *stage, stage_index,
-                                      pipeline->V2Descriptors(stage_index), binding, push_data,
-                                      uses_dma, set_write_index, prepared, ctx);
+                    BindV2Descriptors(*bine_pipeline, *bine_stage, bine_stageIndex,
+                                      bine_pipeline->V2Descriptors(bine_stageIndex), bine_binding, bine_pushData,
+                                      bine_usesDma, bine_setWriteIndex, bine_prepared, bine_ctx);
                 }
-                if (vertex) {
-                    binding = before;
+                if (bine_vertex) {
+                    bine_binding = bine_before;
                 }
                 continue;
             }
-            set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
-                              stage->samplers.size());
-            const bool vertex = stage->sw_stage == Shader::SwStage::Vertex;
-            const auto before = binding;
-            binding = Shader::Backend::StageStart(vertex, binding);
-            stage->PushUd(binding, push_data);
-            const PreparedStage* prepared = FindPreparedStage(*stage, ctx);
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index, ctx);
-            BindTextures(*stage, prepared, binding, set_write_index, needs_barrier, ctx);
-            uses_dma |= stage->uses_dma;
-            if (vertex) {
-                binding = before;
+            bine_setWrites.resize(bine_setWrites.size() + bine_stage->buffers.size() + bine_stage->images.size() +
+                              bine_stage->samplers.size());
+            const bool bine_vertex = bine_stage->sw_stage == Shader::SwStage::Vertex;
+            const auto bine_before = bine_binding;
+            bine_binding = Shader::Backend::StageStart(bine_vertex, bine_binding);
+            bine_stage->PushUd(bine_binding, bine_pushData);
+            const PreparedStage* bine_prepared = FindPreparedStage(*bine_stage, bine_ctx);
+            BindBuffers(*bine_stage, bine_prepared, bine_binding, bine_pushData, bine_setWriteIndex, bine_ctx);
+            BindTextures(*bine_stage, bine_prepared, bine_binding, bine_setWriteIndex, bine_needsBarrier, bine_ctx);
+            bine_usesDma |= bine_stage->uses_dma;
+            if (bine_vertex) {
+                bine_binding = bine_before;
             }
         }
     } else {
@@ -546,71 +498,71 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, DrawBindingContext& ctx
             Shader::Backend::Bindings binding;
             u32 write_index;
         };
-        std::array<BufferStage, Shader::MaxStageTypes> buffer_stages;
-        task.count = 0;
-        task.completed = 0;
-        task.barrier = false;
-        for (const auto* stage : pipeline->GetStages()) {
-            if (!stage) {
+        std::array<BufferStage, Shader::MaxStageTypes> bine_bufferStages;
+        bine_task.count = 0;
+        bine_task.completed = 0;
+        bine_task.barrier = false;
+        for (const auto* bine_stage : bine_pipeline->GetStages()) {
+            if (!bine_stage) {
                 continue;
             }
-            const u32 num_buffers = static_cast<u32>(stage->buffers.size());
-            const u32 num_descriptors =
-                num_buffers + static_cast<u32>(stage->images.size() + stage->samplers.size());
-            set_writes.resize(set_writes.size() + num_descriptors);
-            const bool vertex = stage->sw_stage == Shader::SwStage::Vertex;
-            const auto before = binding;
-            binding = Shader::Backend::StageStart(vertex, binding);
-            stage->PushUd(binding, push_data);
-            const PreparedStage* prepared = FindPreparedStage(*stage, ctx);
-            buffer_stages[task.count] = {stage, prepared, binding, set_write_index};
-            auto texture_binding = binding;
-            Shader::Backend::SkipSlots(texture_binding.buffer, num_buffers);
-            texture_binding.unified += num_buffers;
-            task.stages[task.count] = {stage, prepared, texture_binding,
-                                       set_write_index + num_buffers};
-            ++task.count;
-            Shader::Backend::SkipSlots(binding.buffer, num_buffers);
-            binding.unified += num_descriptors;
-            if (vertex) {
-                binding = before;
+            const u32 bine_numBuffers = static_cast<u32>(bine_stage->buffers.size());
+            const u32 bine_numDescriptors =
+                bine_numBuffers + static_cast<u32>(bine_stage->images.size() + bine_stage->samplers.size());
+            bine_setWrites.resize(bine_setWrites.size() + bine_numDescriptors);
+            const bool bine_vertex = bine_stage->sw_stage == Shader::SwStage::Vertex;
+            const auto bine_before = bine_binding;
+            bine_binding = Shader::Backend::StageStart(bine_vertex, bine_binding);
+            bine_stage->PushUd(bine_binding, bine_pushData);
+            const PreparedStage* bine_prepared = FindPreparedStage(*bine_stage, bine_ctx);
+            bine_bufferStages[bine_task.count] = {bine_stage, bine_prepared, bine_binding, bine_setWriteIndex};
+            auto bine_textureBinding = bine_binding;
+            Shader::Backend::SkipSlots(bine_textureBinding.buffer, bine_numBuffers);
+            bine_textureBinding.unified += bine_numBuffers;
+            bine_task.stages[bine_task.count] = {bine_stage, bine_prepared, bine_textureBinding,
+                                       bine_setWriteIndex + bine_numBuffers};
+            ++bine_task.count;
+            Shader::Backend::SkipSlots(bine_binding.buffer, bine_numBuffers);
+            bine_binding.unified += bine_numDescriptors;
+            if (bine_vertex) {
+                bine_binding = bine_before;
             }
-            set_write_index += num_descriptors;
-            uses_dma |= stage->uses_dma;
+            bine_setWriteIndex += bine_numDescriptors;
+            bine_usesDma |= bine_stage->uses_dma;
         }
         // The helper fills the same context this call prepared (a worker's slot in slice 2b).
-        TextureTaskJob job{this, &ctx};
-        bind_helper.Fork(&RunTextureTask, &job);
-        for (u32 i = 0; i < task.count; ++i) {
-            auto& stage = buffer_stages[i];
-            BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index, ctx);
+        TextureTaskJob bine_job{this, &bine_ctx};
+        bind_helper.Fork(&RunTextureTask, &bine_job);
+        for (u32 bine_i = 0; bine_i < bine_task.count; ++bine_i) {
+            auto& bine_stage = bine_bufferStages[bine_i];
+            BindBuffers(*bine_stage.info, bine_stage.prepared, bine_stage.binding, bine_pushData, bine_stage.write_index, bine_ctx);
         }
-        if (draw_inputs.pending && !BbToggle::Disabled(BbToggle::EarlyDrawInputs)) {
-            ResolveVertexBuffers(draw_inputs.pipeline, draw_inputs.prepared, ctx);
-            if (draw_inputs.is_indexed) {
-                ResolveIndexBuffer(draw_inputs.index_offset, ctx);
+        if (bine_drawInputs.pending && !BbToggle::Disabled(BbToggle::EarlyDrawInputs)) {
+            ResolveVertexBuffers(bine_drawInputs.pipeline, bine_drawInputs.prepared, bine_ctx);
+            if (bine_drawInputs.is_indexed) {
+                ResolveIndexBuffer(bine_drawInputs.index_offset, bine_ctx);
             }
-            draw_inputs.resolved = true;
+            bine_drawInputs.resolved = true;
         }
         bind_helper.Join();
-        needs_barrier |= task.barrier;
-        ++(task.completed == task.count ? helper_full
-                                        : task.completed ? helper_partial : helper_serial);
+        bine_needsBarrier |= bine_task.barrier;
+        ++(bine_task.completed == bine_task.count ? helper_full
+                                        : bine_task.completed ? helper_partial : helper_serial);
         // Stages the helper left (an image needing work that records commands).
-        for (u32 i = task.completed; i < task.count; ++i) {
-            auto& stage = task.stages[i];
-            u32 write_index = stage.write_index;
-            BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_barrier, ctx);
+        for (u32 bine_i = bine_task.completed; bine_i < bine_task.count; ++bine_i) {
+            auto& bine_stage = bine_task.stages[bine_i];
+            u32 bine_writeIndex = bine_stage.write_index;
+            BindTextures(*bine_stage.info, bine_stage.prepared, bine_stage.binding, bine_writeIndex, bine_needsBarrier, bine_ctx);
         }
     }
 
-    if (uses_dma) {
+    if (bine_usesDma) {
         buffer_cache.SynchronizeDmaBuffers();
         fault_process_pending = true;
     }
 
-    if (set_skip && pipeline->V2Stages() != 0) {
-        V2SetSkip::FinishDraw(*pipeline, pipeline->IsCompute(), push_data);
+    if (bine_setSkip && bine_pipeline->V2Stages() != 0) {
+        V2SetSkip::FinishDraw(*bine_pipeline, bine_pipeline->IsCompute(), bine_pushData);
     }
 
     return true;
@@ -619,75 +571,75 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, DrawBindingContext& ctx
 u64 Rasterizer::DrawBindingContext::Digest() const {
     // A canonical digest of everything the record phase consumes. Pointers are resolved to the
     // descriptor contents they point into, so a copy of the context digests equal.
-    u64 h = 0x9E3779B97F4A7C15ull;
-    const auto mix = [&h](const void* data, size_t size) {
-        if (size) {
-            h = XXH3_64bits_withSeed(data, size, h);
+    u64 bine_h = 0x9E3779B97F4A7C15ull;
+    const auto bine_mix = [&bine_h](const void* bine_data, size_t bine_size) {
+        if (bine_size) {
+            bine_h = XXH3_64bits_withSeed(bine_data, bine_size, bine_h);
         }
     };
-    mix(&push_data, sizeof(push_data));
-    mix(&mod_push, sizeof(mod_push));
-    mix(&bindless_push, sizeof(bindless_push));
-    const std::array<u64, 6> state{u64(needs_barrier), u64(attachment_feedback_loop),
+    bine_mix(&push_data, sizeof(push_data));
+    bine_mix(&mod_push, sizeof(mod_push));
+    bine_mix(&bindless_push, sizeof(bindless_push));
+    const std::array<u64, 6> bine_state{u64(needs_barrier), u64(attachment_feedback_loop),
                                    u64(pipeline_is_compute),
                                    u64(std::bit_cast<u32>(sampler_lod_bias)),
                                    u64(set_writes.size()), u64(set_write_index)};
-    mix(state.data(), sizeof(state));
-    for (const auto& write : set_writes) {
+    bine_mix(bine_state.data(), sizeof(bine_state));
+    for (const auto& bine_write : set_writes) {
         // dstSet is assigned by the record phase when push descriptors are unavailable.
-        const std::array<u64, 4> fields{u64(write.dstBinding), u64(write.dstArrayElement),
-                                       u64(write.descriptorCount),
-                                       static_cast<u64>(write.descriptorType)};
-        mix(fields.data(), sizeof(fields));
-        if (write.pImageInfo && write.descriptorCount) {
-            mix(write.pImageInfo, write.descriptorCount * sizeof(vk::DescriptorImageInfo));
+        const std::array<u64, 4> bine_fields{u64(bine_write.dstBinding), u64(bine_write.dstArrayElement),
+                                       u64(bine_write.descriptorCount),
+                                       static_cast<u64>(bine_write.descriptorType)};
+        bine_mix(bine_fields.data(), sizeof(bine_fields));
+        if (bine_write.pImageInfo && bine_write.descriptorCount) {
+            bine_mix(bine_write.pImageInfo, bine_write.descriptorCount * sizeof(vk::DescriptorImageInfo));
         }
-        if (write.pBufferInfo && write.descriptorCount) {
-            mix(write.pBufferInfo, write.descriptorCount * sizeof(vk::DescriptorBufferInfo));
+        if (bine_write.pBufferInfo && bine_write.descriptorCount) {
+            bine_mix(bine_write.pBufferInfo, bine_write.descriptorCount * sizeof(vk::DescriptorBufferInfo));
         }
     }
-    mix(image_infos.data(), image_infos.size() * sizeof(vk::DescriptorImageInfo));
-    mix(buffer_infos.data(), buffer_infos.size() * sizeof(vk::DescriptorBufferInfo));
-    mix(constant_table_infos.data(),
+    bine_mix(image_infos.data(), image_infos.size() * sizeof(vk::DescriptorImageInfo));
+    bine_mix(buffer_infos.data(), buffer_infos.size() * sizeof(vk::DescriptorBufferInfo));
+    bine_mix(constant_table_infos.data(),
         constant_table_infos.size() * sizeof(vk::DescriptorBufferInfo));
-    for (const auto id : bound_images) {
-        mix(&id, sizeof(id));
+    for (const auto bine_id : bound_images) {
+        bine_mix(&bine_id, sizeof(bine_id));
     }
-    for (const auto& binding : bound_buffers) {
-        const std::array<u64, 5> fields{
-            binding.buffer ? u64(VkBuffer(binding.buffer->Handle())) : 0, binding.offset,
-            u64(binding.size), u64(binding.is_written), u64(binding.guest)};
-        mix(fields.data(), sizeof(fields));
+    for (const auto& bine_binding : bound_buffers) {
+        const std::array<u64, 5> bine_fields{
+            bine_binding.buffer ? u64(VkBuffer(bine_binding.buffer->Handle())) : 0, bine_binding.offset,
+            u64(bine_binding.size), u64(bine_binding.is_written), u64(bine_binding.guest)};
+        bine_mix(bine_fields.data(), sizeof(bine_fields));
     }
     for (const auto& [id, desc] : cb_descs) {
-        const std::array<u64, 2> target{u64(id.index), u64(desc.view_info.range.base.level)};
-        mix(target.data(), sizeof(target));
+        const std::array<u64, 2> bine_target{u64(id.index), u64(desc.view_info.range.base.level)};
+        bine_mix(bine_target.data(), sizeof(bine_target));
     }
-    mix(&db_desc.first.index, sizeof(db_desc.first.index));
-    mix(&index_bind, sizeof(index_bind));
-    mix(vertex_binds.host_buffers.data(),
+    bine_mix(&db_desc.first.index, sizeof(db_desc.first.index));
+    bine_mix(&index_bind, sizeof(index_bind));
+    bine_mix(vertex_binds.host_buffers.data(),
         vertex_binds.num_buffers * sizeof(vertex_binds.host_buffers[0]));
-    mix(vertex_binds.host_offsets.data(),
+    bine_mix(vertex_binds.host_offsets.data(),
         vertex_binds.num_buffers * sizeof(vertex_binds.host_offsets[0]));
-    mix(vertex_binds.host_sizes.data(),
+    bine_mix(vertex_binds.host_sizes.data(),
         vertex_binds.num_buffers * sizeof(vertex_binds.host_sizes[0]));
-    mix(vertex_binds.host_strides.data(),
+    bine_mix(vertex_binds.host_strides.data(),
         vertex_binds.num_buffers * sizeof(vertex_binds.host_strides[0]));
-    return h;
+    return bine_h;
 }
 
 bool Rasterizer::DrawBindingContext::Validate() const {
-    const auto within = [](const auto* p, u32 count, const auto& array) {
-        return p >= array.data() && p + count <= array.data() + array.size();
+    const auto bine_within = [](const auto* bine_p, u32 bine_count, const auto& bine_array) {
+        return bine_p >= bine_array.data() && bine_p + bine_count <= bine_array.data() + bine_array.size();
     };
-    for (const auto& write : set_writes) {
-        if (write.pImageInfo && write.descriptorCount &&
-            !within(write.pImageInfo, write.descriptorCount, image_infos)) {
+    for (const auto& bine_write : set_writes) {
+        if (bine_write.pImageInfo && bine_write.descriptorCount &&
+            !bine_within(bine_write.pImageInfo, bine_write.descriptorCount, image_infos)) {
             return false;
         }
-        if (write.pBufferInfo && write.descriptorCount &&
-            !within(write.pBufferInfo, write.descriptorCount, buffer_infos) &&
-            !within(write.pBufferInfo, write.descriptorCount, constant_table_infos)) {
+        if (bine_write.pBufferInfo && bine_write.descriptorCount &&
+            !bine_within(bine_write.pBufferInfo, bine_write.descriptorCount, buffer_infos) &&
+            !bine_within(bine_write.pBufferInfo, bine_write.descriptorCount, constant_table_infos)) {
             return false;
         }
     }
@@ -697,973 +649,158 @@ bool Rasterizer::DrawBindingContext::Validate() const {
 
 std::atomic<u64> Rasterizer::split_prepare_records{0};
 
-void Rasterizer::RecordDrawBindings(const Pipeline& pipeline, DrawBindingContext& ctx) {
+void Rasterizer::RecordDrawBindings(const Pipeline& bine_pipeline, DrawBindingContext& bine_ctx) {
     BB_SECTION(PipelineBind);
     V2Cost::Draw();
     // The record phase: the prepared push constants and descriptor writes go to the command
     // stream here. (Dynamic state, the vertex/index binds and the barrier flush are recorded by
     // BeginDraw, EmitVertexBuffers/EmitIndexBuffer and the draw's flush, from the same context.)
-    if (pipeline.HasBindless()) {
+    if (bine_pipeline.HasBindless()) {
         Bindless::NotifyTick(scheduler.CurrentTick());
         // Counted here, where the draw is actually recorded: preparation may bind a v2 pipeline
         // that verification then replaces with the old one (BB_SHADER_V2=verify2).
         BbStats::v2_bindless_draws.fetch_add(1, std::memory_order_relaxed);
-        if (!ctx.bindless_descriptor_written) {
+        if (!bine_ctx.bindless_descriptor_written) {
             BbStats::v2_bindless_stable_draws.fetch_add(1, std::memory_order_relaxed);
         }
-    } else if (BbStats::enabled && pipeline.V2Stages() != 0) {
+    } else if (BbStats::enabled && bine_pipeline.V2Stages() != 0) {
         // The census of step 1: the same draws the frame stats count as v2 minus bindless, by
         // the pipeline's first refusal reason.
-        const auto reason = u32(pipeline.BindlessRefusalReason());
-        if (reason < BbStats::v2_bindless_refusals.size()) {
-            BbStats::v2_bindless_refusals[reason].fetch_add(1, std::memory_order_relaxed);
+        const auto bine_reason = u32(bine_pipeline.BindlessRefusalReason());
+        if (bine_reason < BbStats::v2_bindless_refusals.size()) {
+            BbStats::v2_bindless_refusals[bine_reason].fetch_add(1, std::memory_order_relaxed);
         }
     }
-    u32 table_row = ~0u;
-    if (pipeline.UsesTable()) {
+    u32 bine_tableRow = ~0u;
+    if (bine_pipeline.UsesTable()) {
         // The row is this draw's complete push block plus its V# {address, size} entries; the
         // push constant only names the row. Written here, where the draw is recorded, so a
         // worker's prepared bindings never point at another draw's row.
-        std::array<V2Table::Entry, Shader::AbiV2::TableEntries> entries{};
-        for (u32 i = 0; i < entries.size(); ++i) {
-            entries[i].address = ctx.table_address[i];
-            entries[i].size = ctx.table_size[i];
+        std::array<V2Table::Entry, Shader::AbiV2::TableEntries> bine_entries{};
+        for (u32 bine_i = 0; bine_i < bine_entries.size(); ++bine_i) {
+            bine_entries[bine_i].address = bine_ctx.table_address[bine_i];
+            bine_entries[bine_i].size = bine_ctx.table_size[bine_i];
         }
-        table_row = V2Table::WriteRow(ctx.push_data, entries);
+        bine_tableRow = V2Table::WriteRow(bine_ctx.push_data, bine_entries);
         BbStats::v2_table_draws.fetch_add(1, std::memory_order_relaxed);
-        if (ctx.table_complete) {
+        if (bine_ctx.table_complete) {
             BbStats::v2_table_full_draws.fetch_add(1, std::memory_order_relaxed);
         }
     }
     {
         BB_V2_COST_SCOPE(Record);
-        pipeline.BindResources(ctx.set_writes, ctx.push_data,
-                               {ctx.image_infos.data(), ctx.image_infos.size()},
-                               {ctx.buffer_infos.data(), ctx.buffer_infos.size()},
-                               {ctx.constant_table_infos.data(), ctx.constant_table_infos.size()},
-                               pipeline.HasModPush() ? &ctx.mod_push : nullptr,
-                               pipeline.HasBindless() ? &ctx.bindless_push : nullptr, table_row);
+        bine_pipeline.BindResources(bine_ctx.set_writes, bine_ctx.push_data,
+                               {bine_ctx.image_infos.data(), bine_ctx.image_infos.size()},
+                               {bine_ctx.buffer_infos.data(), bine_ctx.buffer_infos.size()},
+                               {bine_ctx.constant_table_infos.data(), bine_ctx.constant_table_infos.size()},
+                               bine_pipeline.HasModPush() ? &bine_ctx.mod_push : nullptr,
+                               bine_pipeline.HasBindless() ? &bine_ctx.bindless_push : nullptr, bine_tableRow);
     }
 }
 
 bool Rasterizer::DrawSplitWanted() {
-    static const bool verify = [] {
-        const char* env = bb_env("BB_DRAW_SPLIT");
-        return env && std::strcmp(env, "verify") == 0;
+    static const bool bine_verify = [] {
+        const char* bine_env = bb_env("BB_DRAW_SPLIT");
+        return bine_env && std::strcmp(bine_env, "verify") == 0;
     }();
-    return verify;
+    return bine_verify;
 }
 
-[[gnu::noinline, gnu::cold]] void Rasterizer::CaptureDrawSplit(const DrawBindingContext& ctx) {
-    split_prepared = ctx;
+[[gnu::noinline, gnu::cold]] void Rasterizer::CaptureDrawSplit(const DrawBindingContext& bine_ctx) {
+    split_prepared = bine_ctx;
     // The descriptor writes point into the context's own info arrays. Rebase them into the
     // snapshot's arrays, so the bytes Digest() reads do not depend on the live context. (The
     // buffers and cache entries the snapshot names stay borrowed, as in the live context; the
     // recording thread keeps them alive until the check.)
-    const auto rebase = [](auto*& p, const auto& from, auto& to) {
-        if (p >= from.data() && p < from.data() + from.size()) {
-            p = to.data() + (p - from.data());
+    const auto bine_rebase = [](auto*& bine_p, const auto& bine_from, auto& bine_to) {
+        if (bine_p >= bine_from.data() && bine_p < bine_from.data() + bine_from.size()) {
+            bine_p = bine_to.data() + (bine_p - bine_from.data());
         }
     };
-    for (auto& write : split_prepared.set_writes) {
-        if (write.pImageInfo) {
-            rebase(write.pImageInfo, ctx.image_infos, split_prepared.image_infos);
+    for (auto& bine_write : split_prepared.set_writes) {
+        if (bine_write.pImageInfo) {
+            bine_rebase(bine_write.pImageInfo, bine_ctx.image_infos, split_prepared.image_infos);
         }
-        if (write.pBufferInfo) {
-            rebase(write.pBufferInfo, ctx.buffer_infos, split_prepared.buffer_infos);
+        if (bine_write.pBufferInfo) {
+            bine_rebase(bine_write.pBufferInfo, bine_ctx.buffer_infos, split_prepared.buffer_infos);
         }
     }
 }
 
-[[gnu::noinline, gnu::cold]] void Rasterizer::CheckDrawSplit(const DrawBindingContext& ctx) {
-    static std::atomic<u64> draws{0}, mismatches{0};
-    static std::atomic<u64> prepare_records{0};
-    static std::mutex mutex;
-    const u64 now = ctx.Digest();
-    const bool same = now == split_prepared.Digest() && ctx.Validate();
-    ++draws;
-    if (!same) {
-        ++mismatches;
-        std::scoped_lock lock{mutex};
-        if (mismatches.load() <= 20) {
+[[gnu::noinline, gnu::cold]] void Rasterizer::CheckDrawSplit(const DrawBindingContext& bine_ctx) {
+    static std::atomic<u64> bine_draws{0}, bine_mismatches{0};
+    static std::atomic<u64> bine_prepareRecords{0};
+    static std::mutex bine_mutex;
+    const u64 bine_now = bine_ctx.Digest();
+    const bool bine_same = bine_now == split_prepared.Digest() && bine_ctx.Validate();
+    ++bine_draws;
+    if (!bine_same) {
+        ++bine_mismatches;
+        std::scoped_lock bine_lock{bine_mutex};
+        if (bine_mismatches.load() <= 20) {
             std::printf("Draw split: context changed during recording (%016llx vs %016llx, "
                         "valid %d)\n",
-                        (unsigned long long)now, (unsigned long long)split_prepared.Digest(),
-                        int(ctx.Validate()));
+                        (unsigned long long)bine_now, (unsigned long long)split_prepared.Digest(),
+                        int(bine_ctx.Validate()));
         }
     }
-    const u64 prepared_records =
+    const u64 bine_preparedRecords =
         split_prepare_records.exchange(0, std::memory_order_relaxed);
-    prepare_records += prepared_records;
-    static auto window = std::chrono::steady_clock::now();
-    const auto wall = std::chrono::steady_clock::now();
-    if (wall - window < std::chrono::seconds(5)) {
+    bine_prepareRecords += bine_preparedRecords;
+    static auto bine_window = std::chrono::steady_clock::now();
+    const auto bine_wall = std::chrono::steady_clock::now();
+    if (bine_wall - bine_window < std::chrono::seconds(5)) {
         return;
     }
-    window = wall;
+    bine_window = bine_wall;
     std::printf("Draw split: %llu draws verified, %llu mismatches, %llu preparations recorded "
                 "commands\n",
-                (unsigned long long)draws.load(), (unsigned long long)mismatches.load(),
-                (unsigned long long)prepare_records.load());
+                (unsigned long long)bine_draws.load(), (unsigned long long)bine_mismatches.load(),
+                (unsigned long long)bine_prepareRecords.load());
 }
 
 
 
-void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, DrawBindingContext& ctx,
-                                   const PreparedDraw* prepared) {
-    ResolveVertexBuffers(pipeline, prepared, ctx);
-    EmitVertexBuffers(ctx);
+void Rasterizer::BindVertexBuffers(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx,
+                                   const PreparedDraw* bine_prepared) {
+    ResolveVertexBuffers(bine_pipeline, bine_prepared, bine_ctx);
+    EmitVertexBuffers(bine_ctx);
 }
 
-void Rasterizer::EmitVertexBuffers(const DrawBindingContext& ctx) {
+void Rasterizer::EmitVertexBuffers(const DrawBindingContext& bine_ctx) {
     BB_SECTION(EmitVertexBuffers);
-    const auto& v = ctx.vertex_binds;
+    const auto& bine_v = bine_ctx.vertex_binds;
     // bbport: only the used entries go into the recording chunk (the static vectors hold 32 of
     // each: ~3 KiB copied per draw).
-    const bool dynamic_input = instance.IsVertexInputDynamicState();
-    const u32 num_buffers = v.num_buffers;
+    const bool bine_dynamicInput = instance.IsVertexInputDynamicState();
+    const u32 bine_numBuffers = bine_v.num_buffers;
     scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
-        num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
-        scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
-                          attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
-                              v.attributes.data(), v.attributes.size()})](
-                             vk::CommandBuffer cmdbuf) {
-            cmdbuf.setVertexInputEXT(bindings, attributes);
+        bine_v.bindings.size() * sizeof(bine_v.bindings[0]) + bine_v.attributes.size() * sizeof(bine_v.attributes[0]) +
+        bine_numBuffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
+    if (bine_dynamicInput) {
+        scheduler.Record([bine_bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{bine_v.bindings.data(), bine_v.bindings.size()}),
+                          bine_attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
+                              bine_v.attributes.data(), bine_v.attributes.size()})](
+                             vk::CommandBuffer bine_cmdbuf) {
+            bine_cmdbuf.setVertexInputEXT(bine_bindings, bine_attributes);
         });
     }
-    if (num_buffers == 0) {
+    if (bine_numBuffers == 0) {
         return;
     }
-    const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
-    const auto offsets = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_offsets.data(), num_buffers});
-    if (dynamic_input) {
-        scheduler.Record([num_buffers, buffers, offsets](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
+    const auto bine_buffers = scheduler.RecordData(std::span<const vk::Buffer>{bine_v.host_buffers.data(), bine_numBuffers});
+    const auto bine_offsets = scheduler.RecordData(std::span<const vk::DeviceSize>{bine_v.host_offsets.data(), bine_numBuffers});
+    if (bine_dynamicInput) {
+        scheduler.Record([bine_numBuffers, bine_buffers, bine_offsets](vk::CommandBuffer bine_cmdbuf) {
+            bine_cmdbuf.bindVertexBuffers(0, bine_numBuffers, bine_buffers.data(), bine_offsets.data());
         });
         return;
     }
-    const auto sizes = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_sizes.data(), num_buffers});
-    const auto strides = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_strides.data(), num_buffers});
-    scheduler.Record([num_buffers, buffers, offsets, sizes, strides](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindVertexBuffers2(0, num_buffers, buffers.data(), offsets.data(), sizes.data(),
-                                  strides.data());
+    const auto bine_sizes = scheduler.RecordData(std::span<const vk::DeviceSize>{bine_v.host_sizes.data(), bine_numBuffers});
+    const auto bine_strides = scheduler.RecordData(std::span<const vk::DeviceSize>{bine_v.host_strides.data(), bine_numBuffers});
+    scheduler.Record([bine_numBuffers, bine_buffers, bine_offsets, bine_sizes, bine_strides](vk::CommandBuffer bine_cmdbuf) {
+        bine_cmdbuf.bindVertexBuffers2(0, bine_numBuffers, bine_buffers.data(), bine_offsets.data(), bine_sizes.data(),
+                                  bine_strides.data());
     });
 }
-
-void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
-                                      const PreparedDraw* prepared, DrawBindingContext& ctx) {
-    BB_SECTION(ResolveVertexBuffers);
-    const auto& regs = Regs();
-    auto& v = ctx.vertex_binds;
-    auto& needs_barrier = ctx.needs_barrier;
-    v.num_buffers = 0;
-    in_place_streams.clear();
-    v.host_buffers.clear();
-    v.host_offsets.clear();
-    v.host_sizes.clear();
-    v.host_strides.clear();
-    auto& attributes = v.attributes;
-    auto& bindings = v.bindings;
-    attributes.clear();
-    bindings.clear();
-    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
-    VertexInputs<Gcn::Buffer> guest_buffers;
-    // Inputs a draw-preparation worker read from the same registers and (verified) user data.
-    const auto& fetch = pipeline->GetFetchShader();
-    const PreparedVertexInputs* ready =
-        prepared && prepared->vertex.valid && instance.IsVertexInputDynamicState() && fetch &&
-                fetch->attributes.size() == prepared->vertex.count && !FrameCapture::Active() &&
-                !BbToggle::Disabled(BbToggle::PreparedResources)
-            ? &prepared->vertex
-            : nullptr;
-    if (ready) {
-        attributes.assign(ready->attributes, ready->attributes + ready->count);
-        bindings.assign(ready->bindings, ready->bindings + ready->count);
-        guest_buffers.assign(ready->buffers, ready->buffers + ready->count);
-        if (BbCeStats::Enabled() && packet_vsharps.size() == ready->count) {
-            static u64 compared = 0, differed = 0;
-            ++compared;
-            differed += std::memcmp(ready->buffers, packet_vsharps.data(),
-                                    ready->count * sizeof(Gcn::Buffer)) != 0;
-            if ((compared & 0xFFFF) == 0) {
-                std::printf("CE stats: prepared V#s differed from the packet's in %llu of %llu "
-                            "draws\n",
-                            (unsigned long long)differed, (unsigned long long)compared);
-            }
-        }
-    } else {
-        pipeline->GetVertexInputs(attributes, bindings, divisors, guest_buffers,
-                                  regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1,
-                                  packet_vsharps);
-        if (BbCeStats::Enabled() && !packet_vsharps.empty()) {
-            // What reading the V# tables here would have given instead (the old path).
-            static u64 compared = 0, differed = 0;
-            const auto& fetch = pipeline->GetFetchShader();
-            const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
-            for (u32 i = 0; fetch && i < fetch->attributes.size() && i < packet_vsharps.size(); ++i) {
-                ++compared;
-                const auto now = fetch->attributes[i].GetSharp(vs);
-                differed += std::memcmp(&now, &packet_vsharps[i], sizeof(now)) != 0;
-            }
-            if ((compared & 0xFFFF) == 0) {
-                std::printf("CE stats: V#s read on the recording thread differed from the "
-                            "packet's in %llu of %llu\n",
-                            (unsigned long long)differed, (unsigned long long)compared);
-            }
-        }
-    }
-
-    if (bindings.empty()) {
-        // If there are no bindings, there is nothing further to do.
-        return;
-    }
-    if (motion_draw && !guest_buffers.empty()) {
-        // Include every stream: identical position buffers can be paired with different
-        // skinning/instance data. Index topology and base offsets are matched separately.
-        motion_geometry = ready ? ready->buffers_hash
-                                : XXH3_64bits(guest_buffers.data(),
-                                              guest_buffers.size() * sizeof(Gcn::Buffer));
-    }
-    // Object motion research: vertex streams of G-buffer draws.
-    if (FrameCapture::Active() && gbuffer_draw) {
-        for (const auto& vb : guest_buffers) {
-            char note[128];
-            std::snprintf(note, sizeof(note), "\n  gb vb at %#llx size %u stride %u",
-                          (unsigned long long)vb.base_address, u32(vb.GetSize()),
-                          u32(vb.GetStride()));
-            FrameCapture::Note(note);
-        }
-    }
-
-    // The streams' memory in as few host ranges as possible: overlapping and touching streams
-    // share one (a draw-preparation worker merged them already).
-    struct Range {
-        VAddr begin;
-        VAddr end;
-        const VideoCore::Buffer* buffer = nullptr;
-        u64 offset = 0;
-    };
-    VertexInputs<Range> ranges;
-    if (ready) {
-        for (u32 i = 0; i < ready->num_ranges; ++i) {
-            ranges.push_back({ready->ranges[i].base, ready->ranges[i].end});
-        }
-    } else {
-        VertexInputs<Range> streams;
-        for (const auto& buffer : guest_buffers) {
-            if (buffer.base_address != 0 && buffer.GetSize() > 0) {
-                streams.push_back({buffer.base_address, buffer.base_address + buffer.GetSize()});
-            }
-        }
-        std::ranges::sort(streams, {}, &Range::begin);
-        for (const auto& stream : streams) {
-            if (ranges.empty() || ranges.back().end < stream.begin) {
-                ranges.push_back(stream);
-            } else {
-                ranges.back().end = std::max(ranges.back().end, stream.end);
-            }
-        }
-    }
-    std::optional<Motion::VertexRange> read_vertices;
-    bool vertices_tried = false;
-    ctx.census_guest_vertices = 0;
-    for (auto& range : ranges) {
-        if (DrawCensus::Enabled() || FrameCapture::WantsDraws()) {
-            ctx.census_guest_vertices =
-                XXH3_64bits_withSeed(&range, 2 * sizeof(VAddr), ctx.census_guest_vertices);
-        }
-        const u64 size = memory->ClampRangeSize(range.begin, range.end - range.begin);
-        std::tie(range.buffer, range.offset) = buffer_cache.ObtainBuffer(range.begin, size, false);
-        if (range.buffer->mem_type == VideoCore::MemoryType::HostCached) {
-            buffer_cache.NoteVertexInPlace(range.begin, size);
-            if (VertexInPlaceDiag()) {
-                for (const auto& b : guest_buffers) {
-                    if (b.base_address >= range.begin && b.base_address < range.end) {
-                        in_place_streams.push_back({b.base_address, b.GetStride(), b.GetSize()});
-                    }
-                }
-            }
-            if (buffer_cache.VertexReadCopyOn() && read_draw.pipeline == pipeline && pipeline &&
-                size == range.end - range.begin) {
-                // Only what the draw reads: its vertex range of the per-vertex streams, the whole
-                // of the others (per instance, or one element for all).
-                if (!vertices_tried) {
-                    vertices_tried = true;
-                    read_vertices = DrawVertexRange(regs, *pipeline, read_draw.is_indexed,
-                                                    read_draw.index_offset, buffer_cache, *memory);
-                }
-                u64 lo = ~0ull, hi = 0;
-                for (size_t i = 0; read_vertices && i < guest_buffers.size(); ++i) {
-                    const auto& b = guest_buffers[i];
-                    if (b.base_address < range.begin || b.base_address >= range.end ||
-                        b.GetSize() == 0) {
-                        continue;
-                    }
-                    const u64 rel = b.base_address - range.begin, stream_size = b.GetSize();
-                    const u64 stride = b.GetStride();
-                    u64 begin = 0, end = stream_size;
-                    if (i < bindings.size() && bindings[i].inputRate == vk::VertexInputRate::eVertex &&
-                        stride != 0) {
-                        u32 last_offset = 0;
-                        for (const auto& attribute : attributes) {
-                            if (attribute.binding == bindings[i].binding) {
-                                last_offset = std::max(last_offset, attribute.offset);
-                            }
-                        }
-                        begin = u64(read_vertices->first) * stride;
-                        end = (u64(read_vertices->first) + read_vertices->count) * stride +
-                              last_offset + 16;
-                    }
-                    begin = std::min(begin, stream_size);
-                    end = std::min(end, stream_size);
-                    if (begin < end) {
-                        lo = std::min(lo, rel + begin);
-                        hi = std::max(hi, std::min(rel + end, size));
-                    }
-                }
-                if (const auto copy = read_vertices && lo < hi
-                                          ? buffer_cache.HotVertexCopySpan(range.begin, size, lo, hi)
-                                          : std::nullopt) {
-                    std::tie(range.buffer, range.offset) = *copy;
-                }
-            } else if (const auto copy = buffer_cache.HotVertexCopy(range.begin, size)) {
-                std::tie(range.buffer, range.offset) = *copy;
-            }
-        }
-        BbStats::vertex_bytes[range.buffer->mem_type == VideoCore::MemoryType::HostCached ? 0 : 1]
-            .fetch_add(size, std::memory_order_relaxed);
-        if (InPlaceReads::Enabled()) {
-            InPlaceReads::Note(range.begin, size, scheduler.CurrentTick(), 0, 2);
-        }
-        if (const auto* vs = pipeline ? pipeline->GetStages()[u32(Shader::SwStage::Vertex)] : nullptr) {
-            TraceShaderBinding(*vs, range.begin, size, false, buffer_cache, range.buffer);
-            // BB_TRACE_SHADER: the draw's counts and streams too, once a second.
-            static const char* traced = bb_env("BB_TRACE_SHADER");
-            // BB_TRACE_VERTEX_DATA=1 with BB_TRACE_SHADER: the stream bytes whenever they differ
-            // from the traced shader's previous draw (what it reads when this copy is taken).
-            static const bool trace_data = bb_env("BB_TRACE_VERTEX_DATA") != nullptr;
-            if (traced && trace_data && std::strtoull(traced, nullptr, 16) == vs->pgm_hash &&
-                size <= 256) {
-                static std::array<u8, 256> last{};
-                static u32 data_prints = 0;
-                std::array<u8, 256> now{};
-                std::memcpy(now.data(), reinterpret_cast<const void*>(range.begin), size);
-                if (now != last && data_prints++ < 3000) {
-                    std::string text;
-                    const auto* f = reinterpret_cast<const float*>(now.data());
-                    for (u64 i = 0; i < size / 4 && i < 24; ++i) {
-                        text += fmt::format(" {:g}", f[i]);
-                    }
-                    std::printf("Vertex data: gpu frame %llu %#llx+%#llx:%s\n",
-                                (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed),
-                                (unsigned long long)range.begin, (unsigned long long)size,
-                                text.c_str());
-                    last = now;
-                }
-            }
-            static std::atomic<u32> printed{0};
-            const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
-            if (traced && std::strtoull(traced, nullptr, 16) == vs->pgm_hash &&
-                printed.exchange(second) != second) {
-                std::printf("Draw vs %016llx: %u indices, %u instances, range %#llx+%#llx",
-                            (unsigned long long)vs->pgm_hash, regs.num_indices,
-                            regs.num_instances.NumInstances(), (unsigned long long)range.begin,
-                            (unsigned long long)size);
-                for (const auto& b : guest_buffers) {
-                    std::printf("; stream %#llx size %#llx stride %u",
-                                (unsigned long long)b.base_address,
-                                (unsigned long long)b.GetSize(), b.GetStride());
-                }
-                std::printf("%s\n", ready ? " (prepared)" : "");
-            }
-        }
-        needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
-    }
-
-    // Each stream at its offset in its range's buffer (null for streams without memory).
-    u32 stream_with_memory = 0;
-    for (const auto& buffer : guest_buffers) {
-        if (buffer.base_address != 0 && buffer.GetSize() > 0) {
-            const auto range =
-                ready ? ranges.begin() + ready->range_index[stream_with_memory++]
-                      : std::ranges::find_if(ranges, [&](const Range& r) {
-                            return buffer.base_address >= r.begin && buffer.base_address < r.end;
-                        });
-            ASSERT(range != ranges.end());
-            v.host_buffers.push_back(range->buffer->Handle());
-            v.host_offsets.push_back(range->offset + buffer.base_address - range->begin);
-        } else {
-            v.host_buffers.push_back(VK_NULL_HANDLE);
-            v.host_offsets.push_back(0);
-        }
-        v.host_sizes.push_back(buffer.GetSize());
-        v.host_strides.push_back(buffer.GetStride());
-    }
-    v.num_buffers = static_cast<u32>(guest_buffers.size());
-}
-
-void Rasterizer::BindIndexBuffer(u32 index_offset, DrawBindingContext& ctx) {
-    ResolveIndexBuffer(index_offset, ctx);
-    EmitIndexBuffer(ctx);
-}
-
-void Rasterizer::EmitIndexBuffer(const DrawBindingContext& ctx) {
-    scheduler.Record([handle = ctx.index_bind.handle, offset = ctx.index_bind.offset,
-                      type = ctx.index_bind.type](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindIndexBuffer(handle, offset, type);
-    });
-}
-
-void Rasterizer::ResolveIndexBuffer(u32 index_offset, DrawBindingContext& ctx) {
-    BB_SECTION(ResolveIndexBuffer);
-    const auto& regs = Regs();
-    const bool index16 = regs.index_buffer_type.index_type == Gcn::IndexType::Index16;
-    const u32 index_size = index16 ? sizeof(u16) : sizeof(u32);
-    const VAddr address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
-    const u32 size = regs.num_indices * index_size;
-    ctx.census_guest_index = address;
-    const auto [buffer, offset] = buffer_cache.ObtainBuffer(address, size, false);
-    BbStats::index_bytes[buffer->mem_type == VideoCore::MemoryType::HostCached ? 0 : 1]
-        .fetch_add(size, std::memory_order_relaxed);
-    BbStats::geometry_draws.fetch_add(1, std::memory_order_relaxed);
-    ctx.needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size);
-    if (InPlaceReads::Enabled()) {
-        InPlaceReads::Note(address, size, scheduler.CurrentTick(), 0, 3);
-    }
-    // Tracked as a graphics read after the draw (ResetBindings): an upload into a mirrored index
-    // range must not overtake the draw's fixed-function index fetches.
-    ctx.bound_buffers.emplace_back(buffer, offset, size, false);
-    ctx.index_bind = {buffer->Handle(), offset, index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32};
-}
-
-u64 Rasterizer::PassGeneration() const {
-    return PassMt::GenerationNow(buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
-                                 BbLayer::GpuMemory::Get().SourceVersion());
-}
-
-bool Rasterizer::PassEpochHolds(u64 stored, VAddr address, u64 size) const {
-    if (PassMt::Enabled() && PassMt::PreflightActive() &&
-        PassMt::PreflightHolds(stored, address, size, PassGeneration())) {
-        return true;
-    }
-    return BbMem::ChunkEpoch::StampHolds(stored, address, size);
-}
-
-void Rasterizer::ResetBindings(bool is_compute, DrawBindingContext& ctx) {
-    // BB_PASS_MT: the pass's read slices, stamped for the next pass's preflight (pass_mt.cpp).
-    // Only the game's memory has a ChunkEpoch stamp; ring copies do not (guest == 0 there).
-    if (PassMt::Enabled() && !is_compute && !ctx.bound_buffers.empty()) {
-        const u64 generation = PassMt::GenerationNow(
-            buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
-            BbLayer::GpuMemory::Get().SourceVersion());
-        for (const auto& bound : ctx.bound_buffers) {
-            if (bound.guest != 0 && !bound.is_written) {
-                PassMt::NoteSlice(bound.guest, bound.size, generation);
-            }
-        }
-    }
-    for (auto& image_id : ctx.bound_images) {
-        texture_cache.GetImage(image_id).binding = {};
-    }
-    for (const auto [buffer, offset, size, is_written, guest] : ctx.bound_buffers) {
-        const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
-                                          : vk::PipelineStageFlagBits2::eAllGraphics;
-        const auto write_flag =
-            is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone;
-        if (!buffer) {
-            // bbport BB_LAYER_MEMORY: a paged binding (any buffer of the game's memory). A write
-            // of unknown range there makes every VRAM copy of GPU writes stale; the copy shader
-            // with its destinations known renews those itself (ShadowGpuWrites).
-            runtime.AccessGlobal(dst_stage, vk::AccessFlagBits2::eShaderRead | write_flag);
-            if (is_written && !paged_writes_known) {
-                buffer_cache.DropWriteShadows();
-            }
-            continue;
-        }
-        if (guest != 0) {
-            runtime.AccessGuestBuffer(buffer, offset, size, dst_stage,
-                                      vk::AccessFlagBits2::eShaderRead | write_flag, guest);
-            continue;
-        }
-        runtime.AccessBuffer(buffer, offset, size, dst_stage,
-                             vk::AccessFlagBits2::eShaderRead | write_flag);
-    }
-    ctx.bound_images.clear();
-    ctx.bound_buffers.clear();
-    ctx.needs_barrier = false;
-}
-
-namespace {
-// bbport: BB_TRACE_SHADER=hash[,hash...] (diagnostics) — the buffers those shaders bind: address,
-// size, written or read, where the data is (in place: the game's memory over PCIe on a discrete
-// GPU; VRAM; partly), how often; printed every 5 s.
-void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool written,
-                        const VideoCore::BufferCache& cache, const VideoCore::Buffer* bound) {
-    static const std::vector<u64> hashes = [] {
-        std::vector<u64> out;
-        const char* env = bb_env("BB_TRACE_SHADER");
-        for (const char* at = env; at && *at;) {
-            char* end = nullptr;
-            out.push_back(std::strtoull(at, &end, 16));
-            at = end && *end == ',' ? end + 1 : nullptr;
-        }
-        return out;
-    }();
-    if (hashes.empty() || std::ranges::find(hashes, stage.pgm_hash) == hashes.end()) {
-        return;
-    }
-    const bool in_place = cache.IsInPlace(addr, size);
-    const bool any_in_place = cache.IsAnyInPlace(addr, size);
-    struct Key {
-        u64 hash, addr, size;
-        bool written;
-        const char* bound;
-        auto operator<=>(const Key&) const = default;
-    };
-    struct Entry {
-        u64 count = 0;
-        int place = 0; // 0 VRAM, 1 in place, 2 partly
-    };
-    static std::mutex mutex;
-    static std::map<Key, Entry> entries;
-    static auto report = std::chrono::steady_clock::now();
-    std::scoped_lock lk{mutex};
-    auto& entry = entries[{stage.pgm_hash, addr, size, written, cache.BoundPlace(bound)}];
-    ++entry.count;
-    entry.place = in_place ? 1 : any_in_place ? 2 : 0;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - report < std::chrono::seconds(5)) {
-        return;
-    }
-    report = now;
-    static constexpr const char* Places[] = {"VRAM", "in place", "partly in place"};
-    for (const auto& [key, value] : entries) {
-        std::printf("Shader %016llx binds %#llx+%#llx %s, %s, bound: %s, x%llu (uses_dma %d)\n",
-                    (unsigned long long)key.hash, (unsigned long long)key.addr,
-                    (unsigned long long)key.size, key.written ? "written" : "read",
-                    Places[value.place], key.bound, (unsigned long long)value.count, int(stage.uses_dma));
-    }
-    entries.clear();
-}
-} // namespace
-
-namespace {
-/// BB_LAYER_PAGED_STATS=1 (diagnostics): paged bindings per shader, every 5 s.
-void NotePagedBinding(u64 pgm_hash, const Gcn::Buffer& vsharp, bool written) {
-    static const bool enabled = bb_env("BB_LAYER_PAGED_STATS") != nullptr;
-    if (!enabled) {
-        return;
-    }
-    static std::map<std::pair<u64, u64>, std::pair<u64, u64>> counts;
-    static u32 printed = 0;
-    auto& count = counts[{pgm_hash, (vsharp.base_address << 1) | u64(written)}];
-    ++count.first;
-    count.second = vsharp.GetSize();
-    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
-    if (now - printed < 5) {
-        return;
-    }
-    printed = now;
-    for (const auto& [key, value] : counts) {
-        std::printf("Paged binding: shader %016llx buffer %#llx+%#llx %s: %llu in 5 s\n",
-                    (unsigned long long)key.first, (unsigned long long)(key.second >> 1),
-                    (unsigned long long)value.second, (key.second & 1) ? "written" : "read",
-                    (unsigned long long)value.first);
-    }
-    counts.clear();
-}
-} // namespace
-
-void Rasterizer::BindSpecialBuffer(const Shader::BufferResource& desc, const Shader::Info& stage,
-                                   u32 slot, u64 alignment, DrawBindingContext& ctx) {
-    auto& buffer_infos = ctx.buffer_infos;
-    auto& needs_barrier = ctx.needs_barrier;
-    switch (desc.buffer_type) {
-    case Shader::BufferType::GdsBuffer: {
-        const auto* gds = buffer_cache.GetGdsBuffer();
-        buffer_infos.emplace_back(gds->Handle(), 0, gds->SizeBytes());
-        needs_barrier |= runtime.IsBufferAccessed(gds, 0, gds->SizeBytes());
-        break;
-    }
-    case Shader::BufferType::Flatbuf: {
-        // The flattened user data (ReadConst), copied into the stream buffer.
-        const auto flat = stage.FlatUserData();
-        const u32 size = flat.size() * sizeof(u32);
-        if (FrameCapture::Active()) {
-            FrameCapture::Buffer(stage.pgm_hash, slot, 0, flat.data(), size);
-        }
-        auto& stream = buffer_cache.GetStreamBuffer();
-        const u64 offset = stream.Copy(flat.data(), size, alignment);
-        buffer_infos.emplace_back(stream.Handle(), offset, size);
-        break;
-    }
-    case Shader::BufferType::ClipPlanes: {
-        // Permutations compiled without enabled planes never read the buffer: a null
-        // descriptor satisfies the binding.
-        if (Regs().clipper_control.user_clip_plane_enable == 0) {
-            buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
-            break;
-        }
-        std::array<float, Gcn::NUM_CLIP_PLANES * 4> planes{};
-        for (u32 i = 0; i < Gcn::NUM_CLIP_PLANES; ++i) {
-            const auto& plane = Regs().clip_user_data[i];
-            planes[i * 4 + 0] = std::bit_cast<float>(plane.data_x);
-            planes[i * 4 + 1] = std::bit_cast<float>(plane.data_y);
-            planes[i * 4 + 2] = std::bit_cast<float>(plane.data_z);
-            planes[i * 4 + 3] = std::bit_cast<float>(plane.data_w);
-        }
-        auto& stream = buffer_cache.GetStreamBuffer();
-        const u32 size = static_cast<u32>(sizeof(planes));
-        const u64 offset = stream.Copy(planes.data(), size, alignment);
-        buffer_infos.emplace_back(stream.Handle(), offset, size);
-        break;
-    }
-    case Shader::BufferType::BdaPagetable: {
-        const auto* table = buffer_cache.GetBdaPageTableBuffer();
-        buffer_infos.emplace_back(table->Handle(), 0, table->SizeBytes());
-        break;
-    }
-    case Shader::BufferType::FaultBuffer: {
-        const auto* faults = buffer_cache.GetFaultBuffer();
-        buffer_infos.emplace_back(faults->Handle(), 0, faults->SizeBytes());
-        break;
-    }
-    case Shader::BufferType::SharedMemory: {
-        // LDS as a storage buffer: zeroed, one block per workgroup.
-        auto& stream = buffer_cache.GetStreamBuffer();
-        const auto& cs = CsRegs();
-        const auto size = cs.SharedMemSize() * cs.NumWorkgroups();
-        const auto [data, offset] = stream.Map(size, alignment);
-        std::memset(data, 0, size);
-        stream.Commit();
-        buffer_infos.emplace_back(stream.Handle(), offset, size);
-        break;
-    }
-    default:
-        UNREACHABLE_MSG("Unexpected buffer type {}", u32(desc.buffer_type));
-    }
-}
-
-void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::Buffer& vsharp,
-                                 const Shader::Info& stage, u32 slot, Shader::PushData& push_data,
-                                 u64 alignment, DrawBindingContext& ctx) {
-    auto& buffer_infos = ctx.buffer_infos;
-    auto& bound_buffers = ctx.bound_buffers;
-    auto& needs_barrier = ctx.needs_barrier;
-    const VAddr address = vsharp.base_address;
-    if (BbGnmObjects::Enabled()) {
-        BbGnmObjects::CountVsharp(address, u32(vsharp.GetDataFmt()), vsharp.GetStride(),
-                                  vsharp.num_records);
-    }
-    if (vsharp.GetSize() == 864 && gbuffer_draw && memory->IsValidGpuMapping(address, 0)) {
-        camera_motion->OnConstants(reinterpret_cast<const float*>(address)); // the main camera
-    }
-    // BB_INF_CAM_LOG: inFAMOUS's 240-byte camera buffer when it is not in the constant ring. The
-    // size is checked first: with the switch off this costs the other bindings a compare.
-    // gbuffer_draw keeps the scene's camera: the same matrix is bound for other views too, with
-    // their own position in words 48-50. The bytes are copied the way the constant ring copies
-    // them, not read through a raw pointer (a page may still be with the GPU).
-    if (vsharp.GetSize() == 240 && gbuffer_draw && InfCamLog::Enabled() &&
-        memory->IsValidGpuMapping(address, 0)) {
-        alignas(4) u8 bytes[240];
-        memory->CopySparseMemory(address, bytes, sizeof(bytes));
-        InfCamLog::OnConstant(bytes, sizeof(bytes));
-    }
-    if (FrameCapture::Active()) {
-        const bool mapped = address != 0 && memory->IsValidGpuMapping(address, 0);
-        // Object motion research: the vertex shader buffers of G-buffer draws.
-        if (gbuffer_draw && stage.sw_stage == Shader::SwStage::Vertex && mapped) {
-            const auto* f = reinterpret_cast<const float*>(address);
-            char note[192];
-            std::snprintf(note, sizeof(note),
-                          "\n  gb vs %08x slot %u at %#llx size %u stride %u: %g %g %g %g",
-                          u32(stage.pgm_hash), slot, (unsigned long long)address,
-                          u32(vsharp.GetSize()), u32(vsharp.GetStride()), f[0], f[1], f[2], f[3]);
-            FrameCapture::Note(note);
-        }
-        if (mapped && vsharp.GetSize() != 0) {
-            FrameCapture::Buffer(stage.pgm_hash, slot, address,
-                                 reinterpret_cast<const void*>(address),
-                                 memory->ClampRangeSize(address, vsharp.GetSize()));
-        }
-    }
-    if (address == 0 || vsharp.GetSize() == 0) {
-        buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
-        return;
-    }
-    if (!ShaderReplace::Replaced(stage.pgm_hash) &&
-        Shader::IsPagedBuffer(VideoCore::BufferCache::LayerPagedActive(), vsharp,
-                              desc.is_formatted, stage.pgm_hash)) {
-        // BB_LAYER_MEMORY: nearly all memory as one buffer. The shader reaches it through the
-        // page table and the descriptor holds its record; it may touch any buffer of the game's
-        // memory: a barrier before it when it writes (after any access) or when a write waits
-        // (any range), and after it if it writes.
-        const auto [record, record_offset] =
-            buffer_cache.LayerPagedRecord(address, vsharp.GetSize(), desc.is_written);
-        NotePagedBinding(stage.pgm_hash, vsharp, desc.is_written);
-        // A texel buffer bound in place reads an image there from VRAM
-        // (SynchronizeMemoryFromImage); paged (across imports of the game's memory) it reads the
-        // game's memory: counted, to see whether that happens.
-        if (desc.is_formatted && !desc.is_written && vsharp.GetSize() < (u64{64} << 20) &&
-            texture_cache.FindImageFromRange(address, vsharp.GetSize())) {
-            static std::atomic<u32> told{0};
-            if (told.fetch_add(1, std::memory_order_relaxed) < 20) {
-                std::printf("Paged texel buffer over an image: shader %#llx %#llx+%u\n",
-                            (unsigned long long)stage.pgm_hash, (unsigned long long)address,
-                            u32(vsharp.GetSize()));
-            }
-        }
-        if (!desc.is_written && InPlaceReads::Enabled()) {
-            InPlaceReads::Note(address, vsharp.GetSize(), scheduler.CurrentTick(), stage.pgm_hash, 1);
-        }
-        push_data.AddOffset(slot, 0);
-        buffer_infos.emplace_back(record->Handle(), record_offset, 32);
-        bound_buffers.emplace_back(nullptr, 0, 0, desc.is_written);
-        if (desc.is_written) {
-            texture_cache.InvalidateMemoryFromGPU(
-                address, memory->ClampRangeSize(address, vsharp.GetSize()));
-        }
-        // A read after reads needs no barrier: every one here ended the render pass and drained
-        // the GPU (G-buffer passes cut ~45 times a frame, the GPU idle at lower power; Old
-        // Yharnam 2026-10-28). Experiment bit 64: always, as before.
-        needs_barrier |= desc.is_written ||
-                         runtime.PagedReadNeedsBarrier(address, vsharp.GetSize()) ||
-                         BbToggle::Experiment(64);
-        return;
-    }
-    const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
-    if (size != vsharp.GetSize()) {
-        LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}", vsharp.GetSize(), size,
-                  stage.pgm_hash);
-    }
-    // BB_BIG_BINDINGS=bytes (diagnostics): bindings at least that large, by shader and slot,
-    // every 10 s (inFAMOUS binds hundreds of MiB a draw).
-    static const u64 big_bindings = [] {
-        const char* env = bb_env("BB_BIG_BINDINGS");
-        return env ? std::strtoull(env, nullptr, 0) : 0ull;
-    }();
-    if (big_bindings && size >= big_bindings) {
-        struct Key {
-            u64 pgm, size;
-            u32 slot, stride, flags;
-            auto operator<=>(const Key&) const = default;
-        };
-        static std::map<Key, u64> seen;
-        static u32 printed = BbStats::coarse_second.load(std::memory_order_relaxed);
-        ++seen[{stage.pgm_hash, size, slot, u32(vsharp.GetStride()),
-                u32(desc.is_written) | u32(desc.is_formatted) << 1}];
-        if (const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
-            now - printed >= 10) {
-            printed = now;
-            std::vector<std::pair<u64, Key>> top;
-            for (const auto& [k, n] : seen) {
-                top.emplace_back(n, k);
-            }
-            std::ranges::sort(top, std::greater{}, &std::pair<u64, Key>::first);
-            std::printf("Big bindings (10 s, >= %llu bytes): %zu kinds\n",
-                        (unsigned long long)big_bindings, top.size());
-            for (size_t i = 0; i < std::min<size_t>(12, top.size()); ++i) {
-                const auto& k = top[i].second;
-                std::printf("  shader %016llx slot %u: %llu MiB stride %u %s%s, %llu binds\n",
-                            (unsigned long long)k.pgm, k.slot, (unsigned long long)(k.size >> 20),
-                            k.stride, k.flags & 1 ? "written" : "read",
-                            k.flags & 2 ? " formatted" : "",
-                            (unsigned long long)top[i].first);
-            }
-            seen.clear();
-        }
-    }
-    // BB_TILE_BACK_LOG: which shader the next "Tile back" line is for.
-    static const bool tile_back_log = bb_env("BB_TILE_BACK_LOG") != nullptr;
-    if (tile_back_log && desc.is_formatted && !desc.is_written && size >= (1u << 20)) {
-        static std::atomic<u32> told{0};
-        if (told.fetch_add(1) < 3000) {
-            std::printf("Texel read: shader %#llx stage %u %#llx+%llu fmt %u/%u stride %u\n",
-                        (unsigned long long)stage.pgm_hash, u32(stage.hw_stage), (unsigned long long)address,
-                        (unsigned long long)size, u32(vsharp.GetDataFmt()), u32(vsharp.GetNumberFmt()),
-                        vsharp.GetStride());
-        }
-    }
-    const auto [buffer, offset] =
-        buffer_cache.ObtainBuffer(address, size, desc.is_written, desc.is_formatted);
-    if (!desc.is_written && InPlaceReads::Enabled()) {
-        InPlaceReads::Note(address, size, scheduler.CurrentTick(), stage.pgm_hash, 0);
-    }
-    TraceShaderBinding(stage, address, size, desc.is_written, buffer_cache, buffer);
-    // Bound at the storage alignment below; the shader adds the rest (PushData::buf_offsets).
-    const u64 offset_aligned = Common::AlignDown(offset, alignment);
-    const u64 adjust = offset - offset_aligned;
-    if (adjust % 4 != 0) {
-        LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
-                    stage.pgm_hash);
-    }
-    push_data.AddOffset(slot, adjust);
-    // BB_LAYER_MEMORY: a huge binding may end at the end of its guest chunk's buffer.
-    buffer_infos.emplace_back(buffer->Handle(), offset_aligned,
-                              std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
-    bound_buffers.emplace_back(buffer, offset, size, desc.is_written, address);
-    if (desc.is_written) {
-        // Raw storage-buffer writes can also make an aliased cached image stale.
-        texture_cache.InvalidateMemoryFromGPU(address, size);
-    }
-    // BB_BARRIER_WHY=hash (diagnostics): the bindings that make that shader's draws wait.
-    static const u64 barrier_why = [] {
-        const char* env = bb_env("BB_BARRIER_WHY");
-        return env ? std::strtoull(env, nullptr, 16) : 0ull;
-    }();
-    // =1: every shader, counted (the top 12 every 10 s).
-    if (barrier_why == 1 && !needs_barrier) {
-        const bool w = runtime.IsBufferAccessed(buffer, offset, size, false);
-        const bool r = !w && desc.is_written && runtime.IsBufferAccessed(buffer, offset, size, true);
-        if (w || r) {
-            static std::map<std::tuple<u64, bool, bool>, u64> counts;
-            static u32 printed = BbStats::coarse_second.load(std::memory_order_relaxed);
-            ++counts[{stage.pgm_hash, desc.is_written, w}];
-            if (const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
-                now - printed >= 10) {
-                printed = now;
-                std::vector<std::pair<u64, std::tuple<u64, bool, bool>>> top;
-                for (const auto& [k, n] : counts) {
-                    top.emplace_back(n, k);
-                }
-                std::ranges::sort(top, std::greater{}, &decltype(top)::value_type::first);
-                std::printf("Barrier why (10 s, buffer bindings):");
-                for (size_t i = 0; i < std::min<size_t>(12, top.size()); ++i) {
-                    const auto& [hash, written, after_write] = top[i].second;
-                    std::printf(" [%016llx %s after %s: %llu]", (unsigned long long)hash,
-                                written ? "write" : "read", after_write ? "write" : "read",
-                                (unsigned long long)top[i].first);
-                }
-                std::printf("\n");
-                counts.clear();
-            }
-        }
-    }
-    if (barrier_why > 1 && stage.pgm_hash == barrier_why && !needs_barrier) {
-        static u32 told = 0;
-        const bool w = runtime.IsBufferAccessed(buffer, offset, size, false);
-        const bool r = desc.is_written && runtime.IsBufferAccessed(buffer, offset, size, true);
-        if ((w || r) && told++ < 40) {
-            std::printf("Barrier why %016llx: slot %u %#llx+%llu %s: after a %s (buffer %p+%llu)\n",
-                        (unsigned long long)stage.pgm_hash, slot, (unsigned long long)address,
-                        (unsigned long long)size, desc.is_written ? "written" : "read",
-                        w ? "write" : "read", (const void*)buffer, (unsigned long long)offset);
-        }
-    }
-    // Experiment bit 262144 (measurement only, unsafe): a compute stage's write over an earlier
-    // write does not wait (what the barriers between inFAMOUS's small dispatches cost).
-    if (desc.is_written && stage.sw_stage == Shader::SwStage::Compute &&
-        BbToggle::Experiment(262144)) {
-        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, true) &&
-                         !runtime.IsBufferAccessed(buffer, offset, size, false);
-    } else {
-        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
-    }
-}
-
-void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
-                             Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data, u32& write_index,
-                             DrawBindingContext& ctx) {
-    auto& buffer_infos = ctx.buffer_infos;
-    auto& needs_barrier = ctx.needs_barrier;
-    auto& set_writes = ctx.set_writes;
-    BB_SECTION(BindBuffers);
-    const u64 alignment = instance.StorageMinAlignment();
-    for (u32 index = 0; index < stage.buffers.size(); ++index) {
-        const auto& desc = stage.buffers[index];
-        const u32 slot = Shader::Backend::TakeSlot(binding.buffer); // its push data offset
-        if (index == 0 && copy_control.buffer && stage.sw_stage == Shader::SwStage::Compute) {
-            // The copy shader's control list without the copies that change nothing.
-            push_data.AddOffset(slot, 0);
-            buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
-                                      copy_control.size);
-        } else if (const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, index) : nullptr) {
-            // Copied into the constant ring by the GPU command thread (read-only), or
-            // BB_GNM_DIRECT_CONSTS: the guest range itself, resolved by stage A.
-            const u64 offset = ring->direct != nullptr ? ring->direct_offset : ring->offset;
-            const u64 offset_aligned = ring->direct != nullptr
-                                           ? Common::AlignDown(ring->direct_offset, alignment)
-                                           : ring->offset;
-            const u64 adjust = ring->direct != nullptr ? ring->direct_offset - offset_aligned : 0;
-            if (!desc.IsSpecial()) {
-                if (ring->size == 864 && gbuffer_draw &&
-                    memory->IsValidGpuMapping(ring->address, 0)) {
-                    camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
-                }
-                // BB_INF_CAM_LOG: the ring's copy is what the GPU reads (the game may overwrite
-                // the guest bytes before this thread reaches the draw); the worker's ring for a
-                // binding a resolve worker copied; a direct binding reads the guest bytes.
-                // gbuffer_draw keeps the scene's camera: other views bind the same matrix with
-                // another position in words 48-50.
-                if (ring->size == 240 && gbuffer_draw && InfCamLog::Enabled()) {
-                    const u8* data =
-                        ring->direct != nullptr
-                            ? reinterpret_cast<const u8*>(ring->address)
-                            : (ring->ring == 0 ? constant_ring->Data(ring->offset)
-                                               : worker_rings[ring->ring - 1]->Data(ring->offset));
-                    InfCamLog::OnConstant(data, ring->size);
-                }
-                push_data.AddOffset(slot, adjust);
-            }
-            if (ring->direct != nullptr) {
-                const VideoCore::Buffer* buffer = ring->direct;
-                buffer_infos.emplace_back(
-                    buffer->Handle(), offset_aligned,
-                    std::min<u64>(ring->size + adjust, buffer->SizeBytes() - offset_aligned));
-                ctx.bound_buffers.emplace_back(buffer, offset, ring->size, false, ring->address);
-                ctx.needs_barrier |=
-                    runtime.IsBufferAccessed(buffer, offset, ring->size, false) ||
-                    runtime.PagedReadNeedsBarrier(ring->address, ring->size);
-                if (InPlaceReads::Enabled()) {
-                    InPlaceReads::Note(ring->address, ring->size, scheduler.CurrentTick(),
-                                       stage.pgm_hash, 0);
-                }
-                set_writes[write_index++] = vk::WriteDescriptorSet{
-                    .dstBinding = binding.unified++,
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eStorageBuffer,
-                    .pBufferInfo = &buffer_infos.back(),
-                };
-                continue;
-            }
-            if (ring->shadow != 0) {
-                if ((ring->shadow & BbGnmConsts::ShadowIdBit) != 0) {
-                    // BB_GNM_DIRECT_CONSTS=shadow: check the dry-run classification with the copy.
-                    BbGnmConsts::OnShadowBind(*memory, ring->shadow, scheduler.CurrentTick(),
-                                              [this](std::function<void()> check) {
-                                                  SignalAfterGpu(std::move(check));
-                                              });
-                } else {
-                    // BB_SUBM_CONSTS=shadow: this copy's sample is checked now and at the EOP.
-                    SubmConsts::OnBind(*memory, ring->shadow, scheduler.CurrentTick(),
-                                       [this](std::function<void()> check) {
-                                           SignalAfterGpu(std::move(check));
-                                       });
-                }
-            }
-            buffer_infos.emplace_back(RingHandle(ring->ring), offset, ring->size);
-        } else if (desc.IsSpecial()) {
-            BindSpecialBuffer(desc, stage, slot, alignment, ctx);
-        } else {
-            const auto vsharp = prepared ? prepared->buffer_sharps[index] : desc.GetSharp(stage);
-            // BB_SUBM_CONSTS=1: stage A checked this small constant and noted its read.
-            const bool direct = num_ring_stages && IsInPlaceDirect(stage, index);
-            buffer_cache.in_place_direct = direct;
-            BindGuestBuffer(desc, vsharp, stage, slot, push_data, alignment, ctx);
-            buffer_cache.in_place_direct = false;
-        }
-        set_writes[write_index++] = vk::WriteDescriptorSet{
-            .dstBinding = binding.unified++,
-            .dstArrayElement = 0,
-            .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eStorageBuffer,
-            .pBufferInfo = &buffer_infos.back(),
-        };
-    }
-}
-
 } // namespace Vulkan
