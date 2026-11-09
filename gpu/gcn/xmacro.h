@@ -15,5 +15,7 @@
 #define BB_X_DECL(type, name, init) type name init;
 /// A bitfield member (an empty name is unnamed padding).
 #define BB_X_FIELD(type, name, bits) type name : bits;
+/// A data member without an initializer.
+#define BB_X_PLAIN(type, name) type name;
 /// A union member.
 #define BB_X_ALIAS(type, name) type name;

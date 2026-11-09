@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Compute pipelines: the driver's create call, a host replacement's module and the stats
+// capture, all under the driver cache's shared lock.
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <shared_mutex>
+
+#include "common/assert.h"
+#include "games/game_profile.h"
+#include "render/driver_pcache.h"
+#include "render/pipeline.h"
+#include "render/pipeline_common.h"
+#include "render/shader_replace.h"
+#include "render/shader_stats.h"
+#include "render/shader_v2.h"
+#include "shader/abi_v2/bindings.h"
+#include "shader/info.h"
+#include "vulkan/instance.h"
+
+namespace Vulkan {
+
+ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
+                                 DescriptorHeap& desc_heap, Shader::Profile const& profile,
+                                 vk::PipelineCache cache, ComputePipelineKey key,
+                                 Shader::Info const& program_info,
+                                 vk::ShaderModule shader_module,
+                                 SerializationSupport& serialization, bool from_cache,
+                                 const Deferral* deferred_compile,
+                                 std::vector<ShaderV2::DescriptorBinding> const* descriptors_v2)
+    : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{key} {
+    stages[u32(Shader::SwStage::Compute)] = &program_info;
+    // Before the layouts: a v2 module's bindings are its Plan slots, so the old backend's
+    // per-resource bindings must not be declared (and its constants/LDS buffer must not be
+    // bound) for this pipeline.
+    if (descriptors_v2 != nullptr) {
+        constexpr u32 stage = u32(Shader::SwStage::Compute);
+        // Compute modules do not report their flat use: the record stays bound for them.
+        v2_stages |= (1u << stage) | Shader::AbiV2::FlatStageBit(stage);
+        v2_descriptors[stage] = *descriptors_v2;
+    }
+    const auto debug_name = GetDebugString();
+    CreateLayouts(vk::ShaderStageFlagBits::eCompute, "Compute", debug_name);
+    // A host replacement (games/<game>.cpp) runs on the layout the captured program just made:
+    // its bindings are the captured program's buffers in order and it reads the same PushData.
+    if (const auto* replacement = ShaderReplace::Find(program_info.pgm_hash)) {
+        // The translator appends its own buffers (the page table, the fault buffer) after the
+        // program's: the replacement uses the first ones and may leave the rest unread.
+        const size_t wanted = replacement->expected_buffers;
+        bool contract = program_info.buffers.size() >= wanted;
+        for (size_t i = 0; contract && i < wanted; ++i) {
+            contract = !program_info.buffers[i].IsSpecial();
+        }
+        if (!contract) {
+            std::printf("Replacement shader %s: cs_%016llx has %zu buffers, %zu images, %zu "
+                        "samplers: not the captured contract, kept the game's program\n",
+                        replacement->name,
+                        static_cast<unsigned long long>(program_info.pgm_hash),
+                        program_info.buffers.size(), program_info.images.size(),
+                        program_info.samplers.size());
+        } else {
+            const bool verify = ShaderReplace::VerifyVariant(*replacement) &&
+                                ShaderReplace::GuardAddress(instance) != 0;
+            replacement_module =
+                ShaderReplace::CreateModule(instance.GetDevice(), *replacement, verify);
+            if (replacement_module) {
+                shader_module = *replacement_module;
+                ShaderReplace::NoteReplaced(program_info.pgm_hash);
+                if (verify) {
+                    ShaderReplace::NoteVerifyPipeline(program_info.pgm_hash);
+                }
+                static std::atomic<u64> told{0};
+                if (told.exchange(program_info.pgm_hash, std::memory_order_relaxed) !=
+                    program_info.pgm_hash) {
+                    LOG_INFO(Render_Vulkan, "Replacement shader {} for cs_{:016x}{}",
+                             replacement->name, program_info.pgm_hash,
+                             verify ? " (verify)" : "");
+                }
+            }
+        }
+    }
+    const u64 program_hash = program_info.pgm_hash;
+    const u64 permutation = compute_key.value;
+    const auto build = [this, shader_module, cache, from_cache, debug_name, program_hash,
+                        permutation] {
+        const vk::ComputePipelineCreateInfo pipeline_ci{
+            .flags = BbShaderStats::PipelineFlags(),
+            .stage =
+                {
+                    .pNext = this->instance.IsSubgroupSize64Supported(
+                                 vk::ShaderStageFlagBits::eCompute)
+                                 ? &Pipelines::Wave64
+                                 : nullptr,
+                    .stage = vk::ShaderStageFlagBits::eCompute,
+                    .module = shader_module,
+                    .pName = "main",
+                },
+            .layout = *pipeline_layout,
+        };
+        const vk::Device device = this->instance.GetDevice();
+        std::shared_lock cache_lock{DriverPcache::CacheMutex()};
+        pipeline = Pipelines::Check(device.createComputePipelineUnique(cache, pipeline_ci),
+                                    from_cache, "compute");
+        SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_name);
+        const BbShaderStats::Stage stage{program_hash, permutation, permutation,
+                                         u32(Shader::HwStage::Compute),
+                                         u32(Shader::SwStage::Compute)};
+        BbShaderStats::Capture(device, *pipeline, std::span{&stage, 1});
+    };
+    if (from_cache) {
+        build();
+    } else {
+        BuildOrDefer(deferred_compile, build);
+    }
+}
+
+ComputePipeline::~ComputePipeline() {}
+
+} // namespace Vulkan
