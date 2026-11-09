@@ -27,47 +27,47 @@ public:
     static constexpr u64 MaxGranules = 64;
 
     /// The images over [address, address + size) changed (registered, unregistered, their views).
-    void Bump(VAddr address, u64 size) {
+    void Bump(VAddr bine_address, u64 bine_size) {
         wide.fetch_add(1, std::memory_order_relaxed);
-        const u64 first = address >> GranuleShift, last = (address + std::max<u64>(size, 1) - 1) >> GranuleShift;
-        const u64 count = std::min<u64>(last - first + 1, Counters);
-        for (u64 g = first; g < first + count; ++g) {
-            counters[Slot(g)].fetch_add(1, std::memory_order_relaxed);
+        const u64 bine_first = bine_address >> GranuleShift, bine_last = (bine_address + std::max<u64>(bine_size, 1) - 1) >> GranuleShift;
+        const u64 bine_count = std::min<u64>(bine_last - bine_first + 1, Counters);
+        for (u64 bine_g = bine_first; bine_g < bine_first + bine_count; ++bine_g) {
+            counters[Slot(bine_g)].fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     /// The generation of [address, address + size): equal while no image over it changed.
-    [[nodiscard]] u64 Of(VAddr address, u64 size) const {
+    [[nodiscard]] u64 Of(VAddr bine_address, u64 bine_size) const {
         if (!Enabled()) {
             return wide.load(std::memory_order_relaxed);
         }
-        const u64 first = address >> GranuleShift, last = (address + std::max<u64>(size, 1) - 1) >> GranuleShift;
-        if (last - first >= MaxGranules) {
+        const u64 bine_first = bine_address >> GranuleShift, bine_last = (bine_address + std::max<u64>(bine_size, 1) - 1) >> GranuleShift;
+        if (bine_last - bine_first >= MaxGranules) {
             return wide.load(std::memory_order_relaxed) | (u64{1} << 63);
         }
-        u64 sum = 0;
-        for (u64 g = first; g <= last; ++g) {
-            sum += counters[Slot(g)].load(std::memory_order_relaxed);
+        u64 bine_sum = 0;
+        for (u64 bine_g = bine_first; bine_g <= bine_last; ++bine_g) {
+            bine_sum += counters[Slot(bine_g)].load(std::memory_order_relaxed);
         }
-        return sum;
+        return bine_sum;
     }
 
     /// Whether a memoized generation of [address, address + size) is still current. Every memo
     /// that stores Of() must compare in this domain, never with the registry-wide counter: the
     /// two only coincide by accident.
-    [[nodiscard]] bool Holds(u64 generation, VAddr address, u64 size) const {
-        return generation == Of(address, size);
+    [[nodiscard]] bool Holds(u64 bine_generation, VAddr bine_address, u64 bine_size) const {
+        return bine_generation == Of(bine_address, bine_size);
     }
 
     [[nodiscard]] static bool Enabled() {
-        static const bool on = !bb_env_off("BB_RANGE_GENERATIONS");
-        return on;
+        static const bool bine_on = !bb_env_off("BB_RANGE_GENERATIONS");
+        return bine_on;
     }
 
 private:
     static constexpr u64 Counters = u64{1} << 14;
-    static u64 Slot(u64 granule) {
-        return (granule * 0x9E3779B97F4A7C15ull) >> (64 - 14);
+    static u64 Slot(u64 bine_granule) {
+        return (bine_granule * 0x9E3779B97F4A7C15ull) >> (64 - 14);
     }
 
     std::array<std::atomic<u32>, Counters> counters{};

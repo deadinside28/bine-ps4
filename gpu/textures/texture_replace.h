@@ -63,27 +63,27 @@ bool DumpEnabled();
 /// Changes when a mod texture file is added, removed or edited (the hot reload poll).
 u64 Generation();
 /// Hashes the guest's level 0 and adds the format and size; `guest` is the image's memory.
-Key MakeKey(const ImageInfo& info, const u8* guest);
+Key MakeKey(const ImageInfo& bine_info, const u8* bine_guest);
 /// The replacement for `key` from the mod roots (the last root wins), reloaded when changed.
-std::shared_ptr<const ReplacedTexture> Lookup(const Key& key);
+std::shared_ptr<const ReplacedTexture> Lookup(const Key& bine_key);
 /// Stats the mod textures every 0.5 s; changed files reload on their next bind. `now`: seconds.
-void Poll(double now);
+void Poll(double bine_now);
 /// The user folder (BB_GPU_USER_DIR, BB_USER_DIR, else "user").
 std::filesystem::path UserDir();
 /// Marks a key as dumped (false when it already was): one file per key, no repeats.
-bool ShouldDump(const std::string& stem);
+bool ShouldDump(const std::string& bine_stem);
 /// The texture roots of the mods (a stub until the manifest selects mods): every
 /// <mods>/<mod>/textures and <mods>/textures, later in load order winning; BB_TEX_REPLACE_DIR
 /// (one root, holding the files themselves) wins over both.
 std::vector<std::filesystem::path> TextureRoots();
 /// Logs a key once as rejected, with the reason.
-void NoteRejected(const Key& key, const char* why);
+void NoteRejected(const Key& bine_key, const char* bine_why);
 /// Loads a .dds or .png replacement (unit tests and Lookup).
-std::shared_ptr<const ReplacedTexture> LoadTextureFile(const std::filesystem::path& path);
+std::shared_ptr<const ReplacedTexture> LoadTextureFile(const std::filesystem::path& bine_path);
 /// The DDS the GPU copy of `image` is written as; marks the key dumped. Called after the guest
 /// upload, before a replacement of the image is installed.
-void ScheduleDump(Image& image, const Key& key, Vulkan::Runtime& runtime,
-                  Vulkan::Scheduler& scheduler);
+void ScheduleDump(Image& bine_image, const Key& bine_key, Vulkan::Runtime& bine_runtime,
+                  Vulkan::Scheduler& bine_scheduler);
 
 } // namespace TextureReplace
 } // namespace VideoCore

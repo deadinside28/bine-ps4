@@ -59,30 +59,31 @@ class TextureCache {
 public:
     enum class BindingType : u32 {
         Texture,
-        Storage,
         RenderTarget,
-        DepthTarget,
+        Storage,
         VideoOut,
+        DepthTarget,
     };
 
     /// What a binding asks for: the image and the view of it.
     struct ImageDesc {
         ImageInfo info;
-        ImageViewInfo view_info;
         BindingType type{BindingType::Texture};
+        ImageViewInfo view_info;
 
         ImageDesc() = default;
-        ImageDesc(const Gcn::Image& image, const Shader::ImageResource& desc)
-            : info{image, desc}, view_info{image, desc},
-              type{desc.is_written ? BindingType::Storage : BindingType::Texture} {}
-        ImageDesc(const Gcn::ColorBuffer& buffer, Gcn::CbDbExtent hint)
-            : info{buffer, hint}, view_info{buffer}, type{BindingType::RenderTarget} {}
-        ImageDesc(const Gcn::DepthBuffer& buffer, Gcn::DepthView view, Gcn::DepthControl control,
-                  VAddr htile_address, Gcn::CbDbExtent hint, bool write_buffer = false)
-            : info{buffer, view.NumSlices(), htile_address, hint, write_buffer},
-              view_info{buffer, view, control}, type{BindingType::DepthTarget} {}
-        ImageDesc(const BbVideoOut::BufferAttributeGroup& group, VAddr cpu_address)
-            : info{group, cpu_address}, type{BindingType::VideoOut} {}
+        ImageDesc(const Gcn::Image& bine_image, const Shader::ImageResource& bine_desc)
+            : info{bine_image, bine_desc},
+              type{bine_desc.is_written ? BindingType::Storage : BindingType::Texture},
+              view_info{bine_image, bine_desc} {}
+        ImageDesc(const Gcn::ColorBuffer& bine_buffer, Gcn::CbDbExtent bine_hint)
+            : info{bine_buffer, bine_hint}, type{BindingType::RenderTarget}, view_info{bine_buffer} {}
+        ImageDesc(const Gcn::DepthBuffer& bine_buffer, Gcn::DepthView bine_view, Gcn::DepthControl bine_control,
+                  VAddr bine_htileAddress, Gcn::CbDbExtent bine_hint, bool bine_writeBuffer = false)
+            : info{bine_buffer, bine_view.NumSlices(), bine_htileAddress, bine_hint, bine_writeBuffer},
+              type{BindingType::DepthTarget}, view_info{bine_buffer, bine_view, bine_control} {}
+        ImageDesc(const BbVideoOut::BufferAttributeGroup& bine_group, VAddr bine_cpuAddress)
+            : info{bine_group, bine_cpuAddress}, type{BindingType::VideoOut} {}
     };
 
     /// A FindTexture result remembered by the caller, for the same image and view.
@@ -98,9 +99,9 @@ public:
         HTile,
     };
 
-    TextureCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                 Vulkan::Runtime& runtime, BbCp::CommandProcessor* command_processor,
-                 BufferCache& buffer_cache, BbMem::PageWatch& page_watch);
+    TextureCache(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
+                 Vulkan::Runtime& bine_runtime, BbCp::CommandProcessor* bine_commandProcessor,
+                 BufferCache& bine_bufferCache, BbMem::PageWatch& bine_pageWatch);
     ~TextureCache();
 
     // Lookup.
@@ -108,40 +109,40 @@ public:
     /// The image the description asks for (found, resolved from overlaps, or created); a view
     /// into a larger image puts its level and layer into `desc.view_info`. `exact_fmt`: only an
     /// image of the very format.
-    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
+    [[nodiscard]] ImageId FindImage(ImageDesc& bine_desc, bool bine_exactFmt = false);
     /// The image starting at `address` (`ensure_valid`: written by the GPU and clean).
-    [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
+    [[nodiscard]] ImageId FindImageFromRange(VAddr bine_address, size_t bine_size, bool bine_ensureValid = true);
     /// The single-level array (or cube) image one of whose layers is exactly
     /// [address, address + size), and that layer.
-    [[nodiscard]] ImageId FindImageLayer(VAddr address, size_t size, u32& layer);
+    [[nodiscard]] ImageId FindImageLayer(VAddr bine_address, size_t bine_size, u32& bine_layer);
     /// The view a texture or storage binding uses; `refresh` false: an image found out of date is
     /// used as is (the caller checked it).
-    [[nodiscard]] ImageView& FindTexture(ImageId image_id, const ImageDesc& desc,
-                                         ViewMemo* memo = nullptr, bool refresh = true);
-    [[nodiscard]] ImageView& FindRenderTarget(ImageId image_id, const ImageDesc& desc);
-    [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
+    [[nodiscard]] ImageView& FindTexture(ImageId bine_imageId, const ImageDesc& bine_desc,
+                                         ViewMemo* bine_memo = nullptr, bool bine_refresh = true);
+    [[nodiscard]] ImageView& FindRenderTarget(ImageId bine_imageId, const ImageDesc& bine_desc);
+    [[nodiscard]] ImageView& FindDepthTarget(ImageId bine_imageId, const ImageDesc& bine_desc);
     /// The sampler of an S#.
-    [[nodiscard]] vk::Sampler GetSampler(const Gcn::Sampler& sampler,
-                                         Gcn::BorderColorBuffer border_color_base, bool is_depth,
-                                         float extra_lod_bias = 0.0f);
+    [[nodiscard]] vk::Sampler GetSampler(const Gcn::Sampler& bine_sampler,
+                                         Gcn::BorderColorBuffer bine_borderColorBase, bool bine_isDepth,
+                                         float bine_extraLodBias = 0.0f);
 
-    Image* TryGetImage(ImageId id, u64 uid) {
-        if (!slot_images.is_allocated(id)) {
+    Image* TryGetImage(ImageId bine_id, u64 bine_uid) {
+        if (!slot_images.is_allocated(bine_id)) {
             return nullptr;
         }
-        Image& image = slot_images[id];
-        return !uid || image.image_uid == uid ? &image : nullptr;
+        Image& bine_image = slot_images[bine_id];
+        return !bine_uid || bine_image.image_uid == bine_uid ? &bine_image : nullptr;
     }
-    [[nodiscard]] Image& GetImage(ImageId id) {
-        Image& image = slot_images[id];
-        TouchImage(image);
-        return image;
+    [[nodiscard]] Image& GetImage(ImageId bine_id) {
+        Image& bine_image = slot_images[bine_id];
+        TouchImage(bine_image);
+        return bine_image;
     }
-    [[nodiscard]] ImageView& GetImageView(ImageViewId id) {
-        return slot_image_views[id];
+    [[nodiscard]] ImageView& GetImageView(ImageViewId bine_id) {
+        return slot_image_views[bine_id];
     }
     /// The depth image a stencil image belongs to, while it still lives.
-    ImageId GetAssociatedDepth(Image& image);
+    ImageId GetAssociatedDepth(Image& bine_image);
 
     /// Changes whenever an image is registered or unregistered.
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
@@ -149,92 +150,92 @@ public:
     }
     /// Changes whenever an image over [address, address + size) is (un)registered or its views
     /// change (RangeGenerations): the validity of a memoized lookup of a T# there.
-    [[nodiscard]] u64 RangeGeneration(VAddr address, u64 size) const noexcept {
-        return range_generations.Of(address, size);
+    [[nodiscard]] u64 RangeGeneration(VAddr bine_address, u64 bine_size) const noexcept {
+        return range_generations.Of(bine_address, bine_size);
     }
     /// Whether a memoized found_generation (a RangeGeneration, never the registry-wide counter)
     /// still holds for the image's memory.
-    [[nodiscard]] bool HoldsRangeGeneration(u64 generation, VAddr address,
-                                            u64 size) const noexcept {
-        return range_generations.Holds(generation, address, size);
+    [[nodiscard]] bool HoldsRangeGeneration(u64 bine_generation, VAddr bine_address,
+                                            u64 bine_size) const noexcept {
+        return range_generations.Holds(bine_generation, bine_address, bine_size);
     }
     /// A memoized lookup found the image: its access tick (FindImage's), the LRU touch comes
     /// with UpdateImage.
-    void MarkFound(ImageId image_id) {
-        slot_images[image_id].tick_accessed_last = CurrentTick();
+    void MarkFound(ImageId bine_imageId) {
+        slot_images[bine_imageId].tick_accessed_last = CurrentTick();
     }
 
     // Keeping images up to date.
 
     /// Whether UpdateImage has nothing to do: clean, registered, watched whole, touched this
     /// collection period.
-    [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
-        return IsUpToDate(slot_images[image_id]);
+    [[nodiscard]] bool IsUpToDate(ImageId bine_imageId) const {
+        return IsUpToDate(slot_images[bine_imageId]);
     }
     /// Uploads what the guest changed; every binding comes here (lock-free when clean).
     /// `partial_ok`: a sampled view of all its levels binds it, so a new upload may start with its
     /// small levels within the frame's budget (RefreshImage).
-    void UpdateImage(ImageId image_id, bool partial_ok = false) {
+    void UpdateImage(ImageId bine_imageId, bool bine_partialOk = false) {
         if (!BbToggle::Disabled(BbToggle::UpdateImageFastPath) &&
-            IsUpToDate(slot_images[image_id])) {
+            IsUpToDate(slot_images[bine_imageId])) {
             return;
         }
-        std::scoped_lock lock{mutex};
-        Image& image = slot_images[image_id];
-        TrackImage(image_id);
-        WatchImage(image, "update image (slow path)");
-        TouchImage(image);
-        RefreshImage(image, partial_ok);
+        std::scoped_lock bine_lock{mutex};
+        Image& bine_image = slot_images[bine_imageId];
+        TrackImage(bine_imageId);
+        WatchImage(bine_image, "update image (slow path)");
+        TouchImage(bine_image);
+        RefreshImage(bine_image, bine_partialOk);
     }
     /// Uploads the image if it is dirty (detiled on the GPU), or more of the levels a partial
     /// upload left out (Image::resident_level) as the frame's budget allows.
-    void RefreshImage(Image& image, bool partial_ok = false);
+    void RefreshImage(Image& bine_image, bool bine_partialOk = false);
     /// BB_IMAGE_WATCH=addr (diagnostics): what happens to the image at that address.
-    void WatchImage(const Image& image, const char* what);
+    void WatchImage(const Image& bine_image, const char* bine_what);
 
     // Guest memory events.
 
     /// The guest wrote [addr, addr + size): the images there are dirty (or maybe dirty).
-    void InvalidateMemory(VAddr addr, size_t size);
+    void InvalidateMemory(VAddr bine_addr, size_t bine_size);
     /// The GPU wrote the memory of the image starting at `address` as a buffer.
     /// GPU buffer write: refresh images starting here and wholly covered by max_size.
-    void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
+    void InvalidateMemoryFromGPU(VAddr bine_address, size_t bine_maxSize);
     /// The range was unmapped: its images go.
-    void UnmapMemory(VAddr cpu_addr, size_t size);
+    void UnmapMemory(VAddr bine_cpuAddr, size_t bine_size);
     /// bbport: the game's allocator freed the range: images wholly inside it go now (not after
     /// the collector's idle time). The number of bytes of images freed.
     /// `gpu_made_bytes`: adds the bytes of those the GPU had written as images.
-    u64 FreeDeadImages(VAddr addr, size_t size, u64* gpu_made_bytes = nullptr);
+    u64 FreeDeadImages(VAddr bine_addr, size_t bine_size, u64* bine_gpuMadeBytes = nullptr);
     /// Writes back the images queued for it (BB_READBACK_LINEAR).
     void ProcessDownloadImages();
 
     // Surface metadata (CMASK, FMASK, HTILE) of bound targets.
 
-    std::optional<MetaType> IsMeta(VAddr address) const {
-        const auto it = surface_metas.find(address);
-        return it != surface_metas.end() ? std::optional{it->second.type} : std::nullopt;
+    std::optional<MetaType> IsMeta(VAddr bine_address) const {
+        const auto bine_it = surface_metas.find(bine_address);
+        return bine_it != surface_metas.end() ? std::optional{bine_it->second.type} : std::nullopt;
     }
-    bool IsMetaCleared(VAddr address, u32 slice) const {
-        const auto it = surface_metas.find(address);
-        return it != surface_metas.end() && (it->second.clear_mask & (1u << slice));
+    bool IsMetaCleared(VAddr bine_address, u32 bine_slice) const {
+        const auto bine_it = surface_metas.find(bine_address);
+        return bine_it != surface_metas.end() && (bine_it->second.clear_mask & (1u << bine_slice));
     }
-    bool ClearMeta(VAddr address) {
-        const auto it = surface_metas.find(address);
-        if (it == surface_metas.end()) {
+    bool ClearMeta(VAddr bine_address) {
+        const auto bine_it = surface_metas.find(bine_address);
+        if (bine_it == surface_metas.end()) {
             return false;
         }
-        it.value().clear_mask = -1;
+        bine_it.value().clear_mask = -1;
         return true;
     }
-    bool TouchMeta(VAddr address, u32 slice, bool is_clear) {
-        const auto it = surface_metas.find(address);
-        if (it == surface_metas.end()) {
+    bool TouchMeta(VAddr bine_address, u32 bine_slice, bool bine_isClear) {
+        const auto bine_it = surface_metas.find(bine_address);
+        if (bine_it == surface_metas.end()) {
             return false;
         }
-        if (is_clear) {
-            it.value().clear_mask |= 1u << slice;
+        if (bine_isClear) {
+            bine_it.value().clear_mask |= 1u << bine_slice;
         } else {
-            it.value().clear_mask &= ~(1u << slice);
+            bine_it.value().clear_mask &= ~(1u << bine_slice);
         }
         return true;
     }
@@ -252,121 +253,121 @@ public:
         return detiler;
     }
     /// Diagnostics: the images over [addr, addr + size), briefly.
-    std::string DescribeImagesIn(VAddr addr, u64 size);
+    std::string DescribeImagesIn(VAddr bine_addr, u64 bine_size);
 
     /// Calls `func(id, image)` once for each image overlapping [addr, addr + size); a `func`
     /// returning bool stops at true.
     /// ForEachImageInRegion under the registry mutex (diagnostics from other threads).
     template <typename Func>
-    void ForEachImageInRegionLocked(VAddr addr, size_t size, Func&& func) {
-        std::scoped_lock lock{mutex};
-        ForEachImageInRegion(addr, size, std::forward<Func>(func));
+    void ForEachImageInRegionLocked(VAddr bine_addr, size_t bine_size, Func&& bine_func) {
+        std::scoped_lock bine_lock{mutex};
+        ForEachImageInRegion(bine_addr, bine_size, std::forward<Func>(bine_func));
     }
 
     template <typename Func>
-    void ForEachImageInRegion(VAddr addr, size_t size, Func&& func) {
+    void ForEachImageInRegion(VAddr bine_addr, size_t bine_size, Func&& bine_func) {
         using Result = std::invoke_result_t<Func, ImageId, Image&>;
-        boost::container::small_vector<ImageId, 16> seen;
-        registry.ForEachPage(addr, size, [&](const ImageRegistry::Ids& ids) {
-            for (const ImageId id : ids) {
-                Image& image = slot_images[id];
-                if (True(image.flags & ImageFlagBits::Picked) || !image.Overlaps(addr, size)) {
+        boost::container::small_vector<ImageId, 16> bine_seen;
+        registry.ForEachPage(bine_addr, bine_size, [&](const ImageRegistry::Ids& bine_ids) {
+            for (const ImageId bine_id : bine_ids) {
+                Image& bine_image = slot_images[bine_id];
+                if (True(bine_image.flags & ImageFlagBits::Picked) || !bine_image.Overlaps(bine_addr, bine_size)) {
                     continue;
                 }
-                image.flags |= ImageFlagBits::Picked;
-                seen.push_back(id);
+                bine_image.flags |= ImageFlagBits::Picked;
+                bine_seen.push_back(bine_id);
                 if constexpr (std::is_same_v<Result, bool>) {
-                    if (func(id, image)) {
+                    if (bine_func(bine_id, bine_image)) {
                         return true;
                     }
                 } else {
-                    func(id, image);
+                    bine_func(bine_id, bine_image);
                 }
             }
             return false;
         });
-        for (const ImageId id : seen) {
-            slot_images[id].flags &= ~ImageFlagBits::Picked;
+        for (const ImageId bine_id : bine_seen) {
+            slot_images[bine_id].flags &= ~ImageFlagBits::Picked;
         }
     }
 
 private:
     using ImageIds = boost::container::small_vector<ImageId, 16>;
 
-    bool IsUpToDate(const Image& image) const {
+    bool IsUpToDate(const Image& bine_image) const {
         // The flags are read atomically: a racing invalidation races the same way with the
         // locked path.
-        const u32 flags =
-            __atomic_load_n(reinterpret_cast<const u32*>(&image.flags), __ATOMIC_ACQUIRE);
-        constexpr u32 Dirty = u32(ImageFlagBits::Dirty);
-        constexpr u32 Registered = u32(ImageFlagBits::Registered);
-        return (flags & (Dirty | Registered)) == Registered &&
-               image.resident_level == 0 &&
-               image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
-               image.lru_touched_tick == gc_tick;
+        const u32 bine_flags =
+            __atomic_load_n(reinterpret_cast<const u32*>(&bine_image.flags), __ATOMIC_ACQUIRE);
+        constexpr u32 bine_dirty = u32(ImageFlagBits::Dirty);
+        constexpr u32 bine_registered = u32(ImageFlagBits::Registered);
+        return (bine_flags & (bine_dirty | bine_registered)) == bine_registered &&
+               bine_image.resident_level == 0 &&
+               bine_image.track_addr == bine_image.guest_begin && bine_image.track_addr_end == bine_image.guest_end &&
+               bine_image.lru_touched_tick == gc_tick;
     }
     u64 CurrentTick() const;
 
     // Lookup (texture_cache.cpp).
-    ImageId InsertImage(const ImageInfo& info);
-    std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info, BindingType binding,
-                                                 ImageId cache_id, ImageId merged_id);
-    ImageId ResolveDepthOverlap(const ImageInfo& info, BindingType binding, ImageId cache_id);
-    ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
-    void QueueDownload(ImageId image_id);
+    ImageId InsertImage(const ImageInfo& bine_info);
+    std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& bine_info, BindingType bine_binding,
+                                                 ImageId bine_cacheId, ImageId bine_mergedId);
+    ImageId ResolveDepthOverlap(const ImageInfo& bine_info, BindingType bine_binding, ImageId bine_cacheId);
+    ImageId ExpandImage(const ImageInfo& bine_info, ImageId bine_imageId);
+    void QueueDownload(ImageId bine_imageId);
 
     // Registry and page watching (texture_cache_track.cpp).
-    void RegisterImage(ImageId image_id);
-    void UnregisterImage(ImageId image_id);
-    void TrackImage(ImageId image_id);
-    void TrackImageHead(ImageId image_id);
-    void TrackImageTail(ImageId image_id);
-    void UntrackImage(ImageId image_id);
-    void UntrackImageHead(ImageId image_id);
-    void UntrackImageTail(ImageId image_id);
-    void MarkAsMaybeDirty(ImageId image_id, Image& image);
-    void TouchImage(const Image& image);
-    void DeleteImage(ImageId image_id);
+    void RegisterImage(ImageId bine_imageId);
+    void UnregisterImage(ImageId bine_imageId);
+    void TrackImage(ImageId bine_imageId);
+    void TrackImageHead(ImageId bine_imageId);
+    void TrackImageTail(ImageId bine_imageId);
+    void UntrackImage(ImageId bine_imageId);
+    void UntrackImageHead(ImageId bine_imageId);
+    void UntrackImageTail(ImageId bine_imageId);
+    void MarkAsMaybeDirty(ImageId bine_imageId, Image& bine_image);
+    void TouchImage(const Image& bine_image);
+    void DeleteImage(ImageId bine_imageId);
     /// texture_quality: the guest levels a new texture of `desc` leaves out (0, 1 or 2).
-    u32 SkipLevelsFor(const ImageDesc& desc);
+    u32 SkipLevelsFor(const ImageDesc& bine_desc);
     /// A view of a texture without its largest levels: the guest's levels made the image's.
-    static void AdjustView(const Image& image, ImageViewInfo& view);
+    static void AdjustView(const Image& bine_image, ImageViewInfo& bine_view);
     /// The texture upload budget (BB_TEXTURE_UPLOAD_MB_PER_FRAME): the image level a new upload
     /// of `image` starts at, its larger levels left for later frames (0: all of it now).
-    u32 PartialUploadStart(const Image& image);
+    u32 PartialUploadStart(const Image& bine_image);
     /// More of the levels a partial upload left out, as the frame's budget allows (all of them
     /// unless `partial_ok`: a binding that cannot clamp its view to the levels there).
-    void UploadRemainingLevels(Image& image, bool partial_ok);
+    void UploadRemainingLevels(Image& bine_image, bool bine_partialOk);
     /// RefreshImage's upload: `copies` of levels from `first_level` on, detiled from there.
-    void UploadImageLevels(Image& image, u32 first_level, std::span<vk::BufferImageCopy> copies);
+    void UploadImageLevels(Image& bine_image, u32 bine_firstLevel, std::span<vk::BufferImageCopy> bine_copies);
     /// Texture replacement (texture_cache_replace.cpp): hash the guest's level 0 after a full
     /// upload, dump it once, and install/refresh the host image a mod provides.
-    void MaybeTextureReplacement(Image& image);
-    void ApplyTextureReplacement(Image& image, const TextureReplace::Key& key);
-    void ReloadTextureReplacement(Image& image);
+    void MaybeTextureReplacement(Image& bine_image);
+    void ApplyTextureReplacement(Image& bine_image, const TextureReplace::Key& bine_key);
+    void ReloadTextureReplacement(Image& bine_image);
     /// Gives up the host image (a target/storage bind or a guest-to-guest copy): the guest copy is
     /// uploaded again before the next use.
-    void DropTextureReplacement(Image& image, const char* why);
+    void DropTextureReplacement(Image& bine_image, const char* bine_why);
     /// Uploads all levels of `texture` into the image's replacement host image.
-    void UploadReplacementLevels(Image& image, const TextureReplace::ReplacedTexture& texture);
+    void UploadReplacementLevels(Image& bine_image, const TextureReplace::ReplacedTexture& bine_texture);
     /// Addresses whose textures stay whole (bound otherwise than sampled, or viewed in part).
     std::unordered_set<VAddr> whole_textures;
 
-    void FreeImage(ImageId image_id) {
-        UntrackImage(image_id);
-        UnregisterImage(image_id);
-        DeleteImage(image_id);
+    void FreeImage(ImageId bine_imageId) {
+        UntrackImage(bine_imageId);
+        UnregisterImage(bine_imageId);
+        DeleteImage(bine_imageId);
     }
 
     // Memory (texture_cache_memory.cpp).
-    void DownloadImageMemory(ImageId image_id, bool sync);
+    void DownloadImageMemory(ImageId bine_imageId, bool bine_sync);
     /// The collector: whether the image holds GPU data its memory lacks (written back first).
     /// `compare`: a maybe CPU-written one is checked against its bytes (else counted as such).
-    bool KeepsGpuData(const Image& image, bool compare);
+    bool KeepsGpuData(const Image& bine_image, bool bine_compare);
     void GarbageCollectImages();
     void GarbageCollectSamplers();
     /// The collector's marks from `budget` (0: the startup budget).
-    void UpdateMemoryBudget(u64 budget = 0);
+    void UpdateMemoryBudget(u64 bine_budget = 0);
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
@@ -382,9 +383,9 @@ private:
     std::atomic<u64> registry_generation{0};
     RangeGenerations range_generations;
     /// The images over this one's memory changed: both generations move.
-    void NoteImagesChanged(const Image& image) {
+    void NoteImagesChanged(const Image& bine_image) {
         ++registry_generation;
-        range_generations.Bump(image.info.guest_address, image.info.guest_size);
+        range_generations.Bump(bine_image.info.guest_address, bine_image.info.guest_size);
     }
     const bool readback_linear_images;
 

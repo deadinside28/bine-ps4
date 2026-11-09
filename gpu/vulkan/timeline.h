@@ -15,7 +15,7 @@ class Instance;
 
 class Semaphore {
 public:
-    explicit Semaphore(const Instance& instance);
+    explicit Semaphore(const Instance& bine_instance);
     ~Semaphore();
 
     /// The tick the next submission signals.
@@ -26,8 +26,8 @@ public:
     [[nodiscard]] u64 KnownGpuTick() const noexcept {
         return gpu_tick.load(std::memory_order_acquire);
     }
-    [[nodiscard]] bool IsFree(u64 tick) const noexcept {
-        return KnownGpuTick() >= tick;
+    [[nodiscard]] bool IsFree(u64 bine_tick) const noexcept {
+        return KnownGpuTick() >= bine_tick;
     }
     /// Takes the current tick for a submission (returned) and moves on.
     [[nodiscard]] u64 NextTick() noexcept {
@@ -42,7 +42,7 @@ public:
     /// an ioctl on RADV: 8.6 % on the Steam Deck); a read sooner keeps the known tick.
     void Refresh();
     /// Returns once the GPU reached `tick` (a lost device stops the port with a report).
-    void Wait(u64 tick);
+    void Wait(u64 bine_tick);
 
 private:
     const Instance& instance;

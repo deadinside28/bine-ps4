@@ -35,35 +35,35 @@ struct ImageProperties {
 struct ImageInfo {
     ImageInfo() = default;
     /// A display buffer.
-    ImageInfo(const BbVideoOut::BufferAttributeGroup& group, VAddr cpu_address) noexcept;
+    ImageInfo(const BbVideoOut::BufferAttributeGroup& bine_group, VAddr bine_cpuAddress) noexcept;
     /// A color target; `hint`: its size the driver gave (else the pitch and height).
-    ImageInfo(const Gcn::ColorBuffer& buffer, Gcn::CbDbExtent hint) noexcept;
+    ImageInfo(const Gcn::ColorBuffer& bine_buffer, Gcn::CbDbExtent bine_hint) noexcept;
     /// A depth target (`write_buffer`: its write addresses, else the read ones).
-    ImageInfo(const Gcn::DepthBuffer& buffer, u32 num_slices, VAddr htile_address,
-              Gcn::CbDbExtent hint, bool write_buffer = false) noexcept;
+    ImageInfo(const Gcn::DepthBuffer& bine_buffer, u32 bine_numSlices, VAddr bine_htileAddress,
+              Gcn::CbDbExtent bine_hint, bool bine_writeBuffer = false) noexcept;
     /// A texture or storage image.
-    ImageInfo(const Gcn::Image& image, const Shader::ImageResource& desc) noexcept;
+    ImageInfo(const Gcn::Image& bine_image, const Shader::ImageResource& bine_desc) noexcept;
 
     bool IsTiled() const {
         return tile_mode != Gcn::TileMode::DisplayLinearAligned;
     }
     /// Pitch and height in blocks.
     Extent2D BlockDim() const {
-        const u32 shift = props.is_block ? 2 : 0;
-        return {pitch >> shift, size.height >> shift};
+        const u32 bine_shift = props.is_block ? 2 : 0;
+        return {pitch >> bine_shift, size.height >> bine_shift};
     }
 
     /// Whether views of one can show the other: compatible formats, the same samples and bits.
-    bool IsCompatible(const ImageInfo& info) const;
+    bool IsCompatible(const ImageInfo& bine_info) const;
     /// The level of `info` this image is (one level here), or -1.
-    s32 MipOf(const ImageInfo& info) const;
+    s32 MipOf(const ImageInfo& bine_info) const;
     /// The layer of `info`'s level `mip` this image is, or -1.
-    s32 SliceOf(const ImageInfo& info, s32 mip) const;
+    s32 SliceOf(const ImageInfo& bine_info, s32 bine_mip) const;
     /// Lays out the levels (mips_layout) and computes guest_size.
     void UpdateSize();
     /// The image without its `skip` largest levels (texture_quality): level 0 is level `skip` of
     /// the guest's; the guest address and size stay (the detiler takes the full description).
-    ImageInfo Reduced(u32 skip) const;
+    ImageInfo Reduced(u32 bine_skip) const;
 
     struct {
         VAddr cmask_addr;

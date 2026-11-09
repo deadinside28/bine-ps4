@@ -30,16 +30,16 @@ namespace {
 /// while the game runs, so the texture collector and VRAM copies behave as on a smaller card
 /// (a 6 GB GTX 1660 Ti reports ~5600). Allocations themselves are not limited.
 u64 VramLimit() {
-    static const u64 limit = [] {
-        const char* env = bb_env("BB_VRAM_LIMIT_MB");
-        const u64 mib = env && *env ? std::strtoull(env, nullptr, 10) : 0;
-        if (mib != 0) {
+    static const u64 bine_limit = [] {
+        const char* bine_env = bb_env("BB_VRAM_LIMIT_MB");
+        const u64 bine_mib = bine_env && *bine_env ? std::strtoull(bine_env, nullptr, 10) : 0;
+        if (bine_mib != 0) {
             std::printf("GPU: VRAM budget limited to %llu MiB (BB_VRAM_LIMIT_MB)\n",
-                        (unsigned long long)mib);
+                        (unsigned long long)bine_mib);
         }
-        return mib << 20;
+        return bine_mib << 20;
     }();
-    return limit;
+    return bine_limit;
 }
 
 /// BB_IMITATE_NVIDIA=1 (tests on AMD): the port takes this GPU for NVIDIA's (a Pascal GTX 1060,
@@ -51,9 +51,9 @@ u64 VramLimit() {
 /// stays in dma-bufs (NVIDIA imports host memory: on amdgpu its userptr revalidates every page at
 /// each submission, ~0.4 FPS).
 bool ImitateNvidia() {
-    static const bool on = [] {
-        const char* env = bb_env("BB_IMITATE_NVIDIA");
-        if (!env || env[0] != '1') {
+    static const bool bine_on = [] {
+        const char* bine_env = bb_env("BB_IMITATE_NVIDIA");
+        if (!bine_env || bine_env[0] != '1') {
             return false;
         }
         setenv("BB_GUEST_UNCACHED", "1", 0);
@@ -63,7 +63,7 @@ bool ImitateNvidia() {
                     "formats; guest memory uncached for the GPU (BB_IMITATE_NVIDIA)\n");
         return true;
     }();
-    return on;
+    return bine_on;
 }
 
 /// Extensions NVIDIA's driver does not have (a GTX 1060/RTX 4050 log: "Extension ... unavailable"),
@@ -76,29 +76,29 @@ constexpr std::array<std::string_view, 8> NvidiaMissingExtensions = {
 };
 
 /// Format features NVIDIA's driver lacks (the same log's "lacks { ... }" warnings).
-vk::FormatFeatureFlags2 NvidiaMissingFeatures(vk::Format format) {
+vk::FormatFeatureFlags2 NvidiaMissingFeatures(vk::Format bine_format) {
     using F = vk::FormatFeatureFlagBits2;
-    const vk::FormatFeatureFlags2 storage =
+    const vk::FormatFeatureFlags2 bine_storage =
         F::eStorageImage | F::eStorageReadWithoutFormat | F::eStorageWriteWithoutFormat;
-    const vk::FormatFeatureFlags2 copy = F::eTransferSrc | F::eTransferDst;
-    switch (format) {
+    const vk::FormatFeatureFlags2 bine_copy = F::eTransferSrc | F::eTransferDst;
+    switch (bine_format) {
     case vk::Format::eR8Srgb:
         return F::eColorAttachment;
     case vk::Format::eR8G8Srgb:
-        return F::eSampledImage | F::eColorAttachment | copy;
+        return F::eSampledImage | F::eColorAttachment | bine_copy;
     case vk::Format::eA2B10G10R10SnormPack32:
     case vk::Format::eA2B10G10R10SintPack32:
-        return F::eSampledImage | storage | F::eColorAttachment | copy;
+        return F::eSampledImage | bine_storage | F::eColorAttachment | bine_copy;
     case vk::Format::eR32G32B32Uint:
     case vk::Format::eR32G32B32Sint:
     case vk::Format::eR32G32B32Sfloat:
-        return F::eSampledImage | copy;
+        return F::eSampledImage | bine_copy;
     case vk::Format::eR5G6B5UnormPack16:
     case vk::Format::eA1R5G5B5UnormPack16:
-        return storage;
+        return bine_storage;
     case vk::Format::eR5G5B5A1UnormPack16:
     case vk::Format::eB4G4R4A4UnormPack16:
-        return storage | F::eColorAttachment;
+        return bine_storage | F::eColorAttachment;
     case vk::Format::eD16UnormS8Uint:
         return F::eDepthStencilAttachment;
     default:
@@ -106,69 +106,69 @@ vk::FormatFeatureFlags2 NvidiaMissingFeatures(vk::Format format) {
     }
 }
 
-u64 LargestDeviceLocalHeap(const vk::PhysicalDeviceMemoryProperties& memory) {
-    u64 largest = 0;
-    for (u32 i = 0; i < memory.memoryHeapCount; ++i) {
-        if (memory.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
-            largest = std::max<u64>(largest, memory.memoryHeaps[i].size);
+u64 LargestDeviceLocalHeap(const vk::PhysicalDeviceMemoryProperties& bine_memory) {
+    u64 bine_largest = 0;
+    for (u32 bine_i = 0; bine_i < bine_memory.memoryHeapCount; ++bine_i) {
+        if (bine_memory.memoryHeaps[bine_i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            bine_largest = std::max<u64>(bine_largest, bine_memory.memoryHeaps[bine_i].size);
         }
     }
-    return largest;
+    return bine_largest;
 }
 
 /// How good a GPU is for the port: the API version first, then discrete over integrated, real
 /// hardware over software renderers (they report system memory as device local), then VRAM.
-std::tuple<bool, bool, bool, u64> Rank(vk::PhysicalDevice device) {
-    const auto props = device.getProperties();
-    return {props.apiVersion >= TargetVulkanApiVersion,
-            props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu,
-            props.deviceType != vk::PhysicalDeviceType::eCpu,
-            LargestDeviceLocalHeap(device.getMemoryProperties())};
+std::tuple<bool, bool, bool, u64> Rank(vk::PhysicalDevice bine_device) {
+    const auto bine_props = bine_device.getProperties();
+    return {bine_props.apiVersion >= TargetVulkanApiVersion,
+            bine_props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu,
+            bine_props.deviceType != vk::PhysicalDeviceType::eCpu,
+            LargestDeviceLocalHeap(bine_device.getMemoryProperties())};
 }
 
-std::string VersionString(u32 version) {
-    return fmt::format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
-                       VK_VERSION_PATCH(version));
+std::string VersionString(u32 bine_version) {
+    return fmt::format("{}.{}.{}", VK_VERSION_MAJOR(bine_version), VK_VERSION_MINOR(bine_version),
+                       VK_VERSION_PATCH(bine_version));
 }
 
 /// The driver version as its vendor writes it (NVIDIA and Intel's Windows driver pack it their
 /// own way).
-std::string DriverVersionString(vk::DriverId driver, u32 version) {
-    if (driver == vk::DriverId::eNvidiaProprietary) {
-        return fmt::format("{}.{}.{}.{}", version >> 22, (version >> 14) & 0xff,
-                           (version >> 6) & 0xff, version & 0x3f);
+std::string DriverVersionString(vk::DriverId bine_driver, u32 bine_version) {
+    if (bine_driver == vk::DriverId::eNvidiaProprietary) {
+        return fmt::format("{}.{}.{}.{}", bine_version >> 22, (bine_version >> 14) & 0xff,
+                           (bine_version >> 6) & 0xff, bine_version & 0x3f);
     }
-    if (driver == vk::DriverId::eIntelProprietaryWindows) {
-        return fmt::format("{}.{}", version >> 14, version & 0x3fff);
+    if (bine_driver == vk::DriverId::eIntelProprietaryWindows) {
+        return fmt::format("{}.{}", bine_version >> 14, bine_version & 0x3fff);
     }
-    return VersionString(version);
+    return VersionString(bine_version);
 }
 
 /// Appends `features` to the pNext chain ending at `*tail`.
 template <typename T>
-void Link(void**& tail, T& features) {
-    *tail = &features;
-    tail = &features.pNext;
+void Link(void**& bine_tail, T& bine_features) {
+    *bine_tail = &bine_features;
+    bine_tail = &bine_features.pNext;
 }
 
 const Instance* stats_instance = nullptr;
 
 } // namespace
 
-Instance::Instance(Frontend::WindowSDL& window, s32 device_index, bool validation,
-                   bool crash_diagnostic)
-    : Instance(window.GetWindowInfo(), device_index, validation, crash_diagnostic) {}
+Instance::Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation,
+                   bool bine_crashDiagnostic)
+    : Instance(bine_window.GetWindowInfo(), bine_deviceIndex, bine_validation, bine_crashDiagnostic) {}
 
-Instance::Instance(s32 device_index, bool validation)
-    : Instance(Frontend::WindowSystemInfo{}, device_index, validation, false) {}
+Instance::Instance(s32 bine_deviceIndex, bool bine_validation)
+    : Instance(Frontend::WindowSystemInfo{}, bine_deviceIndex, bine_validation, false) {}
 
-Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 device_index,
-                   bool validation, bool crash_diagnostic)
-    : instance{CreateInstance(window_info.type, validation, crash_diagnostic)} {
-    if (validation) {
+Instance::Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex,
+                   bool bine_validation, bool bine_crashDiagnostic)
+    : instance{CreateInstance(bine_windowInfo.type, bine_validation, bine_crashDiagnostic)} {
+    if (bine_validation) {
         debug_callback = CreateDebugCallback(*instance);
     }
-    PickPhysicalDevice(device_index);
+    PickPhysicalDevice(bine_deviceIndex);
     ReadProperties();
     ASSERT_MSG(properties.apiVersion >= TargetVulkanApiVersion,
                "the GPU supports Vulkan {}.{}; the port needs {}.{}",
@@ -187,63 +187,63 @@ Instance::~Instance() {
     vmaDestroyAllocator(allocator);
 }
 
-void Instance::PickPhysicalDevice(s32 device_index) {
-    const auto devices = Check<"enumerate GPUs">(instance->enumeratePhysicalDevices());
-    ASSERT_MSG(!devices.empty(), "no GPU with Vulkan found");
+void Instance::PickPhysicalDevice(s32 bine_deviceIndex) {
+    const auto bine_devices = Check<"enumerate GPUs">(instance->enumeratePhysicalDevices());
+    ASSERT_MSG(!bine_devices.empty(), "no GPU with Vulkan found");
     // The launcher found the host's NVIDIA driver (bbport_vulkan.py), yet it gave no device: it
     // failed to load, and the game would quietly run on another GPU (#205).
-    const char* drivers = std::getenv("VK_DRIVER_FILES");
-    if (drivers && std::strstr(drivers, "/vulkan/nvidia/") &&
-        std::ranges::none_of(devices, [](vk::PhysicalDevice device) {
-            return device.getProperties().vendorID == 0x10de;
+    const char* bine_drivers = std::getenv("VK_DRIVER_FILES");
+    if (bine_drivers && std::strstr(bine_drivers, "/vulkan/nvidia/") &&
+        std::ranges::none_of(bine_devices, [](vk::PhysicalDevice bine_device) {
+            return bine_device.getProperties().vendorID == 0x10de;
         })) {
         std::printf("GPU: WARNING: the host's NVIDIA Vulkan driver did not load, another GPU is "
                     "used (see the loader's errors above; --vulkan-info lists the NVIDIA "
                     "libraries it could not find)\n");
     }
-    if (device_index >= 0) {
-        ASSERT_MSG(u32(device_index) < devices.size(), "GPU {} asked for; there are {}",
-                   device_index, devices.size());
-        physical_device = devices[device_index];
+    if (bine_deviceIndex >= 0) {
+        ASSERT_MSG(u32(bine_deviceIndex) < bine_devices.size(), "GPU {} asked for; there are {}",
+                   bine_deviceIndex, bine_devices.size());
+        physical_device = bine_devices[bine_deviceIndex];
         return;
     }
     physical_device = *std::ranges::max_element(
-        devices, [](vk::PhysicalDevice a, vk::PhysicalDevice b) { return Rank(a) < Rank(b); });
+        bine_devices, [](vk::PhysicalDevice bine_a, vk::PhysicalDevice bine_b) { return Rank(bine_a) < Rank(bine_b); });
 }
 
 void Instance::ReadProperties() {
-    const auto chain = physical_device.getProperties2<
+    const auto bine_chain = physical_device.getProperties2<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
         vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceDriverProperties>();
-    properties = chain.get().properties;
-    vk11_props = chain.get<vk::PhysicalDeviceVulkan11Properties>();
-    vk12_props = chain.get<vk::PhysicalDeviceVulkan12Properties>();
-    vk13_props = chain.get<vk::PhysicalDeviceVulkan13Properties>();
+    properties = bine_chain.get().properties;
+    vk11_props = bine_chain.get<vk::PhysicalDeviceVulkan11Properties>();
+    vk12_props = bine_chain.get<vk::PhysicalDeviceVulkan12Properties>();
+    vk13_props = bine_chain.get<vk::PhysicalDeviceVulkan13Properties>();
     max_push_descriptors =
-        chain.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>().maxPushDescriptors;
-    const auto& driver = chain.get<vk::PhysicalDeviceDriverProperties>();
-    driver_id = driver.driverID;
+        bine_chain.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>().maxPushDescriptors;
+    const auto& bine_driver = bine_chain.get<vk::PhysicalDeviceDriverProperties>();
+    driver_id = bine_driver.driverID;
     memory_properties = physical_device.getMemoryProperties();
 
     const auto [result, extensions] = physical_device.enumerateDeviceExtensionProperties();
     Check<"list the GPU's extensions">(result);
     available_extensions.reserve(extensions.size());
-    for (const auto& extension : extensions) {
-        const std::string_view name = extension.extensionName.data();
-        if (ImitateNvidia() && std::ranges::contains(NvidiaMissingExtensions, name)) {
+    for (const auto& bine_extension : extensions) {
+        const std::string_view bine_name = bine_extension.extensionName.data();
+        if (ImitateNvidia() && std::ranges::contains(NvidiaMissingExtensions, bine_name)) {
             continue;
         }
-        available_extensions.emplace_back(name);
+        available_extensions.emplace_back(bine_name);
     }
 
     // In every log: reports of hangs and lost devices need it.
     std::printf("GPU: %s%s, %llu MiB VRAM; %s %s (%s), Vulkan %s\n",
                 properties.deviceName.data(), IsIntegrated() ? " (integrated)" : "",
                 (unsigned long long)(LargestDeviceLocalHeap(memory_properties) >> 20),
-                driver.driverName.data(),
+                bine_driver.driverName.data(),
                 DriverVersionString(driver_id, properties.driverVersion).c_str(),
-                driver.driverInfo.data(), VersionString(properties.apiVersion).c_str());
+                bine_driver.driverInfo.data(), VersionString(properties.apiVersion).c_str());
     if (ImitateNvidia()) {
         driver_id = vk::DriverId::eNvidiaProprietary;
         properties.limits.minStorageBufferOffsetAlignment =
@@ -256,195 +256,196 @@ void Instance::ReadProperties() {
 }
 
 void Instance::CreateDevice() {
-    const auto query = physical_device.getFeatures2<
-        vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
-        vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
-        vk::PhysicalDeviceRobustness2FeaturesEXT,
+    const auto bine_query = physical_device.getFeatures2<
+        vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features,
+        vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan11Features,
+        vk::PhysicalDeviceShaderClockFeaturesKHR,
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
+        vk::PhysicalDeviceRobustness2FeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
         vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
+        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT,
         vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT,
         vk::PhysicalDevicePresentIdFeaturesKHR, vk::PhysicalDeviceAntiLagFeaturesAMD,
         vk::PhysicalDeviceFaultFeaturesEXT,
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
-    features = query.get().features;
-    const auto& vk11 = query.get<vk::PhysicalDeviceVulkan11Features>();
-    vk12_features = query.get<vk::PhysicalDeviceVulkan12Features>();
-    vk13_features = query.get<vk::PhysicalDeviceVulkan13Features>();
+    features = bine_query.get().features;
+    const auto& bine_vk11 = bine_query.get<vk::PhysicalDeviceVulkan11Features>();
+    vk12_features = bine_query.get<vk::PhysicalDeviceVulkan12Features>();
+    vk13_features = bine_query.get<vk::PhysicalDeviceVulkan13Features>();
 
-    std::vector<const char*> enabled;
-    const auto has = [&](std::string_view name) {
-        return std::ranges::contains(available_extensions, name);
+    std::vector<const char*> bine_enabled;
+    const auto bine_has = [&](std::string_view bine_name) {
+        return std::ranges::contains(available_extensions, bine_name);
     };
-    const auto enable = [&](const char* name) {
-        if (!has(name)) {
-            LOG_INFO(Render_Vulkan, "Extension {} unavailable", name);
+    const auto bine_enable = [&](const char* bine_name) {
+        if (!bine_has(bine_name)) {
+            LOG_INFO(Render_Vulkan, "Extension {} unavailable", bine_name);
             return false;
         }
-        enabled.push_back(name);
+        bine_enabled.push_back(bine_name);
         return true;
     };
 
-    for (const char* required :
+    for (const char* bine_required :
          {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
           VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME}) {
-        ASSERT_MSG(enable(required), "the GPU lacks the Vulkan extension {}", required);
+        ASSERT_MSG(bine_enable(bine_required), "the GPU lacks the Vulkan extension {}", bine_required);
     }
     // BB_SHADER_STATS: the driver's per-stage statistics (VK_KHR_pipeline_executable_properties),
     // enabled only for the statistics runs (docs/SHADER_ABI_V2.ru.md step 0).
-    bool pipeline_stats = false;
+    bool bine_pipelineStats = false;
     if (BbShaderStats::Enabled()) {
-        pipeline_stats =
-            query.get<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()
+        bine_pipelineStats =
+            bine_query.get<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()
                 .pipelineExecutableInfo &&
-            enable(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
-        if (!pipeline_stats) {
+            bine_enable(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        if (!bine_pipelineStats) {
             LOG_WARNING(Render_Vulkan,
                         "VK_KHR_pipeline_executable_properties unavailable: BB_SHADER_STATS writes "
                         "nothing");
         }
     }
-    const auto& robustness = query.get<vk::PhysicalDeviceRobustness2FeaturesEXT>();
-    ASSERT_MSG(robustness.robustBufferAccess2 && robustness.robustImageAccess2 &&
-                   robustness.nullDescriptor,
+    const auto& bine_robustness = bine_query.get<vk::PhysicalDeviceRobustness2FeaturesEXT>();
+    ASSERT_MSG(bine_robustness.robustBufferAccess2 && bine_robustness.robustImageAccess2 &&
+                   bine_robustness.nullDescriptor,
                "the GPU lacks robustBufferAccess2, robustImageAccess2 or nullDescriptor");
 
-    ext.maintenance_5 = enable(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
-    ext.maintenance_8 = enable(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
-    ext.buffer_marker = enable(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // GPU breadcrumbs
+    ext.maintenance_5 = bine_enable(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    ext.maintenance_8 = bine_enable(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    ext.buffer_marker = bine_enable(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // GPU breadcrumbs
     // The feedback loop layout only with its dynamic state.
-    ext.feedback_loop = has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
-                        has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+    ext.feedback_loop = bine_has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
+                        bine_has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
     if (ext.feedback_loop) {
-        enable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
-        enable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+        bine_enable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+        bine_enable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
     }
-    ext.depth_range_unrestricted = enable(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
-    ext.dynamic_state_3 = enable(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
-    dynamic_color_write_mask = query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
+    ext.depth_range_unrestricted = bine_enable(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+    ext.dynamic_state_3 = bine_enable(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    dynamic_color_write_mask = bine_query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
                                    .extendedDynamicState3ColorWriteMask;
-    ext.custom_border_color = enable(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
-    ext.depth_clip_control = enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
-    ext.depth_clip_enable = enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-    ext.vertex_input_dynamic_state = enable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
-    ext.list_restart = enable(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
-    const auto& restart = query.get<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>();
-    list_restart = restart.primitiveTopologyListRestart;
-    patch_list_restart = restart.primitiveTopologyPatchListRestart;
+    ext.custom_border_color = bine_enable(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+    ext.depth_clip_control = bine_enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+    ext.depth_clip_enable = bine_enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    ext.vertex_input_dynamic_state = bine_enable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    ext.list_restart = bine_enable(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+    const auto& bine_restart = bine_query.get<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>();
+    list_restart = bine_restart.primitiveTopologyListRestart;
+    patch_list_restart = bine_restart.primitiveTopologyPatchListRestart;
     // Barycentrics from AMD's explicit vertex parameters, else the KHR extension.
-    ext.explicit_vertex_parameter = enable(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
+    ext.explicit_vertex_parameter = bine_enable(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
     ext.barycentric = !ext.explicit_vertex_parameter &&
-                      enable(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
-    ext.provoking_vertex = enable(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
-    ext.stencil_export = enable(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
-    ext.image_load_store_lod = enable(VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME);
-    ext.amd_gcn_shader = enable(VK_AMD_GCN_SHADER_EXTENSION_NAME);
-    ext.trinary_minmax = enable(VK_AMD_SHADER_TRINARY_MINMAX_EXTENSION_NAME);
-    ext.nv_mixed_samples = enable(VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME);
-    ext.amd_mixed_samples = enable(VK_AMD_MIXED_ATTACHMENT_SAMPLES_EXTENSION_NAME);
-    ext.atomic_float = enable(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
-    ext.atomic_float2 = enable(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
-    const auto& atomics = query.get<vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT>();
-    atomic_float_buffer_minmax = atomics.shaderBufferFloat32AtomicMinMax;
-    atomic_float_image_minmax = atomics.shaderImageFloat32AtomicMinMax;
-    ext.workgroup_layout = enable(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
-    const auto& layout = query.get<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
-    workgroup_layout_16bit = layout.workgroupMemoryExplicitLayout16BitAccess;
-    ext.view_2d_of_3d = enable(VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME);
-    const auto& views = query.get<vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>();
-    view_2d_of_3d = views.image2DViewOf3D && views.sampler2DViewOf3D;
-    ext.image_view_min_lod = enable(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
-    ext.memory_budget = enable(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+                      bine_enable(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    ext.provoking_vertex = bine_enable(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    ext.stencil_export = bine_enable(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+    ext.image_load_store_lod = bine_enable(VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME);
+    ext.amd_gcn_shader = bine_enable(VK_AMD_GCN_SHADER_EXTENSION_NAME);
+    ext.trinary_minmax = bine_enable(VK_AMD_SHADER_TRINARY_MINMAX_EXTENSION_NAME);
+    ext.nv_mixed_samples = bine_enable(VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME);
+    ext.amd_mixed_samples = bine_enable(VK_AMD_MIXED_ATTACHMENT_SAMPLES_EXTENSION_NAME);
+    ext.atomic_float = bine_enable(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+    ext.atomic_float2 = bine_enable(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
+    const auto& bine_atomics = bine_query.get<vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT>();
+    atomic_float_buffer_minmax = bine_atomics.shaderBufferFloat32AtomicMinMax;
+    atomic_float_image_minmax = bine_atomics.shaderImageFloat32AtomicMinMax;
+    ext.workgroup_layout = bine_enable(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+    const auto& bine_layout = bine_query.get<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
+    workgroup_layout_16bit = bine_layout.workgroupMemoryExplicitLayout16BitAccess;
+    ext.view_2d_of_3d = bine_enable(VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME);
+    const auto& bine_views = bine_query.get<vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>();
+    view_2d_of_3d = bine_views.image2DViewOf3D && bine_views.sampler2DViewOf3D;
+    ext.image_view_min_lod = bine_enable(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+    ext.memory_budget = bine_enable(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     // What the driver knows of a GPU fault, printed at a device lost (breadcrumbs).
-    ext.device_fault = query.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
-                       enable(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    ext.device_fault = bine_query.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
+                       bine_enable(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     // Guest direct memory allocated here and mapped by the runtime (BbGuestMemory), or host
     // memory imported where dma-bufs do not fit (NVIDIA).
-    ext.memory_fd = enable(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-    ext.dma_buf = ext.memory_fd && enable(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
-    ext.memory_host = enable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    ext.memory_fd = bine_enable(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    ext.dma_buf = ext.memory_fd && bine_enable(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    ext.memory_host = bine_enable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (bb_env_on("BB_GUEST_UNCACHED")) {
-        ext.guest_uncached = enable(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+        ext.guest_uncached = bine_enable(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
     }
     // FSR 4: quad derivatives in compute shaders; FSR 4.1.1: mixed float dot products, and
     // FP8 cooperative matrices for its RDNA4 variant (FP16 ones run it emulated, for tests).
-    ext.compute_derivatives = enable(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
-    const auto& derivatives = query.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
-    derivatives_linear = derivatives.computeDerivativeGroupLinear;
-    ext.mixed_float_dot = query.get<vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>()
+    ext.compute_derivatives = bine_enable(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    const auto& bine_derivatives = bine_query.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
+    derivatives_linear = bine_derivatives.computeDerivativeGroupLinear;
+    ext.mixed_float_dot = bine_query.get<vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>()
                               .shaderMixedFloatDotProductFloat16AccFloat32 &&
-                          enable(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
+                          bine_enable(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
     ext.cooperative_matrix =
-        query.get<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>().cooperativeMatrix &&
-        enable(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        bine_query.get<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>().cooperativeMatrix &&
+        bine_enable(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     ext.float8 = ext.cooperative_matrix &&
-                 query.get<vk::PhysicalDeviceShaderFloat8FeaturesEXT>()
+                 bine_query.get<vk::PhysicalDeviceShaderFloat8FeaturesEXT>()
                      .shaderFloat8CooperativeMatrix &&
-                 enable(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
-    ext.shader_clock = enable(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+                 bine_enable(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+    ext.shader_clock = bine_enable(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     // Low latency (NVIDIA Reflex, render/vk_low_latency): the frame IDs of presents and the
     // driver's sleep and markers; NVIDIA's driver only.
-    ext.present_id = query.get<vk::PhysicalDevicePresentIdFeaturesKHR>().presentId &&
-                     enable(VK_KHR_PRESENT_ID_EXTENSION_NAME);
-    ext.low_latency2 = ext.present_id && enable(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    ext.present_id = bine_query.get<vk::PhysicalDevicePresentIdFeaturesKHR>().presentId &&
+                     bine_enable(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+    ext.low_latency2 = ext.present_id && bine_enable(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     // Without it, AMD Anti-Lag 2 (VK_AMD_anti_lag): AMD's own driver on Windows, Mesa's anti-lag
     // layer on Linux (any Mesa driver; the layer is switched on in CreateInstance). The layer
     // only steps in for a device created with the antiLag feature.
-    const char* anti_lag_env = bb_env("BB_ANTI_LAG");
+    const char* bine_antiLagEnv = bb_env("BB_ANTI_LAG");
 #ifdef _WIN32
     const bool anti_lag_wanted = !(anti_lag_env && anti_lag_env[0] == '0');
 #else
     // Linux: only with BB_ANTI_LAG=1 (issue #289, vulkan/platform.cpp): Mesa's layer crashes when
     // a frame generation layer adds presents, also when the host enabled the layer itself.
-    const bool anti_lag_wanted = anti_lag_env && anti_lag_env[0] == '1';
+    const bool bine_antiLagWanted = bine_antiLagEnv && bine_antiLagEnv[0] == '1';
 #endif
-    ext.anti_lag = !ext.low_latency2 && anti_lag_wanted &&
-                   query.get<vk::PhysicalDeviceAntiLagFeaturesAMD>().antiLag &&
-                   enable(VK_AMD_ANTI_LAG_EXTENSION_NAME);
-    subgroup_clock = query.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderSubgroupClock;
+    ext.anti_lag = !ext.low_latency2 && bine_antiLagWanted &&
+                   bine_query.get<vk::PhysicalDeviceAntiLagFeaturesAMD>().antiLag &&
+                   bine_enable(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+    subgroup_clock = bine_query.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderSubgroupClock;
 
     // Queues: the first graphics family; a compute family without graphics for readbacks.
-    const auto families = physical_device.getQueueFamilyProperties();
-    const auto graphics = std::ranges::find_if(families, [](const auto& family) {
-        return bool(family.queueFlags & vk::QueueFlagBits::eGraphics);
+    const auto bine_families = physical_device.getQueueFamilyProperties();
+    const auto bine_graphics = std::ranges::find_if(bine_families, [](const auto& bine_family) {
+        return bool(bine_family.queueFlags & vk::QueueFlagBits::eGraphics);
     });
-    ASSERT_MSG(graphics != families.end(), "the GPU has no graphics queue");
-    graphics_family = u32(graphics - families.begin());
-    static constexpr float priority = 1.0f;
-    std::vector<vk::DeviceQueueCreateInfo> queues{{
+    ASSERT_MSG(bine_graphics != bine_families.end(), "the GPU has no graphics queue");
+    graphics_family = u32(bine_graphics - bine_families.begin());
+    static constexpr float bine_priority = 1.0f;
+    std::vector<vk::DeviceQueueCreateInfo> bine_queues{{
         .queueFamilyIndex = graphics_family,
         .queueCount = 1,
-        .pQueuePriorities = &priority,
+        .pQueuePriorities = &bine_priority,
     }};
     // The compute family: queue 0 for readbacks (BB_READBACK_QUEUE=0: none), the next one for
     // asynchronous compute (BB_FG_ASYNC=1; none by default).
-    static constexpr std::array<float, 2> compute_priorities{1.0f, 1.0f};
-    u32 async_index = NoFamily;
+    static constexpr std::array<float, 2> bine_computePriorities{1.0f, 1.0f};
+    u32 bine_asyncIndex = NoFamily;
     {
-        const auto compute = std::ranges::find_if(families, [](const auto& family) {
-            return !(family.queueFlags & vk::QueueFlagBits::eGraphics) &&
-                   (family.queueFlags & vk::QueueFlagBits::eCompute) && family.queueCount > 0;
+        const auto bine_compute = std::ranges::find_if(bine_families, [](const auto& bine_family) {
+            return !(bine_family.queueFlags & vk::QueueFlagBits::eGraphics) &&
+                   (bine_family.queueFlags & vk::QueueFlagBits::eCompute) && bine_family.queueCount > 0;
         });
-        if (compute != families.end()) {
-            u32 count = 0;
-            if (const char* env = bb_env("BB_READBACK_QUEUE"); !env || env[0] != '0') {
-                readback_family = u32(compute - families.begin());
-                ++count;
+        if (bine_compute != bine_families.end()) {
+            u32 bine_count = 0;
+            if (const char* bine_env = bb_env("BB_READBACK_QUEUE"); !bine_env || bine_env[0] != '0') {
+                readback_family = u32(bine_compute - bine_families.begin());
+                ++bine_count;
             }
-            if (const char* env = bb_env("BB_FG_ASYNC");
-                env && env[0] == '1' && compute->queueCount > count) {
-                async_index = count++;
+            if (const char* bine_env = bb_env("BB_FG_ASYNC");
+                bine_env && bine_env[0] == '1' && bine_compute->queueCount > bine_count) {
+                bine_asyncIndex = bine_count++;
             }
-            if (count > 0) {
-                compute_family = u32(compute - families.begin());
-                queues.push_back({
+            if (bine_count > 0) {
+                compute_family = u32(bine_compute - bine_families.begin());
+                bine_queues.push_back({
                     .queueFamilyIndex = compute_family,
-                    .queueCount = count,
-                    .pQueuePriorities = compute_priorities.data(),
+                    .queueCount = bine_count,
+                    .pQueuePriorities = bine_computePriorities.data(),
                 });
             }
         }
@@ -452,221 +453,224 @@ void Instance::CreateDevice() {
 
     // BB_ROBUSTNESS=0 (an experiment: what the bounds checks cost the GPU): buffer and image
     // robustness off (null descriptors stay). Out-of-range reads are then undefined.
-    static const bool robust_access = !bb_env_off("BB_ROBUSTNESS");
+    static const bool bine_robustAccess = !bb_env_off("BB_ROBUSTNESS");
     // BB_V2_BINDLESS=1: the v2 fragment path reads sampled images and samplers from set-1
     // arrays (descriptor indexing, update-after-bind). Off: the device does not enable the
     // features at all and the translator never emits the arrays.
-    static const bool bindless_requested = bb_env_on("BB_V2_BINDLESS") != 0;
+    static const bool bine_bindlessRequested = bb_env_on("BB_V2_BINDLESS") != 0;
     // The features the port uses, of those the GPU has.
-    vk::PhysicalDeviceFeatures2 core{
+    const auto& bine_caps = features;
+    const auto& bine_caps12 = vk12_features;
+    const auto& bine_caps13 = vk13_features;
+    vk::PhysicalDeviceFeatures2 bine_core{
         .features{
-            .robustBufferAccess = robust_access && features.robustBufferAccess,
-            .imageCubeArray = features.imageCubeArray,
-            .independentBlend = features.independentBlend,
-            .geometryShader = features.geometryShader,
-            .tessellationShader = features.tessellationShader,
-            .sampleRateShading = features.sampleRateShading,
-            .dualSrcBlend = features.dualSrcBlend,
-            .logicOp = features.logicOp,
-            .multiDrawIndirect = features.multiDrawIndirect,
-            .depthClamp = features.depthClamp,
-            .depthBiasClamp = features.depthBiasClamp,
-            .fillModeNonSolid = features.fillModeNonSolid,
-            .depthBounds = features.depthBounds,
-            .wideLines = features.wideLines,
-            .multiViewport = features.multiViewport,
-            .samplerAnisotropy = features.samplerAnisotropy,
-            .occlusionQueryPrecise = features.occlusionQueryPrecise, // the game's queries
-            .vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics,
-            .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
-            .shaderImageGatherExtended = features.shaderImageGatherExtended,
-            .shaderStorageImageExtendedFormats = features.shaderStorageImageExtendedFormats,
-            .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
+            .robustBufferAccess = bine_robustAccess && bine_caps.robustBufferAccess,
+            .imageCubeArray = bine_caps.imageCubeArray,
+            .independentBlend = bine_caps.independentBlend,
+            .geometryShader = bine_caps.geometryShader,
+            .tessellationShader = bine_caps.tessellationShader,
+            .sampleRateShading = bine_caps.sampleRateShading,
+            .dualSrcBlend = bine_caps.dualSrcBlend,
+            .logicOp = bine_caps.logicOp,
+            .multiDrawIndirect = bine_caps.multiDrawIndirect,
+            .depthClamp = bine_caps.depthClamp,
+            .depthBiasClamp = bine_caps.depthBiasClamp,
+            .fillModeNonSolid = bine_caps.fillModeNonSolid,
+            .depthBounds = bine_caps.depthBounds,
+            .wideLines = bine_caps.wideLines,
+            .multiViewport = bine_caps.multiViewport,
+            .samplerAnisotropy = bine_caps.samplerAnisotropy,
+            .occlusionQueryPrecise = bine_caps.occlusionQueryPrecise, // the game's queries
+            .vertexPipelineStoresAndAtomics = bine_caps.vertexPipelineStoresAndAtomics,
+            .fragmentStoresAndAtomics = bine_caps.fragmentStoresAndAtomics,
+            .shaderImageGatherExtended = bine_caps.shaderImageGatherExtended,
+            .shaderStorageImageExtendedFormats = bine_caps.shaderStorageImageExtendedFormats,
+            .shaderStorageImageMultisample = bine_caps.shaderStorageImageMultisample,
             .shaderStorageImageWriteWithoutFormat =
-                features.shaderStorageImageWriteWithoutFormat, // FSR 3
+                bine_caps.shaderStorageImageWriteWithoutFormat, // FSR 3
             .shaderSampledImageArrayDynamicIndexing =
-                bindless_requested && features.shaderSampledImageArrayDynamicIndexing,
-            .shaderClipDistance = features.shaderClipDistance,
-            .shaderFloat64 = features.shaderFloat64,
-            .shaderInt64 = features.shaderInt64,
-            .shaderInt16 = features.shaderInt16,
-            .sparseBinding = features.sparseBinding,
-            .sparseResidencyBuffer = features.sparseResidencyBuffer,
+                bine_bindlessRequested && bine_caps.shaderSampledImageArrayDynamicIndexing,
+            .shaderClipDistance = bine_caps.shaderClipDistance,
+            .shaderFloat64 = bine_caps.shaderFloat64,
+            .shaderInt64 = bine_caps.shaderInt64,
+            .shaderInt16 = bine_caps.shaderInt16,
+            .sparseBinding = bine_caps.sparseBinding,
+            .sparseResidencyBuffer = bine_caps.sparseResidencyBuffer,
         },
     };
-    vk::PhysicalDeviceVulkan11Features enable11{
-        .storageBuffer16BitAccess = vk11.storageBuffer16BitAccess,
-        .shaderDrawParameters = vk11.shaderDrawParameters,
+    vk::PhysicalDeviceVulkan11Features bine_enable11{
+        .storageBuffer16BitAccess = bine_vk11.storageBuffer16BitAccess,
+        .shaderDrawParameters = bine_vk11.shaderDrawParameters,
     };
     // BB_V2_BINDLESS=1: the v2 fragment path reads sampled images and samplers from set-1
     // arrays (descriptor indexing, update-after-bind). Off: the device does not enable the
     // features at all and the translator never emits the arrays.
-    vk::PhysicalDeviceVulkan12Features enable12{
-        .samplerMirrorClampToEdge = vk12_features.samplerMirrorClampToEdge,
-        .drawIndirectCount = vk12_features.drawIndirectCount,
-        .storageBuffer8BitAccess = vk12_features.storageBuffer8BitAccess,
-        .shaderBufferInt64Atomics = vk12_features.shaderBufferInt64Atomics,
-        .shaderSharedInt64Atomics = vk12_features.shaderSharedInt64Atomics,
-        .shaderFloat16 = vk12_features.shaderFloat16,
-        .shaderInt8 = vk12_features.shaderInt8,
-        .descriptorIndexing = bindless_requested && vk12_features.descriptorIndexing,
+    vk::PhysicalDeviceVulkan12Features bine_enable12{
+        .samplerMirrorClampToEdge = bine_caps12.samplerMirrorClampToEdge,
+        .drawIndirectCount = bine_caps12.drawIndirectCount,
+        .storageBuffer8BitAccess = bine_caps12.storageBuffer8BitAccess,
+        .shaderBufferInt64Atomics = bine_caps12.shaderBufferInt64Atomics,
+        .shaderSharedInt64Atomics = bine_caps12.shaderSharedInt64Atomics,
+        .shaderFloat16 = bine_caps12.shaderFloat16,
+        .shaderInt8 = bine_caps12.shaderInt8,
+        .descriptorIndexing = bine_bindlessRequested && bine_caps12.descriptorIndexing,
         .shaderSampledImageArrayNonUniformIndexing =
-            bindless_requested && vk12_features.shaderSampledImageArrayNonUniformIndexing,
+            bine_bindlessRequested && bine_caps12.shaderSampledImageArrayNonUniformIndexing,
         .descriptorBindingSampledImageUpdateAfterBind =
-            bindless_requested && vk12_features.descriptorBindingSampledImageUpdateAfterBind,
+            bine_bindlessRequested && bine_caps12.descriptorBindingSampledImageUpdateAfterBind,
         .descriptorBindingPartiallyBound =
-            bindless_requested && vk12_features.descriptorBindingPartiallyBound,
-        .scalarBlockLayout = vk12_features.scalarBlockLayout,
-        .uniformBufferStandardLayout = vk12_features.uniformBufferStandardLayout,
-        .separateDepthStencilLayouts = vk12_features.separateDepthStencilLayouts,
-        .hostQueryReset = vk12_features.hostQueryReset,
-        .timelineSemaphore = vk12_features.timelineSemaphore,
-        .bufferDeviceAddress = vk12_features.bufferDeviceAddress,
-        .bufferDeviceAddressCaptureReplay = vk12_features.bufferDeviceAddressCaptureReplay,
-        .vulkanMemoryModel = vk12_features.vulkanMemoryModel,
-        .vulkanMemoryModelDeviceScope = vk12_features.vulkanMemoryModelDeviceScope,
-        .shaderOutputLayer = vk12_features.shaderOutputLayer,
+            bine_bindlessRequested && bine_caps12.descriptorBindingPartiallyBound,
+        .scalarBlockLayout = bine_caps12.scalarBlockLayout,
+        .uniformBufferStandardLayout = bine_caps12.uniformBufferStandardLayout,
+        .separateDepthStencilLayouts = bine_caps12.separateDepthStencilLayouts,
+        .hostQueryReset = bine_caps12.hostQueryReset,
+        .timelineSemaphore = bine_caps12.timelineSemaphore,
+        .bufferDeviceAddress = bine_caps12.bufferDeviceAddress,
+        .bufferDeviceAddressCaptureReplay = bine_caps12.bufferDeviceAddressCaptureReplay,
+        .vulkanMemoryModel = bine_caps12.vulkanMemoryModel,
+        .vulkanMemoryModelDeviceScope = bine_caps12.vulkanMemoryModelDeviceScope,
+        .shaderOutputLayer = bine_caps12.shaderOutputLayer,
     };
-    vk::PhysicalDeviceVulkan13Features enable13{
-        .robustImageAccess = robust_access && vk13_features.robustImageAccess,
-        .shaderDemoteToHelperInvocation = vk13_features.shaderDemoteToHelperInvocation,
-        .subgroupSizeControl = vk13_features.subgroupSizeControl,
-        .computeFullSubgroups = vk13_features.computeFullSubgroups,
-        .synchronization2 = vk13_features.synchronization2,
-        .dynamicRendering = vk13_features.dynamicRendering,
-        .shaderIntegerDotProduct = vk13_features.shaderIntegerDotProduct,
-        .maintenance4 = vk13_features.maintenance4,
+    vk::PhysicalDeviceVulkan13Features bine_enable13{
+        .robustImageAccess = bine_robustAccess && bine_caps13.robustImageAccess,
+        .shaderDemoteToHelperInvocation = bine_caps13.shaderDemoteToHelperInvocation,
+        .subgroupSizeControl = bine_caps13.subgroupSizeControl,
+        .computeFullSubgroups = bine_caps13.computeFullSubgroups,
+        .synchronization2 = bine_caps13.synchronization2,
+        .dynamicRendering = bine_caps13.dynamicRendering,
+        .shaderIntegerDotProduct = bine_caps13.shaderIntegerDotProduct,
+        .maintenance4 = bine_caps13.maintenance4,
     };
-    vk::PhysicalDeviceRobustness2FeaturesEXT robust{
-        .robustBufferAccess2 = robust_access, .robustImageAccess2 = robust_access,
+    vk::PhysicalDeviceRobustness2FeaturesEXT bine_robust{
+        .robustBufferAccess2 = bine_robustAccess, .robustImageAccess2 = bine_robustAccess,
         .nullDescriptor = true};
-    vk::PhysicalDeviceVertexAttributeDivisorFeatures divisor{
+    vk::PhysicalDeviceVertexAttributeDivisorFeatures bine_divisor{
         .vertexAttributeInstanceRateDivisor = true};
-    vk::PhysicalDeviceCustomBorderColorFeaturesEXT border{
+    vk::PhysicalDeviceCustomBorderColorFeaturesEXT bine_border{
         .customBorderColors = true, .customBorderColorWithoutFormat = true};
-    vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic3{
+    vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT bine_dynamic3{
         .extendedDynamicState3ColorWriteMask = dynamic_color_write_mask};
-    vk::PhysicalDeviceDepthClipControlFeaturesEXT clip_control{.depthClipControl = true};
-    vk::PhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{.depthClipEnable = true};
-    vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT vertex_input{
+    vk::PhysicalDeviceDepthClipControlFeaturesEXT bine_clipControl{.depthClipControl = true};
+    vk::PhysicalDeviceDepthClipEnableFeaturesEXT bine_clipEnable{.depthClipEnable = true};
+    vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT bine_vertexInput{
         .vertexInputDynamicState = true};
-    vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT list_restart_enable{
+    vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT bine_listRestartEnable{
         .primitiveTopologyListRestart = list_restart,
         .primitiveTopologyPatchListRestart = patch_list_restart};
-    vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric{
+    vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR bine_barycentric{
         .fragmentShaderBarycentric = true};
-    vk::PhysicalDeviceProvokingVertexFeaturesEXT provoking{.provokingVertexLast = true};
-    vk::PhysicalDeviceMaintenance5FeaturesKHR maintenance5{.maintenance5 = true};
-    vk::PhysicalDeviceMaintenance8FeaturesKHR maintenance8{.maintenance8 = true};
-    vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT feedback_layout{
+    vk::PhysicalDeviceProvokingVertexFeaturesEXT bine_provoking{.provokingVertexLast = true};
+    vk::PhysicalDeviceMaintenance5FeaturesKHR bine_maintenance5{.maintenance5 = true};
+    vk::PhysicalDeviceMaintenance8FeaturesKHR bine_maintenance8{.maintenance8 = true};
+    vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT bine_feedbackLayout{
         .attachmentFeedbackLoopLayout = true};
-    vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_state{
+    vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT bine_feedbackState{
         .attachmentFeedbackLoopDynamicState = true};
-    vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT atomic2{
+    vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT bine_atomic2{
         .shaderBufferFloat32AtomicMinMax = atomic_float_buffer_minmax,
         .shaderImageFloat32AtomicMinMax = atomic_float_image_minmax};
-    vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup{
-        .workgroupMemoryExplicitLayout = layout.workgroupMemoryExplicitLayout,
+    vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR bine_workgroup{
+        .workgroupMemoryExplicitLayout = bine_layout.workgroupMemoryExplicitLayout,
         .workgroupMemoryExplicitLayoutScalarBlockLayout =
-            layout.workgroupMemoryExplicitLayoutScalarBlockLayout,
+            bine_layout.workgroupMemoryExplicitLayoutScalarBlockLayout,
         .workgroupMemoryExplicitLayout16BitAccess = workgroup_layout_16bit};
-    vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT view3d{
-        .image2DViewOf3D = views.image2DViewOf3D, .sampler2DViewOf3D = views.sampler2DViewOf3D};
-    vk::PhysicalDeviceImageViewMinLodFeaturesEXT min_lod{.minLod = true};
-    vk::PhysicalDeviceShaderClockFeaturesKHR clock{.shaderSubgroupClock = subgroup_clock};
-    vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives_enable{
-        .computeDerivativeGroupQuads = derivatives.computeDerivativeGroupQuads,
+    vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT bine_view3d{
+        .image2DViewOf3D = bine_views.image2DViewOf3D, .sampler2DViewOf3D = bine_views.sampler2DViewOf3D};
+    vk::PhysicalDeviceImageViewMinLodFeaturesEXT bine_minLod{.minLod = true};
+    vk::PhysicalDeviceShaderClockFeaturesKHR bine_clock{.shaderSubgroupClock = subgroup_clock};
+    vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR bine_derivativesEnable{
+        .computeDerivativeGroupQuads = bine_derivatives.computeDerivativeGroupQuads,
         .computeDerivativeGroupLinear = derivatives_linear};
-    vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE mixed_dot{
+    vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE bine_mixedDot{
         .shaderMixedFloatDotProductFloat16AccFloat32 = true};
-    vk::PhysicalDeviceCooperativeMatrixFeaturesKHR matrix{.cooperativeMatrix = true};
-    vk::PhysicalDeviceShaderFloat8FeaturesEXT float8{.shaderFloat8 = true,
+    vk::PhysicalDeviceCooperativeMatrixFeaturesKHR bine_matrix{.cooperativeMatrix = true};
+    vk::PhysicalDeviceShaderFloat8FeaturesEXT bine_float8{.shaderFloat8 = true,
                                                       .shaderFloat8CooperativeMatrix = true};
-    vk::PhysicalDeviceCoherentMemoryFeaturesAMD coherent{.deviceCoherentMemory = true};
-    vk::PhysicalDevicePresentIdFeaturesKHR present_id{.presentId = true};
-    vk::PhysicalDeviceAntiLagFeaturesAMD anti_lag{.antiLag = true};
-    vk::PhysicalDeviceFaultFeaturesEXT fault{.deviceFault = true};
-    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipeline_properties{
+    vk::PhysicalDeviceCoherentMemoryFeaturesAMD bine_coherent{.deviceCoherentMemory = true};
+    vk::PhysicalDevicePresentIdFeaturesKHR bine_presentId{.presentId = true};
+    vk::PhysicalDeviceAntiLagFeaturesAMD bine_antiLag{.antiLag = true};
+    vk::PhysicalDeviceFaultFeaturesEXT bine_fault{.deviceFault = true};
+    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR bine_pipelineProperties{
         .pipelineExecutableInfo = true};
 
-    vk::DeviceCreateInfo create_info{
-        .queueCreateInfoCount = u32(queues.size()),
-        .pQueueCreateInfos = queues.data(),
+    vk::DeviceCreateInfo bine_createInfo{
+        .queueCreateInfoCount = u32(bine_queues.size()),
+        .pQueueCreateInfos = bine_queues.data(),
     };
-    void** tail = const_cast<void**>(&create_info.pNext);
-    Link(tail, core);
-    Link(tail, enable11);
-    Link(tail, enable12);
-    Link(tail, enable13);
-    Link(tail, robust);
-    Link(tail, divisor);
-    const auto link_if = [&](bool on, auto& features) {
-        if (on) {
-            Link(tail, features);
+    void** bine_tail = const_cast<void**>(&bine_createInfo.pNext);
+    Link(bine_tail, bine_core);
+    Link(bine_tail, bine_enable11);
+    Link(bine_tail, bine_enable12);
+    Link(bine_tail, bine_enable13);
+    Link(bine_tail, bine_robust);
+    Link(bine_tail, bine_divisor);
+    const auto bine_linkIf = [&](bool bine_on, auto& bine_features) {
+        if (bine_on) {
+            Link(bine_tail, bine_features);
         }
     };
-    link_if(ext.custom_border_color, border);
-    link_if(ext.dynamic_state_3, dynamic3);
-    link_if(ext.depth_clip_control, clip_control);
-    link_if(ext.depth_clip_enable, clip_enable);
-    link_if(ext.vertex_input_dynamic_state, vertex_input);
-    link_if(ext.list_restart, list_restart_enable);
-    link_if(ext.barycentric, barycentric);
-    link_if(ext.provoking_vertex, provoking);
-    link_if(ext.maintenance_5, maintenance5);
-    link_if(ext.maintenance_8, maintenance8);
-    link_if(ext.feedback_loop, feedback_layout);
-    link_if(ext.feedback_loop, feedback_state);
-    link_if(ext.atomic_float2, atomic2);
-    link_if(ext.workgroup_layout, workgroup);
-    link_if(ext.view_2d_of_3d, view3d);
-    link_if(ext.image_view_min_lod, min_lod);
-    link_if(ext.shader_clock, clock);
-    link_if(ext.compute_derivatives, derivatives_enable);
-    link_if(ext.mixed_float_dot, mixed_dot);
-    link_if(ext.cooperative_matrix, matrix);
-    link_if(ext.float8, float8);
-    link_if(ext.guest_uncached, coherent);
-    link_if(ext.present_id, present_id);
-    link_if(ext.anti_lag, anti_lag);
-    link_if(ext.device_fault, fault);
-    link_if(pipeline_stats, pipeline_properties);
+    bine_linkIf(ext.custom_border_color, bine_border);
+    bine_linkIf(ext.dynamic_state_3, bine_dynamic3);
+    bine_linkIf(ext.depth_clip_control, bine_clipControl);
+    bine_linkIf(ext.depth_clip_enable, bine_clipEnable);
+    bine_linkIf(ext.vertex_input_dynamic_state, bine_vertexInput);
+    bine_linkIf(ext.list_restart, bine_listRestartEnable);
+    bine_linkIf(ext.barycentric, bine_barycentric);
+    bine_linkIf(ext.provoking_vertex, bine_provoking);
+    bine_linkIf(ext.maintenance_5, bine_maintenance5);
+    bine_linkIf(ext.maintenance_8, bine_maintenance8);
+    bine_linkIf(ext.feedback_loop, bine_feedbackLayout);
+    bine_linkIf(ext.feedback_loop, bine_feedbackState);
+    bine_linkIf(ext.atomic_float2, bine_atomic2);
+    bine_linkIf(ext.workgroup_layout, bine_workgroup);
+    bine_linkIf(ext.view_2d_of_3d, bine_view3d);
+    bine_linkIf(ext.image_view_min_lod, bine_minLod);
+    bine_linkIf(ext.shader_clock, bine_clock);
+    bine_linkIf(ext.compute_derivatives, bine_derivativesEnable);
+    bine_linkIf(ext.mixed_float_dot, bine_mixedDot);
+    bine_linkIf(ext.cooperative_matrix, bine_matrix);
+    bine_linkIf(ext.float8, bine_float8);
+    bine_linkIf(ext.guest_uncached, bine_coherent);
+    bine_linkIf(ext.present_id, bine_presentId);
+    bine_linkIf(ext.anti_lag, bine_antiLag);
+    bine_linkIf(ext.device_fault, bine_fault);
+    bine_linkIf(bine_pipelineStats, bine_pipelineProperties);
 
     // DLSS (optional bridge library) needs its own device extensions on NVIDIA GPUs.
-    const size_t own_extensions = enabled.size();
-    Dlss* dlss = Dlss::Get();
-    if (dlss) {
-        std::vector<const char*> dlss_extensions;
-        dlss->AppendDeviceExtensions(*instance, physical_device, dlss_extensions);
-        for (const char* name : dlss_extensions) {
-            if (std::ranges::none_of(enabled,
-                                     [&](const char* e) { return std::string_view{e} == name; })) {
-                enabled.push_back(name);
+    const size_t bine_ownExtensions = bine_enabled.size();
+    Dlss* bine_dlss = Dlss::Get();
+    if (bine_dlss) {
+        std::vector<const char*> bine_dlssExtensions;
+        bine_dlss->AppendDeviceExtensions(*instance, physical_device, bine_dlssExtensions);
+        for (const char* bine_name : bine_dlssExtensions) {
+            if (std::ranges::none_of(bine_enabled,
+                                     [&](const char* bine_e) { return std::string_view{bine_e} == bine_name; })) {
+                bine_enabled.push_back(bine_name);
             }
         }
     }
-    const auto create = [&] {
-        create_info.enabledExtensionCount = u32(enabled.size());
-        create_info.ppEnabledExtensionNames = enabled.data();
-        return physical_device.createDeviceUnique(create_info);
+    const auto bine_create = [&] {
+        bine_createInfo.enabledExtensionCount = u32(bine_enabled.size());
+        bine_createInfo.ppEnabledExtensionNames = bine_enabled.data();
+        return physical_device.createDeviceUnique(bine_createInfo);
     };
-    auto created = create();
-    if (created.result != vk::Result::eSuccess && enabled.size() > own_extensions) {
+    auto bine_created = bine_create();
+    if (bine_created.result != vk::Result::eSuccess && bine_enabled.size() > bine_ownExtensions) {
         // The driver advertises NGX's extensions, but they need what the system may lack
         // (libcuda.so.1 where the AppImage's loader looks, the NVIDIA UVM module):
         // ErrorInitializationFailed. DLSS is optional: again without them (#135, #147).
         LOG_WARNING(Render_Vulkan, "Device creation with the DLSS extensions failed ({}): "
-                    "again without them", vk::to_string(created.result));
-        if (dlss) {
-            dlss->Disable("the Vulkan device does not start with NGX's extensions: NVIDIA's "
+                    "again without them", vk::to_string(bine_created.result));
+        if (bine_dlss) {
+            bine_dlss->Disable("the Vulkan device does not start with NGX's extensions: NVIDIA's "
                           "libcuda.so.1 or the nvidia-uvm module is missing");
         }
-        enabled.resize(own_extensions);
-        created = create();
+        bine_enabled.resize(bine_ownExtensions);
+        bine_created = bine_create();
     }
-    device = Check<"create the Vulkan device">(std::move(created));
+    device = Check<"create the Vulkan device">(std::move(bine_created));
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
-    bindless = bindless_requested && vk12_features.descriptorIndexing &&
+    bindless = bine_bindlessRequested && vk12_features.descriptorIndexing &&
                features.shaderSampledImageArrayDynamicIndexing &&
                vk12_features.shaderSampledImageArrayNonUniformIndexing &&
                vk12_features.descriptorBindingSampledImageUpdateAfterBind &&
@@ -682,58 +686,58 @@ void Instance::CreateDevice() {
                properties.limits.maxPushConstantsSize >=
                    Shader::AbiV2::BindlessPushOffset +
                        sizeof(Shader::AbiV2::BindlessPushData);
-    if (bindless_requested) {
+    if (bine_bindlessRequested) {
         std::printf("V2 bindless: %s\n", bindless ? "device support ok" : "unsupported");
     }
     // An extension the driver lists and enables but whose commands it does not resolve counts
     // as missing: calling them jumped to address 0 (NVIDIA 595, #161; Intel ANV, #177).
-    const auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
-    const auto require = [](bool& flag, const void* command, const char* name) {
-        if (flag && !command) {
+    const auto& bine_dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const auto bine_require = [](bool& bine_flag, const void* bine_command, const char* bine_name) {
+        if (bine_flag && !bine_command) {
             LOG_WARNING(Render_Vulkan, "{} is enabled but its commands are not resolved: off",
-                        name);
-            flag = false;
+                        bine_name);
+            bine_flag = false;
         }
     };
-    require(pipeline_stats,
-            reinterpret_cast<const void*>(dispatch.vkGetPipelineExecutablePropertiesKHR),
+    bine_require(bine_pipelineStats,
+            reinterpret_cast<const void*>(bine_dispatch.vkGetPipelineExecutablePropertiesKHR),
             VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
-    require(pipeline_stats,
-            reinterpret_cast<const void*>(dispatch.vkGetPipelineExecutableStatisticsKHR),
+    bine_require(bine_pipelineStats,
+            reinterpret_cast<const void*>(bine_dispatch.vkGetPipelineExecutableStatisticsKHR),
             VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
-    BbShaderStats::SetAvailable(pipeline_stats);
-    require(ext.buffer_marker, reinterpret_cast<const void*>(dispatch.vkCmdWriteBufferMarkerAMD),
+    BbShaderStats::SetAvailable(bine_pipelineStats);
+    bine_require(ext.buffer_marker, reinterpret_cast<const void*>(bine_dispatch.vkCmdWriteBufferMarkerAMD),
             VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
-    require(ext.vertex_input_dynamic_state,
-            reinterpret_cast<const void*>(dispatch.vkCmdSetVertexInputEXT),
+    bine_require(ext.vertex_input_dynamic_state,
+            reinterpret_cast<const void*>(bine_dispatch.vkCmdSetVertexInputEXT),
             VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
-    require(ext.dynamic_state_3,
-            reinterpret_cast<const void*>(dispatch.vkCmdSetColorWriteMaskEXT),
+    bine_require(ext.dynamic_state_3,
+            reinterpret_cast<const void*>(bine_dispatch.vkCmdSetColorWriteMaskEXT),
             VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
-    require(ext.memory_fd, reinterpret_cast<const void*>(dispatch.vkGetMemoryFdKHR),
+    bine_require(ext.memory_fd, reinterpret_cast<const void*>(bine_dispatch.vkGetMemoryFdKHR),
             VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     ext.dma_buf = ext.dma_buf && ext.memory_fd;
-    require(ext.memory_host,
-            reinterpret_cast<const void*>(dispatch.vkGetMemoryHostPointerPropertiesEXT),
+    bine_require(ext.memory_host,
+            reinterpret_cast<const void*>(bine_dispatch.vkGetMemoryHostPointerPropertiesEXT),
             VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-    ASSERT_MSG(dispatch.vkCmdPushDescriptorSetKHR,
+    ASSERT_MSG(bine_dispatch.vkCmdPushDescriptorSetKHR,
                "the driver does not resolve vkCmdPushDescriptorSetKHR (VK_KHR_push_descriptor)");
-    if (dlss) {
-        dlss->Initialize(*instance, physical_device, *device);
+    if (bine_dlss) {
+        bine_dlss->Initialize(*instance, physical_device, *device);
     }
     graphics_queue = device->getQueue(graphics_family, 0);
     if (readback_family != NoFamily) {
         readback_queue = device->getQueue(readback_family, 0);
         LOG_INFO(Render_Vulkan, "Readback queue: family {}", readback_family);
     }
-    if (async_index != NoFamily) {
-        async_compute_queue = device->getQueue(compute_family, async_index);
-        LOG_INFO(Render_Vulkan, "Async compute queue: family {} queue {}", compute_family, async_index);
+    if (bine_asyncIndex != NoFamily) {
+        async_compute_queue = device->getQueue(compute_family, bine_asyncIndex);
+        LOG_INFO(Render_Vulkan, "Async compute queue: family {} queue {}", compute_family, bine_asyncIndex);
     }
 }
 
 void Instance::CreateAllocator() {
-    const VmaVulkanFunctions functions{
+    const VmaVulkanFunctions bine_functions{
         .vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
@@ -743,39 +747,39 @@ void Instance::CreateAllocator() {
         std::atomic<u64> block_n, block_b, dedicated_n, dedicated_b, freed_n, freed_b;
         std::atomic<u32> printed;
     };
-    static AllocKinds kinds{};
-    static VkDeviceSize vma_block_size = 0;
-    static const auto note = [](VkDeviceSize size, bool alloc) {
+    static AllocKinds bine_kinds{};
+    static VkDeviceSize bine_vmaBlockSize = 0;
+    static const auto bine_note = [](VkDeviceSize bine_size, bool bine_alloc) {
         // BB_BIG_ALLOC_STACKS=1 (diagnostics): who allocates device memory of 64 MiB and more (the
         // first 60, with the call stack: module+offset).
-        static const bool stacks = bb_env_on("BB_BIG_ALLOC_STACKS");
-        static std::atomic<u32> stacks_printed{0};
-        if (stacks && alloc && size >= (VkDeviceSize{64} << 20) && size != vma_block_size &&
-            stacks_printed.fetch_add(1) < 60) {
-            void* frames[24];
-            const int depth = backtrace(frames, 24);
-            std::printf("Big allocation: %llu MiB, from:\n", (unsigned long long)(size >> 20));
+        static const bool bine_stacks = bb_env_on("BB_BIG_ALLOC_STACKS");
+        static std::atomic<u32> bine_stacksPrinted{0};
+        if (bine_stacks && bine_alloc && bine_size >= (VkDeviceSize{64} << 20) && bine_size != bine_vmaBlockSize &&
+            bine_stacksPrinted.fetch_add(1) < 60) {
+            void* bine_frames[24];
+            const int bine_depth = backtrace(bine_frames, 24);
+            std::printf("Big allocation: %llu MiB, from:\n", (unsigned long long)(bine_size >> 20));
             std::fflush(stdout);
-            backtrace_symbols_fd(frames, depth, 1);
+            backtrace_symbols_fd(bine_frames, bine_depth, 1);
         }
-        if (alloc) {
-            (size == vma_block_size ? kinds.block_n : kinds.dedicated_n).fetch_add(1);
-            (size == vma_block_size ? kinds.block_b : kinds.dedicated_b).fetch_add(size);
+        if (bine_alloc) {
+            (bine_size == bine_vmaBlockSize ? bine_kinds.block_n : bine_kinds.dedicated_n).fetch_add(1);
+            (bine_size == bine_vmaBlockSize ? bine_kinds.block_b : bine_kinds.dedicated_b).fetch_add(bine_size);
         } else {
-            kinds.freed_n.fetch_add(1);
-            kinds.freed_b.fetch_add(size);
+            bine_kinds.freed_n.fetch_add(1);
+            bine_kinds.freed_b.fetch_add(bine_size);
         }
-        const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
-        if (now - kinds.printed.load(std::memory_order_relaxed) >= 10) {
-            kinds.printed.store(now, std::memory_order_relaxed);
+        const u32 bine_now = BbStats::coarse_second.load(std::memory_order_relaxed);
+        if (bine_now - bine_kinds.printed.load(std::memory_order_relaxed) >= 10) {
+            bine_kinds.printed.store(bine_now, std::memory_order_relaxed);
             std::printf("Device memory (10 s): %llu VMA blocks %llu MiB, %llu dedicated %llu MiB "
                         "allocated; %llu freed %llu MiB; new mirrors %llu MiB (promoted %llu, merged %llu, compacted %llu), new images %llu MiB\n",
-                        (unsigned long long)kinds.block_n.exchange(0),
-                        (unsigned long long)(kinds.block_b.exchange(0) >> 20),
-                        (unsigned long long)kinds.dedicated_n.exchange(0),
-                        (unsigned long long)(kinds.dedicated_b.exchange(0) >> 20),
-                        (unsigned long long)kinds.freed_n.exchange(0),
-                        (unsigned long long)(kinds.freed_b.exchange(0) >> 20),
+                        (unsigned long long)bine_kinds.block_n.exchange(0),
+                        (unsigned long long)(bine_kinds.block_b.exchange(0) >> 20),
+                        (unsigned long long)bine_kinds.dedicated_n.exchange(0),
+                        (unsigned long long)(bine_kinds.dedicated_b.exchange(0) >> 20),
+                        (unsigned long long)bine_kinds.freed_n.exchange(0),
+                        (unsigned long long)(bine_kinds.freed_b.exchange(0) >> 20),
                         (unsigned long long)(BbStats::mirror_new_bytes.exchange(0) >> 20),
                         (unsigned long long)(BbStats::mirror_new_by[0].exchange(0) >> 20),
                         (unsigned long long)(BbStats::mirror_new_by[1].exchange(0) >> 20),
@@ -783,89 +787,89 @@ void Instance::CreateAllocator() {
                         (unsigned long long)(BbStats::image_new_bytes.exchange(0) >> 20));
         }
     };
-    static const VmaDeviceMemoryCallbacks callbacks{
-        .pfnAllocate = [](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize size, void*) {
-            BbStats::device_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-            note(size, true);
+    static const VmaDeviceMemoryCallbacks bine_callbacks{
+        .pfnAllocate = [](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize bine_size, void*) {
+            BbStats::device_alloc_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+            bine_note(bine_size, true);
         },
-        .pfnFree = [](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize size, void*) {
-            BbStats::device_free_bytes.fetch_add(size, std::memory_order_relaxed);
-            note(size, false);
+        .pfnFree = [](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize bine_size, void*) {
+            BbStats::device_free_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+            bine_note(bine_size, false);
         },
     };
     // 64 MiB blocks (VMA's default is 256): a block goes back to the driver only once empty,
     // and images freed here and there (the texture collector) left big blocks mostly empty
     // and held. BB_VMA_BLOCK_MB=N.
-    static const VkDeviceSize block_size = [] {
-        const char* env = bb_env("BB_VMA_BLOCK_MB");
-        return VkDeviceSize(env ? std::max(1ul, std::strtoul(env, nullptr, 10)) : 64ul) << 20;
+    static const VkDeviceSize bine_blockSize = [] {
+        const char* bine_env = bb_env("BB_VMA_BLOCK_MB");
+        return VkDeviceSize(bine_env ? std::max(1ul, std::strtoul(bine_env, nullptr, 10)) : 64ul) << 20;
     }();
-    vma_block_size = block_size;
-    const VmaAllocatorCreateInfo info{
+    bine_vmaBlockSize = bine_blockSize;
+    const VmaAllocatorCreateInfo bine_info{
         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
         .physicalDevice = physical_device,
         .device = *device,
-        .preferredLargeHeapBlockSize = block_size,
-        .pDeviceMemoryCallbacks = &callbacks,
-        .pVulkanFunctions = &functions,
+        .preferredLargeHeapBlockSize = bine_blockSize,
+        .pDeviceMemoryCallbacks = &bine_callbacks,
+        .pVulkanFunctions = &bine_functions,
         .instance = *instance,
         .vulkanApiVersion = TargetVulkanApiVersion,
     };
-    Check<"create the memory allocator">(vk::Result(vmaCreateAllocator(&info, &allocator)));
+    Check<"create the memory allocator">(vk::Result(vmaCreateAllocator(&bine_info, &allocator)));
     stats_instance = this;
 }
 
-void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes) {
-    block_bytes = allocation_bytes = 0;
+void VmaDeviceUsage(u64& bine_blockBytes, u64& bine_allocationBytes) {
+    bine_blockBytes = bine_allocationBytes = 0;
     if (!stats_instance) {
         return;
     }
-    const auto& memory = stats_instance->GetMemoryProperties();
-    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
-    vmaGetHeapBudgets(stats_instance->GetAllocator(), budgets.data());
-    for (u32 heap = 0; heap < memory.memoryHeapCount; ++heap) {
-        if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
-            block_bytes += budgets[heap].statistics.blockBytes;
-            allocation_bytes += budgets[heap].statistics.allocationBytes;
+    const auto& bine_memory = stats_instance->GetMemoryProperties();
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> bine_budgets{};
+    vmaGetHeapBudgets(stats_instance->GetAllocator(), bine_budgets.data());
+    for (u32 bine_heap = 0; bine_heap < bine_memory.memoryHeapCount; ++bine_heap) {
+        if (bine_memory.memoryHeaps[bine_heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            bine_blockBytes += bine_budgets[bine_heap].statistics.blockBytes;
+            bine_allocationBytes += bine_budgets[bine_heap].statistics.allocationBytes;
         }
     }
 }
 
-void VmaDeviceBudget(u64& usage_bytes, u64& budget_bytes) {
-    usage_bytes = budget_bytes = 0;
+void VmaDeviceBudget(u64& bine_usageBytes, u64& bine_budgetBytes) {
+    bine_usageBytes = bine_budgetBytes = 0;
     if (!stats_instance) {
         return;
     }
-    const auto& memory = stats_instance->GetMemoryProperties();
-    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
-    vmaGetHeapBudgets(stats_instance->GetAllocator(), budgets.data());
-    for (u32 heap = 0; heap < memory.memoryHeapCount; ++heap) {
-        if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
-            usage_bytes += budgets[heap].usage;
-            budget_bytes += budgets[heap].budget;
+    const auto& bine_memory = stats_instance->GetMemoryProperties();
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> bine_budgets{};
+    vmaGetHeapBudgets(stats_instance->GetAllocator(), bine_budgets.data());
+    for (u32 bine_heap = 0; bine_heap < bine_memory.memoryHeapCount; ++bine_heap) {
+        if (bine_memory.memoryHeaps[bine_heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            bine_usageBytes += bine_budgets[bine_heap].usage;
+            bine_budgetBytes += bine_budgets[bine_heap].budget;
         }
     }
 }
 
 void Instance::ComputeMemoryBudget() {
-    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
-    vk::PhysicalDeviceMemoryProperties2 props{.pNext = ext.memory_budget ? &budget : nullptr};
-    physical_device.getMemoryProperties2(&props);
-    const auto& heaps = props.memoryProperties;
-    u64 initial_usage = 0;
-    u64 local_memory = 0;
-    for (u32 i = 0; i < heaps.memoryHeapCount; ++i) {
-        const bool local = bool(heaps.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal);
-        if (!local && !IsIntegrated()) {
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT bine_budget{};
+    vk::PhysicalDeviceMemoryProperties2 bine_props{.pNext = ext.memory_budget ? &bine_budget : nullptr};
+    physical_device.getMemoryProperties2(&bine_props);
+    const auto& bine_heaps = bine_props.memoryProperties;
+    u64 bine_initialUsage = 0;
+    u64 bine_localMemory = 0;
+    for (u32 bine_i = 0; bine_i < bine_heaps.memoryHeapCount; ++bine_i) {
+        const bool bine_local = bool(bine_heaps.memoryHeaps[bine_i].flags & vk::MemoryHeapFlagBits::eDeviceLocal);
+        if (!bine_local && !IsIntegrated()) {
             continue; // system memory of discrete GPUs does not count
         }
-        counted_heaps.push_back(i);
-        local_memory += local ? heaps.memoryHeaps[i].size : 0;
+        counted_heaps.push_back(bine_i);
+        bine_localMemory += bine_local ? bine_heaps.memoryHeaps[bine_i].size : 0;
         if (ext.memory_budget) {
-            initial_usage += budget.heapUsage[i];
-            total_memory_budget += budget.heapBudget[i];
+            bine_initialUsage += bine_budget.heapUsage[bine_i];
+            total_memory_budget += bine_budget.heapBudget[bine_i];
         } else {
-            total_memory_budget += heaps.memoryHeaps[i].size;
+            total_memory_budget += bine_heaps.memoryHeaps[bine_i].size;
         }
     }
     if (VramLimit() != 0) {
@@ -877,153 +881,154 @@ void Instance::ComputeMemoryBudget() {
         return;
     }
     // At least 8 GiB left for the system on integrated GPUs.
-    const s64 available = s64(total_memory_budget - initial_usage);
-    total_memory_budget = u64(std::max<s64>(available - s64(8_GB), s64(local_memory)));
+    const s64 bine_available = s64(total_memory_budget - bine_initialUsage);
+    total_memory_budget = u64(std::max<s64>(bine_available - s64(8_GB), s64(bine_localMemory)));
 }
 
 u64 Instance::GetDeviceMemoryUsage() const {
-    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
-    vk::PhysicalDeviceMemoryProperties2 props{.pNext = &budget};
-    physical_device.getMemoryProperties2(&props);
-    u64 usage = 0;
-    for (const u32 heap : counted_heaps) {
-        usage += budget.heapUsage[heap];
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT bine_budget{};
+    vk::PhysicalDeviceMemoryProperties2 bine_props{.pNext = &bine_budget};
+    physical_device.getMemoryProperties2(&bine_props);
+    u64 bine_usage = 0;
+    for (const u32 bine_heap : counted_heaps) {
+        bine_usage += bine_budget.heapUsage[bine_heap];
     }
-    return usage;
+    return bine_usage;
 }
 
 u64 Instance::GetDeviceMemoryBudgetNow() const {
-    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
-    vk::PhysicalDeviceMemoryProperties2 props{.pNext = &budget};
-    physical_device.getMemoryProperties2(&props);
-    u64 total = 0;
-    for (const u32 heap : counted_heaps) {
-        total += budget.heapBudget[heap];
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT bine_budget{};
+    vk::PhysicalDeviceMemoryProperties2 bine_props{.pNext = &bine_budget};
+    physical_device.getMemoryProperties2(&bine_props);
+    u64 bine_total = 0;
+    for (const u32 bine_heap : counted_heaps) {
+        bine_total += bine_budget.heapBudget[bine_heap];
     }
-    return VramLimit() != 0 ? std::min(total, VramLimit()) : total;
+    return VramLimit() != 0 ? std::min(bine_total, VramLimit()) : bine_total;
 }
 
 void Instance::ReadFormats() {
-    const auto read = [&](vk::Format format) {
-        if (!format_features.contains(format)) {
-            vk::FormatProperties3 props3{};
-            vk::FormatProperties2 props2{.pNext = &props3};
-            physical_device.getFormatProperties2(format, &props2);
-            vk::FormatFeatureFlags2 features = props3.optimalTilingFeatures | props3.bufferFeatures;
+    const auto bine_read = [&](vk::Format bine_format) {
+        if (!format_features.contains(bine_format)) {
+            vk::FormatProperties3 bine_props3{};
+            vk::FormatProperties2 bine_props2{.pNext = &bine_props3};
+            physical_device.getFormatProperties2(bine_format, &bine_props2);
+            vk::FormatFeatureFlags2 bine_features = bine_props3.optimalTilingFeatures | bine_props3.bufferFeatures;
             if (ImitateNvidia()) {
-                features &= ~NvidiaMissingFeatures(format);
+                bine_features &= ~NvidiaMissingFeatures(bine_format);
             }
-            format_features.emplace(format, features);
+            format_features.emplace(bine_format, bine_features);
         }
     };
-    for (const auto& format : GcnToVk::SurfaceFormats()) {
-        read(format.vk_format);
+    for (const auto& bine_format : GcnToVk::SurfaceFormats()) {
+        bine_read(bine_format.vk_format);
     }
-    for (const auto& format : GcnToVk::DepthFormats()) {
-        read(format.vk_format);
+    for (const auto& bine_format : GcnToVk::DepthFormats()) {
+        bine_read(bine_format.vk_format);
     }
     // Stand-ins and the presenter's formats.
-    for (const auto format : {vk::Format::eA2R10G10B10UnormPack32, vk::Format::eB8G8R8A8Unorm,
-                              vk::Format::eB8G8R8A8Srgb, vk::Format::eD24UnormS8Uint,
-                              vk::Format::eD32SfloatS8Uint, vk::Format::eR8Unorm,
-                              vk::Format::eR8G8Unorm}) {
-        read(format);
+    for (const auto bine_format : {vk::Format::eR8G8Unorm, vk::Format::eR8Unorm,
+                              vk::Format::eD32SfloatS8Uint, vk::Format::eD24UnormS8Uint,
+                              vk::Format::eB8G8R8A8Srgb, vk::Format::eB8G8R8A8Unorm,
+                              vk::Format::eA2R10G10B10UnormPack32}) {
+        bine_read(bine_format);
     }
 
     // Views of other formats on block compressed images.
-    const auto block_view = physical_device.getImageFormatProperties2(vk::PhysicalDeviceImageFormatInfo2{
-        .format = vk::Format::eBc1RgbaUnormBlock,
-        .type = vk::ImageType::e2D,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled,
-        .flags = vk::ImageCreateFlagBits::eBlockTexelViewCompatible,
-    });
-    block_texel_view = block_view.result == vk::Result::eSuccess;
+    vk::PhysicalDeviceImageFormatInfo2 bine_viewInfo{};
+    bine_viewInfo.format = vk::Format::eBc1RgbaUnormBlock;
+    bine_viewInfo.type = vk::ImageType::e2D;
+    bine_viewInfo.tiling = vk::ImageTiling::eOptimal;
+    bine_viewInfo.usage = vk::ImageUsageFlagBits::eSampled;
+    bine_viewInfo.flags = vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
+    const vk::ResultValue<vk::ImageFormatProperties2> bine_blockView =
+        physical_device.getImageFormatProperties2(bine_viewInfo);
+    block_texel_view = vk::Result::eSuccess == bine_blockView.result;
 
-    for (const auto& format : GcnToVk::SurfaceFormats()) {
-        if (!IsFormatSupported(format.vk_format, format.flags)) {
+    for (const auto& bine_format : GcnToVk::SurfaceFormats()) {
+        if (!IsFormatSupported(bine_format.vk_format, bine_format.flags)) {
             LOG_WARNING(Render_Vulkan, "Format {} (data {}, number {}) lacks {}",
-                        vk::to_string(format.vk_format), u32(format.data_format),
-                        u32(format.number_format),
-                        vk::to_string(format.flags & ~FormatFeatures(format.vk_format)));
+                        vk::to_string(bine_format.vk_format), u32(bine_format.data_format),
+                        u32(bine_format.number_format),
+                        vk::to_string(bine_format.flags & ~FormatFeatures(bine_format.vk_format)));
         }
     }
-    for (const auto& format : GcnToVk::DepthFormats()) {
-        if (!IsFormatSupported(format.vk_format, format.flags)) {
+    for (const auto& bine_format : GcnToVk::DepthFormats()) {
+        if (!IsFormatSupported(bine_format.vk_format, bine_format.flags)) {
             LOG_WARNING(Render_Vulkan, "Depth format {} (z {}, stencil {}) lacks {}",
-                        vk::to_string(format.vk_format), u32(format.z_format),
-                        u32(format.stencil_format),
-                        vk::to_string(format.flags & ~FormatFeatures(format.vk_format)));
+                        vk::to_string(bine_format.vk_format), u32(bine_format.z_format),
+                        u32(bine_format.stencil_format),
+                        vk::to_string(bine_format.flags & ~FormatFeatures(bine_format.vk_format)));
         }
     }
 }
 
 vk::ResultValue<vk::ImageFormatProperties2> Instance::GetImageFormatProperties(
-    vk::Format format, vk::ImageType type, vk::ImageTiling tiling, vk::ImageUsageFlags usage,
-    vk::ImageCreateFlags flags) const {
-    const ImageFormatKey key{format, type, tiling, usage, flags};
+    vk::Format bine_format, vk::ImageType bine_type, vk::ImageTiling bine_tiling, vk::ImageUsageFlags bine_usage,
+    vk::ImageCreateFlags bine_flags) const {
+    const ImageFormatKey bine_key{bine_format, bine_type, bine_tiling, bine_usage, bine_flags};
     {
-        std::scoped_lock lock{image_format_mutex};
-        if (const auto it = image_format_cache.find(key); it != image_format_cache.end()) {
-            vk::ImageFormatProperties2 properties{};
-            properties.imageFormatProperties = it->second.properties;
-            return {it->second.result, std::move(properties)};
+        std::scoped_lock bine_lock{image_format_mutex};
+        if (const auto bine_it = image_format_cache.find(bine_key); bine_it != image_format_cache.end()) {
+            vk::ImageFormatProperties2 bine_properties{};
+            bine_properties.imageFormatProperties = bine_it->second.properties;
+            return {bine_it->second.result, std::move(bine_properties)};
         }
     }
-    auto answer = physical_device.getImageFormatProperties2(vk::PhysicalDeviceImageFormatInfo2{
-        .format = format,
-        .type = type,
-        .tiling = tiling,
-        .usage = usage,
-        .flags = flags,
+    auto bine_answer = physical_device.getImageFormatProperties2(vk::PhysicalDeviceImageFormatInfo2{
+        .format = bine_format,
+        .type = bine_type,
+        .tiling = bine_tiling,
+        .usage = bine_usage,
+        .flags = bine_flags,
     });
     // A refusal is as stable as the answer; running out of memory or a lost device is not.
-    if (answer.result == vk::Result::eSuccess ||
-        answer.result == vk::Result::eErrorFormatNotSupported) {
-        const ImageFormatValue value{.result = answer.result,
-                                     .properties = answer.value.imageFormatProperties};
-        std::scoped_lock lock{image_format_mutex};
-        image_format_cache.try_emplace(key, value);
+    if (bine_answer.result == vk::Result::eSuccess ||
+        bine_answer.result == vk::Result::eErrorFormatNotSupported) {
+        const ImageFormatValue bine_value{.result = bine_answer.result,
+                                     .properties = bine_answer.value.imageFormatProperties};
+        std::scoped_lock bine_lock{image_format_mutex};
+        image_format_cache.try_emplace(bine_key, bine_value);
     }
-    return answer;
+    return bine_answer;
 }
 
-vk::FormatFeatureFlags2 Instance::FormatFeatures(vk::Format format) const {
-    if (const auto it = format_features.find(format); it != format_features.end()) {
-        return it->second;
+vk::FormatFeatureFlags2 Instance::FormatFeatures(vk::Format bine_format) const {
+    if (const auto bine_it = format_features.find(bine_format); bine_it != format_features.end()) {
+        return bine_it->second;
     }
     // Not among the GCN formats: asked of the driver (rare; not cached, the table is shared).
-    vk::FormatProperties3 props3{};
-    vk::FormatProperties2 props2{.pNext = &props3};
-    physical_device.getFormatProperties2(format, &props2);
-    return props3.optimalTilingFeatures | props3.bufferFeatures;
+    vk::FormatProperties3 bine_props3{};
+    vk::FormatProperties2 bine_props2{.pNext = &bine_props3};
+    physical_device.getFormatProperties2(bine_format, &bine_props2);
+    return bine_props3.optimalTilingFeatures | bine_props3.bufferFeatures;
 }
 
-bool Instance::IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const {
-    return format == vk::Format::eUndefined || (FormatFeatures(format) & flags) == flags;
+bool Instance::IsFormatSupported(vk::Format bine_format, vk::FormatFeatureFlags2 bine_flags) const {
+    return bine_format == vk::Format::eUndefined || (FormatFeatures(bine_format) & bine_flags) == bine_flags;
 }
 
-vk::Format Instance::GetSupportedFormat(vk::Format format, vk::FormatFeatureFlags2 flags) const {
-    if (IsFormatSupported(format, flags)) [[likely]] {
-        return format;
+vk::Format Instance::GetSupportedFormat(vk::Format bine_format, vk::FormatFeatureFlags2 bine_flags) const {
+    if (IsFormatSupported(bine_format, bine_flags)) [[likely]] {
+        return bine_format;
     }
-    const auto first_supported = [&](std::initializer_list<vk::Format> candidates) {
-        for (const auto candidate : candidates) {
-            if (IsFormatSupported(candidate, flags)) {
-                return candidate;
+    const auto bine_firstSupported = [&](std::initializer_list<vk::Format> bine_candidates) {
+        for (const auto bine_candidate : bine_candidates) {
+            if (IsFormatSupported(bine_candidate, bine_flags)) {
+                return bine_candidate;
             }
         }
-        return format;
+        return bine_format;
     };
-    switch (format) {
+    switch (bine_format) {
     case vk::Format::eD16UnormS8Uint:
-        return first_supported({vk::Format::eD24UnormS8Uint, vk::Format::eD32SfloatS8Uint});
+        return bine_firstSupported({vk::Format::eD24UnormS8Uint, vk::Format::eD32SfloatS8Uint});
     case vk::Format::eR8Srgb:
-        return first_supported({vk::Format::eR8Unorm});
+        return bine_firstSupported({vk::Format::eR8Unorm});
     case vk::Format::eR8G8Srgb:
-        return first_supported({vk::Format::eR8G8Unorm});
+        return bine_firstSupported({vk::Format::eR8G8Unorm});
     default:
-        return format;
+        return bine_format;
     }
 }
 
