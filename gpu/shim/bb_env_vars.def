@@ -469,6 +469,7 @@ BB_ENV(BB_FAULT_WAIT, DEBUG, "=1: a fatal fault or GPU-library assertion keeps t
 BB_ENV(BB_DEBUG_OUT, DEBUG, "tools/debug_attach.sh sets it: the report file its gdb script writes")
 BB_ENV(BB_DEBUG_KEEP, DEBUG, "tools/debug_attach.sh --keep sets it: gdb detaches instead of killing the process")
 BB_ENV(BB_FSR411_POSTPASS, DEBUG, "=lds / orig: FSR 4.1.1 post pass variant")
+BB_ENV(BB_FSR411_SKIP_EMPTY_BORDER, TUNING, "=0: FSR 4.1.1 records model border clears (_post) that have no cells to write")
 BB_ENV(BB_FSR4_MODEL_CYCLE, DEBUG, "=N: the FSR 4 model switched to the next one every N frames")
 BB_ENV(BB_FSR4_PROFILE, DEBUG, "=1: FSR 4.1.1 GPU time per pass every 300 frames")
 BB_ENV(BB_FSR4_STATS, DEBUG, "=1: driver statistics of every FSR 4 pass (fsr4-bench --stats)")
@@ -746,6 +747,7 @@ BB_ENV(BB_VBLANK_HZ, INTERNAL, "=N (default 60, 0: 480): the guest vblank rate (
 
 // Build and packaging scripts (the game never reads these).
 BB_ENV(BB_FSR4CAP_CHECKED, BUILD, "internal to tools/fsr4cap: the tools were checked")
+BB_ENV(BB_FSR4CAP_OPT, BUILD, "=0: the FSR 4.1.1 asset build keeps AMD's SPIR-V (no bit-exact rewrites)")
 BB_ENV(BB_FSR4CAP_FP8, BUILD, "=1: also the FP8 FSR 4.1.1 variant through Proton's emulation; 0: never")
 BB_ENV(BB_FSR4CAP_ON_HOST, BUILD, "set: the FSR 4.1.1 capture runs without systemd-run")
 BB_ENV(BB_FSR4CAP_RUNNER, BUILD, "=steam: the FSR 4.1.1 capture uses Steam's runtime")
