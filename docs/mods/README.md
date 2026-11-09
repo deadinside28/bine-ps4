@@ -52,7 +52,7 @@ You do not need to read the C++ source. Every feature below has a page with a re
    after the next start. **F8** opens the frame debugger, not the mods page.
 
 5. **If something does not load**, read the log line for that mod. It names the reason
-   (`disabled`, `needs mods API 2`, `for CUSA00004, not for this game`, a manifest error, ...).
+   (`disabled`, `needs mods API 3`, `for CUSA00004, not for this game`, a manifest error, ...).
    The [FAQ](faq.md) lists the common cases.
 
 ## What a mod can do

@@ -12,6 +12,8 @@
 #include "common/decoder.h"
 #include "common/types.h"
 #include "game_profile.h"
+#include "shader/v2/inject.h"
+#include "upscale/v2_camera_tracker.h"
 
 #include "../../src/mod_api.h"
 
@@ -391,6 +393,53 @@ int LuaNowMs(lua_State* L) {
     return 1;
 }
 
+/// bine.set_inject_param(index, x, y, z, w): the live override of one injected shader's
+/// `mod_params[index]` (docs/mods/lua.md). Push constants only: no pipeline is rebuilt.
+int LuaSetInjectParam(lua_State* L) {
+    const lua_Integer index = luaL_checkinteger(L, 1);
+    if (index < 0 || index >= 4) {
+        return luaL_error(L, "set_inject_param: index must be 0..3");
+    }
+    const float x = static_cast<float>(luaL_checknumber(L, 2));
+    const float y = static_cast<float>(luaL_checknumber(L, 3));
+    const float z = static_cast<float>(luaL_checknumber(L, 4));
+    const float w = static_cast<float>(luaL_checknumber(L, 5));
+    GcnV2::Inject::SetLiveParam(static_cast<u32>(index), {x, y, z, w});
+    return 0;
+}
+
+/// bine.clear_inject_params(): the manifest's `[shader_inject] params` again.
+int LuaClearInjectParams(lua_State* L) {
+    GcnV2::Inject::ClearLiveParams();
+    return 0;
+}
+
+/// bine.camera_position()/bine.camera_forward(): the last committed scene camera in the world,
+/// or nil before the first one. The values are the render camera, not the player character.
+int LuaCameraPosition(lua_State* L) {
+    float position[3], forward[3];
+    if (!Vulkan::V2Camera::WorldCamera(position, forward)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    for (const float value : position) {
+        lua_pushnumber(L, static_cast<lua_Number>(value));
+    }
+    return 3;
+}
+
+int LuaCameraForward(lua_State* L) {
+    float position[3], forward[3];
+    if (!Vulkan::V2Camera::WorldCamera(position, forward)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    for (const float value : forward) {
+        lua_pushnumber(L, static_cast<lua_Number>(value));
+    }
+    return 3;
+}
+
 /// require_api(N): the script needs at least API N.  A newer build accepts an older script, never
 /// the other way around; the error is the load error of the script (docs/MODDING.md).
 int LuaRequireApi(lua_State* L) {
@@ -524,10 +573,18 @@ lua_State* NewState(Mod* mod, int& args_ref) {
     lua_register(L, "read_f32", LuaReadF32);
     lua_register(L, "now_ms", LuaNowMs);
     lua_register(L, "require_api", LuaRequireApi);
-    // bine.api_version: the API the running build implements.
-    lua_createtable(L, 0, 1);
+    // bine.api_version and the live shader/camera calls (docs/mods/lua.md).
+    lua_createtable(L, 0, 5);
     lua_pushinteger(L, BINE_MOD_API_VERSION);
     lua_setfield(L, -2, "api_version");
+    lua_pushcfunction(L, LuaSetInjectParam);
+    lua_setfield(L, -2, "set_inject_param");
+    lua_pushcfunction(L, LuaClearInjectParams);
+    lua_setfield(L, -2, "clear_inject_params");
+    lua_pushcfunction(L, LuaCameraPosition);
+    lua_setfield(L, -2, "camera_position");
+    lua_pushcfunction(L, LuaCameraForward);
+    lua_setfield(L, -2, "camera_forward");
     lua_setglobal(L, "bine");
     // The game's knowledge profile (profiles/<game>.toml): what a name means in this game.
     lua_createtable(L, 0, 1);

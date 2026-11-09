@@ -138,9 +138,9 @@ class ModInstallTests(unittest.TestCase):
     def test_rejects_api_paths_and_forbidden_files(self):
         newer = self.package(name='newer')
         (newer / 'mod.toml').write_text(
-            MANIFEST.format(id='example.mod', extra='').replace('api = 1', 'api = 2'),
+            MANIFEST.format(id='example.mod', extra='').replace('api = 1', 'api = 3'),
             encoding='utf-8')
-        with self.assertRaisesRegex(mod_install.PackageError, 'supports 1..1'):
+        with self.assertRaisesRegex(mod_install.PackageError, 'supports 1..2'):
             self.install(self.zip(newer))
 
         traversal = self.root / 'traversal.zip'

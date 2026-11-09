@@ -54,4 +54,13 @@ float MaxReprojectionError(const Camera& a_current, const Camera& a_previous,
                            const Camera& b_current, const Camera& b_previous, float width,
                            float height) noexcept;
 
+/// The last committed scene camera in the world, for the mods SDK (docs/mods/lua.md's
+/// `bine.camera_position()`/`bine.camera_forward()`): CameraMotion::CommitFrameCamera publishes
+/// it after it picks the pass whose depth the frame uses. The render thread writes, Lua reads;
+/// no lock, the values are a coherent-enough snapshot of one camera (a one-frame delay against
+/// the draw that runs now is expected). False before the first scene camera.
+void SetWorldCamera(const float position[3], const float forward[3]) noexcept;
+void ClearWorldCamera() noexcept;
+[[nodiscard]] bool WorldCamera(float position[3], float forward[3]) noexcept;
+
 } // namespace Vulkan::V2Camera

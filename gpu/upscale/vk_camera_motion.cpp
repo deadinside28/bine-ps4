@@ -530,6 +530,15 @@ void CameraMotion::CommitFrameCamera() {
     previous = current;
     current = pass_camera;
     committed = true;
+    // The mods SDK follows the scene camera (docs/mods/lua.md): publish the same camera the
+    // motion vectors and the upscaler use, not a side pass's.
+    if (current.valid) {
+        float position[3], up[3], right[3], forward[3];
+        CameraVectors(position, up, right, forward);
+        V2Camera::SetWorldCamera(position, forward);
+    } else {
+        V2Camera::ClearWorldCamera();
+    }
     if (V2Camera::GetMode() == V2Camera::Mode::Verify && !pass_universal) {
         VerifyUniversalCamera();
     }
