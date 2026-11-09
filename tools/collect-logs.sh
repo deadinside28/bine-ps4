@@ -358,7 +358,23 @@ EOF
 stamp=$(date '+%Y%m%d-%H%M%S')
 archive=$(mktemp "$out_dir/bine-support-$stamp-XXXXXX.tar.gz")
 chmod 600 -- "$archive"
-tar --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$tmp" .
+if ! (command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 &&
+      tar --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$tmp" . 2>/dev/null); then
+    if [[ -n $python ]]; then
+        "$python" - "$tmp" "$archive" <<'PY'
+import os, sys, tarfile
+src, dst = sys.argv[1], sys.argv[2]
+def clean(ti):
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = ""
+    return ti
+with tarfile.open(dst, "w:gz") as tf:
+    tf.add(src, arcname=".", filter=clean)
+PY
+    else
+        tar --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$tmp" .
+    fi
+fi
 archive_final=1
 
 printf 'Log archive: %s\n' "$archive"
