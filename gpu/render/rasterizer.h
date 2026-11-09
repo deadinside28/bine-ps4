@@ -480,6 +480,9 @@ private:
     void CutPendingPassBefore(const RenderState& state);
     /// BB_PASS_MT: the BbGnmConsts chunk-resolution generation current at this pass boundary.
     [[nodiscard]] u64 PassGeneration() const;
+    /// ChunkEpoch::StampHolds, answered from a validated pass preflight stamp when one vouches
+    /// for the range (BB_PASS_WORKERS; pass_mt.h), else in full.
+    [[nodiscard]] bool PassEpochHolds(u64 stored, VAddr address, u64 size) const;
     /// BB_SHADER_V2=verify: draws `pipeline`'s draw into two scratch targets, once with the old
     /// pipeline and once with this one, and compares them after finishing the GPU.
     void VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderState& state, bool is_indexed,

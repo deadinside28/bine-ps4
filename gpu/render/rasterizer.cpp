@@ -581,6 +581,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     BB_SECTION(DrawRecord);
     if (PassMt::Enabled()) {
         PassMt::NoteDraw();
+        // Before this draw's first BindResources: a generation move during it must reject the
+        // pass this draw opens (a pass's slices are captured after binding).
+        PassMt::NotePassStart(PassGeneration());
     }
     FlushForIdleGpu();
     buffer_cache.NewPacket();

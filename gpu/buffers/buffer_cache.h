@@ -573,8 +573,9 @@ private:
         bool chunks = false; ///< `digest` valid
     };
     static BindMemoStamp BindMemoStampNow(VAddr address, u64 size);
-    /// Whether the key's epoch still holds (the global epoch, or the range's chunk digest).
-    static bool BindMemoHolds(const BindMemoKey& key, VAddr address, u64 size);
+    /// Whether the key's epoch still holds (the global epoch, or the range's chunk digest). With
+    /// BB_PASS_WORKERS a validated pass preflight stamp may answer it (PassMt::PreflightHolds).
+    bool BindMemoHolds(const BindMemoKey& key, VAddr address, u64 size) const;
     /// BB_CHUNK_COHERENCE=shadow: one lookup's decision of both rules, counted.
     static void ShadowBindMemo(const BindMemoSlotRef& memo, VAddr address, u64 size, bool global_hit,
                                bool others_match);

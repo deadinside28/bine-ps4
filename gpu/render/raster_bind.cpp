@@ -21,6 +21,7 @@
 #include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "layer/bblayer_gpu_memory.h"
+#include "memory/chunk_epoch.h"
 #include "render/pass_mt.h"
 
 #include <algorithm>
@@ -1140,6 +1141,14 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset, DrawBindingContext& ctx) {
 u64 Rasterizer::PassGeneration() const {
     return PassMt::GenerationNow(buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
                                  BbLayer::GpuMemory::Get().SourceVersion());
+}
+
+bool Rasterizer::PassEpochHolds(u64 stored, VAddr address, u64 size) const {
+    if (PassMt::Enabled() && PassMt::PreflightActive() &&
+        PassMt::PreflightHolds(stored, address, size, PassGeneration())) {
+        return true;
+    }
+    return BbMem::ChunkEpoch::StampHolds(stored, address, size);
 }
 
 void Rasterizer::ResetBindings(bool is_compute, DrawBindingContext& ctx) {
