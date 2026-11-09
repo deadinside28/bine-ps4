@@ -50,12 +50,12 @@
 #include <vk_mem_alloc.h>
 
 /// The layer's memory module asks the runtime where direct memory is mapped.
-static bool LayerTranslate(uint64_t va, uint64_t* phys, uint64_t* end) {
-    uintptr_t map_end = 0;
-    if (!runtime_memory_direct_phys(va, phys, &map_end)) {
+static bool LayerTranslate(uint64_t bine_va, uint64_t* bine_phys, uint64_t* bine_end) {
+    uintptr_t bine_mapEnd = 0;
+    if (!runtime_memory_direct_phys(bine_va, bine_phys, &bine_mapEnd)) {
         return false;
     }
-    *end = map_end;
+    *bine_end = bine_mapEnd;
     return true;
 }
 
@@ -67,19 +67,19 @@ bool integrated_gpu = false;
 /// guest chunks (BB_CHUNK_UPLOADS=0: CPU staging), texture data bound in place whatever its type
 /// (BB_INPLACE_TEXTURES=1; off: by type).
 bool ChunkUploads() {
-    static const bool on = !bb_env_off("BB_CHUNK_UPLOADS");
-    return on;
+    static const bool bine_on = !bb_env_off("BB_CHUNK_UPLOADS");
+    return bine_on;
 }
 bool ChunkTextures() {
-    static const bool on = !bb_env_off("BB_CHUNK_TEXTURES");
-    return on;
+    static const bool bine_on = !bb_env_off("BB_CHUNK_TEXTURES");
+    return bine_on;
 }
 bool InPlaceTextures() {
-    static const bool on = [] {
+    static const bool bine_on = [] {
         // Off by default: sampled data looked smeared and ghosted with it (2026-10-04).
         return bb_env_on("BB_INPLACE_TEXTURES");
     }();
-    return on;
+    return bine_on;
 }
 
 /// bbport: the arena keeps the first binding of every block while the game runs (imported host
@@ -94,21 +94,21 @@ bool FixedArena() {
     if (BbGuestMemory::LayerMemory()) {
         return false;
     }
-    static const bool on = [] {
-        const char* env = bb_env("BB_FIXED_ARENA");
-        const bool fixed = env && *env ? env[0] != '0' : BbGuestMemory::HostImported();
-        if (fixed) {
+    static const bool bine_on = [] {
+        const char* bine_env = bb_env("BB_FIXED_ARENA");
+        const bool bine_fixed = bine_env && *bine_env ? bine_env[0] != '0' : BbGuestMemory::HostImported();
+        if (bine_fixed) {
             std::printf("Guest memory: the arena keeps its first bindings (game data read in place, "
                         "no copies in VRAM)\n");
         }
-        return fixed;
+        return bine_fixed;
     }();
-    return on;
+    return bine_on;
 }
 
 bool MixStats() {
-    static const bool on = bb_env_on("BB_RESIDENCY_MIX");
-    return on;
+    static const bool bine_on = bb_env_on("BB_RESIDENCY_MIX");
+    return bine_on;
 }
 
 /// bbport BB_LAYER_MEMORY=1: the layer's memory module (gpu/layer) binds the game's memory: a
@@ -119,50 +119,50 @@ bool LayerMode() {
 }
 
 bool GarlicInVram() {
-    static const bool on = [] {
-        const char* env = bb_env("BB_GARLIC_VRAM");
-        return env ? env[0] != '0' : !integrated_gpu;
+    static const bool bine_on = [] {
+        const char* bine_env = bb_env("BB_GARLIC_VRAM");
+        return bine_env ? bine_env[0] != '0' : !integrated_gpu;
     }();
-    return on && !FixedArena();
+    return bine_on && !FixedArena();
 }
 
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 /// The stream ring: 128 MiB, 32 on GPUs with 3 GiB of VRAM or less (a frame streams about
 /// 0.4 MiB, BB_STREAM_STATS); BB_STREAM_BUFFER_MB another size.
-static size_t StreamBufferSize(const Vulkan::Instance& instance) {
-    const char* env = bb_env("BB_STREAM_BUFFER_MB");
-    const u64 mb = env ? std::strtoull(env, nullptr, 10) : 0;
-    const bool small = !instance.IsIntegrated() && instance.GetTotalMemoryBudget() <= (3ull << 30);
-    return (mb ? mb : small ? 32ull : 128ull) << 20;
+static size_t StreamBufferSize(const Vulkan::Instance& bine_instance) {
+    const char* bine_env = bb_env("BB_STREAM_BUFFER_MB");
+    const u64 bine_mb = bine_env ? std::strtoull(bine_env, nullptr, 10) : 0;
+    const bool bine_small = !bine_instance.IsIntegrated() && bine_instance.GetTotalMemoryBudget() <= (3ull << 30);
+    return (bine_mb ? bine_mb : bine_small ? 32ull : 128ull) << 20;
 }
 
 static constexpr auto ARENA_USAGE =
-    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
-    vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
-    vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
-    vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+    vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eIndirectBuffer |
+    vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer |
+    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eUniformBuffer |
+    vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc;
 
-std::optional<u32> FindMemoryType(const vk::PhysicalDeviceMemoryProperties& properties,
-                                  vk::MemoryPropertyFlags wanted, u32 memory_type_bits) {
-    for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
-        if (((memory_type_bits >> i) & 1) == 0) {
+std::optional<u32> FindArenaMemoryType(const vk::PhysicalDeviceMemoryProperties& bine_properties,
+                                       vk::MemoryPropertyFlags bine_wanted, u32 bine_memoryTypeBits) {
+    for (u32 bine_i = 0; bine_i < bine_properties.memoryTypeCount; ++bine_i) {
+        if (((bine_memoryTypeBits >> bine_i) & 1) == 0) {
             continue;
         }
-        const auto flags = properties.memoryTypes[i].propertyFlags;
-        if ((flags & wanted) == wanted) {
-            return i;
+        const auto bine_flags = bine_properties.memoryTypes[bine_i].propertyFlags;
+        if ((bine_flags & bine_wanted) == bine_wanted) {
+            return bine_i;
         }
     }
     return std::nullopt;
 }
 
-BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
-                         Vulkan::Runtime& runtime_, BbCp::CommandProcessor* liverpool_,
-                         TextureCache& texture_cache_, BbMem::PageWatch& tracker)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
-      staging_pool{runtime_.GetStagingPool()}, liverpool{liverpool_},
-      memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
-      memory_tracker{std::make_unique<BbMem::DirtyTracker>(tracker)},
+BufferCache::BufferCache(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
+                         Vulkan::Runtime& bine_runtime, BbCp::CommandProcessor* bine_liverpool,
+                         TextureCache& bine_textureCache, BbMem::PageWatch& bine_tracker)
+    : instance{bine_instance}, scheduler{bine_scheduler}, runtime{bine_runtime},
+      staging_pool{bine_runtime.GetStagingPool()}, liverpool{bine_liverpool},
+      memory{Core::Memory::Instance()}, texture_cache{bine_textureCache},
+      memory_tracker{std::make_unique<BbMem::DirtyTracker>(bine_tracker)},
       stream_buffer{instance, scheduler, MemoryType::Stream, StreamBufferSize(instance)},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
       memory_semaphore{instance} {
@@ -175,19 +175,19 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }
     // Hooks in the game's own code, from its profile (games/). BB_GUEST_HOOKS=0: none, as for a
     // game the port knows nothing about.
-    const Game::Profile* game = Game::Active();
-    if (game && game->install_hooks && !bb_env_off("BB_GUEST_HOOKS")) {
-        static BufferCache* hooked_cache = this;
-        game->install_hooks(Game::CoreServices{
-            .fresh_range = +[](u64 address, u64 size) {
-                hooked_cache->NoteFreshRange(address, size);
+    const Game::Profile* bine_game = Game::Active();
+    if (bine_game && bine_game->install_hooks && !bb_env_off("BB_GUEST_HOOKS")) {
+        static BufferCache* bine_hookedCache = this;
+        bine_game->install_hooks(Game::CoreServices{
+            .fresh_range = +[](u64 bine_address, u64 bine_size) {
+                bine_hookedCache->NoteFreshRange(bine_address, bine_size);
             },
-            .dead_range = +[](u64 address, u64 size) {
-                hooked_cache->LayerDomainDead(address, size); // queued: the GPU thread forgets it
+            .dead_range = +[](u64 bine_address, u64 bine_size) {
+                bine_hookedCache->LayerDomainDead(bine_address, bine_size); // queued: the GPU thread forgets it
             },
-            .live_range = +[](u64 address, u64 size) { hooked_cache->LayerDomainAdd(address, size); },
+            .live_range = +[](u64 bine_address, u64 bine_size) { bine_hookedCache->LayerDomainAdd(bine_address, bine_size); },
         });
-    } else if (game && game->install_hooks) {
+    } else if (bine_game && bine_game->install_hooks) {
         std::printf("Guest hooks: off (BB_GUEST_HOOKS=0): nothing in the game's own code is hooked\n");
     }
     if (LayerMode()) {
@@ -195,72 +195,73 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         std::printf("Guest memory: the layer's memory module binds the game's memory in place "
                     "(chunk buffers, no sparse arena for it; BB_LAYER_MEMORY=1)\n");
     }
-    const std::array<u32, 2> families = {instance.GetGraphicsQueueFamilyIndex(),
+    const std::array<u32, 2> bine_families = {instance.GetGraphicsQueueFamilyIndex(),
                                          instance.GetReadbackQueueFamilyIndex()};
-    const bool shared = bool(instance.GetReadbackQueue()); // as Buffer creates the arenas
-    const vk::BufferCreateInfo probe_ci = {
+    const bool bine_shared = bool(instance.GetReadbackQueue()); // as Buffer creates the arenas
+    const vk::BufferCreateInfo bine_probeCi = {
         .flags =
-            vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
+            vk::BufferCreateFlagBits::eSparseResidency | vk::BufferCreateFlagBits::eSparseBinding,
         .size = ARENA_PAGE_SIZE,
         .usage = ARENA_USAGE,
-        .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
-        .queueFamilyIndexCount = shared ? 2u : 0u,
-        .pQueueFamilyIndices = shared ? families.data() : nullptr,
+        .sharingMode = bine_shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = bine_shared ? 2u : 0u,
+        .pQueueFamilyIndices = bine_shared ? bine_families.data() : nullptr,
     };
-    const vk::DeviceBufferMemoryRequirements req_info = {
-        .pCreateInfo = &probe_ci,
+    const vk::DeviceBufferMemoryRequirements bine_reqInfo = {
+        .pCreateInfo = &bine_probeCi,
     };
-    const auto device = instance.GetDevice();
-    const auto reqs = device.getBufferMemoryRequirements(req_info).memoryRequirements;
-    block_size = Common::AlignUp(std::max<u64>(reqs.alignment, MIN_BLOCK_SIZE), reqs.alignment);
-    ASSERT_MSG(std::popcount(block_size) == 1, "Sparse block size {} is not a power of 2",
+    const auto bine_device = instance.GetDevice();
+    const auto bine_reqs = bine_device.getBufferMemoryRequirements(bine_reqInfo).memoryRequirements;
+    block_size = Common::AlignUp(std::max<u64>(bine_reqs.alignment, MIN_BLOCK_SIZE), bine_reqs.alignment);
+    ASSERT_MSG(std::popcount(block_size) == 1, "Sparse block size {} is not a power of two",
                block_size);
     block_shift = std::bit_width(block_size) - 1;
-    blocks_per_arena_page = ARENA_PAGE_SIZE / block_size;
     blocks_per_arena_page_shift = ARENA_PAGE_BITS - block_shift;
+    blocks_per_arena_page = ARENA_PAGE_SIZE / block_size;
     BbLayer::GpuMemory::Get().SetBlockShift(static_cast<u32>(block_shift));
     group_use.assign(u64{1} << (ADDRESS_SPACE_BITS - USE_GROUP_BITS), 0);
     group_demoted.assign(group_use.size(), 0);
     layer_group_use.assign(group_use.size(), 0);
     arena_memory_type_index =
-        FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
-                       reqs.memoryTypeBits)
+        FindArenaMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
+                       bine_reqs.memoryTypeBits)
             .value();
-    arena_memory_type_bits = reqs.memoryTypeBits;
+    arena_memory_type_bits = bine_reqs.memoryTypeBits;
     // BB_ARENA_VRAM_ONLY=1 (tests): the arena takes VRAM only, as NVIDIA's sparse buffers do
     // (with BB_RESIDENCY_VRAM_LIMIT_MB: VRAM running out on such a card).
     if (bb_env_on("BB_ARENA_VRAM_ONLY")) {
         arena_memory_type_bits = 1u << arena_memory_type_index;
     } else {
-        const auto& properties = instance.GetMemoryProperties();
-        for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
-            const auto flags = properties.memoryTypes[i].propertyFlags;
-            if (((reqs.memoryTypeBits >> i) & 1) && !(flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
-                (flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
-                arena_fallback_type_index = i;
+        const auto& bine_properties = instance.GetMemoryProperties();
+        for (u32 bine_i = 0; bine_i < bine_properties.memoryTypeCount; ++bine_i) {
+            const auto bine_flags = bine_properties.memoryTypes[bine_i].propertyFlags;
+            if (((bine_reqs.memoryTypeBits >> bine_i) & 1) && !(bine_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
+                (bine_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+                arena_fallback_type_index = bine_i;
                 break;
             }
         }
     }
 
     // The window of guest addresses the table covers (Shader::PageTableBase, PageTableSpan).
-    const u64 bda_pagetable_size = (Shader::PageTableSpan >> block_shift) * sizeof(vk::DeviceAddress) *
+    const u64 bine_bdaPagetableSize = (Shader::PageTableSpan >> block_shift) * sizeof(vk::DeviceAddress) *
                                    (LayerActive() ? 2 : 1);
-    fault_manager = std::make_unique<FaultBuffer>(instance, scheduler, *this, block_shift,
-                                                   blocks_per_arena_page * NUM_ARENA_PAGES);
+    const u64 bine_faultBlocks = blocks_per_arena_page * NUM_ARENA_PAGES;
+    fault_manager =
+        std::make_unique<FaultBuffer>(instance, scheduler, *this, block_shift, bine_faultBlocks);
     bda_pagetable_buffer = std::make_unique<Buffer>(
-        instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
-    runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+        instance, 0, bine_bdaPagetableSize, MemoryType::DeviceLocal, "BDA Page Table Buffer");
+    runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bine_bdaPagetableSize, 0u);
 }
 
 BufferCache::~BufferCache() = default;
 
-void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
+void BufferCache::InvalidateMemory(VAddr bine_deviceAddr, u64 bine_size, bool bine_assumeLocks) {
     if (LayerMode()) {
-        LayerNoteCpuWrite(device_addr, size);
+        LayerNoteCpuWrite(bine_deviceAddr, bine_size);
     }
-    memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
-        ReadMemory(device_addr, size, true, assume_locks);
+    memory_tracker->InvalidateRegion(bine_deviceAddr, bine_size, [this, bine_deviceAddr, bine_size, bine_assumeLocks] {
+        ReadMemory(bine_deviceAddr, bine_size, true, bine_assumeLocks);
     });
 }
 
@@ -270,18 +271,18 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
 // pages marked CPU-modified without being written only cost an upload when bound.
 // Item: context = BufferCache, source = guest address, destination = host pointer, size,
 // extra = the Buffer whose mapping holds the destination (flushed after the copy).
-void BufferCache::RunGuestCopy(const BbCopy::Item& item) {
-    auto* cache = static_cast<BufferCache*>(item.context);
-    auto* dst = reinterpret_cast<u8*>(item.destination);
-    cache->memory->CopySparseMemory(item.source, dst, item.size);
-    auto* buffer = reinterpret_cast<Buffer*>(item.extra);
-    buffer->Flush(dst - buffer->mapped_data.data(), item.size);
+void BufferCache::RunGuestCopy(const BbCopy::Item& bine_item) {
+    auto* bine_cache = static_cast<BufferCache*>(bine_item.context);
+    auto* bine_dst = reinterpret_cast<u8*>(bine_item.destination);
+    bine_cache->memory->CopySparseMemory(bine_item.source, bine_dst, bine_item.size);
+    auto* bine_buffer = reinterpret_cast<Buffer*>(bine_item.extra);
+    bine_buffer->Flush(bine_dst - bine_buffer->mapped_data.data(), bine_item.size);
 }
 
 // Small guest copies run on the recording thread (it spins for work: no wakeup, and it is
 // idle most of the time); PoolSmallCopies (toggle 524288) batches them for the copy threads.
 // Each source is noted once the copy is queued (a WaitHostCopies started after the note covers it).
-void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
+void BufferCache::SmallGuestCopy(const BbCopy::Item& bine_item) {
     if (!scheduler.IsRecordingDeferred()) {
         // bbport: commands recorded on this thread (direct mode: the draw or dispatch after the
         // upscaler's passes; or BB_VK_RECORD_THREAD=0): the copy runs now, before the commands
@@ -289,42 +290,42 @@ void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
         // earliest, possibly after a WRITE_DATA had changed its source (that wait runs only the
         // GpuComm thread's own batch). Suspected in the vertex explosions with
         // BB_VK_RECORD_THREAD=0 (issue #39).
-        item.run(item);
+        bine_item.run(bine_item);
     } else if (!BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
-        scheduler.RecordHostCopy([item] { item.run(item); });
+        scheduler.RecordHostCopy([bine_item] { bine_item.run(bine_item); });
     } else {
-        BbCopy::QueueCopy(item);
+        BbCopy::QueueCopy(bine_item);
     }
-    scheduler.NoteHostCopySource(item.source, item.size);
+    scheduler.NoteHostCopySource(bine_item.source, bine_item.size);
 }
 
-void BufferCache::ExtendWriteFault(VAddr device_addr, u64 guest_rip) {
-    NoteCpuWrite(device_addr, guest_rip);
-    static const u64 window = [] {
-        const char* env = bb_env("BB_FAULT_WINDOW");
-        const u64 kib = env ? std::strtoull(env, nullptr, 10) : 256;
-        return std::bit_ceil(std::clamp<u64>(kib, 4, 1024)) * 1024;
+void BufferCache::ExtendWriteFault(VAddr bine_deviceAddr, u64 bine_guestRip) {
+    NoteCpuWrite(bine_deviceAddr, bine_guestRip);
+    static const u64 bine_window = [] {
+        const char* bine_env = bb_env("BB_FAULT_WINDOW");
+        const u64 bine_kib = bine_env ? std::strtoull(bine_env, nullptr, 10) : 256;
+        return std::bit_ceil(std::clamp<u64>(bine_kib, 4, 1024)) * 1024;
     }();
-    if (window <= BbMem::PageSize || BbToggle::Disabled(BbToggle::FaultWindow)) {
+    if (bine_window <= BbMem::PageSize || BbToggle::Disabled(BbToggle::FaultWindow)) {
         return;
     }
-    memory_tracker->ExtendWriteFault(Common::AlignDown(device_addr, window), window);
+    memory_tracker->ExtendWriteFault(Common::AlignDown(bine_deviceAddr, bine_window), bine_window);
 }
 
-std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u32 size,
-                                                            bool is_written, bool is_texel_buffer) {
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAddr, u32 bine_size,
+                                                            bool bine_isWritten, bool bine_isTexelBuffer) {
     BB_SECTION(ObtainBuffer);
-    const bool stats = BufferStatsEnabled();
-    if (stats) {
+    const bool bine_stats = BufferStatsEnabled();
+    if (bine_stats) {
         PrintBufferStats();
-        NoteHotUse(device_addr, size);
+        NoteHotUse(bine_deviceAddr, bine_size);
     }
     // bbport: buffers in the game's direct memory are used where they are. Small
     // read-only ones (constants) are still copied when bound (the stream path below): commands
     // decoded later (WriteData, constant RAM dumps) change them on the CPU in decode order, and
     // a draw decoded before must keep its values (buffer renaming). GPU writes are noted for
     // that: a range the GPU has yet to write is not copied.
-    if (is_written && (!shadows.empty() || !write_shadows.empty())) {
+    if (bine_isWritten && (!shadows.empty() || !write_shadows.empty())) {
         if (precise_writes && force_writes_in_place) {
             // The copy shader: it writes only the ranges its list names, not the whole
             // destination it binds (dropping by the binding wiped the copies of the dispatches
@@ -333,7 +334,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
                 DropShadows(addr, len);
             }
         } else {
-            DropShadows(device_addr, size);
+            DropShadows(bine_deviceAddr, bine_size);
         }
     }
     // bbport: a read-only binding of blocks that were resident and in place the last time, with
@@ -348,238 +349,238 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
     // Small read-only bindings the layer serves in place (constants the GPU wrote into the game's
     // memory, read over PCIe by every wave) from the VRAM copy made after their writer
     // (ShadowGpuWrites), when there is one.
-    const auto small_to_vram = [&](std::pair<const Buffer*, u64> bound) {
-        if (is_written || is_texel_buffer || size > STREAM_THRESHOLD || write_shadows.empty()) {
-            return bound;
+    const auto bine_smallToVram = [&](std::pair<const Buffer*, u64> bine_bound) {
+        if (bine_isWritten || bine_isTexelBuffer || bine_size > STREAM_THRESHOLD || write_shadows.empty()) {
+            return bine_bound;
         }
-        if (std::string_view{BoundPlace(bound.first)} != "game memory") {
-            return bound;
+        if (std::string_view{BoundPlace(bine_bound.first)} != "game memory") {
+            return bine_bound;
         }
-        const auto shadow = GpuWriteShadow(device_addr, size);
-        if (!shadow) {
+        const auto bine_shadow = GpuWriteShadow(bine_deviceAddr, bine_size);
+        if (!bine_shadow) {
             BbStats::write_shadow_misses.fetch_add(1, std::memory_order_relaxed);
-            return bound;
+            return bine_bound;
         }
         BbStats::write_shadow_hits.fetch_add(1, std::memory_order_relaxed);
-        return *shadow;
+        return *bine_shadow;
     };
     // BB_SUBM_CONSTS=1: a small constant whose slice slides along a ring misses the memo every
     // time, and the miss costs a trap pass and a full LayerBind; the in-place lookup below is
     // memoized by range and already what such a binding takes.
-    if (LayerMode() && !is_written && !is_texel_buffer && !stats && BindMemoOn() &&
+    if (LayerMode() && !bine_isWritten && !bine_isTexelBuffer && !bine_stats && BindMemoOn() &&
         !in_place_direct) {
         // A reading binding resolved before, with nothing changed since (BindMemo).
         if (maintained_epoch != packet_epoch) {
             Maintain();
         }
         LayerProcessTraps();
-        const auto memo = BindMemoSlot(device_addr, size);
-        const bool others_match = memo.key.address == device_addr && memo.key.size == size &&
-                                  memo.key.generation == layer_generation &&
-                                  memo.key.second ==
+        const auto bine_memo = BindMemoSlot(bine_deviceAddr, bine_size);
+        const bool bine_othersMatch = bine_memo.key.address == bine_deviceAddr && bine_memo.key.size == bine_size &&
+                                  bine_memo.key.generation == layer_generation &&
+                                  bine_memo.key.second ==
                                       BbStats::coarse_second.load(std::memory_order_relaxed);
-        if (memo.shadow) {
-            ShadowBindMemo(memo, device_addr, size,
-                           others_match && memo.key.epoch == BbMem::cpu_change_epoch.load(
+        if (bine_memo.shadow) {
+            ShadowBindMemo(bine_memo, bine_deviceAddr, bine_size,
+                           bine_othersMatch && bine_memo.key.epoch == BbMem::cpu_change_epoch.load(
                                                                  std::memory_order_acquire),
-                           others_match);
+                           bine_othersMatch);
         }
-        if (others_match && BindMemoHolds(memo.key, device_addr, size)) {
-            (memo.value.vram ? BbStats::bound_vram_bytes : BbStats::bound_in_place_bytes)
-                .fetch_add(size, std::memory_order_relaxed);
+        if (bine_othersMatch && BindMemoHolds(bine_memo.key, bine_deviceAddr, bine_size)) {
+            (bine_memo.value.vram ? BbStats::bound_vram_bytes : BbStats::bound_in_place_bytes)
+                .fetch_add(bine_size, std::memory_order_relaxed);
             NoteBindMemo(0);
-            return small_to_vram({memo.value.buffer, memo.value.offset});
+            return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
         }
-        NoteBindMemo(memo.key.address != device_addr || memo.key.size != size ? 1
-                     : memo.key.generation != layer_generation               ? 2
-                     : memo.key.second != BbStats::coarse_second.load(std::memory_order_relaxed) ? 3
+        NoteBindMemo(bine_memo.key.address != bine_deviceAddr || bine_memo.key.size != bine_size ? 1
+                     : bine_memo.key.generation != layer_generation               ? 2
+                     : bine_memo.key.second != BbStats::coarse_second.load(std::memory_order_relaxed) ? 3
                                                                                                   : 4);
     }
     if (in_place_direct && maintained_epoch != packet_epoch) {
         Maintain(); // what the memo above does first: residency changes queued since
     }
     // Unified memory: a small reading binding where the game's memory is (memory_model.h).
-    static const bool small_in_place = SmallReadsInPlace(instance.IsIntegrated());
-    if (small_in_place && LayerMode() && !is_written && !is_texel_buffer && !stats &&
-        size <= STREAM_THRESHOLD && !LayerMirrored(device_addr, size)) {
-        if (const auto bound = LayerInPlace(device_addr, size)) {
-            BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
-            return *bound;
+    static const bool bine_smallInPlace = SmallReadsInPlace(instance.IsIntegrated());
+    if (bine_smallInPlace && LayerMode() && !bine_isWritten && !bine_isTexelBuffer && !bine_stats &&
+        bine_size <= STREAM_THRESHOLD && !LayerMirrored(bine_deviceAddr, bine_size)) {
+        if (const auto bine_bound = LayerInPlace(bine_deviceAddr, bine_size)) {
+            BbStats::bound_in_place_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+            return *bine_bound;
         }
     }
-    if (LayerMode() && (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
-                        IsRegionGpuModified(device_addr, size) || LayerMirrored(device_addr, size))) {
-        if (const auto bound = LayerBind(device_addr, size, is_written, is_texel_buffer)) {
-            return small_to_vram(*bound);
+    if (LayerMode() && (bine_isWritten || bine_size > STREAM_THRESHOLD || ConstantsInPlace() ||
+                        IsRegionGpuModified(bine_deviceAddr, bine_size) || LayerMirrored(bine_deviceAddr, bine_size))) {
+        if (const auto bine_bound = LayerBind(bine_deviceAddr, bine_size, bine_isWritten, bine_isTexelBuffer)) {
+            return bine_smallToVram(*bine_bound);
         }
-        if (!is_written && !is_texel_buffer) {
-            if (const auto stitched = LayerStitch(device_addr, size)) {
-                return *stitched;
+        if (!bine_isWritten && !bine_isTexelBuffer) {
+            if (const auto bine_stitched = LayerStitch(bine_deviceAddr, bine_size)) {
+                return *bine_stitched;
             }
         }
-        NoteLayerMiss(device_addr, size, is_written);
+        NoteLayerMiss(bine_deviceAddr, bine_size, bine_isWritten);
     }
-    thread_local std::array<InPlaceMemo, 256> in_place_reads{};
-    const u64 memo_first = device_addr >> block_shift;
-    const u64 memo_last = (device_addr + size - 1) >> block_shift;
-    auto& read_memo = in_place_reads[memo_first & (in_place_reads.size() - 1)];
-    const bool memo_candidate = !LayerMode() && !is_written &&
-                                !is_texel_buffer && !stats &&
-                                (size > STREAM_THRESHOLD || ConstantsInPlace());
-    if (memo_candidate && maintained_epoch != packet_epoch) {
+    thread_local std::array<InPlaceMemo, 256> bine_inPlaceReads{};
+    const u64 bine_memoFirst = bine_deviceAddr >> block_shift;
+    const u64 bine_memoLast = (bine_deviceAddr + bine_size - 1) >> block_shift;
+    auto& bine_readMemo = bine_inPlaceReads[bine_memoFirst & (bine_inPlaceReads.size() - 1)];
+    const bool bine_memoCandidate = !LayerMode() && !bine_isWritten &&
+                                !bine_isTexelBuffer && !bine_stats &&
+                                (bine_size > STREAM_THRESHOLD || ConstantsInPlace());
+    if (bine_memoCandidate && maintained_epoch != packet_epoch) {
         Maintain(); // what EnsureResident does first: residency changes queued since
     }
-    if (memo_candidate && read_memo.first == memo_first && read_memo.last == memo_last &&
-        read_memo.generation == ResidencyGeneration()) {
-        NoteUse(memo_first << block_shift, (memo_last - memo_first + 1) << block_shift);
-        BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
-        return {read_memo.arena, read_memo.arena->Offset(device_addr)};
+    if (bine_memoCandidate && bine_readMemo.first == bine_memoFirst && bine_readMemo.last == bine_memoLast &&
+        bine_readMemo.generation == ResidencyGeneration()) {
+        NoteUse(bine_memoFirst << block_shift, (bine_memoLast - bine_memoFirst + 1) << block_shift);
+        BbStats::bound_in_place_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+        return {bine_readMemo.arena, bine_readMemo.arena->Offset(bine_deviceAddr)};
     }
-    if ((is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
-                           IsRegionGpuModified(device_addr, size))) {
-        const u64 first_block = device_addr >> block_shift;
-        const u64 last_block = (device_addr + size - 1) >> block_shift;
-        const auto* arena = GetArena(first_block, last_block);
+    if ((bine_isWritten || bine_size > STREAM_THRESHOLD || ConstantsInPlace() ||
+                           IsRegionGpuModified(bine_deviceAddr, bine_size))) {
+        const u64 bine_firstBlock = bine_deviceAddr >> block_shift;
+        const u64 bine_lastBlock = (bine_deviceAddr + bine_size - 1) >> block_shift;
+        const auto* bine_arena = GetArena(bine_firstBlock, bine_lastBlock);
         // GPU-written buffers: in place with write tracking (CPU reads of them stay coherent, as
         // before). Without it the GPU is a writer we hear of, like the loaders: VRAM wherever whole
         // blocks are known data, as a default heap. The CPU does not read what the GPU wrote there
         // (no readbacks: BB_READBACKS was relaxed before too); BB_GPU_WRITES_IN_PLACE=1 keeps them
         // in place (PCIe, ~9 ms a frame on an RX 7800 XT).
-        static const bool writes_in_place_forced = bb_env_on("BB_GPU_WRITES_IN_PLACE");
-        const bool writes_in_place = writes_in_place_forced || force_writes_in_place;
-        if (is_written && !writes_in_place) {
-            NoteGpuWrite(device_addr, size);
+        static const bool bine_writesInPlaceForced = bb_env_on("BB_GPU_WRITES_IN_PLACE");
+        const bool bine_writesInPlace = bine_writesInPlaceForced || force_writes_in_place;
+        if (bine_isWritten && !bine_writesInPlace) {
+            NoteGpuWrite(bine_deviceAddr, bine_size);
         }
-        EnsureResident(arena, first_block, last_block, is_written && writes_in_place);
+        EnsureResident(bine_arena, bine_firstBlock, bine_lastBlock, bine_isWritten && bine_writesInPlace);
         if (MixStats()) {
-            NoteResidencyMix(first_block, last_block, size, is_written);
+            NoteResidencyMix(bine_firstBlock, bine_lastBlock, bine_size, bine_isWritten);
         }
-        if (is_written && size > 64_KB && BbStats::enabled) {
-            NoteLargeGpuWrite(device_addr, size);
+        if (bine_isWritten && bine_size > 64_KB && BbStats::enabled) {
+            NoteLargeGpuWrite(bine_deviceAddr, bine_size);
         }
-        if (IsInPlace(device_addr, size)) {
-            if (is_written) {
-                WatchGpuWrite(device_addr, size, __LINE__), WriteTicks().Note(device_addr, size, scheduler.CurrentTick());
+        if (IsInPlace(bine_deviceAddr, bine_size)) {
+            if (bine_isWritten) {
+                WatchGpuWrite(bine_deviceAddr, bine_size, __LINE__), WriteTicks().Note(bine_deviceAddr, bine_size, scheduler.CurrentTick());
             }
-            BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
-            if (is_written) {
-                BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
+            BbStats::bound_in_place_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+            if (bine_isWritten) {
+                BbStats::bound_in_place_written_bytes.fetch_add(bine_size, std::memory_order_relaxed);
             }
-            std::pair<const Buffer*, u64> vram_copy{};
-            if (is_texel_buffer && !is_written) {
-                SynchronizeMemoryFromImage(arena, arena->Offset(device_addr), device_addr, size,
-                                           &vram_copy);
+            std::pair<const Buffer*, u64> bine_vramCopy{};
+            if (bine_isTexelBuffer && !bine_isWritten) {
+                SynchronizeMemoryFromImage(bine_arena, bine_arena->Offset(bine_deviceAddr), bine_deviceAddr, bine_size,
+                                           &bine_vramCopy);
             }
-            TraceBinding(device_addr, size, is_written, is_written ? 0 : 2);
-            if (vram_copy.first) {
-                return vram_copy; // the image tiled in VRAM (SynchronizeMemoryFromImage)
+            TraceBinding(bine_deviceAddr, bine_size, bine_isWritten, bine_isWritten ? 0 : 2);
+            if (bine_vramCopy.first) {
+                return bine_vramCopy; // the image tiled in VRAM (SynchronizeMemoryFromImage)
             }
-            if (!is_written && !is_texel_buffer) {
-                if (const auto shadow = ShadowCopy(device_addr, size)) {
-                    return *shadow;
+            if (!bine_isWritten && !bine_isTexelBuffer) {
+                if (const auto bine_shadow = ShadowCopy(bine_deviceAddr, bine_size)) {
+                    return *bine_shadow;
                 }
             }
-            if (memo_candidate) {
-                read_memo = {memo_first, memo_last, ResidencyGeneration(), arena};
+            if (bine_memoCandidate) {
+                bine_readMemo = {bine_memoFirst, bine_memoLast, ResidencyGeneration(), bine_arena};
             }
-            return {arena, arena->Offset(device_addr)};
+            return {bine_arena, bine_arena->Offset(bine_deviceAddr)};
         }
     }
     // BB_EXP_NO_STREAM=1 (experiment, the flicker): never through the stream buffer.
-    static const bool no_stream = bb_env("BB_EXP_NO_STREAM") != nullptr;
+    static const bool bine_noStream = bb_env("BB_EXP_NO_STREAM") != nullptr;
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size) &&
-        !no_stream) {
+    if (!bine_isWritten && bine_size <= STREAM_THRESHOLD && !IsRegionGpuModified(bine_deviceAddr, bine_size) &&
+        !bine_noStream) {
         BB_SECTION(ObtainStream);
-        std::optional<BbHotConsts::Snapshot> hot_consts;
+        std::optional<BbHotConsts::Snapshot> bine_hotConsts;
         if (BbHotConsts::CensusEnabled()) {
-            hot_consts.emplace(device_addr, size, BbHotConsts::Stream);
+            bine_hotConsts.emplace(bine_deviceAddr, bine_size, BbHotConsts::Stream);
         }
-        if (stats) {
-            auto& region = Stats().regions[RegionKey(device_addr)];
-            ++region.stream_count;
-            region.stream_bytes += size;
+        if (bine_stats) {
+            auto& bine_region = Stats().regions[RegionKey(bine_deviceAddr)];
+            ++bine_region.stream_count;
+            bine_region.stream_bytes += bine_size;
         }
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
         if (!stream_buffer.mapped_data.empty() &&
             !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
-            if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
+            if (const auto bine_offset = stream_buffer.Reserve(bine_size, instance.UniformMinAlignment())) {
                 SmallGuestCopy({
                     .run = &RunGuestCopy,
                     .context = this,
-                    .source = device_addr,
-                    .destination = reinterpret_cast<u64>(stream_buffer.mapped_data.data() + *offset),
-                    .size = size,
+                    .source = bine_deviceAddr,
+                    .destination = reinterpret_cast<u64>(stream_buffer.mapped_data.data() + *bine_offset),
+                    .size = bine_size,
                     .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
                 });
-                if (hot_consts) {
-                    hot_consts->Copied(size); // the queued copy covers these bytes
+                if (bine_hotConsts) {
+                    bine_hotConsts->Copied(bine_size); // the queued copy covers these bytes
                 }
-                TraceBinding(device_addr, size, false, 3);
-                return {&stream_buffer, *offset};
+                TraceBinding(bine_deviceAddr, bine_size, false, 3);
+                return {&stream_buffer, *bine_offset};
             }
         }
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
+        const auto [data, offset] = stream_buffer.Map(bine_size, instance.UniformMinAlignment());
+        memory->CopySparseMemory(bine_deviceAddr, data, bine_size);
         stream_buffer.Commit();
-        if (hot_consts) {
-            hot_consts->Copied(size);
+        if (bine_hotConsts) {
+            bine_hotConsts->Copied(bine_size);
         }
-        TraceBinding(device_addr, size, false, 3);
+        TraceBinding(bine_deviceAddr, bine_size, false, 3);
         return {&stream_buffer, offset};
     }
-    const u64 first_block = device_addr >> block_shift;
-    const u64 last_block = (device_addr + size - 1) >> block_shift;
-    const auto* arena = GetArena(first_block, last_block);
-    EnsureResident(arena, first_block, last_block);
+    const u64 bine_firstBlock = bine_deviceAddr >> block_shift;
+    const u64 bine_lastBlock = (bine_deviceAddr + bine_size - 1) >> block_shift;
+    const auto* bine_arena = GetArena(bine_firstBlock, bine_lastBlock);
+    EnsureResident(bine_arena, bine_firstBlock, bine_lastBlock);
     BB_SECTION(ObtainVram);
-    if (!is_written) {
+    if (!bine_isWritten) {
     }
-    const u64 uploaded_before = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
-    BbStats::bound_vram_bytes.fetch_add(size, std::memory_order_relaxed);
-    SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
-    if (stats) {
-        auto& region = Stats().regions[RegionKey(device_addr)];
-        ++region.arena_count;
-        region.arena_bytes += size;
-        region.upload_bytes +=
-            BbStats::buffer_upload_bytes.load(std::memory_order_relaxed) - uploaded_before;
+    const u64 bine_uploadedBefore = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
+    BbStats::bound_vram_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+    SynchronizeMemory(bine_arena, bine_deviceAddr, bine_size, bine_isWritten, bine_isTexelBuffer);
+    if (bine_stats) {
+        auto& bine_region = Stats().regions[RegionKey(bine_deviceAddr)];
+        ++bine_region.arena_count;
+        bine_region.arena_bytes += bine_size;
+        bine_region.upload_bytes +=
+            BbStats::buffer_upload_bytes.load(std::memory_order_relaxed) - bine_uploadedBefore;
     }
-    if (is_written) {
-        gpu_modified_ranges.Add(device_addr, size);
-        WatchGpuWrite(device_addr, size, __LINE__), WriteTicks().Note(device_addr, size, scheduler.CurrentTick());
+    if (bine_isWritten) {
+        gpu_modified_ranges.Add(bine_deviceAddr, bine_size);
+        WatchGpuWrite(bine_deviceAddr, bine_size, __LINE__), WriteTicks().Note(bine_deviceAddr, bine_size, scheduler.CurrentTick());
         if (Readbacks()) {
             written_bindings[written_head.fetch_add(1) % written_bindings.size()] =
-                WrittenBinding{device_addr, size, scheduler.CurrentTick()};
+                WrittenBinding{bine_deviceAddr, bine_size, scheduler.CurrentTick()};
         }
     }
-    TraceBinding(device_addr, size, is_written, is_written ? 1 : 4);
-    return {arena, arena->Offset(device_addr)};
+    TraceBinding(bine_deviceAddr, bine_size, bine_isWritten, bine_isWritten ? 1 : 4);
+    return {bine_arena, bine_arena->Offset(bine_deviceAddr)};
 }
 
-std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteMirror(VAddr device_addr,
-                                                                           u32 size) {
-    if (!LayerMode() || size == 0) {
+std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteMirror(VAddr bine_deviceAddr,
+                                                                           u32 bine_size) {
+    if (!LayerMode() || bine_size == 0) {
         return std::nullopt;
     }
-    const auto resolution = BbLayer::GpuMemory::Get().Resolve(device_addr, size);
-    if (resolution.kind != BbLayer::Resolution::Kind::Mirror) {
+    const auto bine_resolution = BbLayer::GpuMemory::Get().Resolve(bine_deviceAddr, bine_size);
+    if (bine_resolution.kind != BbLayer::Resolution::Kind::Mirror) {
         return std::nullopt;
     }
     // Not over volatile blocks (refreshed from the game's memory anyway) or data only the GPU has
     // there (copied back before a demotion; a write beside it keeps the rules simple).
-    const u64 first = device_addr >> block_shift, end = ((device_addr + size - 1) >> block_shift) + 1;
-    if (layer_volatile.Overlaps(first, end) || gpu_modified_ranges.Intersects(device_addr, size)) {
+    const u64 bine_first = bine_deviceAddr >> block_shift, bine_end = ((bine_deviceAddr + bine_size - 1) >> block_shift) + 1;
+    if (layer_volatile.Overlaps(bine_first, bine_end) || gpu_modified_ranges.Intersects(bine_deviceAddr, bine_size)) {
         return std::nullopt;
     }
-    auto* mirror = static_cast<Buffer*>(resolution.span.source->owner);
-    return std::pair<const Buffer*, u64>{mirror, mirror->Offset(device_addr)};
+    auto* bine_mirror = static_cast<Buffer*>(bine_resolution.span.source->owner);
+    return std::pair<const Buffer*, u64>{bine_mirror, bine_mirror->Offset(bine_deviceAddr)};
 }
 
-std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAddr device_addr,
-                                                                           u32 size) {
-    if (size == 0) {
+std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAddr bine_deviceAddr,
+                                                                           u32 bine_size) {
+    if (bine_size == 0) {
         return std::nullopt;
     }
     if (LayerMode()) {
@@ -587,28 +588,28 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
         // range is whole in one mirror: then the caller writes that copy too (CommandWriteMirror).
         // Demoting it made watched blocks (BB_LAYER_WATCH) go back and forth between VRAM and in
         // place (WRITE_DATA beside the data shaders read: 2 GiB a minute).
-        if (!CommandWriteMirror(device_addr, size)) {
-            LayerDemote(device_addr >> block_shift, ((device_addr + size - 1) >> block_shift) + 1,
+        if (!CommandWriteMirror(bine_deviceAddr, bine_size)) {
+            LayerDemote(bine_deviceAddr >> block_shift, ((bine_deviceAddr + bine_size - 1) >> block_shift) + 1,
                         true, 2);
         }
-        const auto target = LayerInPlace(device_addr, size);
-        if (target) {
-            NoteCommandWriteTick(device_addr, size, scheduler.CurrentTick());
+        const auto bine_target = LayerInPlace(bine_deviceAddr, bine_size);
+        if (bine_target) {
+            NoteCommandWriteTick(bine_deviceAddr, bine_size, scheduler.CurrentTick());
         }
-        return target;
+        return bine_target;
     }
-    const u64 first_block = device_addr >> block_shift;
-    const u64 last_block = (device_addr + size - 1) >> block_shift;
-    const auto* arena = GetArena(first_block, last_block);
-    EnsureResident(arena, first_block, last_block);
-    if (!IsInPlace(device_addr, size)) {
+    const u64 bine_firstBlock = bine_deviceAddr >> block_shift;
+    const u64 bine_lastBlock = (bine_deviceAddr + bine_size - 1) >> block_shift;
+    const auto* bine_arena = GetArena(bine_firstBlock, bine_lastBlock);
+    EnsureResident(bine_arena, bine_firstBlock, bine_lastBlock);
+    if (!IsInPlace(bine_deviceAddr, bine_size)) {
         return std::nullopt;
     }
-    NoteCommandWriteTick(device_addr, size, scheduler.CurrentTick());
-    return std::pair<const Buffer*, u64>{arena, arena->Offset(device_addr)};
+    NoteCommandWriteTick(bine_deviceAddr, bine_size, scheduler.CurrentTick());
+    return std::pair<const Buffer*, u64>{bine_arena, bine_arena->Offset(bine_deviceAddr)};
 }
 
-std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr bine_deviceAddr, u32 bine_size) {
     // bbport: texture data is read by the GPU from the game's memory itself:
     // through the arena where it is bound in place, else (BB_CHUNK_TEXTURES) from its guest
     // memory chunk.
@@ -616,113 +617,113 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
         // From its mirror where the data is in VRAM (the GPU may have written it there), else
         // in place (a mixed range: the GPU's data in mirrors copied back first, LayerBind). No
         // mirror is made for an upload: the image holds the data in VRAM.
-        if (const auto source = LayerBind(device_addr, size, false, false, false)) {
-            TraceBinding(device_addr, size, false, 6);
-            return *source;
+        if (const auto bine_source = LayerBind(bine_deviceAddr, bine_size, false, false, false)) {
+            TraceBinding(bine_deviceAddr, bine_size, false, 6);
+            return *bine_source;
         }
-        if (const auto stitched = LayerStitch(device_addr, size)) {
-            return *stitched;
+        if (const auto bine_stitched = LayerStitch(bine_deviceAddr, bine_size)) {
+            return *bine_stitched;
         }
-        NoteLayerMiss(device_addr, size, false);
+        NoteLayerMiss(bine_deviceAddr, bine_size, false);
     } else {
-        const u64 first_block = device_addr >> block_shift;
-        const u64 last_block = (device_addr + size - 1) >> block_shift;
+        const u64 bine_firstBlock = bine_deviceAddr >> block_shift;
+        const u64 bine_lastBlock = (bine_deviceAddr + bine_size - 1) >> block_shift;
         if (InPlaceTextures()) {
-            EnsureResident(GetArena(first_block, last_block), first_block, last_block, true);
+            EnsureResident(GetArena(bine_firstBlock, bine_lastBlock), bine_firstBlock, bine_lastBlock, true);
         }
-        if (IsInPlace(device_addr, size)) {
-            const auto* arena = GetArena(first_block, last_block);
-            TraceBinding(device_addr, size, false, 5);
-            return {arena, arena->Offset(device_addr)};
+        if (IsInPlace(bine_deviceAddr, bine_size)) {
+            const auto* bine_arena = GetArena(bine_firstBlock, bine_lastBlock);
+            TraceBinding(bine_deviceAddr, bine_size, false, 5);
+            return {bine_arena, bine_arena->Offset(bine_deviceAddr)};
         }
-        if (ChunkTextures() && !IsRegionGpuModified(device_addr, size)) {
-            if (const auto source = GuestChunkSource(device_addr, size)) {
-                TraceBinding(device_addr, size, false, 6);
-                    return *source;
+        if (ChunkTextures() && !IsRegionGpuModified(bine_deviceAddr, bine_size)) {
+            if (const auto bine_source = GuestChunkSource(bine_deviceAddr, bine_size)) {
+                TraceBinding(bine_deviceAddr, bine_size, false, 6);
+                    return *bine_source;
             }
         }
     }
-    if (IsRegionGpuModified(device_addr, size)) {
-        TraceBinding(device_addr, size, false, 7);
-        return ObtainBuffer(device_addr, size, false);
+    if (IsRegionGpuModified(bine_deviceAddr, bine_size)) {
+        TraceBinding(bine_deviceAddr, bine_size, false, 7);
+        return ObtainBuffer(bine_deviceAddr, bine_size, false);
     }
-    TraceBinding(device_addr, size, false, 9);
-    const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
+    TraceBinding(bine_deviceAddr, bine_size, false, 9);
+    const auto bine_staging = staging_pool.Request(bine_size, VideoCore::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
     if (!BbToggle::Disabled(BbToggle::DeferredUploads)) {
         // bbport: texture data is copied on the copy threads (streaming: 100+ MB per frame);
         // the upload reads the staging only after submission, which waits for the copies.
-        constexpr u64 Chunk = 1_MB;
-        for (u64 offset = 0; offset < staging.size; offset += Chunk) {
-            const BbCopy::Item item{
+        constexpr u64 bine_chunk = 1_MB;
+        for (u64 bine_offset = 0; bine_offset < bine_staging.size; bine_offset += bine_chunk) {
+            const BbCopy::Item bine_item{
                 .run = &RunGuestCopy,
                 .context = this,
-                .source = device_addr + offset,
-                .destination = reinterpret_cast<u64>(staging.mapped + offset),
-                .size = std::min(Chunk, staging.size - offset),
-                .extra = reinterpret_cast<u64>(staging.buffer),
+                .source = bine_deviceAddr + bine_offset,
+                .destination = reinterpret_cast<u64>(bine_staging.mapped + bine_offset),
+                .size = std::min(bine_chunk, bine_staging.size - bine_offset),
+                .extra = reinterpret_cast<u64>(bine_staging.buffer),
             };
-            if (staging.size < Chunk) {
-                SmallGuestCopy(item);
+            if (bine_staging.size < bine_chunk) {
+                SmallGuestCopy(bine_item);
             } else {
-                BbCopy::Async([item] { item.run(item); });
-                scheduler.NoteHostCopySource(item.source, item.size);
+                BbCopy::Async([bine_item] { bine_item.run(bine_item); });
+                scheduler.NoteHostCopySource(bine_item.source, bine_item.size);
             }
         }
-        return {staging.buffer, staging.offset};
+        return {bine_staging.buffer, bine_staging.offset};
     }
-    memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
-    staging.Flush();
-    return {staging.buffer, staging.offset};
+    memory->CopySparseMemory(bine_deviceAddr, bine_staging.mapped, bine_staging.size);
+    bine_staging.Flush();
+    return {bine_staging.buffer, bine_staging.offset};
 }
 
-bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
-    return memory_tracker->IsRegionCpuModified(addr, size);
+bool BufferCache::IsRegionCpuModified(VAddr bine_addr, size_t bine_size) {
+    return memory_tracker->IsRegionCpuModified(bine_addr, bine_size);
 }
 
-bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
-    if (memory_tracker->IsRegionGpuModified(addr, size)) {
+bool BufferCache::IsRegionGpuModified(VAddr bine_addr, size_t bine_size) {
+    if (memory_tracker->IsRegionGpuModified(bine_addr, bine_size)) {
         return true;
     }
     // bbport: GPU writes are not tracked per page; one not done yet counts.
     // So does what the GPU wrote into a VRAM copy (NoteGpuWrite: its data, as a default heap):
     // the game's memory under it is older (issue #122). BB_GPU_DATA_CHECK=0: not counted.
-    static const bool gpu_data_check = !bb_env_off("BB_GPU_DATA_CHECK");
-    if (gpu_data_check && !LayerMode() && gpu_written_bytes.Overlaps(addr, addr + size) &&
-        !IsInPlace(addr, size)) {
+    static const bool bine_gpuDataCheck = !bb_env_off("BB_GPU_DATA_CHECK");
+    if (bine_gpuDataCheck && !LayerMode() && gpu_written_bytes.Overlaps(bine_addr, bine_addr + bine_size) &&
+        !IsInPlace(bine_addr, bine_size)) {
         return true;
     }
-    const u64 tick = NewestGpuWrite(addr, size);
-    if (tick == 0 || scheduler.GetWorkSemaphore()->IsFree(tick)) {
+    const u64 bine_tick = NewestGpuWrite(bine_addr, bine_size);
+    if (bine_tick == 0 || scheduler.GetWorkSemaphore()->IsFree(bine_tick)) {
         return false;
     }
     // Asking the driver is a system call, and the GPU command thread asks for thousands of
     // constant bindings a frame: at most every ~250 us per thread (until then the write
     // counts as not done, which only takes the slower, always correct path; the GPU signal
     // thread refreshes the known tick on every fence anyway).
-    thread_local u64 last_refresh = 0;
-    if (const u64 now = __rdtsc(); now - last_refresh > 800000) {
-        last_refresh = now;
+    thread_local u64 bine_lastRefresh = 0;
+    if (const u64 bine_now = __rdtsc(); bine_now - bine_lastRefresh > 800000) {
+        bine_lastRefresh = bine_now;
         scheduler.GetWorkSemaphore()->Refresh();
     }
-    return !scheduler.GetWorkSemaphore()->IsFree(tick);
+    return !scheduler.GetWorkSemaphore()->IsFree(bine_tick);
 }
 
-u32 BufferCache::GpuModifiedWhy(VAddr addr, size_t size) {
-    if (memory_tracker->IsRegionGpuModified(addr, size)) {
+u32 BufferCache::GpuModifiedWhy(VAddr bine_addr, size_t bine_size) {
+    if (memory_tracker->IsRegionGpuModified(bine_addr, bine_size)) {
         return 1;
     }
-    if (!LayerMode() && gpu_written_bytes.Overlaps(addr, addr + size) && !IsInPlace(addr, size)) {
+    if (!LayerMode() && gpu_written_bytes.Overlaps(bine_addr, bine_addr + bine_size) && !IsInPlace(bine_addr, bine_size)) {
         return 2;
     }
-    const u64 tick = NewestGpuWrite(addr, size);
-    if (tick != 0 && !scheduler.GetWorkSemaphore()->IsFree(tick)) {
-        static std::atomic<u64> seen{0};
-        if (const u64 n = seen.fetch_add(1); n % 20000 == 0 && n < 20000 * 40) {
+    const u64 bine_tick = NewestGpuWrite(bine_addr, bine_size);
+    if (bine_tick != 0 && !scheduler.GetWorkSemaphore()->IsFree(bine_tick)) {
+        static std::atomic<u64> bine_seen{0};
+        if (const u64 bine_n = bine_seen.fetch_add(1); bine_n % 20000 == 0 && bine_n < 20000 * 40) {
             std::printf("GPU-modified why: %#llx+%zu page tick %llu precise tick %llu (now done %llu)\n",
-                        (unsigned long long)addr, size,
-                        (unsigned long long)WriteTicks().Newest(addr, size),
-                        (unsigned long long)PreciseTicks().Newest(addr, size),
+                        (unsigned long long)bine_addr, bine_size,
+                        (unsigned long long)WriteTicks().Newest(bine_addr, bine_size),
+                        (unsigned long long)PreciseTicks().Newest(bine_addr, bine_size),
                         (unsigned long long)scheduler.GetWorkSemaphore()->KnownGpuTick());
         }
         return 3;
@@ -735,78 +736,78 @@ void BufferCache::ProcessFaultBuffer() {
 }
 
 void BufferCache::SynchronizeDmaBuffers() {
-    for (const auto& range : resident_ranges) {
-        const u64 page = range.start >> (ARENA_PAGE_BITS - block_shift);
-        const VAddr device_addr = range.start << block_shift;
-        const u64 size = (range.end - range.start) << block_shift;
-        SynchronizeMemory(address_space[page], device_addr, size, false, false);
+    for (const auto& bine_range : resident_ranges) {
+        const u64 bine_page = bine_range.start >> (ARENA_PAGE_BITS - block_shift);
+        const VAddr bine_deviceAddr = bine_range.start << block_shift;
+        const u64 bine_size = (bine_range.end - bine_range.start) << block_shift;
+        SynchronizeMemory(address_space[bine_page], bine_deviceAddr, bine_size, false, false);
     }
 }
 
-const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+const Buffer* BufferCache::GetArena(u64 bine_firstBlock, u64 bine_lastBlock) {
     // Arenas cover whole 4 GiB pages of the address space; a binding lies in at most two pages.
-    const u64 first_page = first_block >> blocks_per_arena_page_shift;
-    const u64 last_page = last_block >> blocks_per_arena_page_shift;
+    const u64 bine_firstPage = bine_firstBlock >> blocks_per_arena_page_shift;
+    const u64 bine_lastPage = bine_lastBlock >> blocks_per_arena_page_shift;
     // A guest address from corrupted data (a list the game built from a buffer the GPU wrote)
     // lands outside the 40-bit table: indexing it read past address_space and crashed in here,
     // far from the writer. Stop with the address, the size and the call stack instead.
-    ASSERT_MSG(first_page < NUM_ARENA_PAGES && last_page < NUM_ARENA_PAGES,
+    ASSERT_MSG(bine_firstPage < NUM_ARENA_PAGES && bine_lastPage < NUM_ARENA_PAGES,
                "guest buffer {:#x}+{:#x} (blocks {:#x}..{:#x}, pages {}..{}) is outside the "
                "{}-page arena table",
-               (unsigned long long)(first_block << block_shift),
-               (unsigned long long)((last_block - first_block + 1) << block_shift),
-               (unsigned long long)first_block, (unsigned long long)last_block,
-               (unsigned long long)first_page, (unsigned long long)last_page,
+               (unsigned long long)(bine_firstBlock << block_shift),
+               (unsigned long long)((bine_lastBlock - bine_firstBlock + 1) << block_shift),
+               (unsigned long long)bine_firstBlock, (unsigned long long)bine_lastBlock,
+               (unsigned long long)bine_firstPage, (unsigned long long)bine_lastPage,
                (unsigned long long)NUM_ARENA_PAGES);
-    ASSERT_MSG(last_page - first_page <= 1, "a binding over more than two arena pages");
-    const Buffer* first = address_space[first_page];
-    const Buffer* last = address_space[last_page];
-    if (first == last) {
-        if (!first) {
-            first = &arenas.emplace_back(instance, first_page << ARENA_PAGE_BITS,
-                                         (last_page - first_page + 1) << ARENA_PAGE_BITS,
+    ASSERT_MSG(bine_lastPage - bine_firstPage <= 1, "a binding over more than two arena pages");
+    const Buffer* bine_first = address_space[bine_firstPage];
+    const Buffer* bine_last = address_space[bine_lastPage];
+    if (bine_first == bine_last) {
+        if (!bine_first) {
+            bine_first = &arenas.emplace_back(instance, bine_firstPage << ARENA_PAGE_BITS,
+                                         (bine_lastPage - bine_firstPage + 1) << ARENA_PAGE_BITS,
                                          MemoryType::Sparse);
-            address_space[first_page] = first;
-            address_space[last_page] = first;
+            address_space[bine_firstPage] = bine_first;
+            address_space[bine_lastPage] = bine_first;
             if (bb_env("BB_BDA_LOG")) {
                 std::printf("BDA: arena %#llx+%#llx at GPU %#llx\n",
-                            (unsigned long long)first->cpu_addr,
-                            (unsigned long long)first->size_bytes,
-                            (unsigned long long)first->BufferDeviceAddress());
+                            (unsigned long long)bine_first->cpu_addr,
+                            (unsigned long long)bine_first->size_bytes,
+                            (unsigned long long)bine_first->BufferDeviceAddress());
             }
         }
-        return first;
+        return bine_first;
     }
 
     // Different arenas (or one and none): one arena over both, their resident blocks bound into
     // it again.
     LOG_WARNING(Render, "Migrating arena");
-    const VAddr base = first ? first->cpu_addr : first_page << ARENA_PAGE_BITS;
-    const u64 first_size = first ? first->size_bytes : ARENA_PAGE_SIZE;
-    const u64 last_size = last ? last->size_bytes : ARENA_PAGE_SIZE;
-    const u64 base_block = base >> block_shift;
-    const u64 end_block = (base + first_size + last_size) >> block_shift;
-    const Buffer* merged =
-        &arenas.emplace_back(instance, base, first_size + last_size, MemoryType::Sparse);
-    auto* binds = BindsForArena(merged);
-    resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
-        const u64 start = std::max(base_block, backing.start);
-        const u64 end = std::min(end_block, backing.end);
-        binds->binds.push_back(vk::SparseMemoryBind{
-            .resourceOffset = (start - base_block) << block_shift,
-            .size = (end - start) << block_shift,
-            .memory = backing.memory,
-            .memoryOffset = (backing.offset + (start - backing.start)) << block_shift,
+    const VAddr bine_base = bine_first ? bine_first->cpu_addr : bine_firstPage << ARENA_PAGE_BITS;
+    const u64 bine_firstSize = bine_first ? bine_first->size_bytes : ARENA_PAGE_SIZE;
+    const u64 bine_lastSize = bine_last ? bine_last->size_bytes : ARENA_PAGE_SIZE;
+    const u64 bine_baseBlock = bine_base >> block_shift;
+    const u64 bine_endBlock = (bine_base + bine_firstSize + bine_lastSize) >> block_shift;
+    const Buffer* bine_merged =
+        &arenas.emplace_back(instance, bine_base, bine_firstSize + bine_lastSize, MemoryType::Sparse);
+    auto* bine_binds = BindsForArena(bine_merged);
+    resident_ranges.ForEachInRange(bine_baseBlock, bine_endBlock, [&](const Backing& bine_backing) {
+        const u64 bine_start = std::max(bine_baseBlock, bine_backing.start);
+        const u64 bine_end = std::min(bine_endBlock, bine_backing.end);
+        bine_binds->binds.push_back(vk::SparseMemoryBind{
+            .resourceOffset = (bine_start - bine_baseBlock) << block_shift,
+            .size = (bine_end - bine_start) << block_shift,
+            .memory = bine_backing.memory,
+            .memoryOffset = (bine_backing.offset + (bine_start - bine_backing.start)) << block_shift,
         });
     });
-    const auto assign = [&](u64 page, u64 bytes) {
-        for (u64 i = 0; i < (bytes >> ARENA_PAGE_BITS); ++i) {
-            address_space[page + i] = merged;
+    const auto bine_assign = [&](u64 bine_page, u64 bine_bytes) {
+        for (u64 bine_i = 0; bine_i < (bine_bytes >> ARENA_PAGE_BITS); ++bine_i) {
+            address_space[bine_page + bine_i] = bine_merged;
         }
     };
-    assign(base >> ARENA_PAGE_BITS, first_size);
-    assign(last_page, last_size);
-    return merged;
+    bine_assign(bine_base >> ARENA_PAGE_BITS, bine_firstSize);
+    bine_assign(bine_lastPage, bine_lastSize);
+    return bine_merged;
 }
 
 } // namespace VideoCore

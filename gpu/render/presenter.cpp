@@ -39,8 +39,8 @@ constexpr vk::ImageSubresourceRange ColorRange{vk::ImageAspectFlagBits::eColor, 
 /// The shown frame's aspect (bbgpu_frame_aspect): any thread.
 std::atomic<float> shown_aspect{16.0f / 9.0f};
 
-vk::Format FrameViewFormat(BbVideoOut::PixelFormat format) {
-    switch (format) {
+vk::Format FrameViewFormat(BbVideoOut::PixelFormat bine_format) {
+    switch (bine_format) {
     case BbVideoOut::PixelFormat::A8B8G8R8Srgb:
         return vk::Format::eR8G8B8A8Srgb;
     case BbVideoOut::PixelFormat::A8R8G8B8Srgb:
@@ -50,67 +50,67 @@ vk::Format FrameViewFormat(BbVideoOut::PixelFormat format) {
     case BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq:
         return vk::Format::eA2R10G10B10UnormPack32;
     default:
-        UNREACHABLE_MSG("display buffer format {:#x}", u32(format));
+        UNREACHABLE_MSG("display buffer format {:#x}", u32(bine_format));
     }
 }
 
 /// `frame` fitted into `target` keeping its aspect, centered.
-vk::Rect2D Letterbox(vk::Extent2D frame, vk::Extent2D target) {
-    const float frame_aspect = float(frame.width) / float(frame.height);
-    const float target_aspect = float(target.width) / float(target.height);
-    vk::Extent2D size = target;
-    if (frame_aspect > target_aspect) {
-        size.height = u32(float(target.width) / frame_aspect);
+vk::Rect2D Letterbox(vk::Extent2D bine_frame, vk::Extent2D bine_target) {
+    const float bine_frameAspect = float(bine_frame.width) / float(bine_frame.height);
+    const float bine_targetAspect = float(bine_target.width) / float(bine_target.height);
+    vk::Extent2D bine_size = bine_target;
+    if (bine_frameAspect > bine_targetAspect) {
+        bine_size.height = u32(float(bine_target.width) / bine_frameAspect);
     } else {
-        size.width = u32(float(target.height) * frame_aspect);
+        bine_size.width = u32(float(bine_target.height) * bine_frameAspect);
     }
-    return {{s32(target.width - size.width) / 2, s32(target.height - size.height) / 2}, size};
+    return {{s32(bine_target.width - bine_size.width) / 2, s32(bine_target.height - bine_size.height) / 2}, bine_size};
 }
 
 /// BB_FRAMES_AHEAD (default 1): how many guest frames the command processor thread may run
 /// ahead of the GPU (0: unbounded).
 u32 FramesAhead() {
-    static const u32 value = [] {
-        const char* env = bb_env("BB_FRAMES_AHEAD");
-        return env ? u32(std::max(0, std::atoi(env))) : 1u;
+    static const u32 bine_value = [] {
+        const char* bine_env = bb_env("BB_FRAMES_AHEAD");
+        return bine_env ? u32(std::max(0, std::atoi(bine_env))) : 1u;
     }();
-    return value;
+    return bine_value;
 }
 
-void WaitFence(vk::Device device, vk::Fence fence) {
+void WaitFence(vk::Device bine_device, vk::Fence bine_fence) {
     while (true) {
-        const vk::Result result = device.waitForFences(fence, true, std::numeric_limits<u64>::max());
-        if (result == vk::Result::eSuccess) {
+        const vk::Result bine_result = bine_device.waitForFences(bine_fence, true, std::numeric_limits<u64>::max());
+        if (bine_result == vk::Result::eSuccess) {
             return;
         }
-        if (result != vk::Result::eTimeout) {
-            Check<"wait for a frame">(result);
+        if (bine_result != vk::Result::eTimeout) {
+            Check<"wait for a frame">(bine_result);
         }
     }
 }
 
 } // namespace
 
-Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
-    : window{window_},
+Presenter::Presenter(Frontend::WindowSDL& bine_window, BbCp::CommandProcessor* bine_cp)
+    : window{bine_window},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      cp{cp_}, draw_scheduler{instance, true}, present_scheduler{instance},
-      swapchain{instance, window}, runtime{instance, draw_scheduler},
-      rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)},
+      cp{bine_cp}, draw_scheduler{instance, true}, present_scheduler{instance},
+      swapchain(instance, window), runtime(instance, draw_scheduler),
+      rasterizer(std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)),
       texture_cache{rasterizer->GetTextureCache()},
       encode_pass{instance.GetDevice(), swapchain.GetSurfaceFormat().format},
       mod_passes{instance.GetDevice()} {
-    const vk::Device device = instance.GetDevice();
-    const u32 count = swapchain.GetImageCount();
-    frames.resize(count);
-    for (u32 i = 0; i < count; ++i) {
-        frames[i].id = u8(i);
-        frames[i].present_done = Check<"create a frame fence">(
-            device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
-        free_frames.push_back(&frames[i]);
+    const vk::Device bine_device = instance.GetDevice();
+    const u32 bine_count = swapchain.GetImageCount();
+    frames.resize(bine_count);
+    for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
+        frames[bine_i].id = u8(bine_i);
+        frames[bine_i].present_done = Check<"create a frame fence">(
+            bine_device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
+        free_frames.push_back(&frames[bine_i]);
     }
-    BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format, count);
+    BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format, bine_count);
     // Low latency (NVIDIA Reflex): the draw scheduler's submissions are the game's frames.
     LowLatency::Get().Initialize(instance);
     draw_scheduler.SetRendersFrames(true);
@@ -119,246 +119,246 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
 Presenter::~Presenter() {
     draw_scheduler.Finish();
     present_scheduler.Finish();
-    const vk::Device device = instance.GetDevice();
-    for (auto& frame : frames) {
-        device.destroyImageView(frame.image_view);
-        if (frame.image) {
-            vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
+    const vk::Device bine_device = instance.GetDevice();
+    for (auto& bine_frame : frames) {
+        bine_device.destroyImageView(bine_frame.image_view);
+        if (bine_frame.image) {
+            vmaDestroyImage(instance.GetAllocator(), bine_frame.image, bine_frame.allocation);
         }
-        DestroyInterpolated(frame);
-        DestroyPostImages(frame);
-        device.destroyFence(frame.present_done);
+        DestroyInterpolated(bine_frame);
+        DestroyPostImages(bine_frame);
+        bine_device.destroyFence(bine_frame.present_done);
     }
 }
 
-void Presenter::DestroyInterpolated(Frame& frame) {
-    const vk::Device device = instance.GetDevice();
-    for (u32 i = 0; i < Frame::MaxInterp; ++i) {
-        device.destroyImageView(frame.interp_view[i]);
-        if (frame.interp_image[i]) {
-            vmaDestroyImage(instance.GetAllocator(), frame.interp_image[i], frame.interp_allocation[i]);
+void Presenter::DestroyInterpolated(Frame& bine_frame) {
+    const vk::Device bine_device = instance.GetDevice();
+    for (u32 bine_i = 0; bine_i < Frame::MaxInterp; ++bine_i) {
+        bine_device.destroyImageView(bine_frame.interp_view[bine_i]);
+        if (bine_frame.interp_image[bine_i]) {
+            vmaDestroyImage(instance.GetAllocator(), bine_frame.interp_image[bine_i], bine_frame.interp_allocation[bine_i]);
         }
-        frame.interp_image[i] = vk::Image{};
-        frame.interp_view[i] = vk::ImageView{};
-        frame.interp_allocation[i] = {};
+        bine_frame.interp_image[bine_i] = vk::Image{};
+        bine_frame.interp_view[bine_i] = vk::ImageView{};
+        bine_frame.interp_allocation[bine_i] = {};
     }
-    frame.interp_count = 0;
+    bine_frame.interp_count = 0;
 }
 
-void Presenter::DestroyPostImages(Frame& frame) {
-    const vk::Device device = instance.GetDevice();
-    for (u32 i = 0; i < Frame::MaxPostImages; ++i) {
-        device.destroyImageView(frame.post_view[i]);
-        if (frame.post_image[i]) {
-            vmaDestroyImage(instance.GetAllocator(), frame.post_image[i],
-                            frame.post_allocation[i]);
+void Presenter::DestroyPostImages(Frame& bine_frame) {
+    const vk::Device bine_device = instance.GetDevice();
+    for (u32 bine_i = 0; bine_i < Frame::MaxPostImages; ++bine_i) {
+        bine_device.destroyImageView(bine_frame.post_view[bine_i]);
+        if (bine_frame.post_image[bine_i]) {
+            vmaDestroyImage(instance.GetAllocator(), bine_frame.post_image[bine_i],
+                            bine_frame.post_allocation[bine_i]);
         }
-        frame.post_image[i] = vk::Image{};
-        frame.post_view[i] = vk::ImageView{};
-        frame.post_allocation[i] = {};
+        bine_frame.post_image[bine_i] = vk::Image{};
+        bine_frame.post_view[bine_i] = vk::ImageView{};
+        bine_frame.post_allocation[bine_i] = {};
     }
 }
 
-void Presenter::SetHDR(bool enable) {
+void Presenter::SetHDR(bool bine_enable) {
     if (!IsHDRSupported()) {
         return;
     }
-    if (swapchain.GetHDR() != enable) {
+    if (swapchain.GetHDR() != bine_enable) {
         // Changing HDR recreates the swapchain and waits for the device: exclude queue submits.
-        std::scoped_lock lock{Scheduler::submit_mutex};
-        swapchain.SetHDR(enable);
+        std::scoped_lock bine_lock{Scheduler::submit_mutex};
+        swapchain.SetHDR(bine_enable);
     }
-    hdr.store(enable, std::memory_order_relaxed);
+    hdr.store(bine_enable, std::memory_order_relaxed);
 }
 
 VideoCore::Image& Presenter::RegisterVideoOutSurface(
-    const BbVideoOut::BufferAttributeGroup& attribute, VAddr cpu_address) {
-    auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
-    const auto image_id = texture_cache.FindImage(desc);
-    auto& image = texture_cache.GetImage(image_id);
-    image.usage.vo_surface = 1u;
-    return image;
+    const BbVideoOut::BufferAttributeGroup& bine_attribute, VAddr bine_cpuAddress) {
+    auto bine_desc = VideoCore::TextureCache::ImageDesc{bine_attribute, bine_cpuAddress};
+    const auto bine_imageId = texture_cache.FindImage(bine_desc);
+    auto& bine_image = texture_cache.GetImage(bine_imageId);
+    bine_image.usage.vo_surface = 1u;
+    return bine_image;
 }
 
-void Presenter::RecreateFrame(Frame& frame, u32 width, u32 height) {
-    const vk::Device device = instance.GetDevice();
-    device.destroyImageView(frame.image_view);
-    if (frame.image) {
-        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
+void Presenter::RecreateFrame(Frame& bine_frame, u32 bine_width, u32 bine_height) {
+    const vk::Device bine_device = instance.GetDevice();
+    bine_device.destroyImageView(bine_frame.image_view);
+    if (bine_frame.image) {
+        vmaDestroyImage(instance.GetAllocator(), bine_frame.image, bine_frame.allocation);
     }
-    DestroyPostImages(frame);
-    const vk::Format format = swapchain.GetSurfaceFormat().format;
-    const VkImageCreateInfo image_info = vk::ImageCreateInfo{
+    DestroyPostImages(bine_frame);
+    const vk::Format bine_format = swapchain.GetSurfaceFormat().format;
+    const VkImageCreateInfo bine_imageInfo = vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
-        .format = format,
-        .extent = {width, height, 1},
+        .format = bine_format,
+        .extent = {bine_width, bine_height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
         .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
     };
-    const VmaAllocationCreateInfo alloc_info{
+    const VmaAllocationCreateInfo bine_allocInfo{
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
     };
-    VkImage image{};
-    const VkResult result = vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info,
-                                           &image, &frame.allocation, nullptr);
-    Check<"allocate a frame image">(vk::Result(result));
-    frame.image = image;
-    frame.image_view = Check<"create a frame view">(device.createImageView({
-        .image = frame.image,
+    VkImage bine_image{};
+    const VkResult bine_result = vmaCreateImage(instance.GetAllocator(), &bine_imageInfo, &bine_allocInfo,
+                                           &bine_image, &bine_frame.allocation, nullptr);
+    Check<"allocate a frame image">(vk::Result(bine_result));
+    bine_frame.image = bine_image;
+    bine_frame.image_view = Check<"create a frame view">(bine_device.createImageView({
+        .image = bine_frame.image,
         .viewType = vk::ImageViewType::e2D,
-        .format = format,
+        .format = bine_format,
         .subresourceRange = ColorRange,
     }));
-    SetObjectName(device, frame.image, "frame {}", frame.id);
+    SetObjectName(bine_device, bine_frame.image, "frame {}", bine_frame.id);
     // Mod passes' scratch images: the encode target and the ping-pong partner.
-    for (u32 i = 0; i < Frame::MaxPostImages; ++i) {
-        const VkImageCreateInfo post_info = vk::ImageCreateInfo{
+    for (u32 bine_i = 0; bine_i < Frame::MaxPostImages; ++bine_i) {
+        const VkImageCreateInfo bine_postInfo = vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
-            .format = format,
-            .extent = {width, height, 1},
+            .format = bine_format,
+            .extent = {bine_width, bine_height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
             .usage = vk::ImageUsageFlagBits::eColorAttachment |
                      vk::ImageUsageFlagBits::eSampled,
         };
-        VkImage post_image{};
-        const VkResult post_result =
-            vmaCreateImage(instance.GetAllocator(), &post_info, &alloc_info, &post_image,
-                           &frame.post_allocation[i], nullptr);
-        Check<"allocate a mod pass image">(vk::Result(post_result));
-        frame.post_image[i] = post_image;
-        frame.post_view[i] = Check<"create a mod pass view">(device.createImageView({
-            .image = frame.post_image[i],
+        VkImage bine_postImage{};
+        const VkResult bine_postResult =
+            vmaCreateImage(instance.GetAllocator(), &bine_postInfo, &bine_allocInfo, &bine_postImage,
+                           &bine_frame.post_allocation[bine_i], nullptr);
+        Check<"allocate a mod pass image">(vk::Result(bine_postResult));
+        bine_frame.post_image[bine_i] = bine_postImage;
+        bine_frame.post_view[bine_i] = Check<"create a mod pass view">(bine_device.createImageView({
+            .image = bine_frame.post_image[bine_i],
             .viewType = vk::ImageViewType::e2D,
-            .format = format,
+            .format = bine_format,
             .subresourceRange = ColorRange,
         }));
-        SetObjectName(device, frame.post_image[i], "frame {} mod pass {}", frame.id, i);
+        SetObjectName(bine_device, bine_frame.post_image[bine_i], "frame {} mod pass {}", bine_frame.id, bine_i);
     }
     // Frame generation's frames (made with the first ones generated: most sessions never need
     // them).
-    DestroyInterpolated(frame);
-    frame.width = width;
-    frame.height = height;
-    frame.is_hdr = swapchain.GetHDR();
+    DestroyInterpolated(bine_frame);
+    bine_frame.width = bine_width;
+    bine_frame.height = bine_height;
+    bine_frame.is_hdr = swapchain.GetHDR();
 }
 
 Frame* Presenter::GetRenderFrame() {
-    Frame* frame;
-    BbStats::WaitTimer timer{BbStats::frame_pool_wait_ns};
+    Frame* bine_frame;
+    BbStats::WaitTimer bine_timer{BbStats::frame_pool_wait_ns};
     {
-        std::unique_lock lock{free_mutex};
-        free_cv.wait(lock, [this] { return !free_frames.empty(); });
-        frame = free_frames.front();
+        std::unique_lock bine_lock{free_mutex};
+        free_cv.wait(bine_lock, [this] { return !free_frames.empty(); });
+        bine_frame = free_frames.front();
         free_frames.pop_front();
     }
     // Its last present has finished: the image, its FSR slot and the fence are free.
-    WaitFence(instance.GetDevice(), frame->present_done);
-    const u32 width = expected_width.load(std::memory_order_relaxed);
-    const u32 height = expected_height.load(std::memory_order_relaxed);
-    if (frame->width != width || frame->height != height ||
-        frame->is_hdr != swapchain.GetHDR()) {
-        RecreateFrame(*frame, width, height);
+    WaitFence(instance.GetDevice(), bine_frame->present_done);
+    const u32 bine_width = expected_width.load(std::memory_order_relaxed);
+    const u32 bine_height = expected_height.load(std::memory_order_relaxed);
+    if (bine_frame->width != bine_width || bine_frame->height != bine_height ||
+        bine_frame->is_hdr != swapchain.GetHDR()) {
+        RecreateFrame(*bine_frame, bine_width, bine_height);
     }
-    return frame;
+    return bine_frame;
 }
 
-void Presenter::ReleaseFrame(Frame* frame) {
-    if (frame == &blank_frame) {
+void Presenter::ReleaseFrame(Frame* bine_frame) {
+    if (bine_frame == &blank_frame) {
         return;
     }
     {
-        std::scoped_lock lock{free_mutex};
-        free_frames.push_back(frame);
+        std::scoped_lock bine_lock{free_mutex};
+        free_frames.push_back(bine_frame);
     }
     free_cv.notify_one();
 }
 
-Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute,
-                               VAddr cpu_address) {
+Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& bine_attribute,
+                               VAddr bine_cpuAddress) {
     BbTimeline::Note(BbTimeline::PipeTask, 4, draw_scheduler.CurrentTick());
     // Scaled upscaler presets: the output-size display buffer drawn by the port.
-    TemporalUpscaler::Display display{};
-    auto& upscaler = rasterizer->GetUpscaler();
-    const bool upscaled = upscaler.DisplayOverride(cpu_address, display);
-    VideoCore::ImageId image_id{};
-    if (!upscaled) {
-        auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
-        image_id = texture_cache.FindImage(desc);
-        texture_cache.UpdateImage(image_id);
+    TemporalUpscaler::Display bine_display{};
+    auto& bine_upscaler = rasterizer->GetUpscaler();
+    const bool bine_upscaled = bine_upscaler.DisplayOverride(bine_cpuAddress, bine_display);
+    VideoCore::ImageId bine_imageId{};
+    if (!bine_upscaled) {
+        auto bine_desc = VideoCore::TextureCache::ImageDesc{bine_attribute, bine_cpuAddress};
+        bine_imageId = texture_cache.FindImage(bine_desc);
+        texture_cache.UpdateImage(bine_imageId);
     }
 
-    Frame* frame = GetRenderFrame();
+    Frame* bine_frame = GetRenderFrame();
 
     // Recorded like draws, on the recording threads: CommandBuffer() would first wait for them
     // to record everything handed over before and then submit from this thread.
     draw_scheduler.EndRendering();
 
-    VideoCore::ImageViewInfo view_info{};
-    view_info.format = FrameViewFormat(attribute.attrib.pixel_format);
+    VideoCore::ImageViewInfo bine_viewInfo{};
+    bine_viewInfo.format = FrameViewFormat(bine_attribute.attrib.pixel_format);
     // The frame is opaque: alpha would blend it with the overlay.
-    view_info.mapping.a = vk::ComponentSwizzle::eOne;
-    vk::ImageView source{};
-    vk::Extent2D source_size{};
-    if (upscaled) {
-        const vk::Device device = instance.GetDevice();
+    bine_viewInfo.mapping.a = vk::ComponentSwizzle::eOne;
+    vk::ImageView bine_source{};
+    vk::Extent2D bine_sourceSize{};
+    if (bine_upscaled) {
+        const vk::Device bine_device = instance.GetDevice();
         // Only sampled here: an image the upscaler wrote through a storage view may have an
         // SRGB view format without storage support (image usage alone would make this invalid).
-        const vk::ImageViewUsageCreateInfo sampled{.usage = vk::ImageUsageFlagBits::eSampled};
-        source = Check(device.createImageView({
-            .pNext = &sampled,
-            .image = display.image,
+        const vk::ImageViewUsageCreateInfo bine_sampled{.usage = vk::ImageUsageFlagBits::eSampled};
+        bine_source = Check(bine_device.createImageView({
+            .pNext = &bine_sampled,
+            .image = bine_display.image,
             .viewType = vk::ImageViewType::e2D,
-            .format = view_info.format,
-            .components = view_info.mapping,
+            .format = bine_viewInfo.format,
+            .components = bine_viewInfo.mapping,
             .subresourceRange = ColorRange,
         }));
-        draw_scheduler.DeferOperation([device, source] { device.destroyImageView(source); });
-        source_size = vk::Extent2D{display.width, display.height};
-        draw_scheduler.Record([image = display.image](vk::CommandBuffer cmdbuf) {
-            const vk::ImageMemoryBarrier2 to_read{
-                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-                .oldLayout = vk::ImageLayout::eGeneral,
+        draw_scheduler.DeferOperation([bine_device, bine_source] { bine_device.destroyImageView(bine_source); });
+        bine_sourceSize = vk::Extent2D{bine_display.width, bine_display.height};
+        draw_scheduler.Record([bine_image = bine_display.image](vk::CommandBuffer bine_cmdbuf) {
+            const vk::ImageMemoryBarrier2 bine_toRead{
+                .srcStageMask = (vk::PipelineStageFlagBits2::eColorAttachmentOutput),
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eNone,
+                .dstStageMask = (vk::PipelineStageFlagBits2::eAllCommands),
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eNone,
+                .oldLayout = (vk::ImageLayout::eGeneral),
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                .image = image,
+                .image = bine_image,
                 .subresourceRange = ColorRange,
             };
-            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+            bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toRead});
         });
     } else {
-        auto& image = texture_cache.GetImage(image_id);
-        source = *image.FindView(view_info).image_view;
-        source_size = vk::Extent2D{image.info.size.width, image.info.size.height};
+        auto& bine_image = texture_cache.GetImage(bine_imageId);
+        bine_source = *bine_image.FindView(bine_viewInfo).image_view;
+        bine_sourceSize = vk::Extent2D{bine_image.info.size.width, bine_image.info.size.height};
         // BB_PRESENT_DUMP_TRIGGER for the game's own display buffer too.
-        if (upscaler.PresentDumpDue()) {
-            runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+        if (bine_upscaler.PresentDumpDue()) {
+            runtime.Transit(&bine_image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
                             vk::AccessFlagBits2::eTransferRead);
             runtime.FlushBarriers();
-            upscaler.DumpPresented(image.GetImage(), source_size.width, source_size.height,
-                                   view_info.format);
+            bine_upscaler.DumpPresented(bine_image.GetImage(), bine_sourceSize.width, bine_sourceSize.height,
+                                   bine_viewInfo.format);
         }
-        runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
+        runtime.Transit(&bine_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eFragmentShader |
                             vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.FlushBarriers();
     }
-    expected_ratio.store(float(source_size.width) / float(source_size.height),
+    expected_ratio.store(float(bine_sourceSize.width) / float(bine_sourceSize.height),
                          std::memory_order_relaxed);
-    shown_aspect.store(float(source_size.width) / float(source_size.height),
+    shown_aspect.store(float(bine_sourceSize.width) / float(bine_sourceSize.height),
                        std::memory_order_relaxed);
 
-    const EncodePass::Settings encode{
+    const EncodePass::Settings bine_encode{
         .gamma = gamma.load(std::memory_order_relaxed),
         .hdr = hdr.load(std::memory_order_relaxed),
-        .srgb_input = attribute.attrib.pixel_format == BbVideoOut::PixelFormat::A2R10G10B10Srgb,
+        .srgb_input = bine_attribute.attrib.pixel_format == BbVideoOut::PixelFormat::A2R10G10B10Srgb,
         // Sharpening without an upscaler (the upscalers sharpen their own output).
         .sharpen = BbSettings::Get().upscaler == BbSettings::UpscalerOff && BbSettings::Get().sharpen
                        ? std::clamp(BbSettings::Get().sharpness.load(), 0.0f, 2.0f)
@@ -366,231 +366,231 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     };
     // A mod's full-screen pass on the finished frame (docs/MODDING.md): empty without mods, so
     // the plain encode path below is unchanged.
-    ModPasses::PassList mod_frame =
+    ModPasses::PassList bine_modFrame =
         mod_passes.BeginFrame(swapchain.GetSurfaceFormat().format);
     // Numbered here, in command order; marked where the commands are recorded.
-    const u32 stream = draw_scheduler.CrumbStream();
-    const u32 crumb = Breadcrumbs::Enabled()
-                          ? Breadcrumbs::Note(stream, {.name = "presenter encode"})
+    const u32 bine_stream = draw_scheduler.CrumbStream();
+    const u32 bine_crumb = Breadcrumbs::Enabled()
+                          ? Breadcrumbs::Note(bine_stream, {.name = "presenter encode"})
                           : 0;
     // The encode pass holds no state: frames of different submissions may be recorded on two
     // threads at once.
-    draw_scheduler.Record([this, frame, source, encode, passes = std::move(mod_frame), stream,
-                           crumb](vk::CommandBuffer cmdbuf) {
-        if (crumb) {
-            Breadcrumbs::Mark(cmdbuf, stream, crumb, false);
+    draw_scheduler.Record([this, bine_frame, bine_source, bine_encode, bine_passes = std::move(bine_modFrame), bine_stream,
+                           bine_crumb](vk::CommandBuffer bine_cmdbuf) {
+        if (bine_crumb) {
+            Breadcrumbs::Mark(bine_cmdbuf, bine_stream, bine_crumb, false);
         }
-        const vk::Extent2D size{frame->width, frame->height};
+        const vk::Extent2D bine_size{bine_frame->width, bine_frame->height};
         // The frame's last reader (the present blit) is done: the fence was waited for.
-        const vk::ImageMemoryBarrier2 to_attachment{
+        const vk::ImageMemoryBarrier2 bine_toAttachment{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .oldLayout = vk::ImageLayout::eUndefined,
+            .dstStageMask = (vk::PipelineStageFlagBits2::eColorAttachmentOutput),
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eNone,
+            .oldLayout = (vk::ImageLayout::eUndefined),
             .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .image = frame->image,
+            .image = bine_frame->image,
             .subresourceRange = ColorRange,
         };
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_attachment});
-        if (passes.empty()) {
-            encode_pass.Render(cmdbuf, source, frame->image_view, size, encode);
+        bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toAttachment});
+        if (bine_passes.empty()) {
+            encode_pass.Render(bine_cmdbuf, bine_source, bine_frame->image_view, bine_size, bine_encode);
         } else {
-            const vk::ImageMemoryBarrier2 scratch_to_attachment{
+            const vk::ImageMemoryBarrier2 bine_scratchToAttachment{
                 .srcStageMask = vk::PipelineStageFlagBits2::eNone,
-                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .image = frame->post_image[0],
+                .dstStageMask = (vk::PipelineStageFlagBits2::eColorAttachmentOutput),
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eNone,
+                .oldLayout = (vk::ImageLayout::eUndefined),
+                .newLayout = (vk::ImageLayout::eColorAttachmentOptimal),
+                .image = bine_frame->post_image[0],
                 .subresourceRange = ColorRange,
             };
-            cmdbuf.pipelineBarrier2(
-                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &scratch_to_attachment});
-            encode_pass.Render(cmdbuf, source, frame->post_view[0], size, encode);
-            std::array<vk::ImageLayout, Frame::MaxPostImages> layouts{
+            bine_cmdbuf.pipelineBarrier2(
+                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_scratchToAttachment});
+            encode_pass.Render(bine_cmdbuf, bine_source, bine_frame->post_view[0], bine_size, bine_encode);
+            std::array<vk::ImageLayout, Frame::MaxPostImages> bine_layouts{
                 vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eUndefined};
-            vk::Image input_image = frame->post_image[0];
-            vk::ImageView input_view = frame->post_view[0];
-            vk::ImageLayout input_layout = layouts[0];
-            for (size_t i = 0; i < passes.size(); ++i) {
-                const bool last = i + 1 == passes.size();
-                vk::Image output_image{};
-                vk::ImageView output_view{};
-                vk::ImageLayout output_layout = vk::ImageLayout::eColorAttachmentOptimal;
-                u32 output_index = 0;
-                if (last) {
-                    output_image = frame->image;
-                    output_view = frame->image_view;
+            vk::Image bine_inputImage = bine_frame->post_image[0];
+            vk::ImageView bine_inputView = bine_frame->post_view[0];
+            vk::ImageLayout bine_inputLayout = bine_layouts[0];
+            for (size_t bine_i = 0; bine_i < bine_passes.size(); ++bine_i) {
+                const bool bine_last = bine_i + 1 == bine_passes.size();
+                vk::Image bine_outputImage{};
+                vk::ImageView bine_outputView{};
+                vk::ImageLayout bine_outputLayout = vk::ImageLayout::eColorAttachmentOptimal;
+                u32 bine_outputIndex = 0;
+                if (bine_last) {
+                    bine_outputImage = bine_frame->image;
+                    bine_outputView = bine_frame->image_view;
                 } else {
-                    output_index = i % 2 == 0 ? 1 : 0;
-                    output_image = frame->post_image[output_index];
-                    output_view = frame->post_view[output_index];
-                    output_layout = layouts[output_index];
+                    bine_outputIndex = bine_i % 2 == 0 ? 1 : 0;
+                    bine_outputImage = bine_frame->post_image[bine_outputIndex];
+                    bine_outputView = bine_frame->post_view[bine_outputIndex];
+                    bine_outputLayout = bine_layouts[bine_outputIndex];
                 }
-                mod_passes.Render(cmdbuf, *passes[i], input_image, input_view, input_layout,
-                                  output_image, output_view, output_layout, size);
-                const u32 input_index = i == 0 ? 0 : (i % 2 == 0 ? 0 : 1);
-                layouts[input_index] = vk::ImageLayout::eShaderReadOnlyOptimal;
-                if (!last) {
-                    layouts[output_index] = vk::ImageLayout::eColorAttachmentOptimal;
-                    input_image = output_image;
-                    input_view = output_view;
-                    input_layout = vk::ImageLayout::eColorAttachmentOptimal;
+                mod_passes.Render(bine_cmdbuf, *bine_passes[bine_i], bine_inputImage, bine_inputView, bine_inputLayout,
+                                  bine_outputImage, bine_outputView, bine_outputLayout, bine_size);
+                const u32 bine_inputIndex = bine_i == 0 ? 0 : (bine_i % 2 == 0 ? 0 : 1);
+                bine_layouts[bine_inputIndex] = vk::ImageLayout::eShaderReadOnlyOptimal;
+                if (!bine_last) {
+                    bine_layouts[bine_outputIndex] = vk::ImageLayout::eColorAttachmentOptimal;
+                    bine_inputImage = bine_outputImage;
+                    bine_inputView = bine_outputView;
+                    bine_inputLayout = vk::ImageLayout::eColorAttachmentOptimal;
                 }
             }
         }
         // Read by the present blit (or a dump) in the general layout, after a semaphore wait.
-        const vk::ImageMemoryBarrier2 to_general{
+        const vk::ImageMemoryBarrier2 bine_toGeneral{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
             .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
             .newLayout = vk::ImageLayout::eGeneral,
-            .image = frame->image,
+            .image = bine_frame->image,
             .subresourceRange = ColorRange,
         };
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
-        if (crumb) {
-            Breadcrumbs::Mark(cmdbuf, stream, crumb, true);
+        bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toGeneral});
+        if (bine_crumb) {
+            Breadcrumbs::Mark(bine_cmdbuf, bine_stream, bine_crumb, true);
         }
     });
 
     // Frame generation: the frames generated before this one, encoded the same way.
-    frame->interp_count = 0;
-    frame->interp_async = {};
-    if (upscaled && upscaler.GetFrameGeneration()) {
-        std::array<FrameGeneration::Output, FrameGeneration::MaxGenerated> interp{};
-        const u32 generated = upscaler.GetFrameGeneration()->TakeOutputs(cpu_address, interp);
+    bine_frame->interp_count = 0;
+    bine_frame->interp_async = {};
+    if (bine_upscaled && bine_upscaler.GetFrameGeneration()) {
+        std::array<FrameGeneration::Output, FrameGeneration::MaxGenerated> bine_interp{};
+        const u32 bine_generated = bine_upscaler.GetFrameGeneration()->TakeOutputs(bine_cpuAddress, bine_interp);
         static_assert(FrameGeneration::MaxGenerated <= Frame::MaxInterp);
-        for (u32 i = 0; i < generated; ++i) {
-            if (interp[i].wait_semaphore) {
+        for (u32 bine_i = 0; bine_i < bine_generated; ++bine_i) {
+            if (bine_interp[bine_i].wait_semaphore) {
                 // Asynchronous: encoded when shown, once the compute queue made it; one of
                 // another size is given back unshown.
-                if (interp[i].width == display.width && interp[i].height == display.height) {
-                    frame->interp_async[frame->interp_count++] = interp[i];
-                    frame->interp_encode = encode;
-                    frame->interp_view_format = view_info.format;
+                if (bine_interp[bine_i].width == bine_display.width && bine_interp[bine_i].height == bine_display.height) {
+                    bine_frame->interp_async[bine_frame->interp_count++] = bine_interp[bine_i];
+                    bine_frame->interp_encode = bine_encode;
+                    bine_frame->interp_view_format = bine_viewInfo.format;
                 } else {
-                    upscaler.GetFrameGeneration()->ReleaseOutput(interp[i].target, interp[i].frame,
+                    bine_upscaler.GetFrameGeneration()->ReleaseOutput(bine_interp[bine_i].target, bine_interp[bine_i].frame,
                                                                  {}, 0);
                 }
                 continue;
             }
-            if (interp[i].width == display.width && interp[i].height == display.height) {
-                upscaler.GetFrameGeneration()->ApplyDisplayLut(interp[i]);
+            if (bine_interp[bine_i].width == bine_display.width && bine_interp[bine_i].height == bine_display.height) {
+                bine_upscaler.GetFrameGeneration()->ApplyDisplayLut(bine_interp[bine_i]);
                 // BB_FG_DUMP_TRIGGER=<file> (diagnostics): the real frame's display image and
                 // the generated one of three frames, raw, to compare them byte for byte.
-                static const char* fg_dump = bb_env("BB_FG_DUMP_TRIGGER");
-                static int fg_dump_left = 0;
-                if (fg_dump && fg_dump_left == 0 && std::remove(fg_dump) == 0) {
-                    fg_dump_left = 3;
+                static const char* bine_fgDump = bb_env("BB_FG_DUMP_TRIGGER");
+                static int bine_fgDumpLeft = 0;
+                if (bine_fgDump && bine_fgDumpLeft == 0 && std::remove(bine_fgDump) == 0) {
+                    bine_fgDumpLeft = 3;
                 }
-                if (fg_dump_left > 0) {
-                    --fg_dump_left;
-                    upscaler.DumpPresented(display.image, display.width, display.height, display.format);
-                    upscaler.DumpPresented(interp[i].image, interp[i].width, interp[i].height, interp[i].format);
+                if (bine_fgDumpLeft > 0) {
+                    --bine_fgDumpLeft;
+                    bine_upscaler.DumpPresented(bine_display.image, bine_display.width, bine_display.height, bine_display.format);
+                    bine_upscaler.DumpPresented(bine_interp[bine_i].image, bine_interp[bine_i].width, bine_interp[bine_i].height, bine_interp[bine_i].format);
                 }
-                EncodeInterpolated(frame, frame->interp_count, interp[i].image, interp[i].format,
-                                   interp[i].width, interp[i].height, view_info.format, encode);
+                EncodeInterpolated(bine_frame, bine_frame->interp_count, bine_interp[bine_i].image, bine_interp[bine_i].format,
+                                   bine_interp[bine_i].width, bine_interp[bine_i].height, bine_viewInfo.format, bine_encode);
             }
         }
     }
 
     BbStats::frame_number.fetch_add(1, std::memory_order_relaxed);
-    frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
-    frame->ready_tick = draw_scheduler.CurrentTick();
-    SubmitInfo info{};
+    bine_frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
+    bine_frame->ready_tick = draw_scheduler.CurrentTick();
+    SubmitInfo bine_info{};
     draw_scheduler.NoteFrameEndSubmission();
-    draw_scheduler.Flush(info);
-    frame->present_id = LowLatency::Get().RenderSubmitEnd(); // the frame's last submission
-    BbTimeline::Note(BbTimeline::PipeTask, 5, frame->ready_tick);
+    draw_scheduler.Flush(bine_info);
+    bine_frame->present_id = LowLatency::Get().RenderSubmitEnd(); // the frame's last submission
+    BbTimeline::Note(BbTimeline::PipeTask, 5, bine_frame->ready_tick);
 
     // The command processor thread runs at most FramesAhead() guest frames ahead of the GPU: it
     // waits here for the frame that many flips back. When the GPU is the bottleneck it finishes
     // frames at an even rate; unbounded, the thread ran ahead and then blocked wherever a
     // resource ran out, so flips (and the guest's frame timing) came in bursts.
-    if (const u32 ahead = FramesAhead()) {
-        recent_frame_ticks.push_back(frame->ready_tick);
-        if (recent_frame_ticks.size() > ahead) {
-            const u64 tick = recent_frame_ticks.front();
+    if (const u32 bine_ahead = FramesAhead()) {
+        recent_frame_ticks.push_back(bine_frame->ready_tick);
+        if (recent_frame_ticks.size() > bine_ahead) {
+            const u64 bine_tick = recent_frame_ticks.front();
             recent_frame_ticks.pop_front();
-            BbStats::WaitTimer timer{BbStats::present_wait_ns};
-            draw_scheduler.Wait(tick);
+            BbStats::WaitTimer bine_timer{BbStats::present_wait_ns};
+            draw_scheduler.Wait(bine_tick);
         }
     }
-    return frame;
+    return bine_frame;
 }
 
-Frame* Presenter::PrepareBlankFrame(bool present_thread) {
+Frame* Presenter::PrepareBlankFrame(bool bine_presentThread) {
     // Presented as the black bars alone: nothing to render. A blank flip of the guest still
     // ends its submission, as any flip does: the guest may wait for work recorded before it.
-    if (!present_thread) {
+    if (!bine_presentThread) {
         draw_scheduler.EndRendering();
-        SubmitInfo info{};
-        draw_scheduler.Flush(info);
+        SubmitInfo bine_info{};
+        draw_scheduler.Flush(bine_info);
     }
     return &blank_frame;
 }
 
-void Presenter::WaitRendered(const Frame* frame) {
-    if (!frame || !frame->ready_semaphore) {
+void Presenter::WaitRendered(const Frame* bine_frame) {
+    if (!bine_frame || !bine_frame->ready_semaphore) {
         return;
     }
-    const vk::SemaphoreWaitInfo info{
+    const vk::SemaphoreWaitInfo bine_info{
         .semaphoreCount = 1,
-        .pSemaphores = &frame->ready_semaphore,
-        .pValues = &frame->ready_tick,
+        .pSemaphores = &bine_frame->ready_semaphore,
+        .pValues = &bine_frame->ready_tick,
     };
     // A lost device ends the wait (the presenter reports it); a timeout waits again.
-    while (instance.GetDevice().waitSemaphores(&info, 1'000'000'000) == vk::Result::eTimeout) {
+    while (instance.GetDevice().waitSemaphores(&bine_info, 1'000'000'000) == vk::Result::eTimeout) {
     }
 }
 
-void Presenter::SetExpectedSize(u32 width, u32 height) {
-    if (width == 0 || height == 0) {
+void Presenter::SetExpectedSize(u32 bine_width, u32 bine_height) {
+    if (bine_width == 0 || bine_height == 0) {
         return; // minimised: keep the last size (a 0x0 frame image cannot be made, issue #31)
     }
-    const float ratio = expected_ratio.load(std::memory_order_relaxed);
-    if (float(width) / float(height) > ratio) {
-        width = u32(float(height) * ratio);
+    const float bine_ratio = expected_ratio.load(std::memory_order_relaxed);
+    if (float(bine_width) / float(bine_height) > bine_ratio) {
+        bine_width = u32(float(bine_height) * bine_ratio);
     } else {
-        height = u32(float(width) / ratio);
+        bine_height = u32(float(bine_width) / bine_ratio);
     }
-    expected_width.store(width, std::memory_order_relaxed);
-    expected_height.store(height, std::memory_order_relaxed);
+    expected_width.store(bine_width, std::memory_order_relaxed);
+    expected_height.store(bine_height, std::memory_order_relaxed);
 }
 
-void Presenter::EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk::Format format,
-                                   u32 width, u32 height, vk::Format display_view_format,
-                                   const EncodePass::Settings& encode,
-                                   vk::CommandBuffer present_cmdbuf) {
-    const vk::Device device = instance.GetDevice();
-    if (index >= Frame::MaxInterp) {
+void Presenter::EncodeInterpolated(Frame* bine_frame, u32 bine_index, vk::Image bine_image, vk::Format bine_format,
+                                   u32 bine_width, u32 bine_height, vk::Format bine_displayViewFormat,
+                                   const EncodePass::Settings& bine_encode,
+                                   vk::CommandBuffer bine_presentCmdbuf) {
+    const vk::Device bine_device = instance.GetDevice();
+    if (bine_index >= Frame::MaxInterp) {
         return;
     }
-    vk::Image& interp_image = frame->interp_image[index];
-    vk::ImageView& interp_view = frame->interp_view[index];
-    if (!interp_image) {
-        const VkImageCreateInfo image_info = vk::ImageCreateInfo{
+    vk::Image& bine_interpImage = bine_frame->interp_image[bine_index];
+    vk::ImageView& bine_interpView = bine_frame->interp_view[bine_index];
+    if (!bine_interpImage) {
+        const VkImageCreateInfo bine_imageInfo = vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
             .format = swapchain.GetSurfaceFormat().format,
-            .extent = {frame->width, frame->height, 1},
+            .extent = {bine_frame->width, bine_frame->height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
             .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
         };
-        const VmaAllocationCreateInfo alloc_info{
+        const VmaAllocationCreateInfo bine_allocInfo{
             .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
             .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         };
-        VkImage created{};
-        if (vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info, &created,
-                           &frame->interp_allocation[index], nullptr) != VK_SUCCESS) {
+        VkImage bine_created{};
+        if (vmaCreateImage(instance.GetAllocator(), &bine_imageInfo, &bine_allocInfo, &bine_created,
+                           &bine_frame->interp_allocation[bine_index], nullptr) != VK_SUCCESS) {
             return;
         }
-        interp_image = created;
-        interp_view = Check<"create a frame view">(device.createImageView({
-            .image = interp_image,
+        bine_interpImage = bine_created;
+        bine_interpView = Check<"create a frame view">(bine_device.createImageView({
+            .image = bine_interpImage,
             .viewType = vk::ImageViewType::e2D,
             .format = swapchain.GetSurfaceFormat().format,
             .subresourceRange = ColorRange,
@@ -600,55 +600,55 @@ void Presenter::EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk:
     // scene image's bytes as they are into a BGRA buffer, so the scene image (R8G8B8A8 by its
     // format) holds them in that order too; its own format swapped red and blue. 8-bit images are
     // made mutable (vk_frame_generation), 32-bit formats view each other.
-    const bool rgba8 = format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eB8G8R8A8Unorm;
-    const bool display8 = display_view_format == vk::Format::eB8G8R8A8Srgb ||
-                          display_view_format == vk::Format::eR8G8B8A8Srgb;
-    const vk::Format view_format = rgba8 && display8 ? display_view_format : format;
-    vk::ComponentMapping mapping{};
-    mapping.a = vk::ComponentSwizzle::eOne;
-    const vk::ImageView source = Check(device.createImageView({
-        .image = image,
+    const bool bine_rgba8 = bine_format == vk::Format::eR8G8B8A8Unorm || bine_format == vk::Format::eB8G8R8A8Unorm;
+    const bool bine_display8 = bine_displayViewFormat == vk::Format::eB8G8R8A8Srgb ||
+                          bine_displayViewFormat == vk::Format::eR8G8B8A8Srgb;
+    const vk::Format bine_viewFormat = bine_rgba8 && bine_display8 ? bine_displayViewFormat : bine_format;
+    vk::ComponentMapping bine_mapping{};
+    bine_mapping.a = vk::ComponentSwizzle::eOne;
+    const vk::ImageView bine_source = Check(bine_device.createImageView({
+        .image = bine_image,
         .viewType = vk::ImageViewType::e2D,
-        .format = view_format,
-        .components = mapping,
+        .format = bine_viewFormat,
+        .components = bine_mapping,
         .subresourceRange = ColorRange,
     }));
     // Asynchronous frame generation: into the present thread's command buffer.
-    Scheduler& scheduler = present_cmdbuf ? present_scheduler : draw_scheduler;
-    scheduler.DeferOperation([device, source] { device.destroyImageView(source); });
-    const auto record = [this, frame, image, source, encode, interp_image,
-                         interp_view](vk::CommandBuffer cmdbuf) {
-        const std::array<vk::ImageMemoryBarrier2, 2> before{{
+    Scheduler& bine_scheduler = bine_presentCmdbuf ? present_scheduler : draw_scheduler;
+    bine_scheduler.DeferOperation([bine_device, bine_source] { bine_device.destroyImageView(bine_source); });
+    const auto bine_record = [this, bine_frame, bine_image, bine_source, bine_encode, bine_interpImage,
+                         bine_interpView](vk::CommandBuffer bine_cmdbuf) {
+        const std::array<vk::ImageMemoryBarrier2, 2> bine_before{{
             {
                 .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
                 .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-                .oldLayout = vk::ImageLayout::eGeneral,
+                .dstStageMask = (vk::PipelineStageFlagBits2::eFragmentShader),
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eNone,
+                .oldLayout = (vk::ImageLayout::eGeneral),
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                .image = image,
+                .image = bine_image,
                 .subresourceRange = ColorRange,
             },
             {
-                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .image = interp_image,
+                .srcStageMask = (vk::PipelineStageFlagBits2::eColorAttachmentOutput),
+                .dstStageMask = (vk::PipelineStageFlagBits2::eColorAttachmentOutput),
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eNone,
+                .oldLayout = (vk::ImageLayout::eUndefined),
+                .newLayout = (vk::ImageLayout::eColorAttachmentOptimal),
+                .image = bine_interpImage,
                 .subresourceRange = ColorRange,
             },
         }};
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = before.data()});
-        encode_pass.Render(cmdbuf, source, interp_view, {frame->width, frame->height}, encode);
-        const std::array<vk::ImageMemoryBarrier2, 2> after{{
+        bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = bine_before.data()});
+        encode_pass.Render(bine_cmdbuf, bine_source, bine_interpView, {bine_frame->width, bine_frame->height}, bine_encode);
+        const std::array<vk::ImageMemoryBarrier2, 2> bine_after{{
             {
                 .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
                 .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
                 .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
                 .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                 .newLayout = vk::ImageLayout::eGeneral,
-                .image = image,
+                .image = bine_image,
                 .subresourceRange = ColorRange,
             },
             {
@@ -656,181 +656,181 @@ void Presenter::EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk:
                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
                 .newLayout = vk::ImageLayout::eGeneral,
-                .image = interp_image,
+                .image = bine_interpImage,
                 .subresourceRange = ColorRange,
             },
         }};
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = after.data()});
+        bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = bine_after.data()});
     };
-    if (present_cmdbuf) {
-        record(present_cmdbuf);
+    if (bine_presentCmdbuf) {
+        bine_record(bine_presentCmdbuf);
     } else {
-        draw_scheduler.Record(record);
+        draw_scheduler.Record(bine_record);
     }
-    frame->interp_count = std::max(frame->interp_count, index + 1);
+    bine_frame->interp_count = std::max(bine_frame->interp_count, bine_index + 1);
 }
 
-void Presenter::RecordPresent(vk::CommandBuffer cmdbuf, const Frame* frame, vk::Image target,
-                              vk::Extent2D extent, vk::Image source) {
-    const vk::Rect2D rect =
-        frame ? Letterbox({frame->width, frame->height}, extent) : vk::Rect2D{{0, 0}, {0, 0}};
-    const bool bars = rect.extent != extent;
-    const vk::ImageMemoryBarrier2 to_transfer{
+void Presenter::RecordPresent(vk::CommandBuffer bine_cmdbuf, const Frame* bine_frame, vk::Image bine_target,
+                              vk::Extent2D bine_extent, vk::Image bine_source) {
+    const vk::Rect2D bine_rect =
+        bine_frame ? Letterbox({bine_frame->width, bine_frame->height}, bine_extent) : vk::Rect2D{{0, 0}, {0, 0}};
+    const bool bine_bars = bine_rect.extent != bine_extent;
+    const vk::ImageMemoryBarrier2 bine_toTransfer{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eTransferDstOptimal,
-        .image = target,
+        .dstAccessMask = (vk::AccessFlagBits2::eTransferWrite),
+        .oldLayout = (vk::ImageLayout::eUndefined),
+        .newLayout = (vk::ImageLayout::eTransferDstOptimal),
+        .image = bine_target,
         .subresourceRange = ColorRange,
     };
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_transfer});
-    if (bars) {
-        const vk::ClearColorValue black{std::array{0.0f, 0.0f, 0.0f, 1.0f}};
-        cmdbuf.clearColorImage(target, vk::ImageLayout::eTransferDstOptimal, black, ColorRange);
+    bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toTransfer});
+    if (bine_bars) {
+        const vk::ClearColorValue bine_black{std::array{0.0f, 0.0f, 0.0f, 1.0f}};
+        bine_cmdbuf.clearColorImage(bine_target, vk::ImageLayout::eTransferDstOptimal, bine_black, ColorRange);
     }
-    if (frame) {
-        if (bars) {
-            const vk::MemoryBarrier2 cleared{
+    if (bine_frame) {
+        if (bine_bars) {
+            const vk::MemoryBarrier2 bine_cleared{
                 .srcStageMask = vk::PipelineStageFlagBits2::eClear,
                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
                 .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
                 .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
             };
-            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &cleared});
+            bine_cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &bine_cleared});
         }
-        const vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-        const vk::ImageBlit region{
-            .srcSubresource = layers,
+        const vk::ImageSubresourceLayers bine_layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        const vk::ImageBlit bine_region{
+            .srcSubresource = bine_layers,
             .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
-                                     vk::Offset3D{s32(frame->width), s32(frame->height), 1}},
-            .dstSubresource = layers,
-            .dstOffsets = std::array{vk::Offset3D{rect.offset.x, rect.offset.y, 0},
-                                     vk::Offset3D{rect.offset.x + s32(rect.extent.width),
-                                                  rect.offset.y + s32(rect.extent.height), 1}},
+                                     vk::Offset3D{s32(bine_frame->width), s32(bine_frame->height), 1}},
+            .dstSubresource = bine_layers,
+            .dstOffsets = std::array{vk::Offset3D{bine_rect.offset.x, bine_rect.offset.y, 0},
+                                     vk::Offset3D{bine_rect.offset.x + s32(bine_rect.extent.width),
+                                                  bine_rect.offset.y + s32(bine_rect.extent.height), 1}},
         };
-        cmdbuf.blitImage(source ? source : frame->image, vk::ImageLayout::eGeneral, target,
-                         vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eLinear);
+        bine_cmdbuf.blitImage(bine_source ? bine_source : bine_frame->image, vk::ImageLayout::eGeneral, bine_target,
+                         vk::ImageLayout::eTransferDstOptimal, bine_region, vk::Filter::eLinear);
     }
 
     // The port's menu and FPS counter over the frame, at display resolution.
     BbGameMenu::Poll();
-    const bool overlay = BbOverlay::Visible();
-    const vk::ImageMemoryBarrier2 after_transfer{
+    const bool bine_overlay = BbOverlay::Visible();
+    const vk::ImageMemoryBarrier2 bine_afterTransfer{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = overlay ? vk::PipelineStageFlagBits2::eColorAttachmentOutput
+        .dstStageMask = bine_overlay ? vk::PipelineStageFlagBits2::eColorAttachmentOutput
                                 : vk::PipelineStageFlagBits2::eNone,
-        .dstAccessMask = overlay ? vk::AccessFlagBits2::eColorAttachmentRead |
+        .dstAccessMask = bine_overlay ? vk::AccessFlagBits2::eColorAttachmentRead |
                                        vk::AccessFlagBits2::eColorAttachmentWrite
                                  : vk::AccessFlagBits2::eNone,
         .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-        .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
+        .newLayout = bine_overlay ? vk::ImageLayout::eColorAttachmentOptimal
                              : vk::ImageLayout::ePresentSrcKHR,
-        .image = target,
+        .image = bine_target,
         .subresourceRange = ColorRange,
     };
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &after_transfer});
-    if (overlay) {
-        BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
-        const vk::ImageMemoryBarrier2 to_present{
+    bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_afterTransfer});
+    if (bine_overlay) {
+        BbOverlay::Render(bine_cmdbuf, swapchain.ImageView(), bine_extent);
+        const vk::ImageMemoryBarrier2 bine_toPresent{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
             .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
             .newLayout = vk::ImageLayout::ePresentSrcKHR,
-            .image = target,
+            .image = bine_target,
             .subresourceRange = ColorRange,
         };
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_present});
+        bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toPresent});
     }
 }
 
-void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
+void Presenter::Present(Frame* bine_frame, bool bine_isReusingFrame, bool) {
     BbTimeline::Note(BbTimeline::PresentBegin);
     // BB_V2_BINDLESS: the GPU passed frames' set-1 slots are reusable (the read is the
     // timeline semaphore's throttled one).
     Bindless::PollGpu(draw_scheduler);
-    const auto release = [&] {
-        if (!is_reusing_frame) {
-            ReleaseFrame(frame);
+    const auto bine_release = [&] {
+        if (!bine_isReusingFrame) {
+            ReleaseFrame(bine_frame);
         }
     };
-    const bool blank = frame == &blank_frame;
-    const u32 generated = blank ? 0 : std::min(frame->interp_count, Frame::MaxInterp);
-    if (!blank) {
-        LowLatency::Get().SetGeneratedPresents(generated != 0);
+    const bool bine_blank = bine_frame == &blank_frame;
+    const u32 bine_generated = bine_blank ? 0 : std::min(bine_frame->interp_count, Frame::MaxInterp);
+    if (!bine_blank) {
+        LowLatency::Get().SetGeneratedPresents(bine_generated != 0);
     }
     LowLatency::Get().ApplySettings(); // the menu's mode to the driver (cheap when unchanged)
     // Frame generation: the generated frames first, evenly spaced over the interval between
     // real frames (smoothed), the real one last.
     using Clock = std::chrono::steady_clock;
-    static Clock::time_point last_real{};
-    static double interval_ms = 16.667;
-    const auto now = Clock::now();
-    if (last_real.time_since_epoch().count() != 0) {
-        const double ms = std::chrono::duration<double, std::milli>(now - last_real).count();
-        if (ms > 2.0 && ms < 100.0) {
-            interval_ms = interval_ms * 0.9 + ms * 0.1;
+    static Clock::time_point bine_lastReal{};
+    static double bine_intervalMs = 16.667;
+    const auto bine_now = Clock::now();
+    if (bine_lastReal.time_since_epoch().count() != 0) {
+        const double bine_ms = std::chrono::duration<double, std::milli>(bine_now - bine_lastReal).count();
+        if (bine_ms > 2.0 && bine_ms < 100.0) {
+            bine_intervalMs = bine_intervalMs * 0.9 + bine_ms * 0.1;
         }
     }
-    last_real = now;
+    bine_lastReal = bine_now;
     // BB_FRAME_GEN_ONLY=1 (diagnostics): only the generated frames are shown.
-    static const bool only_interp = bb_env("BB_FRAME_GEN_ONLY") != nullptr;
-    if (!blank) {
-        frame->interp_count = 0;
+    static const bool bine_onlyInterp = bb_env("BB_FRAME_GEN_ONLY") != nullptr;
+    if (!bine_blank) {
+        bine_frame->interp_count = 0;
         // The FPS counter: the game's own rate and the frames generated for each of its frames.
-        auto& settings = BbSettings::Get();
-        settings.game_fps.store(float(1000.0 / interval_ms), std::memory_order_relaxed);
-        settings.frame_gen_now.store(int(generated), std::memory_order_relaxed);
+        auto& bine_settings = BbSettings::Get();
+        bine_settings.game_fps.store(float(1000.0 / bine_intervalMs), std::memory_order_relaxed);
+        bine_settings.frame_gen_now.store(int(bine_generated), std::memory_order_relaxed);
     }
-    if (only_interp && generated && frame->interp_image[0] && !frame->interp_async[0].wait_semaphore) {
-        PresentImage(frame, frame->interp_image[0], true);
-        release();
+    if (bine_onlyInterp && bine_generated && bine_frame->interp_image[0] && !bine_frame->interp_async[0].wait_semaphore) {
+        PresentImage(bine_frame, bine_frame->interp_image[0], true);
+        bine_release();
         return;
     }
-    for (u32 i = 0; i < generated; ++i) {
+    for (u32 bine_i = 0; bine_i < bine_generated; ++bine_i) {
         // Asynchronous: made on the compute queue. Waited for here, on the CPU, so the graphics
         // queue never waits for the compute one (the next frame's work runs beside it).
-        const FrameGeneration::Output* made =
-            frame->interp_async[i].wait_semaphore ? &frame->interp_async[i] : nullptr;
-        if (made) {
-            const vk::Semaphore semaphore = made->wait_semaphore;
-            const u64 value = made->wait_value;
-            BbStats::WaitTimer timer{BbStats::present_wait_ns};
+        const FrameGeneration::Output* bine_made =
+            bine_frame->interp_async[bine_i].wait_semaphore ? &bine_frame->interp_async[bine_i] : nullptr;
+        if (bine_made) {
+            const vk::Semaphore bine_semaphore = bine_made->wait_semaphore;
+            const u64 bine_value = bine_made->wait_value;
+            BbStats::WaitTimer bine_timer{BbStats::present_wait_ns};
             if (instance.GetDevice().waitSemaphores(
-                    {.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &value},
+                    {.semaphoreCount = 1, .pSemaphores = &bine_semaphore, .pValues = &bine_value},
                     250'000'000) != vk::Result::eSuccess) {
-                rasterizer->GetUpscaler().GetFrameGeneration()->ReleaseOutput(made->target, made->frame, {}, 0);
+                rasterizer->GetUpscaler().GetFrameGeneration()->ReleaseOutput(bine_made->target, bine_made->frame, {}, 0);
                 continue; // not made in time: the real frame only
             }
-        } else if (!frame->interp_image[i]) {
+        } else if (!bine_frame->interp_image[bine_i]) {
             break;
         }
-        static std::atomic<u64> shown{0};
-        if (const u64 n = ++shown; n == 1 || n % 1000 == 0) {
-            std::printf("Frame generation: %llu generated frames shown\n", (unsigned long long)n);
+        static std::atomic<u64> bine_shown{0};
+        if (const u64 bine_n = ++bine_shown; bine_n == 1 || bine_n % 1000 == 0) {
+            std::printf("Frame generation: %llu generated frames shown\n", (unsigned long long)bine_n);
         }
-        LowLatency::Get().PresentStart(frame->present_id, true);
-        const bool presented = PresentImage(frame, made ? vk::Image{} : frame->interp_image[i], false, made, i);
-        LowLatency::Get().PresentEnd(frame->present_id, true);
-        if (presented) {
-            const double at_ms = interval_ms * double(i + 1) / double(generated + 1);
-            std::this_thread::sleep_until(now + std::chrono::duration_cast<Clock::duration>(
+        LowLatency::Get().PresentStart(bine_frame->present_id, true);
+        const bool bine_presented = PresentImage(bine_frame, bine_made ? vk::Image{} : bine_frame->interp_image[bine_i], false, bine_made, bine_i);
+        LowLatency::Get().PresentEnd(bine_frame->present_id, true);
+        if (bine_presented) {
+            const double bine_atMs = bine_intervalMs * double(bine_i + 1) / double(bine_generated + 1);
+            std::this_thread::sleep_until(bine_now + std::chrono::duration_cast<Clock::duration>(
                                                     std::chrono::duration<double, std::milli>(
-                                                        std::clamp(at_ms, 1.0, 50.0))));
+                                                        std::clamp(bine_atMs, 1.0, 50.0))));
         }
     }
-    LowLatency::Get().PresentStart(blank ? 0 : frame->present_id, false);
-    PresentImage(frame, {}, true);
-    LowLatency::Get().PresentEnd(blank ? 0 : frame->present_id, false);
-    release();
+    LowLatency::Get().PresentStart(bine_blank ? 0 : bine_frame->present_id, false);
+    PresentImage(bine_frame, {}, true);
+    LowLatency::Get().PresentEnd(bine_blank ? 0 : bine_frame->present_id, false);
+    bine_release();
 }
 
-bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last,
-                             const FrameGeneration::Output* generated, u32 index) {
+bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine_last,
+                             const FrameGeneration::Output* bine_generated, u32 bine_index) {
     // An asynchronous generated frame goes back to the frame generation however this ends: with
     // the submission that read it, or unread.
-    u64 generated_tick = 0;
+    u64 bine_generatedTick = 0;
     struct GiveBack {
         Presenter& self;
         const FrameGeneration::Output* output;
@@ -842,32 +842,32 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last,
                     tick ? self.present_scheduler.GetWorkSemaphore()->Handle() : vk::Semaphore{}, tick);
             }
         }
-    } give_back{*this, generated, generated_tick};
-    const u32 width = u32(window.GetWidth());
-    const u32 height = u32(window.GetHeight());
+    } bine_giveBack{*this, bine_generated, bine_generatedTick};
+    const u32 bine_width = u32(window.GetWidth());
+    const u32 bine_height = u32(window.GetHeight());
     // Nothing to present to while the window is minimised (a 0x0 surface, issue #31).
-    if (width == 0 || height == 0) {
+    if (bine_width == 0 || bine_height == 0) {
         return false;
     }
     // Recreate waits for the device. Recording threads must not submit to its queues meanwhile
     // (#211); the recreation after a failed present below already uses this same mutex.
-    const auto recreate = [&] {
-        std::scoped_lock lock{Scheduler::submit_mutex};
-        swapchain.Recreate(width, height);
+    const auto bine_recreate = [&] {
+        std::scoped_lock bine_lock{Scheduler::submit_mutex};
+        swapchain.Recreate(bine_width, bine_height);
     };
     // A resized window (or one minimised at the last try) needs a new swapchain.
-    if (width != swapchain.GetWidth() || height != swapchain.GetHeight() ||
+    if (bine_width != swapchain.GetWidth() || bine_height != swapchain.GetHeight() ||
         !swapchain.IsPresentable()) {
-        recreate();
+        bine_recreate();
         if (!swapchain.IsPresentable()) {
             return false;
         }
     }
     BbTimeline::Note(BbTimeline::AcquireBegin);
-    const bool acquired = swapchain.AcquireNextImage();
+    const bool bine_acquired = swapchain.AcquireNextImage();
     BbTimeline::Note(BbTimeline::AcquireEnd);
-    if (!acquired) {
-        recreate();
+    if (!bine_acquired) {
+        bine_recreate();
         if (!swapchain.AcquireNextImage()) {
             // Resized faster than the swapchain can follow: this frame is skipped.
             LOG_WARNING(Render_Vulkan, "Skipping a frame: no swapchain image");
@@ -875,82 +875,82 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last,
         }
     }
 
-    const bool blank = frame == &blank_frame;
-    const vk::Extent2D extent = swapchain.GetExtent();
-    SetExpectedSize(extent.width, extent.height);
+    const bool bine_blank = bine_frame == &blank_frame;
+    const vk::Extent2D bine_extent = swapchain.GetExtent();
+    SetExpectedSize(bine_extent.width, bine_extent.height);
     // Reset here, not when the frame is taken: a frame skipped above keeps its fence signaled.
-    if (!blank && last) {
-        Check<"reset a frame fence">(instance.GetDevice().resetFences(frame->present_done));
+    if (!bine_blank && bine_last) {
+        Check<"reset a frame fence">(instance.GetDevice().resetFences(bine_frame->present_done));
     }
 
-    const auto cmdbuf = present_scheduler.CommandBuffer();
-    if (generated) {
+    const auto bine_cmdbuf = present_scheduler.CommandBuffer();
+    if (bine_generated) {
         // Its LUT and encoding (PrepareFrame does both for the real frame and, synchronous, for
         // the generated ones in the draw stream).
-        rasterizer->GetUpscaler().GetFrameGeneration()->RecordDisplayLut(cmdbuf, *generated);
-        EncodeInterpolated(frame, index, generated->image, generated->format, generated->width,
-                           generated->height, frame->interp_view_format, frame->interp_encode,
-                           cmdbuf);
-        source = frame->interp_image[index];
+        rasterizer->GetUpscaler().GetFrameGeneration()->RecordDisplayLut(bine_cmdbuf, *bine_generated);
+        EncodeInterpolated(bine_frame, bine_index, bine_generated->image, bine_generated->format, bine_generated->width,
+                           bine_generated->height, bine_frame->interp_view_format, bine_frame->interp_encode,
+                           bine_cmdbuf);
+        bine_source = bine_frame->interp_image[bine_index];
     }
-    if (!blank && last) {
-        DumpFinalFrameIfDue(instance, present_scheduler, cmdbuf, frame->image, frame->width,
-                            frame->height, swapchain.GetSurfaceFormat().format);
+    if (!bine_blank && bine_last) {
+        DumpFinalFrameIfDue(instance, present_scheduler, bine_cmdbuf, bine_frame->image, bine_frame->width,
+                            bine_frame->height, swapchain.GetSurfaceFormat().format);
     }
     // BB_SEQUENCE_DUMP_TRIGGER=<file> (frame generation checks): the next 16 images shown, the
     // interpolated ones ("interp") and the game's ("real") in the order they are presented.
     {
-        static const char* trigger = bb_env("BB_SEQUENCE_DUMP_TRIGGER");
-        static int left = 0, index = 0;
+        static const char* bine_trigger = bb_env("BB_SEQUENCE_DUMP_TRIGGER");
+        static int bine_left = 0, bine_index = 0;
         // BB_SEQUENCE_DUMP_COUNT: more images per trigger (rare artifacts).
-        static const int count = [] {
-            const char* env = bb_env("BB_SEQUENCE_DUMP_COUNT");
-            return env ? std::max(1, std::atoi(env)) : 16;
+        static const int bine_count = [] {
+            const char* bine_env = bb_env("BB_SEQUENCE_DUMP_COUNT");
+            return bine_env ? std::max(1, std::atoi(bine_env)) : 16;
         }();
-        if (trigger && left == 0 && std::remove(trigger) == 0) {
-            left = count;
-            if (!bb_env("BB_SEQUENCE_DUMP_COUNT")) index = 0; // batches: numbered on
+        if (bine_trigger && bine_left == 0 && std::remove(bine_trigger) == 0) {
+            bine_left = bine_count;
+            if (!bb_env("BB_SEQUENCE_DUMP_COUNT")) bine_index = 0; // batches: numbered on
         }
-        if (left > 0 && !blank) {
-            --left;
-            DumpPresented(instance, present_scheduler, cmdbuf, source ? source : frame->image,
-                          frame->width, frame->height, swapchain.GetSurfaceFormat().format, index++,
-                          source ? "interp" : "real");
+        if (bine_left > 0 && !bine_blank) {
+            --bine_left;
+            DumpPresented(instance, present_scheduler, bine_cmdbuf, bine_source ? bine_source : bine_frame->image,
+                          bine_frame->width, bine_frame->height, swapchain.GetSurfaceFormat().format, bine_index++,
+                          bine_source ? "interp" : "real");
         }
     }
-    RecordPresent(cmdbuf, blank ? nullptr : frame, swapchain.Image(), extent, source);
+    RecordPresent(bine_cmdbuf, bine_blank ? nullptr : bine_frame, swapchain.Image(), bine_extent, bine_source);
 
     // The frame's submission goes out from a recording thread (BB_ASYNC_SUBMIT); the present
     // one, waiting for it on the same queue, must not get there first.
-    if (!blank && frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
+    if (!bine_blank && bine_frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
         BbTimeline::Note(BbTimeline::WaitSubmitBegin);
-        draw_scheduler.WaitSubmitted(frame->ready_tick);
+        draw_scheduler.WaitSubmitted(bine_frame->ready_tick);
         BbTimeline::Note(BbTimeline::WaitSubmitEnd);
     }
-    SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
-    if (!blank) {
-        info.AddWait(frame->ready_semaphore, frame->ready_tick);
-        if (last) {
-            info.AddSignal(frame->present_done);
+    SubmitInfo bine_info{};
+    bine_info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    if (!bine_blank) {
+        bine_info.AddWait(bine_frame->ready_semaphore, bine_frame->ready_tick);
+        if (bine_last) {
+            bine_info.AddSignal(bine_frame->present_done);
         }
     }
-    if (generated) {
+    if (bine_generated) {
         // Reached already (Present waited on the CPU): the compute queue's writes made visible.
-        info.AddWait(generated->wait_semaphore, generated->wait_value);
+        bine_info.AddWait(bine_generated->wait_semaphore, bine_generated->wait_value);
     }
-    info.AddSignal(swapchain.GetPresentReadySemaphore());
-    const u64 present_id = !blank && last && !source ? frame->present_id : 0;
-    info.present_id = present_id; // low latency: the frame's own present
-    if (generated) {
-        generated_tick = present_scheduler.CurrentTick();
+    bine_info.AddSignal(swapchain.GetPresentReadySemaphore());
+    const u64 bine_presentId = !bine_blank && bine_last && !bine_source ? bine_frame->present_id : 0;
+    bine_info.present_id = bine_presentId; // low latency: the frame's own present
+    if (bine_generated) {
+        bine_generatedTick = present_scheduler.CurrentTick();
     }
-    present_scheduler.Flush(info);
+    present_scheduler.Flush(bine_info);
     {
-        std::scoped_lock lock{Scheduler::submit_mutex};
-        BbStats::WaitTimer timer{BbStats::present_call_ns};
-        if (!swapchain.Present(present_id)) {
-            swapchain.Recreate(width, height);
+        std::scoped_lock bine_lock{Scheduler::submit_mutex};
+        BbStats::WaitTimer bine_timer{BbStats::present_call_ns};
+        if (!swapchain.Present(bine_presentId)) {
+            swapchain.Recreate(bine_width, bine_height);
             return false;
         }
     }

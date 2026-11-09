@@ -62,15 +62,15 @@ thread_local bool readback_is_write = false;
 /// only for those writes (the timeline semaphore at their tick), not for the queued frames.
 class FastReadback {
 public:
-    explicit FastReadback(const Vulkan::Instance& instance)
-        : device{instance.GetDevice()}, queue{instance.GetReadbackQueue()},
-          allocator{instance.GetAllocator()} {
+    explicit FastReadback(const Vulkan::Instance& bine_instance)
+        : device{bine_instance.GetDevice()}, queue{bine_instance.GetReadbackQueue()},
+          allocator{bine_instance.GetAllocator()} {
         if (!queue) {
             return;
         }
         pool = Vulkan::Check(device.createCommandPoolUnique({
             .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-            .queueFamilyIndex = instance.GetReadbackQueueFamilyIndex(),
+            .queueFamilyIndex = bine_instance.GetReadbackQueueFamilyIndex(),
         }));
         cmdbuf = Vulkan::Check(device.allocateCommandBuffers({
             .commandPool = *pool,
@@ -91,40 +91,40 @@ public:
 
     /// Copies `copies` (destination offsets from 0) of `arena` once `semaphore` reaches `tick`;
     /// returns the host copy, or null on failure (the caller takes the regular path).
-    const u8* Copy(const Buffer* arena, std::span<const vk::BufferCopy> copies, u64 total,
-                   vk::Semaphore semaphore, u64 tick) {
-        if (!Ensure(total)) {
+    const u8* Copy(const Buffer* bine_arena, std::span<const vk::BufferCopy> bine_copies, u64 bine_total,
+                   vk::Semaphore bine_semaphore, u64 bine_tick) {
+        if (!Ensure(bine_total)) {
             return nullptr;
         }
         Vulkan::Check(cmdbuf.reset());
         Vulkan::Check(cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
-        cmdbuf.copyBuffer(arena->Handle(), vk::Buffer{buffer}, copies);
-        const vk::MemoryBarrier2 to_host{
+        cmdbuf.copyBuffer(bine_arena->Handle(), vk::Buffer{buffer}, bine_copies);
+        const vk::MemoryBarrier2 bine_toHost{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eHost,
             .dstAccessMask = vk::AccessFlagBits2::eHostRead,
         };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &bine_toHost});
         Vulkan::Check(cmdbuf.end());
-        const vk::SemaphoreSubmitInfo wait{
-            .semaphore = semaphore,
-            .value = tick,
+        const vk::SemaphoreSubmitInfo bine_wait{
+            .semaphore = bine_semaphore,
+            .value = bine_tick,
             .stageMask = vk::PipelineStageFlagBits2::eTransfer,
         };
-        const vk::CommandBufferSubmitInfo command{.commandBuffer = cmdbuf};
-        const vk::SubmitInfo2 submit{
+        const vk::CommandBufferSubmitInfo bine_command{.commandBuffer = cmdbuf};
+        const vk::SubmitInfo2 bine_submit{
             .waitSemaphoreInfoCount = 1,
-            .pWaitSemaphoreInfos = &wait,
+            .pWaitSemaphoreInfos = &bine_wait,
             .commandBufferInfoCount = 1,
-            .pCommandBufferInfos = &command,
+            .pCommandBufferInfos = &bine_command,
         };
-        if (queue.submit2(submit, *fence) != vk::Result::eSuccess) {
+        if (queue.submit2(bine_submit, *fence) != vk::Result::eSuccess) {
             return nullptr;
         }
-        const auto result = device.waitForFences(*fence, vk::True, UINT64_MAX);
+        const auto bine_result = device.waitForFences(*fence, vk::True, UINT64_MAX);
         Vulkan::Check(device.resetFences(*fence));
-        if (result != vk::Result::eSuccess) {
+        if (bine_result != vk::Result::eSuccess) {
             return nullptr;
         }
         vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
@@ -132,8 +132,8 @@ public:
     }
 
 private:
-    bool Ensure(u64 size) {
-        if (size <= capacity) {
+    bool Ensure(u64 bine_size) {
+        if (bine_size <= capacity) {
             return true;
         }
         if (buffer) {
@@ -141,26 +141,26 @@ private:
             buffer = VK_NULL_HANDLE;
             capacity = 0;
         }
-        const u64 new_capacity = std::max<u64>(std::bit_ceil(size), 1_MB);
-        const VkBufferCreateInfo buffer_ci{
+        const u64 bine_newCapacity = std::max<u64>(std::bit_ceil(bine_size), 1_MB);
+        const VkBufferCreateInfo bine_bufferCi{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = new_capacity,
+            .size = bine_newCapacity,
             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
-        const VmaAllocationCreateInfo alloc_ci{
+        const VmaAllocationCreateInfo bine_allocCi{
             .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
                      VMA_ALLOCATION_CREATE_MAPPED_BIT,
             .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
         };
-        VmaAllocationInfo info{};
-        if (vmaCreateBuffer(allocator, &buffer_ci, &alloc_ci, &buffer, &allocation, &info) !=
+        VmaAllocationInfo bine_info{};
+        if (vmaCreateBuffer(allocator, &bine_bufferCi, &bine_allocCi, &buffer, &allocation, &bine_info) !=
             VK_SUCCESS) {
             buffer = VK_NULL_HANDLE;
             return false;
         }
-        mapped = static_cast<u8*>(info.pMappedData);
-        capacity = new_capacity;
+        mapped = static_cast<u8*>(bine_info.pMappedData);
+        capacity = bine_newCapacity;
         return true;
     }
 
@@ -177,65 +177,65 @@ private:
 };
 std::mutex fast_readback_mutex;
 /// One readback queue user for the old model's downloads and the module's read traps.
-FastReadback& SharedReadback(const Vulkan::Instance& instance) {
-    static FastReadback readback{instance};
-    return readback;
+FastReadback& SharedReadback(const Vulkan::Instance& bine_instance) {
+    static FastReadback bine_readback{bine_instance};
+    return bine_readback;
 }
 } // namespace
 
-void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
+void BufferCache::ReadMemory(VAddr bine_deviceAddr, u64 bine_size, bool bine_isWrite, bool bine_assumeLocks) {
     BbStats::readbacks.fetch_add(1, std::memory_order_relaxed);
-    std::array<char, 16> requester{};
+    std::array<char, 16> bine_requester{};
     if (Readbacks()) {
-        pthread_getname_np(pthread_self(), requester.data(), requester.size());
+        pthread_getname_np(pthread_self(), bine_requester.data(), bine_requester.size());
     }
-    const auto flush_request = [this, device_addr, size, is_write, requester] {
-        readback_requester = requester.data();
-        readback_is_write = is_write;
-        const u32 first_block = device_addr >> block_shift;
-        const u32 last_block = (device_addr + size - 1) >> block_shift;
-        const auto* arena = GetArena(first_block, last_block);
+    const auto bine_flushRequest = [this, bine_deviceAddr, bine_size, bine_isWrite, bine_requester] {
+        readback_requester = bine_requester.data();
+        readback_is_write = bine_isWrite;
+        const u32 bine_firstBlock = bine_deviceAddr >> block_shift;
+        const u32 bine_lastBlock = (bine_deviceAddr + bine_size - 1) >> block_shift;
+        const auto* bine_arena = GetArena(bine_firstBlock, bine_lastBlock);
 
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
-        constexpr u64 WindowSize = 512_KB;
-        const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
-        const VAddr window_start =
-            std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
-        const VAddr window_end = std::min<VAddr>(
-            std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
+        constexpr u64 bine_windowSize = 512_KB;
+        const VAddr bine_arenaEnd = bine_arena->cpu_addr + bine_arena->size_bytes;
+        const VAddr bine_windowStart =
+            std::max<VAddr>(Common::AlignDown(bine_deviceAddr, bine_windowSize), bine_arena->cpu_addr);
+        const VAddr bine_windowEnd = std::min<VAddr>(
+            std::max<VAddr>(bine_windowStart + bine_windowSize, bine_deviceAddr + bine_size), bine_arenaEnd);
         // bbport (BB_GPU_WRITE_TWINS): bytes the GPU is still writing on the faulting page are
         // twinned instead of waited for (see TwinsEnabled).
-        if (is_write && TwinsEnabled()) {
-            const VAddr page_begin = Common::AlignDown(device_addr, BbMem::PageSize);
-            const VAddr page_end = Common::AlignUp(device_addr + size, BbMem::PageSize);
-            u64 tick = 0, gpu_bytes = 0;
-            gpu_modified_ranges.ForEachInRange(page_begin, page_end - page_begin,
-                                               [&](VAddr start, VAddr end) {
-                                                   gpu_bytes += end - start;
-                                                   tick = std::max(tick, NewestGpuWrite(
-                                                                             start, end - start));
+        if (bine_isWrite && TwinsEnabled()) {
+            const VAddr bine_pageBegin = Common::AlignDown(bine_deviceAddr, BbMem::PageSize);
+            const VAddr bine_pageEnd = Common::AlignUp(bine_deviceAddr + bine_size, BbMem::PageSize);
+            u64 bine_tick = 0, bine_gpuBytes = 0;
+            gpu_modified_ranges.ForEachInRange(bine_pageBegin, bine_pageEnd - bine_pageBegin,
+                                               [&](VAddr bine_start, VAddr bine_end) {
+                                                   bine_gpuBytes += bine_end - bine_start;
+                                                   bine_tick = std::max(bine_tick, NewestGpuWrite(
+                                                                             bine_start, bine_end - bine_start));
                                                });
-            if (gpu_bytes != 0 && gpu_bytes <= TwinsMaxBytes() && tick != 0 &&
-                !scheduler.IsFree(tick)) {
+            if (bine_gpuBytes != 0 && bine_gpuBytes <= TwinsMaxBytes() && bine_tick != 0 &&
+                !scheduler.IsFree(bine_tick)) {
                 {
-                    std::scoped_lock lk{twins_mutex};
+                    std::scoped_lock bine_lk{twins_mutex};
                     gpu_modified_ranges.ForEachInRange(
-                        page_begin, page_end - page_begin, [&](VAddr start, VAddr end) {
+                        bine_pageBegin, bine_pageEnd - bine_pageBegin, [&](VAddr bine_start, VAddr bine_end) {
                             // Parts with a twin keep their older snapshot: the guest bytes may
                             // have been written since it was taken.
-                            ForEachTwinRun(start, end, [&](VAddr from, VAddr to, TwinRun run) {
-                                if (run == TwinRun::None) {
+                            ForEachTwinRun(bine_start, bine_end, [&](VAddr bine_from, VAddr bine_to, TwinRun bine_run) {
+                                if (bine_run == TwinRun::None) {
                                     // The backing view: the page may be read-protected.
-                                    std::vector<u8> bytes(to - from);
-                                    Core::Memory::Instance()->ReadBacking(from, bytes.data(),
-                                                                          to - from);
-                                    twins[from] = std::move(bytes);
+                                    std::vector<u8> bine_bytes(bine_to - bine_from);
+                                    Core::Memory::Instance()->ReadBacking(bine_from, bine_bytes.data(),
+                                                                          bine_to - bine_from);
+                                    twins[bine_from] = std::move(bine_bytes);
                                 }
                             });
                         });
                 }
-                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+                memory_tracker->MarkRegionAsCpuModified(bine_deviceAddr, bine_size);
                 twin_faults.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -243,114 +243,114 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         // bbport (BB_GPU_WRITE_TWINS): the window around the fault is downloaded only when the GPU has
         // done its writes there; else just the faulting page (the other pages stay GPU-modified
         // and protected), instead of waiting for GPU writes that have nothing to do with it.
-        VAddr download_start = window_start, download_end = window_end;
-        if (is_write && TwinsEnabled()) {
-            u64 window_tick = 0;
+        VAddr bine_downloadStart = bine_windowStart, bine_downloadEnd = bine_windowEnd;
+        if (bine_isWrite && TwinsEnabled()) {
+            u64 bine_windowTick = 0;
             gpu_modified_ranges.ForEachInRange(
-                window_start, window_end - window_start, [&](VAddr start, VAddr end) {
-                    window_tick = std::max(window_tick, NewestGpuWrite(start, end - start));
+                bine_windowStart, bine_windowEnd - bine_windowStart, [&](VAddr bine_start, VAddr bine_end) {
+                    bine_windowTick = std::max(bine_windowTick, NewestGpuWrite(bine_start, bine_end - bine_start));
                 });
-            if (window_tick != 0 && !scheduler.IsFree(window_tick)) {
-                download_start = Common::AlignDown(device_addr, BbMem::PageSize);
-                download_end = Common::AlignUp(device_addr + size, BbMem::PageSize);
+            if (bine_windowTick != 0 && !scheduler.IsFree(bine_windowTick)) {
+                bine_downloadStart = Common::AlignDown(bine_deviceAddr, BbMem::PageSize);
+                bine_downloadEnd = Common::AlignUp(bine_deviceAddr + bine_size, BbMem::PageSize);
             }
         }
-        DownloadMemory(arena, download_start, download_end - download_start);
-        if (is_write) {
-            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+        DownloadMemory(bine_arena, bine_downloadStart, bine_downloadEnd - bine_downloadStart);
+        if (bine_isWrite) {
+            memory_tracker->MarkRegionAsCpuModified(bine_deviceAddr, bine_size);
         }
     };
-    if (assume_locks) {
-        flush_request();
+    if (bine_assumeLocks) {
+        bine_flushRequest();
     } else {
-        liverpool->SendCommand<true>(std::move(flush_request));
+        liverpool->SendCommand<true>(std::move(bine_flushRequest));
     }
 }
 
-bool BufferCache::LayerReadTrapHit(VAddr address, TrapCaller caller) {
-    if (!(BbLayer::WriteTraps::Reasons(address) & BbLayer::WriteTraps::VramData)) {
+bool BufferCache::LayerReadTrapHit(VAddr bine_address, TrapCaller bine_caller) {
+    if (!(BbLayer::WriteTraps::Reasons(bine_address) & BbLayer::WriteTraps::VramData)) {
         return false;
     }
     layer_read_trap_hits.fetch_add(1, std::memory_order_relaxed);
-    switch (caller) {
+    switch (bine_caller) {
     case TrapCaller::Guest:
         // Commands run with the draw pipe drained (RunCommands): flushes and copies are safe.
-        liverpool->SendCommand<true>([this, address] { LayerCopyBackForCpu(address, true); });
+        liverpool->SendCommand<true>([this, bine_address] { LayerCopyBackForCpu(bine_address, true); });
         break;
     case TrapCaller::CommandThread:
-        LayerCopyBackForCpu(address, true); // the caller drained the draw pipe
+        LayerCopyBackForCpu(bine_address, true); // the caller drained the draw pipe
         break;
     case TrapCaller::RecordingThread:
-        LayerCopyBackForCpu(address, false);
+        LayerCopyBackForCpu(bine_address, false);
         break;
     }
     return true;
 }
 
-void BufferCache::LayerCopyBackForCpu(VAddr address, bool may_record) {
-    if (!(BbLayer::WriteTraps::Reasons(address) & BbLayer::WriteTraps::VramData)) {
+void BufferCache::LayerCopyBackForCpu(VAddr bine_address, bool bine_mayRecord) {
+    if (!(BbLayer::WriteTraps::Reasons(bine_address) & BbLayer::WriteTraps::VramData)) {
         return; // copied back meanwhile
     }
     // The GPU's data in the block's VRAM copy (one readback for the block, not for each page),
     // once the GPU has written it: on the readback queue, without waiting for the queued frames.
-    const VAddr from = Common::AlignDown(address, block_size);
-    boost::container::small_vector<vk::BufferCopy, 8> copies;
-    boost::container::small_vector<VAddr, 8> guests;
-    const Buffer* mirror_buffer = nullptr;
-    u64 total = 0, tick = 0;
-    if (const auto mirror = BbLayer::GpuMemory::Get().MirrorAt(from)) {
-        mirror_buffer = static_cast<const Buffer*>(mirror->owner);
-        gpu_modified_ranges.ForEachInRange(from, block_size, [&](VAddr start, VAddr end) {
-            copies.push_back({mirror_buffer->Offset(start), total, end - start});
-            guests.push_back(start);
-            total += Common::AlignUp(end - start, 64);
-            tick = std::max(tick, NewestGpuWrite(start, end - start));
+    const VAddr bine_from = Common::AlignDown(bine_address, block_size);
+    boost::container::small_vector<vk::BufferCopy, 8> bine_copies;
+    boost::container::small_vector<VAddr, 8> bine_guests;
+    const Buffer* bine_mirrorBuffer = nullptr;
+    u64 bine_total = 0, bine_tick = 0;
+    if (const auto bine_mirror = BbLayer::GpuMemory::Get().MirrorAt(bine_from)) {
+        bine_mirrorBuffer = static_cast<const Buffer*>(bine_mirror->owner);
+        gpu_modified_ranges.ForEachInRange(bine_from, block_size, [&](VAddr bine_start, VAddr bine_end) {
+            bine_copies.push_back({bine_mirrorBuffer->Offset(bine_start), bine_total, bine_end - bine_start});
+            bine_guests.push_back(bine_start);
+            bine_total += Common::AlignUp(bine_end - bine_start, 64);
+            bine_tick = std::max(bine_tick, NewestGpuWrite(bine_start, bine_end - bine_start));
         });
     }
-    bool copied = copies.empty();
-    if (!copies.empty() && !may_record && tick != 0 && !scheduler.IsSubmitted(tick)) {
+    bool bine_copied = bine_copies.empty();
+    if (!bine_copies.empty() && !bine_mayRecord && bine_tick != 0 && !scheduler.IsSubmitted(bine_tick)) {
         // The recording thread itself, before its own GPU writes are submitted: they cannot be
         // waited for here. The page is read as it is in the game's memory (as without read
         // traps); the GPU's data stays marked for later copies back.
         layer_read_trap_stale.fetch_add(1, std::memory_order_relaxed);
-        std::scoped_lock lk{layer_read_trap_mutex};
-        BbLayer::WriteTraps::Set(from, block_size, BbLayer::WriteTraps::VramData, false);
-        layer_read_trapped.Subtract(from, block_size);
+        std::scoped_lock bine_lk{layer_read_trap_mutex};
+        BbLayer::WriteTraps::Set(bine_from, block_size, BbLayer::WriteTraps::VramData, false);
+        layer_read_trapped.Subtract(bine_from, block_size);
         return;
     }
-    if (!copies.empty()) {
-        if (tick != 0 && !scheduler.IsFree(tick)) {
-            if (may_record) {
-                scheduler.Wait(tick); // submitted, and done
+    if (!bine_copies.empty()) {
+        if (bine_tick != 0 && !scheduler.IsFree(bine_tick)) {
+            if (bine_mayRecord) {
+                scheduler.Wait(bine_tick); // submitted, and done
             } else {
-                scheduler.GetWorkSemaphore()->Wait(tick); // submitted already: done
+                scheduler.GetWorkSemaphore()->Wait(bine_tick); // submitted already: done
             }
         }
-        auto& readback = SharedReadback(instance);
-        if (readback.Available() && !BbToggle::Disabled(BbToggle::ReadbackQueue)) {
-            std::scoped_lock lk{fast_readback_mutex};
-            if (const u8* data = readback.Copy(mirror_buffer, copies, total,
-                                               scheduler.GetWorkSemaphore()->Handle(), tick)) {
-                for (size_t i = 0; i < copies.size(); ++i) {
-                    memory->TryWriteBacking(std::bit_cast<u8*>(guests[i]),
-                                            data + copies[i].dstOffset, copies[i].size);
+        auto& bine_readback = SharedReadback(instance);
+        if (bine_readback.Available() && !BbToggle::Disabled(BbToggle::ReadbackQueue)) {
+            std::scoped_lock bine_lk{fast_readback_mutex};
+            if (const u8* bine_data = bine_readback.Copy(bine_mirrorBuffer, bine_copies, bine_total,
+                                               scheduler.GetWorkSemaphore()->Handle(), bine_tick)) {
+                for (size_t bine_i = 0; bine_i < bine_copies.size(); ++bine_i) {
+                    memory->TryWriteBacking(std::bit_cast<u8*>(bine_guests[bine_i]),
+                                            bine_data + bine_copies[bine_i].dstOffset, bine_copies[bine_i].size);
                 }
-                copied = true;
+                bine_copied = true;
             }
         }
-        if (copied) {
-            gpu_modified_ranges.Subtract(from, block_size);
-        } else if (may_record) {
+        if (bine_copied) {
+            gpu_modified_ranges.Subtract(bine_from, block_size);
+        } else if (bine_mayRecord) {
             // No readback queue: a copy in stream order, waited for.
-            LayerCopyBack(from >> block_shift, (from >> block_shift) + 1);
+            LayerCopyBack(bine_from >> block_shift, (bine_from >> block_shift) + 1);
             scheduler.Finish();
         } else {
             layer_read_trap_stale.fetch_add(1, std::memory_order_relaxed);
         }
-        layer_read_trap_bytes.fetch_add(total, std::memory_order_relaxed);
+        layer_read_trap_bytes.fetch_add(bine_total, std::memory_order_relaxed);
     } else if (layer_copy_back_tick != 0 && !scheduler.IsFree(layer_copy_back_tick)) {
         // A copy back recorded is not done yet.
-        if (may_record) {
+        if (bine_mayRecord) {
             scheduler.Wait(layer_copy_back_tick);
         } else if (scheduler.IsSubmitted(layer_copy_back_tick)) {
             scheduler.GetWorkSemaphore()->Wait(layer_copy_back_tick);
@@ -358,145 +358,145 @@ void BufferCache::LayerCopyBackForCpu(VAddr address, bool may_record) {
             layer_read_trap_stale.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    std::scoped_lock lk{layer_read_trap_mutex};
-    BbLayer::WriteTraps::Set(from, block_size, BbLayer::WriteTraps::VramData, false);
-    layer_read_trapped.Subtract(from, block_size);
+    std::scoped_lock bine_lk{layer_read_trap_mutex};
+    BbLayer::WriteTraps::Set(bine_from, block_size, BbLayer::WriteTraps::VramData, false);
+    layer_read_trapped.Subtract(bine_from, block_size);
 }
 
-void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
-    boost::container::small_vector<vk::BufferCopy, 1> copies;
-    u64 total_size_bytes = 0;
-    const VAddr arena_base = arena->cpu_addr;
-    memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 size) {
-        const auto add_download = [&](VAddr start, VAddr end) {
-            const u64 new_offset = start - arena_base;
-            const u64 new_size = end - start;
-            copies.push_back(vk::BufferCopy{
-                .srcOffset = new_offset,
-                .dstOffset = total_size_bytes,
-                .size = new_size,
+void BufferCache::DownloadMemory(const Buffer* bine_arena, VAddr bine_deviceAddr, u64 bine_size) {
+    boost::container::small_vector<vk::BufferCopy, 1> bine_copies;
+    u64 bine_totalSizeBytes = 0;
+    const VAddr bine_arenaBase = bine_arena->cpu_addr;
+    memory_tracker->ForEachDownloadRange<false>(bine_deviceAddr, bine_size, [&](u64 bine_address, u64 bine_size) {
+        const auto bine_addDownload = [&](VAddr bine_start, VAddr bine_end) {
+            const u64 bine_newOffset = bine_start - bine_arenaBase;
+            const u64 bine_newSize = bine_end - bine_start;
+            bine_copies.push_back(vk::BufferCopy{
+                .srcOffset = bine_newOffset,
+                .dstOffset = bine_totalSizeBytes,
+                .size = bine_newSize,
             });
             // Align up to avoid cache conflicts
-            constexpr u64 align = 64ULL;
-            constexpr u64 mask = ~(align - 1ULL);
-            total_size_bytes += (new_size + align - 1) & mask;
+            constexpr u64 bine_align = 64ULL;
+            constexpr u64 bine_mask = ~(bine_align - 1ULL);
+            bine_totalSizeBytes += (bine_newSize + bine_align - 1) & bine_mask;
         };
-        gpu_modified_ranges.ForEachInRange(address, size, add_download);
-        gpu_modified_ranges.Subtract(address, size);
+        gpu_modified_ranges.ForEachInRange(bine_address, bine_size, bine_addDownload);
+        gpu_modified_ranges.Subtract(bine_address, bine_size);
     });
-    if (total_size_bytes == 0) {
+    if (bine_totalSizeBytes == 0) {
         return;
     }
-    const auto write_range = [&](VAddr guest, const u8* src, u64 bytes) {
-        BbFreeCheck::Check(guest, bytes, src, BbFreeCheck::BufferDownload);
-        memory->TryWriteBacking(std::bit_cast<u8*>(guest), src, bytes);
+    const auto bine_writeRange = [&](VAddr bine_guest, const u8* bine_src, u64 bine_bytes) {
+        BbFreeCheck::Check(bine_guest, bine_bytes, bine_src, BbFreeCheck::BufferDownload);
+        memory->TryWriteBacking(std::bit_cast<u8*>(bine_guest), bine_src, bine_bytes);
     };
-    const auto write_back = [&](const u8* data, u64 data_offset) {
-        std::unique_lock twins_lock{twins_mutex, std::defer_lock};
+    const auto bine_writeBack = [&](const u8* bine_data, u64 bine_dataOffset) {
+        std::unique_lock bine_twinsLock{twins_mutex, std::defer_lock};
         if (TwinsEnabled()) {
-            twins_lock.lock();
+            bine_twinsLock.lock();
         }
-        for (const auto& copy : copies) {
-            const VAddr guest = arena_base + copy.srcOffset;
-            const u8* src = data + (copy.dstOffset - data_offset);
+        for (const auto& bine_copy : bine_copies) {
+            const VAddr bine_guest = bine_arenaBase + bine_copy.srcOffset;
+            const u8* bine_src = bine_data + (bine_copy.dstOffset - bine_dataOffset);
             if (!TwinsEnabled() || twins.empty()) {
-                write_range(guest, src, copy.size);
+                bine_writeRange(bine_guest, bine_src, bine_copy.size);
                 continue;
             }
             // bbport (BB_GPU_WRITE_TWINS): guest bytes written since their twin was made stay;
             // the page is CPU-modified, so its next upload carries them to the arena.
-            ForEachTwinRun(guest, guest + copy.size, [&](VAddr from, VAddr to, TwinRun run) {
-                if (run != TwinRun::Changed) {
-                    write_range(from, src + (from - guest), to - from);
+            ForEachTwinRun(bine_guest, bine_guest + bine_copy.size, [&](VAddr bine_from, VAddr bine_to, TwinRun bine_run) {
+                if (bine_run != TwinRun::Changed) {
+                    bine_writeRange(bine_from, bine_src + (bine_from - bine_guest), bine_to - bine_from);
                 }
             });
-            EraseTwins(guest, guest + copy.size);
+            EraseTwins(bine_guest, bine_guest + bine_copy.size);
         }
     };
-    const auto wait_start = std::chrono::steady_clock::now();
-    const u64 tick_before = scheduler.CurrentTick();
+    const auto bine_waitStart = std::chrono::steady_clock::now();
+    const u64 bine_tickBefore = scheduler.CurrentTick();
     // bbport: the readback queue copies the data once the GPU has done the newest write into
     // it (waiting for that submission only when it is still queued); the graphics queue would
     // first run all queued work (~a frame: 20-30 ms stutters whenever the game wrote into
     // memory a GPU pass had written).
-    u64 write_tick = 0;
-    for (const auto& copy : copies) {
-        write_tick = std::max(write_tick, NewestGpuWrite(arena_base + copy.srcOffset, copy.size));
+    u64 bine_writeTick = 0;
+    for (const auto& bine_copy : bine_copies) {
+        bine_writeTick = std::max(bine_writeTick, NewestGpuWrite(bine_arenaBase + bine_copy.srcOffset, bine_copy.size));
     }
-    const bool write_done = write_tick != 0 && scheduler.IsFree(write_tick);
-    bool fast = false;
-    auto& readback = SharedReadback(instance);
-    if (write_tick != 0 && readback.Available() && !BbToggle::Disabled(BbToggle::ReadbackQueue)) {
-        if (!write_done) {
-            scheduler.Wait(write_tick);
+    const bool bine_writeDone = bine_writeTick != 0 && scheduler.IsFree(bine_writeTick);
+    bool bine_fast = false;
+    auto& bine_readback = SharedReadback(instance);
+    if (bine_writeTick != 0 && bine_readback.Available() && !BbToggle::Disabled(BbToggle::ReadbackQueue)) {
+        if (!bine_writeDone) {
+            scheduler.Wait(bine_writeTick);
         }
         {
-            std::scoped_lock lk{fast_readback_mutex};
-            if (const u8* data = readback.Copy(arena, copies, total_size_bytes,
+            std::scoped_lock bine_lk{fast_readback_mutex};
+            if (const u8* bine_data = bine_readback.Copy(bine_arena, bine_copies, bine_totalSizeBytes,
                                                scheduler.GetWorkSemaphore()->Handle(),
-                                               write_tick)) {
-                write_back(data, 0);
-                fast = true;
+                                               bine_writeTick)) {
+                bine_writeBack(bine_data, 0);
+                bine_fast = true;
             }
         }
     }
-    if (!fast) {
-        const auto download =
-            staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
-        for (auto& copy : copies) {
-            copy.dstOffset += download.offset;
+    if (!bine_fast) {
+        const auto bine_download =
+            staging_pool.Request(bine_totalSizeBytes, VideoCore::MemoryType::HostCached);
+        for (auto& bine_copy : bine_copies) {
+            bine_copy.dstOffset += bine_download.offset;
         }
-        runtime.CopyBuffer(arena, download.buffer, copies);
+        runtime.CopyBuffer(bine_arena, bine_download.buffer, bine_copies);
         scheduler.Finish();
-        download.buffer->Invalidate(download.offset, download.size);
-        write_back(download.mapped, download.offset);
+        bine_download.buffer->Invalidate(bine_download.offset, bine_download.size);
+        bine_writeBack(bine_download.mapped, bine_download.offset);
     }
-    if (auto* log = Readbacks()) {
-        const auto now = std::chrono::steady_clock::now();
-        std::scoped_lock lk{log->mutex};
-        std::fprintf(log->file, "%.4f,%s,%#llx,%llu,%llu,%zu,%d,%.3f,%lld,%d,%d\n",
-                     std::chrono::duration<double>(now - log->start).count(), readback_requester,
-                     (unsigned long long)device_addr, (unsigned long long)(size >> 10),
-                     (unsigned long long)(total_size_bytes >> 10), copies.size(),
+    if (auto* bine_log = Readbacks()) {
+        const auto bine_now = std::chrono::steady_clock::now();
+        std::scoped_lock bine_lk{bine_log->mutex};
+        std::fprintf(bine_log->file, "%.4f,%s,%#llx,%llu,%llu,%zu,%d,%.3f,%lld,%d,%d\n",
+                     std::chrono::duration<double>(bine_now - bine_log->start).count(), readback_requester,
+                     (unsigned long long)bine_deviceAddr, (unsigned long long)(bine_size >> 10),
+                     (unsigned long long)(bine_totalSizeBytes >> 10), bine_copies.size(),
                      readback_is_write ? 1 : 0,
-                     std::chrono::duration<double, std::milli>(now - wait_start).count(),
-                     write_tick ? (long long)(tick_before - write_tick) : -1LL, write_done ? 1 : 0,
-                     fast ? 1 : 0);
-        if (!write_done && write_tick != 0) {
+                     std::chrono::duration<double, std::milli>(bine_now - bine_waitStart).count(),
+                     bine_writeTick ? (long long)(bine_tickBefore - bine_writeTick) : -1LL, bine_writeDone ? 1 : 0,
+                     bine_fast ? 1 : 0);
+        if (!bine_writeDone && bine_writeTick != 0) {
             // The GPU-written bindings this readback waited for (newest first).
-            const u64 n = written_head.load();
-            u32 shown = 0;
-            for (u64 i = n; i-- > (n > written_bindings.size() ? n - written_bindings.size() : 0) &&
-                            shown < 4;) {
-                const WrittenBinding b = written_bindings[i % written_bindings.size()];
-                bool overlaps = false;
-                u64 cpu_lo = ~0ull, cpu_hi = 0;
-                for (const auto& copy : copies) {
-                    const u64 a = arena_base + copy.srcOffset;
-                    overlaps |= b.address < a + copy.size && a < b.address + b.size;
-                    cpu_lo = std::min(cpu_lo, a);
-                    cpu_hi = std::max(cpu_hi, a + copy.size);
+            const u64 bine_n = written_head.load();
+            u32 bine_shown = 0;
+            for (u64 bine_i = bine_n; bine_i-- > (bine_n > written_bindings.size() ? bine_n - written_bindings.size() : 0) &&
+                            bine_shown < 4;) {
+                const WrittenBinding bine_b = written_bindings[bine_i % written_bindings.size()];
+                bool bine_overlaps = false;
+                u64 bine_cpuLo = ~0ull, bine_cpuHi = 0;
+                for (const auto& bine_copy : bine_copies) {
+                    const u64 bine_a = bine_arenaBase + bine_copy.srcOffset;
+                    bine_overlaps |= bine_b.address < bine_a + bine_copy.size && bine_a < bine_b.address + bine_b.size;
+                    bine_cpuLo = std::min(bine_cpuLo, bine_a);
+                    bine_cpuHi = std::max(bine_cpuHi, bine_a + bine_copy.size);
                 }
-                if (overlaps) {
-                    std::fprintf(log->file,
+                if (bine_overlaps) {
+                    std::fprintf(bine_log->file,
                                  "# waited for GPU write %#llx+%llu (%lld ticks before), downloaded "
                                  "%#llx..%#llx\n",
-                                 (unsigned long long)b.address, (unsigned long long)b.size,
-                                 (long long)(tick_before - b.tick), (unsigned long long)cpu_lo,
-                                 (unsigned long long)cpu_hi);
-                    ++shown;
+                                 (unsigned long long)bine_b.address, (unsigned long long)bine_b.size,
+                                 (long long)(bine_tickBefore - bine_b.tick), (unsigned long long)bine_cpuLo,
+                                 (unsigned long long)bine_cpuHi);
+                    ++bine_shown;
                 }
             }
         }
-        std::fflush(log->file);
+        std::fflush(bine_log->file);
     }
-    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+    memory_tracker->UnmarkRegionAsGpuModified(bine_deviceAddr, bine_size);
 }
 
-void BufferCache::DropTwins(VAddr addr, u64 size) {
+void BufferCache::DropTwins(VAddr bine_addr, u64 bine_size) {
     if (TwinsEnabled()) {
-        std::scoped_lock lk{twins_mutex};
-        EraseTwins(addr, addr + size);
+        std::scoped_lock bine_lk{twins_mutex};
+        EraseTwins(bine_addr, bine_addr + bine_size);
     }
 }
 

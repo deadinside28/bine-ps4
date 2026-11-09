@@ -13,9 +13,9 @@ template <typename E>
 struct fmt::formatter<E, std::enable_if_t<std::is_enum_v<E>, char>>
     : fmt::formatter<std::underlying_type_t<E>> {
     template <typename Context>
-    auto format(const E& value, Context& ctx) const -> decltype(ctx.out()) {
+    auto format(const E& bine_value, Context& bine_ctx) const -> decltype(bine_ctx.out()) {
         return fmt::formatter<std::underlying_type_t<E>>::format(
-            static_cast<std::underlying_type_t<E>>(value), ctx);
+            static_cast<std::underlying_type_t<E>>(bine_value), bine_ctx);
     }
 };
 
@@ -24,16 +24,16 @@ namespace fmt {
 template <typename T = std::string_view>
 struct UTF {
     T data;
-    explicit UTF(std::u8string_view text)
-        : data{reinterpret_cast<const char*>(text.data()), text.size()} {}
-    explicit UTF(const std::u8string& text) : UTF(std::u8string_view{text}) {}
+    explicit UTF(std::u8string_view bine_text)
+        : data{reinterpret_cast<const char*>(bine_text.data()), bine_text.size()} {}
+    explicit UTF(const std::u8string& bine_text) : UTF(std::u8string_view{bine_text}) {}
 };
 } // namespace fmt
 
 template <>
 struct fmt::formatter<fmt::UTF<std::string_view>, char> : fmt::formatter<std::string_view> {
     template <typename Context>
-    auto format(const fmt::UTF<std::string_view>& text, Context& ctx) const {
-        return fmt::formatter<std::string_view>::format(text.data, ctx);
+    auto format(const fmt::UTF<std::string_view>& bine_text, Context& bine_ctx) const {
+        return fmt::formatter<std::string_view>::format(bine_text.data, bine_ctx);
     }
 };

@@ -17,8 +17,8 @@ class BufferCache;
 
 class FaultBuffer {
 public:
-    FaultBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                BufferCache& buffer_cache, u32 page_bits, u64 num_pages);
+    FaultBuffer(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
+                BufferCache& bine_bufferCache, u32 bine_pageBits, u64 bine_numPages);
 
     [[nodiscard]] Buffer* GetFaultBuffer() noexcept {
         return &bits;

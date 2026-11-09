@@ -39,32 +39,32 @@ class Instance;
 /// An attachment of a render pass: its view and layout, and whether (and to what) it is
 /// cleared when the pass begins.
 struct RenderAttachment {
-    vk::ImageView image_view;
-    vk::ImageLayout image_layout;
-    std::array<u32, 4> clear_value; ///< color bits; depth: [0] float bits, [1] stencil
+    vk::ImageView image_view = {};
+    vk::ImageLayout image_layout = {};
+    std::array<u32, 4U> clear_value; ///< color bits; depth: [0] float bits, [1] stencil
     union {
         u32 is_clear; ///< color: cleared
         struct {
-            bool has_depth;
-            bool depth_clear;
-            bool has_stencil;
-            bool stencil_clear;
+            u8 has_depth;
+            u8 depth_clear;
+            u8 has_stencil;
+            u8 stencil_clear;
         };
     };
 };
-static_assert(std::has_unique_object_representations_v<RenderAttachment>);
+static_assert(std::has_unique_object_representations_v<RenderAttachment>, "memcmp");
 
 /// A render pass: compared bytewise to tell whether an open one can go on.
 struct RenderState {
     std::array<RenderAttachment, 8> color_attachments;
     RenderAttachment depth_stencil_attachment;
-    u16 width;
-    u16 height;
-    u16 num_layers;
     u16 num_color_attachments;
+    u16 num_layers;
+    u16 height;
+    u16 width;
 
-    bool operator==(const RenderState& other) const noexcept {
-        return std::memcmp(this, &other, sizeof(RenderState)) == 0;
+    bool operator==(const RenderState& bine_other) const noexcept {
+        return std::memcmp(this, std::addressof(bine_other), sizeof(*this)) == 0;
     }
 };
 static_assert(std::has_unique_object_representations_v<RenderState>);
@@ -87,18 +87,18 @@ struct SubmitInfo {
     std::vector<std::function<void()>> before_submit;
 
     /// `tick` of a timeline semaphore (1 for a binary one).
-    void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+    void AddWait(vk::Semaphore bine_semaphore, u64 bine_tick = 1) {
         ASSERT(num_wait_semas < MaxSemaphores);
-        wait_semas[num_wait_semas] = semaphore;
-        wait_ticks[num_wait_semas++] = tick;
+        wait_semas[num_wait_semas] = bine_semaphore;
+        wait_ticks[num_wait_semas++] = bine_tick;
     }
-    void AddSignal(vk::Semaphore semaphore, u64 tick = 1) {
+    void AddSignal(vk::Semaphore bine_semaphore, u64 bine_tick = 1) {
         ASSERT(num_signal_semas < MaxSemaphores);
-        signal_semas[num_signal_semas] = semaphore;
-        signal_ticks[num_signal_semas++] = tick;
+        signal_semas[num_signal_semas] = bine_semaphore;
+        signal_ticks[num_signal_semas++] = bine_tick;
     }
-    void AddSignal(vk::Fence fence_) {
-        fence = fence_;
+    void AddSignal(vk::Fence bine_fence) {
+        fence = bine_fence;
     }
 };
 
@@ -107,18 +107,18 @@ using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 class Scheduler {
 public:
     /// `threaded_recording`: commands passed to Record() are recorded by recording threads.
-    explicit Scheduler(const Instance& instance, bool threaded_recording = false);
+    explicit Scheduler(const Instance& bine_instance, bool bine_threadedRecording = false);
     ~Scheduler();
 
     /// Low latency: this scheduler's submissions draw the game's frames (the presenter's draw
     /// scheduler): they carry the frame's ID and mark the frame's first submission.
-    void SetRendersFrames(bool on) {
-        renders_frames = on;
+    void SetRendersFrames(bool bine_on) {
+        renders_frames = bine_on;
     }
 
     /// Submits what was recorded (it signals the current tick, with `info`'s waits and
     /// signals); the next commands belong to the next tick.
-    void Flush(SubmitInfo& info);
+    void Flush(SubmitInfo& bine_info);
     void Flush();
 
     /// Submits and waits until the GPU has run it.
@@ -128,34 +128,34 @@ public:
     /// not sent: for callers that keep recording into it (the upscaler between CommandBuffer()
     /// and the end of its pass) and free resources only earlier submissions used.
     void WaitSubmittedWork() {
-        const u64 tick = CurrentTick();
-        if (tick > 1) {
-            Wait(tick - 1);
+        const u64 bine_tick = CurrentTick();
+        if (bine_tick > 1) {
+            Wait(bine_tick - 1);
         }
     }
 
     /// Waits until the GPU has finished `tick` (submitting it first if it is the current one).
-    void Wait(u64 tick);
+    void Wait(u64 bine_tick);
 
     /// Runs the deferred operations whose tick the GPU has finished.
     void PopPendingOperations();
 
     /// Opens a render pass with `state`, unless one with exactly it is open.
-    void BeginRendering(const RenderState& state);
+    void BeginRendering(const RenderState& bine_state);
 
     /// Closes the open render pass, if any.
     [[gnu::noinline]] void EndRendering();
     /// BB_PASS_BREAK_TRACE: names the caller of the code that just ended the pass instead.
-    void SetPassEndCaller(void* caller) noexcept {
-        pass_end_caller = caller;
+    void SetPassEndCaller(void* bine_caller) noexcept {
+        pass_end_caller = bine_caller;
     }
     /// BB_PASS_BREAK_TRACE=1 (diagnostics): who ended a render pass that began again with the same
     /// state (a break: its attachments stored and loaded again), every 5 s.
-    static void TracePassBreak(void* caller);
+    static void TracePassBreak(void* bine_caller);
 
     /// Called at every submission, before it is prepared (it may add waits and signals).
-    void SetSubmitCallback(SubmitFunc&& callback) {
-        on_submit = std::move(callback);
+    void SetSubmitCallback(SubmitFunc&& bine_callback) {
+        on_submit = std::move(bine_callback);
     }
 
     /// The last render pass begun (open or not).
@@ -172,7 +172,7 @@ public:
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
-        ProducerScope producer{*this, "CommandBuffer"};
+        ProducerScope bine_producer{*this, "CommandBuffer"};
         if (!workers.empty() && !direct_mode) {
             EnterDirectMode();
             direct_recordings.fetch_add(1, std::memory_order_relaxed);
@@ -182,7 +182,7 @@ public:
     }
 
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
-    static void TraceDirectRecording(void* caller);
+    static void TraceDirectRecording(void* bine_caller);
 
     /// The recording side (current chunks, segments) is used by one thread at a time.
     /// A second thread inside it at once — or HandOver() entered from inside Record*() on the
@@ -190,9 +190,9 @@ public:
     /// stack: a null record_chunk/ordered_chunk crashed HandOver and SmallGuestCopy.
     class ProducerScope {
     public:
-        ProducerScope(Scheduler& scheduler_, const char* where) noexcept : scheduler{scheduler_} {
+        ProducerScope(Scheduler& bine_scheduler, const char* bine_where) noexcept : scheduler{bine_scheduler} {
             if (ProducerCheck()) {
-                Enter(where);
+                Enter(bine_where);
             }
         }
         ~ProducerScope() noexcept {
@@ -203,14 +203,14 @@ public:
         /// BB_PRODUCER_CHECK=1 (the launcher's crash diagnostics); off otherwise, the check
         /// costs an atomic exchange per recorded command.
         static bool ProducerCheck() noexcept {
-            static const bool enabled = bb_env_on("BB_PRODUCER_CHECK");
-            return enabled;
+            static const bool bine_enabled = bb_env_on("BB_PRODUCER_CHECK");
+            return bine_enabled;
         }
         ProducerScope(const ProducerScope&) = delete;
         ProducerScope& operator=(const ProducerScope&) = delete;
 
     private:
-        void Enter(const char* where) noexcept;
+        void Enter(const char* bine_where) noexcept;
         void Leave() noexcept;
         Scheduler& scheduler;
         const char* previous_where = nullptr;
@@ -220,49 +220,49 @@ public:
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
     template <typename Func>
-    void Record(Func&& func) {
-        ProducerScope producer{*this, "Record"};
+    void Record(Func&& bine_func) {
+        ProducerScope bine_producer{*this, "Record"};
         if (workers.empty() || direct_mode) {
-            func(current_cmdbuf);
+            bine_func(current_cmdbuf);
             return;
         }
         if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
             EnterDirectMode();
-            func(current_cmdbuf);
+            bine_func(current_cmdbuf);
             return;
         }
-        if (!CurrentChunk().Push(std::forward<Func>(func))) {
+        if (!CurrentChunk().Push(std::forward<Func>(bine_func))) {
             RetireChunk();
-            const bool pushed = CurrentChunk().Push(std::forward<Func>(func));
-            ASSERT(pushed);
+            const bool bine_pushed = CurrentChunk().Push(std::forward<Func>(bine_func));
+            ASSERT(bine_pushed);
         }
     }
 
     /// Record() for a draw, dispatch or pass that runs shaders, between GPU breadcrumbs
     /// (vk_breadcrumbs.h): on a GPU hang they say which one never finished.
     template <typename Func>
-    void RecordCrumb(const Breadcrumbs::Crumb& crumb, Func&& func) {
+    void RecordCrumb(const Breadcrumbs::Crumb& bine_crumb, Func&& bine_func) {
         if (!Breadcrumbs::Enabled()) {
-            Record(std::forward<Func>(func));
+            Record(std::forward<Func>(bine_func));
             return;
         }
-        const u32 id = Breadcrumbs::Note(crumb_stream, crumb);
-        Record([func = std::forward<Func>(func), stream = crumb_stream,
-                id](vk::CommandBuffer cmdbuf) mutable {
-            Breadcrumbs::Mark(cmdbuf, stream, id, false);
-            func(cmdbuf);
-            Breadcrumbs::Mark(cmdbuf, stream, id, true);
+        const u32 bine_id = Breadcrumbs::Note(crumb_stream, bine_crumb);
+        Record([bine_func = std::forward<Func>(bine_func), bine_stream = crumb_stream,
+                bine_id](vk::CommandBuffer bine_cmdbuf) mutable {
+            Breadcrumbs::Mark(bine_cmdbuf, bine_stream, bine_id, false);
+            bine_func(bine_cmdbuf);
+            Breadcrumbs::Mark(bine_cmdbuf, bine_stream, bine_id, true);
         });
     }
 
     /// Waits until the submission signalling `tick` is in the queue. Another thread's
     /// submission waiting for the tick on the same queue must not go first (BB_ASYNC_SUBMIT
     /// submits from the recording threads): the queue would wait for a later submission.
-    void WaitSubmitted(u64 tick) {
-        u64 submitted = submitted_tick.load(std::memory_order_acquire);
-        while (submitted < tick) {
-            submitted_tick.wait(submitted, std::memory_order_acquire);
-            submitted = submitted_tick.load(std::memory_order_acquire);
+    void WaitSubmitted(u64 bine_tick) {
+        u64 bine_submitted = submitted_tick.load(std::memory_order_acquire);
+        while (bine_submitted < bine_tick) {
+            submitted_tick.wait(bine_submitted, std::memory_order_acquire);
+            bine_submitted = submitted_tick.load(std::memory_order_acquire);
         }
     }
 
@@ -270,8 +270,8 @@ public:
     [[nodiscard]] u64 SubmittedTick() const noexcept {
         return submitted_tick.load(std::memory_order_acquire);
     }
-    [[nodiscard]] bool IsSubmitted(u64 tick) const noexcept {
-        return submitted_tick.load(std::memory_order_acquire) >= tick;
+    [[nodiscard]] bool IsSubmitted(u64 bine_tick) const noexcept {
+        return submitted_tick.load(std::memory_order_acquire) >= bine_tick;
     }
 
     /// The breadcrumb stream of this scheduler, for passes recorded on CommandBuffer().
@@ -293,12 +293,12 @@ public:
 
     /// Makes room for `bytes` of RecordData() plus the command that uses them in the current
     /// chunk: data and command must share a chunk, which is recycled once executed.
-    void ReserveRecordData(size_t bytes) {
+    void ReserveRecordData(size_t bine_bytes) {
         if (!IsRecordingDeferred()) {
             return;
         }
-        ASSERT(bytes + 1024 <= RecordChunk::Capacity);
-        if (RecordChunk::Capacity - CurrentChunk().Size() < bytes + 1024) {
+        ASSERT(bine_bytes + 1024 <= RecordChunk::Capacity);
+        if (RecordChunk::Capacity - CurrentChunk().Size() < bine_bytes + 1024) {
             RetireChunk();
         }
     }
@@ -306,24 +306,24 @@ public:
     /// Copies `data` into recording storage that lives until the command that uses it has
     /// been recorded (the same chunk). With threaded recording off, returns `data` itself.
     template <typename T>
-    std::span<const T> RecordData(std::span<const T> data) {
-        ProducerScope producer{*this, "RecordData"};
-        if (!IsRecordingDeferred() || data.empty()) {
-            return data;
+    std::span<const T> RecordData(std::span<const T> bine_data) {
+        ProducerScope bine_producer{*this, "RecordData"};
+        if (!IsRecordingDeferred() || bine_data.empty()) {
+            return bine_data;
         }
         // Room for the data and the command that follows it, so both stay in one chunk.
-        const size_t bytes = data.size_bytes();
-        ReserveRecordData(bytes + alignof(T));
-        auto* dst = static_cast<T*>(CurrentChunk().Allocate(bytes, alignof(T)));
-        std::memcpy(dst, data.data(), bytes);
-        return {dst, data.size()};
+        const size_t bine_bytes = bine_data.size_bytes();
+        ReserveRecordData(bine_bytes + alignof(T));
+        auto* bine_dst = static_cast<T*>(CurrentChunk().Allocate(bine_bytes, alignof(T)));
+        std::memcpy(bine_dst, bine_data.data(), bine_bytes);
+        return {bine_dst, bine_data.size()};
     }
 
     /// Hands recorded commands to the recording threads. Called at points where no caller holds
     /// the raw command buffer; small batches are kept. Without `force` (the end of a draw or
     /// dispatch: nothing but the dynamic state and the render pass carries over to the next
     /// command) a long enough segment is cut there, and the next one goes to another thread.
-    void KickRecording(bool force = false);
+    void KickRecording(bool bine_force = false);
 
     /// Work that may not span command buffers or render pass instances (an occlusion
     /// query, vk_occlusion.h). While one is set, Suspend is called before every boundary (a
@@ -331,13 +331,13 @@ public:
     /// right after it; `inside_render_pass` tells where the commands they record go. Called on
     /// the recording side, as Record.
     struct CarriedScope {
-        virtual void Suspend(bool inside_render_pass) = 0;
-        virtual void Resume(bool inside_render_pass) = 0;
+        virtual void Suspend(bool bine_insideRenderPass) = 0;
+        virtual void Resume(bool bine_insideRenderPass) = 0;
     protected:
         ~CarriedScope() = default;
     };
-    void SetCarriedScope(CarriedScope* scope) {
-        carried_scope = scope;
+    void SetCarriedScope(CarriedScope* bine_scope) {
+        carried_scope = bine_scope;
     }
     /// Waits until every recorded command is in the command buffer.
     void SyncRecording();
@@ -350,21 +350,21 @@ public:
 
     /// Guest memory [address, address + size) a host copy issued now will read (the
     /// source of a deferred upload or rename). WaitHostCopiesFor waits only for these.
-    void NoteHostCopySource(u64 address, u64 size);
+    void NoteHostCopySource(u64 bine_address, u64 bine_size);
     /// Waits for the host copies when one of them may still read [address, address + size): a
     /// write there (the command processor's WRITE_DATA/DMA) must not change what they copy.
     /// Writes elsewhere do not wait (the hardware's command processor writes do not wait for
     /// earlier draws either).
-    void WaitHostCopiesFor(u64 address, u64 size);
+    void WaitHostCopiesFor(u64 bine_address, u64 bine_size);
 
     /// Runs `copy` on a recording thread in order with the commands and the other host copies
     /// (the threads spin for work anyway, so small copies cost no wakeup);
     /// WaitHostCopies() covers it.
     template <typename Func>
-    void RecordHostCopy(Func&& copy) {
-        RecordOrdered([copy = std::forward<Func>(copy), this, seq = ++host_copies_issued] {
-            copy();
-            host_copies_done.store(seq, std::memory_order_release);
+    void RecordHostCopy(Func&& bine_copy) {
+        RecordOrdered([bine_copy = std::forward<Func>(bine_copy), this, bine_seq = ++host_copies_issued] {
+            bine_copy();
+            host_copies_done.store(bine_seq, std::memory_order_release);
         });
     }
 
@@ -374,13 +374,13 @@ public:
         return is_rendering;
     }
 
-    [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {
-        return is_rendering && render_state == state;
+    [[nodiscard]] bool IsRenderingWith(const RenderState& bine_state) const {
+        return is_rendering && render_state == bine_state;
     }
 
     /// Whether BeginRendering(state) would start a new render pass.
-    [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
-        return !(is_rendering && render_state == state);
+    [[nodiscard]] bool WillBeginRendering(const RenderState& bine_state) const {
+        return !(is_rendering && render_state == bine_state);
     }
 
     /// BB_PASS_MT: a cut was deferred to the next pass boundary.
@@ -409,32 +409,32 @@ public:
         frame_end_submission = true;
     }
 
-    [[nodiscard]] bool IsFree(u64 tick) noexcept {
-        if (work_semaphore.IsFree(tick)) {
+    [[nodiscard]] bool IsFree(u64 bine_tick) noexcept {
+        if (work_semaphore.IsFree(bine_tick)) {
             return true;
         }
         work_semaphore.Refresh();
-        return work_semaphore.IsFree(tick);
+        return work_semaphore.IsFree(bine_tick);
     }
 
     /// The timeline semaphore the submissions signal.
     [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
-        return &work_semaphore;
+        return std::addressof(work_semaphore);
     }
 
     /// Runs `func` once the GPU has finished the current tick: at a later submission or
     /// PopPendingOperations, on the recording side.
-    void DeferOperation(Common::UniqueFunction<void>&& func) {
-        std::scoped_lock lk{pending_ops_mutex};
-        pending_ops.push_back({std::move(func), CurrentTick()});
+    void DeferOperation(Common::UniqueFunction<void>&& bine_func) {
+        std::scoped_lock bine_lk{pending_ops_mutex};
+        pending_ops.push_back({std::move(bine_func), CurrentTick()});
         num_pending_ops.fetch_add(1, std::memory_order_release);
     }
 
     /// Runs `func` as soon as the GPU has finished the current tick, on a thread of its own.
-    void DeferPriorityOperation(Common::UniqueFunction<void>&& func) {
+    void DeferPriorityOperation(Common::UniqueFunction<void>&& bine_func) {
         {
-            std::scoped_lock lk{priority_ops_mutex};
-            priority_ops.push_back({std::move(func), CurrentTick()});
+            std::scoped_lock bine_lk{priority_ops_mutex};
+            priority_ops.push_back({std::move(bine_func), CurrentTick()});
         }
         priority_ops_cv.notify_one();
     }
@@ -462,18 +462,18 @@ private:
     SubmissionBatch* AcquireBatch();
     /// BB_ASYNC_SUBMIT: hands the submission to the recording threads (it goes out once its
     /// segments are recorded) instead of waiting for them here.
-    void SubmitAsync(SubmitInfo& info);
+    void SubmitAsync(SubmitInfo& bine_info);
 
     std::unique_ptr<RecordChunk> AcquireChunk();
 
     /// Moves the full current chunk aside; a new one takes its place (swapped in: never null).
     void RetireChunk() {
-        ProducerScope producer{*this, "RetireChunk"};
-        auto full = AcquireChunk();
-        record_chunk.swap(full);
-        if (full) {
-            segment_bytes += full->Size();
-            full_chunks.push_back(std::move(full));
+        ProducerScope bine_producer{*this, "RetireChunk"};
+        auto bine_full = AcquireChunk();
+        record_chunk.swap(bine_full);
+        if (bine_full) {
+            segment_bytes += bine_full->Size();
+            full_chunks.push_back(std::move(bine_full));
         }
     }
 
@@ -523,24 +523,24 @@ private:
     /// the queued recording coincided with frequent guest heap corruption (guest offset
     /// 0x263b8e7: 3 of 4 soak runs instead of none).
     template <typename Func>
-    void RecordOrdered(Func&& func) {
-        ProducerScope producer{*this, "RecordOrdered"};
+    void RecordOrdered(Func&& bine_func) {
+        ProducerScope bine_producer{*this, "RecordOrdered"};
         if (OrderedInline()) {
-            func();
+            bine_func();
             return;
         }
         if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
             EnterDirectMode();
-            func();
+            bine_func();
             return;
         }
-        auto command = [func = std::forward<Func>(func)](vk::CommandBuffer) mutable { func(); };
-        if (!OrderedChunk().Push(std::move(command))) {
-            auto full = AcquireChunk();
-            ordered_chunk.swap(full);
-            ordered_full.push_back(std::move(full));
-            const bool pushed = OrderedChunk().Push(std::move(command));
-            ASSERT(pushed);
+        auto bine_command = [bine_func = std::forward<Func>(bine_func)](vk::CommandBuffer) mutable { bine_func(); };
+        if (!OrderedChunk().Push(std::move(bine_command))) {
+            auto bine_full = AcquireChunk();
+            ordered_chunk.swap(bine_full);
+            ordered_full.push_back(std::move(bine_full));
+            const bool bine_pushed = OrderedChunk().Push(std::move(bine_command));
+            ASSERT(bine_pushed);
         }
     }
 
@@ -550,13 +550,13 @@ private:
     /// recorded (with recorder_mutex held).
     [[nodiscard]] bool OrderedReady() const;
 
-    void RecorderThread(std::stop_token stoken, u32 index);
+    void RecorderThread(std::stop_token bine_stoken, u32 bine_index);
 
-    void SubmitExecution(SubmitInfo& info);
+    void SubmitExecution(SubmitInfo& bine_info);
 
-    void PriorityOpsThread(std::stop_token stop);
+    void PriorityOpsThread(std::stop_token bine_stop);
     /// Submits `cmdbufs` with `info`'s waits and signals (submit_mutex held).
-    void QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info);
+    void QueueSubmit(std::span<const vk::CommandBuffer> bine_cmdbufs, SubmitInfo& bine_info);
 
 private:
     const Instance& instance;
@@ -620,14 +620,14 @@ private:
     /// with the segments before it.
     bool direct_segment = false;
     CarriedScope* carried_scope = nullptr;
-    void CarrySuspend(bool inside_render_pass) {
+    void CarrySuspend(bool bine_insideRenderPass) {
         if (carried_scope) {
-            carried_scope->Suspend(inside_render_pass);
+            carried_scope->Suspend(bine_insideRenderPass);
         }
     }
-    void CarryResume(bool inside_render_pass) {
+    void CarryResume(bool bine_insideRenderPass) {
         if (carried_scope) {
-            carried_scope->Resume(inside_render_pass);
+            carried_scope->Resume(bine_insideRenderPass);
         }
     }
     std::unique_ptr<CommandPool> direct_pool; ///< used by the producer thread only

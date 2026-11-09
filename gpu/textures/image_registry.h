@@ -20,36 +20,36 @@ public:
     using Ids = boost::container::small_vector<ImageId, 16>;
 
     /// The images over `page`, or null when no image ever was.
-    Ids* Find(u64 page) {
-        Block* block = blocks[(page >> BlockBits) & (NumBlocks - 1)].get();
-        return block ? &(*block)[page & (PagesPerBlock - 1)] : nullptr;
+    Ids* Find(u64 bine_page) {
+        Block* bine_block = blocks[(bine_page >> BlockBits) & (NumBlocks - 1)].get();
+        return bine_block ? &(*bine_block)[bine_page & (PagesPerBlock - 1)] : nullptr;
     }
     /// The images over `page` (its block made if needed).
-    Ids& At(u64 page) {
-        auto& block = blocks[(page >> BlockBits) & (NumBlocks - 1)];
-        if (!block) {
-            block = std::make_unique<Block>();
+    Ids& At(u64 bine_page) {
+        auto& bine_block = blocks[(bine_page >> BlockBits) & (NumBlocks - 1)];
+        if (!bine_block) {
+            bine_block = std::make_unique<Block>();
         }
-        return (*block)[page & (PagesPerBlock - 1)];
+        return (*bine_block)[bine_page & (PagesPerBlock - 1)];
     }
 
     /// Calls `func(ids)` for the pages of [address, address + size) that hold images, until it
     /// returns true.
     template <typename Func>
-    void ForEachPage(VAddr address, u64 size, Func&& func) {
-        const u64 last = (address + size - 1) >> PageBits;
-        for (u64 page = address >> PageBits; page <= last; ++page) {
-            if (Ids* ids = Find(page); ids && !ids->empty() && func(*ids)) {
+    void ForEachPage(VAddr bine_address, u64 bine_size, Func&& bine_func) {
+        const u64 bine_last = (bine_address + bine_size - 1) >> PageBits;
+        for (u64 bine_page = bine_address >> PageBits; bine_page <= bine_last; ++bine_page) {
+            if (Ids* bine_ids = Find(bine_page); bine_ids && !bine_ids->empty() && bine_func(*bine_ids)) {
                 return;
             }
         }
     }
     /// Calls `func(page)` for every page of [address, address + size).
     template <typename Func>
-    static void ForEachPageIndex(VAddr address, u64 size, Func&& func) {
-        const u64 last = (address + size - 1) >> PageBits;
-        for (u64 page = address >> PageBits; page <= last; ++page) {
-            func(page);
+    static void ForEachPageIndex(VAddr bine_address, u64 bine_size, Func&& bine_func) {
+        const u64 bine_last = (bine_address + bine_size - 1) >> PageBits;
+        for (u64 bine_page = bine_address >> PageBits; bine_page <= bine_last; ++bine_page) {
+            bine_func(bine_page);
         }
     }
 
