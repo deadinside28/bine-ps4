@@ -9,7 +9,8 @@
 #ifndef BINE_MOD_API_H
 #define BINE_MOD_API_H
 
-#define BINE_MOD_API_VERSION 1
+/* 2: bine.set_inject_param/clear_inject_params and bine.camera_position/camera_forward. */
+#define BINE_MOD_API_VERSION 2
 #define BINE_MOD_API_MIN 1
 
 #endif

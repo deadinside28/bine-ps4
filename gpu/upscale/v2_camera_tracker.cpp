@@ -3,6 +3,8 @@
 #include "upscale/v2_camera_tracker.h"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,12 @@ namespace Vulkan::V2Camera {
 namespace {
 
 using CameraMatrices::Affine;
+
+// The committed camera for the mods SDK. u32 bits like Inject's live params: an atomic<float>
+// is not guaranteed to be lock-free, and the render and Lua threads never wait on each other.
+std::array<std::atomic<u32>, 3> world_position{};
+std::array<std::atomic<u32>, 3> world_forward{};
+std::atomic<bool> world_camera_valid{false};
 
 bool Finite(const float* data, u32 count) {
     for (u32 i = 0; i < count; ++i) {
@@ -258,6 +266,30 @@ float MaxReprojectionError(const Camera& a_current, const Camera& a_previous,
         }
     }
     return worst;
+}
+
+void SetWorldCamera(const float position[3], const float forward[3]) noexcept {
+    for (u32 i = 0; i < 3; ++i) {
+        world_position[i].store(std::bit_cast<u32>(position[i]), std::memory_order_relaxed);
+        world_forward[i].store(std::bit_cast<u32>(forward[i]), std::memory_order_relaxed);
+    }
+    // The release store publishes the six components above to a reader's acquire load.
+    world_camera_valid.store(true, std::memory_order_release);
+}
+
+void ClearWorldCamera() noexcept {
+    world_camera_valid.store(false, std::memory_order_release);
+}
+
+bool WorldCamera(float position[3], float forward[3]) noexcept {
+    if (!world_camera_valid.load(std::memory_order_acquire)) {
+        return false;
+    }
+    for (u32 i = 0; i < 3; ++i) {
+        position[i] = std::bit_cast<float>(world_position[i].load(std::memory_order_relaxed));
+        forward[i] = std::bit_cast<float>(world_forward[i].load(std::memory_order_relaxed));
+    }
+    return true;
 }
 
 } // namespace Vulkan::V2Camera
