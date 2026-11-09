@@ -12,6 +12,11 @@
 # No FSR 4.1.1 model data is bundled: it is extracted from AMD's DLLs and never ships publicly.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
+if ! { command -v readelf >/dev/null && command -v strings >/dev/null; }; then
+    if [[ -z ${BB_IN_NIX_SHELL:-} ]] && command -v nix-shell >/dev/null; then
+        exec env BB_IN_NIX_SHELL=1 nix-shell shell.nix --run "bash packaging/appimage.sh $*"
+    fi
+fi
 [[ -f out/bb-probe && -f out/gpu/libbbgpu.so && -f out/bb-gpu-capabilities && -f out/build-id ]] ||
     { echo 'Build first: bash build.sh' >&2; exit 1; }
 # FSR 4 (v07) models are local assets (ignored by git) that release AppImages carry.
