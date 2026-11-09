@@ -15,29 +15,76 @@
 #include "common/assert.h"
 #include "gcn/formats.h"
 #include "gcn/tiling.h"
+#include "gcn/xmacro.h"
 
 namespace Gcn {
 
+
+// Descriptor bit layouts (V#, T#, S#) and their enum values. The bit widths and numbers are
+// the hardware's; the static_asserts after each struct freeze the size.
+#define BB_SHARP_BUFFER_HEAD(X)                                                                   \
+    X(u64, base_address, 40) X(u64, , 8) X(u64, stride, 14) X(u64, cache_swizzle, 1)              \
+    X(u64, swizzle_enable, 1)
+#define BB_SHARP_BUFFER_TAIL(X)                                                                   \
+    X(u32, dst_sel_x, 3) X(u32, dst_sel_y, 3) X(u32, dst_sel_z, 3) X(u32, dst_sel_w, 3)           \
+    X(u32, num_format, 3) X(u32, data_format, 4) X(u32, element_size, 2) X(u32, index_stride, 2)  \
+    X(u32, add_tid_enable, 1) X(u32, , 3) X(u32, mtype, 3) X(u32, type, 2)
+
+#define BB_SHARP_IMAGE_HEAD(X)                                                                    \
+    X(u64, base_address, 38) X(u64, mtype_l2, 2) X(u64, min_lod, 12) X(u64, data_format, 6)       \
+    X(u64, num_format, 4) X(u64, mtype, 2)
+
+#define BB_SHARP_IMAGE_SIZE(X)                                                                    \
+    X(u64, width, 14) X(u64, height, 14) X(u64, perf_modulation, 3) X(u64, interlaced, 1)          \
+    X(u64, dst_sel_x, 3) X(u64, dst_sel_y, 3) X(u64, dst_sel_z, 3) X(u64, dst_sel_w, 3)           \
+    X(u64, base_level, 4) X(u64, last_level, 4) X(u64, tiling_index, 5) X(u64, pow2pad, 1)        \
+    X(u64, mtype2, 1) X(u64, atc, 1) X(u64, type, 4)
+
+#define BB_SHARP_IMAGE_TAIL(X)                                                                    \
+    X(u64, depth, 13) X(u64, pitch, 14) X(u64, , 5) X(u64, base_array, 13) X(u64, last_array, 13) \
+    X(u64, , 6)
+
+#define BB_SHARP_IMAGE_META(X)                                                                    \
+    X(u64, min_lod_warn, 12) X(u64, counter_bank_id, 8) X(u64, lod_hw_cnt_en, 1)                  \
+    X(u64, compression_en, 1) X(u64, alpha_is_on_msb, 1) X(u64, color_transform, 1)               \
+    X(u64, alt_tile_mode, 1) X(u64, , 39)
+
+#define BB_SHARP_SAMPLER_HEAD(X)                                                                  \
+    X(ClampMode, clamp_x, 3) X(ClampMode, clamp_y, 3) X(ClampMode, clamp_z, 3)                    \
+    X(AnisoRatio, max_aniso, 3) X(DepthCompare, depth_compare_func, 3) X(u64, force_unnormalized, 1) \
+    X(u64, aniso_threshold, 3) X(u64, mc_coord_trunc, 1) X(u64, force_degamma, 1)                 \
+    X(u64, aniso_bias, 6) X(u64, trunc_coord, 1) X(u64, disable_cube_wrap, 1)                     \
+    X(FilterMode, filter_mode, 2) X(u64, , 1) X(u64, min_lod, 12) X(u64, max_lod, 12)             \
+    X(u64, perf_mip, 4) X(u64, perf_z, 4)
+
+#define BB_SHARP_SAMPLER_TAIL(X)                                                                  \
+    X(u64, lod_bias, 14) X(u64, lod_bias_sec, 6) X(Filter, xy_mag_filter, 2)                      \
+    X(Filter, xy_min_filter, 2) X(u64, z_filter, 2) X(MipFilter, mip_filter, 2)                   \
+    X(u64, mip_point_preclamp, 1) X(u64, disable_lsb_ceil, 1) X(u64, , 2)                         \
+    X(u64, border_color_ptr, 12) X(u64, , 18) X(BorderColor, border_color_type, 2)
+
+#define BB_SHARP_IMAGE_TYPES(X)                                                                   \
+    X(Invalid, 0) X(Color1D, 8) X(Color2D, 9) X(Color3D, 10) X(Cube, 11) X(Color1DArray, 12)      \
+    X(Color2DArray, 13) X(Color2DMsaa, 14) X(Color2DMsaaArray, 15)
+#define BB_SHARP_CLAMP_MODES(X)                                                                   \
+    X(Wrap, 0) X(Mirror, 1) X(ClampLastTexel, 2) X(MirrorOnceLastTexel, 3)                        \
+    X(ClampHalfBorder, 4) X(MirrorOnceHalfBorder, 5) X(ClampBorder, 6) X(MirrorOnceBorder, 7)
+#define BB_SHARP_ANISO_RATIOS(X) X(One) X(Two) X(Four) X(Eight) X(Sixteen)
+#define BB_SHARP_DEPTH_COMPARES(X)                                                                \
+    X(Never, 0) X(Less, 1) X(Equal, 2) X(LessEqual, 3) X(Greater, 4) X(NotEqual, 5)              \
+    X(GreaterEqual, 6) X(Always, 7)
+#define BB_SHARP_FILTER_MODES(X) X(Blend, 0) X(Min, 1) X(Max, 2)
+#define BB_SHARP_FILTERS(X) X(Point, 0) X(Bilinear, 1) X(AnisoPoint, 2) X(AnisoLinear, 3)
+#define BB_SHARP_MIP_FILTERS(X) X(None, 0) X(Point, 1) X(Linear, 2)
+#define BB_SHARP_BORDER_COLORS(X) X(TransparentBlack, 0) X(OpaqueBlack, 1) X(White, 2) X(Custom, 3)
+
 /// V#: a buffer.
 struct Buffer {
-    u64 base_address : 40;
-    u64 : 8;
-    u64 stride : 14;
-    u64 cache_swizzle : 1;
-    u64 swizzle_enable : 1;
+    BB_SHARP_BUFFER_HEAD(BB_X_FIELD)
+
     u32 num_records;
-    u32 dst_sel_x : 3;
-    u32 dst_sel_y : 3;
-    u32 dst_sel_z : 3;
-    u32 dst_sel_w : 3;
-    u32 num_format : 3;
-    u32 data_format : 4;
-    u32 element_size : 2;
-    u32 index_stride : 2;
-    u32 add_tid_enable : 1;
-    u32 : 3;
-    u32 mtype : 3;
-    u32 type : 2; ///< 0: a buffer (the bits of a T#'s type)
+    /// `type`: 0 for a buffer (the bits of a T#'s type).
+    BB_SHARP_BUFFER_TAIL(BB_X_FIELD)
 
     /// A descriptor of nothing (address 1: not a null pointer).
     static constexpr Buffer Null() {
@@ -45,19 +92,19 @@ struct Buffer {
     }
     static constexpr Buffer Placeholder(u32 size) {
         Buffer buffer{};
-        buffer.base_address = 1;
+        buffer.base_address = 1u;
         buffer.num_records = size;
         return buffer;
     }
 
     bool Valid() const {
-        return type == 0;
+        return type == 0u;
     }
     explicit operator bool() const noexcept {
-        return num_records != 0;
+        return num_records > 0;
     }
     bool operator==(const Buffer& other) const noexcept {
-        return std::memcmp(this, &other, sizeof(Buffer)) == 0;
+        return std::memcmp(&other, this, sizeof(Buffer)) == 0;
     }
 
     CompMapping DstSelect() const {
@@ -67,13 +114,15 @@ struct Buffer {
                                                       .a = CompSwizzle(dst_sel_w)});
     }
     NumberFormat GetNumberFmt() const noexcept {
-        return RemapNumberFormat(NumberFormat(num_format), DataFormat(data_format));
+        const DataFormat format{data_format};
+        return RemapNumberFormat(NumberFormat{num_format}, format);
     }
     DataFormat GetDataFmt() const noexcept {
-        return RemapDataFormat(DataFormat(data_format));
+        return RemapDataFormat(DataFormat{data_format});
     }
     NumberConversion GetNumberConversion() const noexcept {
-        return MapNumberConversion(NumberFormat(num_format), DataFormat(data_format));
+        const DataFormat format{data_format};
+        return MapNumberConversion(NumberFormat{num_format}, format);
     }
     u32 GetStride() const noexcept {
         return stride;
@@ -97,15 +146,7 @@ struct Buffer {
 static_assert(sizeof(Buffer) == 16);
 
 enum class ImageType : u64 {
-    Invalid = 0,
-    Color1D = 8,
-    Color2D = 9,
-    Color3D = 10,
-    Cube = 11,
-    Color1DArray = 12,
-    Color2DArray = 13,
-    Color2DMsaa = 14,
-    Color2DMsaaArray = 15,
+    BB_SHARP_IMAGE_TYPES(BB_X_VALUE)
 };
 
 constexpr std::string_view NameOf(ImageType type) {
@@ -121,68 +162,44 @@ constexpr std::string_view NameOf(ImageType type) {
 
 /// T#: an image.
 struct Image {
-    u64 base_address : 38;
-    u64 mtype_l2 : 2;
-    u64 min_lod : 12;
-    u64 data_format : 6;
-    u64 num_format : 4;
-    u64 mtype : 2;
+    BB_SHARP_IMAGE_HEAD(BB_X_FIELD)
 
-    u64 width : 14;
-    u64 height : 14;
-    u64 perf_modulation : 3;
-    u64 interlaced : 1;
-    u64 dst_sel_x : 3;
-    u64 dst_sel_y : 3;
-    u64 dst_sel_z : 3;
-    u64 dst_sel_w : 3;
-    u64 base_level : 4;
-    u64 last_level : 4;
-    u64 tiling_index : 5;
-    u64 pow2pad : 1;
-    u64 mtype2 : 1;
-    u64 atc : 1;
-    u64 type : 4; ///< ImageType; a V# has zero here
 
-    u64 depth : 13;
-    u64 pitch : 14;
-    u64 : 5;
-    u64 base_array : 13;
-    u64 last_array : 13;
-    u64 : 6;
 
-    u64 min_lod_warn : 12;
-    u64 counter_bank_id : 8;
-    u64 lod_hw_cnt_en : 1;
-    // PS4 Pro only.
-    u64 compression_en : 1;
-    u64 alpha_is_on_msb : 1;
-    u64 color_transform : 1;
-    u64 alt_tile_mode : 1;
-    u64 : 39;
+    /// `type` is an ImageType; a V# has zero here.
+    BB_SHARP_IMAGE_SIZE(BB_X_FIELD)
+
+    BB_SHARP_IMAGE_TAIL(BB_X_FIELD)
+
+
+
+    BB_SHARP_IMAGE_META(BB_X_FIELD)
+
 
     /// A 1x1 image of nothing, for unbound slots (depth: a 32-bit float format).
     static constexpr Image Null(bool is_depth) {
         Image image{};
-        image.data_format = u64(is_depth ? DataFormat::Format32 : DataFormat::Format8_8_8_8);
-        image.num_format = u64(is_depth ? NumberFormat::Float : NumberFormat::Unorm);
-        image.dst_sel_x = u64(CompSwizzle::Red);
-        image.dst_sel_y = u64(CompSwizzle::Green);
-        image.dst_sel_z = u64(CompSwizzle::Blue);
-        image.dst_sel_w = u64(CompSwizzle::Alpha);
-        image.tiling_index = u64(TileMode::Thin1DThin);
-        image.type = u64(ImageType::Color2D);
+        const DataFormat data_format =
+            is_depth ? DataFormat::Format32 : DataFormat::Format8_8_8_8;
+        image.data_format = static_cast<u64>(data_format);
+        image.num_format = static_cast<u64>(is_depth ? NumberFormat::Float : NumberFormat::Unorm);
+        image.dst_sel_x = static_cast<u64>(CompSwizzle::Red);
+        image.dst_sel_y = static_cast<u64>(CompSwizzle::Green);
+        image.dst_sel_z = static_cast<u64>(CompSwizzle::Blue);
+        image.dst_sel_w = static_cast<u64>(CompSwizzle::Alpha);
+        image.tiling_index = static_cast<u64>(TileMode::Thin1DThin);
+        image.type = static_cast<u64>(ImageType::Color2D);
         return image;
     }
 
     bool Valid() const {
-        return type & 8;
+        return type & 8u;
     }
     VAddr Address() const {
-        return base_address << 8;
+        return base_address * 256;
     }
     explicit operator bool() const noexcept {
-        return base_address != 0;
+        return base_address > 0;
     }
 
     CompMapping DstSelect() const {
@@ -218,28 +235,30 @@ struct Image {
     }
     /// MSAA images keep their sample count where others keep the last level.
     u32 NumLevels() const {
-        return IsMsaa() ? 1 : u32(last_level) + 1;
+        return IsMsaa() ? 1u : 1 + u32(last_level);
     }
     u32 NumSamples() const {
-        return IsMsaa() ? 1u << last_level : 1;
+        return IsMsaa() ? u32(1) << last_level : 1u;
     }
 
     DataFormat GetDataFmt() const noexcept {
-        return RemapDataFormat(DataFormat(data_format));
+        return RemapDataFormat(DataFormat{data_format});
     }
     NumberFormat GetNumberFmt() const noexcept {
-        return RemapNumberFormat(NumberFormat(num_format), DataFormat(data_format));
+        const DataFormat format{data_format};
+        return RemapNumberFormat(NumberFormat{num_format}, format);
     }
     NumberConversion GetNumberConversion() const noexcept {
-        return MapNumberConversion(NumberFormat(num_format), DataFormat(data_format));
+        const DataFormat format{data_format};
+        return MapNumberConversion(NumberFormat{num_format}, format);
     }
 
     TileMode GetTileMode() const {
         return TileMode(tiling_index);
     }
     bool IsTiled() const {
-        return GetTileMode() != TileMode::DisplayLinearAligned &&
-               GetTileMode() != TileMode::DisplayLinearGeneral;
+        const TileMode mode = GetTileMode();
+        return mode != TileMode::DisplayLinearAligned && mode != TileMode::DisplayLinearGeneral;
     }
 
     /// PS4 Pro alternate tiling: the bank swizzle kept in the low bits of the address.
@@ -302,10 +321,10 @@ struct Image {
     /// Layers of such a view (at least one).
     [[nodiscard]] u32 NumViewLayers(bool is_array) const noexcept {
         switch (GetViewType(is_array)) {
-        case ImageType::Color1D:
-        case ImageType::Color2D:
-        case ImageType::Color2DMsaa:
         case ImageType::Color3D:
+        case ImageType::Color2DMsaa:
+        case ImageType::Color2D:
+        case ImageType::Color1D:
             return 1;
         default: {
             const u32 end = std::min<u32>(u32(last_array) + 1, NumLayers());
@@ -317,46 +336,23 @@ struct Image {
 static_assert(sizeof(Image) == 32);
 
 enum class ClampMode : u64 {
-    Wrap = 0,
-    Mirror = 1,
-    ClampLastTexel = 2,
-    MirrorOnceLastTexel = 3,
-    ClampHalfBorder = 4,
-    MirrorOnceHalfBorder = 5,
-    ClampBorder = 6,
-    MirrorOnceBorder = 7,
+    BB_SHARP_CLAMP_MODES(BB_X_VALUE)
 };
 
 enum class AnisoRatio : u64 {
-    One,
-    Two,
-    Four,
-    Eight,
-    Sixteen,
+    BB_SHARP_ANISO_RATIOS(BB_X_NAME)
 };
 
 enum class DepthCompare : u64 {
-    Never = 0,
-    Less = 1,
-    Equal = 2,
-    LessEqual = 3,
-    Greater = 4,
-    NotEqual = 5,
-    GreaterEqual = 6,
-    Always = 7,
+    BB_SHARP_DEPTH_COMPARES(BB_X_VALUE)
 };
 
 enum class FilterMode : u64 {
-    Blend = 0,
-    Min = 1,
-    Max = 2,
+    BB_SHARP_FILTER_MODES(BB_X_VALUE)
 };
 
 enum class Filter : u64 {
-    Point = 0,
-    Bilinear = 1,
-    AnisoPoint = 2,
-    AnisoLinear = 3,
+    BB_SHARP_FILTERS(BB_X_VALUE)
 };
 
 constexpr bool IsAnisoFilter(Filter filter) {
@@ -364,62 +360,32 @@ constexpr bool IsAnisoFilter(Filter filter) {
 }
 
 enum class MipFilter : u64 {
-    None = 0,
-    Point = 1,
-    Linear = 2,
+    BB_SHARP_MIP_FILTERS(BB_X_VALUE)
 };
 
 enum class BorderColor : u64 {
-    TransparentBlack = 0,
-    OpaqueBlack = 1,
-    White = 2,
-    Custom = 3,
+    BB_SHARP_BORDER_COLORS(BB_X_VALUE)
 };
 
 /// S#: a sampler.
 struct Sampler {
-    ClampMode clamp_x : 3;
-    ClampMode clamp_y : 3;
-    ClampMode clamp_z : 3;
-    AnisoRatio max_aniso : 3;
-    DepthCompare depth_compare_func : 3;
-    u64 force_unnormalized : 1;
-    u64 aniso_threshold : 3;
-    u64 mc_coord_trunc : 1;
-    u64 force_degamma : 1;
-    u64 aniso_bias : 6;
-    u64 trunc_coord : 1;
-    u64 disable_cube_wrap : 1;
-    FilterMode filter_mode : 2;
-    u64 : 1;
-    u64 min_lod : 12;
-    u64 max_lod : 12;
-    u64 perf_mip : 4;
-    u64 perf_z : 4;
+    BB_SHARP_SAMPLER_HEAD(BB_X_FIELD)
 
-    u64 lod_bias : 14;
-    u64 lod_bias_sec : 6;
-    Filter xy_mag_filter : 2;
-    Filter xy_min_filter : 2;
-    u64 z_filter : 2;
-    MipFilter mip_filter : 2;
-    u64 mip_point_preclamp : 1;
-    u64 disable_lsb_ceil : 1;
-    u64 : 2;
-    u64 border_color_ptr : 12;
-    u64 : 18;
-    BorderColor border_color_type : 2;
+
+
+    BB_SHARP_SAMPLER_TAIL(BB_X_FIELD)
+
 
     explicit operator bool() const noexcept {
         u64 raw[2];
         std::memcpy(raw, this, sizeof(raw));
         return raw[0] != 0 || raw[1] != 0;
     }
-    bool Valid() const {
+    bool Valid() const noexcept {
         return true;
     }
     bool operator==(const Sampler& other) const noexcept {
-        return std::memcmp(this, &other, sizeof(Sampler)) == 0;
+        return std::memcmp(&other, this, sizeof(Sampler)) == 0;
     }
 
     /// Signed 6.8 fixed point.
