@@ -26,27 +26,27 @@ namespace {
 constexpr u64 TicksBeforeRemoval = 32;
 
 /// The slot of a FindImage result.
-u64 FoundSlot(const ImageInfo& info, TextureCache::BindingType type, bool exact_fmt) {
-    u64 key = info.guest_address ^ u64(info.guest_size) << 17 ^ u64(info.pixel_format) << 40 ^
-              u64(info.size.width) << 24 ^ info.size.height ^ u64(type) << 58 ^ u64(exact_fmt) << 63;
-    key = (key ^ key >> 33) * 0xFF51AFD7ED558CCDull;
-    key = (key ^ key >> 33) * 0xC4CEB9FE1A85EC53ull;
-    return key ^ key >> 33;
+u64 FoundSlot(const ImageInfo& bine_info, TextureCache::BindingType bine_type, bool bine_exactFmt) {
+    u64 bine_key = bine_info.guest_address ^ u64(bine_info.guest_size) << 17 ^ u64(bine_info.pixel_format) << 40 ^
+              u64(bine_info.size.width) << 24 ^ bine_info.size.height ^ u64(bine_type) << 58 ^ u64(bine_exactFmt) << 63;
+    bine_key = (bine_key ^ bine_key >> 33) * 0xFF51AFD7ED558CCDull;
+    bine_key = (bine_key ^ bine_key >> 33) * 0xC4CEB9FE1A85EC53ull;
+    return bine_key ^ bine_key >> 33;
 }
 
 } // namespace
 
-TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
-                           Vulkan::Runtime& runtime_, BbCp::CommandProcessor* command_processor_,
-                           BufferCache& buffer_cache_, BbMem::PageWatch& page_watch_)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
-      command_processor{command_processor_}, buffer_cache{buffer_cache_},
-      page_watch{page_watch_}, detiler{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
+TextureCache::TextureCache(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
+                           Vulkan::Runtime& bine_runtime, BbCp::CommandProcessor* bine_commandProcessor,
+                           BufferCache& bine_bufferCache, BbMem::PageWatch& bine_pageWatch)
+    : instance{bine_instance}, scheduler{bine_scheduler}, runtime{bine_runtime},
+      command_processor{bine_commandProcessor}, buffer_cache{bine_bufferCache},
+      page_watch{bine_pageWatch}, detiler{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
-    const u32 max_samplers = instance.GetMaxSamplerAllocationCount();
-    trigger_gc_samplers = max_samplers * 3 / 4;
-    pressure_gc_samplers = max_samplers * 7 / 8;
-    critical_gc_samplers = max_samplers * 15 / 16;
+    const u32 bine_maxSamplers = instance.GetMaxSamplerAllocationCount();
+    trigger_gc_samplers = bine_maxSamplers * 3 / 4;
+    pressure_gc_samplers = bine_maxSamplers * 7 / 8;
+    critical_gc_samplers = bine_maxSamplers * 15 / 16;
     UpdateMemoryBudget();
     ImageSpares::Start(instance.GetDevice(), instance.GetAllocator(), instance.GetTotalMemoryBudget());
 }
@@ -60,644 +60,644 @@ u64 TextureCache::CurrentTick() const {
     return scheduler.CurrentTick();
 }
 
-std::string TextureCache::DescribeImagesIn(VAddr addr, u64 size) {
-    std::unique_lock lock{mutex, std::try_to_lock}; // the caller may hold it already
-    if (!lock.owns_lock()) {
+std::string TextureCache::DescribeImagesIn(VAddr bine_addr, u64 bine_size) {
+    std::unique_lock bine_lock{mutex, std::try_to_lock}; // the caller may hold it already
+    if (!bine_lock.owns_lock()) {
         return " [images: not looked up]";
     }
-    std::string out;
-    int count = 0;
-    ForEachImageInRegion(addr, size, [&](ImageId, Image& image) {
-        if (count++ < 3) {
-            out += fmt::format(" [image {:#x}+{:#x} {}x{} fmt {} tile {}{}{}]",
-                               image.info.guest_address, image.info.guest_size,
-                               image.info.size.width, image.info.size.height,
-                               u32(image.info.pixel_format), u32(image.info.tile_mode),
-                               image.usage.render_target ? " RT" : "",
-                               True(image.flags & ImageFlagBits::GpuModified) ? " gpu" : "");
+    std::string bine_out;
+    int bine_count = 0;
+    ForEachImageInRegion(bine_addr, bine_size, [&](ImageId, Image& bine_image) {
+        if (bine_count++ < 3) {
+            bine_out += fmt::format(" [image {:#x}+{:#x} {}x{} fmt {} tile {}{}{}]",
+                               bine_image.info.guest_address, bine_image.info.guest_size,
+                               bine_image.info.size.width, bine_image.info.size.height,
+                               u32(bine_image.info.pixel_format), u32(bine_image.info.tile_mode),
+                               bine_image.usage.render_target ? " RT" : "",
+                               True(bine_image.flags & ImageFlagBits::GpuModified) ? " gpu" : "");
         }
     });
-    if (count > 3) {
-        out += fmt::format(" +{} more", count - 3);
+    if (bine_count > 3) {
+        bine_out += fmt::format(" +{} more", bine_count - 3);
     }
-    return out;
+    return bine_out;
 }
 
 
-u32 TextureCache::SkipLevelsFor(const ImageDesc& desc) {
-    static const int forced = [] {
-        const char* env = bb_env("BB_TEXTURE_QUALITY");
-        if (!env || !*env) {
+u32 TextureCache::SkipLevelsFor(const ImageDesc& bine_desc) {
+    static const int bine_forced = [] {
+        const char* bine_env = bb_env("BB_TEXTURE_QUALITY");
+        if (!bine_env || !*bine_env) {
             return -1;
         }
-        for (int q = 0; q < BbSettings::TqCount; ++q) {
-            if (std::strcmp(env, BbSettings::TextureQualityName(q)) == 0) {
-                return q;
+        for (int bine_q = 0; bine_q < BbSettings::TqCount; ++bine_q) {
+            if (std::strcmp(bine_env, BbSettings::TextureQualityName(bine_q)) == 0) {
+                return bine_q;
             }
         }
         return -1;
     }();
-    int quality = forced >= 0 ? forced : BbSettings::Get().texture_quality.load(std::memory_order_relaxed);
-    if (quality == BbSettings::TqAuto) {
-        quality = instance.GetTotalMemoryBudget() <= (u64{3} << 30) ? BbSettings::TqHalf
+    int bine_quality = bine_forced >= 0 ? bine_forced : BbSettings::Get().texture_quality.load(std::memory_order_relaxed);
+    if (bine_quality == BbSettings::TqAuto) {
+        bine_quality = instance.GetTotalMemoryBudget() <= (u64{3} << 30) ? BbSettings::TqHalf
                                                                      : BbSettings::TqFull;
     }
-    const u32 wanted = quality == BbSettings::TqQuarter ? 2 : quality == BbSettings::TqHalf ? 1 : 0;
-    const ImageInfo& info = desc.info;
+    const u32 bine_wanted = bine_quality == BbSettings::TqQuarter ? 2 : bine_quality == BbSettings::TqHalf ? 1 : 0;
+    const ImageInfo& bine_info = bine_desc.info;
     // Sampled, block-compressed, mipmapped 2D textures the CPU wrote (the materials): not render
     // targets, storage, depth or lookup tables (whose texel sizes shaders may rely on).
-    if (wanted == 0 || desc.type != BindingType::Texture || desc.view_info.is_storage ||
-        !info.props.is_block || info.props.is_depth || info.props.is_volume ||
-        info.num_samples != 1 || info.resources.levels < 3 ||
-        whole_textures.contains(info.guest_address)) {
+    if (bine_wanted == 0 || bine_desc.type != BindingType::Texture || bine_desc.view_info.is_storage ||
+        !bine_info.props.is_block || bine_info.props.is_depth || bine_info.props.is_volume ||
+        bine_info.num_samples != 1 || bine_info.resources.levels < 3 ||
+        whole_textures.contains(bine_info.guest_address)) {
         return 0;
     }
-    u32 skip = 0;
-    while (skip < wanted && info.resources.levels - skip >= 3 &&
-           std::min(info.size.width, info.size.height) >> skip >= 512) {
-        ++skip;
+    u32 bine_skip = 0;
+    while (bine_skip < bine_wanted && bine_info.resources.levels - bine_skip >= 3 &&
+           std::min(bine_info.size.width, bine_info.size.height) >> bine_skip >= 512) {
+        ++bine_skip;
     }
-    if (skip != 0 && buffer_cache.IsRegionGpuModified(info.guest_address, info.guest_size)) {
+    if (bine_skip != 0 && buffer_cache.IsRegionGpuModified(bine_info.guest_address, bine_info.guest_size)) {
         return 0; // the GPU wrote it: a render to texture
     }
-    return skip;
+    return bine_skip;
 }
 
-void TextureCache::AdjustView(const Image& image, ImageViewInfo& view) {
-    const u32 skip = image.info.skip_levels;
-    if (skip == 0) {
+void TextureCache::AdjustView(const Image& bine_image, ImageViewInfo& bine_view) {
+    const u32 bine_skip = bine_image.info.skip_levels;
+    if (bine_skip == 0) {
         return;
     }
     // Guest levels [first, last] -> the image's: those it left out become its level 0.
-    const u32 first = view.range.base.level;
-    const u32 last = first + std::max(view.range.extent.levels, 1u) - 1;
-    const u32 levels = image.info.resources.levels;
-    const u32 new_first = std::min(first > skip ? first - skip : 0u, levels - 1);
-    const u32 new_last = std::min(last > skip ? last - skip : 0u, levels - 1);
-    view.range.base.level = new_first;
-    view.range.extent.levels = std::max(new_last, new_first) - new_first + 1;
-    view.min_lod = view.min_lod > skip * 256 ? view.min_lod - skip * 256 : 0;
+    const u32 bine_first = bine_view.range.base.level;
+    const u32 bine_last = bine_first + std::max(bine_view.range.extent.levels, 1u) - 1;
+    const u32 bine_levels = bine_image.info.resources.levels;
+    const u32 bine_newFirst = std::min(bine_first > bine_skip ? bine_first - bine_skip : 0u, bine_levels - 1);
+    const u32 bine_newLast = std::min(bine_last > bine_skip ? bine_last - bine_skip : 0u, bine_levels - 1);
+    bine_view.range.base.level = bine_newFirst;
+    bine_view.range.extent.levels = std::max(bine_newLast, bine_newFirst) - bine_newFirst + 1;
+    bine_view.min_lod = bine_view.min_lod > bine_skip * 256 ? bine_view.min_lod - bine_skip * 256 : 0;
 }
-ImageId TextureCache::InsertImage(const ImageInfo& info) {
-    const ImageId id = slot_images.insert(instance, runtime, slot_image_views, info);
-    RegisterImage(id);
-    return id;
+ImageId TextureCache::InsertImage(const ImageInfo& bine_info) {
+    const ImageId bine_id = slot_images.insert(instance, runtime, slot_image_views, bine_info);
+    RegisterImage(bine_id);
+    return bine_id;
 }
 
-ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
-    const ImageInfo& info = desc.info;
-    ASSERT(info.guest_address != 0);
-    std::scoped_lock lock{mutex};
+ImageId TextureCache::FindImage(ImageDesc& bine_desc, bool bine_exactFmt) {
+    const ImageInfo& bine_info = bine_desc.info;
+    ASSERT(bine_info.guest_address != 0);
+    std::scoped_lock bine_lock{mutex};
 
     // A remembered result: an exact match stays valid while that image is registered with the
     // same description, a resolved overlap (a view into another image) until any registration
     // changes.
-    FoundImage& found = found_images[FoundSlot(info, desc.type, exact_fmt) % found_images.size()];
-    const auto still_exact = [&] {
-        if (found.view_mip >= 0 || found.view_slice >= 0 || !found.image_id) {
+    FoundImage& bine_found = found_images[FoundSlot(bine_info, bine_desc.type, bine_exactFmt) % found_images.size()];
+    const auto bine_stillExact = [&] {
+        if (bine_found.view_mip >= 0 || bine_found.view_slice >= 0 || !bine_found.image_id) {
             return false;
         }
-        const Image& image = slot_images[found.image_id];
-        return True(image.flags & ImageFlagBits::Registered) &&
-               image.guest_info.guest_address == info.guest_address &&
-               image.guest_info.guest_size == info.guest_size && image.guest_info.size == info.size &&
-               image.guest_info.pixel_format == info.pixel_format;
+        const Image& bine_image = slot_images[bine_found.image_id];
+        return True(bine_image.flags & ImageFlagBits::Registered) &&
+               bine_image.guest_info.guest_address == bine_info.guest_address &&
+               bine_image.guest_info.guest_size == bine_info.guest_size && bine_image.guest_info.size == bine_info.size &&
+               bine_image.guest_info.pixel_format == bine_info.pixel_format;
     };
-    if ((found.generation == RangeGeneration(info.guest_address, info.guest_size) ||
-         still_exact()) &&
-        found.address == info.guest_address && found.size == info.guest_size &&
-        found.extent == info.size && found.format == info.pixel_format &&
-        found.type == info.type && found.exact_fmt == exact_fmt && found.binding == desc.type &&
-        found.levels == info.resources.levels && found.layers == info.resources.layers &&
+    if ((bine_found.generation == RangeGeneration(bine_info.guest_address, bine_info.guest_size) ||
+         bine_stillExact()) &&
+        bine_found.address == bine_info.guest_address && bine_found.size == bine_info.guest_size &&
+        bine_found.extent == bine_info.size && bine_found.format == bine_info.pixel_format &&
+        bine_found.type == bine_info.type && bine_found.exact_fmt == bine_exactFmt && bine_found.binding == bine_desc.type &&
+        bine_found.levels == bine_info.resources.levels && bine_found.layers == bine_info.resources.layers &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
-        Image& image = slot_images[found.image_id];
-        image.tick_accessed_last = CurrentTick();
-        TouchImage(image);
-        if (found.view_mip > 0) {
-            desc.view_info.range.base.level = found.view_mip;
+        Image& bine_image = slot_images[bine_found.image_id];
+        bine_image.tick_accessed_last = CurrentTick();
+        TouchImage(bine_image);
+        if (bine_found.view_mip > 0) {
+            bine_desc.view_info.range.base.level = bine_found.view_mip;
         }
-        if (found.view_slice > 0) {
-            desc.view_info.range.base.layer = found.view_slice;
+        if (bine_found.view_slice > 0) {
+            bine_desc.view_info.range.base.layer = bine_found.view_slice;
         }
-        AdjustView(image, desc.view_info);
-        return found.image_id;
+        AdjustView(bine_image, bine_desc.view_info);
+        return bine_found.image_id;
     }
 
-    ImageIds overlapping;
-    ForEachImageInRegion(info.guest_address, info.guest_size,
-                         [&](ImageId id, Image&) { overlapping.push_back(id); });
+    ImageIds bine_overlapping;
+    ForEachImageInRegion(bine_info.guest_address, bine_info.guest_size,
+                         [&](ImageId bine_id, Image&) { bine_overlapping.push_back(bine_id); });
     // A texture without its largest levels (texture_quality) serves only the sampled binding of
     // that very texture: bound otherwise, or met by another image over it, it goes (made again
     // whole) and its address keeps its textures whole from then on.
-    for (auto it = overlapping.begin(); it != overlapping.end();) {
-        const Image& cached = slot_images[*it];
-        if (cached.info.skip_levels == 0) {
-            ++it;
+    for (auto bine_it = bine_overlapping.begin(); bine_it != bine_overlapping.end();) {
+        const Image& bine_cached = slot_images[*bine_it];
+        if (bine_cached.info.skip_levels == 0) {
+            ++bine_it;
             continue;
         }
-        const ImageInfo& whole = cached.guest_info;
-        const bool same = desc.type == BindingType::Texture &&
-                          whole.guest_address == info.guest_address &&
-                          whole.guest_size == info.guest_size && whole.size == info.size &&
-                          whole.type == info.type && whole.resources == info.resources &&
-                          IsVulkanFormatCompatible(whole.pixel_format, info.pixel_format);
-        if (same) {
-            ++it;
+        const ImageInfo& bine_whole = bine_cached.guest_info;
+        const bool bine_same = bine_desc.type == BindingType::Texture &&
+                          bine_whole.guest_address == bine_info.guest_address &&
+                          bine_whole.guest_size == bine_info.guest_size && bine_whole.size == bine_info.size &&
+                          bine_whole.type == bine_info.type && bine_whole.resources == bine_info.resources &&
+                          IsVulkanFormatCompatible(bine_whole.pixel_format, bine_info.pixel_format);
+        if (bine_same) {
+            ++bine_it;
             continue;
         }
-        whole_textures.insert(whole.guest_address);
-        const ImageId id = *it;
-        it = overlapping.erase(it);
-        FreeImage(id);
+        whole_textures.insert(bine_whole.guest_address);
+        const ImageId bine_id = *bine_it;
+        bine_it = bine_overlapping.erase(bine_it);
+        FreeImage(bine_id);
     }
 
     // An exact match: same place, size and extent, a compatible format and the type (but for
     // 1x1x1 images); the last one wins.
-    ImageId image_id{};
-    for (const ImageId id : overlapping) {
-        const ImageInfo& cached = slot_images[id].guest_info;
-        if (cached.guest_address == info.guest_address && cached.guest_size == info.guest_size &&
-            cached.size == info.size &&
-            IsVulkanFormatCompatible(cached.pixel_format, info.pixel_format) &&
-            (cached.type == info.type || info.size == Extent3D{1, 1, 1}) &&
-            (!exact_fmt || cached.pixel_format == info.pixel_format)) {
-            image_id = id;
+    ImageId bine_imageId{};
+    for (const ImageId bine_id : bine_overlapping) {
+        const ImageInfo& bine_cached = slot_images[bine_id].guest_info;
+        if (bine_cached.guest_address == bine_info.guest_address && bine_cached.guest_size == bine_info.guest_size &&
+            bine_cached.size == bine_info.size &&
+            IsVulkanFormatCompatible(bine_cached.pixel_format, bine_info.pixel_format) &&
+            (bine_cached.type == bine_info.type || bine_info.size == Extent3D{1, 1, 1}) &&
+            (!bine_exactFmt || bine_cached.pixel_format == bine_info.pixel_format)) {
+            bine_imageId = bine_id;
         }
     }
 
     // Else resolve the overlaps one by one, carrying the merged result.
-    int view_mip = -1;
-    int view_slice = -1;
-    if (!image_id) {
-        for (const ImageId id : overlapping) {
-            view_mip = -1;
-            view_slice = -1;
-            const ImageInfo& merged = image_id ? slot_images[image_id].info : info;
-            const auto [resolved, mip, slice] = ResolveOverlap(merged, desc.type, id, image_id);
+    int bine_viewMip = -1;
+    int bine_viewSlice = -1;
+    if (!bine_imageId) {
+        for (const ImageId bine_id : bine_overlapping) {
+            bine_viewMip = -1;
+            bine_viewSlice = -1;
+            const ImageInfo& bine_merged = bine_imageId ? slot_images[bine_imageId].info : bine_info;
+            const auto [resolved, mip, slice] = ResolveOverlap(bine_merged, bine_desc.type, bine_id, bine_imageId);
             if (resolved) {
-                image_id = resolved;
-                view_mip = mip;
-                view_slice = slice;
+                bine_imageId = resolved;
+                bine_viewMip = mip;
+                bine_viewSlice = slice;
             }
         }
     }
-    if (image_id) {
-        const Image& resolved = slot_images[image_id];
-        if (exact_fmt && info.pixel_format != resolved.guest_info.pixel_format) {
-            image_id = {}; // the very format is needed
-        } else if (resolved.guest_info.resources < info.resources) {
-            FreeImage(image_id); // picked up wrongly
-            image_id = {};
+    if (bine_imageId) {
+        const Image& bine_resolved = slot_images[bine_imageId];
+        if (bine_exactFmt && bine_info.pixel_format != bine_resolved.guest_info.pixel_format) {
+            bine_imageId = {}; // the very format is needed
+        } else if (bine_resolved.guest_info.resources < bine_info.resources) {
+            FreeImage(bine_imageId); // picked up wrongly
+            bine_imageId = {};
             LOG_WARNING(Render_Vulkan, "Image overlap resolve failed");
         }
     }
-    if (!image_id) {
-        if (const u32 skip = SkipLevelsFor(desc)) {
-            image_id = InsertImage(info.Reduced(skip));
-            slot_images[image_id].guest_info = info;
+    if (!bine_imageId) {
+        if (const u32 bine_skip = SkipLevelsFor(bine_desc)) {
+            bine_imageId = InsertImage(bine_info.Reduced(bine_skip));
+            slot_images[bine_imageId].guest_info = bine_info;
         } else {
-            image_id = InsertImage(info);
+            bine_imageId = InsertImage(bine_info);
         }
     }
 
-    Image& image = slot_images[image_id];
-    image.tick_accessed_last = CurrentTick();
-    TouchImage(image);
+    Image& bine_image = slot_images[bine_imageId];
+    bine_image.tick_accessed_last = CurrentTick();
+    TouchImage(bine_image);
     // A subresource of a larger image: where the view starts.
-    if (view_mip > 0) {
-        desc.view_info.range.base.level = view_mip;
+    if (bine_viewMip > 0) {
+        bine_desc.view_info.range.base.level = bine_viewMip;
     }
-    if (view_slice > 0) {
-        desc.view_info.range.base.layer = view_slice;
+    if (bine_viewSlice > 0) {
+        bine_desc.view_info.range.base.layer = bine_viewSlice;
     }
-    AdjustView(image, desc.view_info);
-    found = FoundImage{
-        .address = info.guest_address,
-        .size = info.guest_size,
-        .extent = info.size,
-        .format = info.pixel_format,
-        .type = info.type,
-        .exact_fmt = exact_fmt,
-        .binding = desc.type,
-        .levels = info.resources.levels,
-        .layers = info.resources.layers,
-        .generation = RangeGeneration(info.guest_address, info.guest_size),
-        .image_id = image_id,
-        .view_mip = view_mip,
-        .view_slice = view_slice,
+    AdjustView(bine_image, bine_desc.view_info);
+    bine_found = FoundImage{
+        .address = bine_info.guest_address,
+        .size = bine_info.guest_size,
+        .extent = bine_info.size,
+        .format = bine_info.pixel_format,
+        .type = bine_info.type,
+        .exact_fmt = bine_exactFmt,
+        .binding = bine_desc.type,
+        .levels = bine_info.resources.levels,
+        .layers = bine_info.resources.layers,
+        .generation = RangeGeneration(bine_info.guest_address, bine_info.guest_size),
+        .image_id = bine_imageId,
+        .view_mip = bine_viewMip,
+        .view_slice = bine_viewSlice,
     };
-    return image_id;
+    return bine_imageId;
 }
 
-ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
-                                          ImageId cache_id) {
-    Image& cached = slot_images[cache_id];
-    if (!cached.info.props.is_depth && !requested.props.is_depth) {
+ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& bine_requested, BindingType bine_binding,
+                                          ImageId bine_cacheId) {
+    Image& bine_cached = slot_images[bine_cacheId];
+    if (!bine_cached.info.props.is_depth && !bine_requested.props.is_depth) {
         return {};
     }
     // Recreated with the other aspect or more subresources; else the view handles it.
-    bool recreate = cached.info.resources < requested.resources;
-    switch (binding) {
+    bool bine_recreate = bine_cached.info.resources < bine_requested.resources;
+    switch (bine_binding) {
     case BindingType::Texture:
         // A depth texture where the cache holds a color image of the same bits.
-        recreate |= requested.props.is_depth && !cached.info.props.is_depth;
+        bine_recreate |= bine_requested.props.is_depth && !bine_cached.info.props.is_depth;
         break;
     case BindingType::Storage:
-        recreate |= cached.info.props.is_depth;
+        bine_recreate |= bine_cached.info.props.is_depth;
         break;
     case BindingType::RenderTarget:
-        ASSERT(!requested.props.is_depth);
-        recreate |= cached.info.props.is_depth;
+        ASSERT(!bine_requested.props.is_depth);
+        bine_recreate |= bine_cached.info.props.is_depth;
         break;
     case BindingType::DepthTarget:
         // A color image becomes a depth image; a depth image needs the same aspects and bits.
-        recreate |= !cached.info.props.is_depth;
-        recreate |= cached.info.props.is_depth &&
-                    (requested.props.has_stencil != cached.info.props.has_stencil ||
-                     requested.num_bits != cached.info.num_bits);
+        bine_recreate |= !bine_cached.info.props.is_depth;
+        bine_recreate |= bine_cached.info.props.is_depth &&
+                    (bine_requested.props.has_stencil != bine_cached.info.props.has_stencil ||
+                     bine_requested.num_bits != bine_cached.info.num_bits);
         break;
     default:
         break;
     }
-    if (!recreate) {
-        return cache_id;
+    if (!bine_recreate) {
+        return bine_cacheId;
     }
 
-    ImageInfo info = requested;
-    info.resources = std::max(requested.resources, cached.info.resources);
-    info.UpdateSize();
-    const ImageId new_id = InsertImage(info);
-    Image& image = slot_images[new_id];
-    if (cached.HasReplacement()) {
+    ImageInfo bine_info = bine_requested;
+    bine_info.resources = std::max(bine_requested.resources, bine_cached.info.resources);
+    bine_info.UpdateSize();
+    const ImageId bine_newId = InsertImage(bine_info);
+    Image& bine_image = slot_images[bine_newId];
+    if (bine_cached.HasReplacement()) {
         // The copy is guest-to-guest: use the guest image, and do not put a replacement back.
-        cached.suppress_replacement = true;
-        DropTextureReplacement(cached, "recreated as another image");
-        RefreshImage(cached);
-        cached.suppress_replacement = false;
+        bine_cached.suppress_replacement = true;
+        DropTextureReplacement(bine_cached, "recreated as another image");
+        RefreshImage(bine_cached);
+        bine_cached.suppress_replacement = false;
     }
-    image.usage = cached.usage;
-    image.flags &= ~ImageFlagBits::Dirty;
+    bine_image.usage = bine_cached.usage;
+    bine_image.flags &= ~ImageFlagBits::Dirty;
     // A depth buffer made from another image is not cleared on first use.
-    image.info.meta_info.htile_clear_mask = 0;
-    runtime.CopyColorAndDepth(&cached, &image);
-    FreeImage(cache_id);
-    return new_id;
+    bine_image.info.meta_info.htile_clear_mask = 0;
+    runtime.CopyColorAndDepth(&bine_cached, &bine_image);
+    FreeImage(bine_cacheId);
+    return bine_newId;
 }
 
-std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& info,
-                                                           BindingType binding, ImageId cache_id,
-                                                           ImageId merged_id) {
-    Image& cached = slot_images[cache_id];
-    const ImageInfo& old = cached.info;
-    const bool stale = CurrentTick() - cached.tick_accessed_last > TicksBeforeRemoval;
+std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine_info,
+                                                           BindingType bine_binding, ImageId bine_cacheId,
+                                                           ImageId bine_mergedId) {
+    Image& bine_cached = slot_images[bine_cacheId];
+    const ImageInfo& bine_old = bine_cached.info;
+    const bool bine_stale = CurrentTick() - bine_cached.tick_accessed_last > TicksBeforeRemoval;
 
-    if (info.guest_address == old.guest_address) {
+    if (bine_info.guest_address == bine_old.guest_address) {
         // Different block layouts at one address: most likely memory reused from a pool.
-        if (info.BlockDim() != old.BlockDim() ||
-            info.num_bits * info.num_samples != old.num_bits * old.num_samples) {
-            if (stale) {
-                FreeImage(cache_id);
+        if (bine_info.BlockDim() != bine_old.BlockDim() ||
+            bine_info.num_bits * bine_info.num_samples != bine_old.num_bits * bine_old.num_samples) {
+            if (bine_stale) {
+                FreeImage(bine_cacheId);
             }
-            return {merged_id, -1, -1};
+            return {bine_mergedId, -1, -1};
         }
-        if (const ImageId depth_id = ResolveDepthOverlap(info, binding, cache_id)) {
-            return {depth_id, -1, -1};
+        if (const ImageId bine_depthId = ResolveDepthOverlap(bine_info, bine_binding, bine_cacheId)) {
+            return {bine_depthId, -1, -1};
         }
         // A compressed view of an uncompressed image of the same block size, or either of them
         // 3D at the same size: a new image with the old contents.
-        if ((info.props.is_block && !old.props.is_block) ||
-            (info.guest_size == old.guest_size &&
-             (info.type == Gcn::ImageType::Color3D || old.type == Gcn::ImageType::Color3D))) {
-            return {ExpandImage(info, cache_id), -1, -1};
+        if ((bine_info.props.is_block && !bine_old.props.is_block) ||
+            (bine_info.guest_size == bine_old.guest_size &&
+             (bine_info.type == Gcn::ImageType::Color3D || bine_old.type == Gcn::ImageType::Color3D))) {
+            return {ExpandImage(bine_info, bine_cacheId), -1, -1};
         }
-        const bool only_pow2_padding =
-            info.props.is_pow2 != old.props.is_pow2 && info.tile_mode == old.tile_mode &&
-            info.size == old.size && info.pitch == old.pitch && info.resources.levels == 1 &&
-            old.resources.levels == 1 && info.resources.layers == 1 && old.resources.layers == 1;
+        const bool bine_onlyPow2Padding =
+            bine_info.props.is_pow2 != bine_old.props.is_pow2 && bine_info.tile_mode == bine_old.tile_mode &&
+            bine_info.size == bine_old.size && bine_info.pitch == bine_old.pitch && bine_info.resources.levels == 1 &&
+            bine_old.resources.levels == 1 && bine_info.resources.layers == 1 && bine_old.resources.layers == 1;
         // Another format, or not larger: a view of the image.
-        if (info.pixel_format != old.pixel_format || info.guest_size <= old.guest_size ||
-            only_pow2_padding) {
-            const ImageId result = merged_id ? merged_id : cache_id;
-            const bool fits =
-                IsVulkanFormatCompatible(slot_images[result].info.pixel_format, info.pixel_format);
-            return {fits ? result : ImageId{}, -1, -1};
+        if (bine_info.pixel_format != bine_old.pixel_format || bine_info.guest_size <= bine_old.guest_size ||
+            bine_onlyPow2Padding) {
+            const ImageId bine_result = bine_mergedId ? bine_mergedId : bine_cacheId;
+            const bool bine_fits =
+                IsVulkanFormatCompatible(slot_images[bine_result].info.pixel_format, bine_info.pixel_format);
+            return {bine_fits ? bine_result : ImageId{}, -1, -1};
         }
         // More levels or layers: expanded.
-        if (info.type == old.type && info.resources > old.resources) {
-            return {ExpandImage(info, cache_id), -1, -1};
+        if (bine_info.type == bine_old.type && bine_info.resources > bine_old.resources) {
+            return {ExpandImage(bine_info, bine_cacheId), -1, -1};
         }
         // Larger only by its tiling: the address reused for another image.
-        if (info.tile_mode != old.tile_mode) {
-            if (stale) {
-                FreeImage(cache_id);
+        if (bine_info.tile_mode != bine_old.tile_mode) {
+            if (bine_stale) {
+                FreeImage(bine_cacheId);
             }
-            return {merged_id, -1, -1};
+            return {bine_mergedId, -1, -1};
         }
         LOG_ERROR(Render_Vulkan,
                   "Unresolvable image overlap at {:#x}: cached {}x{}x{} {} type {} pitch {} "
                   "L{} x{} S{} tile {} bits {} block {} size {:#x} pow2 {} alt {} (unused {} "
                   "ticks); requested {}x{}x{} {} type {} pitch {} L{} x{} S{} tile {} bits {} "
                   "block {} size {:#x} pow2 {} alt {}; binding {}, merged {}",
-                  info.guest_address, old.size.width, old.size.height, old.size.depth,
-                  vk::to_string(old.pixel_format), u64(old.type), old.pitch, old.resources.levels,
-                  old.resources.layers, old.num_samples, u32(old.tile_mode), old.num_bits,
-                  bool(old.props.is_block), old.guest_size, bool(old.props.is_pow2),
-                  old.alt_tile, CurrentTick() - cached.tick_accessed_last, info.size.width,
-                  info.size.height, info.size.depth, vk::to_string(info.pixel_format),
-                  u64(info.type), info.pitch, info.resources.levels, info.resources.layers,
-                  info.num_samples, u32(info.tile_mode), info.num_bits, bool(info.props.is_block),
-                  info.guest_size, bool(info.props.is_pow2), info.alt_tile, u32(binding),
-                  merged_id.index);
+                  bine_info.guest_address, bine_old.size.width, bine_old.size.height, bine_old.size.depth,
+                  vk::to_string(bine_old.pixel_format), u64(bine_old.type), bine_old.pitch, bine_old.resources.levels,
+                  bine_old.resources.layers, bine_old.num_samples, u32(bine_old.tile_mode), bine_old.num_bits,
+                  bool(bine_old.props.is_block), bine_old.guest_size, bool(bine_old.props.is_pow2),
+                  bine_old.alt_tile, CurrentTick() - bine_cached.tick_accessed_last, bine_info.size.width,
+                  bine_info.size.height, bine_info.size.depth, vk::to_string(bine_info.pixel_format),
+                  u64(bine_info.type), bine_info.pitch, bine_info.resources.levels, bine_info.resources.layers,
+                  bine_info.num_samples, u32(bine_info.tile_mode), bine_info.num_bits, bool(bine_info.props.is_block),
+                  bine_info.guest_size, bool(bine_info.props.is_pow2), bine_info.alt_tile, u32(bine_binding),
+                  bine_mergedId.index);
         UNREACHABLE_MSG("unresolvable image overlap at the same address");
     }
 
-    if (info.guest_address > old.guest_address) {
+    if (bine_info.guest_address > bine_old.guest_address) {
         // The requested image may be a subresource of the cached one.
-        if (const s32 mip = info.MipOf(old); mip >= 0) {
-            if (const s32 slice = info.SliceOf(old, mip); slice >= 0) {
-                return {cache_id, mip, slice};
+        if (const s32 bine_mip = bine_info.MipOf(bine_old); bine_mip >= 0) {
+            if (const s32 bine_slice = bine_info.SliceOf(bine_old, bine_mip); bine_slice >= 0) {
+                return {bine_cacheId, bine_mip, bine_slice};
             }
         }
         // A chance overlap.
-        if (stale) {
-            FreeImage(cache_id);
+        if (bine_stale) {
+            FreeImage(bine_cacheId);
         }
         return {{}, -1, -1};
     }
 
     // The cached image may be a subresource of the requested one.
-    if (const s32 mip = old.MipOf(info); mip >= 0) {
-        if (const s32 slice = old.SliceOf(info, mip); slice >= 0) {
-            if (cached.binding.is_target) {
+    if (const s32 bine_mip = bine_old.MipOf(bine_info); bine_mip >= 0) {
+        if (const s32 bine_slice = bine_old.SliceOf(bine_info, bine_mip); bine_slice >= 0) {
+            if (bine_cached.binding.is_target) {
                 // A part of it bound as a render target: rebound to the larger image.
-                cached.binding.needs_rebind = 1;
-                if (merged_id) {
-                    GetImage(merged_id).binding.is_target = 1;
+                bine_cached.binding.needs_rebind = 1;
+                if (bine_mergedId) {
+                    GetImage(bine_mergedId).binding.is_target = 1;
                 }
-                FreeImage(cache_id);
-                return {merged_id, -1, -1};
+                FreeImage(bine_cacheId);
+                return {bine_mergedId, -1, -1};
             }
             // Copied into the larger image once there is one. Both sides are guest-to-guest
             // copies: a mod's host image must not stand in for either of them.
-            if (merged_id) {
-                Image& merged = slot_images[merged_id];
-                for (Image* image : {&cached, &merged}) {
-                    if (image->HasReplacement()) {
-                        image->suppress_replacement = true;
-                        DropTextureReplacement(*image, "merged with another guest image");
-                        RefreshImage(*image);
-                        image->suppress_replacement = false;
+            if (bine_mergedId) {
+                Image& bine_merged = slot_images[bine_mergedId];
+                for (Image* bine_image : {&bine_cached, &bine_merged}) {
+                    if (bine_image->HasReplacement()) {
+                        bine_image->suppress_replacement = true;
+                        DropTextureReplacement(*bine_image, "merged with another guest image");
+                        RefreshImage(*bine_image);
+                        bine_image->suppress_replacement = false;
                     }
                 }
-                runtime.CopyMip(&cached, &merged, mip, slice);
-                FreeImage(cache_id);
+                runtime.CopyMip(&bine_cached, &bine_merged, bine_mip, bine_slice);
+                FreeImage(bine_cacheId);
             }
         }
     }
-    return {merged_id, -1, -1};
+    return {bine_mergedId, -1, -1};
 }
 
-ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
-    const ImageId new_id = InsertImage(info);
-    Image& source = slot_images[image_id];
-    Image& image = slot_images[new_id];
-    if (source.HasReplacement()) {
+ImageId TextureCache::ExpandImage(const ImageInfo& bine_info, ImageId bine_imageId) {
+    const ImageId bine_newId = InsertImage(bine_info);
+    Image& bine_source = slot_images[bine_imageId];
+    Image& bine_image = slot_images[bine_newId];
+    if (bine_source.HasReplacement()) {
         // The copy is guest-to-guest and of the guest's size: drop the host image first, and keep
         // the new one from installing its own until the copy is done.
-        source.suppress_replacement = true;
-        DropTextureReplacement(source, "expanded to a larger guest image");
-        RefreshImage(source);
-        source.suppress_replacement = false;
+        bine_source.suppress_replacement = true;
+        DropTextureReplacement(bine_source, "expanded to a larger guest image");
+        RefreshImage(bine_source);
+        bine_source.suppress_replacement = false;
     }
-    image.suppress_replacement = true;
-    RefreshImage(image);
-    runtime.CopyImage(&source, &image);
-    image.suppress_replacement = false;
-    if (source.binding.is_bound || source.binding.is_target) {
-        source.binding.needs_rebind = 1;
+    bine_image.suppress_replacement = true;
+    RefreshImage(bine_image);
+    runtime.CopyImage(&bine_source, &bine_image);
+    bine_image.suppress_replacement = false;
+    if (bine_source.binding.is_bound || bine_source.binding.is_target) {
+        bine_source.binding.needs_rebind = 1;
     }
-    FreeImage(image_id);
-    TrackImage(new_id);
-    return new_id;
+    FreeImage(bine_imageId);
+    TrackImage(bine_newId);
+    return bine_newId;
 }
 
-ImageId TextureCache::FindImageLayer(VAddr address, size_t size, u32& layer) {
-    ImageId found{};
-    ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
-        const auto& info = image.info;
-        const u32 layers = info.resources.layers;
-        if (found || info.skip_levels != 0 || info.resources.levels != 1 || layers < 2 ||
-            info.guest_size % layers != 0 || address < info.guest_address) {
+ImageId TextureCache::FindImageLayer(VAddr bine_address, size_t bine_size, u32& bine_layer) {
+    ImageId bine_found{};
+    ForEachImageInRegion(bine_address, bine_size, [&](ImageId bine_id, Image& bine_image) {
+        const auto& bine_info = bine_image.info;
+        const u32 bine_layers = bine_info.resources.layers;
+        if (bine_found || bine_info.skip_levels != 0 || bine_info.resources.levels != 1 || bine_layers < 2 ||
+            bine_info.guest_size % bine_layers != 0 || bine_address < bine_info.guest_address) {
             return;
         }
-        const u64 layer_size = info.guest_size / layers;
-        const u64 offset = address - info.guest_address;
-        if (size == layer_size && offset % layer_size == 0 && offset / layer_size < layers) {
-            layer = u32(offset / layer_size);
-            found = id;
+        const u64 bine_layerSize = bine_info.guest_size / bine_layers;
+        const u64 bine_offset = bine_address - bine_info.guest_address;
+        if (bine_size == bine_layerSize && bine_offset % bine_layerSize == 0 && bine_offset / bine_layerSize < bine_layers) {
+            bine_layer = u32(bine_offset / bine_layerSize);
+            bine_found = bine_id;
         }
     });
-    return found;
+    return bine_found;
 }
 
-ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
-    ImageIds candidates;
-    ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
-        if (image.info.skip_levels != 0) {
+ImageId TextureCache::FindImageFromRange(VAddr bine_address, size_t bine_size, bool bine_ensureValid) {
+    ImageIds bine_candidates;
+    ForEachImageInRegion(bine_address, bine_size, [&](ImageId bine_id, Image& bine_image) {
+        if (bine_image.info.skip_levels != 0) {
             return; // a texture without its largest levels (the game's memory holds them all)
         }
-        if (image.info.guest_address == address && (!ensure_valid || image.SafeToDownload())) {
-            candidates.push_back(id);
+        if (bine_image.info.guest_address == bine_address && (!bine_ensureValid || bine_image.SafeToDownload())) {
+            bine_candidates.push_back(bine_id);
         }
     });
     // One candidate is taken as is (its size may differ from the buffer's a little).
-    if (candidates.size() == 1) {
-        return candidates.back();
+    if (bine_candidates.size() == 1) {
+        return bine_candidates.back();
     }
-    for (const ImageId id : candidates) {
-        if (slot_images[id].info.guest_size == size) {
-            return id;
+    for (const ImageId bine_id : bine_candidates) {
+        if (slot_images[bine_id].info.guest_size == bine_size) {
+            return bine_id;
         }
     }
-    if (!candidates.empty()) {
-        LOG_WARNING(Render_Vulkan, "No image of exactly {:#x}+{:#x}", address, size);
+    if (!bine_candidates.empty()) {
+        LOG_WARNING(Render_Vulkan, "No image of exactly {:#x}+{:#x}", bine_address, bine_size);
     }
     return {};
 }
 
-void TextureCache::QueueDownload(ImageId image_id) {
-    std::scoped_lock lk{download_mutex};
-    download_images.emplace(image_id);
+void TextureCache::QueueDownload(ImageId bine_imageId) {
+    std::scoped_lock bine_lk{download_mutex};
+    download_images.emplace(bine_imageId);
     downloads_queued.store(true, std::memory_order_release);
 }
 
-ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, ViewMemo* memo,
-                                     bool refresh) {
-    Image& image = slot_images[image_id];
-    WatchImage(image, refresh ? "texture (refresh)" : "texture (no refresh)");
-    if (desc.type == BindingType::Storage) {
+ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine_desc, ViewMemo* bine_memo,
+                                     bool bine_refresh) {
+    Image& bine_image = slot_images[bine_imageId];
+    WatchImage(bine_image, bine_refresh ? "texture (refresh)" : "texture (no refresh)");
+    if (bine_desc.type == BindingType::Storage) {
         // Before the upload: a replacement must not be installed for an image the shader writes.
-        image.usage.storage = 1;
-        if (image.HasReplacement()) {
-            DropTextureReplacement(image, "bound as a storage image");
-            UpdateImage(image_id); // the guest copy again, before the view is made
+        bine_image.usage.storage = 1;
+        if (bine_image.HasReplacement()) {
+            DropTextureReplacement(bine_image, "bound as a storage image");
+            UpdateImage(bine_imageId); // the guest copy again, before the view is made
         }
-        image.flags |= ImageFlagBits::GpuModified;
-        image.gpu_write_tick = CurrentTick();
-        if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
-            image.info.guest_address != 0) {
-            QueueDownload(image_id);
+        bine_image.flags |= ImageFlagBits::GpuModified;
+        bine_image.gpu_write_tick = CurrentTick();
+        if (readback_linear_images && (!bine_image.info.props.is_tiled || bine_image.info.size.width <= 8) &&
+            bine_image.info.guest_address != 0) {
+            QueueDownload(bine_imageId);
         }
     }
     // A sampled view of the whole chain may take a partial upload (its small levels first).
-    const bool whole_chain = desc.type == BindingType::Texture && !desc.view_info.is_storage &&
-                             desc.view_info.range.base.level == 0 &&
-                             desc.view_info.range.extent.levels >= image.info.resources.levels;
-    if (static const bool trace = bb_env("BB_PARTIAL_TRACE") != nullptr;
-        trace && refresh && True(image.flags & ImageFlagBits::Dirty) &&
-        image.info.resources.levels >= 2 && image.info.guest_size >= (512u << 10)) {
-        static std::atomic<u32> n{0};
-        if (n.fetch_add(1) < 40) {
+    const bool bine_wholeChain = bine_desc.type == BindingType::Texture && !bine_desc.view_info.is_storage &&
+                             bine_desc.view_info.range.base.level == 0 &&
+                             bine_desc.view_info.range.extent.levels >= bine_image.info.resources.levels;
+    if (static const bool bine_trace = bb_env("BB_PARTIAL_TRACE") != nullptr;
+        bine_trace && bine_refresh && True(bine_image.flags & ImageFlagBits::Dirty) &&
+        bine_image.info.resources.levels >= 2 && bine_image.info.guest_size >= (512u << 10)) {
+        static std::atomic<u32> bine_n{0};
+        if (bine_n.fetch_add(1) < 40) {
             std::printf("Partial trace: %ux%u levels %u size %u type %u storage %d view base %u "
                         "levels %u usage rt %u st %u\n",
-                        image.info.size.width, image.info.size.height,
-                        image.info.resources.levels, image.info.guest_size, u32(desc.type),
-                        int(desc.view_info.is_storage), desc.view_info.range.base.level,
-                        desc.view_info.range.extent.levels, u32(image.usage.render_target),
-                        u32(image.usage.storage));
+                        bine_image.info.size.width, bine_image.info.size.height,
+                        bine_image.info.resources.levels, bine_image.info.guest_size, u32(bine_desc.type),
+                        int(bine_desc.view_info.is_storage), bine_desc.view_info.range.base.level,
+                        bine_desc.view_info.range.extent.levels, u32(bine_image.usage.render_target),
+                        u32(bine_image.usage.storage));
         }
     }
-    if (refresh) {
-        UpdateImage(image_id, whole_chain);
+    if (bine_refresh) {
+        UpdateImage(bine_imageId, bine_wholeChain);
     }
     // A mod file edited while the game runs: reload it on the next bind (the generation moves in
     // the 0.5 s poll), then the following draws sample the new data.
-    if (image.HasReplacement() &&
-        image.replacement->generation != TextureReplace::Generation()) {
-        std::scoped_lock lock{mutex};
-        if (image.HasReplacement() &&
-            image.replacement->generation != TextureReplace::Generation()) {
-            ReloadTextureReplacement(image);
+    if (bine_image.HasReplacement() &&
+        bine_image.replacement->generation != TextureReplace::Generation()) {
+        std::scoped_lock bine_lock{mutex};
+        if (bine_image.HasReplacement() &&
+            bine_image.replacement->generation != TextureReplace::Generation()) {
+            ReloadTextureReplacement(bine_image);
         }
     }
     // A replaced image's views live in its replacement: the guest view memo (keyed by `backing`)
     // must not hand out a view of the guest image, whose ids may not even exist.
-    if (image.HasReplacement()) {
-        return image.FindView(desc.view_info);
+    if (bine_image.HasReplacement()) {
+        return bine_image.FindView(bine_desc.view_info);
     }
     // Levels not uploaded yet are not sampled: the view starts at the first one there (its min
     // LOD), and no memo keeps it past the rest's upload.
-    if (image.resident_level != 0 && whole_chain) {
-        ImageViewInfo partial = desc.view_info;
-        partial.min_lod = std::max<u32>(partial.min_lod, u32(image.resident_level) * 256);
-        return image.FindView(partial);
+    if (bine_image.resident_level != 0 && bine_wholeChain) {
+        ImageViewInfo bine_partial = bine_desc.view_info;
+        bine_partial.min_lod = std::max<u32>(bine_partial.min_lod, u32(bine_image.resident_level) * 256);
+        return bine_image.FindView(bine_partial);
     }
-    if (!memo || BbToggle::Disabled(BbToggle::TextureViewMemo) || image.resident_level != 0) {
-        return image.FindView(desc.view_info);
+    if (!bine_memo || BbToggle::Disabled(BbToggle::TextureViewMemo) || bine_image.resident_level != 0) {
+        return bine_image.FindView(bine_desc.view_info);
     }
-    if (memo->image_id == image_id && memo->backing == image.backing && memo->view_id) {
-        return slot_image_views[memo->view_id];
+    if (bine_memo->image_id == bine_imageId && bine_memo->backing == bine_image.backing && bine_memo->view_id) {
+        return slot_image_views[bine_memo->view_id];
     }
-    ImageView& view = image.FindView(desc.view_info);
-    const auto& ids = image.backing->image_view_ids;
-    const u32 last = image.backing->last_view;
-    memo->image_id = image_id;
-    memo->backing = image.backing;
-    memo->view_id =
-        last < ids.size() && &slot_image_views[ids[last]] == &view ? ids[last] : ids.back();
-    return view;
+    ImageView& bine_view = bine_image.FindView(bine_desc.view_info);
+    const auto& bine_ids = bine_image.backing->image_view_ids;
+    const u32 bine_last = bine_image.backing->last_view;
+    bine_memo->image_id = bine_imageId;
+    bine_memo->backing = bine_image.backing;
+    bine_memo->view_id =
+        bine_last < bine_ids.size() && &slot_image_views[bine_ids[bine_last]] == &bine_view ? bine_ids[bine_last] : bine_ids.back();
+    return bine_view;
 }
 
-ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
-    Image& image = slot_images[image_id];
-    BbGnmCensus::NoteGpuTarget(image.info.guest_address, image.info.guest_size);
-    WatchImage(image, "render target");
-    if (image.HasReplacement()) {
-        DropTextureReplacement(image, "bound as a render target");
+ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc& bine_desc) {
+    Image& bine_image = slot_images[bine_imageId];
+    BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
+    WatchImage(bine_image, "render target");
+    if (bine_image.HasReplacement()) {
+        DropTextureReplacement(bine_image, "bound as a render target");
     }
-    image.flags |= ImageFlagBits::GpuModified;
-    image.gpu_write_tick = CurrentTick();
-    if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
-        QueueDownload(image_id);
+    bine_image.flags |= ImageFlagBits::GpuModified;
+    bine_image.gpu_write_tick = CurrentTick();
+    if (readback_linear_images && (!bine_image.info.props.is_tiled || bine_image.info.size.width <= 8)) {
+        QueueDownload(bine_imageId);
     }
-    image.usage.render_target = 1;
-    UpdateImage(image_id);
+    bine_image.usage.render_target = 1;
+    UpdateImage(bine_imageId);
     // Its metadata surfaces.
-    if (const VAddr cmask = desc.info.meta_info.cmask_addr) {
-        surface_metas.emplace(cmask, MetaInfo{.type = MetaType::CMask});
-        image.info.meta_info.cmask_addr = cmask;
+    if (const VAddr bine_cmask = bine_desc.info.meta_info.cmask_addr) {
+        surface_metas.emplace(bine_cmask, MetaInfo{.type = MetaType::CMask});
+        bine_image.info.meta_info.cmask_addr = bine_cmask;
     }
-    if (const VAddr fmask = desc.info.meta_info.fmask_addr) {
-        surface_metas.emplace(fmask, MetaInfo{.type = MetaType::FMask});
-        image.info.meta_info.fmask_addr = fmask;
+    if (const VAddr bine_fmask = bine_desc.info.meta_info.fmask_addr) {
+        surface_metas.emplace(bine_fmask, MetaInfo{.type = MetaType::FMask});
+        bine_image.info.meta_info.fmask_addr = bine_fmask;
     }
-    return image.FindView(desc.view_info, false);
+    return bine_image.FindView(bine_desc.view_info, false);
 }
 
-ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
-    Image& image = slot_images[image_id];
-    BbGnmCensus::NoteGpuTarget(image.info.guest_address, image.info.guest_size);
-    WatchImage(image, "depth target");
-    if (image.HasReplacement()) {
-        DropTextureReplacement(image, "bound as a depth target");
+ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& bine_desc) {
+    Image& bine_image = slot_images[bine_imageId];
+    BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
+    WatchImage(bine_image, "depth target");
+    if (bine_image.HasReplacement()) {
+        DropTextureReplacement(bine_image, "bound as a depth target");
     }
-    image.flags |= ImageFlagBits::GpuModified;
-    image.gpu_write_tick = CurrentTick();
-    image.usage.depth_target = 1;
-    UpdateImage(image_id);
-    if (const VAddr htile = desc.info.meta_info.htile_addr) {
-        surface_metas.emplace(htile, MetaInfo{.type = MetaType::HTile,
-                                              .clear_mask = image.info.meta_info.htile_clear_mask});
-        image.info.meta_info.htile_addr = htile;
+    bine_image.flags |= ImageFlagBits::GpuModified;
+    bine_image.gpu_write_tick = CurrentTick();
+    bine_image.usage.depth_target = 1;
+    UpdateImage(bine_imageId);
+    if (const VAddr bine_htile = bine_desc.info.meta_info.htile_addr) {
+        surface_metas.emplace(bine_htile, MetaInfo{.type = MetaType::HTile,
+                                              .clear_mask = bine_image.info.meta_info.htile_clear_mask});
+        bine_image.info.meta_info.htile_addr = bine_htile;
     }
     // The stencil surface: an image of its own (a placeholder of no format) linked to the depth.
-    if (desc.info.stencil_addr != 0) {
-        ImageId stencil_id{};
-        ForEachImageInRegion(desc.info.stencil_addr, desc.info.stencil_size,
-                             [&](ImageId id, Image& candidate) {
-                                 if (candidate.info.guest_address == desc.info.stencil_addr) {
-                                     stencil_id = id;
+    if (bine_desc.info.stencil_addr != 0) {
+        ImageId bine_stencilId{};
+        ForEachImageInRegion(bine_desc.info.stencil_addr, bine_desc.info.stencil_size,
+                             [&](ImageId bine_id, Image& bine_candidate) {
+                                 if (bine_candidate.info.guest_address == bine_desc.info.stencil_addr) {
+                                     bine_stencilId = bine_id;
                                  }
                              });
-        if (!stencil_id) {
-            ImageInfo info{};
-            info.guest_address = desc.info.stencil_addr;
-            info.guest_size = desc.info.stencil_size;
-            info.size = desc.info.size;
-            stencil_id = InsertImage(info);
+        if (!bine_stencilId) {
+            ImageInfo bine_info{};
+            bine_info.guest_address = bine_desc.info.stencil_addr;
+            bine_info.guest_size = bine_desc.info.stencil_size;
+            bine_info.size = bine_desc.info.size;
+            bine_stencilId = InsertImage(bine_info);
         }
-        Image& stencil = slot_images[stencil_id];
-        TouchImage(stencil);
-        stencil.AssociateDepth(image_id, image.image_uid);
+        Image& bine_stencil = slot_images[bine_stencilId];
+        TouchImage(bine_stencil);
+        bine_stencil.AssociateDepth(bine_imageId, bine_image.image_uid);
     }
-    return image.FindView(desc.view_info, false);
+    return bine_image.FindView(bine_desc.view_info, false);
 }
 
-ImageId TextureCache::GetAssociatedDepth(Image& image) {
-    if (!image.depth_id) {
+ImageId TextureCache::GetAssociatedDepth(Image& bine_image) {
+    if (!bine_image.depth_id) {
         return {};
     }
-    if (slot_images.is_allocated(image.depth_id)) {
-        const Image& depth = slot_images[image.depth_id];
-        if (depth.image_uid == image.depth_uid && True(depth.flags & ImageFlagBits::Registered)) {
-            return image.depth_id;
+    if (slot_images.is_allocated(bine_image.depth_id)) {
+        const Image& bine_depth = slot_images[bine_image.depth_id];
+        if (bine_depth.image_uid == bine_image.depth_uid && True(bine_depth.flags & ImageFlagBits::Registered)) {
+            return bine_image.depth_id;
         }
     }
-    image.DisassociateDepth(); // that depth image is gone
+    bine_image.DisassociateDepth(); // that depth image is gone
     return {};
 }
 
-vk::Sampler TextureCache::GetSampler(const Gcn::Sampler& sampler,
-                                     Gcn::BorderColorBuffer border_color_base, bool is_depth,
-                                     float extra_lod_bias) {
+vk::Sampler TextureCache::GetSampler(const Gcn::Sampler& bine_sampler,
+                                     Gcn::BorderColorBuffer bine_borderColorBase, bool bine_isDepth,
+                                     float bine_extraLodBias) {
     // Compare and plain uses of one S# need samplers of their own, so do other LOD biases.
-    const u64 key = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
-                                u64(std::bit_cast<u32>(extra_lod_bias)));
-    std::scoped_lock lock{samplers_mutex};
+    const u64 bine_key = HashCombine(HashCombine(XXH3_64bits(&bine_sampler, sizeof(bine_sampler)), bine_isDepth),
+                                u64(std::bit_cast<u32>(bine_extraLodBias)));
+    std::scoped_lock bine_lock{samplers_mutex};
     const auto [it, created] =
-        samplers.try_emplace(key, instance, sampler, border_color_base, is_depth, extra_lod_bias);
+        samplers.try_emplace(bine_key, instance, bine_sampler, bine_borderColorBase, bine_isDepth, bine_extraLodBias);
     if (created) {
-        it.value().lru_id = sampler_lru.Insert(key, gc_tick);
+        it.value().lru_id = sampler_lru.Insert(bine_key, gc_tick);
     } else {
         sampler_lru.Touch(it->second.lru_id, gc_tick);
     }

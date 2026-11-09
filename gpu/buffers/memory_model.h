@@ -11,7 +11,7 @@
 namespace VideoCore {
 
 /// The driver cannot give the game's memory to the GPU in place: the game stops with `why`.
-[[noreturn]] void GuestMemoryUnusable(const char* why);
+[[noreturn]] void GuestMemoryUnusable(const char* bine_why);
 /// BB_WRITE_VERIFY=1 (diagnostics): watched pages are protected as well, so writes nothing
 /// announced show up as write faults.
 bool WriteVerify();
@@ -24,6 +24,6 @@ bool ConstantsInPlace();
 /// at every draw (the GPU shares that memory; a copy there only cost the CPU and moved the
 /// binding every frame). Discrete GPUs keep the copy (a read in place crosses PCIe).
 /// BB_SMALL_READS_IN_PLACE=1/0 forces it on/off.
-bool SmallReadsInPlace(bool integrated_gpu);
+bool SmallReadsInPlace(bool bine_integratedGpu);
 
 } // namespace VideoCore

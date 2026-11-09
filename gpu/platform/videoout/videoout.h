@@ -5,54 +5,56 @@
 // display, handle 1).
 #pragma once
 
-#include <array>
-#include <condition_variable>
-#include <mutex>
-#include <vector>
-
 #include "common/types.h"
 
-namespace Core::Loader {
+#include <vector>
+#include <array>
+#include <mutex>
+#include <condition_variable>
+
+namespace Core {
+namespace Loader {
 class SymbolsResolver;
+}
 }
 
 namespace BbVideoOut {
 
-inline constexpr std::size_t MaxDisplayBuffers = 16;
 inline constexpr std::size_t MaxDisplayBufferGroups = 4;
+inline constexpr std::size_t MaxDisplayBuffers = 16;
 
 enum class PixelFormat : u32 {
     Unknown,
+    A16R16G16B16Float = 0xC1060000,
     A8R8G8B8Srgb = 0x80000000,
+    A2R10G10B10Srgb = 0x88000000,
     A8B8G8R8Srgb = 0x80002200,
     A2R10G10B10 = 0x88060000,
-    A2R10G10B10Srgb = 0x88000000,
     A2R10G10B10Bt2020Pq = 0x88740000,
-    A16R16G16B16Float = 0xC1060000,
 };
 
 enum class TilingMode : s32 {
-    Tile = 0,
     Linear = 1,
+    Tile = 0,
 };
 
 /// SceVideoOutBufferAttribute.
 struct BufferAttribute {
-    PixelFormat pixel_format;
-    TilingMode tiling_mode;
-    s32 aspect_ratio;
-    u32 width;
-    u32 height;
-    u32 pitch_in_pixel;
-    u32 option;
-    u32 reserved0;
-    u64 reserved1;
+    PixelFormat pixel_format = PixelFormat::Unknown;
+    TilingMode tiling_mode = TilingMode::Tile;
+    s32 aspect_ratio = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 pitch_in_pixel = 0;
+    u32 option = 0;
+    u32 reserved0 = 0;
+    u64 reserved1 = 0;
 };
 
 /// Display buffers registered together share an attribute.
 struct BufferAttributeGroup {
-    bool is_occupied;
-    BufferAttribute attrib;
+    bool is_occupied = false;
+    BufferAttribute attrib{};
 };
 
 struct DisplayBuffer {
@@ -63,16 +65,16 @@ struct DisplayBuffer {
 
 /// SceVideoOutFlipStatus.
 struct FlipStatus {
-    u64 count = 0;
-    u64 process_time = 0;
-    u64 tsc = 0;
-    s64 flip_arg = -1;
-    u64 submit_tsc = 0;
-    u64 reserved0 = 0;
-    s32 gc_queue_num = 0;     ///< flips waiting for the end of a GPU frame
-    s32 flip_pending_num = 0; ///< flips not shown yet
-    s32 current_buffer = -1;
-    u32 reserved1 = 0;
+    u64 count{};
+    u64 process_time{};
+    u64 tsc{};
+    s64 flip_arg{-1};
+    u64 submit_tsc{};
+    u64 reserved0{};
+    s32 gc_queue_num{};     ///< flips waiting for the end of a GPU frame
+    s32 flip_pending_num{}; ///< flips not shown yet
+    s32 current_buffer{-1};
+    u32 reserved1{};
 };
 
 /// SceVideoOutResolutionStatus.
@@ -133,25 +135,25 @@ struct Port {
     bool is_hdr = false;
 
     /// `address` is one of the buffer labels (the command processor sleeps on those).
-    bool IsVoLabel(const u64* address) const {
-        return address >= &buffer_labels[0] && address <= &buffer_labels[MaxDisplayBuffers - 1];
+    bool IsVoLabel(const u64* bine_address) const {
+        return bine_address >= &buffer_labels[0] && bine_address <= &buffer_labels[MaxDisplayBuffers - 1];
     }
-    void WaitVoLabel(auto&& ready) {
-        std::unique_lock lock{vblank_mutex};
-        label_cv.wait(lock, ready);
+    void WaitVoLabel(auto&& bine_ready) {
+        std::unique_lock bine_lock{vblank_mutex};
+        label_cv.wait(bine_lock, bine_ready);
     }
     void SignalVoLabel() {
-        std::scoped_lock lock{vblank_mutex};
+        std::scoped_lock bine_lock{vblank_mutex};
         label_cv.notify_one();
     }
 };
 
 /// The address of the 16 buffer labels (returns 16, the count, as the console does).
-s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 handle, uintptr_t* label_addr);
+s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 bine_handle, uintptr_t* bine_labelAddr);
 /// Queues a flip that happens at the end of the GPU frame (the flip interrupt); Gnm calls it
 /// for sceGnmSubmitAndFlipCommandBuffers.
-s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, void** unk);
+s32 sceVideoOutSubmitEopFlip(s32 bine_handle, u32 bine_bufId, u32 bine_mode, s64 bine_flipArg, void** bine_unk);
 
-void RegisterLib(Core::Loader::SymbolsResolver* sym);
+void RegisterLib(Core::Loader::SymbolsResolver* bine_sym);
 
 } // namespace BbVideoOut

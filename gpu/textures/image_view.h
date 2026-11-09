@@ -21,11 +21,11 @@ namespace VideoCore {
 struct ImageViewInfo {
     ImageViewInfo() = default;
     /// A texture or storage image binding.
-    ImageViewInfo(const Gcn::Image& image, const Shader::ImageResource& desc) noexcept;
+    ImageViewInfo(const Gcn::Image& bine_image, const Shader::ImageResource& bine_desc) noexcept;
     /// A color target.
-    explicit ImageViewInfo(const Gcn::ColorBuffer& buffer) noexcept;
+    explicit ImageViewInfo(const Gcn::ColorBuffer& bine_buffer) noexcept;
     /// A depth target.
-    ImageViewInfo(const Gcn::DepthBuffer& buffer, Gcn::DepthView view, Gcn::DepthControl control);
+    ImageViewInfo(const Gcn::DepthBuffer& bine_buffer, Gcn::DepthView bine_view, Gcn::DepthControl bine_control);
 
     Gcn::ImageType type = Gcn::ImageType::Color2D;
     vk::Format format = vk::Format::eR8G8B8A8Unorm;
@@ -40,7 +40,7 @@ struct ImageViewInfo {
 struct Image;
 
 struct ImageView {
-    ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info, const Image& image);
+    ImageView(const Vulkan::Instance& bine_instance, const ImageViewInfo& bine_info, const Image& bine_image);
     ~ImageView();
     ImageView(const ImageView&) = delete;
     ImageView& operator=(const ImageView&) = delete;

@@ -6,10 +6,10 @@
 
 #include "common/types.h"
 
-[[nodiscard]] inline u64 HashCombine(const u64 seed, const u64 hash) {
-    return seed ^ (hash + 0x9e3779b9 + (seed << 12) + (seed >> 4));
+[[nodiscard]] inline u64 HashCombine(const u64 bine_seed, const u64 bine_hash) {
+    return bine_seed ^ (bine_hash + 0x9e3779b9 + (bine_seed << 12) + (bine_seed >> 4));
 }
 
-[[nodiscard]] inline u32 HashCombine(const u32 seed, const u32 hash) {
-    return seed ^ (hash + 0x9e3779b9 + (seed << 6) + (seed >> 2));
+[[nodiscard]] inline u32 HashCombine(const u32 bine_seed, const u32 bine_hash) {
+    return bine_seed ^ (bine_hash + 0x9e3779b9 + (bine_seed << 6) + (bine_seed >> 2));
 }

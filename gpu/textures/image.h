@@ -22,24 +22,24 @@
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
-class Instance;
 class Runtime;
+class Instance;
 } // namespace Vulkan
 
-VK_DEFINE_HANDLE(VmaAllocation)
 VK_DEFINE_HANDLE(VmaAllocator)
+VK_DEFINE_HANDLE(VmaAllocation)
 
 namespace VideoCore {
 
 enum ImageFlagBits : u32 {
     Empty = 0,
+    GpuModified = 1 << 3, ///< the GPU wrote it as an image
+    Registered = 1 << 6,  ///< in the cache's page table
+    Picked = 1 << 7,      ///< seen in the current region walk
     MaybeCpuDirty = 1 << 0, ///< a page under it was written; its hash tells whether it was
     CpuDirty = 1 << 1,      ///< the guest wrote it
     GpuDirty = 1 << 2,      ///< the GPU wrote its memory as a buffer (reupload from there)
     Dirty = MaybeCpuDirty | CpuDirty | GpuDirty,
-    GpuModified = 1 << 3, ///< the GPU wrote it as an image
-    Registered = 1 << 6,  ///< in the cache's page table
-    Picked = 1 << 7,      ///< seen in the current region walk
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
@@ -47,17 +47,17 @@ DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 class HostImage {
 public:
     HostImage() = default;
-    HostImage(vk::Device device_, VmaAllocator allocator_) : device{device_}, allocator{allocator_} {}
+    HostImage(vk::Device bine_device, VmaAllocator bine_allocator) : device{bine_device}, allocator{bine_allocator} {}
     ~HostImage();
     HostImage(const HostImage&) = delete;
     HostImage& operator=(const HostImage&) = delete;
-    HostImage(HostImage&& other) noexcept;
-    HostImage& operator=(HostImage&& other) noexcept;
+    HostImage(HostImage&& bine_other) noexcept;
+    HostImage& operator=(HostImage&& bine_other) noexcept;
 
-    void Create(const vk::ImageCreateInfo& create_info);
+    void Create(const vk::ImageCreateInfo& bine_createInfo);
     void Destroy();
     /// Pooled images given back: all (`keep_bytes` 0) or down to `keep_bytes`.
-    static void TrimRecycled(vk::DeviceSize keep_bytes);
+    static void TrimRecycled(vk::DeviceSize bine_keepBytes);
 
     operator vk::Image() const {
         return image;
@@ -68,10 +68,10 @@ public:
 
     vk::Device device{};
     VmaAllocator allocator{};
-    VmaAllocation allocation{};
     vk::Image image{};
-    vk::ImageCreateInfo image_ci{};
+    VmaAllocation allocation{};
     vk::DeviceSize size_bytes{};
+    vk::ImageCreateInfo image_ci{};
     /// The texture cache's images: a destroyed one goes to a pool of recently freed images, and a
     /// new one with the same create info takes it from there (no vkCreateImage, no allocation).
     /// The game frees and allocates the same render targets again (a menu opened: ~25 images,
@@ -80,16 +80,16 @@ public:
 };
 
 struct Image {
-    Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
-          Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);
+    Image(const Vulkan::Instance& bine_instance, Vulkan::Runtime& bine_runtime,
+          Common::SlotVector<ImageView>& bine_slotImageViews, const ImageInfo& bine_info);
     ~Image();
-    Image(const Image&) = delete;
-    Image& operator=(const Image&) = delete;
     Image(Image&&) = default;
+    Image(const Image&) = delete;
     Image& operator=(Image&&) = default;
+    Image& operator=(const Image&) = delete;
 
-    bool Overlaps(VAddr address, size_t size) const noexcept {
-        return info.guest_address < address + size && address < info.guest_address + info.guest_size;
+    bool Overlaps(VAddr bine_address, size_t bine_size) const noexcept {
+        return info.guest_address < bine_address + bine_size && bine_address < info.guest_address + info.guest_size;
     }
     /// A host replacement of the guest's texture (texture_replace.h): its own image, format, size
     /// and mip count, which need not match the guest's; the guest's memory is not touched.
@@ -137,14 +137,14 @@ struct Image {
     /// and stage, so a transition request would change nothing at all. Compared exactly: other
     /// access bits or a narrower recorded stage still take the transition, which widens the stage;
     /// the next write barrier must not miss reads recorded at another stage.
-    bool WholeInState(vk::ImageLayout layout, vk::AccessFlags2 access,
-                      vk::PipelineStageFlags2 stage) const {
+    bool WholeInState(vk::ImageLayout bine_layout, vk::AccessFlags2 bine_access,
+                      vk::PipelineStageFlags2 bine_stage) const {
         if (replacement) {
-            return replacement->state_layout == layout && replacement->state_access == access &&
-                   replacement->state_stage == stage;
+            return replacement->state_layout == bine_layout && replacement->state_access == bine_access &&
+                   replacement->state_stage == bine_stage;
         }
-        return backing && backing->subresource_states.empty() && backing->state.layout == layout &&
-               backing->state.access_mask == access && backing->state.pl_stage == stage;
+        return backing && backing->subresource_states.empty() && backing->state.layout == bine_layout &&
+               backing->state.access_mask == bine_access && backing->state.pl_stage == bine_stage;
     }
     vk::Format GetViewFormat() const {
         return replacement ? replacement->format : info.pixel_format;
@@ -159,15 +159,15 @@ struct Image {
         return replacement ? replacement->bytes : backing->image.size_bytes;
     }
     bool IsTracked() const {
-        return track_addr != 0 && track_addr_end != 0;
+        return track_addr && track_addr_end;
     }
     /// Written by the GPU and not changed since by anything else.
     bool SafeToDownload() const {
-        return True(flags & ImageFlagBits::GpuModified) && False(flags & ImageFlagBits::Dirty);
+        return True(flags & GpuModified) && False(flags & Dirty);
     }
-    void AssociateDepth(ImageId id, u64 uid) {
-        depth_id = id;
-        depth_uid = uid;
+    void AssociateDepth(ImageId bine_id, u64 bine_uid) {
+        depth_id = bine_id;
+        depth_uid = bine_uid;
     }
     void DisassociateDepth() {
         depth_id = {};
@@ -176,22 +176,22 @@ struct Image {
 
     /// The view with `view_info` (created on first use). `ensure_guest_samples`: switches to the
     /// backing of the guest's sample count first.
-    ImageView& FindView(const ImageViewInfo& view_info, bool ensure_guest_samples = true);
+    ImageView& FindView(const ImageViewInfo& bine_viewInfo, bool bine_ensureGuestSamples = true);
 
     using Barriers = boost::container::small_vector<vk::ImageMemoryBarrier2, 32>;
     /// The barriers that bring `range` (else the whole image) to `dst_layout`, `dst_mask` at
     /// `dst_stage`; the state is updated as if they ran.
-    void GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
-                     vk::PipelineStageFlags2 dst_stage,
-                     std::optional<SubresourceRange> range = {});
+    void GetBarriers(Barriers& bine_out, vk::ImageLayout bine_dstLayout, vk::AccessFlags2 bine_dstMask,
+                     vk::PipelineStageFlags2 bine_dstStage,
+                     std::optional<SubresourceRange> bine_range = {});
 
     // Read by every binding of the image: together, ahead of the large ImageInfo.
     ImageFlagBits flags = ImageFlagBits::Dirty;
     struct Binding {
-        u32 is_bound : 1;
         u32 is_target : 1;
-        u32 needs_rebind : 1;
+        u32 is_bound : 1;
         u32 force_general : 1;
+        u32 needs_rebind : 1;
     } binding{};
     struct {
         u32 texture : 1;
@@ -235,9 +235,9 @@ struct Image {
     vk::FormatFeatureFlags2 format_features;
 
     struct State {
+        vk::ImageLayout layout = vk::ImageLayout::eUndefined;
         vk::PipelineStageFlags2 pl_stage = vk::PipelineStageFlagBits2::eAllCommands;
         vk::AccessFlags2 access_mask = vk::AccessFlagBits2::eNone;
-        vk::ImageLayout layout = vk::ImageLayout::eUndefined;
 
         bool operator==(const State&) const = default;
     };

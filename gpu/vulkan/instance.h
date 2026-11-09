@@ -28,10 +28,10 @@ namespace Vulkan {
 class Instance {
 public:
     /// The device for the window (`device_index` < 0: the best GPU).
-    Instance(Frontend::WindowSDL& window, s32 device_index, bool validation = false,
-             bool crash_diagnostic = false);
+    Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation = false,
+             bool bine_crashDiagnostic = false);
     /// A device without a window, for the renderer's regression tests.
-    Instance(s32 device_index, bool validation);
+    Instance(s32 bine_deviceIndex, bool bine_validation);
     ~Instance();
     Instance(const Instance&) = delete;
     Instance& operator=(const Instance&) = delete;
@@ -39,11 +39,11 @@ public:
     vk::Instance GetInstance() const {
         return *instance;
     }
-    vk::PhysicalDevice GetPhysicalDevice() const {
-        return physical_device;
-    }
     vk::Device GetDevice() const {
         return *device;
+    }
+    vk::PhysicalDevice GetPhysicalDevice() const {
+        return physical_device;
     }
     VmaAllocator GetAllocator() const {
         return allocator;
@@ -103,10 +103,10 @@ public:
         if (properties.vendorID != 0x1002) {
             return false;
         }
-        const std::string_view name{properties.deviceName.data()};
-        for (const std::string_view chip :
+        const std::string_view bine_name{properties.deviceName.data()};
+        for (const std::string_view bine_chip :
              {"POLARIS", "TONGA", "FIJI", "ICELAND", "CARRIZO", "STONEY", "VEGAM"}) {
-            if (name.find(chip) != std::string_view::npos) {
+            if (bine_name.find(bine_chip) != std::string_view::npos) {
                 return true;
             }
         }
@@ -117,35 +117,35 @@ public:
     /// (docs/unified_memory.md). BB_UNIFIED_MEMORY=1/0 overrides the device type (a driver that
     /// reports another, ports to other systems).
     bool IsIntegrated() const {
-        static const int forced = [] {
-            const char* env = bb_env("BB_UNIFIED_MEMORY");
-            return env && *env ? (env[0] == '1' ? 1 : 0) : -1;
+        static const int bine_forced = [] {
+            const char* bine_env = bb_env("BB_UNIFIED_MEMORY");
+            return bine_env && *bine_env ? (bine_env[0] == '1' ? 1 : 0) : -1;
         }();
-        return forced >= 0 ? forced == 1
+        return bine_forced >= 0 ? bine_forced == 1
                            : properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
     }
 
     // Limits.
-    vk::DeviceSize UniformMinAlignment() const {
-        return properties.limits.minUniformBufferOffsetAlignment;
-    }
-    vk::DeviceSize StorageMinAlignment() const {
-        return properties.limits.minStorageBufferOffsetAlignment;
-    }
-    vk::DeviceSize NonCoherentAtomSize() const {
-        return properties.limits.nonCoherentAtomSize;
-    }
-    u32 SubgroupSize() const {
-        return vk11_props.subgroupSize;
-    }
-    u32 MaxComputeSharedMemorySize() const {
-        return properties.limits.maxComputeSharedMemorySize;
+    float MaxSamplerAnisotropy() const {
+        return properties.limits.maxSamplerAnisotropy;
     }
     float MaxSamplerLodBias() const {
         return properties.limits.maxSamplerLodBias;
     }
-    float MaxSamplerAnisotropy() const {
-        return properties.limits.maxSamplerAnisotropy;
+    u32 MaxComputeSharedMemorySize() const {
+        return properties.limits.maxComputeSharedMemorySize;
+    }
+    u32 SubgroupSize() const {
+        return vk11_props.subgroupSize;
+    }
+    vk::DeviceSize NonCoherentAtomSize() const {
+        return properties.limits.nonCoherentAtomSize;
+    }
+    vk::DeviceSize StorageMinAlignment() const {
+        return properties.limits.minStorageBufferOffsetAlignment;
+    }
+    vk::DeviceSize UniformMinAlignment() const {
+        return properties.limits.minUniformBufferOffsetAlignment;
     }
     u32 MaxPushDescriptors() const {
         return max_push_descriptors;
@@ -153,36 +153,35 @@ public:
     u32 MaxPushConstants() const {
         return properties.limits.maxPushConstantsSize;
     }
-    u32 GetMaxViewportWidth() const {
-        return properties.limits.maxViewportDimensions[0];
-    }
-    u32 GetMaxViewportHeight() const {
-        return properties.limits.maxViewportDimensions[1];
+    u32 GetMaxFramebufferHeight() const {
+        return properties.limits.maxFramebufferHeight;
     }
     u32 GetMaxFramebufferWidth() const {
         return properties.limits.maxFramebufferWidth;
     }
-    u32 GetMaxFramebufferHeight() const {
-        return properties.limits.maxFramebufferHeight;
+    u32 GetMaxViewportHeight() const {
+        return properties.limits.maxViewportDimensions[1];
+    }
+    u32 GetMaxViewportWidth() const {
+        return properties.limits.maxViewportDimensions[0];
     }
     u32 GetMaxSamplerAllocationCount() const {
         // KosmicKrisp fails sampler creation past 1024 unique samplers whatever it reports.
-        return driver_id == vk::DriverId::eMesaKosmickrisp
-                   ? 1024u
-                   : properties.limits.maxSamplerAllocationCount;
-    }
-    vk::SampleCountFlags GetColorSampleCounts() const {
-        return properties.limits.framebufferColorSampleCounts;
+        const u32 bine_reported = properties.limits.maxSamplerAllocationCount;
+        return driver_id == vk::DriverId::eMesaKosmickrisp ? 1024u : bine_reported;
     }
     vk::SampleCountFlags GetDepthSampleCounts() const {
         return properties.limits.framebufferDepthSampleCounts &
                properties.limits.framebufferStencilSampleCounts;
     }
-    const vk::PhysicalDeviceVulkan12Properties& GetVk12Properties() const noexcept {
-        return vk12_props;
+    vk::SampleCountFlags GetColorSampleCounts() const {
+        return properties.limits.framebufferColorSampleCounts;
     }
     const vk::PhysicalDeviceMemoryProperties& GetMemoryProperties() const noexcept {
         return memory_properties;
+    }
+    const vk::PhysicalDeviceVulkan12Properties& GetVk12Properties() const noexcept {
+        return vk12_props;
     }
 
     // Core features.
@@ -195,14 +194,14 @@ public:
     bool IsDepthBoundsSupported() const {
         return features.depthBounds;
     }
-    bool IsShaderFloat64Supported() const {
-        return features.shaderFloat64;
+    bool IsShaderInt16Supported() const {
+        return features.shaderInt16;
     }
     bool IsShaderInt64Supported() const {
         return features.shaderInt64;
     }
-    bool IsShaderInt16Supported() const {
-        return features.shaderInt16;
+    bool IsShaderFloat64Supported() const {
+        return features.shaderFloat64;
     }
     /// VK_EXT_descriptor_indexing enabled for the v2 bindless set (BB_V2_BINDLESS).
     bool SupportsBindless() const {
@@ -260,10 +259,10 @@ public:
     }
     /// requiredSubgroupSize=64 is only valid for the stages the implementation lists (AMD:
     /// compute, and on some drivers fragment; never the vertex/geometry/tessellation stages).
-    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits stage) const {
+    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits bine_stage) const {
         return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 64 &&
                vk13_props.maxSubgroupSize >= 64 &&
-               bool(vk13_props.requiredSubgroupSizeStages & stage);
+               bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
     }
 
     // Extensions.
@@ -409,16 +408,17 @@ public:
     }
 
     // Formats.
-    [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
-    /// `format`, or a stand-in with the features when it lacks them.
-    [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,
-                                                vk::FormatFeatureFlags2 flags) const;
+    /// `bine_format`, or a stand-in with the features when it lacks them.
+    [[nodiscard]] vk::Format GetSupportedFormat(vk::Format bine_format,
+                                                vk::FormatFeatureFlags2 bine_flags) const;
+    /// True when the device offers `bine_flags` on `bine_format`.
+    [[nodiscard]] bool IsFormatSupported(vk::Format bine_format, vk::FormatFeatureFlags2 bine_flags) const;
     /// vkGetPhysicalDeviceImageFormatProperties2 by its arguments: the driver call does not
     /// return quickly and a format's answer does not change, while an image of one is made for
     /// every guest surface (textures/image.cpp).
     [[nodiscard]] vk::ResultValue<vk::ImageFormatProperties2> GetImageFormatProperties(
-        vk::Format format, vk::ImageType type, vk::ImageTiling tiling, vk::ImageUsageFlags usage,
-        vk::ImageCreateFlags flags) const;
+        vk::Format bine_format, vk::ImageType bine_type, vk::ImageTiling bine_tiling, vk::ImageUsageFlags bine_usage,
+        vk::ImageCreateFlags bine_flags) const;
 
 private:
     struct ImageFormatKey {
@@ -430,17 +430,17 @@ private:
         bool operator==(const ImageFormatKey&) const = default;
     };
     struct ImageFormatKeyHash {
-        std::size_t operator()(const ImageFormatKey& key) const noexcept {
-            const auto mix = [](std::size_t hash, u32 value) {
-                return hash ^ (std::size_t(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2));
+        std::size_t operator()(const ImageFormatKey& bine_key) const noexcept {
+            const auto bine_mix = [](std::size_t bine_hash, u32 bine_value) {
+                return bine_hash ^ (std::size_t(bine_value) + 0x9e3779b9u + (bine_hash << 6) + (bine_hash >> 2));
             };
-            std::size_t hash = 0;
-            hash = mix(hash, u32(key.format));
-            hash = mix(hash, u32(key.type));
-            hash = mix(hash, u32(key.tiling));
-            hash = mix(hash, u32(static_cast<VkImageUsageFlags>(key.usage)));
-            hash = mix(hash, u32(static_cast<VkImageCreateFlags>(key.flags)));
-            return hash;
+            std::size_t bine_hash = 0;
+            bine_hash = bine_mix(bine_hash, u32(bine_key.format));
+            bine_hash = bine_mix(bine_hash, u32(bine_key.type));
+            bine_hash = bine_mix(bine_hash, u32(bine_key.tiling));
+            bine_hash = bine_mix(bine_hash, u32(static_cast<VkImageUsageFlags>(bine_key.usage)));
+            bine_hash = bine_mix(bine_hash, u32(static_cast<VkImageCreateFlags>(bine_key.flags)));
+            return bine_hash;
         }
     };
     struct ImageFormatValue {
@@ -448,15 +448,15 @@ private:
         vk::ImageFormatProperties properties;
     };
 
-    Instance(const Frontend::WindowSystemInfo& window_info, s32 device_index, bool validation,
-             bool crash_diagnostic);
-    void PickPhysicalDevice(s32 device_index);
+    Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex, bool bine_validation,
+             bool bine_crashDiagnostic);
+    void PickPhysicalDevice(s32 bine_deviceIndex);
     void ReadProperties();
     void CreateDevice();
     void CreateAllocator();
     void ComputeMemoryBudget();
     void ReadFormats();
-    vk::FormatFeatureFlags2 FormatFeatures(vk::Format format) const;
+    vk::FormatFeatureFlags2 FormatFeatures(vk::Format bine_format) const;
 
     /// Extensions enabled on the device.
     struct Extensions {
@@ -519,7 +519,7 @@ private:
 
 /// Memory statistics: device-local VMA blocks and the allocations in them (the difference is
 /// free space VMA keeps).
-void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes);
-void VmaDeviceBudget(u64& usage_bytes, u64& budget_bytes); ///< the driver's VRAM usage, budget
+void VmaDeviceUsage(u64& bine_blockBytes, u64& bine_allocationBytes);
+void VmaDeviceBudget(u64& bine_usageBytes, u64& bine_budgetBytes); ///< the driver's VRAM usage, budget
 
 } // namespace Vulkan

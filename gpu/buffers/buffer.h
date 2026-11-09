@@ -5,12 +5,12 @@
 // owned elsewhere. StreamBuffer: a ring of host-visible memory for per-draw data.
 #pragma once
 
-#include <cstring>
 #include <array>
-#include <optional>
+#include <cstring>
 #include <span>
-#include <string_view>
+#include <optional>
 #include <utility>
+#include <string_view>
 
 #include "buffers/memory_model.h"
 #include "common/assert.h"
@@ -18,51 +18,52 @@
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
-class Instance;
 class Scheduler;
+class Instance;
 } // namespace Vulkan
 
-VK_DEFINE_HANDLE(VmaAllocation)
-VK_DEFINE_HANDLE(VmaAllocator)
-
+struct VmaAllocation_T;
+struct VmaAllocator_T;
 struct VmaAllocationInfo;
+using VmaAllocation = VmaAllocation_T*;
+using VmaAllocator = VmaAllocator_T*;
 
 namespace VideoCore {
 
 enum class MemoryType : u8 {
-    DeviceLocal,  ///< VRAM
-    HostUncached, ///< host visible, for uploads (write-combined)
-    HostCached,   ///< host visible and cached, for readbacks
-    Stream,       ///< device local and host visible if there is such memory, else host
-    Sparse,       ///< no memory: blocks bound later (arenas)
+    DeviceLocal = 0,  ///< VRAM
+    HostUncached = 1, ///< host visible, for uploads (write-combined)
+    HostCached = 2,   ///< host visible and cached, for readbacks
+    Stream = 3,       ///< device local and host visible if there is such memory, else host
+    Sparse = 4,       ///< no memory: blocks bound later (arenas)
 };
 
 constexpr vk::BufferUsageFlags ReadFlags =
-    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eUniformBuffer |
-    vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
-    vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+    (vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
+     vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eTransferSrc |
+     vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress);
 
 constexpr vk::BufferUsageFlags AllFlags =
-    ReadFlags | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eStorageBuffer;
+    (vk::BufferUsageFlagBits::eStorageBuffer | ReadFlags | vk::BufferUsageFlagBits::eTransferDst);
 
 /// A buffer handle with its VMA allocation (none for sparse and external buffers).
-struct BufferAllocation {
-    BufferAllocation(vk::Device device, VmaAllocator allocator);
+struct BufferAllocation final {
+    BufferAllocation(vk::Device bine_device, VmaAllocator bine_allocator);
     ~BufferAllocation();
     BufferAllocation(const BufferAllocation&) = delete;
     BufferAllocation& operator=(const BufferAllocation&) = delete;
-    BufferAllocation(BufferAllocation&& other) noexcept;
-    BufferAllocation& operator=(BufferAllocation&& other) noexcept;
+    BufferAllocation(BufferAllocation&& bine_other) noexcept;
+    BufferAllocation& operator=(BufferAllocation&& bine_other) noexcept;
 
     /// Creates the buffer (sparse ones bound to nothing yet); fills `out_info` for allocations.
-    void Create(vk::BufferCreateInfo& create_info, MemoryType type, VmaAllocationInfo* out_info);
+    void Create(vk::BufferCreateInfo& bine_createInfo, MemoryType bine_type, VmaAllocationInfo* bine_outInfo);
     void Destroy();
 
-    vk::Device device;
-    vk::Buffer buffer{};
-    vk::DeviceAddress bda_addr{};
     VmaAllocator allocator;
     VmaAllocation allocation{};
+    vk::Buffer buffer{};
+    vk::DeviceAddress bda_addr{};
+    vk::Device device;
 };
 
 /// While it lives, DeviceLocal buffers made on this thread are device-local memory or none: a failed
@@ -77,20 +78,20 @@ struct VramOnlyScope {
 };
 
 struct Buffer {
-    Buffer(const Vulkan::Instance& instance, VAddr cpu_addr, u64 size_bytes, MemoryType type,
-           std::string_view debug_name = "");
+    Buffer(const Vulkan::Instance& bine_instance, VAddr bine_cpuAddr, u64 bine_sizeBytes, MemoryType bine_type,
+           std::string_view bine_debugName = "");
     /// Over memory owned elsewhere (a guest memory chunk, exported): transfers and texel and
     /// storage reads; with the layer's memory module vertex, index, indirect data and device
     /// addresses too.
-    Buffer(const Vulkan::Instance& instance, u64 size_bytes, vk::DeviceMemory memory,
-           std::string_view debug_name);
+    Buffer(const Vulkan::Instance& bine_instance, u64 bine_sizeBytes, vk::DeviceMemory bine_memory,
+           std::string_view bine_debugName);
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
     Buffer(Buffer&&) = default;
     Buffer& operator=(Buffer&&) = default;
 
-    [[nodiscard]] bool IsInBounds(VAddr addr, u64 size) const noexcept {
-        return addr >= cpu_addr && addr + size <= cpu_addr + size_bytes;
+    [[nodiscard]] bool IsInBounds(VAddr bine_addr, u64 bine_size) const noexcept {
+        return bine_addr >= cpu_addr && bine_addr + bine_size <= cpu_addr + size_bytes;
     }
     /// False when made in a VramOnlyScope without room in VRAM (no handle, no memory).
     [[nodiscard]] bool Valid() const noexcept {
@@ -99,29 +100,25 @@ struct Buffer {
     [[nodiscard]] VAddr CpuAddr() const noexcept {
         return cpu_addr;
     }
-    [[nodiscard]] u64 Offset(VAddr addr) const noexcept {
-        return addr - cpu_addr;
-    }
-    size_t SizeBytes() const {
-        return size_bytes;
-    }
-    vk::Buffer Handle() const noexcept {
-        return buffer.buffer;
+    [[nodiscard]] u64 Offset(VAddr bine_addr) const noexcept {
+        return bine_addr - cpu_addr;
     }
     vk::DeviceAddress BufferDeviceAddress() const noexcept {
         ASSERT_MSG(buffer.bda_addr != 0, "buffer has no device address");
         return buffer.bda_addr;
     }
+    vk::Buffer Handle() const noexcept { return buffer.buffer; }
+    size_t SizeBytes() const { return size_bytes; }
 
     /// Host writes in [offset, offset + size) made visible to the device (non-coherent memory).
-    void Flush(u64 offset, u64 size);
+    void Flush(u64 bine_offset, u64 bine_size);
     /// Device writes made visible to the host.
-    void Invalidate(u64 offset, u64 size);
+    void Invalidate(u64 bine_offset, u64 bine_size);
 
-    VAddr cpu_addr = 0;
-    size_t size_bytes = 0;
     std::span<u8> mapped_data{};
     bool is_coherent{};
+    VAddr cpu_addr = 0;
+    size_t size_bytes = 0;
     MemoryType mem_type{MemoryType::DeviceLocal};
     /// Bytes the allocation holds when more than size_bytes (a pooled mirror, BufferCache::LayerNewMirror).
     u64 alloc_bytes = 0;
@@ -133,25 +130,25 @@ struct Buffer {
 /// the cursor; entering the next section is the only point where the GPU must be done with what
 /// that section held one lap earlier. Nothing is kept per request.
 struct StreamBuffer : public Buffer {
-    StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                 MemoryType mem_type, u64 size_bytes);
+    StreamBuffer(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
+                 MemoryType bine_memType, u64 bine_sizeBytes);
 
     /// Space for `size` bytes (to be followed by Commit): its pointer (null for memory not
     /// mapped) and offset; {null, 0} when it would have to wait and `allow_wait` is false.
-    std::pair<u8*, u64> Map(u64 size, u64 alignment = 0, bool allow_wait = true);
+    std::pair<u8*, u64> Map(u64 bine_size, u64 bine_alignment = 0, bool bine_allowWait = true);
     /// The mapped space is written: visible to the GPU, used by the current submission.
     void Commit();
     /// Map and Commit without a write.
-    std::optional<u64> Reserve(u64 size, u64 alignment = 0, bool allow_wait = true);
+    std::optional<u64> Reserve(u64 bine_size, u64 bine_alignment = 0, bool bine_allowWait = true);
     /// The submission tick of the last commit (0: never used).
     [[nodiscard]] u64 LastTick() const noexcept {
         return last_tick;
     }
     /// Copies `size` bytes from `src` into new space; its offset.
-    u64 Copy(auto src, size_t size, size_t alignment = 0) {
-        const auto [data, offset] = Map(size, alignment);
-        ASSERT_MSG(data, "stream buffer: no room for {:#x} bytes", size);
-        std::memcpy(data, reinterpret_cast<const void*>(src), size);
+    u64 Copy(auto bine_src, size_t bine_size, size_t bine_alignment = 0) {
+        const auto [data, offset] = Map(bine_size, bine_alignment);
+        ASSERT_MSG(data, "stream buffer: no room for {:#x} bytes", bine_size);
+        std::memcpy(data, reinterpret_cast<const void*>(bine_src), bine_size);
         Commit();
         return offset;
     }
@@ -160,14 +157,14 @@ private:
     static constexpr u32 Sections = 64;
     /// Finds room for the next `size` bytes (pending_offset, pending_size); false when it would
     /// have to wait for the GPU and may not.
-    bool Prepare(u64 size, u64 alignment, bool allow_wait);
+    bool Prepare(u64 bine_size, u64 bine_alignment, bool bine_allowWait);
     /// The pending space is used by the current submission.
     void Advance();
     /// The section `offset` falls in: a shift for the usual rings (a 128/32 MiB ring over 64
     /// sections), the division for a section size that is not a power of two.
-    [[nodiscard]] u32 SectionOf(u64 offset) const noexcept {
-        return section_shift != 0xFF ? u32(offset >> section_shift)
-                                     : static_cast<u32>(offset / section_bytes);
+    [[nodiscard]] u32 SectionOf(u64 bine_offset) const noexcept {
+        return section_shift != 0xFF ? u32(bine_offset >> section_shift)
+                                     : static_cast<u32>(bine_offset / section_bytes);
     }
 
     Vulkan::Scheduler& scheduler;

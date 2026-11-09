@@ -59,35 +59,35 @@ public:
     using IntType = std::underlying_type_t<T>;
 
     Flags() = default;
-    Flags(IntType raw) : bits_{raw} {}
+    Flags(IntType bine_raw) : bits_{bine_raw} {}
     template <typename... More>
-    Flags(T first, More... more) : bits_{Mask(first, more...)} {}
+    Flags(T bine_first, More... bine_more) : bits_{Mask(bine_first, bine_more...)} {}
 
     template <typename... All>
-    void set(All... flags) {
-        bits_ |= Mask(flags...);
+    void set(All... bine_flags) {
+        bits_ |= Mask(bine_flags...);
     }
-    void set(Flags other) {
-        bits_ |= other.bits_;
-    }
-    template <typename... All>
-    void clr(All... flags) {
-        bits_ &= ~Mask(flags...);
-    }
-    void clr(Flags other) {
-        bits_ &= ~other.bits_;
+    void set(Flags bine_other) {
+        bits_ |= bine_other.bits_;
     }
     template <typename... All>
-    bool any(All... flags) const {
-        return (bits_ & Mask(flags...)) != 0;
+    void clr(All... bine_flags) {
+        bits_ &= ~Mask(bine_flags...);
+    }
+    void clr(Flags bine_other) {
+        bits_ &= ~bine_other.bits_;
     }
     template <typename... All>
-    bool all(All... flags) const {
-        const IntType mask = Mask(flags...);
-        return (bits_ & mask) == mask;
+    bool any(All... bine_flags) const {
+        return (bits_ & Mask(bine_flags...)) != 0;
     }
-    bool test(T flag) const {
-        return any(flag);
+    template <typename... All>
+    bool all(All... bine_flags) const {
+        const IntType bine_mask = Mask(bine_flags...);
+        return (bits_ & bine_mask) == bine_mask;
+    }
+    bool test(T bine_flag) const {
+        return any(bine_flag);
     }
     bool isClear() const {
         return bits_ == 0;
@@ -98,21 +98,21 @@ public:
     u32 raw() const {
         return bits_;
     }
-    Flags operator&(const Flags& o) const {
-        return Flags(IntType(bits_ & o.bits_));
+    Flags operator&(const Flags& bine_o) const {
+        return Flags(IntType(bits_ & bine_o.bits_));
     }
-    Flags operator|(const Flags& o) const {
-        return Flags(IntType(bits_ | o.bits_));
+    Flags operator|(const Flags& bine_o) const {
+        return Flags(IntType(bits_ | bine_o.bits_));
     }
-    Flags operator^(const Flags& o) const {
-        return Flags(IntType(bits_ ^ o.bits_));
+    Flags operator^(const Flags& bine_o) const {
+        return Flags(IntType(bits_ ^ bine_o.bits_));
     }
     bool operator==(const Flags&) const = default;
 
 private:
     template <typename... All>
-    static IntType Mask(All... flags) {
-        return IntType((IntType{0} | ... | IntType(IntType{1} << static_cast<IntType>(flags))));
+    static IntType Mask(All... bine_flags) {
+        return IntType((IntType{0} | ... | IntType(IntType{1} << static_cast<IntType>(bine_flags))));
     }
     IntType bits_ = 0;
 };
