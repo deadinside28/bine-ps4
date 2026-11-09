@@ -6,6 +6,7 @@
 #include "bbport_gnm_hooks.h"
 #include "bbport_guest_code_hooks.h"
 #include "gnm_state.h"
+#include "gnm_lib/bbport_hot_consts.h"
 #include "cp/cp_diagnostics.h"
 
 #include <algorithm>
@@ -87,6 +88,7 @@ constexpr Entry Table[] = {
 };
 constexpr std::size_t Count = sizeof(Table) / sizeof(Table[0]);
 std::array<u8, Count> shadow_entry{};
+std::array<u8, Count> census_entry{}; // BB_HOT_CONSTS_CENSUS: the allocation hook's range
 
 /// Hook stub per function: `lock inc qword [rip+counter]`, the moved prologue, `jmp` back past it.
 constexpr std::size_t SlotSize = 256; // observing stubs are ~190 bytes
@@ -124,6 +126,7 @@ bool observe = false;
 bool native_trace_only = false;
 bool shadow = false;
 bool census_on = false;
+bool hot_consts_census = false;
 u8* exit_thunk = nullptr;
 
 struct Frame {
@@ -131,8 +134,9 @@ struct Frame {
     u64 cb;
     u64 before;
     u64 ret;
-    u64 args[6]; // rdi, rsi, rdx, rcx, r8, r9 (BB_GNM_TRACE, BB_GNM_SHADOW)
+    u64 args[6]; // rdi, rsi, rdx, rcx, r8, r9 (BB_GNM_TRACE, BB_GNM_SHADOW, the hot consts census)
     bool shadow;
+    bool census; // BB_HOT_CONSTS_CENSUS: dcb.allocateFromCommandBuffer's block
     bool timed;
 };
 /// BB_GNM_TRACE=offset[:count]: prints the arguments, the caller and the packets written by the
@@ -358,8 +362,8 @@ extern "C" void PS4_SYSV_ABI BbGnmEnter(std::uint32_t index, u64 cb, u64* slot) 
     Frame& f = frames[depth++];
     // A traced function that is not a command buffer method: no write pointer to note.
     f = {index, cb, Table[index].cb_method ? *reinterpret_cast<const u64*>(cb + 0x10) : 0, *slot, {},
-         shadow_entry[index] != 0, false};
-    if (index == trace_index || f.shadow) {
+         shadow_entry[index] != 0, census_entry[index] != 0, false};
+    if (index == trace_index || f.shadow || f.census) {
         // The stub saved rdi..r9 just below the return address slot.
         f.args[0] = slot[-1]; f.args[1] = slot[-2]; f.args[2] = slot[-3];
         f.args[3] = slot[-4]; f.args[4] = slot[-5]; f.args[5] = slot[-6];
@@ -405,6 +409,10 @@ extern "C" u64 PS4_SYSV_ABI BbGnmLeave() {
         return f.ret;
     }
     const u64 after = *reinterpret_cast<const u64*>(f.cb + 0x10);
+    if (f.census) {
+        BbHotConsts::NoteCommandBufferRange(f.cb, f.before, after, f.args[1],
+                                            std::uint32_t(f.args[2]));
+    }
     if (f.shadow) {
         if (f.timed) {
             const u64 t1 = __rdtsc();
@@ -414,7 +422,9 @@ extern "C" u64 PS4_SYSV_ABI BbGnmLeave() {
             BbGnmShadow::RecordCall(Table[f.index].offset, f.cb, f.args, f.before, after);
         }
     }
-    Mark(f.index, f.before, after, f.cb, f.ret - image_base);
+    if (observe || f.shadow) {
+        Mark(f.index, f.before, after, f.cb, f.ret - image_base);
+    }
     return f.ret;
 }
 
@@ -710,6 +720,7 @@ std::uint32_t WriterOffset(std::uintptr_t address) {
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
     image_base = reinterpret_cast<u64>(image);
+    BbHotConsts::Init(); // BB_HOT_CONSTS_CENSUS: also before the rasterizer exists
     if (const char* env = bb_env("BB_GNM_RACE_STACKS"); env && env[0] == '1') {
         constexpr std::array<u8, 6> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
         const bool ok = Core::InstallGuestCodeHook(image + 0x26b4ef0, entry, 0x26b4ef0,
@@ -720,9 +731,10 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     census_on = env != nullptr && env[0] == '1';
     native_trace_only = bb_env_on("BB_GNM_NATIVE_ONLY");
     observe = native_trace_only || (bb_env_on("BB_GNM_OBSERVE"));
+    hot_consts_census = BbHotConsts::CensusEnabled();
     BbGnmShadow::Init(image, size);
     shadow = BbGnmShadow::Enabled();
-    if (!observe && !census_on && !shadow) {
+    if (!observe && !census_on && !shadow && !hot_consts_census) {
         return;
     }
     const std::size_t stub_bytes = (Count + 1) * SlotSize; // + the shared exit thunk
@@ -766,9 +778,12 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         u8* counter = counters + i * CounterStride;
         const bool want_shadow = shadow && e.cb_method && BbGnmShadow::WantsOffset(e.offset);
         shadow_entry[i] = want_shadow ? 1 : 0;
+        // The census needs one command buffer method's exit: the allocation's block address.
+        const bool want_census = hot_consts_census && e.offset == 0x10760c0;
+        census_entry[i] = want_census ? 1 : 0;
         std::int32_t rel;
         u8* body;
-        if ((observe && (e.cb_method || i == trace_index)) || want_shadow) {
+        if ((observe && (e.cb_method || i == trace_index)) || want_shadow || want_census) {
             body = WriteObserveStub(s, std::uint32_t(i));
         } else {
             // lock inc qword [rip+rel]
@@ -814,6 +829,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     std::printf("Gnm census: %zu of %zu libGnm entry points hooked (%zu do not match the 1.09 eboot)%s%s\n",
                 patched, Count, mismatched, observe ? "; command buffer methods observed" : "",
                 shadow ? "; draw state shadow on (BB_GNM_SHADOW)" : "");
+    if (hot_consts_census) {
+        BbHotConsts::StartReporter();
+    }
     std::thread(ReportLoop).detach();
 }
 } // namespace BbGnmHooks

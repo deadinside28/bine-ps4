@@ -25,6 +25,7 @@
 #include "cp/command_processor.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "gnm_lib/bbport_hot_consts.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
@@ -585,6 +586,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size) &&
         !no_stream) {
         BB_SECTION(ObtainStream);
+        std::optional<BbHotConsts::Snapshot> hot_consts;
+        if (BbHotConsts::CensusEnabled()) {
+            hot_consts.emplace(device_addr, size, BbHotConsts::Stream);
+        }
         if (stats) {
             auto& region = Stats().regions[RegionKey(device_addr)];
             ++region.stream_count;
@@ -603,6 +608,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
                     .size = size,
                     .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
                 });
+                if (hot_consts) {
+                    hot_consts->Copied(size); // the queued copy covers these bytes
+                }
                 TraceBinding(device_addr, size, false, 3);
                 return {&stream_buffer, *offset};
             }
@@ -610,6 +618,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
+        if (hot_consts) {
+            hot_consts->Copied(size);
+        }
         TraceBinding(device_addr, size, false, 3);
         return {&stream_buffer, offset};
     }

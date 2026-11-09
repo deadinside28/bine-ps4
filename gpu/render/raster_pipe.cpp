@@ -6,6 +6,7 @@
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
 #include "gnm_lib/bbport_gnm_consts.h"
+#include "gnm_lib/bbport_hot_consts.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
@@ -435,6 +436,10 @@ bool Rasterizer::CopyRingDeduplicated(
     if (size > bytes->size()) {
         return false;
     }
+    std::optional<BbHotConsts::Snapshot> hot_consts;
+    if (BbHotConsts::CensusEnabled()) {
+        hot_consts.emplace(address, size, BbHotConsts::RingStageA);
+    }
     BB_SECTION(ARingCopy);
     // Looked up by the bytes where they are (nine in ten are in the ring already); a copy is made
     // of what is hashed again, so that the ring and its hash agree while the game writes.
@@ -465,6 +470,9 @@ bool Rasterizer::CopyRingDeduplicated(
         offset = constant_ring->Allocate(size, alignment);
         if (!offset) {
             ++full;
+            if (hot_consts) {
+                hot_consts->Cancel();
+            }
             return false;
         }
         if (in_place) {
@@ -473,6 +481,9 @@ bool Rasterizer::CopyRingDeduplicated(
         }
         std::memcpy(constant_ring->Data(*offset), bytes->data(), size);
         constant_ring->Flush(*offset, size);
+        if (hot_consts) {
+            hot_consts->Copied(size);
+        }
         slot = {address, size, hash, constant_ring->LastAllocated()};
         content_slot = slot;
         ++misses;
@@ -535,16 +546,24 @@ void Rasterizer::NoteStreamWrite(VAddr address, u64 size) {
 
 bool Rasterizer::CopyRingMemoized(
     u32 index, VAddr address, u64 size, u64 alignment,
-    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out) {
+    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out,
+    bool probe_only) {
     if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD) {
         return false;
     }
     if (!ring_memo) {
+        if (probe_only) {
+            return false; // nothing was copied yet: a lookup would miss anyway
+        }
         const u64 slots = std::clamp<u64>(bb_env_int("BB_RING_MEMO_SLOTS", 4096), 256, 1u << 20);
         ring_memo = std::make_unique<RingMemoEntry[]>(size_t{slots});
         ring_memo_bits = u32(std::bit_width(slots) - 1);
     }
     BB_SECTION(ARingCopy);
+    std::optional<BbHotConsts::Snapshot> hot_consts;
+    if (BbHotConsts::CensusEnabled()) {
+        hot_consts.emplace(address, size, BbHotConsts::RingStageA);
+    }
     // Read before the copy: a CPU change that faults during it moves the epoch on and the entry
     // is never hit. A store to a page already marked CPU-modified faults no more and moves no
     // epoch (the epoch also moves on invalidates and resets, all conservatively); the bits stay
@@ -590,19 +609,37 @@ bool Rasterizer::CopyRingMemoized(
     std::optional<u64> offset;
     if (valid) {
         offset = constant_ring->Reuse(entry.at, size);
-        if (!offset) {
+        if (!offset && !probe_only) {
             ++ring_memo_ring_old; // the ring came round to it
         }
-    } else {
+    } else if (!probe_only) {
         ++ring_memo_stale;
     }
+    if (!offset && probe_only) {
+        if (hot_consts) {
+            hot_consts->Cancel(); // not a binding: the direct path or a real call follows
+        }
+        return false;
+    }
     if (offset) {
+        // The callers of a real memo hit check LayerMirrored first; a probe runs before that
+        // check. A mirror that appeared after the entry was made (without a generation bump)
+        // makes the older ring copy unsafe to bind: fall back to the direct path's checks.
+        if (probe_only && buffer_cache.LayerMirrored(address, size)) {
+            if (hot_consts) {
+                hot_consts->Cancel();
+            }
+            return false;
+        }
         ++ring_memo_hits;
         ring_memo_saved += size;
     } else {
         offset = constant_ring->Allocate(size, alignment);
         if (!offset) {
             ++ring_memo_full;
+            if (hot_consts) {
+                hot_consts->Cancel();
+            }
             return false;
         }
         if (verify && slot < ring_memo_shadow_slots && size <= RingMemoShadowBytes) {
@@ -613,6 +650,9 @@ bool Rasterizer::CopyRingMemoized(
             memory->CopySparseMemory(address, constant_ring->Data(*offset), size);
         }
         constant_ring->Flush(*offset, size);
+        if (hot_consts) {
+            hot_consts->Copied(size);
+        }
         entry = {address, size, pre_stamp.Finalize(address, size), generation, tick,
                  constant_ring->LastAllocated(), stream_write_seq};
         ++ring_memo_misses;
@@ -805,8 +845,15 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         if (!source && address != 0 && RingDedupOn(instance.IsIntegrated())) {
             return CopyRingDeduplicated(index, address, size, alignment, out);
         }
+        std::optional<BbHotConsts::Snapshot> hot_consts;
+        if (BbHotConsts::CensusEnabled()) {
+            hot_consts.emplace(address, size, BbHotConsts::RingStageA);
+        }
         const auto offset = constant_ring->Allocate(size, alignment);
         if (!offset) {
+            if (hot_consts) {
+                hot_consts->Cancel();
+            }
             return false;
         }
         BB_SECTION(ARingCopy);
@@ -821,6 +868,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             memory->CopySparseMemory(address, dst, size);
         }
         constant_ring->Flush(*offset, size);
+        if (hot_consts) {
+            hot_consts->Copied(size);
+        }
         out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
         return true;
     };
@@ -968,6 +1018,15 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             size <= VideoCore::BufferCache::STREAM_THRESHOLD &&
             sharp_size <= VideoCore::BufferCache::STREAM_THRESHOLD && !desc.is_formatted &&
             !constants_in_place) {
+            // BB_GNM_DIRECT_CONSTS: a range already copied into the ring this tick (the memo's
+            // ChunkEpoch stamp says the bytes did not change) is bound there: ~2 ns, no
+            // TryResolveDirect per binding. The direct binding only helps the first bind. With
+            // resolve workers nothing is copied on this thread, so the memo cannot have an entry:
+            // a probe would only pay its checks.
+            if (gnm_direct && RingMemoOn() && !resolvers &&
+                CopyRingMemoized(index, address, size, alignment, out, /*probe_only=*/true)) {
+                continue;
+            }
             BB_SECTION(ARingChecks);
             gnm_copyable = !buffer_cache.IsRegionGpuModified(address, size) &&
                            !PendingWriteOverlaps(address, size) &&
@@ -1735,6 +1794,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
             const bool copyable = !self.buffer_cache.IsRegionGpuModified(address, size) &&
                                   !self.PendingWriteOverlaps(address, size) &&
                                   !VideoCore::BufferCache::LayerMirrored(address, size);
+            std::optional<BbHotConsts::Snapshot> hot_consts;
+            if (copyable && BbHotConsts::CensusEnabled()) {
+                hot_consts.emplace(address, size, BbHotConsts::RingResolver);
+            }
             std::optional<u64> offset;
             if (copyable) {
                 offset = ring.Allocate(size, alignment);
@@ -1742,10 +1805,16 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
             if (offset) {
                 self.memory->CopySparseMemory(address, ring.Data(*offset), size);
                 ring.Flush(*offset, size);
+                if (hot_consts) {
+                    hot_consts->Copied(size);
+                }
                 binding.offset = *offset;
                 binding.ring = 1 + worker;
                 used_ring = true;
             } else {
+                if (hot_consts) {
+                    hot_consts->Cancel();
+                }
                 binding.offset = RingNotCopied;
             }
             // Read by stage B or the GPU later: a dump over it waits for the packet.

@@ -568,9 +568,11 @@ private:
     bool CopyRingDeduplicated(u32 index, VAddr address, u64 size, u64 alignment,
                               boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out);
     /// BB_RING_MEMO: the same copy skipped while the guest range did not change since its last
-    /// copy (no hashing: generations and the ring's hold say so).
+    /// copy (no hashing: generations and the ring's hold say so). `probe_only`: only a hit is
+    /// answered (a new copy is left to the caller's direct binding or to a real call).
     bool CopyRingMemoized(u32 index, VAddr address, u64 size, u64 alignment,
-                          boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out);
+                          boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out,
+                          bool probe_only = false);
     static bool RingMemoOn();
     void TraceRingBinding(const Shader::Info& stage, u32 index, VAddr address, u64 size,
                           bool copied, bool copyable, bool constants_in_place,
