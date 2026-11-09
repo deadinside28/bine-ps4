@@ -795,6 +795,9 @@ private:
         u64 instance_size = 0;
         u32 instance_stride = 0;
         bool has_instance = false;
+        /// The plan's camera has no translation: the engine's instance matrices are
+        /// camera-relative (render/v2_motion_bind.cpp).
+        bool camera_relative = false;
     } v2_motion;
     std::vector<u64> v2_instance_hashes;
     void NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stage,
