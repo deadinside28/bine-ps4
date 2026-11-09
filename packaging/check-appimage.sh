@@ -10,6 +10,11 @@
 # BINE_CHECK_NO_RUN=1 stops after the file checks.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
+if ! command -v strings >/dev/null; then
+    if [[ -z ${BB_IN_NIX_SHELL:-} ]] && command -v nix-shell >/dev/null; then
+        exec env BB_IN_NIX_SHELL=1 nix-shell shell.nix --run "bash packaging/check-appimage.sh $*"
+    fi
+fi
 app=${1:-dist/bine-x86_64.AppImage}
 [[ -f $app ]] || { echo "No AppImage: $app" >&2; exit 1; }
 app=$(realpath "$app")
