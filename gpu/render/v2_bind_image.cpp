@@ -409,7 +409,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             const u32 table_size =
                 (resource.immediate[0] + u32(resource.dwords) * sizeof(u32) + 3u) & ~3u;
             // The vertex program's camera may be a matrix in this table (motion plan).
-            if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex &&
+            if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
                 pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
                 NoteV2Motion(pipeline, stage, resource, address, table_size, 0, true);
             }
