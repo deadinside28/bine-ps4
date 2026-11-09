@@ -20,6 +20,8 @@
 #include "upscale/motion_history.h"
 #include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "layer/bblayer_gpu_memory.h"
+#include "render/pass_mt.h"
 
 #include <algorithm>
 #include <map>
@@ -1135,7 +1137,24 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset, DrawBindingContext& ctx) {
     ctx.index_bind = {buffer->Handle(), offset, index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32};
 }
 
+u64 Rasterizer::PassGeneration() const {
+    return PassMt::GenerationNow(buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
+                                 BbLayer::GpuMemory::Get().SourceVersion());
+}
+
 void Rasterizer::ResetBindings(bool is_compute, DrawBindingContext& ctx) {
+    // BB_PASS_MT: the pass's read slices, stamped for the next pass's preflight (pass_mt.cpp).
+    // Only the game's memory has a ChunkEpoch stamp; ring copies do not (guest == 0 there).
+    if (PassMt::Enabled() && !is_compute && !ctx.bound_buffers.empty()) {
+        const u64 generation = PassMt::GenerationNow(
+            buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
+            BbLayer::GpuMemory::Get().SourceVersion());
+        for (const auto& bound : ctx.bound_buffers) {
+            if (bound.guest != 0 && !bound.is_written) {
+                PassMt::NoteSlice(bound.guest, bound.size, generation);
+            }
+        }
+    }
     for (auto& image_id : ctx.bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
