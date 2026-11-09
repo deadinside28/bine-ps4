@@ -811,6 +811,10 @@ private:
     /// The hashes of the draw's instance world matrices into v2_instance_hashes; false when the
     /// instance buffer is not readable there.
     bool HashV2Instances(const GcnV2::Plan::MotionPlan& plan, u32 instances, u32 first_instance);
+    /// Whether any reader of the plan's camera/instance matrices is on this run (temporal
+    /// upscaler or BB_DEBUG_MOTION camera, object motion). False: the per-draw plan work is
+    /// skipped (upscaler=none has no velocity attachment).
+    [[nodiscard]] bool V2MotionWanted() const;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     /// bbport: FSR 3 in place of inFAMOUS's own TAA resolve (BB_INF_TAA_FSR).
     std::unique_ptr<InfTaaFsr> inf_taa_fsr;

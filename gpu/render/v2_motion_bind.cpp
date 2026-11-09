@@ -19,6 +19,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_motion_bind.h"
 #include "shader/abi_v2/bindings.h"
+#include "shim/bbport_settings.h"
 #include "upscale/v2_camera_tracker.h"
 
 namespace Vulkan::V2Motion {
@@ -64,10 +65,28 @@ bool V2InstanceMotionEnabled() {
     return enabled;
 }
 
+bool Rasterizer::V2MotionWanted() const {
+    // The plan's matrices have a reader only in a session that consumes them. The upscaler kind
+    // is fixed for the session (a menu change needs the next start): "off" and FSR 1 (spatial)
+    // read no camera vectors; frame generation does, as do the debug and verify switches.
+    static const bool vectors = [] {
+        const auto& v = BbSettings::Get();
+        return (v.startup_upscaler != BbSettings::UpscalerOff &&
+                !BbSettings::IsSpatial(v.startup_upscaler)) ||
+               v.frame_generation.load(std::memory_order_relaxed) != BbSettings::FrameGenOff ||
+               bb_env_on("BB_DEBUG_MOTION") || V2Camera::GetMode() == V2Camera::Mode::Verify ||
+               bb_env_on("BB_V2_MOTION_LOG") || bb_env("BB_MODS_DIR") != nullptr;
+    }();
+    // Object motion reads the instance matrices; the camera slots have a reader only with
+    // `vectors` (CameraMotion::Enabled() stays true for a menu upscaler switch, not a reader by
+    // itself: the switch applies at the next start).
+    return vectors || object_motion->Enabled();
+}
+
 void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stage,
                               const ShaderV2::DescriptorBinding& resource, VAddr address,
                               u64 size, u32 stride, bool table) {
-    if (stage.sw_stage != Shader::SwStage::Vertex || address == 0 ||
+    if (!V2MotionWanted() || stage.sw_stage != Shader::SwStage::Vertex || address == 0 ||
         !memory->IsValidGpuMapping(address, 0)) {
         return;
     }
@@ -79,7 +98,9 @@ void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stag
         return slot != GcnV2::Plan::NoSlot &&
                resource.binding == Shader::AbiV2::ResourceBinding(true, slot);
     };
-    if (plan->has_instance_matrix && !table && is(plan->instance_slot)) {
+    // Instance matrices feed object motion only: the camera tracker reads the camera slots.
+    if (plan->has_instance_matrix && !table && object_motion->Enabled() &&
+        is(plan->instance_slot)) {
         v2_motion.instance_address = address;
         v2_motion.instance_size = size;
         // The record of one instance: what the program's index expression shows, else the V#'s
