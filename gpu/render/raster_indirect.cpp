@@ -1,0 +1,601 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport render: the recording side of a draw: indirect draws (their argument buffers and
+// counts), the copies into guest memory that must run before program code is decoded, the
+// object/instance motion preparation DrawRecord hands here, and BeginDraw, the pass, dynamic
+// state and push-constant phase both direct and indirect draws end in. Extracted from
+// rasterizer.cpp; DrawRecord and DrawIndirect are the entry points.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <span>
+#include <string>
+#include <unordered_set>
+
+#include <xxhash.h>
+
+#include "render/pass_mt.h"
+#include "render/raster_internal.h"
+#include "render/shader_v2.h"
+#include "render/v2_series.h"
+#include "render/v2_set_skip.h"
+
+namespace Vulkan {
+
+void Rasterizer::NoteCopyIntoMemory(VAddr address, u64 size) {
+    if (size == 0 || !OnStageA()) {
+        return;
+    }
+    copies_into_memory[num_copies_into_memory++ % copies_into_memory.size()] = {address,
+                                                                               address + size};
+    if (num_copies_into_memory % copies_into_memory.size() == 0) {
+        // Once around the ring: the bounds of the copies kept (the ones pushed out no longer).
+        copies_begin = ~VAddr{0};
+        copies_end = 0;
+        for (const auto& copy : copies_into_memory) {
+            copies_begin = std::min(copies_begin, copy.begin);
+            copies_end = std::max(copies_end, copy.end);
+        }
+        return;
+    }
+    copies_begin = std::min(copies_begin, address);
+    copies_end = std::max(copies_end, address + size);
+}
+
+// Program code the GPU copies into place (DMA in the stream before the draw): this thread decodes
+// the draw ahead of the copy and read the code that was there before (another program: a
+// character's vertices stretched into streaks in another game; or zeros). Code under a copy noted
+// since the GPU last ran everything: everything before it runs first. Rare (shader uploads); the
+// last 64 copies are kept (a game copies far more a frame: a wait for each program check after
+// the ring filled cost a quarter of this thread).
+void Rasterizer::SyncProgramWrites(VAddr address, u64 size) {
+    if (address + size <= copies_begin || address >= copies_end || !OnStageA()) {
+        return;
+    }
+    bool overlaps = false;
+    const u32 kept = std::min<u32>(num_copies_into_memory, u32(copies_into_memory.size()));
+    for (u32 i = 0; !overlaps && i < kept; ++i) {
+        const auto& copy = copies_into_memory[i];
+        overlaps = copy.begin < address + size && address < copy.end;
+    }
+    if (!overlaps) {
+        return;
+    }
+    DrainDrawPipe();
+    Finish();
+    num_copies_into_memory = 0;
+    copies_begin = ~VAddr{0};
+    copies_end = 0;
+}
+
+void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
+                              u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                              u16 instance_sgpr_offset) {
+    // bbport: like direct draws, handed to the recording thread after the pipeline selection
+    // (else the GPU thread waited here for a whole frame of queued draws).
+    const bool pipelined = UseDrawPipe() && FilterDrawPasses() &&
+                           !BbToggle::Disabled(BbToggle::PipelinedIndirectDraws);
+    if (!pipelined) {
+        DrainDrawPipe();
+        scheduler.PopPendingOperations();
+        if (!FilterDraw()) {
+            return;
+        }
+    }
+
+    const DrawIndirectParams params = {
+        .vertex_sgpr_offset = vertex_sgpr_offset,
+        .instance_sgpr_offset = instance_sgpr_offset,
+    };
+    indirect_params = params;
+    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
+    if (!pipeline) {
+        return;
+    }
+    if (pipeline->V2Stages() != 0) {
+        BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count};
+    if (pipelined) {
+        PostDraw(pipeline, nullptr, is_indexed, 0, nullptr, &indirect);
+        return;
+    }
+    DrawIndirectRecord(pipeline, is_indexed, indirect);
+}
+
+void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
+                                    const IndirectDraw& indirect) {
+    auto& ctx = draw_bindings;
+    const bool split_verify = draw_split_verify;
+    ++work_after_early;
+    ++work_total;
+    buffer_cache.NewPacket();
+    if (V2Series::CensusEnabled()) {
+        V2Series::NoteOther();
+    }
+    if (DrawPipe::OnStageB()) {
+        FrameCapture::Poll();
+        scheduler.PopPendingOperations();
+    }
+    if (IsNoopDraw(Regs(), pipeline)) {
+        return;
+    }
+    // BB_SHADER_V2=verify2: an already compared pair runs the old pipeline only.
+    const bool verify2_candidate = ShaderV2::Verify2() && v2_real_verify != nullptr &&
+                                   pipeline->V2Stages() != 0;
+    if (verify2_candidate) {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+        const u64 ps_hash = ps != nullptr ? ps->pgm_hash : 0;
+        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, indirect_params, true);
+            old != nullptr && v2_real_verify->DrawDone(vs_hash, ps_hash)) {
+            pipeline = old;
+        }
+    }
+    const VAddr count_address = indirect.count;
+    const u32 stride = indirect.stride;
+    const u32 max_count = indirect.max_count;
+
+    // Indirect arguments may be GPU-written: leave these draws on camera fallback.
+    motion_draw = false;
+    motion_geometry = 0;
+    const size_t prepared_before = split_verify ? scheduler.CurrentRecordBytes() : 0;
+    PrepareRenderState(pipeline, ctx);
+    NoteUpscalerDraw(pipeline, ctx);
+    // Without the draw pipe this thread classifies the draw as DrawRecord does; otherwise the
+    // packet's stage-A flag is used by BeginDraw.
+    if (!DrawPipe::OnStageB()) {
+        UpdateJitterPass(pipeline);
+    }
+    if (!BindResources(pipeline, ctx)) {
+        return;
+    }
+    if (split_verify && scheduler.CurrentRecordBytes() != prepared_before) {
+        split_prepare_records.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto [buffer, base] =
+        buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
+    ctx.needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
+    // The arguments checked on the GPU first (vk_indirect_guard.h): a dispatch, outside the
+    // render pass.
+    vk::Buffer checked_args = buffer->Handle();
+    u64 checked_offset = base;
+    if (IndirectGuard::Enabled()) {
+        if (!indirect_guard) {
+            indirect_guard = std::make_unique<IndirectGuard>(instance, scheduler);
+        }
+        if (ctx.needs_barrier) {
+            runtime.FlushBarriers();
+            ctx.needs_barrier = false;
+        }
+        V2SetSkip::Invalidate();
+        scheduler.EndRendering();
+        std::tie(checked_args, checked_offset) =
+            indirect_guard->CheckDrawArgs(*buffer, base, stride, max_count, is_indexed);
+    }
+    const auto& state = BeginRendering(pipeline, ctx);
+    CutPendingPassBefore(state);
+
+    // BB_SHADER_V2=verify2: an unrepresentable pass runs the old pipeline for this draw.
+    bool verify2_draw = verify2_candidate && pipeline->V2Stages() != 0;
+    if (verify2_draw && !Verify2CanCapture(state, ctx)) {
+        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, indirect_params, true)) {
+            ResetBindings(false, ctx);
+            pipeline = old;
+            ctx.bind_prepared = nullptr;
+            ctx.draw_inputs = {};
+            if (!BindResources(pipeline, ctx)) {
+                ResetBindings(false, ctx);
+                return;
+            }
+        }
+        verify2_draw = false;
+    }
+
+    BindVertexBuffers(pipeline, ctx);
+    if (is_indexed) {
+        BindIndexBuffer(0, ctx);
+    }
+
+    const VideoCore::Buffer* count_buffer;
+    u64 count_offset;
+    if (count_address != 0) {
+        std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4, false);
+        ctx.needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
+    }
+
+    if (ctx.needs_barrier) {
+        runtime.FlushBarriers();
+        V2SetSkip::Invalidate();
+    }
+
+    ScaleToTarget(pipeline, ctx);
+    VerifyDraw verify{};
+    const bool verify_draw =
+        (ShaderV2::Verify() || verify2_draw) && pipeline->V2Stages() != 0;
+    if (verify_draw) {
+        verify.indirect = true;
+        verify.args = checked_args;
+        verify.args_offset = checked_offset;
+        verify.stride = stride;
+        verify.max_count = max_count;
+        verify.counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
+        verify.counts_offset = count_address != 0 ? count_offset : 0;
+        verify.params = indirect_params;
+    }
+    BeginDraw(pipeline, state, is_indexed, true, ctx, verify_draw ? &verify : nullptr);
+
+    ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                 : sizeof(VkDrawIndirectCommand)));
+    const Pipeline* const pipe = pipeline; // its handle taken where recorded
+    const vk::Buffer args = checked_args;
+    const u64 args_offset = checked_offset;
+    const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
+    const u64 counts_offset = count_address != 0 ? count_offset : 0;
+    const auto* vs_crumb = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+    const auto* ps_crumb = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const Breadcrumbs::Crumb crumb{
+        .kind = Breadcrumbs::Kind::DrawIndirect,
+        .hash = {vs_crumb ? vs_crumb->pgm_hash : 0, ps_crumb ? ps_crumb->pgm_hash : 0},
+        .program = {vs_crumb ? vs_crumb->ProgramBase() : 0,
+                    ps_crumb ? ps_crumb->ProgramBase() : 0},
+        .address = indirect.args,
+        .count = {max_count, stride, 0},
+    };
+    if (auto* profiler = GpuProfiler::Get()) {
+        static const bool per_draw = bb_env_on("BB_GPU_PROFILE_DRAWS");
+        if (per_draw) {
+            const u64 vs = crumb.hash[0], ps = crumb.hash[1];
+            const u64 key = (vs * 0x9E3779B97F4A7C15ull) ^ (ps + 0x7654321ull);
+            profiler->MarkInPass(key, [&] {
+                return fmt::format("indirect draw vs {:016x} ps {:016x} max {}{}", vs, ps, max_count,
+                                   counts ? " counted" : "");
+            });
+        }
+    }
+    scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+        if (is_indexed) {
+            if (counts) {
+                cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
+                                                stride);
+            } else {
+                cmdbuf.drawIndexedIndirect(args, args_offset, max_count, stride);
+            }
+        } else if (counts) {
+            cmdbuf.drawIndirectCount(args, args_offset, counts, counts_offset, max_count, stride);
+        } else {
+            cmdbuf.drawIndirect(args, args_offset, max_count, stride);
+        }
+    });
+    // BB_SHADER_V2=verify2: compare the real pass (see DrawRecord).
+    if (verify2_draw) {
+        Verify2End(pipeline, state, is_indexed, ctx, verify);
+    }
+
+    ResetBindings(false, ctx);
+    scheduler.KickRecording();
+}
+
+void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingContext& ctx,
+                               bool is_indexed, u32 index_offset) {
+    const auto& regs = Regs();
+    BB_SECTION(Motion);
+    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto [base_vertex, first_instance] =
+        GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
+    const u32 index_size =
+        regs.index_buffer_type.index_type == Gcn::IndexType::Index16 ? 2u : 4u;
+    const VAddr index_address = is_indexed
+        ? regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size : 0;
+    // Without a character-size skeleton the draw is gated on its bone palette changing
+    // since last frame (model constants follow the camera, the palette does not). The
+    // check comes first: most gated draws are static world pieces with long index lists.
+    static const bool all_motion = bb_env_on("BB_OBJECT_MOTION_ALL");
+    // Instanced draws (foliage) hash their per-instance matrices into the draw's identity and
+    // every draw anchors its object by the first bone's translation (Motion::Draw, Anchor).
+    const u32 instances = regs.num_instances.NumInstances();
+    // BB_V2_INSTANCE_MOTION: a v2 program that takes a world matrix per instance and has no
+    // bones: its instances find their history by the hash of their matrices, not by their
+    // index and the draw's instance count (culling repacks them every frame).
+    const GcnV2::Plan::MotionPlan* instance_plan = nullptr;
+    if (instances > 1 && V2InstanceMotionEnabled() && object_motion->Enabled()) {
+        const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+        if (plan != nullptr && plan->has_instance_matrix && !plan->has_bone_palette &&
+            HashV2Instances(*plan, instances, first_instance)) {
+            instance_plan = plan;
+        }
+    }
+    // BB_V2_MOTION_LOG=1: the first instanced draws that have an instance matrix in the plan.
+    static const bool motion_log = bb_env_on("BB_V2_MOTION_LOG");
+    if (motion_log && instances > 1) {
+        static u32 told = 0;
+        const auto* plan = pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+        if (plan != nullptr && plan->has_instance_matrix && told++ < 24) {
+            std::printf("V2 instance motion: vs %016llx instances %u first %u bones %d "
+                        "procedural %d hashed %d (stride %u, buffer %llu bytes)\n",
+                        (unsigned long long)vs.pgm_hash, instances, first_instance,
+                        int(plan->has_bone_palette), int(plan->has_procedural_vertex_offset),
+                        int(instance_plan != nullptr), v2_motion.instance_stride,
+                        (unsigned long long)v2_motion.instance_size);
+        }
+    }
+    bool gated = !all_motion && instance_plan == nullptr;
+    u64 palette = 0, instance_data = 0;
+    Motion::Anchor anchor{};
+    if (instance_plan == nullptr) {
+    BB_SECTION(MotionHash);
+    for (const auto& resource : vs.buffers) {
+        if (resource.IsSpecial()) continue;
+        const auto buffer = resource.GetSharp(vs);
+        const u32 size = buffer.GetSize();
+        if (!buffer.Valid() || buffer.GetStride() != 16) continue;
+        const auto role = Motion::ClassifyBuffer(size);
+        if (role == Motion::BufferRole::Other) continue;
+        const VAddr address = buffer.base_address;
+        if (!memory->IsValidGpuMapping(address, 0) ||
+            memory->ClampRangeSize(address, size) != size) {
+            continue;
+        }
+        const void* data = reinterpret_cast<const void*>(address);
+        if (!anchor.valid) {
+            const float* bone = static_cast<const float*>(data);
+            anchor = {bone[3], bone[7], bone[11], true};
+        }
+        // The instances' 3x4 world matrices (a 48-byte stride buffer) up to the instance count;
+        // past them and in the other buffers the game leaves per-frame data.
+        if (instances > 1 && size % 48 == 0) {
+            instance_data = XXH3_64bits_withSeed(data, std::min<u64>(size, u64(instances) * 48),
+                                                 instance_data | 1);
+        }
+        if (role == Motion::BufferRole::Skeleton) {
+            gated = false;
+        } else if (gated) {
+            palette = XXH3_64bits_withSeed(data, size, palette);
+        }
+    }
+    }
+    if (object_motion->Tracing()) {
+        std::printf("Motion trace: vs %016llx geometry %llx indices %llx count %u inst %u gated %d",
+                    (unsigned long long)vs.pgm_hash, (unsigned long long)motion_geometry,
+                    (unsigned long long)index_address, regs.num_indices,
+                    regs.num_instances.NumInstances(), int(gated));
+        for (const auto& resource : vs.buffers) {
+            if (resource.IsSpecial()) continue;
+            const auto buffer = resource.GetSharp(vs);
+            if (!buffer.Valid() || buffer.GetStride() != 16) continue;
+            const u32 size = buffer.GetSize();
+            const VAddr address = buffer.base_address;
+            std::printf(" | buf %u @%llx", size, (unsigned long long)address);
+            if (size >= 48 && memory->IsValidGpuMapping(address, 0) &&
+                memory->ClampRangeSize(address, 48) == 48) {
+                const float* m = reinterpret_cast<const float*>(address);
+                std::printf(" t0 %.2f %.2f %.2f", m[3], m[7], m[11]);
+                const u32 head = std::min<u32>(size, regs.num_instances.NumInstances() * 48);
+                std::printf(" h %08x/%08x", u32(XXH3_64bits(m, size)), u32(XXH3_64bits(m, head)));
+            }
+        }
+        std::printf("\n");
+    }
+    ctx.push_data.motion_param = 0;
+    bool moving = !gated;
+    if (!moving) {
+        BB_SECTION(MotionGate);
+        moving = object_motion->Moving({.shader = vs.pgm_hash,
+                                         .geometry = motion_geometry,
+                                         .indices = index_address,
+                                         .index_count = regs.num_indices,
+                                         .instances = instances,
+                                         .first_instance = first_instance},
+                                        palette, anchor);
+    }
+    if (moving) {
+        Motion::VertexRange range{base_vertex, regs.num_indices};
+        u64 topology = 0;
+        if (is_indexed) {
+            range = {};
+            const u64 bytes = u64(regs.num_indices) * index_size;
+            if (index_address && memory->IsValidGpuMapping(index_address, 0) &&
+                memory->ClampRangeSize(index_address, bytes) == bytes) {
+                const bool restart = regs.enable_primitive_restart != 0;
+                const u32 count = regs.num_indices;
+                BB_SECTION(MotionIndex);
+                const auto scanned = object_motion->IndexRange(
+                    {index_address, count, index_size, s32(base_vertex), restart}, [&] {
+                        const auto* data = reinterpret_cast<const void*>(index_address);
+                        const auto scan_range =
+                            index_size == 2
+                                ? Motion::IndexedRange(
+                                      std::span(static_cast<const u16*>(data), count),
+                                      s32(base_vertex), restart)
+                                : Motion::IndexedRange(
+                                      std::span(static_cast<const u32*>(data), count),
+                                      s32(base_vertex), restart);
+                        return Motion::IndexRangeCache::Result{scan_range,
+                                                               XXH3_64bits(data, bytes)};
+                    });
+                range = scanned.range;
+                topology = scanned.topology;
+            }
+        }
+        BB_SECTION(MotionPrepare);
+        if (instance_plan != nullptr) {
+            ctx.push_data.motion_param = object_motion->PrepareInstancedDraw({
+                .shader = vs.pgm_hash,
+                .geometry = motion_geometry,
+                .indices = index_address,
+                .topology = topology,
+                .index_count = regs.num_indices,
+                .instances = instances,
+                .first_instance = first_instance,
+                .vertices = range,
+            }, v2_instance_hashes, !instance_plan->has_procedural_vertex_offset ||
+                                       v2_motion.camera_relative);
+        } else
+        ctx.push_data.motion_param = object_motion->PrepareDraw({
+            .shader = vs.pgm_hash,
+            .geometry = motion_geometry,
+            .indices = index_address,
+            .topology = topology,
+            .instance_data = instance_data,
+            .index_count = regs.num_indices,
+            .instances = instances,
+            .first_instance = first_instance,
+            .vertices = range,
+        }, anchor);
+    }
+}
+
+void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
+                           bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx,
+                           const VerifyDraw* verify) {
+    // BB_DRAW_SPLIT=verify: this is the record phase; everything before it (BindResources,
+    // BeginRendering, the vertex/index resolves, ScaleToTarget, the motion parameters) is
+    // preparation and may fill the context. The record phase must only read it. The snapshot
+    // and the check are out of line: when the split is not being verified, the record path
+    // pays one predictable branch.
+    const bool split_verify = draw_split_verify;
+    if (split_verify) {
+        CaptureDrawSplit(ctx);
+    }
+    draw_jitter = {};
+    // BB_INF_TAA_JITTER: the scene's sub-pixel shift is a viewport offset, not a changed
+    // projection matrix. It moves every rasterized draw by the same fraction of a pixel, whether
+    // its vertex shader builds clip.xy from the camera constant buffer or from a per-instance
+    // MVP that already contains the camera; the depth prepass and the G-buffer therefore land on
+    // the same pixel grid. Stage A marked the scene draws; the packet carries the frame's phase.
+    const bool stage_b = DrawPipe::OnStageB();
+    const u32 jitter_phase = stage_b ? packet_jitter_phase : inf_jitter_phase;
+    const bool scene_draw = stage_b ? packet_jitter_scene != 0 : jitter_scene_draw;
+
+    if (scene_draw && inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled()) {
+        draw_jitter = inf_taa_fsr->JitterForPhase(jitter_phase);
+    } else if (jitter_eligible && upscaler->Enabled() && ctx.db_desc.first &&
+               ctx.db_desc.first == camera_motion->Depth()) {
+        // The generic upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
+        draw_jitter = upscaler->Jitter();
+    }
+    // BB_SHADER_V2=verify2: the pass's clears were stored when it began; the snapshot and the
+    // replay must not clear again. The caller's `state` still carries them for its own uses.
+    const bool verify2 = verify != nullptr && ShaderV2::Verify2();
+    // The cleared copy only exists for verify2: a 300-byte copy per draw for nothing was ~1 %
+    // of the draw thread.
+    RenderState verify_state;
+    const RenderState* draw_state_ptr = &state;
+    if (verify2) {
+        verify_state = state;
+        for (u32 i = 0; i < verify_state.num_color_attachments; ++i) {
+            verify_state.color_attachments[i].is_clear = 0;
+        }
+        verify_state.depth_stencil_attachment.depth_clear = false;
+        verify_state.depth_stencil_attachment.stencil_clear = false;
+        draw_state_ptr = &verify_state;
+    }
+    const RenderState& draw_state = *draw_state_ptr;
+    // BB_SHADER_V2=verify: the same draw with the old modules and with the v2 pair into scratch
+    // targets, compared after a finish. Before this draw's own state is recorded: the finish
+    // starts a new command buffer, so the vertex binds and the pass are recorded again below.
+    // verify2: snapshot the real pass's targets here (after its clears, before the v2 draw) and
+    // reopen the pass without clears; the draw below is the real one.
+    if (verify != nullptr) {
+        if (verify2) {
+            Verify2Begin(pipeline, state, is_indexed, ctx, *verify);
+        } else {
+            VerifyV2Draw(pipeline, state, is_indexed, ctx, *verify);
+        }
+    }
+    // A new render pass sets its viewports and scissors again, even when the state tracker has
+    // them already: single frames were drawn with the 960x540 viewport of the passes before (the
+    // final picture in the top-left quarter, black around it; docs/Flicker_video_2026-10-17.ru.md).
+    // BB_DYNAMIC_STATE_ALWAYS=1 (diagnostics): all dynamic state again at every draw.
+    static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
+    const bool pass_starts = scheduler.WillBeginRendering(draw_state);
+    if (pass_starts && scheduler.PendingPassCut()) {
+        // BB_PASS_MT: the deferred segment cut must happen at the pass boundary but before this
+        // draw's dynamic state is recorded, or the new segment's first draws have none
+        // (validation VUID 04876...). EndRendering first: a cut inside an open pass would end the
+        // command buffer with the pass still open.
+        scheduler.EndRendering();
+        scheduler.CutPendingSegmentBeforePass();
+        // A cut that became pending after the draw's vertex/index commands were recorded leaves
+        // them in the previous segment; record them again in the new one.
+        EmitVertexBuffers(ctx);
+        if (is_indexed) {
+            EmitIndexBuffer(ctx);
+        }
+    }
+    if (dynamic_always) {
+        scheduler.GetDynamicState().Invalidate();
+    } else if (pass_starts) {
+        scheduler.GetDynamicState().InvalidateViewports();
+    }
+    UpdateDynamicState(pipeline, is_indexed, ctx);
+    // BB_DISPLAY_WATCH=1 (diagnostics): every draw into a display buffer, with its sizes and state.
+    static const bool display_watch = bb_env("BB_DISPLAY_WATCH") != nullptr;
+    // BB_DISPLAY_WATCH_TARGET=addr: also every draw into that color target.
+    static const VAddr watch_target = [] {
+        const char* env = bb_env("BB_DISPLAY_WATCH_TARGET");
+        return env ? VAddr(std::strtoull(env, nullptr, 16)) : VAddr{0};
+    }();
+    if (display_watch && Regs().color_buffers[0] &&
+        (FrameCapture::IsDisplayBuffer(Regs().color_buffers[0].Address()) ||
+         Regs().color_buffers[0].Address() == watch_target)) {
+        const auto& rvp = Regs().viewports[0];
+        std::printf("Display watch regs: vp0 %g %g %g %g vte %#x jitter %g,%g new pass %d\n", rvp.xscale,
+                    rvp.xoffset, rvp.yscale, rvp.yoffset, std::bit_cast<u32>(Regs().viewport_control),
+                    draw_jitter[0], draw_jitter[1], int(scheduler.WillBeginRendering(draw_state)));
+        const auto& ds = scheduler.GetDynamicState();
+        const auto& vps = ds.CurrentViewports();
+        const auto& scs = ds.CurrentScissors();
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const auto& image = texture_cache.GetImage(ctx.cb_descs[0].first).info;
+        std::printf("Display watch: gpu frame %llu flips %llu vs %08x ps %08x pass %ux%u image %ux%u scale %g,%g "
+                    "vp %g,%g %gx%g sc %d,%d %ux%u clipoff %d push %g,%g,%g,%g\n",
+                    (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed),
+                    (unsigned long long)FrameCapture::Flips(),
+                    u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), u32(ps ? ps->pgm_hash : 0),
+                    draw_state.width, draw_state.height, image.size.width, image.size.height, target_scale[0],
+                    target_scale[1], vps.empty() ? 0.f : vps[0].x, vps.empty() ? 0.f : vps[0].y,
+                    vps.empty() ? 0.f : vps[0].width, vps.empty() ? 0.f : vps[0].height,
+                    scs.empty() ? 0 : scs[0].offset.x, scs.empty() ? 0 : scs[0].offset.y,
+                    scs.empty() ? 0u : scs[0].extent.width, scs.empty() ? 0u : scs[0].extent.height,
+                    int(Regs().IsClipDisabled()), ctx.push_data.xscale, ctx.push_data.xoffset,
+                    ctx.push_data.yscale, ctx.push_data.yoffset);
+    }
+    MarkPass(pipeline, draw_state, ctx);
+    const bool pass_begins = scheduler.WillBeginRendering(draw_state);
+    if (occlusion) {
+        occlusion->SetPassScale(target_scale[0] * target_scale[1]); // samples at the game's size
+    }
+    if (PassMt::Enabled()) {
+        PassMt::NoteGeneration(PassGeneration());
+    }
+    scheduler.BeginRendering(draw_state);
+    if (pass_begins) {
+        // A new render pass resolves its attachments and layouts: a memo captured in the old
+        // one must not be replayed into it.
+        V2SetSkip::Invalidate();
+    }
+    // BB_GPU_PROFILE_DRAWS=1: the pass's beginning (what its boundary recorded, its load ops) apart
+    // from its draws.
+    if (auto* profiler = GpuProfiler::Get(); profiler && pass_begins) {
+        static const bool per_draw = bb_env_on("BB_GPU_PROFILE_DRAWS");
+        if (per_draw) {
+            profiler->MarkInPass(0xB361'0000ull, [] { return std::string{"(a pass begun: boundary, load ops)"}; });
+        }
+    }
+    // Push constants after the pass begins: beginning it may record the occlusion results' compute
+    // dispatch (OcclusionQueries::Suspend), and the driver keeps one set of push constants for
+    // compute and graphics. Its 8 bytes over xoffset/yoffset drew single frames shifted by half the
+    // screen (docs/Flicker_2026-10-18.ru.md).
+    RecordDrawBindings(*pipeline, ctx);
+    if (split_verify) {
+        CheckDrawSplit(ctx);
+    }
+}
+
+
+} // namespace Vulkan

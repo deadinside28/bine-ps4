@@ -520,6 +520,10 @@ private:
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                     bool is_indexed, u32 index_offset);
+    /// DrawRecord's object/instance motion: the history anchor, the index range and the v2
+    /// instance hashes of the draw (raster_indirect.cpp).
+    void PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingContext& ctx, bool is_indexed,
+                       u32 index_offset);
     static bool DrawPipeWanted();
     bool UseDrawPipe() const;
     bool OnStageA() const;
