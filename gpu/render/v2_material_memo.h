@@ -12,6 +12,7 @@
 #include <span>
 
 #include "common/types.h"
+#include "render/v2_bind_tables.h"
 #include "shader/abi_v2/bindless.h"
 #include "textures/types.h"
 
@@ -42,12 +43,12 @@ struct V2MaterialBundleEntry {
     std::array<V2MaterialImage, Shader::AbiV2::BindlessMaxStageImages> images{};
 };
 
-/// Fixed-size, 2-way set-associative per-stage cache (64 sets, 128 entries). It belongs to one
-/// DrawBindingContext (heap-allocated there), never to a thread: two preparation workers must not
-/// share entries without a lock.
+/// Fixed-size, 2-way set-associative per-stage cache (512 sets, 1024 entries: a scene's material
+/// tables, not only the previous frame's). It belongs to one DrawBindingContext (heap-allocated
+/// there), never to a thread: two preparation workers must not share entries without a lock.
 class V2MaterialBundleCache {
 public:
-    static constexpr u32 Sets = 64;
+    static constexpr u32 Sets = 512;
     static constexpr u32 Ways = 2;
 
     /// The entry matching the key exactly, or null. A hit takes a new use serial.
@@ -78,5 +79,16 @@ private:
 /// pointer/offset is unusable; the caller then leaves the draw to the normal resolver.
 [[nodiscard]] bool MaterialChunkHash(u16 table_mask, const u32* table_min, const u32* table_max,
                                      std::span<const u32> flat, u64& out);
+
+/// The same table half, preferring stage A's snapshot of the roots: when every root of
+/// `table_mask` is covered by `staged`, the bytes are hashed directly from the packet's copy
+/// (BB_V2_STAGEA_TABLES). That copy is what the draw saw, so the hash is valid even while the
+/// constant engine rewrites the ring, and no ChunkEpoch trap walk is needed. A root outside the
+/// snapshot falls back to MaterialChunkHash. `table_mask == 0` (all descriptor words inline) is
+/// valid: the flat hash already covers them.
+[[nodiscard]] bool MaterialStagedOrChunkHash(u16 table_mask, const u32* table_min,
+                                             const u32* table_max, std::span<const u32> flat,
+                                             std::span<const V2BindTables::StagedTable> staged,
+                                             u64& out);
 
 } // namespace Vulkan

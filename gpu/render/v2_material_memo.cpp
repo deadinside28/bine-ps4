@@ -4,6 +4,8 @@
 
 #include <bit>
 
+#include <xxhash.h>
+
 #include "memory/chunk_epoch.h"
 
 namespace Vulkan {
@@ -99,6 +101,49 @@ bool MaterialChunkHash(u16 table_mask, const u32* table_min, const u32* table_ma
         hash = (hash ^ first) * FnvPrime;
         hash = (hash ^ size) * FnvPrime;
         hash = (hash ^ ChunkEpoch::Digest(lo, size)) * FnvPrime;
+    }
+    out = hash;
+    return true;
+}
+
+bool MaterialStagedOrChunkHash(u16 table_mask, const u32* table_min, const u32* table_max,
+                               std::span<const u32> flat,
+                               std::span<const V2BindTables::StagedTable> staged, u64& out) {
+    // Inline image words only: nothing a guest table rewrite could change behind the flat hash.
+    if (table_mask == 0) {
+        out = FnvOffset;
+        return true;
+    }
+    std::array<const V2BindTables::StagedTable*, Shader::NUM_USER_DATA_REGS> by_root{};
+    for (const auto& entry : staged) {
+        if (entry.root < by_root.size()) {
+            by_root[entry.root] = &entry;
+        }
+    }
+    u64 hash = FnvOffset ^ table_mask;
+    u16 remaining = table_mask;
+    while (remaining != 0) {
+        const u32 root = u32(std::countr_zero(remaining));
+        remaining = u16(remaining & (remaining - 1));
+        if (root + 1 >= flat.size()) {
+            break;
+        }
+        const VAddr table =
+            (VAddr(flat[root]) | (VAddr(flat[root + 1]) << 32)) & 0xFFFFFFFFFFFFull;
+        const u64 first = table_min[root];
+        const u64 last = table_max[root];
+        const V2BindTables::StagedTable* cover = by_root[root];
+        if (table == 0 || last <= first || cover == nullptr || cover->size < last) {
+            // Not in stage A's snapshot: the live guest copy needs the trap- and epoch-checked
+            // digest, exactly as before.
+            return MaterialChunkHash(table_mask, table_min, table_max, flat, out);
+        }
+        const u64 size = last - first;
+        hash = (hash ^ u64(root)) * FnvPrime;
+        hash = (hash ^ table) * FnvPrime;
+        hash = (hash ^ first) * FnvPrime;
+        hash = (hash ^ size) * FnvPrime;
+        hash ^= XXH3_64bits_withSeed(cover->data + first, size, hash);
     }
     out = hash;
     return true;

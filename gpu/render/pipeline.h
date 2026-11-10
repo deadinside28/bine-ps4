@@ -117,6 +117,12 @@ public:
         return v2_storage_buffer_stages;
     }
 
+    /// The v2 stages (as a `1 << sw_stage` mask) whose non-aligned V# offsets may be passed in
+    /// PushData::buf_offsets: every other stage of the draw is v2 too or binds no guest buffer.
+    [[nodiscard]] u32 V2OffsetsExclusiveStages() const noexcept {
+        return v2_offsets_exclusive_stages;
+    }
+
     struct V2StageSummary {
         std::array<V2SetSkip::TableBindingMemo, Shader::NUM_USER_DATA_REGS> tables{};
         std::array<u32, Shader::NUM_USER_DATA_REGS> root_max_bytes{};
@@ -139,6 +145,9 @@ public:
         u16 material_table_mask = 0;
         std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_min{};
         std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_max{};
+        /// The plan descriptors that are not sampled images or samplers, in descriptor order.
+        /// The binder's fast paths walk only these to bind tables, buffers and GDS.
+        std::vector<u16> non_image_descriptors;
     };
 
     /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).
@@ -240,6 +249,7 @@ protected:
     bool uses_push_descriptors{};
     u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
     u32 v2_storage_buffer_stages = 0; ///< v2 stages with V# StorageBuffer or written buffers
+    u32 v2_offsets_exclusive_stages = 0; ///< v2 stages whose buf_offsets slots no old stage shares
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)

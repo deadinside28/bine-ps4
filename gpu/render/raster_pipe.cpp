@@ -438,7 +438,7 @@ bool RingDedupOn(bool integrated) {
 
 bool Rasterizer::CopyRingDeduplicated(
     u32 index, VAddr address, u64 size, u64 alignment,
-    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out) {
+    boost::container::static_vector<RingBinding, MaxRingBindings>& out) {
     // The last copy of each (address, size), direct-mapped; hashed with 128 bits (equal bytes).
     struct Slot {
         VAddr address = 0;
@@ -567,10 +567,22 @@ void Rasterizer::NoteStreamWrite(VAddr address, u64 size) {
 
 bool Rasterizer::CopyRingMemoized(
     u32 index, VAddr address, u64 size, u64 alignment,
-    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out,
-    bool probe_only, bool skip_lookup) {
+    boost::container::static_vector<RingBinding, MaxRingBindings>& out, bool probe_only,
+    bool skip_lookup, RingCopyMemo* memo) {
     if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD) {
         return false;
+    }
+    u8* capture = nullptr;
+    bool captured_bytes = false;
+    if (memo != nullptr) {
+        u8* const capture_buffer = memo->capture;
+        const u32 capture_capacity = memo->capture_capacity;
+        *memo = {};
+        if (capture_buffer != nullptr && capture_capacity >= size) {
+            capture = capture_buffer;
+            memo->capture = capture;
+            memo->capture_capacity = capture_capacity;
+        }
     }
     if (!ring_memo) {
         if (probe_only) {
@@ -716,10 +728,23 @@ bool Rasterizer::CopyRingMemoized(
                 u8* shadow = ring_memo_shadow.get() + size_t{slot} * RingMemoShadowBytes;
                 memory->CopySparseMemory(address, shadow, size);
                 std::memcpy(dst, shadow, size);
+                if (capture != nullptr) {
+                    std::memcpy(capture, shadow, size);
+                }
             } else if (src_bytes != nullptr) {
                 std::memcpy(dst, src_bytes, size);
+                if (capture != nullptr) {
+                    std::memcpy(capture, src_bytes, size);
+                }
             } else if (const u8* in_place = memory->DirectRead(address, size)) {
                 std::memcpy(dst, in_place, size);
+                if (capture != nullptr) {
+                    std::memcpy(capture, in_place, size);
+                }
+            } else if (capture != nullptr) {
+                // One sparse read: the capture is the source of the ring copy.
+                memory->CopySparseMemory(address, capture, size);
+                std::memcpy(dst, capture, size);
             } else {
                 memory->CopySparseMemory(address, dst, size);
             }
@@ -733,6 +758,7 @@ bool Rasterizer::CopyRingMemoized(
             }
             entry = {address, size, pre_stamp.Finalize(address, size), generation, tick, alloc_at,
                      stream_write_seq};
+            captured_bytes = capture != nullptr;
             ++ring_memo_misses;
         }
     }
@@ -759,6 +785,10 @@ bool Rasterizer::CopyRingMemoized(
         ring_memo_hits = ring_memo_misses = ring_memo_stale = ring_memo_ring_old = ring_memo_full =
             ring_memo_saved = 0;
         ring_memo_verify_checked = ring_memo_verify_bad = 0;
+    }
+    if (memo != nullptr) {
+        memo->at = entry.at;
+        memo->captured = captured_bytes;
     }
     out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
     return true;
@@ -894,7 +924,7 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out,
+                           boost::container::static_vector<RingBinding, MaxRingBindings>& out,
                            std::vector<u8>& v2_roots, const Gcn::ComputeProgram* cs, bool v2_stage,
                            bool v2_flat, bool v2_needs_buffers,
                            const Pipeline::V2StageSummary* v2_summary) {
@@ -902,7 +932,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     static const bool v2_stagea_skip = !bb_env_off("BB_V2_STAGEA_SKIP");
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
-    if (v2_stage && !v2_needs_buffers && v2_stagea_skip && cs == nullptr && !jitter_camera_draw &&
+    if (v2_stage && v2_stagea_skip && cs == nullptr && !jitter_camera_draw &&
         !ShaderV2::Verify() && !ShaderV2::Verify2()) {
         if (v2_summary != nullptr && v2_summary->pending_read_mask != 0) {
             const auto flat = stage.FlatUserData();
@@ -929,15 +959,42 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 }
                 bool copied = false;
                 if (stagea_tables) {
+                    if (!v2_root_cache) {
+                        v2_root_cache =
+                            std::make_unique<std::array<V2RootCacheSlot, V2RootCacheSlots>>();
+                    }
+                    auto& cache_slot =
+                        (*v2_root_cache)[size_t((addr >> 6) & (V2RootCacheSlots - 1))];
+                    RingCopyMemo copy_memo;
+                    copy_memo.capture = cache_slot.data.data();
+                    copy_memo.capture_capacity = u32(cache_slot.data.size());
                     copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes, alignment,
-                                              out);
+                                              out, /*probe_only=*/false, /*skip_lookup=*/false,
+                                              &copy_memo);
                     if (copied) {
                         RingBinding& binding = out.back();
                         const size_t blob_offset = v2_roots.size();
                         binding.address = blob_offset;
                         v2_roots.resize(blob_offset + read_bytes);
-                        memory->CopySparseMemory(addr, v2_roots.data() + blob_offset,
-                                                 read_bytes);
+                        u8* const dst = v2_roots.data() + blob_offset;
+                        if (cache_slot.address == addr && cache_slot.size == read_bytes &&
+                            cache_slot.at == copy_memo.at) {
+                            // The ring memo served the same bytes: the ordinary-memory copy
+                            // from the last visit is still this draw's root table.
+                            std::memcpy(dst, cache_slot.data.data(), read_bytes);
+                        } else {
+                            if (!copy_memo.captured) {
+                                // A content-identical copy elsewhere in the ring filled no
+                                // capture: read the guest bytes once into both copies.
+                                memory->CopySparseMemory(addr, dst, read_bytes);
+                                std::memcpy(cache_slot.data.data(), dst, read_bytes);
+                            } else {
+                                std::memcpy(dst, cache_slot.data.data(), read_bytes);
+                            }
+                            cache_slot.address = addr;
+                            cache_slot.size = read_bytes;
+                            cache_slot.at = copy_memo.at;
+                        }
                     }
                 }
                 if (!copied) {
@@ -950,10 +1007,12 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 }
             }
         }
-        if (v2_flat) {
-            CollectV2FlatRecord(stage, alignment, out);
+        if (!v2_needs_buffers) {
+            if (v2_flat) {
+                CollectV2FlatRecord(stage, alignment, out);
+            }
+            return;
         }
-        return;
     }
     const PreparedStage* prepared_stage = nullptr;
     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
@@ -1418,7 +1477,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
-    thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>,
+    thread_local std::array<boost::container::static_vector<RingBinding, MaxRingBindings>,
                             Shader::MaxStageTypes>
         rings;
     // BB_V2_STAGEA_TABLES: the v2 SRT root bytes as they were when this packet was decoded, in
