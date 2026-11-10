@@ -107,6 +107,12 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* buffer, u64 offset, u64 
     if (global_write) {
         return true; // a paged write may have touched it (AccessGlobal)
     }
+    if (!check_read && !bool(pending_writes)) {
+        return false;
+    }
+    if (size == 0) {
+        return false;
+    }
     const u64 id = reinterpret_cast<u64>(buffer);
     const u64 last = offset + size - 1;
     return accesses.Overlaps(id, offset, last, AccessTracker::Kind::Write) ||

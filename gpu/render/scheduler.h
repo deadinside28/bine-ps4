@@ -35,6 +35,7 @@
 namespace Vulkan {
 
 class Instance;
+struct MultiDrawState;
 
 /// An attachment of a render pass: its view and layout, and whether (and to what) it is
 /// cleared when the pass begins.
@@ -178,6 +179,7 @@ public:
             direct_recordings.fetch_add(1, std::memory_order_relaxed);
             TraceDirectRecording(__builtin_return_address(0));
         }
+        InvalidateCommandDedup();
         return current_cmdbuf;
     }
 
@@ -284,6 +286,47 @@ public:
         return !workers.empty() && !direct_mode &&
                !BbToggle::Disabled(BbToggle::ThreadedRecording);
     }
+
+    [[nodiscard]] const Instance& GetInstance() const noexcept {
+        return instance;
+    }
+    [[nodiscard]] u64 CommandBufferEpoch() const noexcept {
+        return command_buffer_epoch;
+    }
+    [[nodiscard]] u64 PassEpoch() const noexcept {
+        return pass_epoch;
+    }
+    [[nodiscard]] u64 ChunkEpoch() const noexcept {
+        return chunk_epoch;
+    }
+    void InvalidatePassDedup() noexcept {
+        ++pass_epoch;
+        ++chunk_epoch;
+    }
+    void InvalidateCommandDedup() noexcept {
+        ++command_buffer_epoch;
+        ++pass_epoch;
+        ++chunk_epoch;
+    }
+    [[nodiscard]] const void* LastRecordedCommand() const noexcept {
+        return record_chunk ? record_chunk->LastCommand() : nullptr;
+    }
+    void* TryAllocateCurrentChunk(size_t bine_bytes, size_t bine_align) {
+        ProducerScope bine_producer{*this, "TryAllocateCurrentChunk"};
+        if (!IsRecordingDeferred()) {
+            return nullptr;
+        }
+        return CurrentChunk().Allocate(bine_bytes, bine_align);
+    }
+    void* AllocateChunkBytes(size_t bine_bytes, size_t bine_align, size_t bine_reserveAfter = 128) {
+        ProducerScope bine_producer{*this, "AllocateChunkBytes"};
+        if (!IsRecordingDeferred()) {
+            return nullptr;
+        }
+        ReserveRecordData(bine_bytes + bine_align + bine_reserveAfter);
+        return CurrentChunk().Allocate(bine_bytes, bine_align);
+    }
+    MultiDrawState& GetMultiDrawState();
 
     /// Bytes recorded into the current chunk (BB_DRAW_SPLIT=verify: did preparation record?).
     /// Producer thread only.
@@ -469,6 +512,7 @@ private:
     /// Moves the full current chunk aside; a new one takes its place (swapped in: never null).
     void RetireChunk() {
         ProducerScope bine_producer{*this, "RetireChunk"};
+        ++chunk_epoch;
         auto bine_full = AcquireChunk();
         record_chunk.swap(bine_full);
         if (bine_full) {
@@ -649,6 +693,11 @@ private:
     u64 host_copy_big_seq = 0;       ///< last note too large for the table (counts as everywhere)
     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
     std::atomic<const char*> producer_where{nullptr}; ///< and where
+    u64 command_buffer_epoch = 1;
+    u64 pass_epoch = 1;
+    u64 chunk_epoch = 1;
+    u32 pass_crumb_id = 0;
+    std::unique_ptr<MultiDrawState> multi_draw_state;
 };
 
 } // namespace Vulkan

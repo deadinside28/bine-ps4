@@ -16,9 +16,11 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include <xxhash.h>
 
 #include "bbport_button_prompts.h"
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "render/bindless.h"
 #include "render/raster_internal.h"
@@ -75,18 +77,52 @@ bool StreamStats() {
 /// description, the image it found and the view are reused without the image-description cache
 /// lookup and FindTexture. The generation and the image's own up-to-date state are rechecked on
 /// every hit, so an upload or a new view still goes through the normal path.
-struct ImageMemo {
+struct alignas(64) ImageMemo {
     std::array<u64, 4> sharp{};
-    u32 flags = 0;
-    VideoCore::TextureCache::ImageDesc desc;
+    VAddr guest_address = 0;
+    u64 guest_size = 0;
+    u64 generation = 0;
+    u64 wide_generation = 0;
+    u64 bindless_epoch = 0;
     VideoCore::ImageId raw_image_id{};
     VideoCore::ImageId bound_image_id{};
     VideoCore::TextureCache::ViewMemo view;
-    u64 generation = 0;
+    vk::ImageView cached_view{};
+    VideoCore::ImageViewInfo view_info{};
+    u32 flags = 0;
+    u32 bindless_index = Bindless::InvalidIndex;
+    vk::ImageLayout bindless_layout = vk::ImageLayout::eUndefined;
+    u8 bindless_kind = 0xFF;
     bool valid = false;
 };
 
-constexpr u32 ImageMemoSlots = 256;
+constexpr u32 ImageMemoSlots = 8192;
+
+struct V2SamplerMemo {
+    u64 raw_lo = 0;
+    u64 raw_hi = 0;
+    u64 params = 0;
+    VAddr border_base = 0;
+    u64 bindless_epoch = 0;
+    vk::Sampler sampler{};
+    Gcn::Sampler processed_sharp{};
+    float extra_lod_bias = 0.0f;
+    u32 bindless_index = Bindless::InvalidIndex;
+    bool valid = false;
+};
+
+constexpr u32 V2SamplerMemoSlots = 512;
+
+V2SamplerMemo& V2SamplerMemoSlot(u64 raw_lo, u64 raw_hi, u64 params) {
+    static thread_local std::unique_ptr<std::array<V2SamplerMemo, V2SamplerMemoSlots>> slots;
+    if (!slots) {
+        slots = std::make_unique<std::array<V2SamplerMemo, V2SamplerMemoSlots>>();
+    }
+    u64 hash = (raw_lo ^ (raw_hi * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+    hash = (hash ^ params) * 0x94D049BB133111EBull;
+    hash ^= hash >> 32;
+    return (*slots)[hash & (V2SamplerMemoSlots - 1)];
+}
 
 /// The 32 bytes of a T# as the memo keys them.
 [[nodiscard]] std::array<u64, 4> SharpKey(const Gcn::Image& sharp) {
@@ -128,16 +164,222 @@ ImageMemo& ImageMemoSlot(const std::array<u64, 4>& words, u32 flags) {
 /// submission cannot be handed out again before the submission completes (StreamBuffer sections
 /// remember the tick), so the descriptor may keep pointing at it.
 struct FlatMemo {
-    u64 tick = 0;
-    u32 stage = ~0u;
+    u64 stream_lap = 0;
     u32 size = 0;
     u64 offset = 0;
-    std::vector<u32> words;
+    XXH128_hash_t hash{};
 };
 
-FlatMemo& FlatMemoSlot(u32 stage_index) {
-    static thread_local std::array<FlatMemo, Shader::MaxStageTypes> slots;
-    return slots[stage_index];
+constexpr u32 FlatMemoSlots = 1024;
+
+FlatMemo& FlatMemoSlot(const XXH128_hash_t& hash) {
+    static thread_local std::unique_ptr<std::array<FlatMemo, FlatMemoSlots>> slots;
+    if (!slots) {
+        slots = std::make_unique<std::array<FlatMemo, FlatMemoSlots>>();
+    }
+    return (*slots)[hash.low64 & (FlatMemoSlots - 1)];
+}
+
+extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+
+inline bool IsRangeMappedFast(VAddr address, u32 bytes) {
+    if (address == 0 || bytes == 0) {
+        return false;
+    }
+    static thread_local std::array<uintptr_t, 4> cached_pages{~uintptr_t(0), ~uintptr_t(0),
+                                                              ~uintptr_t(0), ~uintptr_t(0)};
+    const uintptr_t p0 = uintptr_t(address) & ~uintptr_t(0xFFF);
+    const uintptr_t p1 = uintptr_t(address + bytes - 1) & ~uintptr_t(0xFFF);
+    if (p0 == p1) {
+        const size_t idx = (p0 >> 12) & 3u;
+        if (cached_pages[idx] == p0) [[likely]] {
+            return true;
+        }
+        if (!runtime_memory_is_mapped(address, bytes)) [[unlikely]] {
+            return false;
+        }
+        cached_pages[idx] = p0;
+        return true;
+    }
+    return runtime_memory_is_mapped(address, bytes) != 0;
+}
+
+struct TableMemo {
+    u64 draw_serial = 0;
+    u64 stream_lap = 0;
+    u64 cpu_epoch = 0;
+    VAddr address = 0;
+    VAddr prev_address = 0;
+    u32 bytes = 0;
+    u32 verified_bytes = 0;
+    u64 offset = 0;
+    bool has_snapshot = false;
+    std::array<u32, 64> inline_words{};
+    std::vector<u32> overflow_words;
+
+    u32* Data(u32 byte_count) {
+        const u32 words = byte_count / sizeof(u32);
+        if (words <= inline_words.size()) {
+            return inline_words.data();
+        }
+        if (overflow_words.size() < words) {
+            overflow_words.resize(words);
+        }
+        return overflow_words.data();
+    }
+};
+
+constexpr u32 TableMemoSets = 1024;
+
+TableMemo& TableMemoSlot(VAddr address, u64 cur_lap) {
+    struct Set {
+        std::array<TableMemo, 2> way{};
+        u8 victim = 0;
+    };
+    static thread_local std::unique_ptr<std::array<Set, TableMemoSets>> sets;
+    if (!sets) {
+        sets = std::make_unique<std::array<Set, TableMemoSets>>();
+    }
+    const u64 hash = (address >> 4) * 0x9E3779B97F4A7C15ull;
+    auto& set = (*sets)[(hash >> 54) & (TableMemoSets - 1)];
+    for (u32 w = 0; w < 2; ++w) {
+        if (set.way[w].address == address || set.way[w].prev_address == address) {
+            return set.way[w];
+        }
+    }
+    for (u32 w = 0; w < 2; ++w) {
+        if (set.way[w].address == 0 || set.way[w].stream_lap != cur_lap) {
+            return set.way[w];
+        }
+    }
+    // Protect verified repeat tables (pass/camera/material SRTs) from one-shot per-draw tables.
+    if (set.way[0].has_snapshot != set.way[1].has_snapshot) {
+        return set.way[set.way[0].has_snapshot ? 1 : 0];
+    }
+    return set.way[(set.victim++ & 1u)];
+}
+
+u64 SnapshotTableMemoized(VideoCore::StreamBuffer& stream, u64 alignment, u64 tick, u64 draw_serial,
+                          VAddr address, u32 bytes, u32 hint_bytes, bool stream_stats) {
+    address &= 0xFFFFFFFFFFFFull;
+    if (IsRangeMappedFast(address, bytes)) {
+        const u64 cur_lap = stream.Lap();
+        auto& memo = TableMemoSlot(address, cur_lap);
+        if (memo.draw_serial == draw_serial && memo.address == address && memo.bytes >= bytes &&
+            stream.Touch(memo.offset, memo.bytes, memo.stream_lap, tick)) {
+            return memo.offset;
+        }
+        const void* src = reinterpret_cast<const void*>(address);
+        // Untrapped CPU-hot pages do not bump cpu_change_epoch on guest stores, so cross-draw
+        // reuse always verifies the snapshot bytes directly in L1 (~3 ns for 64..256 B).
+        if (memo.address == address && memo.bytes >= bytes && memo.has_snapshot &&
+            stream.Touch(memo.offset, memo.bytes, memo.stream_lap, tick)) {
+            const u32 check_bytes = std::min(memo.bytes, std::max(bytes, hint_bytes));
+            if (std::memcmp(memo.Data(check_bytes), src, check_bytes) == 0) {
+                memo.verified_bytes = check_bytes;
+                memo.draw_serial = draw_serial;
+                return memo.offset;
+            }
+        }
+        const bool seen_before = (memo.prev_address == address);
+        memo.prev_address = address;
+        u32 copy_bytes = std::max(bytes, hint_bytes);
+        if (copy_bytes > bytes && !IsRangeMappedFast(address, copy_bytes)) {
+            copy_bytes = bytes;
+        }
+        if (stream_stats) {
+            BbStats::v2_table_bytes.fetch_add(copy_bytes, std::memory_order_relaxed);
+            BbStats::v2_table_copies.fetch_add(1, std::memory_order_relaxed);
+        }
+        const auto [mapped, offset] = stream.Map(copy_bytes, alignment);
+        ASSERT_MSG(mapped != nullptr, "v2 table: no room in the stream buffer");
+        std::memcpy(mapped, src, copy_bytes);
+        stream.Commit();
+        const u64 new_lap = stream.Lap();
+        memo.draw_serial = draw_serial;
+        memo.stream_lap = new_lap;
+        memo.address = address;
+        memo.bytes = copy_bytes;
+        memo.offset = offset;
+        if (seen_before) {
+            memo.verified_bytes = copy_bytes;
+            memo.has_snapshot = true;
+            std::memcpy(memo.Data(copy_bytes), src, copy_bytes);
+        } else {
+            memo.verified_bytes = 0;
+            memo.has_snapshot = false;
+        }
+        return offset;
+    }
+    if (stream_stats) {
+        BbStats::v2_table_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        BbStats::v2_table_copies.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto [mapped, offset] = stream.Map(bytes, alignment);
+    ASSERT_MSG(mapped != nullptr, "v2 table: no room in the stream buffer");
+    V2BindTables::Snapshot(address, bytes,
+                           std::span<u32>{reinterpret_cast<u32*>(mapped), bytes / sizeof(u32)});
+    stream.Commit();
+    return offset;
+}
+
+constexpr u32 MaxTexSetDescriptors = 64;
+constexpr u32 MaxTexSetImages = 48;
+constexpr u32 MaxTexSetWords = MaxTexSetDescriptors * 8;
+constexpr u32 V2TexSetMemoSlots = 2048;
+
+struct V2TexSetImageEntry {
+    VideoCore::ImageId raw_id{};
+    VideoCore::ImageId image_id{};
+    const void* backing = nullptr;
+    VAddr guest_address = 0;
+    u64 guest_size = 0;
+    u64 generation = 0;
+    vk::ImageLayout expected_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+};
+
+struct V2TexSetMemo {
+    u64 pgm_hash = 0;
+    u64 state_sig = 0;
+    VAddr border_base = 0;
+    u64 readable_mask = 0;
+    u64 wide_gen = 0;
+    u64 release_epoch = 0;
+    u32 word_count = 0;
+    u16 num_valid_images = 0;
+    u16 non_bindless_count = 0;
+    bool bindless = false;
+    bool valid = false;
+    Shader::AbiV2::BindlessPushData bindless_push{};
+    std::array<u32, MaxTexSetWords> words{};
+    std::array<V2TexSetImageEntry, MaxTexSetImages> valid_images{};
+    std::array<vk::DescriptorImageInfo, MaxTexSetDescriptors> infos{};
+    std::array<u32, MaxTexSetDescriptors> bindings{};
+    std::array<vk::DescriptorType, MaxTexSetDescriptors> types{};
+};
+
+V2TexSetMemo& V2TexSetMemoSlot(u64 hash) {
+    static thread_local std::unique_ptr<std::array<V2TexSetMemo, V2TexSetMemoSlots>> slots;
+    if (!slots) {
+        slots = std::make_unique<std::array<V2TexSetMemo, V2TexSetMemoSlots>>();
+    }
+    return (*slots)[hash & (V2TexSetMemoSlots - 1)];
+}
+
+struct V2TexSetScratch {
+    std::array<u32, MaxTexSetWords> pre_resolved_words{};
+    std::array<V2TexSetImageEntry, MaxTexSetImages> set_image_entries{};
+    std::array<vk::DescriptorImageInfo, MaxTexSetDescriptors> set_infos{};
+    std::array<u32, MaxTexSetDescriptors> set_bindings{};
+    std::array<vk::DescriptorType, MaxTexSetDescriptors> set_types{};
+};
+
+V2TexSetScratch& GetV2TexSetScratch() {
+    static thread_local std::unique_ptr<V2TexSetScratch> scratch;
+    if (!scratch) {
+        scratch = std::make_unique<V2TexSetScratch>();
+    }
+    return *scratch;
 }
 
 /// A descriptor whose words lie in the flattened user data or in immediate bits: the same reads
@@ -199,25 +441,21 @@ Rasterizer::V2FlatBinding Rasterizer::PrepareV2Flat(const Shader::Info& stage, u
     }
     const u32 size = u32(words * sizeof(u32));
     auto& stream = buffer_cache.GetStreamBuffer();
-    auto& flat_memo = FlatMemoSlot(stage_index);
+    const XXH128_hash_t fhash = XXH3_128bits(data, size);
+    auto& flat_memo = FlatMemoSlot(fhash);
     const u64 tick = scheduler.CurrentTick();
     bool flat_copied = false;
     const u64 offset = [&] {
         BB_SECTION(V2Flat);
-        if (flat_memo.tick == tick && flat_memo.stage == stage_index &&
-            flat_memo.size == size && flat_memo.words.size() == words &&
-            std::memcmp(flat_memo.words.data(), data, size) == 0) {
+        if (flat_memo.size == size && XXH128_isEqual(flat_memo.hash, fhash) &&
+            stream.Touch(flat_memo.offset, size, flat_memo.stream_lap, tick)) {
             return flat_memo.offset;
         }
         const u64 copied = stream.Copy(data, size, instance.StorageMinAlignment());
-        flat_memo.tick = tick;
-        flat_memo.stage = stage_index;
+        flat_memo.stream_lap = stream.Lap();
         flat_memo.size = size;
         flat_memo.offset = copied;
-        if (flat_memo.words.size() != words) {
-            flat_memo.words.resize(words);
-        }
-        std::memcpy(flat_memo.words.data(), data, size);
+        flat_memo.hash = fhash;
         flat_copied = true;
         return copied;
     }();
@@ -294,39 +532,16 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     }
     uses_dma |= stage.uses_dma;
 
-    // A V# whose words live in a guest constant table is resolved at bind time (v2_bind_tables),
-    // but the module also reads its V# word 1 at run time for an indexed access's stride
-    // (spirv_memory.cpp BufferStride -> ConstantVar at AbiV2::ConstantTableBinding(root)). Bind
-    // that stage's table range as the old SRT walker's flattened copy made the same word available.
+    // Precomputed once at Pipeline::CreateLayouts instead of scanning all descriptors per draw.
     using TableRange = V2SetSkip::TableBindingMemo;
-    // Only [0, table_count) is read; the run fills each new slot before it is counted.
-    std::array<TableRange, Shader::NUM_USER_DATA_REGS> tables;
-    u32 table_count = 0;
-    for (const auto& resource : descriptors) {
-        if (resource.kind != ShaderV2::DescriptorKind::StorageBuffer ||
-            resource.table_mask == 0) {
-            continue;
-        }
-        for (u32 i = 0; i < resource.dwords && i < resource.source.size(); ++i) {
-            if ((resource.table_mask & (1u << i)) == 0) {
-                continue;
-            }
-            const u32 root = resource.source[i];
-            if (root >= tables.size()) {
-                continue;
-            }
-            const u32 end = resource.table_offset[i] + u32(sizeof(u32));
-            u32 slot = 0;
-            while (slot < table_count && tables[slot].root != root) {
-                ++slot;
-            }
-            if (slot == table_count) {
-                tables[table_count++] = {root, end};
-            } else {
-                tables[slot].bytes = std::max(tables[slot].bytes, end);
-            }
-        }
-    }
+    const auto& stage_summary = pipeline.GetV2StageSummary(stage_index);
+    const auto& tables = stage_summary.tables;
+    const auto& root_max_bytes = stage_summary.root_max_bytes;
+    const u32 table_count = stage_summary.table_count;
+    const u32 num_img_smp = stage_summary.num_img_smp;
+    const u32 non_bindless_count = stage_summary.non_bindless_count;
+    const bool has_storage_img = stage_summary.has_storage_img;
+    const bool stage_has_bindless = stage_summary.stage_has_bindless;
 
     if (descriptors.empty()) {
         if (V2SetSkip::SkipEnabled()) {
@@ -341,10 +556,15 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         }
         return;
     }
+    static thread_local u64 v2_draw_serial_gen = 0;
+    const u64 draw_serial = ++v2_draw_serial_gen;
+
     // The module's own sampled images and samplers: rebuild each sharp from the stage's
     // flattened user data (the same record the SSBO carries) and bind it at its Plan slot.
-    image_infos.reserve(image_infos.size() + descriptors.size());
-    set_writes.resize(set_writes.size() + descriptors.size() + table_count);
+    if (!stage_has_bindless || V2SetSkip::SkipEnabled()) {
+        image_infos.reserve(image_infos.size() + num_img_smp + (has_storage_img ? descriptors.size() : 0));
+    }
+    set_writes.resize(set_writes.size() + non_bindless_count + table_count);
     for (u32 i = 0; i < table_count; ++i) {
         BB_SECTION(V2Table);
         const u32 root = tables[i].root;
@@ -357,18 +577,13 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         // binding the live guest range would let the GPU read a later draw's rewrite. The copy
         // goes straight into the stream ring: Snapshot fills every word, so no intermediate
         // zeroed buffer (two passes over the table) is needed.
-        if (StreamStats()) {
-            BbStats::v2_table_bytes.fetch_add(bytes, std::memory_order_relaxed);
-            BbStats::v2_table_copies.fetch_add(1, std::memory_order_relaxed);
-        }
         auto& table_stream = buffer_cache.GetStreamBuffer();
-        const auto [mapped, table_stream_offset] =
-            table_stream.Map(bytes, instance.StorageMinAlignment());
-        ASSERT_MSG(mapped != nullptr, "v2 table: no room in the stream buffer");
-        V2BindTables::Snapshot(address, bytes,
-                               std::span<u32>{reinterpret_cast<u32*>(mapped),
-                                              bytes / sizeof(u32)});
-        table_stream.Commit();
+        const u32 hint_bytes =
+            root < root_max_bytes.size() ? std::max(bytes, root_max_bytes[root]) : bytes;
+        const u64 table_stream_offset =
+            SnapshotTableMemoized(table_stream, instance.StorageMinAlignment(),
+                                  scheduler.CurrentTick(), draw_serial, address, bytes, hint_bytes,
+                                  StreamStats());
         ctx.constant_table_infos.emplace_back(table_stream.Handle(), table_stream_offset, bytes);
         set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = Shader::AbiV2::ConstantTableBinding(
@@ -379,50 +594,39 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             .pBufferInfo = &ctx.constant_table_infos.back(),
         };
     }
-    // BB_V2_BINDLESS: the dense ordinal of each sampled image and sampler in the plan, the same
-    // ordinal the module's set-1 array access uses (BindlessOrdinal in spirv_resource.cpp). A
-    // storage image or another kind does not count. The pipeline's layout refuses no slot.
-    u32 bindless_image = 0;
-    u32 bindless_sampler = 0;
-    BB_V2_COST_SCOPE(Resources);
-    for (const auto& resource : descriptors) {
+
+    static const bool tex_set_memo_env = !bb_env_off("BB_V2_TEX_SET_MEMO");
+    const bool use_tex_set_memo =
+        tex_set_memo_env && num_img_smp >= 2 && num_img_smp <= MaxTexSetDescriptors &&
+        !has_storage_img && stage.hw_stage != Shader::HwStage::Compute &&
+        !BbToggle::Disabled(BbToggle::TextureBindingMemo) && !V2SetSkip::CensusEnabled() &&
+        !V2SetSkip::SkipEnabled() && !Verify2RecordViews() && !BbGnmObjects::Enabled();
+
+    const auto bind_non_image_resource = [&](const ShaderV2::DescriptorBinding& resource) {
         if (resource.kind == ShaderV2::DescriptorKind::Constants) {
             BB_V2_COST_SCOPE(Tables);
             if (V2SetSkip::CensusEnabled()) {
                 V2SetSkip::NoteOther(stage_index, V2SetSkip::SlotKind::Constants,
                                      resource.binding);
             }
-            // The snapshot and the copy per draw were outside every section (the tables of the
-            // V# path were not): BB_SECTIONS showed ~1.2 us per draw unaccounted in v2 bind.
             BB_SECTION(V2Table);
-            // S_LOAD through a constant table: the pointer is the user-data SGPR pair at
-            // `source[0]`, the module reads at the SMRD offsets from it (the plan traced them,
-            // so the extent is known). The copy is the old SRT walker's snapshot at draw time;
-            // a live guest range would change under a later draw's rewrite.
             const u32 root = resource.source[0];
             VAddr address = 0;
             if (root + 1 < flat.size()) {
                 address = VAddr(flat[root]) | (VAddr(flat[root + 1]) << 32);
             }
-            // The plan's offsets are dword aligned; the round keeps Copy and the snapshot the
-            // same size if a traced offset ever is not.
             const u32 table_size =
                 (resource.immediate[0] + u32(resource.dwords) * sizeof(u32) + 3u) & ~3u;
-            // The vertex program's camera may be a matrix in this table (motion plan).
             if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
                 pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
                 NoteV2Motion(pipeline, stage, resource, address, table_size, 0, true);
             }
-            // BB_SHADER_V2_TABLE_LIVE (experiment): bind the range the way the old path reads
-            // it, through the buffer cache, so a GPU writer (compute, DMA) in this command buffer
-            // is visible, instead of the CPU snapshot taken here.
             static const bool table_live = bb_env_on("BB_SHADER_V2_TABLE_LIVE") != 0;
             if (table_live && address != 0) {
                 const u64 alignment = instance.StorageMinAlignment();
                 const auto [live_buffer, live_offset] =
                     buffer_cache.ObtainBuffer(address, table_size, false, false);
                 if (live_buffer != nullptr && live_offset % alignment == 0) {
-                    // The descriptor starts exactly at the table, as the module expects.
                     buffer_infos.emplace_back(
                         live_buffer->Handle(), live_offset,
                         std::min<u64>(table_size, live_buffer->SizeBytes() - live_offset));
@@ -445,13 +649,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                                     int(buffer_cache.IsRegionGpuModified(address, table_size)),
                                     (unsigned long long)live_offset);
                     }
-                    continue;
+                    return;
                 }
                 if (live_buffer != nullptr) {
-                    // The module reads table-relative offsets from the descriptor start, which
-                    // must be storage-aligned: copy the live range into the stream buffer in
-                    // command order (renaming); the copy carries whatever the GPU wrote before
-                    // this draw.
                     auto& live_stream = buffer_cache.GetStreamBuffer();
                     if (const auto dst = live_stream.Reserve(table_size, alignment)) {
                         const vk::BufferCopy copy{.srcOffset = live_offset, .dstOffset = *dst,
@@ -465,22 +665,18 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                             .descriptorType = vk::DescriptorType::eStorageBuffer,
                             .pBufferInfo = &buffer_infos.back(),
                         };
-                        continue;
+                        return;
                     }
                 }
             }
-            if (StreamStats()) {
-                BbStats::v2_table_bytes.fetch_add(table_size, std::memory_order_relaxed);
-                BbStats::v2_table_copies.fetch_add(1, std::memory_order_relaxed);
-            }
             auto& stream = buffer_cache.GetStreamBuffer();
-            const auto [mapped, stream_offset] =
-                stream.Map(table_size, instance.StorageMinAlignment());
-            ASSERT_MSG(mapped != nullptr, "v2 table: no room in the stream buffer");
-            V2BindTables::Snapshot(address, table_size,
-                                   std::span<u32>{reinterpret_cast<u32*>(mapped),
-                                                  table_size / sizeof(u32)});
-            stream.Commit();
+            const u32 hint_bytes = root < root_max_bytes.size()
+                                       ? std::max(table_size, root_max_bytes[root])
+                                       : table_size;
+            const u64 stream_offset =
+                SnapshotTableMemoized(stream, instance.StorageMinAlignment(),
+                                      scheduler.CurrentTick(), draw_serial, address, table_size,
+                                      hint_bytes, StreamStats());
             buffer_infos.emplace_back(stream.Handle(), stream_offset, table_size);
             set_writes[write_index++] = vk::WriteDescriptorSet{
                 .dstBinding = resource.binding,
@@ -489,25 +685,182 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 .descriptorType = vk::DescriptorType::eStorageBuffer,
                 .pBufferInfo = &buffer_infos.back(),
             };
-            continue;
+            return;
         }
         if (resource.kind == ShaderV2::DescriptorKind::GdsBuffer) {
             if (V2SetSkip::CensusEnabled()) {
                 V2SetSkip::NoteOther(stage_index, V2SetSkip::SlotKind::Gds, resource.binding);
             }
-            // The 64 KiB GDS window: append/consume index it from M0 without a V# base.
             BindV2GdsBuffer(resource, write_index, ctx);
-            continue;
+            return;
         }
         if (resource.kind == ShaderV2::DescriptorKind::StorageBuffer) {
             if (stage.hw_stage == Shader::HwStage::Compute) {
-                // A dispatch's V# may be written; the compute slice tracks it like the old
-                // compute path. The draw slice owns the read-only ring/BufferCache choice.
                 BindV2ComputeBuffer(stage, flat, resource, write_index, ctx);
             } else {
                 BB_SECTION(V2Buffer);
                 BB_V2_COST_SCOPE(Buffers);
                 BindV2Buffer(pipeline, stage, flat, resource, write_index, prepared, ctx);
+            }
+            return;
+        }
+    };
+
+    const auto associate = [&](VideoCore::ImageId id) {
+        if (const auto depth_image_id =
+                texture_cache.GetAssociatedDepth(texture_cache.GetImage(id))) {
+            return depth_image_id;
+        }
+        return id;
+    };
+
+    V2TexSetScratch* tex_scratch = use_tex_set_memo ? &GetV2TexSetScratch() : nullptr;
+    u64 pre_readable_mask = 0;
+    u32 pre_word_count = 0;
+    V2TexSetMemo* set_memo_ptr = nullptr;
+    u64 set_state_sig = 0;
+    VAddr set_border_base = 0;
+    bool can_populate_set = false;
+    u16 set_valid_images = 0;
+    u16 set_non_bindless = 0;
+
+    BB_V2_COST_SCOPE(Resources);
+    if (use_tex_set_memo) {
+        auto& pre_resolved_words = tex_scratch->pre_resolved_words;
+        for (const auto& resource : descriptors) {
+            if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
+                resource.kind != ShaderV2::DescriptorKind::Sampler) {
+                bind_non_image_resource(resource);
+            }
+        }
+        {
+            BB_SECTION(V2Image);
+            BB_V2_COST_SCOPE(Images);
+            u32 ord = 0;
+            {
+                BB_SECTION(V2Resolve);
+                for (const auto& resource : descriptors) {
+                    if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
+                        resource.kind != ShaderV2::DescriptorKind::Sampler) {
+                        continue;
+                    }
+                    const u32 nw = resource.kind == ShaderV2::DescriptorKind::Sampler ? 4u : 8u;
+                    std::array<u32, 8> dwords;
+                    const bool ok = resource.table_mask != 0
+                                        ? V2BindTables::Resolve(resource, flat, dwords)
+                                        : ResolveFlat(resource, flat, dwords);
+                    if (ok) {
+                        pre_readable_mask |= (1ull << ord);
+                        std::memcpy(&pre_resolved_words[pre_word_count], dwords.data(),
+                                    nw * sizeof(u32));
+                    } else {
+                        std::memset(&pre_resolved_words[pre_word_count], 0, nw * sizeof(u32));
+                    }
+                    pre_word_count += nw;
+                    ++ord;
+                }
+            }
+            const bool force_aniso = ForceAnisoWanted();
+            set_border_base = Regs().ta_bc_base.Address<VAddr>();
+            set_state_sig = u64(std::bit_cast<u32>(ctx.sampler_lod_bias)) |
+                            (u64(force_aniso) << 32) |
+                            (u64(UpscalerHints::SmartMipBias()) << 33) |
+                            (u64(upscaler->Enabled()) << 34) |
+                            (u64(inf_taa_fsr->Enabled()) << 35) |
+                            (u64(scene_targets->Reduced()) << 36) |
+                            (u64(stage_has_bindless) << 37) | (u64(stage_index & 7u) << 38);
+            const u64 set_seed =
+                stage.pgm_hash ^ set_state_sig ^ set_border_base ^ pre_readable_mask;
+            const u64 set_hash =
+                XXH3_64bits_withSeed(pre_resolved_words.data(), pre_word_count * sizeof(u32),
+                                     set_seed);
+            auto& sm = V2TexSetMemoSlot(set_hash);
+            const u64 cur_rel_epoch = Bindless::ReleaseEpoch();
+            if (sm.valid && sm.pgm_hash == stage.pgm_hash && sm.state_sig == set_state_sig &&
+                sm.border_base == set_border_base && sm.readable_mask == pre_readable_mask &&
+                sm.word_count == pre_word_count && sm.release_epoch == cur_rel_epoch &&
+                std::memcmp(sm.words.data(), pre_resolved_words.data(),
+                            pre_word_count * sizeof(u32)) == 0) {
+                const u64 cur_wide = texture_cache.WideRangeGeneration();
+                const bool wide_ok = (sm.wide_gen == cur_wide);
+                bool all_ok = true;
+                for (u32 k = 0; k < sm.num_valid_images; ++k) {
+                    const auto& e = sm.valid_images[k];
+                    if (!wide_ok &&
+                        texture_cache.RangeGeneration(e.guest_address, e.guest_size) !=
+                            e.generation) {
+                        all_ok = false;
+                        break;
+                    }
+                    auto& raw_img = texture_cache.GetImage(e.raw_id);
+                    const auto assoc_id = raw_img.depth_id ? associate(e.raw_id) : e.raw_id;
+                    if (assoc_id != e.image_id) {
+                        all_ok = false;
+                        break;
+                    }
+                    auto& img =
+                        (e.raw_id == e.image_id) ? raw_img : texture_cache.GetImage(e.image_id);
+                    if (img.backing != e.backing || img.resident_level != 0 || img.scene_proxy ||
+                        img.binding.force_general || img.binding.is_target ||
+                        img.MaybePromptIcon() || img.prompt_atlas || img.prompt_icon ||
+                        upscaler->RedirectsSampled(e.image_id) ||
+                        inf_taa_fsr->RedirectsSampled(e.image_id) ||
+                        !img.WholeInState(e.expected_layout, vk::AccessFlagBits2::eShaderRead,
+                                          vk::PipelineStageFlagBits2::eAllCommands) ||
+                        !texture_cache.IsUpToDate(e.image_id)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) {
+                    if (!wide_ok) {
+                        sm.wide_gen = cur_wide;
+                    }
+                    for (u32 k = 0; k < sm.num_valid_images; ++k) {
+                        const auto& e = sm.valid_images[k];
+                        texture_cache.MarkFound(e.raw_id);
+                        auto& img = texture_cache.GetImage(e.image_id);
+                        img.binding.is_bound = 1u;
+                        img.usage.texture = 1u;
+                        ctx.bound_images.emplace_back(e.image_id);
+                    }
+                    if (sm.bindless) {
+                        ctx.bindless_push = sm.bindless_push;
+                    } else {
+                        for (u32 k = 0; k < sm.non_bindless_count; ++k) {
+                            image_infos.push_back(sm.infos[k]);
+                            set_writes[write_index++] = vk::WriteDescriptorSet{
+                                .dstBinding = sm.bindings[k],
+                                .dstArrayElement = 0,
+                                .descriptorCount = 1,
+                                .descriptorType = sm.types[k],
+                                .pImageInfo = &image_infos.back(),
+                            };
+                        }
+                    }
+                    set_writes.resize(write_index);
+                    return;
+                }
+            }
+            set_memo_ptr = &sm;
+            can_populate_set = true;
+        }
+    }
+
+    // BB_V2_BINDLESS: the dense ordinal of each sampled image and sampler in the plan, the same
+    // ordinal the module's set-1 array access uses (BindlessOrdinal in spirv_resource.cpp). A
+    // storage image or another kind does not count. The pipeline's layout refuses no slot.
+    u32 bindless_image = 0;
+    u32 bindless_sampler = 0;
+    u32 pre_ord = 0;
+    u32 pre_cursor = 0;
+    const bool keep_image_infos = !stage_has_bindless || V2SetSkip::SkipEnabled();
+    for (const auto& resource : descriptors) {
+        if (resource.kind == ShaderV2::DescriptorKind::Constants ||
+            resource.kind == ShaderV2::DescriptorKind::GdsBuffer ||
+            resource.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+            if (!use_tex_set_memo) {
+                bind_non_image_resource(resource);
             }
             continue;
         }
@@ -516,11 +869,15 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         // Every word of the kind's sharp is written below (the plan fixes dwords at 8 for an
         // image, 4 for a sampler), so the array needs no zero fill on the hot path.
         std::array<u32, 8> dwords;
-        // Table words (a V#/T#/S# in guest memory) are read through the user-data pointer as
-        // the old SRT walker read them; the other words come from the flattened user data or
-        // the immediate bits.
         bool readable = false;
-        {
+        if (use_tex_set_memo) {
+            const u32 nw = resource.kind == ShaderV2::DescriptorKind::Sampler ? 4u : 8u;
+            readable = (pre_readable_mask & (1ull << pre_ord)) != 0;
+            std::memcpy(dwords.data(), &tex_scratch->pre_resolved_words[pre_cursor],
+                        nw * sizeof(u32));
+            pre_cursor += nw;
+            ++pre_ord;
+        } else {
             BB_SECTION(V2Resolve);
             readable = resource.table_mask != 0 ? V2BindTables::Resolve(resource, flat, dwords)
                                                 : ResolveFlat(resource, flat, dwords);
@@ -545,42 +902,100 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
         if (resource.kind == ShaderV2::DescriptorKind::Sampler) {
             Gcn::Sampler sharp{};
-            std::memcpy(&sharp, dwords.data(),
-                        std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
             vk::Sampler sampler{};
+            V2SamplerMemo* hit_smemo = nullptr;
+            const u64 cur_rel_epoch = Bindless::ReleaseEpoch();
             if (readable) {
+                u64 raw_lo = 0;
+                u64 raw_hi = 0;
+                std::memcpy(&raw_lo, &dwords[0], sizeof(u64));
+                std::memcpy(&raw_hi, &dwords[2], sizeof(u64));
                 const bool surface_uv = resource.surface_uv || !UpscalerHints::SmartMipBias();
-                const auto choice = V2BindImage::PrepareSampler(
-                    resource.usage, resource.sampler_edits, sharp, depth, ctx.sampler_lod_bias,
-                    surface_uv);
-                if (ctx.sampler_lod_bias != 0.0f) {
-                    UpscalerHints::NoteSampler(choice.extra_lod_bias != 0.0f);
+                const bool force_aniso = ForceAnisoWanted();
+                const VAddr border_base = Regs().ta_bc_base.Address<VAddr>();
+                const u64 params = u64(resource.usage) | (u64(resource.sampler_edits) << 8) |
+                                   (u64(depth) << 16) | (u64(surface_uv) << 17) |
+                                   (u64(force_aniso) << 18) |
+                                   (u64(std::bit_cast<u32>(ctx.sampler_lod_bias)) << 32);
+                auto& smemo = V2SamplerMemoSlot(raw_lo, raw_hi, params);
+                hit_smemo = &smemo;
+                if (smemo.valid && smemo.raw_lo == raw_lo && smemo.raw_hi == raw_hi &&
+                    smemo.params == params && smemo.border_base == border_base &&
+                    smemo.bindless_epoch == cur_rel_epoch) {
+                    sampler = smemo.sampler;
+                    sharp = smemo.processed_sharp;
+                    if (ctx.sampler_lod_bias != 0.0f) {
+                        UpscalerHints::NoteSampler(smemo.extra_lod_bias != 0.0f);
+                    }
+                    if (V2SetSkip::SkipEnabled()) {
+                        V2SetSkip::NoteSamplerUse(stage_index, sharp, depth, smemo.extra_lod_bias);
+                    }
+                } else {
+                    std::memcpy(&sharp, dwords.data(),
+                                std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
+                    const auto choice = V2BindImage::PrepareSampler(
+                        resource.usage, resource.sampler_edits, sharp, depth, ctx.sampler_lod_bias,
+                        surface_uv);
+                    if (ctx.sampler_lod_bias != 0.0f) {
+                        UpscalerHints::NoteSampler(choice.extra_lod_bias != 0.0f);
+                    }
+                    sharp = choice.sharp;
+                    if (V2SetSkip::SkipEnabled()) {
+                        // Before ForceAnisotropy: the replay redoes it, so a runtime BB_ANISO
+                        // toggle cannot leave a stale sampler key behind.
+                        V2SetSkip::NoteSamplerUse(stage_index, sharp, depth, choice.extra_lod_bias);
+                    }
+                    if (force_aniso) {
+                        ForceAnisotropy(sharp, depth, ctx);
+                    }
+                    sampler = texture_cache.GetSampler(sharp, Regs().ta_bc_base, depth,
+                                                       choice.extra_lod_bias);
+                    smemo.raw_lo = raw_lo;
+                    smemo.raw_hi = raw_hi;
+                    smemo.params = params;
+                    smemo.border_base = border_base;
+                    smemo.bindless_epoch = cur_rel_epoch;
+                    smemo.sampler = sampler;
+                    smemo.processed_sharp = sharp;
+                    smemo.extra_lod_bias = choice.extra_lod_bias;
+                    smemo.bindless_index = Bindless::InvalidIndex;
+                    smemo.valid = true;
                 }
-                sharp = choice.sharp;
-                if (V2SetSkip::SkipEnabled()) {
-                    // Before ForceAnisotropy: the replay redoes it, so a runtime BB_ANISO
-                    // toggle cannot leave a stale sampler key behind.
-                    V2SetSkip::NoteSamplerUse(stage_index, sharp, depth, choice.extra_lod_bias);
-                }
-                if (ForceAnisoWanted()) {
-                    ForceAnisotropy(sharp, depth, ctx);
-                }
-                sampler = texture_cache.GetSampler(sharp, Regs().ta_bc_base, depth,
-                                                   choice.extra_lod_bias);
             }
-            image_infos.emplace_back(sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
             if (Verify2RecordViews()) {
                 ctx.NoteSampledSampler(sampler, sharp, resource.binding, depth);
             }
             if (resource.bindless) {
-                const u32 index = readable
-                                      ? Bindless::AcquireSampler(u64(static_cast<VkSampler>(sampler)),
-                                                                 sampler)
-                                      : 0;
+                if (keep_image_infos) {
+                    image_infos.emplace_back(sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+                }
+                u32 index = 0;
+                if (readable) {
+                    if (hit_smemo != nullptr &&
+                        hit_smemo->bindless_index != Bindless::InvalidIndex &&
+                        hit_smemo->bindless_epoch == cur_rel_epoch) {
+                        index = hit_smemo->bindless_index;
+                    } else {
+                        index = Bindless::AcquireSampler(u64(static_cast<VkSampler>(sampler)),
+                                                         sampler);
+                        if (hit_smemo != nullptr && index != Bindless::InvalidIndex) {
+                            hit_smemo->bindless_index = index;
+                            hit_smemo->bindless_epoch = cur_rel_epoch;
+                        }
+                    }
+                }
                 ctx.bindless_push.sampler[bindless_sampler] =
                     index == Bindless::InvalidIndex ? 0 : index;
                 ++bindless_sampler;
                 continue;
+            }
+            const vk::DescriptorImageInfo info{sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
+            image_infos.push_back(info);
+            if (can_populate_set) {
+                tex_scratch->set_infos[set_non_bindless] = info;
+                tex_scratch->set_bindings[set_non_bindless] = resource.binding;
+                tex_scratch->set_types[set_non_bindless] = vk::DescriptorType::eSampler;
+                ++set_non_bindless;
             }
             ++bindless_sampler;
             set_writes[write_index++] = vk::WriteDescriptorSet{
@@ -595,18 +1010,27 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         Gcn::Image sharp{};
         std::memcpy(&sharp, dwords.data(), sizeof(sharp));
         if (!readable) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, null_layout);
             if (V2SetSkip::SkipEnabled()) {
                 V2SetSkip::NoteImageUse(stage_index, {}, nullptr, 0, 0, 0, {}, false);
             }
             if (Verify2RecordViews()) {
-                ctx.NoteSampledView({}, VK_NULL_HANDLE, null_layout,
-                                nullptr);
+                ctx.NoteSampledView({}, VK_NULL_HANDLE, null_layout, nullptr);
             }
             if (resource.bindless) {
+                if (keep_image_infos) {
+                    image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, null_layout);
+                }
                 ctx.bindless_push.image[bindless_image] = 0;
                 ++bindless_image;
                 continue;
+            }
+            const vk::DescriptorImageInfo info{VK_NULL_HANDLE, VK_NULL_HANDLE, null_layout};
+            image_infos.push_back(info);
+            if (can_populate_set) {
+                tex_scratch->set_infos[set_non_bindless] = info;
+                tex_scratch->set_bindings[set_non_bindless] = resource.binding;
+                tex_scratch->set_types[set_non_bindless] = image_type;
+                ++set_non_bindless;
             }
             ++bindless_image;
             set_writes[write_index++] = vk::WriteDescriptorSet{
@@ -622,74 +1046,54 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         descriptor.is_depth = depth && !storage;
         descriptor.is_written = storage;
         descriptor.is_array = (resource.usage & u32(GcnV2::Plan::UsageArray)) != 0;
-        // The native image, not a reduced scene proxy: the v2 module's view is the T# itself
-        // and has no proxy-aware coordinate path.
-        descriptor.needs_native = true;
-        // A sharp that names no image (the old BindTextures' null descriptor: address 0, format
-        // 0, unknown format or unmapped) is bound as a null view; ImageInfo would assert on the
-        // zero format. The draw samples nothing either way.
-        if (sharp.Address() == 0 || sharp.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
-            !memory->IsValidGpuMapping(sharp.Address(), 0) ||
-            !IsKnownFormat(sharp.GetDataFmt(), sharp.GetNumberFmt())) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, null_layout);
-            if (V2SetSkip::SkipEnabled()) {
-                // Keep the address: the mapping can appear between two draws without a word
-                // change, and then the full path would bind a real image.
-                V2SetSkip::NoteImageUse(stage_index, {}, nullptr, sharp.Address(), 0, 0, {}, false);
-            }
-            if (Verify2RecordViews()) {
-                ctx.NoteSampledView({}, VK_NULL_HANDLE, null_layout,
-                                nullptr);
-            }
-            if (resource.bindless) {
-                ctx.bindless_push.image[bindless_image] = 0;
-                ++bindless_image;
-                continue;
-            }
-            ++bindless_image;
-            set_writes[write_index++] = vk::WriteDescriptorSet{
-                .dstBinding = resource.binding,
-                .dstArrayElement = 0,
-                .descriptorCount = 1,
-                .descriptorType = image_type,
-                .pImageInfo = &image_infos.back(),
-            };
-            continue;
-        }
-        if (BbGnmObjects::Enabled()) {
-            BbGnmObjects::CountTsharp(sharp.Address(), u32(sharp.GetDataFmt()), u32(sharp.width),
-                                      u32(sharp.height), sharp.NumLevels());
-        }
+        // Normalized-only sampling (no texel load/store/atomic/query/gather-LZ) can read a
+        // reduced scene proxy directly; texel/size-dependent accesses keep the native image.
+        descriptor.needs_native =
+            storage ||
+            (resource.usage &
+             u32(GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
+                 GcnV2::Plan::UsageQuery | GcnV2::Plan::UsageGatherLevelZero)) != 0;
         const bool memo_enabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
         const u32 image_flags = u32(descriptor.is_depth) | (u32(descriptor.is_array) << 1);
         const std::array<u64, 4> sharp_key = SharpKey(sharp);
         auto& image_memo = ImageMemoSlot(sharp_key, image_flags);
-        // The T# words are compared against the memo in place: no 32-byte copy per descriptor,
-        // the memo gets its copy only when it is refreshed. The range generation is checked
-        // last, so a different T# hashing to the same slot does not pay the granule walk.
         bool from_memo =
             memo_enabled && !storage && image_memo.valid && image_memo.flags == image_flags &&
             SameKey(image_memo.sharp, sharp_key) &&
-            image_memo.generation ==
-                texture_cache.RangeGeneration(image_memo.desc.info.guest_address,
-                                              image_memo.desc.info.guest_size);
+            (image_memo.wide_generation == texture_cache.WideRangeGeneration() ||
+             image_memo.generation ==
+                 texture_cache.RangeGeneration(image_memo.guest_address,
+                                               image_memo.guest_size));
+        VideoCore::ImageId raw_image_id{};
         VideoCore::ImageId image_id{};
+        if (from_memo) {
+            raw_image_id = image_memo.raw_image_id;
+            texture_cache.MarkFound(raw_image_id);
+            auto& raw_img = texture_cache.GetImage(raw_image_id);
+            image_id = raw_img.depth_id ? associate(raw_image_id) : raw_image_id;
+            if (image_id != image_memo.bound_image_id) {
+                from_memo = false;
+            } else {
+                auto& img = raw_image_id == image_id ? raw_img : texture_cache.GetImage(image_id);
+                if (img.resident_level != 0 || !image_memo.view.view_id ||
+                    image_memo.view.image_id != image_id ||
+                    image_memo.view.backing != img.backing ||
+                    !texture_cache.IsUpToDate(image_id)) {
+                    from_memo = false;
+                }
+            }
+        }
         const VideoCore::TextureCache::ImageDesc* desc = nullptr;
         bool desc_stable = false;
         VideoCore::TextureCache::ViewMemo* entry_view_memo = nullptr;
         const auto resolve = [&] {
             auto& entry = CachedImageDescEntry(sharp, descriptor);
-            // The old path's memo: a T# of this program that resolved to the same image while no
-            // image was registered or unregistered skips FindImage and FindView. The v2 binder
-            // went straight to the cache on every draw; both memos are keyed by the T# the entry
-            // holds.
             const VAddr memo_address = entry.desc.info.guest_address;
             const u64 memo_size = entry.desc.info.guest_size;
             const u64 memo_generation = texture_cache.RangeGeneration(memo_address, memo_size);
             const bool memoized = memo_enabled && entry.found_generation == memo_generation;
             VideoCore::ImageId resolved =
                 memoized ? entry.found_id : texture_cache.FindImage(entry.desc);
-            // The generation after FindImage: a change in between makes the desc uncacheable.
             const u64 after_generation =
                 memoized ? memo_generation
                          : texture_cache.RangeGeneration(memo_address, memo_size);
@@ -697,49 +1101,67 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             if (!memoized && desc_stable) {
                 entry.found_generation = memo_generation;
                 entry.found_id = resolved;
-                // The old path's memo reads found_desc, not desc: keep the shared entry's contract.
                 entry.found_desc = entry.desc;
                 entry.view_memo = {};
             }
             if (memoized) {
-                // FindImage's access tick (the LRU stale heuristic) is skipped with the lookup.
                 texture_cache.MarkFound(entry.found_id);
-                // The entry's view memo is the same kind the old path passes to FindTexture; a
-                // miss of this binder's own image memo still reuses the view.
                 entry_view_memo = &entry.view_memo;
             }
-            // FindImage corrects a desc (a view into a larger image, the texture-quality levels)
-            // before it is stored; on a hit the corrected copy must be used, not the raw T# desc.
             desc = &(memoized ? entry.found_desc : entry.desc);
             return resolved;
         };
-        if (from_memo) {
-            image_id = image_memo.raw_image_id;
-            // FindImage's access tick: the memo skips the lookup, not the LRU stake (a texture
-            // read every frame must not look idle to the collector/overlap resolver).
-            texture_cache.MarkFound(image_id);
-            desc = &image_memo.desc;
-        } else {
-            image_id = resolve();
-        }
-        // The same bookkeeping as BindTextures: an image sampled by this draw is marked bound,
-        // so a color attachment of the same draw picks the feedback-loop layout and a reduced
-        // pass leaves the image alone; a stencil image is read through its associated depth
-        // image.
-        const auto associate = [&](VideoCore::ImageId id) {
-            if (const auto depth_image_id =
-                    texture_cache.GetAssociatedDepth(texture_cache.GetImage(id))) {
-                return depth_image_id;
+        if (!from_memo) {
+            const bool deterministic_null_sharp =
+                sharp.Address() == 0 || sharp.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
+                !IsKnownFormat(sharp.GetDataFmt(), sharp.GetNumberFmt()) ||
+                (descriptor.is_depth &&
+                 !GcnToVk::IsFormatDepthCompatible(
+                     GcnToVk::SurfaceFormat(sharp.GetDataFmt(), sharp.GetNumberFmt())));
+            if (deterministic_null_sharp || !memory->IsValidGpuMapping(sharp.Address(), 0)) {
+                if (!deterministic_null_sharp) {
+                    can_populate_set = false;
+                }
+                if (V2SetSkip::SkipEnabled()) {
+                    V2SetSkip::NoteImageUse(stage_index, {}, nullptr, sharp.Address(), 0, 0, {},
+                                            false);
+                }
+                if (Verify2RecordViews()) {
+                    ctx.NoteSampledView({}, VK_NULL_HANDLE, null_layout, nullptr);
+                }
+                if (resource.bindless) {
+                    if (keep_image_infos) {
+                        image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, null_layout);
+                    }
+                    ctx.bindless_push.image[bindless_image] = 0;
+                    ++bindless_image;
+                    continue;
+                }
+                const vk::DescriptorImageInfo null_info{VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                                        null_layout};
+                image_infos.push_back(null_info);
+                if (can_populate_set) {
+                    tex_scratch->set_infos[set_non_bindless] = null_info;
+                    tex_scratch->set_bindings[set_non_bindless] = resource.binding;
+                    tex_scratch->set_types[set_non_bindless] = image_type;
+                    ++set_non_bindless;
+                }
+                ++bindless_image;
+                set_writes[write_index++] = vk::WriteDescriptorSet{
+                    .dstBinding = resource.binding,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = image_type,
+                    .pImageInfo = &image_infos.back(),
+                };
+                continue;
             }
-            return id;
-        };
-        VideoCore::ImageId raw_image_id = image_id;
-        image_id = associate(raw_image_id);
-        if (from_memo && image_id != image_memo.bound_image_id) {
-            // The stencil's depth partner changed: the remembered view may not fit.
-            from_memo = false;
             raw_image_id = resolve();
             image_id = associate(raw_image_id);
+        }
+        if (BbGnmObjects::Enabled()) {
+            BbGnmObjects::CountTsharp(sharp.Address(), u32(sharp.GetDataFmt()), u32(sharp.width),
+                                      u32(sharp.height), sharp.NumLevels());
         }
         auto& image = texture_cache.GetImage(image_id);
         if (image.binding.is_bound) {
@@ -748,80 +1170,135 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         image.binding.is_bound = 1u;
         ctx.bound_images.emplace_back(image_id);
         VideoCore::TextureCache::ViewMemo view_memo{};
-        const bool reuse_view =
-            from_memo && !storage && image.resident_level == 0 && image_memo.view.view_id &&
-            image_memo.view.image_id == image_id && image_memo.view.backing == image.backing &&
-            texture_cache.IsUpToDate(image_id);
-        auto* find_memo = entry_view_memo ? entry_view_memo : &view_memo;
-        auto& view = reuse_view ? texture_cache.GetImageView(image_memo.view.view_id)
-                                : texture_cache.FindTexture(image_id, *desc, find_memo, true);
-        if (!reuse_view && find_memo != &view_memo) {
-            // The entry keeps its memo for the next miss; the image memo below needs its own
-            // copy (the entry can be reused for another T# before this one is bound again).
-            view_memo = *find_memo;
+        const bool reuse_view = from_memo;
+        vk::ImageView resolved_vk_view{};
+        const VideoCore::ImageViewInfo* resolved_view_info = nullptr;
+        if (reuse_view) {
+            resolved_vk_view = image_memo.cached_view;
+            resolved_view_info = &image_memo.view_info;
+        } else {
+            auto* find_memo = entry_view_memo ? entry_view_memo : &view_memo;
+            auto& view = texture_cache.FindTexture(image_id, *desc, find_memo, true);
+            if (find_memo != &view_memo) {
+                view_memo = *find_memo;
+            }
+            resolved_vk_view = *view.image_view;
+            resolved_view_info = &view.info;
         }
         const bool prompts_active = prompts->Active();
         if (image.MaybePromptIcon() && prompts_active) {
             image.prompt_icon = u8(
                 BbPrompts::IconOf(reinterpret_cast<const void*>(image.info.guest_address), 1024));
         }
+        bool used_proxy = false;
         const auto choice = V2BindImage::ResolveImageSlot<vk::ImageView, vk::ImageLayout>(
             storage, prompts_active, image.prompt_atlas, image.prompt_icon,
             vk::ImageLayout::eShaderReadOnlyOptimal,
             [&] {
-                const vk::ImageView atlas = prompts->AtlasView(runtime, image, desc->view_info);
+                const vk::ImageView atlas = prompts->AtlasView(runtime, image, *resolved_view_info);
                 if (atlas) {
                     image.usage.texture = 1u;
                 }
                 return atlas;
             },
             [&] {
-                const vk::ImageView icon = prompts->View(image.prompt_icon, desc->view_info);
+                const vk::ImageView icon = prompts->View(image.prompt_icon, *resolved_view_info);
                 if (icon) {
                     image.usage.texture = 1u;
                 }
                 return icon;
             },
             [&] {
-                ctx.needs_barrier |= TransitSampled(image, *desc, image.binding, storage);
+                if (!descriptor.needs_native && !storage && !image.binding.force_general &&
+                    !image.binding.is_target &&
+                    !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
+                    scene_targets->Reduced()) {
+                    if (const auto proxy =
+                            scene_targets->SampleProxy(image, *resolved_view_info)) {
+                        image.usage.texture = 1u;
+                        ++proxy_samples;
+                        used_proxy = true;
+                        return std::pair<vk::ImageView, vk::ImageLayout>{proxy->view,
+                                                                         proxy->layout};
+                    }
+                }
+                if (reuse_view) {
+                    if ((image.binding.force_general || image.binding.is_target) &&
+                        !image.info.props.is_depth) {
+                        if (instance.IsAttachmentFeedbackLoopLayoutSupported() &&
+                            image.binding.is_target) {
+                            ctx.needs_barrier |= runtime.Transit(
+                                &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                                vk::PipelineStageFlagBits2::eAllGraphics,
+                                vk::AccessFlagBits2::eShaderRead);
+                        } else {
+                            ctx.needs_barrier |= runtime.Transit(
+                                &image, vk::ImageLayout::eGeneral,
+                                vk::PipelineStageFlagBits2::eAllCommands,
+                                vk::AccessFlagBits2::eShaderRead |
+                                    vk::AccessFlagBits2::eShaderWrite);
+                        }
+                    } else {
+                        const auto new_layout = image.info.props.is_depth
+                                                    ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
+                        if (image.scene_proxy ||
+                            !image.WholeInState(new_layout, vk::AccessFlagBits2::eShaderRead,
+                                                vk::PipelineStageFlagBits2::eAllCommands)) {
+                            scene_targets->sampled_access = true;
+                            ctx.needs_barrier |= runtime.Transit(
+                                &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+                                vk::AccessFlagBits2::eShaderRead, resolved_view_info->range);
+                            scene_targets->sampled_access = false;
+                        }
+                    }
+                } else {
+                    ctx.needs_barrier |= TransitSampled(image, *desc, image.binding, storage);
+                }
                 image.usage.texture |= !storage;
                 image.usage.storage |= storage;
-                if (desc_stable && !storage && image.resident_level == 0 && view_memo.view_id) {
-                    // After FindTexture: a fresh view or an upload there may bump the range
-                    // generation (a full memo hit does not enter this block, its generation was
-                    // just checked).
+                if (!reuse_view && desc_stable && !storage && image.resident_level == 0 &&
+                    view_memo.view_id) {
                     const u64 generation = texture_cache.RangeGeneration(desc->info.guest_address,
                                                                          desc->info.guest_size);
-                    image_memo = {sharp_key, image_flags, *desc, raw_image_id, image_id, view_memo,
-                                  generation, true};
+                    const u64 wide_gen = texture_cache.WideRangeGeneration();
+                    image_memo = {sharp_key,
+                                  desc->info.guest_address,
+                                  desc->info.guest_size,
+                                  generation,
+                                  wide_gen,
+                                  0,
+                                  raw_image_id,
+                                  image_id,
+                                  view_memo,
+                                  resolved_vk_view,
+                                  *resolved_view_info,
+                                  image_flags,
+                                  Bindless::InvalidIndex,
+                                  vk::ImageLayout::eUndefined,
+                                  0xFF,
+                                  true};
                 }
-                return std::pair<vk::ImageView, vk::ImageLayout>{*view.image_view,
+                return std::pair<vk::ImageView, vk::ImageLayout>{resolved_vk_view,
                                                                  image.GetStateLayout()};
             },
             [&](vk::ImageView& v, vk::ImageLayout& l) {
                 return inf_taa_fsr->Enabled() &&
-                       inf_taa_fsr->RedirectSampled(image_id, view.info, v, l);
+                       inf_taa_fsr->RedirectSampled(image_id, *resolved_view_info, v, l);
             },
             [&](vk::ImageView& v, vk::ImageLayout& l) {
                 return upscaler->Enabled() &&
-                       upscaler->RedirectSampled(image_id, view.info, v, l);
+                       upscaler->RedirectSampled(image_id, *resolved_view_info, v, l);
             });
-        image_infos.emplace_back(VK_NULL_HANDLE, choice.view, choice.layout);
+        const bool memo_matches_sharp =
+            image_memo.valid && image_memo.flags == image_flags && SameKey(image_memo.sharp, sharp_key);
         if (V2SetSkip::SkipEnabled()) {
-            // The image memo holds the T# range generation this bind validated (after
-            // FindTexture, an upload or a new view would have bumped it). A bind that could not
-            // stake the memo, or one redirected to a host prompt/upscaler view, has no value the
-            // next draw could check without re-running the binder: no reuse for the stage.
             const bool trackable =
-                !choice.overridden && image_memo.valid && image_memo.flags == image_flags &&
-                image.resident_level == 0 && SameKey(image_memo.sharp, sharp_key);
-            // A stencil T# resolves through its associated depth image; that association can
-            // change without the T# words or the raw range generation changing, so such a stage
-            // is not reused (the full path re-associates on every draw).
+                !choice.overridden && memo_matches_sharp && image.resident_level == 0;
             if (trackable && raw_image_id == image_id) {
                 V2SetSkip::NoteImageUse(stage_index, image_id, image.backing,
-                                        desc->info.guest_address, desc->info.guest_size,
-                                        image_memo.generation, desc->view_info.range, true);
+                                        image_memo.guest_address, image_memo.guest_size,
+                                        image_memo.generation, resolved_view_info->range, true);
             } else {
                 V2SetSkip::MarkStageUnreusable(stage_index);
             }
@@ -829,26 +1306,76 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         if (Verify2RecordViews()) {
             ctx.NoteSampledView(image_id, choice.view, choice.layout, &image);
         }
+        const auto expected_layout = image.info.props.is_depth
+                                         ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                         : vk::ImageLayout::eShaderReadOnlyOptimal;
+        if (can_populate_set) {
+            if (!storage && !choice.overridden && !used_proxy && memo_matches_sharp &&
+                image.resident_level == 0 && !image.scene_proxy && !image.binding.force_general &&
+                !image.binding.is_target && !image.MaybePromptIcon() && !image.prompt_atlas &&
+                !image.prompt_icon && choice.layout == expected_layout &&
+                set_valid_images < MaxTexSetImages) {
+                tex_scratch->set_image_entries[set_valid_images++] = V2TexSetImageEntry{
+                    .raw_id = raw_image_id,
+                    .image_id = image_id,
+                    .backing = image.backing,
+                    .guest_address = image_memo.guest_address,
+                    .guest_size = image_memo.guest_size,
+                    .generation = image_memo.generation,
+                    .expected_layout = expected_layout,
+                };
+            } else {
+                can_populate_set = false;
+            }
+        }
         if (resource.bindless) {
-            // The element names the layout the image is in right now. A layout change takes
-            // another element (Bindless::AcquireImage keys on view and layout): the descriptor
-            // of an element a recorded command still names is never rewritten.
+            if (keep_image_infos) {
+                image_infos.emplace_back(VK_NULL_HANDLE, choice.view, choice.layout);
+            }
             const auto kind = Shader::AbiV2::BindlessKind(
                 (resource.usage & u32(GcnV2::Plan::UsageArray)) != 0,
                 (resource.usage & u32(GcnV2::Plan::UsageCompare)) != 0);
             const VideoCore::ImageViewId bound_view_id =
                 reuse_view ? image_memo.view.view_id : view_memo.view_id;
+            const bool external_view = choice.overridden || used_proxy;
+            const u64 cur_rel_epoch = Bindless::ReleaseEpoch();
             bool created = false;
-            const u32 index =
-                choice.overridden
-                    ? Bindless::AcquireExternalImage(kind, choice.view, choice.layout, &created)
-                    : Bindless::AcquireImage(kind, u64(bound_view_id.index) + 1, choice.view,
-                                             choice.layout, &created);
+            u32 index = Bindless::InvalidIndex;
+            if (!external_view && memo_matches_sharp &&
+                image_memo.bindless_index != Bindless::InvalidIndex &&
+                image_memo.bindless_layout == choice.layout &&
+                image_memo.bindless_kind == u8(kind) &&
+                image_memo.bindless_epoch == cur_rel_epoch) {
+                index = image_memo.bindless_index;
+            } else {
+                index = external_view
+                            ? Bindless::AcquireExternalImage(kind, choice.view, choice.layout,
+                                                             &created)
+                            : Bindless::AcquireImage(kind, u64(bound_view_id.index) + 1,
+                                                     choice.view, choice.layout, &created);
+                if (!external_view && memo_matches_sharp && index != Bindless::InvalidIndex) {
+                    image_memo.bindless_index = index;
+                    image_memo.bindless_layout = choice.layout;
+                    image_memo.bindless_kind = u8(kind);
+                    image_memo.bindless_epoch = cur_rel_epoch;
+                }
+            }
             ctx.bindless_descriptor_written |= created;
+            if (index == Bindless::InvalidIndex) {
+                can_populate_set = false;
+            }
             ctx.bindless_push.image[bindless_image] =
                 index == Bindless::InvalidIndex ? 0 : index;
             ++bindless_image;
             continue;
+        }
+        const vk::DescriptorImageInfo info{VK_NULL_HANDLE, choice.view, choice.layout};
+        image_infos.push_back(info);
+        if (can_populate_set) {
+            tex_scratch->set_infos[set_non_bindless] = info;
+            tex_scratch->set_bindings[set_non_bindless] = resource.binding;
+            tex_scratch->set_types[set_non_bindless] = image_type;
+            ++set_non_bindless;
         }
         ++bindless_image;
         set_writes[write_index++] = vk::WriteDescriptorSet{
@@ -858,6 +1385,33 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             .descriptorType = image_type,
             .pImageInfo = &image_infos.back(),
         };
+    }
+    if (can_populate_set && set_memo_ptr != nullptr) {
+        auto& sm = *set_memo_ptr;
+        sm.pgm_hash = stage.pgm_hash;
+        sm.state_sig = set_state_sig;
+        sm.border_base = set_border_base;
+        sm.readable_mask = pre_readable_mask;
+        sm.wide_gen = texture_cache.WideRangeGeneration();
+        sm.release_epoch = Bindless::ReleaseEpoch();
+        sm.word_count = pre_word_count;
+        sm.num_valid_images = set_valid_images;
+        sm.non_bindless_count = set_non_bindless;
+        sm.bindless = stage_has_bindless;
+        if (stage_has_bindless) {
+            sm.bindless_push = ctx.bindless_push;
+        }
+        std::memcpy(sm.words.data(), tex_scratch->pre_resolved_words.data(),
+                    pre_word_count * sizeof(u32));
+        for (u16 k = 0; k < set_valid_images; ++k) {
+            sm.valid_images[k] = tex_scratch->set_image_entries[k];
+        }
+        for (u16 k = 0; k < set_non_bindless; ++k) {
+            sm.infos[k] = tex_scratch->set_infos[k];
+            sm.bindings[k] = tex_scratch->set_bindings[k];
+            sm.types[k] = tex_scratch->set_types[k];
+        }
+        sm.valid = true;
     }
     // The vector was sized for one write per descriptor; the bindless ones wrote an index into
     // the push block instead, so the unused tail goes (the record phase would push it as a

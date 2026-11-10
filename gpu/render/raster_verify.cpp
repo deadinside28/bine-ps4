@@ -270,6 +270,7 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
     // The real draw follows in a new command buffer: its pass, vertex and index binds, dynamic
     // state, descriptor set and push constants are all recorded after this point again.
     scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateCommandDedup();
     EmitVertexBuffers(ctx);
     if (is_indexed) {
         EmitIndexBuffer(ctx);

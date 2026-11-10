@@ -38,6 +38,9 @@ struct Crumb {
 /// A stream for a new scheduler (`name` a string literal); the first call creates the buffer.
 u32 NewStream(const Instance& instance, const char* name);
 [[nodiscard]] bool Enabled() noexcept;
+/// Per-draw breadcrumbs (`BB_DRAW_BREADCRUMBS=1` or `BB_BREADCRUMBS=draws`); default off so
+/// direct draws do not emit two `eBottomOfPipe` markers per draw and can coalesce into multi-draw.
+[[nodiscard]] bool DrawCrumbsEnabled() noexcept;
 /// Recording side, in command order: numbers the next command of `stream`.
 u32 Note(u32 stream, const Crumb& crumb);
 /// Recorded right before (`after` false) and right after the command numbered `id`.

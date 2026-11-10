@@ -41,24 +41,44 @@ struct BufferMemo {
     u64 epoch = 0;
     u64 generation = 0;
     u64 tick = 0;
+    u64 stream_lap = 0;
     u32 second = 0;
+    bool is_stream = false;
     bool valid = false;
 };
 
-constexpr u32 BufferMemoSlots = 512;
+constexpr u32 BufferMemoSets = 4096;
 
 u64 MixBinding(u64 h, u64 v) {
     h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
     return h * 0xFF51AFD7ED558CCDull;
 }
 
-BufferMemo& BufferMemoSlot(const Gcn::Buffer& sharp) {
-    // On the heap: see ImageMemoSlot. Static TLS comes out of every guest thread's stack.
-    static thread_local std::unique_ptr<std::array<BufferMemo, BufferMemoSlots>> slots;
-    if (!slots) {
-        slots = std::make_unique<std::array<BufferMemo, BufferMemoSlots>>();
+BufferMemo& BufferMemoSlot(const Gcn::Buffer& sharp, u64 size, u64 generation) {
+    // On the heap: see ImageMemoSlot. 2-way set associative to avoid thrashing on 12k+ draw frames.
+    struct Set {
+        std::array<BufferMemo, 2> way{};
+        u8 next_victim = 0;
+    };
+    static thread_local std::unique_ptr<std::array<Set, BufferMemoSets>> sets;
+    if (!sets) {
+        sets = std::make_unique<std::array<Set, BufferMemoSets>>();
     }
-    return (*slots)[(sharp.base_address >> 4) & (BufferMemoSlots - 1)];
+    const u64 h = MixBinding(sharp.base_address, sharp.num_records ^ (size << 16));
+    auto& set = (*sets)[(h >> 32) & (BufferMemoSets - 1)];
+    for (u32 w = 0; w < 2; ++w) {
+        if (set.way[w].valid && set.way[w].size == size &&
+            std::memcmp(&set.way[w].sharp, &sharp, sizeof(sharp)) == 0) {
+            return set.way[w];
+        }
+    }
+    for (u32 w = 0; w < 2; ++w) {
+        if (!set.way[w].valid || set.way[w].generation != generation) {
+            return set.way[w];
+        }
+    }
+    const u32 victim = (set.next_victim++ & 1u);
+    return set.way[victim];
 }
 
 /// Whether this stage may use Shader::PushData::buf_offsets for its v2 buffer slots. The old
@@ -129,6 +149,10 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         BbGnmObjects::CountVsharp(address, u32(sharp.GetDataFmt()), sharp.GetStride(),
                                   sharp.num_records);
     }
+    if (sharp.GetSize() == 864 && gbuffer_draw && address != 0 &&
+        memory->IsValidGpuMapping(address, 0)) {
+        camera_motion->OnConstants(reinterpret_cast<const float*>(address));
+    }
     // The vertex program's camera and instance matrices (motion plan): where they are.
     if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
         pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
@@ -137,35 +161,8 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // Stage A copied a small read-only buffer into the ring, and the old path binds that copy
     // (renaming: the guest bytes may be the next draw's already). Fall back to the guest range
     // the way BindGuestBuffer does, with its cache flags.
-    const RingBinding* ring = address != 0 ? FindRingBinding(stage, address) : nullptr;
-    if (ring != nullptr && ring->size < size) {
-        // Another V# aliasing this address has a smaller copy: the search below names this
-        // V#'s own copy (the old path's index lookup) instead.
-        ring = nullptr;
-    }
-    u32 buffer_index = ~0u;
-    const Shader::BufferResource* buffer_desc = nullptr;
-    if (ring == nullptr || V2SetSkip::CensusEnabled() || V2SetSkip::SkipEnabled()) {
-        const bool prepared_sharps =
-            prepared != nullptr && prepared->buffer_sharps != nullptr &&
-            prepared->num_buffers == stage.buffers.size();
-        for (u32 i = 0; i < stage.buffers.size(); ++i) {
-            const auto& candidate = stage.buffers[i];
-            if (candidate.IsSpecial()) {
-                continue;
-            }
-            const Gcn::Buffer candidate_sharp =
-                prepared_sharps ? prepared->buffer_sharps[i] : candidate.GetSharp(stage);
-            if (std::memcmp(&candidate_sharp, &sharp, sizeof(sharp)) == 0) {
-                buffer_index = i;
-                buffer_desc = &candidate;
-                break;
-            }
-        }
-    }
-    if (ring == nullptr && buffer_index != ~0u) {
-        ring = FindRingBinding(stage, buffer_index);
-    }
+    const RingBinding* ring = address != 0 ? FindRingBinding(stage, address, size) : nullptr;
+    const u32 buffer_index = ring != nullptr ? ring->index : ~0u;
     // BB_SHADER_V2_BUFFER_LOG=<pgm hash|all>: which V# the module sees and whether the bind
     // comes from the ring.
     static const u64 buffer_log = u64(bb_env_int("BB_SHADER_V2_BUFFER_LOG", 0));
@@ -289,8 +286,10 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                                      resource.offset_index, 0, false, false);
         }
     } else {
-        const bool is_written = buffer_desc != nullptr && buffer_desc->is_written;
-        const bool is_texel = buffer_desc != nullptr && buffer_desc->is_formatted;
+        const bool is_written =
+            (resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                               GcnV2::Plan::UsageAtomic)) != 0;
+        const bool is_texel = (resource.usage & GcnV2::Plan::UsageFormatted) != 0;
         const u64 alignment = instance.StorageMinAlignment();
         const VideoCore::Buffer* buffer = nullptr;
         u64 offset = 0;
@@ -301,7 +300,6 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         u32 second = 0;
         bool buffer_reusable = false;
         if (address != 0 && size != 0) {
-            auto& memo = BufferMemoSlot(sharp);
             const bool reusable = !is_written && !is_texel;
             if (reusable) {
                 buffer_cache.PrepareBindingLookups();
@@ -309,14 +307,24 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
             tick = scheduler.CurrentTick();
             generation = buffer_cache.BindingGeneration();
             second = BbStats::coarse_second.load(std::memory_order_relaxed);
-            if (reusable && memo.valid && memo.tick == tick && memo.second == second &&
-                memo.generation == generation && memo.size == size &&
-                std::memcmp(&memo.sharp, &sharp, sizeof(sharp)) == 0 &&
-                PassEpochHolds(memo.epoch, address, size) &&
-                !buffer_cache.IsRegionGpuModified(address, size)) {
+            auto& memo = BufferMemoSlot(sharp, size, generation);
+            auto& stream_buf = buffer_cache.GetStreamBuffer();
+            bool hit = reusable && memo.valid && memo.generation == generation &&
+                       memo.size == size &&
+                       (!(memo.epoch & BbMem::ChunkEpoch::GlobalFlag) ||
+                        (memo.tick == tick && memo.second == second)) &&
+                       std::memcmp(&memo.sharp, &sharp, sizeof(sharp)) == 0 &&
+                       PassEpochHolds(memo.epoch, address, size) &&
+                       !buffer_cache.IsRegionGpuModified(address, size);
+            if (hit && memo.is_stream) {
+                hit = stream_buf.Touch(memo.offset, size, memo.stream_lap, tick);
+            }
+            if (hit) {
                 buffer = memo.buffer;
                 offset = memo.offset;
                 epoch_stamp = memo.epoch;
+                memo.tick = tick;
+                memo.second = second;
                 buffer_cache.NoteBoundBufferRead(buffer, address, u32(size));
                 adjust = offset - Common::AlignDown(offset, alignment);
                 buffer_reusable = adjust <= 0xFF;
@@ -326,12 +334,13 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                     address, u32(size), is_written, is_texel);
                 epoch_stamp = pre_stamp.Finalize(address, size);
                 adjust = offset - Common::AlignDown(offset, alignment);
-                // Stream copies, in-place guest chunks and non-volatile layer mirrors are reused
-                // while tick, coarse_second, BindingGeneration(), !IsRegionGpuModified and the
-                // range's ChunkEpoch stamp hold (write shadows and volatile mirrors stay out).
+                // Stream copies (via StreamBuffer::Touch across ticks on write-trapped chunks),
+                // in-place guest chunks and non-volatile layer mirrors are reused while
+                // BindingGeneration(), !IsRegionGpuModified and the range's ChunkEpoch stamp hold.
                 if (reusable && buffer_cache.IsReadBindingReusable(buffer, address, size)) {
-                    memo = {sharp, size, buffer, offset, epoch_stamp, generation, tick, second,
-                            true};
+                    const bool is_stream = (buffer == &stream_buf);
+                    memo = {sharp, size, buffer, offset, epoch_stamp, generation, tick,
+                            is_stream ? stream_buf.Lap() : 0ull, second, is_stream, true};
                     buffer_reusable = adjust <= 0xFF;
                 } else {
                     memo.valid = false;

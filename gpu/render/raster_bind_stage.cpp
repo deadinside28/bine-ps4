@@ -7,6 +7,7 @@
 #include "shim/bb_env.h"
 #include "render/bindless.h"
 #include "render/inf_cam_log.h"
+#include "render/multi_draw.h"
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
 #include "render/shader_replace.h"
@@ -203,7 +204,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                 XXH3_64bits_withSeed(&bine_range, 2 * sizeof(VAddr), bine_ctx.census_guest_vertices);
         }
         const u64 bine_size = memory->ClampRangeSize(bine_range.begin, bine_range.end - bine_range.begin);
-        std::tie(bine_range.buffer, bine_range.offset) = buffer_cache.ObtainBuffer(bine_range.begin, bine_size, false);
+        std::tie(bine_range.buffer, bine_range.offset) =
+            buffer_cache.ObtainBuffer(bine_range.begin, bine_size, false);
         if (bine_range.buffer->mem_type == VideoCore::MemoryType::HostCached) {
             buffer_cache.NoteVertexInPlace(bine_range.begin, bine_size);
             if (VertexInPlaceDiag()) {
@@ -338,7 +340,13 @@ void Rasterizer::BindIndexBuffer(u32 bine_indexOffset, DrawBindingContext& bine_
 }
 
 void Rasterizer::EmitIndexBuffer(const DrawBindingContext& bine_ctx) {
-    scheduler.Record([bine_handle = bine_ctx.index_bind.handle, bine_offset = bine_ctx.index_bind.offset,
+    const u64 bine_offset = bine_ctx.emit_index_offset != ~0ull ? bine_ctx.emit_index_offset
+                                                                : bine_ctx.index_bind.offset;
+    if (MultiDrawSkipIndexBuffer(scheduler, bine_ctx.index_bind.handle, bine_offset,
+                                 bine_ctx.index_bind.type)) {
+        return;
+    }
+    scheduler.Record([bine_handle = bine_ctx.index_bind.handle, bine_offset,
                       bine_type = bine_ctx.index_bind.type](vk::CommandBuffer bine_cmdbuf) {
         bine_cmdbuf.bindIndexBuffer(bine_handle, bine_offset, bine_type);
     });
@@ -346,6 +354,7 @@ void Rasterizer::EmitIndexBuffer(const DrawBindingContext& bine_ctx) {
 
 void Rasterizer::ResolveIndexBuffer(u32 bine_indexOffset, DrawBindingContext& bine_ctx) {
     BB_SECTION(ResolveIndexBuffer);
+    bine_ctx.emit_index_offset = ~0ull;
     const auto& bine_regs = Regs();
     const bool bine_index16 = bine_regs.index_buffer_type.index_type == Gcn::IndexType::Index16;
     const u32 bine_indexSize = bine_index16 ? sizeof(u16) : sizeof(u32);

@@ -21,6 +21,22 @@ namespace {
 // Guest virtual addresses are 48-bit (the old path's ReadUdReg masks the same bits).
 constexpr u64 AddressMask = 0xFFFFFFFFFFFFull;
 
+inline bool IsMappedFast(u64 lo, u32 bytes) {
+    static thread_local uintptr_t cached_page = ~uintptr_t(0);
+    const uintptr_t page = lo & ~uintptr_t(0xFFF);
+    const uintptr_t end_page = (lo + bytes - 1) & ~uintptr_t(0xFFF);
+    if (page == cached_page && end_page == page) [[likely]] {
+        return true;
+    }
+    if (!runtime_memory_is_mapped(lo, bytes)) [[unlikely]] {
+        return false;
+    }
+    if (end_page == page) {
+        cached_page = page;
+    }
+    return true;
+}
+
 void NoteUnreadable(VAddr address, u32 bytes) {
     static std::atomic<u32> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -58,13 +74,27 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     const u32 count = std::min<u32>(binding.dwords, 8);
     const u32 full_mask = (1u << count) - 1;
     if (count != 0 && (binding.table_mask & full_mask) == full_mask) {
+        const u32 base = binding.table_offset[0];
         bool contiguous = true;
-        for (u32 i = 1; i < count; ++i) {
-            // Compare in 64 bits: a traced offset near 2^32 must not wrap into "contiguous".
-            if (u64(binding.table_offset[i]) !=
-                u64(binding.table_offset[0]) + u64(i) * sizeof(u32)) {
-                contiguous = false;
-                break;
+        if (count == 4) {
+            contiguous = binding.table_offset[1] == base + 4 &&
+                         binding.table_offset[2] == base + 8 &&
+                         binding.table_offset[3] == base + 12;
+        } else if (count == 8) {
+            contiguous = binding.table_offset[1] == base + 4 &&
+                         binding.table_offset[2] == base + 8 &&
+                         binding.table_offset[3] == base + 12 &&
+                         binding.table_offset[4] == base + 16 &&
+                         binding.table_offset[5] == base + 20 &&
+                         binding.table_offset[6] == base + 24 &&
+                         binding.table_offset[7] == base + 28;
+        } else {
+            for (u32 i = 1; i < count; ++i) {
+                // Compare in 64 bits: a traced offset near 2^32 must not wrap into "contiguous".
+                if (u64(binding.table_offset[i]) != u64(base) + u64(i) * sizeof(u32)) {
+                    contiguous = false;
+                    break;
+                }
             }
         }
         if (contiguous) {
@@ -76,9 +106,9 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
             if (table == 0) {
                 return false;
             }
-            const u64 lo = table + binding.table_offset[0];
+            const u64 lo = table + base;
             const u32 bytes = count * u32(sizeof(u32));
-            if (lo < table || !runtime_memory_is_mapped(lo, bytes)) {
+            if (lo < table || !IsMappedFast(lo, bytes)) {
                 NoteUnreadable(lo, bytes);
                 return false;
             }

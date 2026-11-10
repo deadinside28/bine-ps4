@@ -119,12 +119,17 @@ void MemoryManager::InvalidateMemory(VAddr address, u64 size) {
     if (rasterizer) rasterizer->InvalidateMemory(address, size);
 }
 namespace {
-// bbport: the mapped region of the last lookup, per thread, valid for the mapping table generation
-// it was read at. The GPU command thread clamps and copies thousands of constant ranges a frame,
-// nearly all within the region of the one before: two calls into the runtime each (~5% of it).
+// bbport: the mapped regions of recent lookups, per thread, valid for the mapping table generation
+// they were read at. The GPU command and recording threads clamp and copy thousands of ranges a
+// frame across several VMAs: an MRU + 16-entry ring keeps all active VMAs in L1.
+constexpr unsigned kRegionCacheSlots = 16;
 struct RegionCache {
     u64 generation = 1; // odd: invalid
-    uintptr_t start = 0, end = 0;
+    unsigned mru = 0;
+    unsigned next = 0;
+    struct Entry {
+        uintptr_t start = 0, end = 0;
+    } entries[kRegionCacheSlots]{};
 };
 thread_local RegionCache region_cache;
 
@@ -135,15 +140,34 @@ bool CachedMapped(VAddr address, u64 size) {
         return false; // being changed
     }
     auto& cache = region_cache;
-    if (cache.generation == generation && address >= cache.start && address + size <= cache.end) {
-        return true;
+    if (cache.generation == generation) {
+        const auto& mru = cache.entries[cache.mru];
+        if (mru.end != 0 && address >= mru.start && address + size <= mru.end) {
+            return true;
+        }
+        for (unsigned i = 0; i < kRegionCacheSlots; ++i) {
+            const auto& e = cache.entries[i];
+            if (e.end != 0 && address >= e.start && address + size <= e.end) {
+                cache.mru = i;
+                return true;
+            }
+        }
+    } else {
+        cache.generation = generation;
+        cache.mru = 0;
+        cache.next = 0;
+        for (auto& e : cache.entries) {
+            e = {};
+        }
     }
     uintptr_t start = 0, end = 0;
     int mapped = 0;
     if (!runtime_memory_region(address, &start, &end, &mapped) || !mapped) {
         return false;
     }
-    cache = {generation, start, end};
+    const unsigned slot = cache.next++ % kRegionCacheSlots;
+    cache.entries[slot] = {start, end};
+    cache.mru = slot;
     return address + size <= end;
 }
 } // namespace

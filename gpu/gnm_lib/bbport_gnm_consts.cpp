@@ -424,11 +424,16 @@ bool LookupChunkSource(u64 chunk, u64 generation, const BbLayer::MemorySource*& 
         const BbLayer::MemorySource* src = slot.source;
         const u64 off = slot.chunk_offset;
         const u64 s2 = slot.seq.load(std::memory_order_acquire);
-        if (s1 == s2 && c == chunk && g == generation && src != nullptr) {
-            Detail::g_chunk_cache_hits.fetch_add(1, std::memory_order_relaxed);
-            out_source = src;
-            out_chunk_offset = off;
-            return true;
+        if (s1 == s2 && c == chunk && g == generation) {
+            if (src != nullptr) {
+                Detail::g_chunk_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                out_source = src;
+                out_chunk_offset = off;
+                return true;
+            }
+            out_source = nullptr;
+            out_chunk_offset = 0;
+            return false;
         }
     }
     Detail::g_chunk_cache_misses.fetch_add(1, std::memory_order_relaxed);
@@ -436,6 +441,15 @@ bool LookupChunkSource(u64 chunk, u64 generation, const BbLayer::MemorySource*& 
         BbLayer::GpuMemory::Get().ResolveInPlace(chunk << kChunkShift, 1ull << kChunkShift);
     if (!span || span->size != (1ull << kChunkShift) || !span->source ||
         span->source->buffer == VK_NULL_HANDLE) {
+        u64 expected = s1 & ~1ull;
+        if (slot.seq.compare_exchange_strong(expected, expected + 1ull, std::memory_order_acq_rel,
+                                             std::memory_order_relaxed)) {
+            slot.chunk = chunk;
+            slot.generation = generation;
+            slot.source = nullptr;
+            slot.chunk_offset = 0;
+            slot.seq.store(expected + 2ull, std::memory_order_release);
+        }
         return false;
     }
     u64 expected = s1 & ~1ull;
@@ -450,6 +464,20 @@ bool LookupChunkSource(u64 chunk, u64 generation, const BbLayer::MemorySource*& 
     out_source = span->source;
     out_chunk_offset = span->offset;
     return true;
+}
+
+bool IsChunkKnownWithoutSource(u64 chunk, u64 generation) {
+    const SourceCacheSlot& slot =
+        g_source_cache[((chunk * 0x9E3779B97F4A7C15ull) >> 48) & kSourceCacheMask];
+    const u64 s1 = slot.seq.load(std::memory_order_acquire);
+    if ((s1 & 1ull) != 0) {
+        return false;
+    }
+    const u64 c = slot.chunk;
+    const u64 g = slot.generation;
+    const BbLayer::MemorySource* src = slot.source;
+    const u64 s2 = slot.seq.load(std::memory_order_acquire);
+    return s1 == s2 && c == chunk && g == generation && src == nullptr;
 }
 
 } // namespace
@@ -547,6 +575,14 @@ DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 c
         return out;
     }
 
+    const u64 c0 = address >> kChunkShift;
+    const u64 c1 = (address + size - 1u) >> kChunkShift;
+    if (c0 == c1 && IsChunkKnownWithoutSource(c0, cache_generation)) {
+        Detail::g_no_source_copy.fetch_add(1, std::memory_order_relaxed);
+        out.reject = RejectReason::NoChunkSource;
+        return out;
+    }
+
     const bool trapped = BbMem::ChunkEpoch::Trapped(address, size);
     bool from_hook = false;
 
@@ -586,8 +622,6 @@ DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 c
         from_hook = hook0;
     }
 
-    const u64 c0 = address >> kChunkShift;
-    const u64 c1 = (address + size - 1u) >> kChunkShift;
     const BbLayer::MemorySource* src0 = nullptr;
     u64 chunk_off0 = 0;
     bool resolved = LookupChunkSource(c0, cache_generation, src0, chunk_off0);

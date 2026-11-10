@@ -302,6 +302,12 @@ public:
     bool IsVertexInputDynamicState() const {
         return ext.vertex_input_dynamic_state;
     }
+    bool IsMultiDrawSupported() const {
+        return ext.multi_draw;
+    }
+    u32 MaxMultiDrawCount() const {
+        return max_multi_draw_count;
+    }
     bool IsFragmentShaderBarycentricSupported() const {
         return ext.barycentric;
     }
@@ -468,7 +474,7 @@ private:
             workgroup_layout, view_2d_of_3d, image_view_min_lod, memory_budget, memory_fd,
             dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
             float8, shader_clock, guest_uncached, present_id, low_latency2, anti_lag,
-            device_fault;
+            device_fault, multi_draw;
     };
 
     vk::UniqueInstance instance;
@@ -491,6 +497,7 @@ private:
     vk::PhysicalDeviceVulkan13Properties vk13_props;
     vk::DriverId driver_id{};
     u32 max_push_descriptors = 0;
+    u32 max_multi_draw_count = 0;
     vk::PhysicalDeviceFeatures features;
     vk::PhysicalDeviceVulkan12Features vk12_features;
     vk::PhysicalDeviceVulkan13Features vk13_features;

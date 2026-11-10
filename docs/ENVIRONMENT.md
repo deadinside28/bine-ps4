@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (259)
+## Tuning (268)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -138,6 +138,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CHUNK_COHERENCE` | =1 (default) / 0 / shadow: reading binding, constant-ring and v2 buffer memos keep the digest of their own 64 KiB chunks' change counters instead of the global CPU-change epoch, for ranges whose pages all have write traps (others stay on the global epoch); =0: global epoch everywhere; =shadow: counts the extra hits on BB_BIND_MEMO and checks each against the full path (mismatches must be 0) |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
 | `BB_CHUNK_UPLOADS` | =0: uploads through CPU staging instead of binding guest memory in place |
+| `BB_CMD_DEDUP` | =0 (default 1): disable epoch-scoped deduplication of redundant graphics pipeline, push-constant, vertex-input and vertex/index-buffer commands |
 | `BB_COMMIT_IMPORT_LOCKED` | =1: guest memory commits import under the lock |
 | `BB_COMPUTE_RELEASE_FLUSH` | =0: work before a compute release waits for the rest of the frame |
 | `BB_CONSTANTS_IN_PLACE` | =1: shader constants bound in place from guest memory instead of copied |
@@ -157,6 +158,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
+| `BB_DEDUP_SET0` | =1 (default 0): compare non-empty set-0 push descriptor writes against the previous draw in the same render pass |
 | `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
@@ -242,6 +244,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_IMPORT_OVERLAP_MB` | =N: overlap budget of lazy imports |
 | `BB_IMPORT_PARALLEL` | =0: shader recipe import translates in one process (the old path); =1 (default): every available CPU |
 | `BB_IMPORT_THREADS` | =N (1-16): processes translating shader recipes at start (default: available CPUs minus one, at most 12) |
+| `BB_INDEX_REBASE` | =0 (default 1): disable rebasing aligned bindIndexBuffer offsets into drawIndexed firstIndex |
 | `BB_INDIRECT_GUARD` | =0: indirect draw and dispatch counts used as the game gives them |
 | `BB_INDIRECT_GUARD_MAX` | =N (default 4M): indirect dispatch groups allowed in all |
 | `BB_INDIRECT_GUARD_MAX_VERTICES` | =N (default 64M): indirect draws over this run nothing |
@@ -282,6 +285,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_MIRROR_VRAM_ONLY` | =1: mirrors in VRAM or not at all |
 | `BB_MOD_LUA_RELOAD_MS` | =N: milliseconds between checks of a Lua mod script for changes (default 1000; 0: every hook call) |
 | `BB_MOTION_VERTICES_MI` | =N (1-8): object motion vertex buffer in Mi vertices |
+| `BB_MULTI_DRAW` | =0 (default 1): disable VK_EXT_multi_draw coalescing of consecutive compatible direct draws |
 | `BB_NVIDIA_EGL` | =0: the launcher leaves the EGL vendor files as they are (#107) |
 | `BB_NVIDIA_LIB_DIR` | =dir: extra folder with NVIDIA's libraries for the package |
 | `BB_NVIDIA_MAILBOX` | set: keep Mailbox presentation on NVIDIA Windows instead of FIFO |
@@ -324,6 +328,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
 | `BB_REPAIRED_WAIT_MS` | =N (default 500): waits of repaired command buffers give up after this |
 | `BB_RESOLVE_WORKERS` | =N (0-4): threads that check and copy draw resources (stage 2) |
+| `BB_RING_CONTENT_DEDUP` | =1 (default 0): hash small stage-A constant-ring misses with XXH3_128bits to reuse identical earlier ring slices |
 | `BB_RING_DEDUP` | =1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
 | `BB_RING_MEMO` | =1: a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
 | `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
@@ -358,7 +363,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
+| `BB_V2_REFUSE_FS_MOTION` | =0 (default 1): allow v2 fragment motion vector emission instead of keeping the v1 fragment module on object-motion draws |
+| `BB_V2_REFUSE_TABLE_IMAGE_MODS` | =0 (default 1): allow v2 programs with modified image opcodes resolved through SRT tables |
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |
+| `BB_V2_STAGEA_SKIP` | =0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers |
+| `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
 | `BB_V2_UNIVERSAL_CAMERA` | =1 (default) / 0 / verify: the scene camera comes from the v2 vertex program's motion plan (the matrix its POS0 is built from) in a game without Bloodborne's 864-byte constants; =verify reads both in Bloodborne's G-buffer draws and prints the reprojection error of a frustum between them (Camera verify:), =0 keeps only the constants |
 | `BB_V2_UPSCALE_HINTS` | =0 (default on, with BB_SHADER_V2=on): the temporal upscaler tells sky, full-screen passes and translucent draws by the v2 programs' roles, not by draw size alone |
 | `BB_VBAO_BLUR` | =N (default 2, 0: raw): VBAO denoise taps per side |
@@ -383,7 +392,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (336)
+## Diagnostics (337)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -434,6 +443,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DLSSG_MVEC_SCALE` | =f: DLSS-G motion vector scale (default 1) |
 | `BB_DLSSG_PREFILL` | =0: DLSS-G outputs not filled with the real frame first (black frames when it skips) |
 | `BB_DLSSG_SUBRECTS` | =0: DLSS-G gets no input sub-rectangles |
+| `BB_DRAW_BREADCRUMBS` | =1 (default 0): emit per-draw VK_AMD_buffer_marker breadcrumbs instead of pass-level and dispatch-level breadcrumbs |
 | `BB_DRAW_CENSUS` | =1: every 5 s, how many draws the previous frame already had and what differs, and stage B time by draws in a render pass (render/draw_census.h) |
 | `BB_DRAW_SPLIT` | =verify: check that the prepared draw binding context is unchanged by the record phase; prints mismatches every 5 s |
 | `BB_DRAW_WATCH` | =1: draws whose viewport, targets or textures differ from the previous frame's |

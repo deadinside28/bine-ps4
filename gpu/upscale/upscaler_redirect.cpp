@@ -47,6 +47,7 @@
 #include "upscale/vk_smaa.h"
 #include "render/vk_frame_capture.h"
 #include "vulkan/instance.h"
+#include "render/bindless.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "textures/texture_cache.h"
@@ -70,6 +71,7 @@ vk::ImageView TemporalUpscaler::CachedView(const VideoCore::Image& image, vk::Fo
     }
     const auto device = instance.GetDevice();
     if (oldest->view) {
+        Bindless::ReleaseExternalView(oldest->view);
         scheduler.DeferOperation([device, view = oldest->view] { device.destroyImageView(view); });
     }
     *oldest = {

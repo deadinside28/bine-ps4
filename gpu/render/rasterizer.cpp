@@ -11,6 +11,7 @@
 #include <filesystem>
 #include "render/raster_internal.h"
 #include "render/bindless.h"
+#include "render/multi_draw.h"
 #include "memory/writer_census.h"
 #include "render/shader_v2.h"
 #include "render/v2_set_skip.h"
@@ -544,6 +545,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     read_draw = {};
+    ctx.emit_index_offset = ~0ull;
+    u32 draw_first_index = 0;
+    if (is_indexed && !verify2_draw && !ShaderV2::Verify() && !FrameCapture::Active() &&
+        IndexRebaseEnabled()) {
+        const u32 idx_sz = ctx.index_bind.type == vk::IndexType::eUint16 ? 2u : 4u;
+        const u64 first_idx64 = ctx.index_bind.offset / idx_sz;
+        if ((ctx.index_bind.offset & (idx_sz - 1u)) == 0 &&
+            first_idx64 + u64(regs.num_indices) <= 0x7fffffffull) {
+            draw_first_index = static_cast<u32>(first_idx64);
+            ctx.emit_index_offset = 0;
+        }
+    }
     EmitVertexBuffers(ctx);
     if (is_indexed) {
         EmitIndexBuffer(ctx);
@@ -650,48 +663,73 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    Breadcrumbs::Crumb crumb{
-        .kind = is_indexed ? Breadcrumbs::Kind::DrawIndexed : Breadcrumbs::Kind::Draw,
-        .hash = {vs_info.pgm_hash, ps_info ? ps_info->pgm_hash : 0},
-        .program = {vs_info.ProgramBase(), ps_info ? ps_info->ProgramBase() : 0},
-        .count = {num_indices, num_instances, 0},
-    };
-    // On NVIDIA by default (its hangs give no fault address): it costs the recording thread a
-    // few T# and V# reads a draw. BB_BREADCRUMB_READS=1 / 0: on / off everywhere.
-    static const bool crumb_reads = [&] {
-        const char* env = bb_env("BB_BREADCRUMB_READS");
-        return env ? env[0] == '1' : instance.GetVendorID() == 0x10de;
-    }();
-    if (crumb_reads && Breadcrumbs::Enabled()) {
-        NoteCrumbReads(crumb, pipeline, regs, is_indexed, index_offset);
-    }
-    const Scissors check_scissors =
-        DynCheck::Enabled() ? scheduler.GetDynamicState().CurrentScissors() : Scissors{};
-    const Viewports check_viewports =
-        DynCheck::Enabled() ? scheduler.GetDynamicState().CurrentViewports() : Viewports{};
     const u64 check_vs = vs_info.pgm_hash, check_ps = ps_info ? ps_info->pgm_hash : 0;
     // BB_GPU_PROFILE=1 with BB_GPU_PROFILE_DRAWS=1: a timestamp before each draw labelled by its
     // shaders (the profile lists the dearest draws by shader pair).
+    bool gpu_profile_per_draw = false;
     if (auto* profiler = GpuProfiler::Get()) {
         static const bool per_draw = bb_env_on("BB_GPU_PROFILE_DRAWS");
         if (per_draw) {
+            gpu_profile_per_draw = true;
             const u64 key = (check_vs * 0x9E3779B97F4A7C15ull) ^ (check_ps + 0x1234567ull);
             profiler->MarkInPass(key, [&] {
                 return fmt::format("draw vs {:016x} ps {:016x}", check_vs, check_ps);
             });
         }
     }
-    scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
-        if (DynCheck::Enabled()) {
-            DynCheck::Draw(cmdbuf, check_viewports, check_scissors, check_vs, check_ps);
+    if (!Breadcrumbs::DrawCrumbsEnabled() && !DynCheck::Enabled() && !verify_draw &&
+        !FrameCapture::Active() && !gpu_profile_per_draw) {
+        MultiDrawEmitDraw(scheduler, instance, pipe, is_indexed, num_indices, num_instances,
+                          draw_first_index, first_vertex, first_instance);
+    } else {
+        Breadcrumbs::Crumb crumb{
+            .kind = is_indexed ? Breadcrumbs::Kind::DrawIndexed : Breadcrumbs::Kind::Draw,
+            .hash = {vs_info.pgm_hash, ps_info ? ps_info->pgm_hash : 0},
+            .program = {vs_info.ProgramBase(), ps_info ? ps_info->ProgramBase() : 0},
+            .count = {num_indices, num_instances, 0},
+        };
+        // On NVIDIA by default (its hangs give no fault address): it costs the recording thread a
+        // few T# and V# reads a draw. BB_BREADCRUMB_READS=1 / 0: on / off everywhere.
+        static const bool crumb_reads = [&] {
+            const char* env = bb_env("BB_BREADCRUMB_READS");
+            return env ? env[0] == '1' : instance.GetVendorID() == 0x10de;
+        }();
+        if (crumb_reads && Breadcrumbs::DrawCrumbsEnabled()) {
+            NoteCrumbReads(crumb, pipeline, regs, is_indexed, index_offset);
         }
-        if (is_indexed) {
-            cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
+        const Scissors check_scissors =
+            DynCheck::Enabled() ? scheduler.GetDynamicState().CurrentScissors() : Scissors{};
+        const Viewports check_viewports =
+            DynCheck::Enabled() ? scheduler.GetDynamicState().CurrentViewports() : Viewports{};
+        if (Breadcrumbs::DrawCrumbsEnabled()) {
+            scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+                if (DynCheck::Enabled()) {
+                    DynCheck::Draw(cmdbuf, check_viewports, check_scissors, check_vs, check_ps);
+                }
+                if (is_indexed) {
+                    cmdbuf.drawIndexed(num_indices, num_instances, draw_first_index,
+                                       s32(first_vertex), first_instance);
+                } else {
+                    cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+                }
+            });
         } else {
-            cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+            scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+                if (DynCheck::Enabled()) {
+                    DynCheck::Draw(cmdbuf, check_viewports, check_scissors, check_vs, check_ps);
+                }
+                if (is_indexed) {
+                    cmdbuf.drawIndexed(num_indices, num_instances, draw_first_index,
+                                       s32(first_vertex), first_instance);
+                } else {
+                    cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+                }
+            });
         }
-    });
+        scheduler.InvalidatePassDedup();
+    }
     // BB_SHADER_V2=verify2: the draw above ran with the v2 modules into the real targets. Copy its
     // result, restore the pre-draw targets, replay the old pipeline and compare; the old result
     // is what the frame keeps.

@@ -36,6 +36,11 @@ public:
         }
     }
 
+    /// The registry-wide counter bumped on every range generation change.
+    [[nodiscard]] u64 Wide() const noexcept {
+        return wide.load(std::memory_order_relaxed);
+    }
+
     /// The generation of [address, address + size): equal while no image over it changed.
     [[nodiscard]] u64 Of(VAddr bine_address, u64 bine_size) const {
         if (!Enabled()) {

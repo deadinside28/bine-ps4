@@ -10,6 +10,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "memory/writer_census.h"
+#include "shim/bb_env.h"
 #include "shim/bbport_guest_code_hooks.h"
 
 #include <atomic>
@@ -311,9 +312,14 @@ void ObserveTextureFromResourceCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u
 
 void ObserveBufferInitCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi,
                            [[maybe_unused]] u64 rdx) {
+    const u64 address = rsi & kAddressMask;
+    if (!Enabled()) {
+        BbHotConsts::NoteEngineConstant(address, u32(rdx));
+        BbGnmConsts::NoteSlice(address, u32(rdx), BbGnmConsts::Origin::BufferInitConst);
+        return;
+    }
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
-    const u64 address = rsi & kAddressMask;
     const u32 aligned_size = (u32(rdx) + 15u) & ~15u;
     if (BbGnmLib::FastHooks()) {
         PublishRecent(address, kBuffer);
@@ -494,8 +500,10 @@ void RegisterImplementations() {
 }
 
 bool Enabled() {
-    static const bool enabled = BbGnmLib::Enabled();
-    return enabled;
+    static const bool env_on =
+        BbGnmLib::Enabled() && (BbGnmLib::VerifyEnabled() || BbGnmCensus::Enabled() ||
+                                bb_env_int("BB_GNM_LIB_REPORT", 0) > 0);
+    return env_on || BbGnmVerify::Enabled();
 }
 
 void PublishTransientBuffer(u64 address, u64 size) {

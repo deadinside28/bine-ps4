@@ -8,6 +8,8 @@
 #include <optional>
 #include <vector>
 
+#include <xxhash.h>
+
 #include "render/raster_internal.h"
 #include "render/rasterizer.h"
 #include "render/v2_flat_stats.h"
@@ -19,19 +21,25 @@ namespace Vulkan {
 
 namespace {
 
-/// The last record a stage put into the ring. A program's user data repeats from one draw to the
-/// next far more often than the draw does, so identical words reuse the earlier slice (the ring
-/// keeps it until the GPU is past the packet that reads it: ConstantRing::Reuse).
+/// Recent flat user-data records placed into the ring, indexed by content hash so alternating
+/// shaders within a pass still reuse earlier ring slices without PCIe writes (and keep identical
+/// set-0 offsets across draws). Heap-backed to consume zero static TLS.
 struct FlatRingMemo {
     const ConstantRing* ring = nullptr;
+    XXH128_hash_t hash{};
     u64 at = 0; ///< monotonic ring position of the copy
     u32 size = 0;
-    std::vector<u32> words;
+    u32 byte_len = 0;
 };
 
-FlatRingMemo& MemoSlot(u32 sw_stage) {
-    static thread_local std::array<FlatRingMemo, Shader::MaxStageTypes> slots;
-    return slots[sw_stage];
+constexpr u32 FlatRingMemoSlots = 1024;
+
+FlatRingMemo& MemoSlot(const XXH128_hash_t& hash) {
+    static thread_local std::unique_ptr<std::array<FlatRingMemo, FlatRingMemoSlots>> slots;
+    if (!slots) {
+        slots = std::make_unique<std::array<FlatRingMemo, FlatRingMemoSlots>>();
+    }
+    return (*slots)[hash.low64 & (FlatRingMemoSlots - 1)];
 }
 
 } // namespace
@@ -45,10 +53,11 @@ void Rasterizer::CollectV2FlatRecord(
     const size_t words = std::max<size_t>(flat.size(), Shader::NUM_USER_DATA_REGS);
     const u32 size = u32(words * sizeof(u32));
     const size_t bytes = flat.size() * sizeof(u32);
-    FlatRingMemo& memo = MemoSlot(u32(stage.sw_stage));
+    const XXH128_hash_t hash = XXH3_128bits(flat.data(), bytes);
+    FlatRingMemo& memo = MemoSlot(hash);
     std::optional<u64> offset;
-    if (memo.ring == constant_ring.get() && memo.size == size && memo.words.size() == flat.size() &&
-        (bytes == 0 || std::memcmp(memo.words.data(), flat.data(), bytes) == 0)) {
+    if (memo.ring == constant_ring.get() && memo.size == size && memo.byte_len == u32(bytes) &&
+        XXH128_isEqual(memo.hash, hash)) {
         offset = constant_ring->Reuse(memo.at, size);
         if (offset && V2FlatStats::Enabled()) {
             V2FlatStats::reused.fetch_add(1, std::memory_order_relaxed);
@@ -75,9 +84,10 @@ void Rasterizer::CollectV2FlatRecord(
         std::memset(dst + bytes, 0, size - bytes);
         constant_ring->Flush(*offset, size);
         memo.ring = constant_ring.get();
+        memo.hash = hash;
         memo.at = constant_ring->LastAllocated();
         memo.size = size;
-        memo.words.assign(flat.begin(), flat.end());
+        memo.byte_len = u32(bytes);
         if (V2FlatStats::Enabled()) {
             V2FlatStats::staged.fetch_add(1, std::memory_order_relaxed);
         }

@@ -230,8 +230,21 @@ unsigned runtime_memory_trap_reasons(uintptr_t address) {
 int runtime_memory_trap_covered(uintptr_t address, uint64_t size) {
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
     if (!table || !size || address>=TRAP_LIMIT || size>TRAP_LIMIT-address) return 0;
-    for (uint64_t p=address>>12; p<=(address+size-1)>>12; ++p)
-        if (!__atomic_load_n(&table[p],__ATOMIC_ACQUIRE)) return 0;
+    uint64_t p=address>>12;
+    const uint64_t last=(address+size-1)>>12;
+    while (p<=last && (p&7)!=0) {
+        if (!__atomic_load_n(&table[p],__ATOMIC_RELAXED)) return 0;
+        ++p;
+    }
+    while (p+7<=last) {
+        uint64_t w;
+        __builtin_memcpy(&w, &table[p], sizeof(w));
+        if (((w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL) != 0) return 0;
+        p += 8;
+    }
+    for (; p<=last; ++p)
+        if (!__atomic_load_n(&table[p],__ATOMIC_RELAXED)) return 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return 1;
 }
 /* bbport: where direct memory at a guest address lives (the GPU uses the game's
@@ -339,15 +352,22 @@ void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
 }
 /* Per-thread cache of recently found regions for the GPU's per-draw queries:
  * entries hold for as long as the table generation they were read at. */
+#define REGION_CACHE_SIZE 32
 typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
-static __thread CachedRegion region_cache[8];
+static __thread CachedRegion region_cache[REGION_CACHE_SIZE];
 static __thread unsigned region_cache_next;
+static __thread unsigned region_cache_mru;
 static const CachedRegion *cached_region(uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (generation & 1) return NULL;
-    for (unsigned i=0;i<8;++i) {
+    const CachedRegion *mru=&region_cache[region_cache_mru];
+    if (mru->generation==generation && mru->end && mru->start<=address && address<mru->end) return mru;
+    for (unsigned i=0;i<REGION_CACHE_SIZE;++i) {
         const CachedRegion *c=&region_cache[i];
-        if (c->generation==generation && c->end && c->start<=address && address<c->end) return c;
+        if (c->generation==generation && c->end && c->start<=address && address<c->end) {
+            region_cache_mru=i;
+            return c;
+        }
     }
     return NULL;
 }
@@ -355,7 +375,9 @@ static const CachedRegion *cached_region(uintptr_t address) {
 static void cache_region(size_t i) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (i==vma_count || (generation & 1)) return;
-    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
+    unsigned slot=region_cache_next++ % REGION_CACHE_SIZE;
+    region_cache[slot]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
+    region_cache_mru=slot;
 }
 /* The mapping table's generation (odd while it changes): callers cache regions against it. */
 const uint64_t *runtime_memory_generation(void) { return &table_generation; }
@@ -407,6 +429,7 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
     read_lock();
+    { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
     int result=covered(address,address+size,0);
     read_unlock();
     return result;

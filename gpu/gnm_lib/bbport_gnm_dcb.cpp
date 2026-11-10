@@ -225,6 +225,20 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 // SDK 4.00 matches ComputeCommandBuffer::set{V,T,S}sharpInUserData(ccb, start_slot, sharp),
 // whereas SDK 1.75..2.50 match DrawCommandBuffer::set{V,T,S}sharpInUserData(dcb, stage, slot, sharp).
 void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
+    if (!BbGnmObjects::Enabled()) {
+        if (BbGnmConsts::GetMode() != BbGnmConsts::Mode::Off) {
+            const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
+            if (sharp_ptr != 0) {
+                Gcn::Buffer buf{};
+                std::memcpy(&buf, reinterpret_cast<const void*>(sharp_ptr), sizeof(buf));
+                if (buf.Valid() && buf.base_address != 0) {
+                    BbGnmConsts::NoteSlice(buf.base_address, buf.GetSize(),
+                                           BbGnmConsts::Origin::DcbSetVsharp);
+                }
+            }
+        }
+        return;
+    }
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetVsharpInUserData);
@@ -287,6 +301,23 @@ void ObserveSetPointerCore(u64 rdi) {
 }
 
 void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
+    if (!BbGnmObjects::Enabled()) {
+        if (BbGnmConsts::GetMode() != BbGnmConsts::Mode::Off && rdi != 0 && (rdi & 0x7u) == 0) {
+            const u32 bytes = u32(rsi);
+            const u32 align_pow2 = u32(rdx);
+            u64 endptr = 0, cmdptr = 0;
+            std::memcpy(&endptr, reinterpret_cast<const void*>(rdi + 0x08), sizeof(u64));
+            std::memcpy(&cmdptr, reinterpret_cast<const void*>(rdi + 0x10), sizeof(u64));
+            if (bytes != 0 && align_pow2 < 24 && cmdptr != 0 && endptr > cmdptr) {
+                const u64 align = u64(1) << align_pow2;
+                const u64 slice = (cmdptr + 8 + align - 1) & ~(align - 1);
+                if (slice + bytes <= endptr) {
+                    BbGnmConsts::NoteSlice(slice, bytes, BbGnmConsts::Origin::CbAlloc);
+                }
+            }
+        }
+        return;
+    }
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kAllocateFromCommandBuffer);

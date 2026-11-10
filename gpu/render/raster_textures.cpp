@@ -100,9 +100,17 @@ bool Rasterizer::TransitSampled(VideoCore::Image& bine_image,
                                  vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
                                  bine_desc.view_info.range);
     } else {
-        bine_result = runtime.Transit(&bine_image,
-                                 bine_image.info.props.is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                                           : vk::ImageLayout::eShaderReadOnlyOptimal,
+        const auto bine_newLayout = bine_image.info.props.is_depth
+                                        ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                        : vk::ImageLayout::eShaderReadOnlyOptimal;
+        static const bool bine_texStateFast = !bb_env_off("BB_TEX_STATE_FAST");
+        if (bine_texStateFast && !bine_image.scene_proxy &&
+            bine_image.WholeInState(bine_newLayout, vk::AccessFlagBits2::eShaderRead,
+                                    vk::PipelineStageFlagBits2::eAllCommands)) {
+            scene_targets->sampled_access = false;
+            return false;
+        }
+        bine_result = runtime.Transit(&bine_image, bine_newLayout,
                                  vk::PipelineStageFlagBits2::eAllCommands,
                                  vk::AccessFlagBits2::eShaderRead, bine_desc.view_info.range);
     }
@@ -235,7 +243,9 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
         }
 
         if (!memory->IsValidGpuMapping(bine_tsharp.Address(), 0) ||
-            !IsKnownFormat(bine_dataFmt, bine_numFmt)) {
+            !IsKnownFormat(bine_dataFmt, bine_numFmt) ||
+            (bine_imageDesc.is_depth &&
+             !GcnToVk::IsFormatDepthCompatible(GcnToVk::SurfaceFormat(bine_dataFmt, bine_numFmt)))) {
             LOG_WARNING(Render_Vulkan,
                         "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
                         "data_format={}, num_format={}",
@@ -803,7 +813,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
         // call for images already wholly in the target state and access, including the stage the
         // transition would record (the bind passes eAllCommands). A scene proxy is left to
         // Transit: it may have to resolve the proxy first.
-        static const bool bine_texStateFast = bb_env_on("BB_TEX_STATE_FAST");
+        static const bool bine_texStateFast = !bb_env_off("BB_TEX_STATE_FAST");
         if (!bine_texStateFast || bine_image.scene_proxy ||
             !bine_image.WholeInState(bine_newLayout, vk::AccessFlagBits2::eShaderRead,
                                vk::PipelineStageFlagBits2::eAllCommands)) {

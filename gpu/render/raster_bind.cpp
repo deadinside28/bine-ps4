@@ -7,6 +7,7 @@
 #include "shim/bb_env.h"
 #include "render/bindless.h"
 #include "render/inf_cam_log.h"
+#include "render/multi_draw.h"
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
 #include "render/shader_replace.h"
@@ -115,7 +116,9 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& bine_stage,
         const auto bine_numFmt = bine_tsharp.GetNumberFmt();
         if (bine_tsharp.Address() == 0 || bine_dataFmt == Gcn::DataFormat::FormatInvalid ||
             !memory->IsValidGpuMapping(bine_tsharp.Address(), 0) ||
-            !IsKnownFormat(bine_dataFmt, bine_numFmt)) {
+            !IsKnownFormat(bine_dataFmt, bine_numFmt) ||
+            (bine_imageDesc.is_depth &&
+             !GcnToVk::IsFormatDepthCompatible(GcnToVk::SurfaceFormat(bine_dataFmt, bine_numFmt)))) {
             continue; // null descriptor
         }
         const auto& bine_entry =
@@ -424,8 +427,6 @@ bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext
         bine_modPush = bine_pipeline->ModPush();
         GcnV2::Inject::ApplyLiveParams(bine_modPush.params);
         bine_modPush.clock[0] = GcnV2::Inject::Seconds();
-    } else {
-        bine_modPush = {};
     }
     // A replacement's verify variant counts into a buffer whose device address travels in two
     // push words the captured program never reads (the shader's SortGuard).
@@ -774,6 +775,16 @@ void Rasterizer::EmitVertexBuffers(const DrawBindingContext& bine_ctx) {
     // each: ~3 KiB copied per draw).
     const bool bine_dynamicInput = instance.IsVertexInputDynamicState();
     const u32 bine_numBuffers = bine_v.num_buffers;
+    if (MultiDrawEmitVertexBuffers(
+            scheduler, bine_dynamicInput,
+            {bine_v.bindings.data(), bine_v.bindings.size()},
+            {bine_v.attributes.data(), bine_v.attributes.size()},
+            {bine_v.host_buffers.data(), bine_numBuffers},
+            {bine_v.host_offsets.data(), bine_numBuffers},
+            {bine_v.host_sizes.data(), bine_numBuffers},
+            {bine_v.host_strides.data(), bine_numBuffers})) {
+        return;
+    }
     scheduler.ReserveRecordData(
         bine_v.bindings.size() * sizeof(bine_v.bindings[0]) + bine_v.attributes.size() * sizeof(bine_v.attributes[0]) +
         bine_numBuffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);

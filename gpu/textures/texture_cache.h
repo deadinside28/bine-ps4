@@ -148,6 +148,10 @@ public:
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
         return registry_generation.load(std::memory_order_acquire);
     }
+    /// Changes whenever any image range generation is bumped (O(1) fast check before RangeGeneration).
+    [[nodiscard]] u64 WideRangeGeneration() const noexcept {
+        return range_generations.Wide();
+    }
     /// Changes whenever an image over [address, address + size) is (un)registered or its views
     /// change (RangeGenerations): the validity of a memoized lookup of a T# there.
     [[nodiscard]] u64 RangeGeneration(VAddr bine_address, u64 bine_size) const noexcept {

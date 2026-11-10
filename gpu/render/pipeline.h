@@ -22,6 +22,7 @@
 #include "gcn/regs_raster.h"
 #include "gcn/regs_targets.h"
 #include "render/shader_v2.h"
+#include "render/v2_set_skip.h"
 #include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/mod_params.h"
 #include "shader/frontend/fetch_shader.h"
@@ -109,10 +110,33 @@ public:
         return (v2_stages & Shader::AbiV2::FlatStageMask) >> Shader::AbiV2::FlatStageShift;
     }
 
+    /// The v2 stages (as a `1 << sw_stage` mask) that bind at least one V# StorageBuffer or
+    /// declare a written buffer; stages outside this mask need no stage-A constant-ring scan over
+    /// old `Shader::Info::buffers`.
+    [[nodiscard]] u32 V2StorageBufferStages() const noexcept {
+        return v2_storage_buffer_stages;
+    }
+
+    struct V2StageSummary {
+        std::array<V2SetSkip::TableBindingMemo, Shader::NUM_USER_DATA_REGS> tables{};
+        std::array<u32, Shader::NUM_USER_DATA_REGS> root_max_bytes{};
+        std::array<u32, Shader::NUM_USER_DATA_REGS> pending_read_bytes{};
+        u32 pending_read_mask = 0;
+        u32 table_count = 0;
+        u32 num_img_smp = 0;
+        u32 non_bindless_count = 0;
+        bool has_storage_img = false;
+        bool stage_has_bindless = false;
+    };
+
     /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).
     [[nodiscard]] std::span<const ShaderV2::DescriptorBinding> V2Descriptors(
         u32 stage) const noexcept {
         return v2_descriptors[stage];
+    }
+
+    [[nodiscard]] const V2StageSummary& GetV2StageSummary(u32 stage) const noexcept {
+        return v2_stage_summaries[stage];
     }
 
     /// The vertex program's POS0 motion plan of a v2 stage (null for the old path or a
@@ -203,6 +227,7 @@ protected:
     bool is_compute;
     bool uses_push_descriptors{};
     u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
+    u32 v2_storage_buffer_stages = 0; ///< v2 stages with V# StorageBuffer or written buffers
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
@@ -210,6 +235,7 @@ protected:
     ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
     std::array<float, 16> mod_params{}; ///< the injection's params[0..3]
     std::array<std::vector<ShaderV2::DescriptorBinding>, Shader::MaxStageTypes> v2_descriptors;
+    std::array<V2StageSummary, Shader::MaxStageTypes> v2_stage_summaries{};
     /// The v2 stages' POS0 motion plans (PipelineCache::V2ProgramModule::motion), copied like the
     /// descriptors: the module cache may be cleared while a pipeline lives.
     std::array<GcnV2::Plan::MotionPlan, Shader::MaxStageTypes> v2_motion{};

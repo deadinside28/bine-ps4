@@ -86,6 +86,10 @@ public:
         return used;
     }
 
+    [[nodiscard]] const void* LastCommand() const noexcept {
+        return last;
+    }
+
     u32 segment = 0; ///< the command buffer segment the chunk is recorded into (Scheduler)
     SubmissionBatch* batch = nullptr; ///< the submission it belongs to (Scheduler)
     /// Ordered chunks: the command chunks of `segment` (and all of the segments before it)

@@ -224,6 +224,7 @@ void Rasterizer::RecordPickDraw(const GraphicsPipeline* pipeline, const RenderSt
     // The pick draw changed depth test/write/compare in the command buffer, outside the cache;
     // the next draw re-emits the dynamic state (only during a pick capture).
     scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateCommandDedup();
 }
 
 void Rasterizer::FinishPickCapture() {

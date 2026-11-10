@@ -48,6 +48,9 @@ namespace Bindless {
 void ReleaseView(u64 view_id);
 void ReleaseExternalView(vk::ImageView view);
 void ReleaseSampler(vk::Sampler sampler);
+/// Monotonic counter bumped whenever any view or sampler is released/evicted, allowing per-thread
+/// memos to reuse acquired bindless indices and cached samplers without locking.
+[[nodiscard]] u64 ReleaseEpoch() noexcept;
 /// The submission tick the commands recorded now will signal, and the newest tick the GPU is
 /// known to have reached (retired slots are reused between them).
 void NotifyTick(u64 tick);

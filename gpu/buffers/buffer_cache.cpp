@@ -375,10 +375,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
         }
         LayerProcessTraps();
         const auto bine_memo = BindMemoSlot(bine_deviceAddr, bine_size);
-        const bool bine_othersMatch = bine_memo.key.address == bine_deviceAddr && bine_memo.key.size == bine_size &&
-                                  bine_memo.key.generation == layer_generation &&
-                                  bine_memo.key.second ==
-                                      BbStats::coarse_second.load(std::memory_order_relaxed);
+        const u32 bine_curSecond = BbStats::coarse_second.load(std::memory_order_relaxed);
+        const bool bine_addrGenMatch = bine_memo.key.address == bine_deviceAddr &&
+                                       bine_memo.key.size == bine_size &&
+                                       bine_memo.key.generation == layer_generation;
+        const bool bine_othersMatch = bine_addrGenMatch && bine_memo.key.second == bine_curSecond;
         if (bine_memo.shadow) {
             ShadowBindMemo(bine_memo, bine_deviceAddr, bine_size,
                            bine_othersMatch && bine_memo.key.epoch == BbMem::cpu_change_epoch.load(
@@ -391,10 +392,26 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
             NoteBindMemo(0);
             return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
         }
+        if (!bine_memo.shadow && bine_addrGenMatch &&
+            !(bine_memo.key.epoch & BbMem::ChunkEpoch::GlobalFlag) &&
+            BindMemoHolds(bine_memo.key, bine_deviceAddr, bine_size)) {
+            NoteUse(bine_deviceAddr, bine_size);
+            if (bine_memo.value.vram) {
+                const u64 bine_first = bine_deviceAddr >> block_shift;
+                const u64 bine_end = ((bine_deviceAddr + bine_size - 1) >> block_shift) + 1;
+                NoteBlocksBound(bine_first, bine_end);
+                NoteDirectUse(bine_deviceAddr, bine_size);
+            }
+            bine_memo.key.second = bine_curSecond;
+            (bine_memo.value.vram ? BbStats::bound_vram_bytes : BbStats::bound_in_place_bytes)
+                .fetch_add(bine_size, std::memory_order_relaxed);
+            NoteBindMemo(0);
+            return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
+        }
         NoteBindMemo(bine_memo.key.address != bine_deviceAddr || bine_memo.key.size != bine_size ? 1
-                     : bine_memo.key.generation != layer_generation               ? 2
-                     : bine_memo.key.second != BbStats::coarse_second.load(std::memory_order_relaxed) ? 3
-                                                                                                  : 4);
+                     : bine_memo.key.generation != layer_generation                              ? 2
+                     : bine_memo.key.second != bine_curSecond                                    ? 3
+                                                                                                 : 4);
     }
     if (in_place_direct && maintained_epoch != packet_epoch) {
         Maintain(); // what the memo above does first: residency changes queued since

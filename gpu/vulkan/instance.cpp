@@ -215,13 +215,16 @@ void Instance::ReadProperties() {
     const auto bine_chain = physical_device.getProperties2<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
-        vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceDriverProperties>();
+        vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceMultiDrawPropertiesEXT,
+        vk::PhysicalDeviceDriverProperties>();
     properties = bine_chain.get().properties;
     vk11_props = bine_chain.get<vk::PhysicalDeviceVulkan11Properties>();
     vk12_props = bine_chain.get<vk::PhysicalDeviceVulkan12Properties>();
     vk13_props = bine_chain.get<vk::PhysicalDeviceVulkan13Properties>();
     max_push_descriptors =
         bine_chain.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>().maxPushDescriptors;
+    max_multi_draw_count =
+        bine_chain.get<vk::PhysicalDeviceMultiDrawPropertiesEXT>().maxMultiDrawCount;
     const auto& bine_driver = bine_chain.get<vk::PhysicalDeviceDriverProperties>();
     driver_id = bine_driver.driverID;
     memory_properties = physical_device.getMemoryProperties();
@@ -270,7 +273,7 @@ void Instance::CreateDevice() {
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT,
         vk::PhysicalDevicePresentIdFeaturesKHR, vk::PhysicalDeviceAntiLagFeaturesAMD,
-        vk::PhysicalDeviceFaultFeaturesEXT,
+        vk::PhysicalDeviceFaultFeaturesEXT, vk::PhysicalDeviceMultiDrawFeaturesEXT,
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     features = bine_query.get().features;
     const auto& bine_vk11 = bine_query.get<vk::PhysicalDeviceVulkan11Features>();
@@ -332,6 +335,10 @@ void Instance::CreateDevice() {
     ext.depth_clip_control = bine_enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     ext.depth_clip_enable = bine_enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
     ext.vertex_input_dynamic_state = bine_enable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    static const bool bine_multiDrawWanted = !bb_env_off("BB_MULTI_DRAW");
+    ext.multi_draw = bine_multiDrawWanted && max_multi_draw_count >= 2 &&
+                     bine_query.get<vk::PhysicalDeviceMultiDrawFeaturesEXT>().multiDraw &&
+                     bine_enable(VK_EXT_MULTI_DRAW_EXTENSION_NAME);
     ext.list_restart = bine_enable(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
     const auto& bine_restart = bine_query.get<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>();
     list_restart = bine_restart.primitiveTopologyListRestart;
@@ -457,7 +464,7 @@ void Instance::CreateDevice() {
     // BB_V2_BINDLESS=1: the v2 fragment path reads sampled images and samplers from set-1
     // arrays (descriptor indexing, update-after-bind). Off: the device does not enable the
     // features at all and the translator never emits the arrays.
-    static const bool bine_bindlessRequested = bb_env_on("BB_V2_BINDLESS") != 0;
+    static const bool bine_bindlessRequested = !bb_env_off("BB_V2_BINDLESS");
     // The features the port uses, of those the GPU has.
     const auto& bine_caps = features;
     const auto& bine_caps12 = vk12_features;
@@ -554,6 +561,7 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceDepthClipEnableFeaturesEXT bine_clipEnable{.depthClipEnable = true};
     vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT bine_vertexInput{
         .vertexInputDynamicState = true};
+    vk::PhysicalDeviceMultiDrawFeaturesEXT bine_multiDraw{.multiDraw = true};
     vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT bine_listRestartEnable{
         .primitiveTopologyListRestart = list_restart,
         .primitiveTopologyPatchListRestart = patch_list_restart};
@@ -614,6 +622,7 @@ void Instance::CreateDevice() {
     bine_linkIf(ext.depth_clip_control, bine_clipControl);
     bine_linkIf(ext.depth_clip_enable, bine_clipEnable);
     bine_linkIf(ext.vertex_input_dynamic_state, bine_vertexInput);
+    bine_linkIf(ext.multi_draw, bine_multiDraw);
     bine_linkIf(ext.list_restart, bine_listRestartEnable);
     bine_linkIf(ext.barycentric, bine_barycentric);
     bine_linkIf(ext.provoking_vertex, bine_provoking);
@@ -711,6 +720,16 @@ void Instance::CreateDevice() {
     bine_require(ext.vertex_input_dynamic_state,
             reinterpret_cast<const void*>(bine_dispatch.vkCmdSetVertexInputEXT),
             VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    bine_require(ext.multi_draw,
+            reinterpret_cast<const void*>(bine_dispatch.vkCmdDrawMultiEXT),
+            VK_EXT_MULTI_DRAW_EXTENSION_NAME);
+    bine_require(ext.multi_draw,
+            reinterpret_cast<const void*>(bine_dispatch.vkCmdDrawMultiIndexedEXT),
+            VK_EXT_MULTI_DRAW_EXTENSION_NAME);
+    if (bine_multiDrawWanted) {
+        std::printf("Multi-draw: %s (max %u)\n",
+                    ext.multi_draw ? "device support ok" : "unsupported", max_multi_draw_count);
+    }
     bine_require(ext.dynamic_state_3,
             reinterpret_cast<const void*>(bine_dispatch.vkCmdSetColorWriteMaskEXT),
             VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
