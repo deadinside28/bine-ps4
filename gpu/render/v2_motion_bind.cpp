@@ -85,7 +85,8 @@ bool Rasterizer::V2MotionWanted() const {
 
 void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stage,
                               const ShaderV2::DescriptorBinding& resource, VAddr address,
-                              u64 size, u32 stride, bool table) {
+                              u64 size, u32 stride, bool table, const u8* table_bytes,
+                              u32 table_bytes_size) {
     if (!V2MotionWanted() || stage.sw_stage != Shader::SwStage::Vertex || address == 0 ||
         !memory->IsValidGpuMapping(address, 0)) {
         return;
@@ -117,8 +118,14 @@ void Rasterizer::NoteV2Motion(const Pipeline& pipeline, const Shader::Info& stag
     }
     // The matrices are copied the way the constant ring copies them, not read through a raw
     // pointer (a page may still be with the GPU). A table's extent is what the program reads;
-    // the rest of a 64-byte window is guest memory like any other.
+    // the rest of a 64-byte window is guest memory like any other. Stage A's snapshot of a
+    // constant table (BB_V2_STAGEA_TABLES) is what the draw actually saw: the live guest bytes
+    // are the constant engine's next dump by now.
     const auto read = [&](u32 offset, u32 bytes, float* destination) {
+        if (table_bytes != nullptr && u64(offset) + bytes <= table_bytes_size) {
+            std::memcpy(destination, table_bytes + offset, bytes);
+            return true;
+        }
         if (!table && size < u64(offset) + bytes) {
             return false;
         }
