@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport render: the recorded inputs of a v2 shader module (".v2in"). ShaderV2::Generate takes
+// the program's code and the stage's draw state only (its descriptors read guest sharp words at
+// draw time), so a record of those inputs translates the exact module again without the game
+// (shader_rebuild.cpp); BlobStore::Clear keeps it with the `.in` records.
+#pragma once
+
+#include <array>
+#include <span>
+#include <vector>
+
+#include "common/types.h"
+#include "shader/v2/spirv/spirv.h"
+
+namespace Shader {
+struct Info;
+} // namespace Shader
+
+namespace Vulkan::PipelineStore {
+
+/// Increment when the record's layout changes (a record of another layout is dropped).
+constexpr u32 ShaderV2InputVersion = 1u;
+
+/// One module's inputs: what `ShaderV2::Generate` was called with, and the key its `.v2` is
+/// stored under (ShaderV2ModuleKey of the stage hash).
+struct V2Input {
+    u64 key = 0;
+    u64 pgm_hash = 0;
+    u32 sw_stage = 0; ///< Shader::SwStage
+    u32 hw_stage = 0; ///< Shader::HwStage
+    u64 stage_state = 0;
+    u32 ud_mask = 0; ///< Shader::Info::ud_mask: the user-data SGPRs the program reads
+    u32 num_user_data = 0;
+    std::array<u32, 16> user_data{};
+    GcnV2::Spirv::FloatModes float_modes{};
+    GcnV2::Spirv::VertexStageInfo vertex;
+    GcnV2::Spirv::FragmentStageInfo fragment;
+    bool has_vertex = false;
+    bool has_fragment = false;
+    bool table = false;    ///< BB_V2_TABLE: the module reads the set-2 rows
+    bool bindless = false; ///< BB_V2_BINDLESS: the module reads the set-1 arrays
+    std::vector<u32> code;
+};
+
+/// The record `SaveShaderV2Input` writes. `vertex`/`fragment` are the draw-state structs the
+/// module was generated for (null for the other stage).
+[[nodiscard]] std::vector<u8> SerializeV2Input(const Shader::Info& info, u32 sw_stage,
+                                               u64 stage_state,
+                                               const GcnV2::Spirv::VertexStageInfo* vertex,
+                                               const GcnV2::Spirv::FragmentStageInfo* fragment,
+                                               const GcnV2::Spirv::FloatModes& float_modes,
+                                               bool bindless, bool table, std::span<const u32> code);
+
+/// Reads a record; false for another layout or a damaged one (the game translates the module).
+[[nodiscard]] bool ParseV2Input(std::span<const u8> bytes, V2Input& out);
+
+/// Writes `<key>.v2in` beside the module (a write failure only leaves the game to translate it).
+void SaveShaderV2Input(const Shader::Info& info, u32 sw_stage, u64 stage_state,
+                       const GcnV2::Spirv::VertexStageInfo* vertex,
+                       const GcnV2::Spirv::FragmentStageInfo* fragment,
+                       const GcnV2::Spirv::FloatModes& float_modes, bool bindless, bool table,
+                       std::span<const u32> code);
+
+} // namespace Vulkan::PipelineStore

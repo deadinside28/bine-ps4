@@ -22,6 +22,7 @@
 #include "render/pipeline_cache_internal.h"
 #include "render/pipeline_store.h"
 #include "render/shader_v2.h"
+#include "render/shader_v2_input.h"
 #include "render/v2_float_modes.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
@@ -96,6 +97,13 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                       std::move(generated.spirv), generated.descriptors,
                                       generated.interp, generated.motion, generated.table,
                                       generated.uses_flat_ud, generated.upscale);
+    // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
+    // draw state and the run's switches. An injected module is not recorded: its content comes
+    // from the mod's file at run time, and an injected pipeline is never saved either.
+    if (injection == nullptr) {
+        PipelineStore::SaveShaderV2Input(info, u32(info.sw_stage), stage_state, vertex, fragment,
+                                         float_modes, generated.bindless, table, code);
+    }
     std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors),
                                             generated.interp, generated.motion, generated.table,

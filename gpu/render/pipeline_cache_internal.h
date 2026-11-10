@@ -163,9 +163,12 @@ struct PipelineCache::ShaderImport {
     bool listed = false, done = false;
     std::vector<std::pair<u64, std::vector<std::filesystem::path>>> programs; ///< hash, files
     std::vector<std::filesystem::path> keys;
-    size_t next_program = 0, next_key = 0;
+    /// Staged `<key>.v2` modules: loaded before the keys that name them (a key with v2_stages is
+    /// only preloaded when its module is there).
+    std::vector<std::filesystem::path> v2_modules;
+    size_t next_program = 0, next_key = 0, next_v2 = 0;
     u32 frame = ~0u;
-    u32 merged = 0, skipped = 0, queued = 0, compute = 0, adopted = 0;
+    u32 merged = 0, skipped = 0, queued = 0, compute = 0, adopted = 0, v2_merged = 0;
     /// Permutations of programs the game translated meanwhile, renumbered after its own
     /// (AdoptImportedPermutation): the import's permutation hash -> the cache's, for its keys.
     std::unordered_map<u64, u64> remap;
