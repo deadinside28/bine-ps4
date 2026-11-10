@@ -267,7 +267,10 @@ static void fault(int sig, siginfo_t *info, void *context) {
     /* SSE4a on a CPU without it: the instruction is emulated and RIP moved past it. */
     if (sig == SIGILL && bbgpu_handle_illegal_instruction(context)) return;
     /* GPU page tracking (write-protected guest pages) is resolved first. */
-    if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
+    if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) {
+        runtime_memory_note_sigsegv(); /* counted in the runtime report: what the libc pre-write avoids */
+        return;
+    }
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
     if ((sig == SIGSEGV || sig == SIGBUS) && runtime_fault_recover) {
         sigjmp_buf *recover = runtime_fault_recover;
