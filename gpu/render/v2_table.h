@@ -24,6 +24,7 @@ class BufferCache;
 namespace Vulkan {
 
 class Instance;
+class Scheduler;
 
 namespace V2Table {
 
@@ -31,7 +32,10 @@ namespace V2Table {
 [[nodiscard]] bool Requested();
 /// Creates the set-2 layout and descriptor set over the BufferCache stream buffer. False (and
 /// Available() stays false) when the mode is off or the device has no buffer device address.
-[[nodiscard]] bool Initialize(const Instance& instance, VideoCore::BufferCache& buffer_cache);
+/// `scheduler` dates a row reused later in the ring lap (StreamBuffer::Touch), so a wrap still
+/// waits for the submission that read it.
+[[nodiscard]] bool Initialize(const Instance& instance, VideoCore::BufferCache& buffer_cache,
+                              Scheduler& scheduler);
 [[nodiscard]] bool Available();
 [[nodiscard]] vk::DescriptorSetLayout Layout();
 [[nodiscard]] vk::DescriptorSet Set();
@@ -47,7 +51,7 @@ static_assert(sizeof(Entry) == ::Shader::AbiV2::TableEntryDwords * sizeof(u32));
 
 /// Copies `push` and `entries` into a fresh row and returns its index. A row whose entries are
 /// missing (a stage with fewer buffers) is zeroed: its address 0 and size 0 make the shader read
-/// zero, not a fault.
+/// zero, not a fault. A row repeated within the same ring lap returns the first row's index.
 [[nodiscard]] u32 WriteRow(const Shader::PushData& push, std::span<const Entry> entries);
 
 } // namespace V2Table

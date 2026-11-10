@@ -480,7 +480,7 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         }
     }
     const auto& f = fs_runtime.hw.fs;
-    static const bool refuse_fs_motion = !bb_env_off("BB_V2_REFUSE_FS_MOTION");
+    static const bool refuse_fs_motion = bb_env_on("BB_V2_REFUSE_FS_MOTION");
     if (f.motion_vectors &&
         (refuse_fs_motion || !vs_runtime.hw.vs.motion_vectors ||
          Shader::MotionVectors::positions_address == 0)) {

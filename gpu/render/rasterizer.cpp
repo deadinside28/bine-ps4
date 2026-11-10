@@ -41,7 +41,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     // BB_V2_TABLE: the set-2 row buffer exists before the first v2 module is compiled.
     if (V2Table::Requested()) {
-        V2Table::Initialize(instance, buffer_cache);
+        V2Table::Initialize(instance, buffer_cache, scheduler);
     }
     // BB_SHADER_V2=verify: the scratch targets and the per-program comparison (raster_verify.cpp).
     if (ShaderV2::Verify()) {
