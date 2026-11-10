@@ -93,7 +93,7 @@ s32 Marker(u32* cmdbuf, u32 size, const char* marker, u32 payload) {
     if (words + 2 != size) {
         return -1;
     }
-    cmdbuf[0] = Header(Op::Nop, words + 1);
+    cmdbuf[0] = CoupledHeader(Op::Nop, words + 1);
     cmdbuf[1] = payload;
     auto* text = reinterpret_cast<u8*>(cmdbuf + 2);
     std::memcpy(text, marker, len + 1);
@@ -366,7 +366,7 @@ s32 PS4_SYSV_ABI sceGnmInsertPushColorMarker(u32* cmdbuf, u32 size, const char* 
     if (words + 2 != size) {
         return -1;
     }
-    cmdbuf[0] = Header(Op::Nop, words + 1);
+    cmdbuf[0] = CoupledHeader(Op::Nop, words + 1);
     cmdbuf[1] = Payload::ColorMarkerPush;
     auto* text = reinterpret_cast<u8*>(cmdbuf + 2);
     std::memcpy(text, marker, len + 1);
