@@ -236,7 +236,7 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 // whereas SDK 1.75..2.50 match DrawCommandBuffer::set{V,T,S}sharpInUserData(dcb, stage, slot, sharp).
 void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     if (!BbGnmObjects::Enabled()) {
-        if (BbGnmConsts::GetMode() != BbGnmConsts::Mode::Off) {
+        if (BbGnmConsts::SliceTracking()) {
             const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
             if (sharp_ptr != 0) {
                 Gcn::Buffer buf{};
@@ -260,7 +260,9 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
             const u64 addr = buf.base_address;
             const u32 size = buf.GetSize();
             BbGnmObjects::PublishTransientBuffer(addr, size);
-            BbGnmConsts::NoteSlice(addr, size, BbGnmConsts::Origin::DcbSetVsharp);
+            if (BbGnmConsts::SliceTracking()) {
+                BbGnmConsts::NoteSlice(addr, size, BbGnmConsts::Origin::DcbSetVsharp);
+            }
             if (st.cmdptr != 0 && st.endptr >= st.cmdptr && (st.endptr - st.cmdptr) >= 32) {
                 BbGnmVerify::RecordVsharpPacket(VerifiedPacketBody(st.cmdptr), addr, size);
             }
@@ -312,7 +314,7 @@ void ObserveSetPointerCore(u64 rdi) {
 
 void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
     if (!BbGnmObjects::Enabled()) {
-        if (BbGnmConsts::GetMode() != BbGnmConsts::Mode::Off && rdi != 0 && (rdi & 0x7u) == 0) {
+        if (BbGnmConsts::SliceTracking() && rdi != 0 && (rdi & 0x7u) == 0) {
             const u32 bytes = u32(rsi);
             const u32 align_pow2 = u32(rdx);
             u64 endptr = 0, cmdptr = 0;
@@ -338,7 +340,9 @@ void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
         const u64 slice = (st.cmdptr + 8 + align - 1) & ~(align - 1);
         if (slice + bytes <= st.endptr) {
             BbGnmObjects::PublishTransientBuffer(slice, bytes);
-            BbGnmConsts::NoteSlice(slice, bytes, BbGnmConsts::Origin::CbAlloc);
+            if (BbGnmConsts::SliceTracking()) {
+                BbGnmConsts::NoteSlice(slice, bytes, BbGnmConsts::Origin::CbAlloc);
+            }
         }
     }
     g_alloc_calls.fetch_add(1, std::memory_order_relaxed);

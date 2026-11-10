@@ -196,7 +196,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_LIVE_BUDGET` | =0: texture cache marks from the startup budget instead of the driver's current one |
 | `BB_GC_PRESSURE_IDLE_SECONDS` | =N (default 5): the same under memory pressure |
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
-| `BB_GNM_DIRECT_CONSTS` | =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (BB_GNM_LIB=1, needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B); =shadow keeps the ring copy and samples the decision; default 0 |
+| `BB_GNM_DIRECT_CONSTS` | =0: off; =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B), forced on discrete GPUs too; =uma (default): the same only where small reads are in place (integrated/UMA); =shadow keeps the ring copy and samples the decision |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
 | `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |
@@ -330,9 +330,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
 | `BB_REPAIRED_WAIT_MS` | =N (default 500): waits of repaired command buffers give up after this |
 | `BB_RESOLVE_WORKERS` | =N (0-4, default 0): threads that check and copy draw resources (stage 2) |
-| `BB_RING_CONTENT_DEDUP` | =1 (default 0): hash small stage-A constant-ring misses with XXH3_128bits to reuse identical earlier ring slices |
+| `BB_RING_CONTENT_DEDUP` | =0: off (default on): hash small stage-A constant-ring misses with XXH3_128bits to reuse identical earlier ring slices |
 | `BB_RING_DEDUP` | =1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
-| `BB_RING_MEMO` | =1: a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
+| `BB_RING_MEMO` | =1/0: force on/off (default: on discrete GPUs, off integrated): a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
 | `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |
@@ -512,7 +512,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_CENSUS_FILE` | =path: every Gnm function's total calls written there |
 | `BB_GNM_CENSUS_RANGE` | =first:last: census only for those table indices (bisecting) |
 | `BB_GNM_FAST_HOOKS` | =0: with BB_GNM_LIB, the libGnm observers use the full register-snapshot trampoline and keep a registry entry for every constant-buffer slice (default 1: the cheap entry trampoline, constant-buffer slices only in the recent cache) |
-| `BB_GNM_LIB` | =1: the libGnm replacement layer: match the signature base in the loaded image and install the implementations |
+| `BB_GNM_LIB` | =0: disable the libGnm replacement layer (default on): match the signature base in the loaded image and install the implementations; with BB_GNM_FAST_HOOKS only the constant producers are hooked and the rest is covered at near-zero cost |
 | `BB_GNM_LIB_MODE` | =replace: run every replaceable libGnm implementation instead of the game's function (default: observe) |
 | `BB_GNM_LIB_REPLACE` | =name[,name]: replace only these libGnm functions |
 | `BB_GNM_LIB_REPORT` | =seconds: object registry and T#/V# hit statistics every N seconds (default 5, 0: off) |
