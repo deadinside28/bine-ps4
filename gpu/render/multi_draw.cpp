@@ -96,6 +96,7 @@ bool SameSet0Key(const MultiDrawState::Set0Slot& a, const MultiDrawState::Set0Sl
 
 void ForgetV2Set0(MultiDrawState& state) noexcept {
     state.v2_set0_count = 0;
+    state.v2_set0_last_count = 0;
     for (MultiDrawState::V2Slot& slot : state.v2_set0_slots) {
         slot.valid = false;
     }
@@ -137,6 +138,23 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         const void* data;
         u32 bytes;
     };
+    // One scheduler command for the draw's push constants and set binds, like the generic
+    // fallback records: a separate command per block doubled the recorded bytes and the
+    // per-draw overhead on the recording thread.
+    struct Span {
+        u32 offset = 0;
+        u32 count = 0;
+        std::array<u32, 32> data{};
+    };
+    struct Batch {
+        u32 span_count = 0;
+        std::array<Span, 3> spans{};
+        vk::DescriptorSet bindless_set{};
+        vk::DescriptorSet table_set{};
+        bool bind_set1 = false;
+        bool bind_set2 = false;
+    };
+    Batch batch;
     std::array<Block, 3> blocks{};
     u32 block_count = 0;
     if (pipeline.UsesTable()) {
@@ -181,14 +199,10 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         if (first < word_count) {
             // Push the dirty span, clean words between two dirty ones included: one command
             // instead of one per word, and the driver sees a contiguous range.
-            const u32 count = last - first + 1;
-            std::array<u32, 32> dirty;
-            std::copy_n(words.begin() + first, count, dirty.begin());
-            const u32 offset = block.offset + first * u32(sizeof(u32));
-            scheduler.Record([layout, stage_flags, offset, count, dirty](vk::CommandBuffer cmdbuf) {
-                cmdbuf.pushConstants(layout, stage_flags, offset, count * u32(sizeof(u32)),
-                                     dirty.data());
-            });
+            Span& span = batch.spans[batch.span_count++];
+            span.offset = block.offset + first * u32(sizeof(u32));
+            span.count = last - first + 1;
+            std::copy_n(words.begin() + first, span.count, span.data.begin());
         }
         for (u32 w = 0; w < word_count; ++w) {
             state.v2_push_words[base_word + w] = words[w];
@@ -196,29 +210,32 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         state.v2_push_mask |= block_mask;
     }
 
-    const vk::DescriptorSet bindless_set =
-        pipeline.HasBindless() ? Bindless::Set() : vk::DescriptorSet{};
-    const vk::DescriptorSet table_set =
-        pipeline.UsesTable() ? V2Table::Set() : vk::DescriptorSet{};
-    const bool bind_set1 = bindless_set && state.v2_bound_set1 != VkDescriptorSet(bindless_set);
-    const bool bind_set2 = table_set && state.v2_bound_set2 != VkDescriptorSet(table_set);
-    if (bind_set1 || bind_set2) {
-        scheduler.Record([bind_point, layout, bindless_set, table_set, bind_set1,
-                          bind_set2](vk::CommandBuffer cmdbuf) {
-            if (bind_set1) {
-                cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::BindlessSet,
-                                          bindless_set, {});
+    batch.bindless_set = pipeline.HasBindless() ? Bindless::Set() : vk::DescriptorSet{};
+    batch.table_set = pipeline.UsesTable() ? V2Table::Set() : vk::DescriptorSet{};
+    batch.bind_set1 =
+        batch.bindless_set && state.v2_bound_set1 != VkDescriptorSet(batch.bindless_set);
+    batch.bind_set2 = batch.table_set && state.v2_bound_set2 != VkDescriptorSet(batch.table_set);
+    if (batch.span_count != 0 || batch.bind_set1 || batch.bind_set2) {
+        scheduler.Record([batch, layout, stage_flags, bind_point](vk::CommandBuffer cmdbuf) {
+            for (u32 i = 0; i < batch.span_count; ++i) {
+                const Span& span = batch.spans[i];
+                cmdbuf.pushConstants(layout, stage_flags, span.offset,
+                                     span.count * u32(sizeof(u32)), span.data.data());
             }
-            if (bind_set2) {
-                cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::TableSet, table_set,
-                                          {});
+            if (batch.bind_set1) {
+                cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::BindlessSet,
+                                          batch.bindless_set, {});
+            }
+            if (batch.bind_set2) {
+                cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::TableSet,
+                                          batch.table_set, {});
             }
         });
-        if (bind_set1) {
-            state.v2_bound_set1 = VkDescriptorSet(bindless_set);
+        if (batch.bind_set1) {
+            state.v2_bound_set1 = VkDescriptorSet(batch.bindless_set);
         }
-        if (bind_set2) {
-            state.v2_bound_set2 = VkDescriptorSet(table_set);
+        if (batch.bind_set2) {
+            state.v2_bound_set2 = VkDescriptorSet(batch.table_set);
         }
     }
 
@@ -229,11 +246,27 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         ForgetV2Set0(state);
         return;
     }
+    const size_t write_count = writes.size();
     std::array<MultiDrawState::Set0Slot, MultiDrawState::MaxDedupWrites> current{};
-    for (size_t i = 0; i < writes.size(); ++i) {
+    for (size_t i = 0; i < write_count; ++i) {
         if (!ExtractSet0Slot(writes[i], current[i])) {
             // A kind the tracker cannot describe: the binding it changed has no reliable state.
             ForgetV2Set0(state);
+            return;
+        }
+    }
+    // A run of draws with the same ordered write list (the common case for a material pass)
+    // needs none of the per-key lookups below.
+    if (state.v2_set0_last_count == write_count) {
+        bool same = true;
+        for (size_t i = 0; i < write_count; ++i) {
+            if (!SameSet0Slot(state.v2_set0_last[i], current[i])) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            writes.clear();
             return;
         }
     }
@@ -260,6 +293,10 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         }
         // The slot table is full: this write is still recorded, only not memoized.
     }
+    for (size_t i = 0; i < write_count; ++i) {
+        state.v2_set0_last[i] = current[i];
+    }
+    state.v2_set0_last_count = u32(write_count);
     writes.resize(kept);
 }
 
