@@ -96,7 +96,8 @@ public:
         return texture_cache;
     }
 
-    void Draw(bool bine_isIndexed, u32 bine_indexOffset = 0, const PreparedDraw* bine_prepared = nullptr);
+    void Draw(bool bine_isIndexed, u32 bine_indexOffset = 0,
+              const PreparedDraw* bine_prepared = nullptr, u64 bine_guestDrawAddr = 0);
 
     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
     DrawPreparation& GetDrawPreparation() {

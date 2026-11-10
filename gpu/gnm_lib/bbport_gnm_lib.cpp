@@ -3,6 +3,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 
 #include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_signatures.h"
 #include "shim/bb_env.h"
@@ -343,7 +344,7 @@ void EnsureRegistered() {
 }
 
 bool Enabled() {
-    static const bool enabled = bb_env_on("BB_GNM_LIB");
+    static const bool enabled = bb_env_on("BB_GNM_LIB") || BbGameAsync::ProducerWanted();
     return enabled;
 }
 
@@ -461,7 +462,14 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
             (std::strcmp(implementation.name, "dcb.allocateFromCommandBuffer") == 0 ||
              std::strcmp(implementation.name, "dcb.setVsharpInUserData") == 0 ||
              std::strcmp(implementation.name, "Buffer.initAsConstantBuffer") == 0);
-        if (!replace && !BbGnmObjects::Enabled() && !const_producer) {
+        // BB_GAME_ASYNC only needs the three direct draw entries; the rest stay unhooked unless
+        // the libGnm layer's own consumers ask for them.
+        const bool draw_producer =
+            BbGameAsync::ProducerWanted() && implementation.name &&
+            (std::strcmp(implementation.name, "dcb.drawIndex") == 0 ||
+             std::strcmp(implementation.name, "dcb.drawIndexAuto") == 0 ||
+             std::strcmp(implementation.name, "dcb.drawIndexOffset") == 0);
+        if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer) {
             g_hooked[index] = true;
             continue;
         }

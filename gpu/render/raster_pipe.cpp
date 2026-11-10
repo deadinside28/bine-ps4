@@ -7,6 +7,7 @@
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
 #include "gnm_lib/bbport_gnm_consts.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_hot_consts.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/dirty_tracker.h"
@@ -1588,10 +1589,29 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                                        : nullptr;
             const bool from_snapshot =
                 snapshot && snapshot->count == fetch->attributes.size();
-            for (size_t i = 0; i < fetch->attributes.size(); ++i) {
-                const auto buffer = from_snapshot ? snapshot->sharps[i]
-                                                  : fetch->attributes[i].GetSharp(vs);
-                vsharps.push_back(buffer);
+            const size_t num_attributes = fetch->attributes.size();
+            // BB_GAME_ASYNC: the draw's V#s were read on the game thread that built its DCB,
+            // while the fetch shader's V# tables were still hot and before the constant engine
+            // could reuse them. A miss (no slot, a moved user data register) reads them live.
+            vsharps.resize(num_attributes);
+            const bool from_slot = BbGameAsync::TakeVsharps(vs, vsharps.data(),
+                                                            u32(num_attributes));
+            const auto live_sharp = [&](size_t i) {
+                return from_snapshot ? snapshot->sharps[i]
+                                     : fetch->attributes[i].GetSharp(vs);
+            };
+            const bool verify = BbGameAsync::GetMode() == BbGameAsync::Mode::Verify;
+            for (size_t i = 0; i < num_attributes; ++i) {
+                if (!from_slot) {
+                    vsharps[i] = live_sharp(i);
+                } else if (verify) {
+                    const auto live = live_sharp(i);
+                    if (!(live == vsharps[i])) {
+                        BbGameAsync::NoteVsharpVerifyMismatch();
+                        vsharps[i] = live;
+                    }
+                }
+                const auto& buffer = vsharps[i];
                 if (buffer.base_address != 0 && buffer.GetSize() > 0) {
                     if (BbCeStats::Enabled()) {
                         BbCeStats::Check(BbCeStats::Vertex, buffer.base_address, buffer.GetSize());

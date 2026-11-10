@@ -5,6 +5,7 @@
 
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_verify.h"
@@ -151,6 +152,12 @@ void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     TrackDcb(rdi, method);
+    // BB_GAME_ASYNC: the draw packet is about to be written at cmdptr; prepare its user data on
+    // this game thread while the SRT tables are hot (gnm_lib/bbport_game_async.cpp). Only the
+    // direct draws Stage A looks up by packet address; indirect draws are resolved on stage B.
+    if (method <= kDrawIndexOffset && BbGameAsync::ProducerWanted()) {
+        BbGameAsync::ObserveDraw(rdi, u32(method));
+    }
     if (index_addr) {
         BbGnmObjects::PublishTransientBuffer(index_addr & ~1ull, 0);
     }
@@ -534,6 +541,11 @@ void NoteImported(ImportedOp op, const u32* cmdbuf, u64 index_addr) {
     const auto idx = std::size_t(op);
     if (idx < std::size_t(ImportedOp::Count)) {
         g_imported_calls[idx].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (op == ImportedOp::DrawIndex || op == ImportedOp::DrawIndexAuto ||
+        op == ImportedOp::DrawIndexOffset) {
+        // A driver import builds its packet without a Gnm::CommandBuffer the layer could scan.
+        BbGameAsync::NoteImportedDraw();
     }
     if (index_addr) {
         BbGnmObjects::PublishTransientBuffer(index_addr & ~1ull, 0);

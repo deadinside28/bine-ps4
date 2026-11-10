@@ -1015,6 +1015,9 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         // The submission's own draws were prepared ahead (taken even when skipped).
         const auto* prepared =
             level.prepared ? rasterizer->GetDrawPreparation().NextDraw() : nullptr;
+        // BB_GAME_ASYNC: the exact guest address of this DRAW_INDEX packet, the key the game's
+        // GX thread published its prepared user data under.
+        const u64 guest_draw_addr = GuestPacket(level, packet);
         if (PredicationSkips(header) || skip_repaired_work) {
             return;
         }
@@ -1026,15 +1029,19 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         switch (op) {
         case Op::DrawIndex2:
             rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(at),
-                                    [&] { rasterizer->Draw(true, 0, prepared); });
+                                    [&] { rasterizer->Draw(true, 0, prepared, guest_draw_addr); });
             break;
         case Op::DrawIndexOffset2:
             rasterizer->ScopeMarker("gfx:{}:DrawIndexOffset2", fmt::make_format_args(at),
-                                    [&] { rasterizer->Draw(true, body[1], prepared); });
+                                    [&] {
+                                        rasterizer->Draw(true, body[1], prepared, guest_draw_addr);
+                                    });
             break;
         default:
             rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(at),
-                                    [&] { rasterizer->Draw(false, 0, prepared); });
+                                    [&] {
+                                        rasterizer->Draw(false, 0, prepared, guest_draw_addr);
+                                    });
             break;
         }
         return;

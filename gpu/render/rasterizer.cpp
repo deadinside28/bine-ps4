@@ -20,6 +20,7 @@
 #include "render/shader_v2_real_verify.h"
 #include "render/shader_v2_verify.h"
 #include "render/pass_mt.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "upscale/inf_display_fsr1.h"
 #include <vk_mem_alloc.h>
 
@@ -160,7 +161,8 @@ bool Rasterizer::InfDisplayOverride(VAddr address, TemporalUpscaler::Display& di
 }
 
 
-void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
+void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared,
+                      u64 guest_draw_addr) {
     BB_SECTION(ADraw);
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
 
@@ -180,7 +182,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             return;
         }
     }
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
+    const GraphicsPipeline* pipeline =
+        pipeline_cache.GetGraphicsPipeline({}, prepared, false, guest_draw_addr);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);
@@ -194,6 +197,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
+    // BB_GAME_ASYNC: PostDraw reads the vertex streams' V#s below. Hold the slot the game thread
+    // published for this packet; the pipeline selection above has already used its flat tables.
+    BbGameAsync::ScopedDrawSlot game_async_slot{guest_draw_addr};
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
