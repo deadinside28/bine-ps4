@@ -44,6 +44,18 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 void runtime_memory_note_write(uintptr_t address, uint64_t size);
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size);
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size);
+/* bbport BB_LIBC_PREWRITE_TRAP: a guest libc copy is about to land at dst (runtime.c); lifts the
+ * traps of its pages through the GPU side in one call (no lock when none is trapped). */
+void bb_gpu_pre_write_range(void *dst, size_t size);
+/* The GPU side's handler for a range the game's CPU writes (installed by MemoryManager; the
+ * pre-write path and runtime_memory_note_cpu_write call it). */
+void runtime_memory_set_cpu_write_hook(void (*hook)(uintptr_t address, uint64_t size));
+/* The pre-write path's counters: ranges handed to the GPU side, the pages of those ranges that
+ * held a trap reason, every mprotect attempted on the trap table, and the SIGSEGV page-tracking
+ * faults the loader handled. */
+void runtime_memory_prewrite_stats(uint64_t *trapped_ranges, uint64_t *coalesced_pages,
+                                   uint64_t *mprotects, uint64_t *sigsegv_traps);
+void runtime_memory_note_sigsegv(void);
 /* bbport BB_CHUNK_COHERENCE: the GPU side's chunk change counters (gpu/memory/chunk_epoch.h). */
 void runtime_memory_set_chunk_bump_hook(void (*hook)(uintptr_t address, uint64_t size));
 int runtime_memory_trap_covered(uintptr_t address, uint64_t size);
