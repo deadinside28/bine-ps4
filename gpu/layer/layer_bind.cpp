@@ -74,9 +74,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
         BbLayer::Resolution resolution;
     };
     // On the heap: static TLS is reserved on every thread's stack, the game's small ones too.
-    thread_local auto resolve_memo = std::make_unique<std::array<ResolveMemo, 2048>>();
+    thread_local auto resolve_memo = std::make_unique<std::array<ResolveMemo, 16384>>();
     auto& memo =
-        (*resolve_memo)[((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> 53];
+        (*resolve_memo)[((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> 50];
     BbLayer::Resolution resolution;
     // A read's answer does not serve a written binding: the read may have been refused an import
     // (the overlap budget) the written one is given.
@@ -237,15 +237,30 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
             u32 frame = 0;
             bool written = false;
         };
-        thread_local std::array<TriedMemo, 256> tried{};
-        auto& t = tried[(first ^ (end << 7)) & (tried.size() - 1)];
+        struct TriedScratch {
+            std::array<TriedMemo, 4096> tried{};
+            std::vector<u64> blocks;
+            std::vector<u64> unknown;
+            std::vector<u64> watch;
+            std::vector<u64> edges;
+        };
+        thread_local auto tried_scratch = std::make_unique<TriedScratch>();
+        auto& t = tried_scratch->tried[((first * 0x9E3779B97F4A7C15ull) ^ (end << 7)) &
+                                       (tried_scratch->tried.size() - 1)];
         const u32 frame = static_cast<u32>(BbStats::frame_number.load(std::memory_order_relaxed));
         const bool skip = t.first == first && t.end == end && t.generation == layer_generation &&
                           t.frame == frame && t.written == is_written;
         // Blocks with unannounced bytes are watched copies for a reading binding (BB_LAYER_WATCH);
         // for a writing one only its first and last block when it covers them in part (the bytes
         // beside it: layer_edge_blocks).
-        std::vector<u64> blocks, unknown, watch, edges;
+        auto& blocks = tried_scratch->blocks;
+        auto& unknown = tried_scratch->unknown;
+        auto& watch = tried_scratch->watch;
+        auto& edges = tried_scratch->edges;
+        blocks.clear();
+        unknown.clear();
+        watch.clear();
+        edges.clear();
         for (u64 block = first; !skip && block < end && unknown.size() <= VolatileMaxBlocks;
              ++block) {
             if (!Layer().AnyValid(block, block + 1)) {
@@ -445,23 +460,45 @@ BufferCache::BindMemoStamp BufferCache::BindMemoStampNow(VAddr address, u64 size
 }
 
 BufferCache::BindMemoSlotRef BufferCache::BindMemoSlot(VAddr address, u64 size) {
-    // BB_BIND_MEMO_SLOTS=2^n (default 32768, was 4096): one table per thread. 4096 held less than
-    // a frame of inFAMOUS's ~20k bindings (3600 draws): most missed into the full LayerBind.
-    static const u32 bits = [] {
-        const u64 slots = std::clamp<u64>(bb_env_int("BB_BIND_MEMO_SLOTS", 32768), 256, 1u << 20);
-        return u32(std::bit_width(slots) - 1);
+    // BB_BIND_MEMO_SLOTS=2^n (default 131072, 2-way set associative in one 64B cache line per set):
+    // holds a full 12.4k-draw inFAMOUS Bridge frame (~70k bindings) without birthday collisions.
+    static const u32 set_bits = [] {
+        const u64 slots = std::clamp<u64>(bb_env_int("BB_BIND_MEMO_SLOTS", 131072), 256, 1u << 20);
+        const u32 b = u32(std::bit_width(slots) - 1);
+        return b > 1 ? b - 1 : 1u;
     }();
-    // On the heap: static TLS is reserved on every thread's stack, the game's small ones too.
-    // The key a probe checks and the payload a hit returns are separate: probes touch 1 MiB of
-    // keys, not 1.8 MiB of whole entries.
-    thread_local auto keys = std::make_unique<BindMemoKey[]>(size_t{1} << bits);
-    thread_local auto values = std::make_unique<BindMemoValue[]>(size_t{1} << bits);
+    struct alignas(64) KeyPair {
+        BindMemoKey way[2];
+    };
+    const size_t num_sets = size_t{1} << set_bits;
+    thread_local auto key_pairs = std::make_unique<KeyPair[]>(num_sets);
+    thread_local auto values = std::make_unique<BindMemoValue[]>(num_sets * 2);
+    thread_local auto victims = std::make_unique<u8[]>(num_sets);
     thread_local auto shadows = BbMem::ChunkEpoch::GetMode() == BbMem::ChunkEpoch::Mode::Shadow
-                                    ? std::make_unique<u64[]>(size_t{1} << bits)
+                                    ? std::make_unique<u64[]>(num_sets * 2)
                                     : nullptr;
-    const u64 slot =
-        ((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> (64 - bits);
-    return {keys[slot], values[slot], shadows ? &shadows[slot] : nullptr};
+    const u64 hash = (address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
+    const size_t set_idx = size_t(hash >> (64 - set_bits));
+    auto& pair = key_pairs[set_idx];
+    const u32 sz32 = u32(size);
+    u32 w = 0;
+    if (pair.way[0].address == address && pair.way[0].size == sz32) {
+        w = 0;
+    } else if (pair.way[1].address == address && pair.way[1].size == sz32) {
+        w = 1;
+    } else if (pair.way[0].address == 0) {
+        w = 0;
+    } else if (pair.way[1].address == 0) {
+        w = 1;
+    } else if (pair.way[0].generation != pair.way[1].generation) {
+        w = pair.way[0].generation < pair.way[1].generation ? 0u : 1u;
+    } else if (pair.way[0].second != pair.way[1].second) {
+        w = pair.way[0].second < pair.way[1].second ? 0u : 1u;
+    } else {
+        w = u32((victims[set_idx] ^= 1u) & 1u);
+    }
+    const size_t idx = set_idx * 2 + w;
+    return {pair.way[w], values[idx], shadows ? &shadows[idx] : nullptr};
 }
 
 namespace {

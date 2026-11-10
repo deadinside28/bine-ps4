@@ -320,4 +320,8 @@ inline std::atomic<std::uint64_t> gpu_signal_faults{0};
 /// Protection changes: calls and pages, those removing write access (TLB shootdowns) apart.
 inline std::atomic<std::uint64_t> protect_calls{0}, protect_pages{0}, protect_revoke_calls{0},
     protect_revoke_pages{0};
+/// Multi-draw coalescing and redundant Vulkan command skipping (render/multi_draw.cpp).
+inline std::atomic<std::uint64_t> multi_draw_batches{0}, multi_draw_merged{0};
+inline std::atomic<std::uint64_t> dedup_pipe{0}, dedup_push{0}, dedup_set0{0}, dedup_vi{0},
+    dedup_vb{0}, dedup_ib{0};
 } // namespace BbStats

@@ -144,6 +144,25 @@ struct StreamBuffer : public Buffer {
     [[nodiscard]] u64 LastTick() const noexcept {
         return last_tick;
     }
+    /// Monotonic lap counter of the ring (increments each time Prepare wraps to offset 0).
+    [[nodiscard]] u64 Lap() const noexcept {
+        return lap;
+    }
+    /// Marks an existing region [offset, offset + size) from `expected_lap` as used again by
+    /// `tick`, extending its section hold so a future lap waits for `tick`.
+    [[nodiscard]] bool Touch(u64 bine_offset, u64 bine_size, u64 bine_expectedLap,
+                             u64 bine_tick) noexcept {
+        if (bine_expectedLap != lap || bine_size == 0 || bine_offset + bine_size > cursor) {
+            return false;
+        }
+        const u32 first = SectionOf(bine_offset);
+        const u32 last = SectionOf(bine_offset + bine_size - 1);
+        for (u32 section = first; section <= last && section < Sections; ++section) {
+            section_ticks[section] = std::max(section_ticks[section], bine_tick);
+        }
+        last_tick = std::max(last_tick, bine_tick);
+        return true;
+    }
     /// Copies `size` bytes from `src` into new space; its offset.
     u64 Copy(auto bine_src, size_t bine_size, size_t bine_alignment = 0) {
         const auto [data, offset] = Map(bine_size, bine_alignment);
@@ -177,6 +196,7 @@ private:
     u64 pending_offset = 0;
     u64 pending_size = 0; ///< the mapped space
     u64 last_tick = 0;
+    u64 lap = 1;
 };
 
 } // namespace VideoCore

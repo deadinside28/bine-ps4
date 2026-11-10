@@ -176,6 +176,7 @@ void ImageBlitter::Draw(vk::Pipeline pipeline, vk::ImageView source_view, u32 wi
     cmd.draw(3, 1, 0, 0);
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateCommandDedup();
 }
 
 void ImageBlitter::ColorAsMsDepth(u32 width, u32 height, u32 num_samples, vk::Format src_format,

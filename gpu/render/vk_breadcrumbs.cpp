@@ -44,6 +44,7 @@ struct Stream {
 std::array<Stream, MaxStreams> streams;
 std::atomic<u32> num_streams{0};
 bool enabled = false;
+bool draw_crumbs_enabled = false;
 std::once_flag init_once;
 vk::Buffer marker_buffer{};
 VmaAllocation marker_allocation{};
@@ -98,6 +99,10 @@ void Init(const Instance& instance) {
     }
     args = markers + ArgsOffset / sizeof(u32);
     enabled = true;
+    const char* bc_env = bb_env("BB_BREADCRUMBS");
+    draw_crumbs_enabled = bb_env_on("BB_DRAW_BREADCRUMBS") ||
+                          (bc_env != nullptr &&
+                           (std::strcmp(bc_env, "draws") == 0 || std::strcmp(bc_env, "all") == 0));
 }
 
 /// Guest memory that may be gone by now: read only where the runtime has it mapped (its direct
@@ -259,6 +264,10 @@ u32 NewStream(const Instance& instance, const char* name) {
 
 bool Enabled() noexcept {
     return enabled;
+}
+
+bool DrawCrumbsEnabled() noexcept {
+    return enabled && draw_crumbs_enabled;
 }
 
 u32 Note(u32 stream_index, const Crumb& crumb) {

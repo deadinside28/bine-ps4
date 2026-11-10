@@ -17,11 +17,13 @@
 namespace Vulkan::Bindless {
 
 bool Requested() {
-    static const bool on = bb_env_on("BB_V2_BINDLESS") != 0;
+    static const bool on = !bb_env_off("BB_V2_BINDLESS");
     return on;
 }
 
 namespace {
+
+std::atomic<u64> g_release_epoch{1};
 
 using Shader::AbiV2::BindlessImageKind;
 using Shader::AbiV2::BindlessImageKindCount;
@@ -48,6 +50,7 @@ struct State {
     u32 next_external_id = 0x80000000u;
     std::atomic<u64> tick{1};
     std::atomic<u64> gpu_tick{0};
+    u64 collected_gpu_tick = 0;
     bool ready = false;
 };
 
@@ -114,6 +117,10 @@ void WriteSampler(State& s, u32 index, vk::Sampler sampler) {
 /// handle went away, this is the second half of the handshake.
 void Collect(State& s) {
     const u64 known = s.gpu_tick.load(std::memory_order_acquire);
+    if (known == s.collected_gpu_tick) {
+        return;
+    }
+    s.collected_gpu_tick = known;
     std::vector<u32> freed;
     for (u32 i = 0; i < BindlessImageKindCount; ++i) {
         const auto kind = BindlessImageKind(i);
@@ -376,6 +383,7 @@ u32 AcquireSampler(u64 key, vk::Sampler sampler) {
 }
 
 void ReleaseView(u64 view_id) {
+    g_release_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!Available() || view_id == 0) {
         return;
     }
@@ -385,6 +393,7 @@ void ReleaseView(u64 view_id) {
 }
 
 void ReleaseExternalView(vk::ImageView view) {
+    g_release_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!Available() || !view) {
         return;
     }
@@ -400,6 +409,7 @@ void ReleaseExternalView(vk::ImageView view) {
 }
 
 void ReleaseSampler(vk::Sampler sampler) {
+    g_release_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!Available() || !sampler) {
         return;
     }
@@ -410,6 +420,10 @@ void ReleaseSampler(vk::Sampler sampler) {
     if (index != InvalidIndex) {
         WriteSampler(s, index, s.fallback_sampler);
     }
+}
+
+u64 ReleaseEpoch() noexcept {
+    return g_release_epoch.load(std::memory_order_relaxed);
 }
 
 void NotifyTick(u64 tick) {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_timeline.h"
 #include "shim/bb_env.h"
+#include "render/multi_draw.h"
 #include "render/pass_mt.h"
 #include "render/scheduler.h"
 #include "render/vk_low_latency.h"
@@ -172,6 +173,13 @@ Scheduler::~Scheduler() {
     }
 }
 
+MultiDrawState& Scheduler::GetMultiDrawState() {
+    if (!multi_draw_state) [[unlikely]] {
+        multi_draw_state = std::make_unique<MultiDrawState>();
+    }
+    return *multi_draw_state;
+}
+
 void Scheduler::BeginRendering(const RenderState& state) {
     if (is_rendering && render_state == state) {
         return;
@@ -241,12 +249,26 @@ void Scheduler::BeginRendering(const RenderState& state) {
         .pDepthAttachment = ds.has_depth ? &pass.depth : nullptr,
         .pStencilAttachment = ds.has_stencil ? &pass.stencil : nullptr,
     };
+    const bool pass_crumb = Breadcrumbs::Enabled() && !Breadcrumbs::DrawCrumbsEnabled();
+    const u32 crumb_id =
+        pass_crumb ? Breadcrumbs::Note(crumb_stream, {.name = "render pass"}) : 0u;
+    pass_crumb_id = crumb_id;
+    const u32 stream = crumb_stream;
     if (workers.empty()) {
+        if (crumb_id) {
+            Breadcrumbs::Mark(current_cmdbuf, stream, crumb_id, false);
+        }
         pass.Begin(current_cmdbuf);
     } else {
-        Record([pass](vk::CommandBuffer cmdbuf) mutable { pass.Begin(cmdbuf); });
+        Record([pass, stream, crumb_id](vk::CommandBuffer cmdbuf) mutable {
+            if (crumb_id) {
+                Breadcrumbs::Mark(cmdbuf, stream, crumb_id, false);
+            }
+            pass.Begin(cmdbuf);
+        });
     }
     CarryResume(true);
+    InvalidatePassDedup();
 }
 
 void Scheduler::EndRendering() {
@@ -259,8 +281,17 @@ void Scheduler::EndRendering() {
     }
     CarrySuspend(true);
     is_rendering = false;
-    Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    const u32 crumb_id = pass_crumb_id;
+    pass_crumb_id = 0;
+    const u32 stream = crumb_stream;
+    Record([stream, crumb_id](vk::CommandBuffer cmdbuf) {
+        cmdbuf.endRendering();
+        if (crumb_id) {
+            Breadcrumbs::Mark(cmdbuf, stream, crumb_id, true);
+        }
+    });
     CarryResume(false);
+    InvalidatePassDedup();
 }
 
 void Scheduler::TracePassBreak(void* caller) {
@@ -474,6 +505,7 @@ void Scheduler::MaybeSplit() {
     // Everything else (pipeline, vertex and index buffers, descriptors, push constants) every
     // draw and dispatch records itself.
     dynamic_state.Invalidate();
+    InvalidateCommandDedup();
     CarryResume(false);
 }
 
@@ -496,6 +528,7 @@ void Scheduler::CutSegment() {
     segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     dynamic_state.Invalidate();
+    InvalidateCommandDedup();
     CarryResume(false);
     PassMt::NoteCut(bytes);
 }
@@ -532,6 +565,9 @@ void Scheduler::HandOver() {
     const bool ordered = !ordered_full.empty() || !ordered_chunk->Empty();
     if (!commands && !ordered) {
         return;
+    }
+    if (commands) {
+        ++chunk_epoch;
     }
     // The chunks that take the current ones' places, taken first (AcquireChunk locks
     // recorder_mutex) and swapped in below: record_chunk and ordered_chunk are never null, not
@@ -629,6 +665,7 @@ void Scheduler::SyncRecording() {
 }
 
 void Scheduler::EnterDirectMode() {
+    InvalidateCommandDedup();
     // With submissions going out from the recording threads, the commands recorded
     // here get a segment of their own, from this thread's pool, after the segments handed over:
     // the recording threads go on with those instead of this thread waiting for them (~90 us,
@@ -695,6 +732,7 @@ void Scheduler::LeaveDirectSegment() {
     segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     dynamic_state.Invalidate();
+    InvalidateCommandDedup();
     CarryResume(false);
 }
 
@@ -883,6 +921,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
+    InvalidateCommandDedup();
 
 }
 

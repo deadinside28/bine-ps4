@@ -690,9 +690,35 @@ ImageId TextureCache::GetAssociatedDepth(Image& bine_image) {
 vk::Sampler TextureCache::GetSampler(const Gcn::Sampler& bine_sampler,
                                      Gcn::BorderColorBuffer bine_borderColorBase, bool bine_isDepth,
                                      float bine_extraLodBias) {
+    struct SamplerMemo {
+        std::array<u64, 2> words{};
+        const TextureCache* cache = nullptr;
+        u64 tick = ~0ull;
+        u32 bias = 0;
+        bool depth = false;
+        vk::Sampler handle{};
+    };
+    static constexpr u32 kSamplerMemoSlots = 256;
+    static thread_local std::unique_ptr<std::array<SamplerMemo, kSamplerMemoSlots>> memo_slots;
+    if (!memo_slots) {
+        memo_slots = std::make_unique<std::array<SamplerMemo, kSamplerMemoSlots>>();
+    }
+    std::array<u64, 2> words{};
+    std::memcpy(words.data(), &bine_sampler, sizeof(words));
+    const u32 bias_bits = std::bit_cast<u32>(bine_extraLodBias);
+    const u64 slot_hash =
+        ((words[0] * 0x9E3779B97F4A7C15ull) ^ (words[1] * 0xBF58476D1CE4E5B9ull) ^
+         (u64(bias_bits) << 1) ^ u64(bine_isDepth)) >>
+        56;
+    auto& memo = (*memo_slots)[slot_hash & (kSamplerMemoSlots - 1)];
+    if (memo.cache == this && memo.tick == gc_tick && memo.words[0] == words[0] &&
+        memo.words[1] == words[1] && memo.bias == bias_bits &&
+        memo.depth == bine_isDepth && memo.handle) {
+        return memo.handle;
+    }
     // Compare and plain uses of one S# need samplers of their own, so do other LOD biases.
     const u64 bine_key = HashCombine(HashCombine(XXH3_64bits(&bine_sampler, sizeof(bine_sampler)), bine_isDepth),
-                                u64(std::bit_cast<u32>(bine_extraLodBias)));
+                                u64(bias_bits));
     std::scoped_lock bine_lock{samplers_mutex};
     const auto [it, created] =
         samplers.try_emplace(bine_key, instance, bine_sampler, bine_borderColorBase, bine_isDepth, bine_extraLodBias);
@@ -701,7 +727,9 @@ vk::Sampler TextureCache::GetSampler(const Gcn::Sampler& bine_sampler,
     } else {
         sampler_lru.Touch(it->second.lru_id, gc_tick);
     }
-    return it->second.Handle();
+    const vk::Sampler handle = it->second.Handle();
+    memo = {words, this, gc_tick, bias_bits, bine_isDepth, handle};
+    return handle;
 }
 
 } // namespace VideoCore

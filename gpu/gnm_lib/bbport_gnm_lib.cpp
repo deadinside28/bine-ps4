@@ -276,7 +276,7 @@ void ReportCoverage(const std::vector<BbGnmSignatures::Match>& matches, std::uin
 }
 
 void StartReporter() {
-    const long long seconds = bb_env_int("BB_GNM_LIB_REPORT", 5);
+    const long long seconds = bb_env_int("BB_GNM_LIB_REPORT", 0);
     if (seconds <= 0) {
         return;
     }
@@ -439,6 +439,15 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         g_replace[index] = replace;
         if (requested && !implementation.replace) {
             std::printf("libGnm: %s has no replacement, observing it\n", implementation.name);
+        }
+        const bool const_producer =
+            implementation.name &&
+            (std::strcmp(implementation.name, "dcb.allocateFromCommandBuffer") == 0 ||
+             std::strcmp(implementation.name, "dcb.setVsharpInUserData") == 0 ||
+             std::strcmp(implementation.name, "Buffer.initAsConstantBuffer") == 0);
+        if (!replace && !BbGnmObjects::Enabled() && !const_producer) {
+            g_hooked[index] = true;
+            continue;
         }
         const std::span<const std::uint8_t> prologue(match->hook, match->hook_length);
         std::uint8_t* const site = image + match->address;

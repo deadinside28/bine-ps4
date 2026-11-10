@@ -557,7 +557,8 @@ private:
     void CollectRingBindings(const Shader::Info& bine_stage, const PreparedDraw* bine_prepared,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
                              const Gcn::ComputeProgram* bine_cs = nullptr, bool bine_v2Stage = false,
-                             bool bine_v2Flat = false);
+                             bool bine_v2Flat = false, bool bine_v2NeedsBuffers = true,
+                             const Pipeline::V2StageSummary* bine_v2Summary = nullptr);
     /// Stage A: the flat user-data record of a v2 stage whose module reads it, into the ring (an
     /// earlier packet's copy when the words are unchanged). render/v2_flat_ring.cpp.
     void CollectV2FlatRecord(const Shader::Info& bine_stage, u64 bine_alignment,
@@ -579,7 +580,7 @@ private:
     /// answered (a new copy is left to the caller's direct binding or to a real call).
     bool CopyRingMemoized(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
-                          bool bine_probeOnly = false);
+                          bool bine_probeOnly = false, bool bine_skipLookup = false);
     static bool RingMemoOn();
     void TraceRingBinding(const Shader::Info& bine_stage, u32 bine_index, VAddr bine_address, u64 bine_size,
                           bool bine_copied, bool bine_copyable, bool bine_constantsInPlace,
@@ -958,6 +959,7 @@ private:
             u64 offset;
             vk::IndexType type;
         } index_bind{};
+        u64 emit_index_offset = ~0ull; ///< rebased bindIndexBuffer offset (~0ull: index_bind.offset)
         /// BB_DRAW_CENSUS: the guest ranges of the draw's vertex streams (hash) and its index address.
         u64 census_guest_vertices = 0;
         VAddr census_guest_index = 0;
@@ -1211,7 +1213,7 @@ private:
         /// several stages of one draw, or by consecutive draws of a packet, is raised once: the
         /// last-only memo above misses it when another binding sits between the notes. Raising the
         /// same packet again is idempotent, so a hit only skips stores.
-        static constexpr u32 NoteMemoSlots = 16;
+        static constexpr u32 NoteMemoSlots = 64;
         struct NoteMemo {
             VAddr address = ~VAddr{0};
             u64 size = 0;
@@ -1219,7 +1221,7 @@ private:
         };
         std::array<NoteMemo, NoteMemoSlots> note_memo{};
         void Note(VAddr bine_address, u64 bine_size, u64 bine_packet) {
-            static const bool bine_noteDedup = bb_env_on("BB_PENDING_DEDUP");
+            static const bool bine_noteDedup = !bb_env_off("BB_PENDING_DEDUP");
             if (bine_noteDedup && single_writer) {
                 auto& bine_memo = note_memo[((bine_address >> 8) ^ (bine_size * 0x9E3779B97F4A7C15ull)) &
                                        (NoteMemoSlots - 1)];
@@ -1456,14 +1458,15 @@ private:
         }
         return false;
     }
-    const RingBinding* FindRingBinding(const Shader::Info& bine_stage, VAddr bine_address) const {
+    const RingBinding* FindRingBinding(const Shader::Info& bine_stage, VAddr bine_address,
+                                       u64 bine_minSize = 0) const {
         for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
             if (ring_stages[bine_i].info != &bine_stage) {
                 continue;
             }
             for (u32 bine_j = 0; bine_j < ring_stages[bine_i].count; ++bine_j) {
                 const auto& bine_binding = ring_stages[bine_i].bindings[bine_j];
-                if (bine_binding.address == bine_address) {
+                if (bine_binding.address == bine_address && bine_binding.size >= bine_minSize) {
                     if (bine_binding.direct != nullptr) {
                         return &bine_binding;
                     }

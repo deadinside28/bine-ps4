@@ -437,7 +437,8 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
         // the gather-LZ sampler clone (render/v2_bind_image.cpp). The modifiers the translator
         // cannot lower (coarse derivatives, LOD clamp) fail the module before the plan.
     }
-    if (uses_table_word && has_image_mods) {
+    static const bool refuse_table_image_mods = !bb_env_off("BB_V2_REFUSE_TABLE_IMAGE_MODS");
+    if (refuse_table_image_mods && uses_table_word && has_image_mods) {
         reason = "plan_table_image_mods";
         return false;
     }
@@ -515,7 +516,13 @@ bool Allowed(u64 pgm_hash) {
 
 namespace {
 const HashList& BindlessAllowedHashes() {
-    static const HashList list = ParseHashList("BB_V2_BINDLESS_ALLOW");
+    static const HashList list = [] {
+        HashList parsed = ParseHashList("BB_V2_BINDLESS_ALLOW");
+        if (bb_env("BB_V2_BINDLESS_ALLOW") == nullptr) {
+            parsed.all = true;
+        }
+        return parsed;
+    }();
     return list;
 }
 } // namespace

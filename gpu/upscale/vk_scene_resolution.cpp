@@ -8,6 +8,7 @@
 #include <vk_mem_alloc.h>
 #include <string>
 #include "vulkan/instance.h"
+#include "render/bindless.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "vulkan/shader_module.h"
@@ -36,10 +37,18 @@ SceneTargets::SceneTargets(const Instance& i, Scheduler& s, Runtime& r, Lookup g
 }
 SceneTargets::~SceneTargets() {
     scheduler.Finish();
+    entries.clear();
     if (depth_copy_buffer) {
         vmaDestroyBuffer(instance.GetAllocator(), depth_copy_buffer, depth_copy_allocation);
     }
     runtime.scene_targets = nullptr;
+}
+SceneTargets::Entry::~Entry() {
+    for (const auto& [info, view] : views) {
+        if (view) {
+            Bindless::ReleaseExternalView(*view);
+        }
+    }
 }
 vk::FormatFeatureFlags SceneTargets::Features(vk::Format format) const {
     // Called for every attachment of every draw: the driver query was ~5% of the GPU thread.
@@ -427,8 +436,9 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
         }
         cmd.endRendering();
     });
-    // The guest pipelines' dynamic state must be emitted again after this pipeline.
+    // The guest pipelines' dynamic state and deduplicated draw state must be emitted again.
     scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateCommandDedup();
 }
 void SceneTargets::CreateResampleResources() {
     const auto device = instance.GetDevice();

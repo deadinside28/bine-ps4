@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 
 #include "shim/bb_env.h"
 
@@ -71,7 +72,10 @@ Counters& State() {
 }
 
 bool StatsOn() {
-    static const bool on = bb_env("BB_FRAME_STATS") != nullptr;
+    static const bool on = [] {
+        const char* val = bb_env("BB_V2_UPSCALE_HINTS");
+        return val != nullptr && std::strcmp(val, "stats") == 0;
+    }();
     return on;
 }
 } // namespace

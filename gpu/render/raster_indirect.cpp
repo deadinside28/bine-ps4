@@ -271,6 +271,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
+    scheduler.InvalidatePassDedup();
     // BB_SHADER_V2=verify2: compare the real pass (see DrawRecord).
     if (verify2_draw) {
         Verify2End(pipeline, state, is_indexed, ctx, verify);
@@ -529,6 +530,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     }
     if (dynamic_always) {
         scheduler.GetDynamicState().Invalidate();
+        scheduler.InvalidateCommandDedup();
     } else if (pass_starts) {
         scheduler.GetDynamicState().InvalidateViewports();
     }

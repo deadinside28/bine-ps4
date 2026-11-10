@@ -400,10 +400,11 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     // the pair bind the v2 vertex stage instead of refusing the whole pair.
     // A table pair has no old/table mixture: the motion draw drops the fragment stage, so it
     // falls back to the descriptor-bound pair instead.
-    if (table_pair && fs_runtime.hw.fs.motion_vectors) {
+    static const bool refuse_fs_motion = !bb_env_off("BB_V2_REFUSE_FS_MOTION");
+    if (refuse_fs_motion && table_pair && fs_runtime.hw.fs.motion_vectors) {
         table_pair = false;
     }
-    if (vs_module != nullptr && fs_module != nullptr &&
+    if (refuse_fs_motion && vs_module != nullptr && fs_module != nullptr &&
         fs_runtime.hw.fs.motion_vectors) {
         fs_module = nullptr;
     }

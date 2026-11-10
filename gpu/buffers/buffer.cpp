@@ -394,6 +394,7 @@ bool StreamBuffer::Prepare(u64 size, u64 alignment, bool allow_wait) {
     }
     if (wraps) {
         claimed = 0;
+        ++lap;
     }
     if (enters_sections) {
         claimed = std::max<u32>(claimed, std::min<u32>(last + 1, Sections));

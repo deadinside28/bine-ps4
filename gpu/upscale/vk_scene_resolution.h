@@ -107,6 +107,7 @@ private:
         std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
         SceneResolution::Coherence state;
+        ~Entry();
     };
     static constexpr u64 Key(u64 uid, u32 level) {
         return uid << 4 | level;

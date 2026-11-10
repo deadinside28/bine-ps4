@@ -13,6 +13,7 @@
 #include "games/game_profile.h"
 #include "render/bindless.h"
 #include "render/gcn_to_vk.h"
+#include "render/multi_draw.h"
 #include "render/pipeline.h"
 #include "bine_dev_inspector.h"
 #include "render/scheduler.h"
@@ -100,11 +101,113 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
     // (BindlessWanted), so the plan slots of that stage are not declared at all: the binder
     // writes an index into the push block instead of a per-draw descriptor.
     has_bindless = false;
-    for (const auto& stage_descriptors : v2_descriptors) {
-        has_bindless |= std::ranges::any_of(stage_descriptors,
-                                            [](const auto& descriptor) {
-                                                return descriptor.bindless;
-                                            });
+    v2_storage_buffer_stages = 0;
+    v2_stage_summaries = {};
+    for (u32 s = 0; s < Shader::MaxStageTypes; ++s) {
+        const auto& stage_descriptors = v2_descriptors[s];
+        auto& summary = v2_stage_summaries[s];
+        for (const auto& resource : stage_descriptors) {
+            if (!resource.bindless) {
+                ++summary.non_bindless_count;
+            } else {
+                summary.stage_has_bindless = true;
+            }
+            if (resource.kind == ShaderV2::DescriptorKind::SampledImage ||
+                resource.kind == ShaderV2::DescriptorKind::Sampler) {
+                ++summary.num_img_smp;
+                if (resource.table_mask != 0) {
+                    for (u32 i = 0; i < resource.dwords && i < resource.source.size(); ++i) {
+                        if ((resource.table_mask & (1u << i)) == 0) {
+                            continue;
+                        }
+                        const u32 root = resource.source[i];
+                        if (root < summary.pending_read_bytes.size()) {
+                            const u32 end = (resource.table_offset[i] + u32(sizeof(u32)) + 3u) & ~3u;
+                            summary.pending_read_bytes[root] =
+                                std::max(summary.pending_read_bytes[root], end);
+                            summary.pending_read_mask |= (1u << root);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (resource.kind == ShaderV2::DescriptorKind::StorageImage) {
+                summary.has_storage_img = true;
+                if (resource.table_mask != 0) {
+                    for (u32 i = 0; i < resource.dwords && i < resource.source.size(); ++i) {
+                        if ((resource.table_mask & (1u << i)) == 0) {
+                            continue;
+                        }
+                        const u32 root = resource.source[i];
+                        if (root < summary.pending_read_bytes.size()) {
+                            const u32 end = (resource.table_offset[i] + u32(sizeof(u32)) + 3u) & ~3u;
+                            summary.pending_read_bytes[root] =
+                                std::max(summary.pending_read_bytes[root], end);
+                            summary.pending_read_mask |= (1u << root);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (resource.kind == ShaderV2::DescriptorKind::Constants) {
+                const u32 root = resource.source[0];
+                if (root < summary.root_max_bytes.size()) {
+                    const u32 table_size =
+                        (resource.immediate[0] + u32(resource.dwords) * sizeof(u32) + 3u) & ~3u;
+                    summary.root_max_bytes[root] =
+                        std::max(summary.root_max_bytes[root], table_size);
+                    summary.pending_read_bytes[root] =
+                        std::max(summary.pending_read_bytes[root], table_size);
+                    summary.pending_read_mask |= (1u << root);
+                }
+                continue;
+            }
+            if (resource.kind != ShaderV2::DescriptorKind::StorageBuffer ||
+                resource.table_mask == 0) {
+                continue;
+            }
+            for (u32 i = 0; i < resource.dwords && i < resource.source.size(); ++i) {
+                if ((resource.table_mask & (1u << i)) == 0) {
+                    continue;
+                }
+                const u32 root = resource.source[i];
+                if (root >= summary.tables.size()) {
+                    continue;
+                }
+                const u32 end = resource.table_offset[i] + u32(sizeof(u32));
+                const u32 aligned_end = (end + 3u) & ~3u;
+                summary.root_max_bytes[root] =
+                    std::max(summary.root_max_bytes[root], aligned_end);
+                summary.pending_read_bytes[root] =
+                    std::max(summary.pending_read_bytes[root], aligned_end);
+                summary.pending_read_mask |= (1u << root);
+                u32 slot = 0;
+                while (slot < summary.table_count && summary.tables[slot].root != root) {
+                    ++slot;
+                }
+                if (slot == summary.table_count) {
+                    summary.tables[summary.table_count++] = {root, end};
+                } else {
+                    summary.tables[slot].bytes = std::max(summary.tables[slot].bytes, end);
+                }
+            }
+        }
+        has_bindless |= summary.stage_has_bindless;
+        const Shader::Info* st = stages[s];
+        if (st != nullptr && (v2_stages & (1u << s)) != 0) {
+            bool needs_buffers = std::ranges::any_of(
+                stage_descriptors, [](const auto& descriptor) {
+                    return descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer;
+                });
+            if (!needs_buffers) {
+                needs_buffers = std::ranges::any_of(st->buffers, [](const auto& desc) {
+                    return !desc.IsSpecial() && desc.is_written;
+                });
+            }
+            if (needs_buffers) {
+                v2_storage_buffer_stages |= (1u << s);
+            }
+        }
     }
     // BB_V2_BINDLESS census: the first reason this pipeline's draws stay on per-slot
     // descriptors. The stage decides toggles/allowlist; its plan descriptors then tell the
@@ -170,13 +273,16 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         // their stage range (AbiV2::ResourceBinding) and its user-data record as a storage
         // buffer at a binding above the old backend's range.
         if ((v2_stages & (1u << u32(stage->sw_stage))) != 0) {
-            layout_bindings.push_back({
-                .binding = ShaderV2::UserDataBinding(u32(stage->sw_stage)),
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
-                .descriptorCount = 1,
-                .stageFlags = vulkan_stage,
-            });
-            ++descriptor_count;
+            if (!uses_table &&
+                (v2_stages & Shader::AbiV2::FlatStageBit(u32(stage->sw_stage))) != 0) {
+                layout_bindings.push_back({
+                    .binding = ShaderV2::UserDataBinding(u32(stage->sw_stage)),
+                    .descriptorType = vk::DescriptorType::eStorageBuffer,
+                    .descriptorCount = 1,
+                    .stageFlags = vulkan_stage,
+                });
+                ++descriptor_count;
+            }
             // The module's own resources: binding = Plan slot, the type the generator picked.
             for (const auto& descriptor : v2_descriptors[u32(stage->sw_stage)]) {
                 if (descriptor.bindless) {
@@ -356,45 +462,79 @@ void Pipeline::BindResources(DescriptorWrites& writes, const Shader::PushData& p
     const vk::ShaderStageFlags stage_flags =
         IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
-    const Shader::AbiV2::ModPushData mod =
-        mod_push_ptr != nullptr ? *mod_push_ptr : Shader::AbiV2::ModPushData{};
-    const bool push_mod = mod_push_ptr != nullptr;
-    const Shader::AbiV2::BindlessPushData bindless =
-        bindless_push_ptr != nullptr ? *bindless_push_ptr : Shader::AbiV2::BindlessPushData{};
-    const bool push_bindless = bindless_push_ptr != nullptr;
-    const vk::DescriptorSet bindless_set = has_bindless ? Bindless::Set() : vk::DescriptorSet{};
-    const vk::DescriptorSet table_set = uses_table ? V2Table::Set() : vk::DescriptorSet{};
-    const bool push_table = uses_table;
-    scheduler.Record([layout, stage_flags, push, mod, push_mod, bindless, push_bindless,
-                      bindless_set, table_set, push_table, table_row,
-                      bind_point](vk::CommandBuffer cmdbuf) {
-        if (push_table) {
-            // The row index is the only draw state in the push block; the module reads the
-            // rest from the row.
-            cmdbuf.pushConstants(layout, stage_flags, 0u, u32(sizeof(u32)), &table_row);
+    bool skip_set0_writes = false;
+    if (!MultiDrawRecordResources(scheduler, *this, uses_push_descriptors, writes, push,
+                                  mod_push_ptr, bindless_push_ptr, skip_set0_writes)) {
+        const bool push_mod = mod_push_ptr != nullptr;
+        const bool push_bindless = bindless_push_ptr != nullptr;
+        const vk::DescriptorSet bindless_set =
+            has_bindless ? Bindless::Set() : vk::DescriptorSet{};
+        const vk::DescriptorSet table_set = uses_table ? V2Table::Set() : vk::DescriptorSet{};
+        const bool push_table = uses_table;
+        if (!push_table && !push_mod && !table_set) {
+            if (push_bindless) {
+                struct CombinedPush {
+                    Shader::PushData base;
+                    Shader::AbiV2::BindlessPushData bindless;
+                };
+                static_assert(sizeof(CombinedPush) ==
+                              Shader::AbiV2::BindlessPushOffset +
+                                  sizeof(Shader::AbiV2::BindlessPushData));
+                const CombinedPush combined{push, *bindless_push_ptr};
+                scheduler.Record([layout, stage_flags, combined, bindless_set,
+                                  bind_point](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(combined), &combined);
+                    if (bindless_set) {
+                        cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::BindlessSet,
+                                                  bindless_set, {});
+                    }
+                });
+            } else {
+                scheduler.Record([layout, stage_flags, push, bindless_set,
+                                  bind_point](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push), &push);
+                    if (bindless_set) {
+                        cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::BindlessSet,
+                                                  bindless_set, {});
+                    }
+                });
+            }
         } else {
-            cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push), &push);
+            const Shader::AbiV2::ModPushData mod =
+                mod_push_ptr != nullptr ? *mod_push_ptr : Shader::AbiV2::ModPushData{};
+            const Shader::AbiV2::BindlessPushData bindless =
+                bindless_push_ptr != nullptr ? *bindless_push_ptr
+                                             : Shader::AbiV2::BindlessPushData{};
+            scheduler.Record([layout, stage_flags, push, mod, push_mod, bindless, push_bindless,
+                              bindless_set, table_set, push_table, table_row,
+                              bind_point](vk::CommandBuffer cmdbuf) {
+                if (push_table) {
+                    // The row index is the only draw state in the push block; the module reads the
+                    // rest from the row.
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, u32(sizeof(u32)), &table_row);
+                } else {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push), &push);
+                }
+                if (push_mod) {
+                    cmdbuf.pushConstants(layout, stage_flags, Shader::AbiV2::ModPushOffset,
+                                         sizeof(mod), &mod);
+                }
+                if (push_bindless) {
+                    cmdbuf.pushConstants(layout, stage_flags, Shader::AbiV2::BindlessPushOffset,
+                                         sizeof(bindless), &bindless);
+                }
+                if (bindless_set) {
+                    cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::BindlessSet,
+                                              bindless_set, {});
+                }
+                if (table_set) {
+                    cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::TableSet,
+                                              table_set, {});
+                }
+            });
         }
-        // The layout has one push-constant range covering every graphics stage (two ranges
-        // naming the same stage are invalid), so every push must name that whole set of stages
-        // (VUID-vkCmdPushConstants-offset-01796); the block itself is read by one stage.
-        if (push_mod) {
-            cmdbuf.pushConstants(layout, stage_flags, Shader::AbiV2::ModPushOffset,
-                                 sizeof(mod), &mod);
-        }
-        if (push_bindless) {
-            cmdbuf.pushConstants(layout, stage_flags, Shader::AbiV2::BindlessPushOffset,
-                                 sizeof(bindless), &bindless);
-        }
-        if (bindless_set) {
-            cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::BindlessSet,
-                                      bindless_set, {});
-        }
-        if (table_set) {
-            cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::TableSet, table_set, {});
-        }
-    });
-    if (writes.empty()) {
+    }
+    if (writes.empty() || skip_set0_writes) {
         return;
     }
     if (!uses_push_descriptors) {

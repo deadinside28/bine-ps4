@@ -798,6 +798,7 @@ void Rasterizer::Verify2End(const GraphicsPipeline* pipeline, const RenderState&
 
     scheduler.BeginRendering(replay);
     scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateCommandDedup();
     UpdateDynamicState(old, is_indexed, old_ctx);
     EmitVertexBuffers(old_ctx);
     if (is_indexed) {
@@ -847,6 +848,7 @@ void Rasterizer::Verify2End(const GraphicsPipeline* pipeline, const RenderState&
         v2_real_verify->MarkDrawDone(vs_hash, ps_hash, differed);
     }
     scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateCommandDedup();
 }
 
 bool Rasterizer::Verify2ComputeStart(const ComputePipeline* pipeline, DrawBindingContext& ctx,

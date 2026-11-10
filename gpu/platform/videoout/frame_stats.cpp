@@ -531,6 +531,24 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         last_table = table;
         last_full = full;
     }
+    {
+        const u64 batches = BbStats::multi_draw_batches.exchange(0, std::memory_order_relaxed);
+        const u64 merged = BbStats::multi_draw_merged.exchange(0, std::memory_order_relaxed);
+        const u64 dpipe = BbStats::dedup_pipe.exchange(0, std::memory_order_relaxed);
+        const u64 dpush = BbStats::dedup_push.exchange(0, std::memory_order_relaxed);
+        const u64 dset0 = BbStats::dedup_set0.exchange(0, std::memory_order_relaxed);
+        const u64 dvi = BbStats::dedup_vi.exchange(0, std::memory_order_relaxed);
+        const u64 dvb = BbStats::dedup_vb.exchange(0, std::memory_order_relaxed);
+        const u64 dib = BbStats::dedup_ib.exchange(0, std::memory_order_relaxed);
+        if (batches || merged || dpipe || dpush || dset0 || dvi || dvb || dib) {
+            const double f = frames ? double(frames) : 1.0;
+            std::printf("Coalescing/frame: multi-draw %.0f merged into %.0f batches; skipped "
+                        "pipe %.0f, push %.0f, set0 %.0f, vi %.0f, vb %.0f, ib %.0f\n",
+                        double(merged) / f, double(batches) / f, double(dpipe) / f,
+                        double(dpush) / f, double(dset0) / f, double(dvi) / f,
+                        double(dvb) / f, double(dib) / f);
+        }
+    }
 }
 
 /// The window's memory lines: CPU writes over watched pages, memory use, what the draws bound

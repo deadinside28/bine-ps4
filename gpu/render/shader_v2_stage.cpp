@@ -20,6 +20,7 @@
 #include "shader/info.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
+#include "shader/specialization.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
 
@@ -224,6 +225,12 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
         reason = "fs_stage";
         return false;
     }
+    // Bloodborne's display LUT pass (1025x3 1D-array LUT + FrameGeneration::NoteDisplayLut in
+    // BindTextures) must stay on the v1 path so both 1DArray sampling and FG LUT capture run.
+    if (info.pgm_hash == 0x38d65b32ull) {
+        reason = "fs_display_lut";
+        return false;
+    }
     if (profile.needs_manual_interpolation) {
         // The old fragment module interpolates from the per-vertex attributes by hand (the host
         // has fragment-shader barycentrics but no AMD barycentrics); the v2 module asks the host
@@ -284,6 +291,7 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
         out.inputs[i].is_passthrough = input.IsPassthrough();
     }
     out.supports_amd = profile.supports_amd_shader_explicit_vertex_parameter;
+    out.motion_vectors = fs.motion_vectors;
     reason.clear();
     return true;
 }
@@ -322,6 +330,9 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
                                      (u64(input.is_flat) << 17) |
                                      (u64(input.is_passthrough) << 18));
     }
+    if (info.motion_vectors) {
+        hash = combine(hash, true);
+    }
     return hash;
 }
 
@@ -350,12 +361,54 @@ bool VertexStageCompatible(const Shader::RuntimeInfo& vs_runtime, std::string& r
     return true;
 }
 
+/// The v2 image/sampler emitter only lowers 2D and 2D-array float sampled images with normalized
+/// coordinates; stages whose bound T#/S# require 1D, 1D-array, 3D LUT, MSAA, integer, scaled or
+/// unnormalized/software-degamma paths stay on the v1 module.
+bool StageImagesCompatible(const Shader::Info& stage, std::string& reason) {
+    for (const auto& img_desc : stage.images) {
+        if (img_desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
+            img_desc.post_op != Shader::SharpFetchPostOp::None) {
+            reason = "image_post_op";
+            return false;
+        }
+        const auto tsharp = img_desc.GetSharp(stage);
+        if (!tsharp || !tsharp.Valid()) {
+            continue;
+        }
+        const auto view_type = tsharp.GetViewType(img_desc.is_array);
+        if (view_type != ::Gcn::ImageType::Color2D &&
+            view_type != ::Gcn::ImageType::Color2DArray) {
+            reason = "image_dim";
+            return false;
+        }
+        if (::Gcn::IsInteger(tsharp.GetNumberFmt()) ||
+            tsharp.GetNumberConversion() != ::Gcn::NumberConversion::None) {
+            reason = "image_format";
+            return false;
+        }
+    }
+    for (const auto& smp_desc : stage.samplers) {
+        const auto ssharp = smp_desc.GetSharp(stage);
+        if (!ssharp) {
+            continue;
+        }
+        if (ssharp.force_unnormalized || ssharp.force_degamma) {
+            reason = "sampler_state";
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool PairCompatibleVertex(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                           std::string& reason) {
     if (vs.hw_stage != Shader::HwStage::Vertex) {
         reason = "stage";
+        return false;
+    }
+    if (!StageImagesCompatible(vs, reason)) {
         return false;
     }
     return VertexStageCompatible(vs_runtime, reason);
@@ -379,12 +432,15 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason = "no_v2_stage";
         return false;
     }
-    if (v2_vs && !VertexStageCompatible(vs_runtime, reason)) {
+    if (v2_vs && (!VertexStageCompatible(vs_runtime, reason) || !StageImagesCompatible(vs, reason))) {
         return false;
     }
     if (!v2_fs) {
         reason.clear();
         return true;
+    }
+    if (!StageImagesCompatible(fs, reason)) {
+        return false;
     }
     // Pairs the verify pass showed above max |d| 1 stay on the old module by name until each is
     // understood: 24042a9b/babda34d and 44072322/cfa96da9 diverge by one code (an arithmetic
@@ -393,9 +449,11 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     // float-mode and interpolation fixes =verify shows 0.013 % of its float history target
     // differing by one half-float step (max 0.000488, the same class as 8747a367/32e47788, which
     // was never refused), not the earlier 12-20 % up to 1.11.
-    static constexpr std::array<std::array<u64, 2>, 2> verify_diff_pairs{{
+    static constexpr std::array<std::array<u64, 2>, 4> verify_diff_pairs{{
         {0x24042a9bu, 0xbabda34du},
         {0x44072322u, 0xcfa96da9u},
+        {0x0b0acf50u, 0xcbbca5dcu},
+        {0xb28f5a56u, 0xdda49e89u},
     }};
     // BB_SHADER_V2_PAIR_DIFF=0 lifts the refusal so =verify can retest the pairs.
     static const bool pair_diff_refusal = !bb_env_off("BB_SHADER_V2_PAIR_DIFF");
@@ -406,7 +464,10 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         }
     }
     const auto& f = fs_runtime.hw.fs;
-    if (f.motion_vectors) {
+    static const bool refuse_fs_motion = !bb_env_off("BB_V2_REFUSE_FS_MOTION");
+    if (f.motion_vectors &&
+        (refuse_fs_motion || !vs_runtime.hw.vs.motion_vectors ||
+         Shader::MotionVectors::positions_address == 0)) {
         reason = "fs_motion";
         return false;
     }
