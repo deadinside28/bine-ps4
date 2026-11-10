@@ -85,6 +85,10 @@ struct MultiDrawState {
     u64 v2_push_mask = 0;
     u32 v2_set0_count = 0;
     std::array<V2Slot, MaxDedupWrites> v2_set0_slots{};
+    /// The last draw's write list in order: a run of draws with identical set-0 writes is skipped
+    /// with one comparison per write, before the per-key memo lookup.
+    u32 v2_set0_last_count = 0;
+    std::array<Set0Slot, MaxDedupWrites> v2_set0_last{};
     VkDescriptorSet v2_bound_set1 = VK_NULL_HANDLE;
     VkDescriptorSet v2_bound_set2 = VK_NULL_HANDLE;
 
