@@ -56,4 +56,10 @@ using ProgramVisitor = void (*)(void* context, const Program& program, std::span
 int ScanGame(const char* game_dir, const char* out_csv, ProgramVisitor visitor = nullptr,
              void* context = nullptr);
 
+/// The same scan, written as a recipe pack's `.where` index ("hash file start end", hex): the
+/// raw files only (a DCX/PSARC/TTDAT program's offsets are in its inflated stream, and Load
+/// inflates those containers anyway). A later recipe import reads only the listed programs'
+/// bytes instead of the game's whole tree.
+int ScanGameIndex(const char* game_dir, const char* out_index);
+
 } // namespace BbShaderScan

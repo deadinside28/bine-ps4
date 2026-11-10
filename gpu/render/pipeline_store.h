@@ -111,4 +111,12 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
 [[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);
 
+/// The bytes of a module's cache entry (pipeline_store_v2.cpp). SaveShaderV2Module stores them
+/// in BlobStore; shader_rebuild.cpp writes `<key>.v2` for a record without the game.
+[[nodiscard]] std::vector<u8> SerializeShaderV2Module(
+    const Shader::Info& info, u32 sw_stage, u64 stage_state, const std::vector<u32>& spirv,
+    const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+    const ShaderV2::FragmentInterface& interp, const GcnV2::Plan::MotionPlan& motion, bool table,
+    bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale);
+
 } // namespace Vulkan::PipelineStore
