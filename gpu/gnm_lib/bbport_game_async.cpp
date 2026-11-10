@@ -387,6 +387,8 @@ bool ComputeVsharps(const FetchMeta& meta, const u32* ud, u32 ud_count, Gcn::Buf
     return survived && complete;
 }
 
+void Forget(u64 cmd);
+
 void Publish(const DcbEntry& e, u64 cmd) {
     using Shader::HwStage;
     Gcn::ShaderProgram vs{};
@@ -413,6 +415,7 @@ void Publish(const DcbEntry& e, u64 cmd) {
     }
     if (!vs_header && !ps_header) {
         g_prep_skipped.fetch_add(1, std::memory_order_relaxed);
+        Forget(cmd);
         return;
     }
 
@@ -439,6 +442,7 @@ void Publish(const DcbEntry& e, u64 cmd) {
 
     if (!vs_flat_ready && !ps_flat_ready && !vsharps_ready) {
         g_prep_skipped.fetch_add(1, std::memory_order_relaxed);
+        Forget(cmd);
         return;
     }
 
@@ -482,7 +486,8 @@ void Publish(const DcbEntry& e, u64 cmd) {
         g_prep_faults.fetch_add(1, std::memory_order_relaxed);
     }
     if (!vs_ready && !ps_ready && !vsharps_ok) {
-        return; // the odd sequence number keeps the half-written slot unpublished
+        Forget(cmd); // the odd sequence number keeps the half-written slot unpublished
+        return;
     }
     slot.vs_ready = vs_ready ? 1 : 0;
     slot.ps_ready = ps_ready ? 1 : 0;
@@ -496,7 +501,10 @@ void Publish(const DcbEntry& e, u64 cmd) {
     g_prepared.fetch_add(1, std::memory_order_relaxed);
 }
 
-const Slot* Lookup(u64 addr) {
+/// The slot the index holds for `addr`, with the even sequence it was validated at. The caller
+/// compares its later reads against `out_seq`: once the slot is rewritten the sequence changes,
+/// so a half-written slot (odd) is never consumed.
+const Slot* Lookup(u64 addr, u64* out_seq) {
     const u32 packed = g_index[IndexHash(addr)].load(std::memory_order_acquire);
     if (packed == 0) {
         return nullptr;
@@ -509,7 +517,25 @@ const Slot* Lookup(u64 addr) {
     if (slot.seq.load(std::memory_order_acquire) != seq) {
         return nullptr;
     }
+    if (out_seq != nullptr) {
+        *out_seq = seq;
+    }
     return &slot;
+}
+
+/// A draw at `cmd` was not published this time: drop the index entry an earlier occurrence of the
+/// same address left (its tables may have changed since). A collision only loses a hit.
+void Forget(u64 cmd) {
+    std::atomic<u32>& bucket = g_index[IndexHash(cmd)];
+    const u32 packed = bucket.load(std::memory_order_acquire);
+    if (packed == 0) {
+        return;
+    }
+    const Slot& slot = g_slots[packed - 1];
+    const u64 seq = slot.seq.load(std::memory_order_acquire);
+    if ((seq & 1) == 0 && slot.cmdptr == cmd) {
+        bucket.store(0, std::memory_order_release);
+    }
 }
 
 // ---- The Stage A consumer --------------------------------------------------------------------
@@ -807,6 +833,7 @@ void ObserveDraw(u64 dcb_ptr, u32 draw_op) {
     }
     if (!Scan(*entry, cmd)) {
         g_prep_skipped.fetch_add(1, std::memory_order_relaxed);
+        Forget(cmd);
     } else {
         Publish(*entry, cmd);
     }
@@ -824,13 +851,14 @@ void BeginDraw(u64 guest_draw_addr) {
         return;
     }
     g_lookups.fetch_add(1, std::memory_order_relaxed);
-    const Slot* const slot = Lookup(guest_draw_addr);
+    u64 seq = 0;
+    const Slot* const slot = Lookup(guest_draw_addr, &seq);
     if (slot == nullptr) {
         g_index_misses.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     tls_slot = slot;
-    tls_seq = slot->seq.load(std::memory_order_acquire);
+    tls_seq = seq; // even: Lookup validated it, and a rewrite bumps it to an odd one
     Shader::flat_buf_provider = &FlatProvider;
     g_hits.fetch_add(1, std::memory_order_relaxed);
     MaybeReport();
@@ -846,12 +874,13 @@ void BeginSlot(u64 guest_draw_addr) {
     if (!Enabled() || guest_draw_addr == 0) {
         return;
     }
-    const Slot* const slot = Lookup(guest_draw_addr);
+    u64 seq = 0;
+    const Slot* const slot = Lookup(guest_draw_addr, &seq);
     if (slot == nullptr) {
         return;
     }
     tls_slot = slot;
-    tls_seq = slot->seq.load(std::memory_order_acquire);
+    tls_seq = seq;
 }
 
 void EndSlot() {
@@ -923,7 +952,7 @@ void ResetForTest() {
 }
 
 bool LookupForTest(u64 guest_draw_addr) {
-    return Lookup(guest_draw_addr) != nullptr;
+    return Lookup(guest_draw_addr, nullptr) != nullptr;
 }
 
 void SetModeForTest(Mode mode) {
