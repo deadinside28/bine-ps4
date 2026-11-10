@@ -51,6 +51,7 @@ extern char** environ;
 #include "game_profile.h"
 #include "gcn/decoder.h"
 #include "bbport_free_check.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "render/gcn_to_vk.h"
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"
@@ -415,18 +416,39 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
+        // BB_GAME_ASYNC: the game's own threads can now walk this program's resource tables
+        // and read its vertex streams. The fetch shader data is per permutation.
+        BbGameAsync::PublishProgram(
+            params.Base(), *program->info_template,
+            program->modules.empty()
+                ? std::optional<Shader::Gcn::FetchShaderData>{}
+                : program->modules[0].spec.fetch_shader_data);
         return {&program->info, module, program->modules[0].spec.fetch_shader_data, perm_hash};
     }
 
     Program& program = *found.value();
+    bool template_created = false;
     if (!program.info_template) {
         // Programs preloaded from the pipeline cache get their template on first use.
-        std::unique_lock lk{programs_mutex};
-        program.info_template = std::make_unique<Shader::Info>(program.info);
+        {
+            std::unique_lock lk{programs_mutex};
+            program.info_template = std::make_unique<Shader::Info>(program.info);
+        }
+        template_created = true;
     }
     auto& info = program.info;
     if (!RefreshProgramInfo(program, params, sel.worker != nullptr)) {
         return {};
+    }
+    if (template_created) {
+        // The preloaded program's template had no draw's user data yet: publish now, with the
+        // fetch shader parsed from this draw's registers so the V# list is keyed correctly.
+        const auto* fetch = info.has_fetch_shader ? Shader::Gcn::ParseFetchShaderRef(info)
+                                                  : nullptr;
+        BbGameAsync::PublishProgram(
+            params.Base(), *program.info_template,
+            fetch != nullptr ? std::optional<Shader::Gcn::FetchShaderData>(*fetch)
+                             : std::optional<Shader::Gcn::FetchShaderData>{});
     }
     auto& modules = program.modules;
     // A known permutation, compared without building the specialization (Matches; the

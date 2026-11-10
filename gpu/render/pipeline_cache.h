@@ -199,9 +199,11 @@ public:
     }
 
     /// `indirect`: the draw's arguments are in memory (never skipped while compiling).
+    /// `guest_draw_addr`: BB_GAME_ASYNC, the guest address of the DRAW_INDEX packet.
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams bine_params = {},
                                                 const PreparedDraw* bine_prepared = nullptr,
-                                                bool bine_indirect = false);
+                                                bool bine_indirect = false,
+                                                u64 bine_guestDrawAddr = 0);
 
     /// Worker side of draw preparation: selects the pipeline key for `sel.regs` without
     /// creating anything. False when a program or permutation does not exist yet.
