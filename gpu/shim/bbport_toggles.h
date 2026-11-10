@@ -101,6 +101,13 @@ enum : std::uint64_t {
 inline bool Disabled(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
 }
+/// BB_V2_MATERIAL_MEMO=0: disable the v2 stage's material bundle cache (the bindless image and
+/// sampler indices kept by the SRT table pointer and its ChunkEpoch). On by default; not a
+/// BB_TOGGLE_FILE bit (the 64 are taken).
+inline bool V2MaterialMemo() {
+    static const bool on = bb_env_off("BB_V2_MATERIAL_MEMO") == 0;
+    return on;
+}
 /// A temporary experiment switched on by bit `bit` of the second number in BB_TOGGLE_FILE.
 inline bool Experiment(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_experiment_bits, __ATOMIC_RELAXED) & bit) != 0;

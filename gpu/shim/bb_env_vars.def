@@ -662,6 +662,7 @@ BB_ENV(BB_V2_SERIES_CENSUS, DEBUG, "=1 (with BB_V2_TABLE=1): the distribution of
 BB_ENV(BB_V2_TABLE, DEBUG, "=1 (with BB_SHADER_V2=on, default off): the push constant is a row index into a set-2 storage buffer of per-draw PushData and V# {address, size}; a table pair needs both stages")
 BB_ENV(BB_V2_TABLE_LOG, DEBUG, "=1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault)")
 BB_ENV(BB_V2_TEX_SET_MEMO, TUNING, "=0 (default 1): disable whole-stage v2 sampled image and sampler set memoization")
+BB_ENV(BB_V2_MATERIAL_MEMO, TUNING, "=0 (default 1): disable the v2 fragment stage's material bundle cache: the bindless image and sampler indices of a whole stage are reused while its SRT table pointers and their ChunkEpoch, the draw state and the texture cache generations are unchanged")
 BB_ENV(BB_V2_STAGEA_SKIP, TUNING, "=0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers")
 BB_ENV(BB_V2_REFUSE_FS_MOTION, TUNING, "=0 (default 1): allow v2 fragment motion vector emission instead of keeping the v1 fragment module on object-motion draws")
 BB_ENV(BB_V2_REFUSE_TABLE_IMAGE_MODS, TUNING, "=0 (default 1): allow v2 programs with modified image opcodes resolved through SRT tables")

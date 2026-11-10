@@ -29,6 +29,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
 #include "render/v2_flat_stats.h"
+#include "render/v2_material_memo.h"
 #include "render/v2_set_skip.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/sampler_edits.h"
@@ -714,6 +715,106 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         return id;
     };
 
+    // The per-draw state both stage memos key on: the sampler bias and anisotropy, the upscaler's
+    // mode, the scene proxy decision, the border-colour table and the stage. A change here changes
+    // the view, layout or sampler the binder would choose, so a memo entry must not outlive it.
+    const bool bind_force_aniso = ForceAnisoWanted();
+    const VAddr bind_border_base = Regs().ta_bc_base.Address<VAddr>();
+    const u64 bind_state_sig =
+        u64(std::bit_cast<u32>(ctx.sampler_lod_bias)) | (u64(bind_force_aniso) << 32) |
+        (u64(UpscalerHints::SmartMipBias()) << 33) | (u64(upscaler->Enabled()) << 34) |
+        (u64(inf_taa_fsr->Enabled()) << 35) | (u64(scene_targets->Reduced()) << 36) |
+        (u64(stage_has_bindless) << 37) | (u64(!BbToggle::Disabled(BbToggle::SampleSceneProxies))
+                                          << 39) |
+        (u64(stage_index & 7u) << 41);
+
+    // BB_V2_MATERIAL_MEMO: a fragment stage whose images and samplers are all set-1 indices binds
+    // as one bundle while its material table is unchanged. The key is the user-data words the
+    // descriptors read and the ChunkEpoch of the guest tables they name, not the resolved T#/S#
+    // words: a hit copies the push block and skips every Resolve, image lookup and sampler
+    // lookup of the stage. Everything else (buffers, constants, the flat record, the table row)
+    // still binds below.
+    V2MaterialBundleCache* material_cache = nullptr;
+    u64 material_bucket = 0;
+    u64 material_flat_hash = 0;
+    u64 material_chunk_hash = 0;
+    bool material_populate = false;
+    std::array<V2MaterialImage, Shader::AbiV2::BindlessMaxStageImages> material_images{};
+    u32 material_image_count = 0;
+    if (BbToggle::V2MaterialMemo() && stage_summary.material_eligible &&
+        stage.hw_stage == Shader::HwStage::Fragment && !pipeline.IsCompute() &&
+        !V2SetSkip::CensusEnabled() && !V2SetSkip::SkipEnabled() && !Verify2RecordViews() &&
+        !BbGnmObjects::Enabled() &&
+        (flat.size() >= 16u ||
+         (u32(stage_summary.material_flat_mask) >> flat.size()) == 0)) {
+        if (MaterialFlatHash(stage.pgm_hash, stage_summary.material_flat_mask, flat,
+                             material_flat_hash) &&
+            MaterialChunkHash(stage_summary.material_table_mask,
+                              stage_summary.material_table_min.data(),
+                              stage_summary.material_table_max.data(), flat,
+                              material_chunk_hash)) {
+            material_populate = true;
+            material_bucket = MaterialBucket(stage.pgm_hash, material_flat_hash);
+            auto& bundle_cache = ctx.material_bundles[stage_index];
+            if (!bundle_cache) {
+                bundle_cache = std::make_shared<V2MaterialBundleCache>();
+            }
+            material_cache = bundle_cache.get();
+            if (V2MaterialBundleEntry* entry = material_cache->Find(
+                    material_bucket, stage.pgm_hash, material_flat_hash, material_chunk_hash,
+                    bind_state_sig, texture_cache.WideRangeGeneration(),
+                    Bindless::ReleaseEpoch())) {
+                bool holds = true;
+                for (u32 k = 0; k < entry->num_images && holds; ++k) {
+                    const VideoCore::ImageId raw_id = entry->images[k].raw_id;
+                    auto& raw = texture_cache.GetImage(raw_id);
+                    const VideoCore::ImageId image_id = raw.depth_id ? associate(raw_id) : raw_id;
+                    if (image_id != entry->images[k].image_id) {
+                        holds = false;
+                        break;
+                    }
+                    auto& image = raw_id == image_id ? raw : texture_cache.GetImage(image_id);
+                    const vk::ImageLayout expected =
+                        image.info.props.is_depth
+                            ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                            : vk::ImageLayout::eShaderReadOnlyOptimal;
+                    // The bundle only holds while the exact state the full bind would leave is
+                    // still there: no upload owed, no target/storage feedback, no prompt or
+                    // upscaler replacement view, and the sampled layout untouched since.
+                    if (image.resident_level != 0 || image.scene_proxy ||
+                        image.binding.force_general || image.binding.is_target ||
+                        image.MaybePromptIcon() || image.prompt_atlas || image.prompt_icon ||
+                        upscaler->RedirectsSampled(image_id) ||
+                        inf_taa_fsr->RedirectsSampled(image_id) ||
+                        !image.WholeInState(expected, vk::AccessFlagBits2::eShaderRead,
+                                            vk::PipelineStageFlagBits2::eAllCommands) ||
+                        !texture_cache.IsUpToDate(image_id)) {
+                        holds = false;
+                    }
+                }
+                if (holds) {
+                    BB_SECTION(V2Material);
+                    for (const auto& resource : descriptors) {
+                        if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
+                            resource.kind != ShaderV2::DescriptorKind::Sampler) {
+                            bind_non_image_resource(resource);
+                        }
+                    }
+                    ctx.bindless_push = entry->push;
+                    for (u32 k = 0; k < entry->num_images; ++k) {
+                        texture_cache.MarkFound(entry->images[k].raw_id);
+                        auto& image = texture_cache.GetImage(entry->images[k].image_id);
+                        image.binding.is_bound = 1u;
+                        image.usage.texture = 1u;
+                        ctx.bound_images.emplace_back(entry->images[k].image_id);
+                    }
+                    set_writes.resize(write_index);
+                    return;
+                }
+            }
+        }
+    }
+
     V2TexSetScratch* tex_scratch = use_tex_set_memo ? &GetV2TexSetScratch() : nullptr;
     u64 pre_readable_mask = 0;
     u32 pre_word_count = 0;
@@ -760,15 +861,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     ++ord;
                 }
             }
-            const bool force_aniso = ForceAnisoWanted();
-            set_border_base = Regs().ta_bc_base.Address<VAddr>();
-            set_state_sig = u64(std::bit_cast<u32>(ctx.sampler_lod_bias)) |
-                            (u64(force_aniso) << 32) |
-                            (u64(UpscalerHints::SmartMipBias()) << 33) |
-                            (u64(upscaler->Enabled()) << 34) |
-                            (u64(inf_taa_fsr->Enabled()) << 35) |
-                            (u64(scene_targets->Reduced()) << 36) |
-                            (u64(stage_has_bindless) << 37) | (u64(stage_index & 7u) << 38);
+            set_border_base = bind_border_base;
+            set_state_sig = bind_state_sig;
             const u64 set_seed =
                 stage.pgm_hash ^ set_state_sig ^ set_border_base ^ pre_readable_mask;
             const u64 set_hash =
@@ -965,6 +1059,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             if (Verify2RecordViews()) {
                 ctx.NoteSampledSampler(sampler, sharp, resource.binding, depth);
             }
+            if (!readable) {
+                material_populate = false;
+            }
             if (resource.bindless) {
                 if (keep_image_infos) {
                     image_infos.emplace_back(sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
@@ -984,11 +1081,17 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         }
                     }
                 }
+                if (index == Bindless::InvalidIndex) {
+                    // A bundle may only cache an index the array really holds: the next bind
+                    // would acquire a fresh slot and the entry would name the fallback zero.
+                    material_populate = false;
+                }
                 ctx.bindless_push.sampler[bindless_sampler] =
                     index == Bindless::InvalidIndex ? 0 : index;
                 ++bindless_sampler;
                 continue;
             }
+            material_populate = false;
             const vk::DescriptorImageInfo info{sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
             image_infos.push_back(info);
             if (can_populate_set) {
@@ -1010,6 +1113,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         Gcn::Image sharp{};
         std::memcpy(&sharp, dwords.data(), sizeof(sharp));
         if (!readable) {
+            // No bundle: the normal path binds a null view, and a later draw may see the same
+            // words become readable (a mapping appeared) without the table changing.
+            material_populate = false;
             if (V2SetSkip::SkipEnabled()) {
                 V2SetSkip::NoteImageUse(stage_index, {}, nullptr, 0, 0, 0, {}, false);
             }
@@ -1119,6 +1225,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                  !GcnToVk::IsFormatDepthCompatible(
                      GcnToVk::SurfaceFormat(sharp.GetDataFmt(), sharp.GetNumberFmt())));
             if (deterministic_null_sharp || !memory->IsValidGpuMapping(sharp.Address(), 0)) {
+                material_populate = false;
                 if (!deterministic_null_sharp) {
                     can_populate_set = false;
                 }
@@ -1309,6 +1416,20 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         const auto expected_layout = image.info.props.is_depth
                                          ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                          : vk::ImageLayout::eShaderReadOnlyOptimal;
+        if (material_populate) {
+            // Only the exact bind a hit would leave is cacheable: the same conditions the set
+            // memo uses, plus the resource really being a set-1 index.
+            if (storage || !resource.bindless || choice.overridden || used_proxy ||
+                image.resident_level != 0 || image.scene_proxy ||
+                image.binding.force_general || image.binding.is_target ||
+                image.MaybePromptIcon() || image.prompt_atlas || image.prompt_icon ||
+                choice.layout != expected_layout ||
+                material_image_count >= material_images.size()) {
+                material_populate = false;
+            } else {
+                material_images[material_image_count++] = {raw_image_id, image_id};
+            }
+        }
         if (can_populate_set) {
             if (!storage && !choice.overridden && !used_proxy && memo_matches_sharp &&
                 image.resident_level == 0 && !image.scene_proxy && !image.binding.force_general &&
@@ -1363,12 +1484,14 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             ctx.bindless_descriptor_written |= created;
             if (index == Bindless::InvalidIndex) {
                 can_populate_set = false;
+                material_populate = false;
             }
             ctx.bindless_push.image[bindless_image] =
                 index == Bindless::InvalidIndex ? 0 : index;
             ++bindless_image;
             continue;
         }
+        material_populate = false;
         const vk::DescriptorImageInfo info{VK_NULL_HANDLE, choice.view, choice.layout};
         image_infos.push_back(info);
         if (can_populate_set) {
@@ -1412,6 +1535,23 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             sm.types[k] = tex_scratch->set_types[k];
         }
         sm.valid = true;
+    }
+    // The bundle is stored after the bind: any view it created is part of the generations
+    // stored, so the next draw's lookup compares against a settled state.
+    if (material_populate && material_cache != nullptr) {
+        V2MaterialBundleEntry& entry = material_cache->Insert(material_bucket);
+        entry.pgm_hash = stage.pgm_hash;
+        entry.flat_hash = material_flat_hash;
+        entry.chunk_hash = material_chunk_hash;
+        entry.state_sig = bind_state_sig;
+        entry.wide_generation = texture_cache.WideRangeGeneration();
+        entry.release_epoch = Bindless::ReleaseEpoch();
+        entry.num_images = u16(material_image_count);
+        entry.num_samplers = u16(bindless_sampler);
+        entry.push = ctx.bindless_push;
+        for (u32 k = 0; k < material_image_count; ++k) {
+            entry.images[k] = material_images[k];
+        }
     }
     // The vector was sized for one write per descriptor; the bindless ones wrote an index into
     // the push block instead, so the unused tail goes (the record phase would push it as a

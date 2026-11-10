@@ -48,6 +48,7 @@ enum Id : std::uint32_t {
     V2Table,       ///< its constant-table descriptors (snapshots and live copies)
     V2Resolve,     ///< V2BindTables::Resolve per descriptor
     V2Image,       ///< its sampled image and sampler descriptors
+    V2Material,    ///< a cached material bundle hit (copying the push block and the bound images)
     V2Buffer,      ///< its read-only V# descriptors
     SubmitOn,      ///< a submission's on_submit (dead images, GC, frame tick)
     DeadImages,    ///< BufferCache::ProcessDeadImages inside it
@@ -83,7 +84,7 @@ inline constexpr const char* Names[Count] = {
     "flush",        "motion",      "descriptors",   "kick",
     "EnsureResident", "stream copy", "VRAM path", "layer bind",
     "motion hash", "motion gate", "motion index", "motion prepare",
-    "v2 bind", "v2 flat", "v2 table", "v2 resolve", "v2 image", "v2 buffer",
+    "v2 bind", "v2 flat", "v2 table", "v2 resolve", "v2 image", "v2 material", "v2 buffer",
     "submit on_submit", "dead images", "signal publish", "signal free", "signal flush",
     "submit callback", "submit record", "submit kick", "submit alloc", "submit pop",
     "A: draw", "A: pipeline", "A: prepared", "A: post", "A: ring", "A: ring checks",
