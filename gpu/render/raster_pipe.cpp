@@ -1765,8 +1765,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         Rasterizer& self;
         u64 packet;
         ~TickNote() {
+            const u64 tick = self.scheduler.CurrentTick();
+            if (self.constant_ring) {
+                self.constant_ring->OnTick(tick);
+            }
             auto& entry = (*self.packet_ticks)[packet & 0xFFFF];
-            entry.tick.store(self.scheduler.CurrentTick(), std::memory_order_relaxed);
+            entry.tick.store(tick, std::memory_order_relaxed);
             entry.packet.store(packet, std::memory_order_release);
         }
     } tick_note{self, self.draw_pipe->RunningPacket()};
