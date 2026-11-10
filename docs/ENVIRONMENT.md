@@ -368,7 +368,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
 | `BB_V2_MATERIAL_MEMO` | =1 (default 0): enable the v2 fragment stage's material bundle cache: the bindless image and sampler indices of a whole stage are reused while its SRT table pointers and their ChunkEpoch, the draw state and the texture cache generations are unchanged |
 | `BB_V2_PUSH_DEDUP` | =1 (default 0): per-slot v2 set-0 descriptor and push-constant word deduplication per command buffer |
-| `BB_V2_REFUSE_FS_MOTION` | =0 (default 1): allow v2 fragment motion vector emission instead of keeping the v1 fragment module on object-motion draws |
+| `BB_V2_REFUSE_FS_MOTION` | =1 (default 0): keep the v1 fragment module on object-motion draws instead of the v2 fragment motion vector emitter |
 | `BB_V2_REFUSE_TABLE_IMAGE_MODS` | =0 (default 1): allow v2 programs with modified image opcodes resolved through SRT tables |
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |
 | `BB_V2_STAGEA_SKIP` | =0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers |
