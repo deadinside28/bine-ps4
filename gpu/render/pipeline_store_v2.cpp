@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -44,7 +45,13 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
     writer.Write(interp.locations.data(), interp.locations.size() * sizeof(u32));
     writer.Write(u32(table));
     writer.Write(u32(uses_flat_ud));
-    writer.Write(motion);
+    // The struct is written raw and AnalyzeMotionPlan builds its result on the stack: its padding
+    // is indeterminate, so a module translated again without the game would differ from the live
+    // one in bytes no reader reads (zero the padding, keep every member).
+    GcnV2::Plan::MotionPlan plain;
+    std::memset(&plain, 0, sizeof(plain));
+    plain = motion;
+    writer.Write(plain);
     writer.Write(upscale);
     writer.Write(descriptors);
     writer.Write(spirv);
