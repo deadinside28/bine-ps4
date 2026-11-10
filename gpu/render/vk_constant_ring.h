@@ -121,15 +121,23 @@ public:
     /// Stage B, after recording a packet whose allocations end at `end`. Stamps of one
     /// submission tick are merged: only the last end per tick is published.
     void Stamp(u64 end) {
-        if (end == pending_end) {
-            return;
-        }
         const u64 tick = scheduler.CurrentTick();
         if (tick != pending_tick && pending_end != last_published) {
             Publish(pending_end, pending_tick);
         }
+        if (end == pending_end) {
+            return;
+        }
         pending_end = end;
         pending_tick = tick;
+    }
+
+    /// Stage B, after any packet (including submission tasks that advance the scheduler tick
+    /// while the ring is full and `end` cannot advance).
+    void OnTick(u64 tick) {
+        if (tick != pending_tick && pending_end != last_published) {
+            Publish(pending_end, pending_tick);
+        }
     }
 
 private:
