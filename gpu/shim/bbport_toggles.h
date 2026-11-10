@@ -101,6 +101,19 @@ enum : std::uint64_t {
 inline bool Disabled(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
 }
+/// BB_V2_STAGEA_TABLES (default on): a v2 stage's SRT root tables are copied into the constant ring
+/// on stage A, before the next constant-engine dump can replace them; stage B reads that copy
+/// instead of the game's memory. =0: the old pending-read note (stage A waits at the dump).
+inline bool V2StageATables() {
+    static const bool on = !bb_env_off("BB_V2_STAGEA_TABLES");
+    return on;
+}
+/// BB_V2_FLAT_RESOLVER (default on): a resolve worker builds the flat user-data record in its ring
+/// while stage A only queues the binding; =0: stage A copies it into the constant ring.
+inline bool V2FlatResolver() {
+    static const bool on = !bb_env_off("BB_V2_FLAT_RESOLVER");
+    return on;
+}
 /// A temporary experiment switched on by bit `bit` of the second number in BB_TOGGLE_FILE.
 inline bool Experiment(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_experiment_bits, __ATOMIC_RELAXED) & bit) != 0;

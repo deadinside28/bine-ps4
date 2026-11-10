@@ -477,6 +477,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     const u32 buffer_begin = buffer_infos.size();
     const u32 write_begin = write_index;
     const auto flat = stage.FlatUserData();
+    // BB_V2_STAGEA_TABLES: the SRT root tables as stage A saw them (the constant engine has
+    // rewritten the live guest ring by now). Every table-based descriptor word below reads these.
+    std::array<V2BindTables::StagedTable, Shader::NUM_USER_DATA_REGS> staged_storage{};
+    const u32 staged_count = CollectV2StagedTables(stage, staged_storage);
+    const std::span<const V2BindTables::StagedTable> staged{staged_storage.data(), staged_count};
     // Whether this stage pushes its flat record as the stage's first buffer info: the skip
     // pairs the storage-buffer infos from there (a stage without the record starts at 0).
     const bool flat_bound = (pipeline.V2FlatStages() & (1u << stage_index)) != 0;
@@ -574,17 +579,27 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             address = (VAddr(flat[root]) | (VAddr(flat[root + 1]) << 32)) & 0xFFFFFFFFFFFFull;
         }
         // The old path's SRT walker copies the table words the draw saw into the flat buffer;
-        // binding the live guest range would let the GPU read a later draw's rewrite. The copy
-        // goes straight into the stream ring: Snapshot fills every word, so no intermediate
-        // zeroed buffer (two passes over the table) is needed.
-        auto& table_stream = buffer_cache.GetStreamBuffer();
-        const u32 hint_bytes =
-            root < root_max_bytes.size() ? std::max(bytes, root_max_bytes[root]) : bytes;
-        const u64 table_stream_offset =
-            SnapshotTableMemoized(table_stream, instance.StorageMinAlignment(),
-                                  scheduler.CurrentTick(), draw_serial, address, bytes, hint_bytes,
-                                  StreamStats());
-        ctx.constant_table_infos.emplace_back(table_stream.Handle(), table_stream_offset, bytes);
+        // binding the live guest range would let the GPU read a later draw's rewrite. Stage A
+        // already put this draw's words in the constant ring (BB_V2_STAGEA_TABLES): bind them.
+        const V2RootView root_view = FindV2Root(stage, root);
+        if (root_view.binding != nullptr && root_view.binding->size >= bytes &&
+            root_view.binding->offset < RingInPlaceDirect) {
+            ctx.constant_table_infos.emplace_back(RingHandle(root_view.binding->ring),
+                                                  root_view.binding->offset,
+                                                  root_view.binding->size);
+        } else {
+            // No snapshot (BB_V2_STAGEA_TABLES=0, ring full, or a table larger than the cap):
+            // the copy goes straight into the stream ring, as before.
+            auto& table_stream = buffer_cache.GetStreamBuffer();
+            const u32 hint_bytes =
+                root < root_max_bytes.size() ? std::max(bytes, root_max_bytes[root]) : bytes;
+            const u64 table_stream_offset =
+                SnapshotTableMemoized(table_stream, instance.StorageMinAlignment(),
+                                      scheduler.CurrentTick(), draw_serial, address, bytes,
+                                      hint_bytes, StreamStats());
+            ctx.constant_table_infos.emplace_back(table_stream.Handle(), table_stream_offset,
+                                                  bytes);
+        }
         set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = Shader::AbiV2::ConstantTableBinding(
                 stage_index == u32(Shader::SwStage::Vertex), root),
@@ -617,9 +632,29 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             }
             const u32 table_size =
                 (resource.immediate[0] + u32(resource.dwords) * sizeof(u32) + 3u) & ~3u;
+            // Stage A's snapshot of this root: correct even though the constant engine has
+            // replaced the live table, and what the CPU-side camera read must use as well.
+            const V2RootView root_view = FindV2Root(stage, root);
+            const bool root_staged = root_view.binding != nullptr &&
+                                     root_view.binding->size >= table_size &&
+                                     root_view.data != nullptr;
             if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
                 pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
-                NoteV2Motion(pipeline, stage, resource, address, table_size, 0, true);
+                NoteV2Motion(pipeline, stage, resource, address, table_size, 0, true,
+                             root_staged ? root_view.data : nullptr,
+                             root_staged ? root_view.size : 0);
+            }
+            if (root_staged) {
+                buffer_infos.emplace_back(RingHandle(root_view.binding->ring),
+                                          root_view.binding->offset, root_view.binding->size);
+                set_writes[write_index++] = vk::WriteDescriptorSet{
+                    .dstBinding = resource.binding,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eStorageBuffer,
+                    .pBufferInfo = &buffer_infos.back(),
+                };
+                return;
             }
             static const bool table_live = bb_env_on("BB_SHADER_V2_TABLE_LIVE") != 0;
             if (table_live && address != 0) {
@@ -700,7 +735,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             } else {
                 BB_SECTION(V2Buffer);
                 BB_V2_COST_SCOPE(Buffers);
-                BindV2Buffer(pipeline, stage, flat, resource, write_index, prepared, ctx);
+                BindV2Buffer(pipeline, stage, flat, resource, write_index, prepared, staged, ctx);
             }
             return;
         }
@@ -747,7 +782,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     const u32 nw = resource.kind == ShaderV2::DescriptorKind::Sampler ? 4u : 8u;
                     std::array<u32, 8> dwords;
                     const bool ok = resource.table_mask != 0
-                                        ? V2BindTables::Resolve(resource, flat, dwords)
+                                        ? V2BindTables::Resolve(resource, flat, dwords, staged)
                                         : ResolveFlat(resource, flat, dwords);
                     if (ok) {
                         pre_readable_mask |= (1ull << ord);
@@ -879,8 +914,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             ++pre_ord;
         } else {
             BB_SECTION(V2Resolve);
-            readable = resource.table_mask != 0 ? V2BindTables::Resolve(resource, flat, dwords)
-                                                : ResolveFlat(resource, flat, dwords);
+            readable = resource.table_mask != 0
+                           ? V2BindTables::Resolve(resource, flat, dwords, staged)
+                           : ResolveFlat(resource, flat, dwords);
         }
         const bool depth = (resource.usage & u32(GcnV2::Plan::UsageCompare)) != 0;
         // The compute gate's store-only image: a storage image whose format comes from the guest

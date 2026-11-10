@@ -18,6 +18,7 @@ namespace Vulkan::V2FlatStats {
 
 inline std::atomic<u64> staged{0};        ///< stage A: records put into the constant ring
 inline std::atomic<u64> reused{0};        ///< stage A: records an earlier packet's ring copy served
+inline std::atomic<u64> stage_pending{0}; ///< stage A: records left to a resolve worker
 inline std::atomic<u64> stage_full{0};    ///< stage A: the ring had no room
 inline std::atomic<u64> ring_hits{0};     ///< stage B: bound the ring copy
 inline std::atomic<u64> no_ring_stage{0}; ///< stage B: the packet carried no ring bindings
@@ -39,9 +40,10 @@ inline void Report() {
     if (now - before < 5 || !last.compare_exchange_strong(before, now)) {
         return;
     }
-    std::printf("V2 flat (5 s): staged %llu, reused %llu, ring full %llu; ring hits %llu, no ring "
-                "stage %llu, no entry %llu\n",
+    std::printf("V2 flat (5 s): staged %llu, reused %llu, pending %llu, ring full %llu; ring hits "
+                "%llu, no ring stage %llu, no entry %llu\n",
                 (unsigned long long)staged.exchange(0), (unsigned long long)reused.exchange(0),
+                (unsigned long long)stage_pending.exchange(0),
                 (unsigned long long)stage_full.exchange(0),
                 (unsigned long long)ring_hits.exchange(0),
                 (unsigned long long)no_ring_stage.exchange(0),
