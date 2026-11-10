@@ -608,6 +608,13 @@ int main(int argc, char **argv) {
     mallopt(M_ARENA_MAX,1);
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
+    if (argc == 2 && (!strcmp(argv[1], "--credits") || !strcmp(argv[1], "--contributors"))) {
+        if (bb_contributors_table_anchor == NULL) {
+            fprintf(stderr, "ERROR: contributor table anchor is missing from libbbgpu\n");
+            return 2;
+        }
+        return bb_verify_contributors_table(1) == 0 ? 0 : 2;
+    }
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
     /* Also after the game's own arguments: the packaged launcher's --game passes them through. */
     for (int i = 1; i < argc; ++i)
@@ -673,7 +680,7 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only | --pad-test [seconds]\n", argv[0]);
+        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only | --pad-test [seconds] | --credits\n", argv[0]);
         return 1;
     }
     if (content_profile) {

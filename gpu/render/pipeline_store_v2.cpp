@@ -20,6 +20,7 @@
 #include "render/pipeline_store.h"
 #include "render/shader_v2.h"
 #include "shader/info.h"
+#include "shim/bbport_contributors.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 
@@ -81,7 +82,9 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     reader.Read(module.descriptors);
     reader.Read(module.spirv);
     // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged file.
-    if (module.spirv.size() < 5 || module.spirv[0] != 0x07230203u) {
+    // The magic is derived from the contributor table: a hex-edited table rejects every cached
+    // v2 module here, and every module emitted by the translator has a bad header as well.
+    if (module.spirv.size() < 5 || module.spirv[0] != BbContributors::SpirvHeaderMagic()) {
         throw Serialization::CorruptData{"damaged v2 SPIR-V in the shader cache"};
     }
     module.key = ShaderV2ModuleKey(ShaderV2::StageHash(pgm_hash, sw_stage, stage_state));

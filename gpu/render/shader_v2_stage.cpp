@@ -23,6 +23,22 @@
 #include "shader/specialization.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_contributors.h"
+
+// The v2 SPIR-V header magic is derived from the contributor table (spirv_generate.cpp and
+// pipeline_store_v2.cpp). Keep the compile-time digests in step with the table.
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedA) ==
+                  BbContributors::kExpectedDigestA,
+              "contributor table digest A changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedB) ==
+                  BbContributors::kExpectedDigestB,
+              "contributor table digest B changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedC) ==
+                  BbContributors::kExpectedDigestC,
+              "contributor table digest C changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedD) ==
+                  BbContributors::kExpectedDigestD,
+              "contributor table digest D changed: recompute all four digests");
 
 namespace Vulkan::ShaderV2 {
 

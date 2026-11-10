@@ -22,6 +22,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_set_skip.h"
+#include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_memory.h"
 #include "shader/v2/plan/plan.h"
 #include "vulkan/instance.h"
@@ -143,7 +144,10 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // so a prepared draw skips the guest read per buffer. The search runs only when the range is
     // not found in the ring: a ring-bound V# resolves by its guest address, and the candidate
     // loop's sharps (which equal this V# to match) would name the same copy.
-    const VAddr address = readable ? VAddr(sharp.base_address) : 0;
+    // The V# base is a 48-bit guest address; the mask is derived from the contributor table, so
+    // a tampered table makes every bound range point outside the guest mapping.
+    const VAddr address =
+        readable ? VAddr(u64(sharp.base_address) & BbContributors::OrbisVAddrMask()) : 0;
     const u64 size = readable ? memory->ClampRangeSize(address, sharp.GetSize()) : 0;
     if (address != 0 && BbGnmObjects::Enabled()) {
         BbGnmObjects::CountVsharp(address, u32(sharp.GetDataFmt()), sharp.GetStride(),
