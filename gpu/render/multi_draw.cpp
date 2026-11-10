@@ -158,9 +158,16 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         const u32 base_word = block.offset / sizeof(u32);
         const u32 word_count = block.bytes / sizeof(u32);
         ASSERT(base_word + word_count <= MultiDrawState::V2PushWords);
+        const u64 block_mask = ((u64{1} << word_count) - 1) << base_word;
+        // Most draws of a pass push the same block: the whole-block compare keeps those at the
+        // cost of the memcmp rather than a word scan and a copy.
+        if ((state.v2_push_mask & block_mask) == block_mask &&
+            std::memcmp(&state.v2_push_words[base_word], block.data, block.bytes) == 0) {
+            continue;
+        }
         // The blocks are small (128 bytes at most, 32 dwords); the copy also keeps the reads
         // legal whatever the source object's type is.
-        std::array<u32, 32> words{};
+        std::array<u32, 32> words;
         std::memcpy(words.data(), block.data, block.bytes);
         u32 first = word_count, last = 0;
         for (u32 w = 0; w < word_count; ++w) {
@@ -175,7 +182,7 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
             // Push the dirty span, clean words between two dirty ones included: one command
             // instead of one per word, and the driver sees a contiguous range.
             const u32 count = last - first + 1;
-            std::array<u32, 32> dirty{};
+            std::array<u32, 32> dirty;
             std::copy_n(words.begin() + first, count, dirty.begin());
             const u32 offset = block.offset + first * u32(sizeof(u32));
             scheduler.Record([layout, stage_flags, offset, count, dirty](vk::CommandBuffer cmdbuf) {
@@ -186,7 +193,7 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         for (u32 w = 0; w < word_count; ++w) {
             state.v2_push_words[base_word + w] = words[w];
         }
-        state.v2_push_mask |= ((u64{1} << word_count) - 1) << base_word;
+        state.v2_push_mask |= block_mask;
     }
 
     const vk::DescriptorSet bindless_set =
