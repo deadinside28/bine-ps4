@@ -41,6 +41,7 @@ class CommandProcessor;
 #include "upscale/vk_temporal_upscaler.h"
 #include "upscale/inf_taa_fsr.h"
 #include "upscale/vk_vbao.h"
+#include "render/dynamic_state_epoch.h"
 #include "render/pipeline_cache.h"
 #include "render/scheduler.h"
 #include "render/shader_v2_real_verify.h"
@@ -442,6 +443,10 @@ private:
 
     void UpdateDynamicState(const GraphicsPipeline* bine_pipeline, bool bine_isIndexed,
                             const DrawBindingContext& bine_ctx) const;
+    /// BB_FAST_DRAW_STATE: UpdateDynamicState unless the draw's own dynamic-state inputs and the
+    /// packet epoch are the same as the ones the current command buffer state was built from.
+    void UpdateDynamicStateForDraw(const GraphicsPipeline* bine_pipeline, bool bine_isIndexed,
+                                   const DrawBindingContext& bine_ctx);
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool bine_isIndexed) const;
@@ -830,6 +835,10 @@ private:
     /// packed with, so FSR and the scene's constant copies agree even when stage B runs later.
     u32 inf_jitter_phase = 0;
     u32 packet_jitter_phase = 0; ///< stage B: the phase of the packet being recorded
+    /// Stage A: advances only when a packet carries a dynamic-state register word. Stage B skips
+    /// the rebuild while the packet's epoch and the draw's other inputs are unchanged.
+    DynamicStateEpoch dyn_state_epoch_tracker;
+    u64 packet_dyn_state_epoch = 0; ///< stage B: the epoch of the packet being recorded
     /// Scene draws stage A viewport-shifted since the last display pass (this frame). FSR gets the
     /// offset only when this is nonzero in mode 1: without the shift the scene is not jittered.
     u32 inf_jitter_copies = 0;
@@ -1138,6 +1147,17 @@ private:
     /// pipe_regs' blocks written since its last CLEAR_STATE (Gcn::ResetRegs).
     Gcn::RegTouched pipe_touched;
     bool pipe_synced = false;
+    /// BB_FAST_DRAW_STATE: the inputs UpdateDynamicState last built the command buffer state
+    /// from (stage B only; invalid while another path set the state).
+    struct DynamicStateCache {
+        u64 epoch = ~0ull;
+        const GraphicsPipeline* pipeline = nullptr;
+        bool indexed = false;
+        bool feedback_loop = false;
+        std::array<float, 2> jitter{};
+        std::array<float, 2> scale{};
+        bool valid = false;
+    } dyn_state_cache;
     std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> pipe_cb_extent{};
     Gcn::CbDbExtent pipe_db_extent{};
     /// Stage A: small read-only guest buffers copied into the constant ring for a packet.

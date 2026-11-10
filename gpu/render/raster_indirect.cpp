@@ -534,7 +534,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     } else if (pass_starts) {
         scheduler.GetDynamicState().InvalidateViewports();
     }
-    UpdateDynamicState(pipeline, is_indexed, ctx);
+    UpdateDynamicStateForDraw(pipeline, is_indexed, ctx);
     // BB_DISPLAY_WATCH=1 (diagnostics): every draw into a display buffer, with its sizes and state.
     static const bool display_watch = bb_env("BB_DISPLAY_WATCH") != nullptr;
     // BB_DISPLAY_WATCH_TARGET=addr: also every draw into that color target.
