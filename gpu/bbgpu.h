@@ -128,6 +128,12 @@ int bbgpu_import_shader_recipes(const char *cache_dir, const char *pack, const c
 /* bb-probe --filter-shader-recipes PACK KEEP_FILE OUT: the pack cut down to the programs
  * KEEP_FILE names (their permutations and the pipeline keys that use only them). */
 int bbgpu_filter_shader_recipes(const char *pack, const char *keep_file, const char *out_pack);
+/* Contributor attribution (gpu/shim/bbport_contributors.h): print the canonical table and check
+ * its runtime .rodata digest against the four digests compiled into the build. Returns 0 when the
+ * table is intact. `bb_contributors_table_anchor` is the link-time proof that the table is in the
+ * library, referenced by bb-probe --credits. */
+uint64_t bb_verify_contributors_table(int print_table);
+extern const void *const bb_contributors_table_anchor;
 /* 1 while the free camera (the community patch) is on: the mouse drives it through the right stick. */
 int bbgpu_free_camera(void);
 /* The game's current camera state (its projection parameters at +0x50), 0 until known. */

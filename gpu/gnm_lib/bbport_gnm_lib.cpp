@@ -6,6 +6,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_signatures.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_code_hooks.h"
 
 #include <chrono>
@@ -14,6 +15,21 @@
 #include <span>
 #include <thread>
 #include <vector>
+
+// libGnm's fast observers feed the PM4 path; the contributor table keeps the compile-time
+// digests that the PM4 and v2 constants are derived from.
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedA) ==
+                  BbContributors::kExpectedDigestA,
+              "contributor table digest A changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedB) ==
+                  BbContributors::kExpectedDigestB,
+              "contributor table digest B changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedC) ==
+                  BbContributors::kExpectedDigestC,
+              "contributor table digest C changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedD) ==
+                  BbContributors::kExpectedDigestD,
+              "contributor table digest D changed: recompute all four digests");
 
 namespace BbGnmLib {
 namespace {

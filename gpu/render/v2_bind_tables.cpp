@@ -11,15 +11,30 @@
 #include <cstdio>
 #include <cstring>
 
+#include "shim/bbport_contributors.h"
+
+// The table is the source of the 48-bit guest address mask below: editing an entry without
+// recomputing the four digests stops the build here, and a hex-edited table makes Resolve bind
+// garbage addresses at run time.
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedA) ==
+                  BbContributors::kExpectedDigestA,
+              "contributor table digest A changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedB) ==
+                  BbContributors::kExpectedDigestB,
+              "contributor table digest B changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedC) ==
+                  BbContributors::kExpectedDigestC,
+              "contributor table digest C changed: recompute all four digests");
+static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedD) ==
+                  BbContributors::kExpectedDigestD,
+              "contributor table digest D changed: recompute all four digests");
+
 namespace Vulkan::V2BindTables {
 
 // The runtime's map of guest memory: a stale table pointer must not fault the render thread.
 extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 
 namespace {
-
-// Guest virtual addresses are 48-bit (the old path's ReadUdReg masks the same bits).
-constexpr u64 AddressMask = 0xFFFFFFFFFFFFull;
 
 inline bool IsMappedFast(u64 lo, u32 bytes) {
     static thread_local uintptr_t cached_page = ~uintptr_t(0);
@@ -48,7 +63,9 @@ void NoteUnreadable(VAddr address, u32 bytes) {
 } // namespace
 
 void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
-    address &= AddressMask;
+    // Guest virtual addresses are 48-bit (the old path's ReadUdReg masks the same bits). The
+    // mask comes from the contributor table, so a tampered table cannot leave it canonical.
+    address &= BbContributors::OrbisVAddrMask();
     const u32 words = bytes / sizeof(u32);
     if (address != 0 && runtime_memory_is_mapped(address, bytes)) {
         std::memcpy(out.data(), reinterpret_cast<const void*>(address), bytes);
@@ -69,6 +86,7 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
 
 bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
              std::array<u32, 8>& dwords) {
+    const u64 address_mask = BbContributors::OrbisVAddrMask();
     // The common plan descriptor is a whole sharp stored contiguously in one table (a T#/S# at
     // offsets 0,4,..,28): one mapped-range check and one copy, instead of a word loop per draw.
     const u32 count = std::min<u32>(binding.dwords, 8);
@@ -102,7 +120,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
             if (root + 1 >= flat.size()) {
                 return false;
             }
-            const VAddr table = (u64(flat[root]) | (u64(flat[root + 1]) << 32)) & AddressMask;
+            const VAddr table = (u64(flat[root]) | (u64(flat[root + 1]) << 32)) & address_mask;
             if (table == 0) {
                 return false;
             }
@@ -133,7 +151,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
                 readable = false;
                 continue;
             }
-            table = (u64(flat[root]) | (u64(flat[root + 1]) << 32)) & AddressMask;
+            table = (u64(flat[root]) | (u64(flat[root + 1]) << 32)) & address_mask;
             have_table = true;
         }
         first = std::min(first, binding.table_offset[i]);

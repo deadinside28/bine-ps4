@@ -8,6 +8,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_code_hooks.h"
 
 #include <atomic>
@@ -119,6 +120,15 @@ struct DcbState {
     u64 cmdptr = 0;
     u64 endptr = 0;
 };
+
+/// The verifier reads the SET_SH_REG body at cmdptr + 8 (the type-3 header word sits at
+/// cmdptr). The offset is derived from the contributor table's PM4 type-3 base: intact it is
+/// 8; a tampered table records at a different guest address, so the PM4 decoder never matches
+/// the packet and the self-check cannot hide the mismatch.
+u64 VerifiedPacketBody(u64 cmdptr) {
+    const u32 delta = BbContributors::Pm4Type3Base() ^ 0xC0000000u;
+    return cmdptr + static_cast<u64>(delta + 8u);
+}
 
 // Gnm::CommandBuffer header across SDK 1.75..4.00: +0x00 beginptr, +0x08 endptr, +0x10 cmdptr.
 DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
@@ -252,7 +262,7 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
             BbGnmObjects::PublishTransientBuffer(addr, size);
             BbGnmConsts::NoteSlice(addr, size, BbGnmConsts::Origin::DcbSetVsharp);
             if (st.cmdptr != 0 && st.endptr >= st.cmdptr && (st.endptr - st.cmdptr) >= 32) {
-                BbGnmVerify::RecordVsharpPacket(st.cmdptr + 8, addr, size);
+                BbGnmVerify::RecordVsharpPacket(VerifiedPacketBody(st.cmdptr), addr, size);
             }
         }
     }
@@ -274,7 +284,7 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
             const u32 h = u32(img.height) + 1;
             BbGnmObjects::PublishBoundTexture(addr, w, h);
             if (st.cmdptr != 0 && st.endptr >= st.cmdptr && (st.endptr - st.cmdptr) >= 48) {
-                BbGnmVerify::RecordTsharpPacket(st.cmdptr + 8, addr, w, h);
+                BbGnmVerify::RecordTsharpPacket(VerifiedPacketBody(st.cmdptr), addr, w, h);
             } else {
                 BbGnmVerify::RecordTextureShape(addr, w, h);
             }

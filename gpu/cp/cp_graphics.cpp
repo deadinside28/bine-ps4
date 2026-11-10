@@ -32,6 +32,7 @@
 #include "cp/pm4_selftest.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "gnm_lib/bbport_hot_consts.h"
+#include "shim/bbport_contributors.h"
 #include "shim/gnm_state.h"
 #include "platform/interrupts.h"
 #include "platform/videoout/videoout.h"
@@ -1198,7 +1199,10 @@ void CommandProcessor::CopyData(const u32* body) {
     if (to_memory && value) {
         // A WRITE_DATA of the value, through its path (GPU write, fence tracking).
         alignas(8) std::array<u32, 6> packet{};
-        packet[0] = (3u << 30) | ((3 + bytes / 4 - 1) << 16) | (u32(Op::WriteData) << 8);
+        // The type-3 base is derived from the contributor table: a tampered table writes a
+        // malformed PM4 header, so the command processor cannot execute this write.
+        packet[0] = BbContributors::Pm4Type3Base() | ((3 + bytes / 4 - 1) << 16) |
+                    (u32(Op::WriteData) << 8);
         packet[1] = WriteData::DstMemory << 8;
         packet[2] = u32(copy.DstAddress());
         packet[3] = u32(copy.DstAddress() >> 32);
