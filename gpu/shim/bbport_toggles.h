@@ -17,6 +17,16 @@ extern "C" std::uint64_t runtime_experiment_bits;
 /// Recovery point for speculative guest memory reads on this thread (runtime_memory.c).
 extern "C" __thread sigjmp_buf* runtime_fault_recover;
 
+namespace Toggles {
+/// BB_FAST_DRAW_STATE (default on): Stage B reuses the draw's dynamic state (viewports,
+/// scissors, depth/stencil, blend, primitive assembly) while its registers and the draw's other
+/// inputs did not change. =0 rebuilds it at every draw (A/B, or a suspected state bug).
+inline bool FastDrawState() {
+    static const bool enabled = !bb_env_off("BB_FAST_DRAW_STATE");
+    return enabled;
+}
+} // namespace Toggles
+
 namespace BbToggle {
 enum : std::uint64_t {
     RegionCache = 1,
@@ -169,6 +179,8 @@ inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command 
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
 /// BB_SHADER_V2=on: the draws whose selected pipeline has a v2 stage (per-frame rate, frame stats).
 inline std::atomic<std::uint64_t> v2_draws{0};
+/// BB_FAST_DRAW_STATE: draws whose dynamic state was reused, and the ones it was rebuilt for.
+inline std::atomic<std::uint64_t> fast_draw_state_skips{0}, fast_draw_state_updates{0};
 /// BB_V2_BINDLESS=1: the v2 draws whose fragment stage reads the set-1 arrays (frame stats).
 inline std::atomic<std::uint64_t> v2_bindless_draws{0};
 /// BB_V2_BINDLESS step 2: draws whose image binds all reused a set-1 element (no descriptor was

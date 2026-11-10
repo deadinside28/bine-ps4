@@ -157,6 +157,7 @@ BB_ENV(BB_DIRECT_SEGMENT, TUNING, "=0: the presenter waits for the recording thr
 BB_ENV(BB_DRAW_PIPE, TUNING, "=0 / N: the draw pipeline off, or its depth")
 BB_ENV(BB_DRIVER_PCACHE, TUNING, "=0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache)")
 BB_ENV(BB_DRIVER_PCACHE_MAX_MB, TUNING, "=N (512): the driver cache file's limit in MiB (0: no limit)")
+BB_ENV(BB_FAST_DRAW_STATE, TUNING, "=0: the draw's dynamic state (viewports, depth/stencil, blend, cull) is rebuilt at every draw even when its registers did not change")
 BB_ENV(BB_FAST_WRITER_FAULTS, TUNING, "=1: fast path for guest write faults (off: a device loss on a GTX 1050)")
 BB_ENV(BB_FAULT_WINDOW, TUNING, "=KiB: window unprotected around a guest write fault (default 256)")
 BB_ENV(BB_FFX_OWN_SHADERS, TUNING, "=0: FSR frame generation with the packaged shaders instead of the port's own")

@@ -3,6 +3,7 @@
 // bbport render: Rasterizer, the two-stage draw pipeline: stage A (GPU command thread) packs each draw
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
+#include "render/dynamic_state_epoch.h"
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
 #include "gnm_lib/bbport_gnm_consts.h"
@@ -43,6 +44,7 @@ struct DrawPacket {
     u32 jitter_scene; ///< BB_INF_TAA_JITTER: this draw is a scene draw (its viewport is shifted)
     std::array<float, 2> game_jitter; ///< BB_INF_TAA_JITTER=game: the game's offset, render pixels
     u32 worker; ///< the resolve worker that copied constants for it (~0u: none)
+    u64 dyn_state_epoch; ///< Stage A: advances when the packet carries dynamic-state register words
     u64 ring_end; ///< constant ring position after this packet's copies
     u64 worker_ring_end; ///< the same in that worker's ring
 };
@@ -1359,6 +1361,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         pipe_synced = true;
         pipeline_cache.ForgetSelection();
     }
+    const u64 dyn_epoch = dyn_state_epoch_tracker.Next(liverpool->regs, dirty);
     std::array<u16, Gcn::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
     dirty.ForEachBlock([&](size_t block) { blocks[num_blocks++] = static_cast<u16>(block); });
@@ -1575,6 +1578,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     packet.db_extent = liverpool->last_db_extent;
     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
     packet.num_vsharps = static_cast<u32>(vsharps.size());
+    packet.dyn_state_epoch = dyn_epoch;
     packet.jitter_phase = inf_jitter_phase;
     packet.jitter_copies = inf_jitter_copies;
     packet.jitter_scene = jitter_scene_draw ? 1u : 0u;
@@ -1722,6 +1726,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         return;
     }
     const auto& packet = *reinterpret_cast<const DrawPacket*>(data);
+    self.packet_dyn_state_epoch = packet.dyn_state_epoch;
     self.packet_jitter_phase = packet.jitter_phase;
     self.packet_jitter_copies = packet.jitter_copies;
     self.packet_jitter_scene = packet.jitter_scene;
@@ -1946,6 +1951,19 @@ void Rasterizer::PrintPipeStats() {
                 (draw_pipe->drains - last_drains) / seconds,
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
+    static u64 last_state_skips = 0, last_state_updates = 0;
+    const u64 state_skips = BbStats::fast_draw_state_skips.load(std::memory_order_relaxed);
+    const u64 state_updates = BbStats::fast_draw_state_updates.load(std::memory_order_relaxed);
+    if (state_skips != last_state_skips || state_updates != last_state_updates) {
+        const double draws = double((state_skips - last_state_skips) +
+                                    (state_updates - last_state_updates));
+        std::printf("  BB_FAST_DRAW_STATE: %.1f%% of draws reused the dynamic state (%llu skipped, "
+                    "%llu rebuilt)\n",
+                    draws > 0 ? 100.0 * double(state_skips - last_state_skips) / draws : 0.0,
+                    (unsigned long long)state_skips, (unsigned long long)state_updates);
+        last_state_skips = state_skips;
+        last_state_updates = state_updates;
+    }
     std::printf("  drains by reason/s:");
     for (u32 r = 0; r < DrawPipe::NumReasons; ++r) {
         if (const u64 n = draw_pipe->drains_by_reason[r]) {
