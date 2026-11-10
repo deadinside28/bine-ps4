@@ -137,9 +137,15 @@ public:
         /// image, and the count fits the set-1 push block: the stage's whole image/sampler bind
         /// can be cached as one bundle.
         bool material_eligible = false;
-        /// The user-data words the image/sampler descriptors read (inline sharp words and table
-        /// pointer pairs). The per-draw hash of these is the material identity half of the key.
+        /// The user-data words the image/sampler descriptors read: inline sharp words and the
+        /// table pointer pairs. A table pointer is the guest ring address, which the constant
+        /// engine rewrites every frame, so this full mask is only the fallback key (a root
+        /// outside stage A's snapshot, where the table's ChunkEpoch digest is the identity).
         u16 material_flat_mask = 0;
+        /// The same, without the table pointer pairs: only the words held inline in the user
+        /// data. Stage A's snapshot of every table root covers the rest by its bytes, which is
+        /// what makes the material key stable across the ring's rewrites.
+        u16 material_inline_flat_mask = 0;
         /// The user-data roots that hold a table pointer of an image/sampler descriptor, and the
         /// byte range of that table the descriptors read (for their ChunkEpoch digest).
         u16 material_table_mask = 0;

@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bine BB_V2_MATERIAL_MEMO: a v2 fragment stage's whole bindless image/sampler bundle, keyed by
-// the material descriptor table's identity (the SRT pointer SGPRs and their ChunkEpoch) instead
-// of the resolved T#/S# words. A material table loaded once is read on every draw that names it;
+// the material descriptor table's identity instead of the resolved T#/S# words. With stage A's
+// snapshot of every table root (BB_V2_STAGEA_TABLES) the identity is the descriptor bytes
+// themselves (the constant engine moves a table to a new ring page every frame, so its address
+// must not be part of the key); without a snapshot it is the SRT pointer pair and its ChunkEpoch.
+// A material table loaded once is read on every draw that names it;
 // the cache lets a hit copy the bindless indices and skip every table read and texture-cache
 // lookup of the stage. The entry is only a hint: the binder rechecks the images' own state and
 // the key, so a stale entry falls back to the normal path.
@@ -43,13 +46,13 @@ struct V2MaterialBundleEntry {
     std::array<V2MaterialImage, Shader::AbiV2::BindlessMaxStageImages> images{};
 };
 
-/// Fixed-size, 2-way set-associative per-stage cache (512 sets, 1024 entries: a scene's material
+/// Fixed-size, 4-way set-associative per-stage cache (512 sets, 2048 entries: a scene's material
 /// tables, not only the previous frame's). It belongs to one DrawBindingContext (heap-allocated
 /// there), never to a thread: two preparation workers must not share entries without a lock.
 class V2MaterialBundleCache {
 public:
     static constexpr u32 Sets = 512;
-    static constexpr u32 Ways = 2;
+    static constexpr u32 Ways = 4;
 
     /// The entry matching the key exactly, or null. A hit takes a new use serial.
     [[nodiscard]] V2MaterialBundleEntry* Find(u64 bucket, u64 pgm_hash, u64 flat_hash,
@@ -63,11 +66,14 @@ private:
     u64 serial = 0;
 };
 
-/// The material identity a bucket is chosen from: program and the user-data words its image and
-/// sampler descriptors read. The table digest and the per-draw state stay out, so a table rewrite
-/// or a bias change replaces the entry instead of leaving it in another bucket.
-[[nodiscard]] inline u64 MaterialBucket(u64 pgm_hash, u64 flat_hash) {
-    return pgm_hash ^ (flat_hash * 0x9E3779B97F4A7C15ull);
+/// The material identity a bucket is chosen from: program, the user-data words its image and
+/// sampler descriptors read, and the table half. A stage whose descriptors all live in an SRT
+/// table has the same flat words for every material, so the table half (snapshot bytes, or the
+/// ChunkEpoch digest on the fallback) must choose the set: without it all of a scene's materials
+/// land in one set. The per-draw state stays out, so a state change replaces the entry instead of
+/// leaving it in another bucket.
+[[nodiscard]] inline u64 MaterialBucket(u64 pgm_hash, u64 flat_hash, u64 chunk_hash) {
+    return pgm_hash ^ ((flat_hash ^ chunk_hash) * 0x9E3779B97F4A7C15ull);
 }
 
 /// The flat-word half of the key. False when a masked word is past the stage's user data (the
@@ -80,15 +86,23 @@ private:
 [[nodiscard]] bool MaterialChunkHash(u16 table_mask, const u32* table_min, const u32* table_max,
                                      std::span<const u32> flat, u64& out);
 
-/// The same table half, preferring stage A's snapshot of the roots: when every root of
-/// `table_mask` is covered by `staged`, the bytes are hashed directly from the packet's copy
-/// (BB_V2_STAGEA_TABLES). That copy is what the draw saw, so the hash is valid even while the
-/// constant engine rewrites the ring, and no ChunkEpoch trap walk is needed. A root outside the
-/// snapshot falls back to MaterialChunkHash. `table_mask == 0` (all descriptor words inline) is
-/// valid: the flat hash already covers them.
-[[nodiscard]] bool MaterialStagedOrChunkHash(u16 table_mask, const u32* table_min,
-                                             const u32* table_max, std::span<const u32> flat,
-                                             std::span<const V2BindTables::StagedTable> staged,
-                                             u64& out);
+/// The staged-table half: the bytes stage A captured for every root of `table_mask`
+/// (BB_V2_STAGEA_TABLES). The ring address is not part of the hash: the constant engine moves a
+/// table to a new ring page every frame, and two draws that read the same descriptor bytes name
+/// the same material wherever those bytes live. False when a root has no snapshot covering the
+/// range the descriptors read; the caller then uses MaterialChunkHash and the full flat mask.
+[[nodiscard]] bool MaterialStagedHash(u16 table_mask, const u32* table_min, const u32* table_max,
+                                      std::span<const V2BindTables::StagedTable> staged, u64& out);
+
+/// The whole material identity of one stage: `flat_hash` over the user-data words and
+/// `chunk_hash` over the table contents. When stage A's snapshot covers every table root, the
+/// table pointer pair stays out of the flat half (it is the ring address, rewritten every frame)
+/// and the table half hashes the snapshot bytes; otherwise the old key is used (pointer pair in
+/// the flat half, ChunkEpoch digest in the table half). False: do not cache this draw.
+[[nodiscard]] bool MaterialMemoKey(u64 pgm_hash, u16 inline_flat_mask, u16 full_flat_mask,
+                                   u16 table_mask, const u32* table_min, const u32* table_max,
+                                   std::span<const u32> flat,
+                                   std::span<const V2BindTables::StagedTable> staged,
+                                   u64& flat_hash, u64& chunk_hash);
 
 } // namespace Vulkan

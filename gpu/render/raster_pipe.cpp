@@ -959,41 +959,60 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 }
                 bool copied = false;
                 if (stagea_tables) {
-                    if (!v2_root_cache) {
-                        v2_root_cache =
-                            std::make_unique<std::array<V2RootCacheSlot, V2RootCacheSlots>>();
-                    }
-                    auto& cache_slot =
-                        (*v2_root_cache)[size_t((addr >> 6) & (V2RootCacheSlots - 1))];
-                    RingCopyMemo copy_memo;
-                    copy_memo.capture = cache_slot.data.data();
-                    copy_memo.capture_capacity = u32(cache_slot.data.size());
-                    copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes, alignment,
-                                              out, /*probe_only=*/false, /*skip_lookup=*/false,
-                                              &copy_memo);
-                    if (copied) {
-                        RingBinding& binding = out.back();
+                    if (v2_summary->root_max_bytes[root] == 0) {
+                        // The root is read only on the CPU (image/sampler descriptors): no GPU
+                        // descriptor names it, so a constant-ring copy would be a WRITE_COMBINED
+                        // allocation, memcpy and flush for bytes stage B reads from the packet's
+                        // ordinary-memory blob anyway. The snapshot is still taken here, before
+                        // the constant engine can replace the table.
                         const size_t blob_offset = v2_roots.size();
-                        binding.address = blob_offset;
                         v2_roots.resize(blob_offset + read_bytes);
                         u8* const dst = v2_roots.data() + blob_offset;
-                        if (cache_slot.address == addr && cache_slot.size == read_bytes &&
-                            cache_slot.at == copy_memo.at) {
-                            // The ring memo served the same bytes: the ordinary-memory copy
-                            // from the last visit is still this draw's root table.
-                            std::memcpy(dst, cache_slot.data.data(), read_bytes);
+                        if (const u8* source = memory->DirectRead(addr, read_bytes)) {
+                            std::memcpy(dst, source, read_bytes);
                         } else {
-                            if (!copy_memo.captured) {
-                                // A content-identical copy elsewhere in the ring filled no
-                                // capture: read the guest bytes once into both copies.
-                                memory->CopySparseMemory(addr, dst, read_bytes);
-                                std::memcpy(cache_slot.data.data(), dst, read_bytes);
-                            } else {
+                            memory->CopySparseMemory(addr, dst, read_bytes);
+                        }
+                        out.push_back({V2RootRingBase + root, read_bytes, RingCpuOnlyRoot,
+                                       blob_offset, 0, 0});
+                        copied = true;
+                    } else {
+                        if (!v2_root_cache) {
+                            v2_root_cache =
+                                std::make_unique<std::array<V2RootCacheSlot, V2RootCacheSlots>>();
+                        }
+                        auto& cache_slot =
+                            (*v2_root_cache)[size_t((addr >> 6) & (V2RootCacheSlots - 1))];
+                        RingCopyMemo copy_memo;
+                        copy_memo.capture = cache_slot.data.data();
+                        copy_memo.capture_capacity = u32(cache_slot.data.size());
+                        copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes,
+                                                  alignment, out, /*probe_only=*/false,
+                                                  /*skip_lookup=*/false, &copy_memo);
+                        if (copied) {
+                            RingBinding& binding = out.back();
+                            const size_t blob_offset = v2_roots.size();
+                            binding.address = blob_offset;
+                            v2_roots.resize(blob_offset + read_bytes);
+                            u8* const dst = v2_roots.data() + blob_offset;
+                            if (cache_slot.address == addr && cache_slot.size == read_bytes &&
+                                cache_slot.at == copy_memo.at) {
+                                // The ring memo served the same bytes: the ordinary-memory copy
+                                // from the last visit is still this draw's root table.
                                 std::memcpy(dst, cache_slot.data.data(), read_bytes);
+                            } else {
+                                if (!copy_memo.captured) {
+                                    // A content-identical copy elsewhere in the ring filled no
+                                    // capture: read the guest bytes once into both copies.
+                                    memory->CopySparseMemory(addr, dst, read_bytes);
+                                    std::memcpy(cache_slot.data.data(), dst, read_bytes);
+                                } else {
+                                    std::memcpy(dst, cache_slot.data.data(), read_bytes);
+                                }
+                                cache_slot.address = addr;
+                                cache_slot.size = read_bytes;
+                                cache_slot.at = copy_memo.at;
                             }
-                            cache_slot.address = addr;
-                            cache_slot.size = read_bytes;
-                            cache_slot.at = copy_memo.at;
                         }
                     }
                 }
@@ -1445,6 +1464,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                           bool is_indexed, u32 index_offset, const Gcn::ComputeProgram* cs,
                           const IndirectDraw* indirect) {
     BB_SECTION(APostDraw);
+    // The packet build touches the rasterizer's PostDraw scratch (post_draw_rings): the command
+    // processor's own thread is the only writer.
+    ASSERT(OnStageA());
     // BB_INF_TAA_JITTER: the packet's camera shift, decided before its constants are copied.
     const auto* graphics =
         pipeline && !pipeline->IsCompute() ? static_cast<const GraphicsPipeline*>(pipeline)
@@ -1477,9 +1499,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
-    thread_local std::array<boost::container::static_vector<RingBinding, MaxRingBindings>,
-                            Shader::MaxStageTypes>
-        rings;
+    auto& rings = *post_draw_rings;
     // BB_V2_STAGEA_TABLES: the v2 SRT root bytes as they were when this packet was decoded, in
     // ordinary memory. Stage B resolves descriptors from here; the constant-ring copy (the same
     // bytes) is what the GPU-side table descriptor binds.

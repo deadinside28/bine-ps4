@@ -110,6 +110,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         summary.material_table_min.fill(~0u);
         summary.material_table_max.fill(0);
         summary.material_flat_mask = 0;
+        summary.material_inline_flat_mask = 0;
         summary.material_table_mask = 0;
         bool material_all_bindless = true;
         bool material_flat_ok = true;
@@ -160,6 +161,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                             continue;
                         }
                         summary.material_flat_mask |= u16(1u << root);
+                        summary.material_inline_flat_mask |= u16(1u << root);
                     }
                 }
                 continue;

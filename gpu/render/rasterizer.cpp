@@ -97,6 +97,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     BbGuestMemory::Install(instance); // bbport: before the runtime maps direct memory
     memory->SetRasterizer(this);
+    // Stage A's per-stage ring bindings (PostDraw): heap, not thread_local, because the static
+    // TLS block is carved out of the guest thread's stack (PT_TLS).
+    post_draw_rings =
+        std::make_unique<std::array<boost::container::static_vector<RingBinding, MaxRingBindings>,
+                                    Shader::MaxStageTypes>>();
 
     GpuProfiler::Init(instance, scheduler);
     if (DrawPipeWanted()) {

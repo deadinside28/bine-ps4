@@ -138,7 +138,28 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // a tampered table makes every bound range point outside the guest mapping.
     const VAddr address =
         readable ? VAddr(u64(sharp.base_address) & BbContributors::OrbisVAddrMask()) : 0;
-    const u64 size = readable ? memory->ClampRangeSize(address, sharp.GetSize()) : 0;
+    const u64 raw_size = readable ? sharp.GetSize() : 0;
+    // The ring lookup first: ClampRangeSize walks the guest's mapping table, and this runs for
+    // every V# of every draw (~4000 a frame). Stage A found the ring binding by this V# address
+    // and its own (clamped) size, so a V# whose own size is fully mapped matches without the
+    // walk. Only when the V# extends past the mapping (or too large for the ring) is the range
+    // clamped and searched again with the clamped size stage A stored.
+    const RingBinding* ring =
+        (address != 0 && raw_size != 0 && raw_size <= VideoCore::BufferCache::STREAM_THRESHOLD)
+            ? FindRingBinding(stage, address, raw_size)
+            : nullptr;
+    u64 size = 0;
+    if (ring != nullptr) {
+        size = ring->size;
+    } else if (readable) {
+        size = memory->ClampRangeSize(address, raw_size);
+        if (size != raw_size) {
+            ring = (address != 0 && size != 0 &&
+                    size <= VideoCore::BufferCache::STREAM_THRESHOLD)
+                       ? FindRingBinding(stage, address, size)
+                       : nullptr;
+        }
+    }
     if (address != 0 && BbGnmObjects::Enabled()) {
         BbGnmObjects::CountVsharp(address, u32(sharp.GetDataFmt()), sharp.GetStride(),
                                   sharp.num_records);
@@ -155,7 +176,6 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // Stage A copied a small read-only buffer into the ring, and the old path binds that copy
     // (renaming: the guest bytes may be the next draw's already). Fall back to the guest range
     // the way BindGuestBuffer does, with its cache flags.
-    const RingBinding* ring = address != 0 ? FindRingBinding(stage, address, size) : nullptr;
     const u32 buffer_index = ring != nullptr ? ring->index : ~0u;
     // BB_SHADER_V2_BUFFER_LOG=<pgm hash|all>: which V# the module sees and whether the bind
     // comes from the ring.

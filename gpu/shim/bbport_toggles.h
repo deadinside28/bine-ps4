@@ -111,10 +111,10 @@ enum : std::uint64_t {
 inline bool Disabled(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
 }
-/// BB_V2_PUSH_DEDUP (default off; =1 on): a v2 draw records only the set-0 descriptors and
+/// BB_V2_PUSH_DEDUP (default on; =0 off): a v2 draw records only the set-0 descriptors and
 /// push-constant words its command buffer does not already hold for the same pipeline layout.
 inline bool V2PushDedup() {
-    static const bool enabled = bb_env_on("BB_V2_PUSH_DEDUP");
+    static const bool enabled = !bb_env_off("BB_V2_PUSH_DEDUP");
     return enabled;
 }
 /// BB_V2_MATERIAL_MEMO (default on; =0 off): enable the v2 stage's material bundle cache (the
