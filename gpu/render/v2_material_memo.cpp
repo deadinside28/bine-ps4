@@ -106,9 +106,8 @@ bool MaterialChunkHash(u16 table_mask, const u32* table_min, const u32* table_ma
     return true;
 }
 
-bool MaterialStagedOrChunkHash(u16 table_mask, const u32* table_min, const u32* table_max,
-                               std::span<const u32> flat,
-                               std::span<const V2BindTables::StagedTable> staged, u64& out) {
+bool MaterialStagedHash(u16 table_mask, const u32* table_min, const u32* table_max,
+                        std::span<const V2BindTables::StagedTable> staged, u64& out) {
     // Inline image words only: nothing a guest table rewrite could change behind the flat hash.
     if (table_mask == 0) {
         out = FnvOffset;
@@ -125,28 +124,38 @@ bool MaterialStagedOrChunkHash(u16 table_mask, const u32* table_min, const u32* 
     while (remaining != 0) {
         const u32 root = u32(std::countr_zero(remaining));
         remaining = u16(remaining & (remaining - 1));
-        if (root + 1 >= flat.size()) {
-            break;
-        }
-        const VAddr table =
-            (VAddr(flat[root]) | (VAddr(flat[root + 1]) << 32)) & 0xFFFFFFFFFFFFull;
         const u64 first = table_min[root];
         const u64 last = table_max[root];
         const V2BindTables::StagedTable* cover = by_root[root];
-        if (table == 0 || last <= first || cover == nullptr || cover->size < last) {
-            // Not in stage A's snapshot: the live guest copy needs the trap- and epoch-checked
-            // digest, exactly as before.
-            return MaterialChunkHash(table_mask, table_min, table_max, flat, out);
+        if (last <= first || cover == nullptr || cover->size < last) {
+            return false;
         }
         const u64 size = last - first;
+        // No ring address here: the game moves the table to a new page every frame, and the
+        // descriptor bytes are the material's identity. Hashing the address would make every
+        // draw a miss.
         hash = (hash ^ u64(root)) * FnvPrime;
-        hash = (hash ^ table) * FnvPrime;
         hash = (hash ^ first) * FnvPrime;
         hash = (hash ^ size) * FnvPrime;
         hash ^= XXH3_64bits_withSeed(cover->data + first, size, hash);
     }
     out = hash;
     return true;
+}
+
+bool MaterialMemoKey(u64 pgm_hash, u16 inline_flat_mask, u16 full_flat_mask, u16 table_mask,
+                     const u32* table_min, const u32* table_max, std::span<const u32> flat,
+                     std::span<const V2BindTables::StagedTable> staged, u64& flat_hash,
+                     u64& chunk_hash) {
+    // Both the bytes and the table identity: with a snapshot of every root, the flat half covers
+    // only the inline words (the table pointer is the ring address) and the table half the bytes.
+    if (MaterialStagedHash(table_mask, table_min, table_max, staged, chunk_hash)) {
+        return MaterialFlatHash(pgm_hash, inline_flat_mask, flat, flat_hash);
+    }
+    // A root outside stage A's snapshot: the pointer pair is the only identity the live table
+    // has, so the old key keeps it in the flat half and a trap-checked digest in the table half.
+    return MaterialFlatHash(pgm_hash, full_flat_mask, flat, flat_hash) &&
+           MaterialChunkHash(table_mask, table_min, table_max, flat, chunk_hash);
 }
 
 } // namespace Vulkan

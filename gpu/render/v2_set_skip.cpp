@@ -984,7 +984,8 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
         // (the V# words themselves were validated by V2StageReusable). With BB_V2_STAGEA_TABLES
         // stage A already snapped this draw's root; bind that ring copy instead.
         const V2RootView root_view = FindV2Root(stage, table.root);
-        if (root_view.binding != nullptr && root_view.binding->size >= table.bytes) {
+        if (root_view.binding != nullptr && root_view.binding->size >= table.bytes &&
+            root_view.binding->offset < RingInPlaceDirect) {
             ctx.constant_table_infos.emplace_back(RingHandle(root_view.binding->ring),
                                                   root_view.binding->offset,
                                                   root_view.binding->size);

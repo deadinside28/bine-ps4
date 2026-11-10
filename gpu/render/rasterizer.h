@@ -1207,6 +1207,13 @@ private:
     /// BB_SUBM_CONSTS=1: stage A found the buffer small and read-only and noted the read, copying
     /// nothing; stage B binds the game's memory (BufferCache::in_place_direct).
     static constexpr u64 RingInPlaceDirect = ~2ull;
+    /// BB_V2_STAGEA_TABLES: a v2 SRT root table that only the CPU reads (an image/sampler
+    /// descriptor table; no GPU-side table descriptor or constant buffer names the root). Stage A
+    /// copies it into the packet's ordinary-memory root blob and skips the constant-ring copy: a
+    /// ring entry would allocate WRITE_COMBINED space, copy and flush bytes only stage B reads
+    /// from the blob. Distinct from RingDirect (a buffer bound where it is); any value at or
+    /// above RingInPlaceDirect keeps the GPU-side ring decoders from using it as an offset.
+    static constexpr u64 RingCpuOnlyRoot = ~4ull;
     /// The flat user-data record of a v2 stage: stage A copies it into the ring, stage B binds
     /// it without a stream copy. Not a buffer resource of the stage.
     static constexpr u32 FlatRingIndex = ~0u;
@@ -1434,6 +1441,13 @@ private:
     };
     static constexpr u32 V2RootCacheSlots = 256;
     std::unique_ptr<std::array<V2RootCacheSlot, V2RootCacheSlots>> v2_root_cache;
+    /// Stage A: the ring bindings of the packet being built, one vector per stage. PostDraw runs
+    /// only on the command thread, so this is a member, not a thread_local: the static TLS block
+    /// is carved out of the guest thread's stack (PT_TLS) and these ~19 KiB of vectors pushed it
+    /// over the limit.
+    std::unique_ptr<std::array<boost::container::static_vector<RingBinding, MaxRingBindings>,
+                               Shader::MaxStageTypes>>
+        post_draw_rings;
     /// BB_RING_MEMO_VERIFY (diagnostics): a plain-memory copy of each entry's bytes (any range the
     /// memo takes, in the first 4096 table slots), compared on a hit; a mismatch is counted and
     /// the copy is made again. 64 MiB with the default 4096 slots, allocated only with verify on.

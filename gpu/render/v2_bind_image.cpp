@@ -642,6 +642,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             const V2RootView root_view = FindV2Root(stage, root);
             const bool root_staged = root_view.binding != nullptr &&
                                      root_view.binding->size >= table_size &&
+                                     root_view.binding->offset < RingInPlaceDirect &&
                                      root_view.data != nullptr;
             if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
                 pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
@@ -787,14 +788,14 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         !BbGnmObjects::Enabled() &&
         (flat.size() >= 16u ||
          (u32(stage_summary.material_flat_mask) >> flat.size()) == 0)) {
-        if (MaterialFlatHash(stage.pgm_hash, stage_summary.material_flat_mask, flat,
-                             material_flat_hash) &&
-            MaterialStagedOrChunkHash(stage_summary.material_table_mask,
-                                      stage_summary.material_table_min.data(),
-                                      stage_summary.material_table_max.data(), flat, staged,
-                                      material_chunk_hash)) {
+        if (MaterialMemoKey(stage.pgm_hash, stage_summary.material_inline_flat_mask,
+                            stage_summary.material_flat_mask, stage_summary.material_table_mask,
+                            stage_summary.material_table_min.data(),
+                            stage_summary.material_table_max.data(), flat, staged,
+                            material_flat_hash, material_chunk_hash)) {
             material_populate = true;
-            material_bucket = MaterialBucket(stage.pgm_hash, material_flat_hash);
+            material_bucket =
+                MaterialBucket(stage.pgm_hash, material_flat_hash, material_chunk_hash);
             auto& bundle_cache = ctx.material_bundles[stage_index];
             if (!bundle_cache) {
                 bundle_cache = std::make_shared<V2MaterialBundleCache>();
