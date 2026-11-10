@@ -36,6 +36,8 @@ class CommandProcessor;
 #include "render/vk_constant_ring.h"
 #include "upscale/vk_scene_resolution.h"
 #include "upscale/vk_object_motion.h"
+#include "render/pass_target_fastpath.h"
+#include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
 #include "render/vk_draw_prep.h"
 #include "render/v2_root_cache.h"
@@ -358,6 +360,19 @@ private:
     /// RenderState copy per draw was ~1 % of the draw thread in inFAMOUS's bridge).
     const RenderState& BeginRendering(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     RenderState BeginRenderingFull(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    /// BB_FAST_PASS_TARGETS: the target lookup and the pass-state hints of PrepareRenderState,
+    /// split so the cached lookup skips only the six FindTargetMemoized calls.
+    void ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    void ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    bool TryFastPassTargets(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    bool FastPassBeginUsable(const GraphicsPipeline* bine_pipeline);
+    void StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
+    void RestoreTargetSnapshotDescs(DrawBindingContext& bine_ctx) const;
+    /// BB_FAST_PASS_TARGETS: the targets of the last draw and what identified them.
+    std::unique_ptr<PassTargetFastPath::Snap> pass_target_snap;
+    bool fast_pass_hit = false;
+    /// Bumped whenever the render-state memo below is replaced or invalidated.
+    u64 begin_memo_epoch = 0;
     /// What BeginRendering resolved on the full path (referenced until the next call).
     RenderState current_state;
     /// BB_DRAW_CENSUS=1: the bound draw's parts for render/draw_census.
@@ -440,6 +455,8 @@ private:
         UiPlacement ui_placement;
     } begin_memo;
     u64 begin_memo_hits = 0, begin_memo_misses = 0;
+    /// BB_VERTEX_LAYOUT_MEMO: the cached dynamic vertex input layouts, allocated on first use.
+    std::unique_ptr<VertexLayoutMemo::Table> vertex_layout_memo;
     void Resolve();
     void DepthStencilCopy(bool bine_isDepth, bool bine_isStencil);
     void EliminateFastClear();

@@ -107,6 +107,22 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                 !BbToggle::Disabled(BbToggle::PreparedResources)
             ? &bine_prepared->vertex
             : nullptr;
+    // BB_VERTEX_LAYOUT_MEMO: the same pure layout for a draw no preparation worker resolved.
+    const auto bine_layoutMode = VertexLayoutMemo::GetMode();
+    const bool bine_layoutEligible =
+        bine_ready == nullptr && bine_layoutMode != VertexLayoutMemo::Mode::Off &&
+        instance.IsVertexInputDynamicState() && bine_fetch && !packet_vsharps.empty() &&
+        packet_vsharps.size() == bine_fetch->attributes.size() &&
+        packet_vsharps.size() <= MaxVertexBufferCount && !FrameCapture::Active();
+    const VertexLayoutMemo::Entry* bine_layout = nullptr;
+    if (bine_layoutEligible) {
+        if (!vertex_layout_memo) {
+            vertex_layout_memo = std::make_unique<VertexLayoutMemo::Table>();
+        }
+        bine_layout =
+            vertex_layout_memo->Find(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+                                     bine_regs.vgt_instance_step_rate_1, packet_vsharps);
+    }
     if (bine_ready) {
         bine_attributes.assign(bine_ready->attributes, bine_ready->attributes + bine_ready->count);
         bine_bindings.assign(bine_ready->bindings, bine_ready->bindings + bine_ready->count);
@@ -122,10 +138,63 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                             (unsigned long long)bine_differed, (unsigned long long)bine_compared);
             }
         }
+    } else if (bine_layout != nullptr) {
+        bine_attributes.assign(bine_layout->attributes.begin(), bine_layout->attributes.end());
+        bine_bindings.assign(bine_layout->bindings.begin(), bine_layout->bindings.end());
+        bine_guestBuffers.assign(packet_vsharps.begin(), packet_vsharps.end());
+        if (bine_layoutMode == VertexLayoutMemo::Mode::Verify) {
+            VertexInputs<vk::VertexInputAttributeDescription2EXT> bine_fullAttributes;
+            VertexInputs<vk::VertexInputBindingDescription2EXT> bine_fullBindings;
+            VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> bine_fullDivisors;
+            VertexInputs<Gcn::Buffer> bine_fullBuffers;
+            bine_pipeline->GetVertexInputs(bine_fullAttributes, bine_fullBindings, bine_fullDivisors,
+                                      bine_fullBuffers, bine_regs.vgt_instance_step_rate_0,
+                                      bine_regs.vgt_instance_step_rate_1, packet_vsharps);
+            VertexLayoutMemo::Entry bine_cached;
+            VertexLayoutMemo::Entry bine_full;
+            VertexLayoutMemo::BuildEntry(bine_cached, bine_attributes, bine_bindings, bine_guestBuffers);
+            VertexLayoutMemo::BuildEntry(bine_full, bine_fullAttributes, bine_fullBindings, bine_fullBuffers);
+            bool bine_same = bine_cached.attributes.size() == bine_full.attributes.size() &&
+                             bine_cached.bindings.size() == bine_full.bindings.size();
+            for (u32 bine_i = 0; bine_same && bine_i < bine_cached.attributes.size(); ++bine_i) {
+                const auto& a = bine_cached.attributes[bine_i];
+                const auto& b = bine_full.attributes[bine_i];
+                bine_same = a.location == b.location && a.binding == b.binding &&
+                            a.format == b.format && a.offset == b.offset;
+            }
+            for (u32 bine_i = 0; bine_same && bine_i < bine_cached.bindings.size(); ++bine_i) {
+                const auto& a = bine_cached.bindings[bine_i];
+                const auto& b = bine_full.bindings[bine_i];
+                bine_same = a.binding == b.binding && a.stride == b.stride &&
+                            a.inputRate == b.inputRate && a.divisor == b.divisor;
+            }
+            bine_same = bine_same && bine_cached.buffers_hash == bine_full.buffers_hash &&
+                        bine_cached.num_ranges == bine_full.num_ranges &&
+                        bine_cached.num_range_indices == bine_full.num_range_indices;
+            for (u32 bine_i = 0; bine_same && bine_i < bine_cached.num_ranges; ++bine_i) {
+                bine_same = bine_cached.ranges[bine_i].begin == bine_full.ranges[bine_i].begin &&
+                            bine_cached.ranges[bine_i].end == bine_full.ranges[bine_i].end;
+            }
+            for (u32 bine_i = 0; bine_same && bine_i < bine_cached.num_range_indices; ++bine_i) {
+                bine_same = bine_cached.range_index[bine_i] == bine_full.range_index[bine_i];
+            }
+            vertex_layout_memo->NoteVerify(bine_same, bine_cached, bine_full);
+            if (!bine_same) {
+                bine_attributes = bine_fullAttributes;
+                bine_bindings = bine_fullBindings;
+                bine_guestBuffers = bine_fullBuffers;
+                bine_layout = nullptr;
+            }
+        }
     } else {
         bine_pipeline->GetVertexInputs(bine_attributes, bine_bindings, bine_divisors, bine_guestBuffers,
                                   bine_regs.vgt_instance_step_rate_0, bine_regs.vgt_instance_step_rate_1,
                                   packet_vsharps);
+        if (bine_layoutEligible) {
+            vertex_layout_memo->Insert(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+                                       bine_regs.vgt_instance_step_rate_1, packet_vsharps,
+                                       bine_attributes, bine_bindings);
+        }
         if (BbCeStats::Enabled() && !packet_vsharps.empty()) {
             // What reading the V# tables here would have given instead (the old path).
             static u64 bine_compared = 0, bine_differed = 0;
@@ -152,8 +221,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
         // Include every stream: identical position buffers can be paired with different
         // skinning/instance data. Index topology and base offsets are matched separately.
         motion_geometry = bine_ready ? bine_ready->buffers_hash
-                                : XXH3_64bits(bine_guestBuffers.data(),
-                                              bine_guestBuffers.size() * sizeof(Gcn::Buffer));
+                                : bine_layout != nullptr
+                                    ? bine_layout->buffers_hash
+                                    : XXH3_64bits(bine_guestBuffers.data(),
+                                                  bine_guestBuffers.size() * sizeof(Gcn::Buffer));
     }
     // Object motion research: vertex streams of G-buffer draws.
     if (FrameCapture::Active() && gbuffer_draw) {
@@ -178,6 +249,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     if (bine_ready) {
         for (u32 bine_i = 0; bine_i < bine_ready->num_ranges; ++bine_i) {
             bine_ranges.push_back({bine_ready->ranges[bine_i].base, bine_ready->ranges[bine_i].end});
+        }
+    } else if (bine_layout != nullptr) {
+        for (u32 bine_i = 0; bine_i < bine_layout->num_ranges; ++bine_i) {
+            bine_ranges.push_back({bine_layout->ranges[bine_i].begin, bine_layout->ranges[bine_i].end});
         }
     } else {
         VertexInputs<Range> bine_streams;
@@ -318,9 +393,12 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
         if (bine_buffer.base_address != 0 && bine_buffer.GetSize() > 0) {
             const auto bine_range =
                 bine_ready ? bine_ranges.begin() + bine_ready->range_index[bine_streamWithMemory++]
-                      : std::ranges::find_if(bine_ranges, [&](const Range& bine_r) {
-                            return bine_buffer.base_address >= bine_r.begin && bine_buffer.base_address < bine_r.end;
-                        });
+                : bine_layout != nullptr
+                    ? bine_ranges.begin() + bine_layout->range_index[bine_streamWithMemory++]
+                    : std::ranges::find_if(bine_ranges, [&](const Range& bine_r) {
+                          return bine_buffer.base_address >= bine_r.begin &&
+                                 bine_buffer.base_address < bine_r.end;
+                      });
             ASSERT(bine_range != bine_ranges.end());
             bine_v.host_buffers.push_back(bine_range->buffer->Handle());
             bine_v.host_offsets.push_back(bine_range->offset + bine_buffer.base_address - bine_range->begin);
