@@ -106,6 +106,12 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
     for (u32 s = 0; s < Shader::MaxStageTypes; ++s) {
         const auto& stage_descriptors = v2_descriptors[s];
         auto& summary = v2_stage_summaries[s];
+        summary.material_table_min.fill(~0u);
+        summary.material_table_max.fill(0);
+        summary.material_flat_mask = 0;
+        summary.material_table_mask = 0;
+        bool material_all_bindless = true;
+        bool material_flat_ok = true;
         for (const auto& resource : stage_descriptors) {
             if (!resource.bindless) {
                 ++summary.non_bindless_count;
@@ -115,18 +121,37 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
             if (resource.kind == ShaderV2::DescriptorKind::SampledImage ||
                 resource.kind == ShaderV2::DescriptorKind::Sampler) {
                 ++summary.num_img_smp;
-                if (resource.table_mask != 0) {
-                    for (u32 i = 0; i < resource.dwords && i < resource.source.size(); ++i) {
-                        if ((resource.table_mask & (1u << i)) == 0) {
+                if (!resource.bindless) {
+                    material_all_bindless = false;
+                }
+                // BB_V2_MATERIAL_MEMO: the words this descriptor's sharp is built from. The
+                // cache rehashes them per draw instead of resolving the sharp again; a table
+                // word also needs its pointer pair in the identity and its range in the digest.
+                for (u32 i = 0; i < resource.dwords && i < resource.source.size(); ++i) {
+                    const bool from_table = (resource.table_mask & (1u << i)) != 0;
+                    if (from_table) {
+                        const u32 root = resource.source[i];
+                        if (root + 1 >= Shader::NUM_USER_DATA_REGS) {
+                            material_flat_ok = false;
                             continue;
                         }
+                        summary.material_flat_mask |= u16(1u << root) | u16(1u << (root + 1));
+                        summary.material_table_mask |= u16(1u << root);
+                        summary.material_table_min[root] =
+                            std::min(summary.material_table_min[root], resource.table_offset[i]);
+                        summary.material_table_max[root] = std::max(
+                            summary.material_table_max[root], resource.table_offset[i] + 4u);
+                        const u32 end = (resource.table_offset[i] + u32(sizeof(u32)) + 3u) & ~3u;
+                        summary.pending_read_bytes[root] =
+                            std::max(summary.pending_read_bytes[root], end);
+                        summary.pending_read_mask |= (1u << root);
+                    } else if (resource.source[i] != ShaderV2::DescriptorBinding::FlatNone) {
                         const u32 root = resource.source[i];
-                        if (root < summary.pending_read_bytes.size()) {
-                            const u32 end = (resource.table_offset[i] + u32(sizeof(u32)) + 3u) & ~3u;
-                            summary.pending_read_bytes[root] =
-                                std::max(summary.pending_read_bytes[root], end);
-                            summary.pending_read_mask |= (1u << root);
+                        if (root >= Shader::NUM_USER_DATA_REGS) {
+                            material_flat_ok = false;
+                            continue;
                         }
+                        summary.material_flat_mask |= u16(1u << root);
                     }
                 }
                 continue;
@@ -192,6 +217,14 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 }
             }
         }
+        // BB_V2_MATERIAL_MEMO: a bundle is only meaningful when every image and sampler is a
+        // set-1 index (so the whole bind is the push block) and no storage image can alias a
+        // render target through it. The binder adds the fragment-stage and runtime-mode gates.
+        summary.material_eligible =
+            material_flat_ok && material_all_bindless && summary.stage_has_bindless &&
+            summary.num_img_smp > 0 &&
+            summary.num_img_smp <= Shader::AbiV2::BindlessMaxStageImages &&
+            !summary.has_storage_img;
         has_bindless |= summary.stage_has_bindless;
         const Shader::Info* st = stages[s];
         if (st != nullptr && (v2_stages & (1u << s)) != 0) {

@@ -127,6 +127,18 @@ public:
         u32 non_bindless_count = 0;
         bool has_storage_img = false;
         bool stage_has_bindless = false;
+        /// BB_V2_MATERIAL_MEMO: every sampled image and sampler is bindless, none is a storage
+        /// image, and the count fits the set-1 push block: the stage's whole image/sampler bind
+        /// can be cached as one bundle.
+        bool material_eligible = false;
+        /// The user-data words the image/sampler descriptors read (inline sharp words and table
+        /// pointer pairs). The per-draw hash of these is the material identity half of the key.
+        u16 material_flat_mask = 0;
+        /// The user-data roots that hold a table pointer of an image/sampler descriptor, and the
+        /// byte range of that table the descriptors read (for their ChunkEpoch digest).
+        u16 material_table_mask = 0;
+        std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_min{};
+        std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_max{};
     };
 
     /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).
