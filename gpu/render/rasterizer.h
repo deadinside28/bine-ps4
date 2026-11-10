@@ -57,6 +57,7 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 class InfDisplayFsr1;
+class V2MaterialBundleCache;
 
 namespace ShaderV2 {
 class Verifier;
@@ -944,6 +945,12 @@ private:
         /// missing entry is {0, 0}, which the shader's bounds check answers as zero.
         std::array<u64, Shader::AbiV2::TableEntries> table_address{};
         std::array<u32, Shader::AbiV2::TableEntries> table_size{};
+        /// BB_V2_MATERIAL_MEMO (render/v2_material_memo.h): this context's per-stage bundle
+        /// caches. Shared by the drawing context and its draw-split snapshot (the entries are
+        /// validated memos, not per-draw state); a stage's cache is allocated on its first
+        /// eligible bind.
+        std::array<std::shared_ptr<V2MaterialBundleCache>, Shader::MaxStageTypes>
+            material_bundles{};
         /// False when a V# of a table draw could not be resolved: the draw still names its row
         /// (the shader reads zero) but the frame stats do not count it as fully table-driven.
         bool table_complete{};

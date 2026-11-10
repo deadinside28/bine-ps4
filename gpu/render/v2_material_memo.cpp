@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/v2_material_memo.h"
+
+#include <bit>
+
+#include "memory/chunk_epoch.h"
+
+namespace Vulkan {
+
+namespace {
+
+constexpr u64 FnvPrime = 1099511628211ull;
+constexpr u64 FnvOffset = 1469598103934665603ull;
+
+} // namespace
+
+V2MaterialBundleEntry* V2MaterialBundleCache::Find(u64 bucket, u64 pgm_hash, u64 flat_hash,
+                                                   u64 chunk_hash, u64 state_sig,
+                                                   u64 wide_generation, u64 release_epoch,
+                                                   u64 border_base) {
+    auto& set = sets[bucket & (Sets - 1)];
+    for (auto& entry : set) {
+        if (entry.valid && entry.pgm_hash == pgm_hash && entry.flat_hash == flat_hash &&
+            entry.chunk_hash == chunk_hash && entry.state_sig == state_sig &&
+            entry.wide_generation == wide_generation && entry.release_epoch == release_epoch &&
+            entry.border_base == border_base) {
+            entry.last_use = ++serial;
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+V2MaterialBundleEntry& V2MaterialBundleCache::Insert(u64 bucket) {
+    auto& set = sets[bucket & (Sets - 1)];
+    V2MaterialBundleEntry* victim = &set[0];
+    for (auto& entry : set) {
+        if (!entry.valid) {
+            victim = &entry;
+            break;
+        }
+        if (entry.last_use < victim->last_use) {
+            victim = &entry;
+        }
+    }
+    *victim = V2MaterialBundleEntry{};
+    victim->valid = true;
+    victim->last_use = ++serial;
+    return *victim;
+}
+
+bool MaterialFlatHash(u64 pgm_hash, u16 mask, std::span<const u32> flat, u64& out) {
+    if (flat.size() < 16 && (u32(mask) >> flat.size()) != 0) {
+        return false;
+    }
+    u64 hash = pgm_hash ^ (u64(flat.size()) << 32) ^ mask;
+    while (mask != 0) {
+        const u32 root = u32(std::countr_zero(mask));
+        mask = u16(mask & (mask - 1));
+        hash = (hash ^ flat[root]) * FnvPrime;
+    }
+    out = hash;
+    return true;
+}
+
+bool MaterialChunkHash(u16 table_mask, const u32* table_min, const u32* table_max,
+                       std::span<const u32> flat, u64& out) {
+    namespace ChunkEpoch = BbMem::ChunkEpoch;
+    // Only a chunk digest under write traps proves that a later table read sees the same words.
+    // The global epoch would be correct too, but it changes with unrelated writes and would make
+    // every entry a one-frame memo.
+    if (ChunkEpoch::GetMode() != ChunkEpoch::Mode::On) {
+        return false;
+    }
+    u64 hash = FnvOffset ^ table_mask;
+    while (table_mask != 0) {
+        const u32 root = u32(std::countr_zero(table_mask));
+        table_mask = u16(table_mask & (table_mask - 1));
+        if (root + 1 >= flat.size()) {
+            return false;
+        }
+        const VAddr table =
+            (VAddr(flat[root]) | (VAddr(flat[root + 1]) << 32)) & 0xFFFFFFFFFFFFull;
+        const u64 first = table_min[root];
+        const u64 last = table_max[root];
+        if (table == 0 || last <= first) {
+            return false;
+        }
+        const VAddr lo = table + first;
+        const VAddr hi = table + last;
+        const u64 size = hi - lo;
+        if (lo < table || hi < lo || !ChunkEpoch::Covers(lo, size) ||
+            !ChunkEpoch::Trapped(lo, size)) {
+            return false;
+        }
+        hash = (hash ^ u64(root)) * FnvPrime;
+        hash = (hash ^ table) * FnvPrime;
+        hash = (hash ^ first) * FnvPrime;
+        hash = (hash ^ size) * FnvPrime;
+        hash = (hash ^ ChunkEpoch::Digest(lo, size)) * FnvPrime;
+    }
+    out = hash;
+    return true;
+}
+
+} // namespace Vulkan
