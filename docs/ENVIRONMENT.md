@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (268)
+## Tuning (269)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -168,6 +168,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
 | `BB_DRIVER_PCACHE` | =0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache) |
 | `BB_DRIVER_PCACHE_MAX_MB` | =N (512): the driver cache file's limit in MiB (0: no limit) |
+| `BB_FAST_DRAW_STATE` | =0: the draw's dynamic state (viewports, depth/stencil, blend, cull) is rebuilt at every draw even when its registers did not change |
 | `BB_FAST_WRITER_FAULTS` | =1: fast path for guest write faults (off: a device loss on a GTX 1050) |
 | `BB_FAULT_WINDOW` | =KiB: window unprotected around a guest write fault (default 256) |
 | `BB_FFX_OWN_SHADERS` | =0: FSR frame generation with the packaged shaders instead of the port's own |
