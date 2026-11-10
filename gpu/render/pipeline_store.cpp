@@ -23,7 +23,6 @@
 #include "render/pipeline_motion.h"
 #include "render/pipeline_store.h"
 #include "render/shader_v2.h"
-#include "render/shader_v2_input.h"
 #include "render/v2_table.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
@@ -208,17 +207,6 @@ u32 CurrentShaderBinaryVersion() {
         version |= ShaderBinaryVersionGcnNanBit;
     }
     return version;
-}
-
-u64 CombinedVersionHash() {
-    // Every layout a cache directory and a game scan depend on: the v1 modules, their metadata,
-    // the pipeline keys, the v2 modules and their input records.
-    u64 hash = CurrentShaderBinaryVersion();
-    hash = HashCombine(hash, u64(ShaderMetaVersion));
-    hash = HashCombine(hash, u64(PipelineKeyVersion));
-    hash = HashCombine(hash, u64(ShaderV2ModuleVersion));
-    hash = HashCombine(hash, u64(ShaderV2InputVersion));
-    return hash;
 }
 
 bool MotionStagesConsistent(const u32 key_motion, const Shader::RuntimeInfo* fragment,

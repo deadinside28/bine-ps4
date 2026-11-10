@@ -447,6 +447,7 @@ void PipelineCache::MergeShaderImport(bool at_start) {
         state.listed = true;
         state.start = std::chrono::steady_clock::now();
         std::map<u64, std::vector<fs::path>> by_program;
+        std::vector<fs::path> v2_inputs;
         for (const auto& entry : fs::directory_iterator{from, ec}) {
             const auto ext = entry.path().extension();
             if (ext == ".spv" || ext == ".in") {
@@ -457,9 +458,13 @@ void PipelineCache::MergeShaderImport(bool at_start) {
             } else if (ext == ".v2") {
                 state.v2_modules.push_back(entry.path());
             } else if (ext == ".v2in") {
-                // The record of a module: kept where the cache keeps its inputs.
-                fs::rename(entry.path(), dir / entry.path().filename(), ec);
+                v2_inputs.push_back(entry.path());
             }
+        }
+        // The records of the modules: kept where the cache keeps its inputs. Moved after the walk
+        // (renaming entries inside the directory being iterated is unspecified).
+        for (const auto& path : v2_inputs) {
+            fs::rename(path, dir / path.filename(), ec);
         }
         state.programs.assign(by_program.begin(), by_program.end());
     }

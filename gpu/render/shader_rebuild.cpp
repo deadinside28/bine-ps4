@@ -1312,7 +1312,9 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     const fs::path dir{cache_dir};
     // Where the shipped pack's programs are in the game's own files (ExportRecipes), if listed.
     std::error_code index_ec;
-    const fs::path pack_index = fs::path{pack}.string() + ".where";
+    const std::string pack_path = pack != nullptr ? pack : "";
+    const fs::path pack_index =
+        pack_path.empty() ? fs::path{} : fs::path{pack_path + ".where"};
     const fs::path index = fs::exists(pack_index, index_ec) ? pack_index : fs::path{};
     std::error_code ec;
     if (fs::exists(dir / "import", ec)) {
@@ -1440,6 +1442,8 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
             const u64 hash = task.program->hash;
             WriteFile(dir / "import.current", {reinterpret_cast<const u8*>(&hash), sizeof(hash)});
             TranslateRecipe(*task.program, game, profile, motion, staging);
+        } else if (!task.v2_input.empty()) {
+            TranslateV2Input(task.v2_input, task.v2_key, profile, staging);
         } else {
             TranslateCachedInput(dir, task.input, task.hash, task.perm, profile, motion, staging);
         }
@@ -1472,10 +1476,13 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
         }
     }
     if (imported == 0) {
-        // Cache inputs may still have been translated (no recipe program among them).
+        // Cache inputs may still have been translated (no recipe program among them), and a
+        // cleared v2 module is rebuilt as a `.v2` alone (its `.in` still has its SPIR-V): count
+        // both, or a cache that only lost its v2 modules returns with nothing.
         u32 cache_files = 0;
         for (const auto& entry : fs::directory_iterator{staging, ec}) {
-            cache_files += entry.path().extension() == ".spv" ? 1 : 0;
+            const auto ext = entry.path().extension();
+            cache_files += (ext == ".spv" || ext == ".v2") ? 1 : 0;
         }
         if (cache_files == 0) {
             fs::remove_all(staging, ec);
@@ -1484,7 +1491,8 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     }
     u32 spv_written = 0;
     for (const auto& entry : fs::directory_iterator{staging, ec}) {
-        spv_written += entry.path().extension() == ".spv" ? 1 : 0;
+        const auto ext = entry.path().extension();
+        spv_written += (ext == ".spv" || ext == ".v2") ? 1 : 0;
     }
     fs::rename(staging, dir / "import", ec);
     std::printf("Shader recipes: %u programs (%u permutations) and %u pipelines translated for "

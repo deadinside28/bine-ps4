@@ -89,10 +89,6 @@ struct V2Module {
 /// The shader binary version this process writes and accepts (BB_SHADER_OPT picks one).
 [[nodiscard]] u32 CurrentShaderBinaryVersion();
 
-/// Every cache version in one value: what a pipeline-cache directory and a game scan are valid
-/// for (a `.v2in` rebuild, the `scan_done.stamp` a game's scan leaves behind).
-[[nodiscard]] u64 CombinedVersionHash();
-
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata);
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata);
