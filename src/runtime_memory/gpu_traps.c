@@ -100,16 +100,27 @@ void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
 #define TRAP_NO_ACCESS 0xf0u
 static uint8_t *trap_reasons; /* one byte per 4 KiB page below TRAP_LIMIT (reserved, not committed) */
 static pthread_mutex_t trap_mutex=PTHREAD_MUTEX_INITIALIZER;
+/* bbport BB_LIBC_PREWRITE_TRAP: the game's libc copies over trapped pages. Each call that finds
+ * a trapped page is handed to the GPU side once, for its whole range, instead of the copy's
+ * trapped pages faulting through the kernel (and the trap handler's draw-pipe wait); the owners
+ * then lift their reasons in one mprotect per run of pages. The fast path below counts nothing
+ * (an atomic per libc copy would cost more than the check); these count the slow path and the
+ * faults it saves. */
+static _Atomic(uint64_t) g_pre_write_trapped_ranges, g_pre_write_coalesced_pages;
+static _Atomic(uint64_t) g_sigsegv_traps;
+static _Atomic(uint64_t) trap_stat_mprotects;
 /* A page's trap level: 0 none, 1 read-only, 2 no access. */
 static int trap_level(uint8_t reasons) { return !reasons ? 0 : (reasons & TRAP_NO_ACCESS) ? 2 : 1; }
 /* The pages [a, b) to the game's protection, without write at level 1, without access at 2
- * (runtime lock held). */
+ * (runtime lock held). One mprotect per mapping: the count lets the tests see a whole range
+ * lifted at once. */
 static void trap_apply(uintptr_t a, uintptr_t b, int level) {
     for (size_t i=vma_index(a); i<vma_count && vmas[i].start<b; ++i) {
         if (vmas[i].kind==KIND_RESERVED) continue;
         const uintptr_t s=vmas[i].start>a ? vmas[i].start : a, e=vmas[i].end<b ? vmas[i].end : b;
         const int prot=host_prot(vmas[i].prot);
         mprotect((void *)s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
+        atomic_fetch_add_explicit(&trap_stat_mprotects,1,memory_order_relaxed);
     }
 }
 /* No traps in [start, end) any more: a mapping replaced or gone (runtime lock held). */
@@ -210,17 +221,74 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
     atomic_fetch_add_explicit(&trap_stat_calls,1,memory_order_relaxed);
     atomic_fetch_add_explicit(&trap_stat_bytes,changed,memory_order_relaxed);
 }
-/* bbport: a libc write about to land on pages with write traps: the GPU side is told first and
- * lifts its traps, instead of the write faulting (a fault handler waits for the draws the GPU
- * thread has queued; libc copies into small textures every frame made the game's frames late).
- * Its announcement after the write (runtime_memory_note_cpu_write) stays as it was. */
-void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
+/* bbport BB_LIBC_PREWRITE_TRAP: how many pages of [first, last] hold a reason? The common case
+ * (host memory, untouched guest pages) is zero bytes: eight pages per atomic load, no lock. A
+ * load racing an arm may miss it (the arm's mprotect then faults, the handler takes it); a load
+ * racing a lift reads a value at least as new as the caller's range check. The table is mmap'd
+ * page-aligned, so the word loads are aligned. */
+static uint64_t trap_table_pages(const uint8_t *table, uintptr_t first, uintptr_t last) {
+    uint64_t pages=0;
+    uintptr_t p=first;
+    for (; p<=last && (p&7); ++p)
+        pages+=__atomic_load_n(&table[p],__ATOMIC_RELAXED)!=0;
+    for (; p+7<=last; p+=8) {
+        const uint64_t word=__atomic_load_n((const uint64_t *)(const void *)(table+p),
+                                            __ATOMIC_RELAXED);
+        if (word)
+            for (unsigned i=0;i<8;++i) pages+=((word>>(i*8))&0xffu)!=0;
+    }
+    for (; p<=last; ++p)
+        pages+=__atomic_load_n(&table[p],__ATOMIC_RELAXED)!=0;
+    return pages;
+}
+/* The work both entries share: no syscall, no lock and no atomic read-modify-write in the
+ * no-trap path (every guest memcpy, memset and memmove goes through here), one GPU-side call for
+ * the whole range otherwise. The
+ * runtime does not clear trap_reasons here: a page can hold Mirror and Image traps at once, and
+ * each owner (the layer's armed blocks, the images' watchers) keeps state beside it; the owners
+ * lift their reasons, runtime_memory_trap coalesces the pages into one mprotect per run. */
+static void prewrite_range(uintptr_t address, uint64_t size) {
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
     if (!table || !size || address>=TRAP_LIMIT || !hook_cpu_write) return;
-    uint64_t last=(address+size-1)>>12;
-    if (last>=(TRAP_LIMIT>>12)) last=(TRAP_LIMIT>>12)-1;
-    for (uint64_t p=address>>12; p<=last; ++p)
-        if (__atomic_load_n(&table[p],__ATOMIC_RELAXED)) { hook_cpu_write(address,size); return; }
+    const uint64_t end=size>TRAP_LIMIT-address ? TRAP_LIMIT : address+size;
+    const uintptr_t first=address>>12, last=(end-1)>>12;
+    const uint64_t pages=trap_table_pages(table,first,last);
+    if (!pages) return;
+    atomic_fetch_add_explicit(&g_pre_write_trapped_ranges,1,memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_pre_write_coalesced_pages,pages,memory_order_relaxed);
+    hook_cpu_write(address,end-address);
+}
+/* The game's libc copies (runtime.c) call this before landing. BB_LIBC_PREWRITE_TRAP=0 turns
+ * it off (the copy faults through the kernel: the comparison of the old path). */
+void bb_gpu_pre_write_range(void *dst, size_t size) {
+    /* Read once: the game's copies are hot (a getenv per copy would cost more than the check).
+     * Two threads racing on the first copy store the same value. */
+    static _Atomic int disabled=-1;
+    int off=atomic_load_explicit(&disabled,memory_order_relaxed);
+    if (off<0) {
+        off=bb_env_off("BB_LIBC_PREWRITE_TRAP");
+        atomic_store_explicit(&disabled,off,memory_order_relaxed);
+    }
+    if (!off) prewrite_range((uintptr_t)dst,size);
+}
+/* File reads (runtime_file.c): same fast scan, no toggle (their streamed pages already made
+ * 12-15 thousand faults a second before the pre-write path). */
+void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
+    prewrite_range(address,size);
+}
+/* bbport: what the pre-write path did, for the runtime report and the tests. `coalesced_pages`
+ * counts the pages of the handed ranges that held a reason (not every page of the copy);
+ * `mprotects` is every protection change attempted on the trap table (arming and lifting). */
+void runtime_memory_prewrite_stats(uint64_t *trapped_ranges, uint64_t *coalesced_pages,
+                                   uint64_t *mprotects, uint64_t *sigsegv_traps) {
+    if (trapped_ranges) *trapped_ranges=atomic_load_explicit(&g_pre_write_trapped_ranges,memory_order_relaxed);
+    if (coalesced_pages) *coalesced_pages=atomic_load_explicit(&g_pre_write_coalesced_pages,memory_order_relaxed);
+    if (mprotects) *mprotects=atomic_load_explicit(&trap_stat_mprotects,memory_order_relaxed);
+    if (sigsegv_traps) *sigsegv_traps=atomic_load_explicit(&g_sigsegv_traps,memory_order_relaxed);
+}
+/* probe.c: a SIGSEGV the GPU side handled (the trap the pre-write path works to avoid). */
+void runtime_memory_note_sigsegv(void) {
+    atomic_fetch_add_explicit(&g_sigsegv_traps,1,memory_order_relaxed);
 }
 unsigned runtime_memory_trap_reasons(uintptr_t address) {
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
@@ -439,4 +507,10 @@ void runtime_memory_report(void) {
            allocations, maps, live_bytes, POOL_SIZE);
     printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu, queries=%zu, regions=%zu\n",
            flexible_maps, flexible_bytes, protects, queries, vma_count);
+    printf("Runtime: pre-write %" PRIu64 " ranges / %" PRIu64 " pages, %" PRIu64
+           " trap mprotects, %" PRIu64 " GPU SIGSEGV traps\n",
+           atomic_load_explicit(&g_pre_write_trapped_ranges,memory_order_relaxed),
+           atomic_load_explicit(&g_pre_write_coalesced_pages,memory_order_relaxed),
+           atomic_load_explicit(&trap_stat_mprotects,memory_order_relaxed),
+           atomic_load_explicit(&g_sigsegv_traps,memory_order_relaxed));
 }
