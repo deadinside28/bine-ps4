@@ -52,7 +52,7 @@ struct PacketStage {
     u32 ud_size;
     u32 flat_size;
     u32 num_ring;
-    u32 pad;
+    u32 root_size; ///< BB_V2_STAGEA_TABLES: bytes of the SRT root blob after the user-data words
 };
 constexpr u32 AlignPacket(u32 size) {
     return (size + 7) & ~7u;
@@ -536,7 +536,10 @@ bool Rasterizer::StreamWroteSince(VAddr address, u64 size, u64 seq) const {
 }
 
 void Rasterizer::NoteStreamWrite(VAddr address, u64 size) {
-    if (!RingMemoOn() || size == 0) {
+    // Unconditional: CopyRingMemoized is also called by paths that are not behind BB_RING_MEMO
+    // (the v2 SRT root snapshots, BB_V2_STAGEA_TABLES), and a constant-engine dump between two
+    // draws must invalidate their copies whether or not the memo is enabled.
+    if (size == 0) {
         return;
     }
     ++stream_write_seq;
@@ -874,8 +877,9 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out,
-                           const Gcn::ComputeProgram* cs, bool v2_stage, bool v2_flat,
-                           bool v2_needs_buffers, const Pipeline::V2StageSummary* v2_summary) {
+                           std::vector<u8>& v2_roots, const Gcn::ComputeProgram* cs, bool v2_stage,
+                           bool v2_flat, bool v2_needs_buffers,
+                           const Pipeline::V2StageSummary* v2_summary) {
     BB_SECTION(ARing);
     static const bool v2_stagea_skip = !bb_env_off("BB_V2_STAGEA_SKIP");
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
@@ -884,17 +888,47 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         !ShaderV2::Verify() && !ShaderV2::Verify2()) {
         if (v2_summary != nullptr && v2_summary->pending_read_mask != 0) {
             const auto flat = stage.FlatUserData();
+            // BB_V2_STAGEA_TABLES: the game's constant engine dumps its SRT tables into a ~25-page
+            // ring ~14000 times a second. A note here makes the next DumpConstRam wait for stage B
+            // to consume this packet (31% of stage A in Central Yharnam); the copy below is made
+            // before that dump can run, so stage B reads the draw's own words from either the
+            // constant ring (the GPU-side table descriptor) or the packet's ordinary-memory blob
+            // (every CPU-side descriptor resolution).
+            static const bool stagea_tables = BbToggle::V2StageATables();
             u32 mask = v2_summary->pending_read_mask;
             while (mask != 0) {
                 const u32 root = u32(std::countr_zero(mask));
                 mask &= mask - 1u;
-                if (root + 1u < flat.size()) {
-                    const VAddr addr =
-                        (VAddr(flat[root]) | (VAddr(flat[root + 1u]) << 32)) & 0xFFFFFFFFFFFFull;
-                    const u32 read_bytes = v2_summary->pending_read_bytes[root];
-                    if (addr != 0 && read_bytes != 0) {
-                        NotePendingRead(addr, read_bytes);
+                if (root + 1u >= flat.size()) {
+                    continue;
+                }
+                const VAddr addr =
+                    (VAddr(flat[root]) | (VAddr(flat[root + 1u]) << 32)) & 0xFFFFFFFFFFFFull;
+                const u32 note_bytes = v2_summary->pending_read_bytes[root];
+                const u32 read_bytes = std::min<u32>(note_bytes, 4096u);
+                if (addr == 0 || read_bytes == 0) {
+                    continue;
+                }
+                bool copied = false;
+                if (stagea_tables) {
+                    copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes, alignment,
+                                              out);
+                    if (copied) {
+                        RingBinding& binding = out.back();
+                        const size_t blob_offset = v2_roots.size();
+                        binding.address = blob_offset;
+                        v2_roots.resize(blob_offset + read_bytes);
+                        memory->CopySparseMemory(addr, v2_roots.data() + blob_offset,
+                                                 read_bytes);
                     }
+                }
+                if (!copied) {
+                    // The ring was full, or the toggle is off: the old pending-read note (a dump
+                    // over these bytes waits for this packet).
+                    NotePendingRead(addr, note_bytes);
+                } else if (note_bytes > read_bytes) {
+                    // The snapshot covers 4 KiB; bytes past it are still read live on stage B.
+                    NotePendingRead(addr + read_bytes, note_bytes - read_bytes);
                 }
             }
         }
@@ -1368,6 +1402,13 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>,
                             Shader::MaxStageTypes>
         rings;
+    // BB_V2_STAGEA_TABLES: the v2 SRT root bytes as they were when this packet was decoded, in
+    // ordinary memory. Stage B resolves descriptors from here; the constant-ring copy (the same
+    // bytes) is what the GPU-side table descriptor binds.
+    thread_local std::vector<u8> v2_root_blob;
+    v2_root_blob.clear();
+    std::array<u32, Shader::MaxStageTypes> v2_root_begin{};
+    std::array<u32, Shader::MaxStageTypes> v2_root_size{};
     u32 num_stages = 0;
     bool resolve = false; // constants left to a resolve worker
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
@@ -1471,8 +1512,11 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     (pipeline->V2StorageBufferStages() & (1u << u32(stage->sw_stage))) != 0;
                 const auto* v2_summary =
                     v2_stage ? &pipeline->GetV2StageSummary(u32(stage->sw_stage)) : nullptr;
-                CollectRingBindings(*stage, used_prepared, ring, cs, v2_stage, v2_flat,
-                                    v2_needs_buffers, v2_summary);
+                v2_root_begin[num_stages] = u32(v2_root_blob.size());
+                CollectRingBindings(*stage, used_prepared, ring, v2_root_blob, cs, v2_stage,
+                                    v2_flat, v2_needs_buffers, v2_summary);
+                v2_root_size[num_stages] =
+                    u32(v2_root_blob.size() - v2_root_begin[num_stages]);
                 for (const auto& binding : ring) {
                     resolve |= binding.offset == RingPending;
                 }
@@ -1483,7 +1527,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             size += sizeof(PacketStage) +
                     AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
                                 sizeof(u32)) +
-                    u32(ring.size() * sizeof(RingBinding));
+                    u32(ring.size() * sizeof(RingBinding)) +
+                    AlignPacket(v2_root_size[num_stages - 1]);
         }
     }
     if (cs) {
@@ -1597,12 +1642,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         }
         const auto& ring = rings[stage_index++];
         auto& header = *reinterpret_cast<PacketStage*>(out);
+        const u32 root_begin = v2_root_begin[stage_index - 1];
+        const u32 root_size = v2_root_size[stage_index - 1];
         header = {stage,
                   stage->pgm_base,
                   static_cast<u32>(stage->user_data.size()),
                   static_cast<u32>(stage->flattened_ud_buf.size()),
                   static_cast<u32>(ring.size()),
-                  0};
+                  root_size};
         out += sizeof(PacketStage);
         std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
@@ -1611,6 +1658,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     stage->flattened_ud_buf.size() * sizeof(u32));
         out += AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
                            sizeof(u32));
+        if (root_size != 0) {
+            std::memcpy(out, v2_root_blob.data() + root_begin, root_size);
+            out += AlignPacket(root_size);
+        }
     }
     if (cs) {
         std::memcpy(out, cs, sizeof(Gcn::ComputeProgram));
@@ -1744,12 +1795,15 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         const auto& stage = *reinterpret_cast<const PacketStage*>(in);
         in += sizeof(PacketStage);
         self.ring_stages[i] = {stage.info, reinterpret_cast<const RingBinding*>(in),
-                               stage.num_ring};
+                               stage.num_ring, nullptr, 0};
         in += stage.num_ring * sizeof(RingBinding);
         const auto* words = reinterpret_cast<const u32*>(in);
         Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.ud_size,
                                          stage.flat_size, stage.pgm_base};
         in += AlignPacket((stage.ud_size + stage.flat_size) * sizeof(u32));
+        self.ring_stages[i].roots = in;
+        self.ring_stages[i].root_size = stage.root_size;
+        in += AlignPacket(stage.root_size);
     }
     Shader::Info::num_ud_snapshots = packet.num_stages;
     ++Shader::Info::ud_snapshot_epoch;
@@ -1875,10 +1929,35 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
         in += sizeof(PacketStage);
         auto* bindings = reinterpret_cast<RingBinding*>(in);
         in += stage.num_ring * sizeof(RingBinding);
+        const u8* const words = in;
         in += AlignPacket((stage.ud_size + stage.flat_size) * sizeof(u32));
+        in += AlignPacket(stage.root_size);
         for (u32 j = 0; j < stage.num_ring; ++j) {
             auto& binding = bindings[j];
             if (binding.offset != RingPending) {
+                continue;
+            }
+            if (binding.index == FlatRingIndex) {
+                // BB_V2_FLAT_RESOLVER: the flat user-data record is already in this packet's
+                // ordinary memory; copy it into the worker's ring so stage B only binds it.
+                const u32 bytes = stage.flat_size * u32(sizeof(u32));
+                const u32 size = std::max(stage.flat_size, Shader::NUM_USER_DATA_REGS) *
+                                 u32(sizeof(u32));
+                std::optional<u64> offset = ring.Allocate(size, alignment);
+                if (offset) {
+                    u8* dst = ring.Data(*offset);
+                    if (bytes != 0) {
+                        std::memcpy(dst, words + stage.ud_size * sizeof(u32), bytes);
+                    }
+                    std::memset(dst + bytes, 0, size - bytes);
+                    ring.Flush(*offset, size);
+                    binding.offset = *offset;
+                    binding.ring = 1 + worker;
+                    binding.address = 0;
+                    used_ring = true;
+                } else {
+                    binding.offset = RingNotCopied;
+                }
                 continue;
             }
             const VAddr address = binding.address;

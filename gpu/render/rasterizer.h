@@ -43,6 +43,7 @@ class CommandProcessor;
 #include "upscale/vk_vbao.h"
 #include "render/pipeline_cache.h"
 #include "render/scheduler.h"
+#include "render/v2_bind_tables.h"
 #include "render/shader_v2_real_verify.h"
 #include "textures/texture_cache.h"
 
@@ -556,8 +557,9 @@ private:
     struct RingBinding;
     void CollectRingBindings(const Shader::Info& bine_stage, const PreparedDraw* bine_prepared,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
-                             const Gcn::ComputeProgram* bine_cs = nullptr, bool bine_v2Stage = false,
-                             bool bine_v2Flat = false, bool bine_v2NeedsBuffers = true,
+                             std::vector<u8>& bine_v2Roots, const Gcn::ComputeProgram* bine_cs = nullptr,
+                             bool bine_v2Stage = false, bool bine_v2Flat = false,
+                             bool bine_v2NeedsBuffers = true,
                              const Pipeline::V2StageSummary* bine_v2Summary = nullptr);
     /// Stage A: the flat user-data record of a v2 stage whose module reads it, into the ring (an
     /// earlier packet's copy when the words are unchanged). render/v2_flat_ring.cpp.
@@ -810,9 +812,13 @@ private:
         bool camera_relative = false;
     } v2_motion;
     std::vector<u64> v2_instance_hashes;
+    /// `table_bytes`/`table_bytes_size`: the stage-A snapshot of a constant table (a Constants
+    /// descriptor's root), read instead of the live guest memory that the constant engine has
+    /// replaced by now (BB_V2_STAGEA_TABLES).
     void NoteV2Motion(const Pipeline& bine_pipeline, const Shader::Info& bine_stage,
                       const ShaderV2::DescriptorBinding& bine_resource, VAddr bine_address, u64 bine_size,
-                      u32 bine_stride, bool bine_table);
+                      u32 bine_stride, bool bine_table, const u8* bine_tableBytes = nullptr,
+                      u32 bine_tableBytesSize = 0);
     /// The hashes of the draw's instance world matrices into v2_instance_hashes; false when the
     /// instance buffer is not readable there.
     bool HashV2Instances(const GcnV2::Plan::MotionPlan& bine_plan, u32 bine_instances, u32 bine_firstInstance);
@@ -1163,6 +1169,12 @@ private:
     /// The flat user-data record of a v2 stage: stage A copies it into the ring, stage B binds
     /// it without a stream copy. Not a buffer resource of the stage.
     static constexpr u32 FlatRingIndex = ~0u;
+    /// BB_V2_STAGEA_TABLES: a v2 SRT root table (BB_SHADER_V2's table_mask descriptors) copied
+    /// into the constant ring on stage A, indexed by `V2RootRingBase + root`. The range 0xC0..0xCF
+    /// is disjoint from buffer indices (< NUM_BUFFERS), FlatRingIndex (~0u) and the resolve
+    /// markers. Its `address` field holds the byte offset into the packet's root blob (ordinary
+    /// memory), where stage B reads the CPU-side table words without touching the ring.
+    static constexpr u32 V2RootRingBase = 0xC0;
     /// Stage 2 (resolve workers): checks and copies the constants stage A left pending in a packet.
     static void ResolvePacket(void* bine_context, u8* bine_packet, u32 bine_size, u64 bine_number, u32 bine_worker);
     std::vector<std::unique_ptr<ConstantRing>> worker_rings; ///< one per resolve worker
@@ -1413,11 +1425,14 @@ private:
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
     bool PendingWriteOverlaps(VAddr bine_address, u64 bine_size);
-    /// Stage B: the ring bindings of the stages of the packet being recorded.
+    /// Stage B: the ring bindings of the stages of the packet being recorded, and the packet's
+    /// ordinary-memory copy of the v2 SRT root tables (BB_V2_STAGEA_TABLES) for CPU-side reads.
     struct RingStage {
         const Shader::Info* info;
         const RingBinding* bindings;
         u32 count;
+        const u8* roots;
+        u32 root_size;
     };
     std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
     u32 num_ring_stages = 0;
@@ -1466,6 +1481,11 @@ private:
             }
             for (u32 bine_j = 0; bine_j < ring_stages[bine_i].count; ++bine_j) {
                 const auto& bine_binding = ring_stages[bine_i].bindings[bine_j];
+                // A root snapshot's address is its blob offset, not a guest address.
+                if (bine_binding.index >= V2RootRingBase &&
+                    bine_binding.index < V2RootRingBase + Shader::NUM_USER_DATA_REGS) {
+                    continue;
+                }
                 if (bine_binding.address == bine_address && bine_binding.size >= bine_minSize) {
                     if (bine_binding.direct != nullptr) {
                         return &bine_binding;
@@ -1477,11 +1497,59 @@ private:
         }
         return nullptr;
     }
+    /// Stage B: the stage-A snapshot of a v2 SRT root (BB_V2_STAGEA_TABLES). `binding` is the
+    /// constant-ring copy the GPU-side table descriptor binds; `data`/`size` are the packet's
+    /// ordinary-memory copy the CPU-side descriptor resolution reads. Null binding: no snapshot
+    /// (the old note/guest read path).
+    struct V2RootView {
+        const RingBinding* binding = nullptr;
+        const u8* data = nullptr;
+        u32 size = 0;
+    };
+    [[nodiscard]] V2RootView FindV2Root(const Shader::Info& bine_stage, u32 bine_root) const {
+        if (bine_root >= Shader::NUM_USER_DATA_REGS) {
+            return {};
+        }
+        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
+            const RingStage& ring_stage = ring_stages[bine_i];
+            if (ring_stage.info != &bine_stage) {
+                continue;
+            }
+            for (u32 bine_j = 0; bine_j < ring_stage.count; ++bine_j) {
+                const RingBinding& binding = ring_stage.bindings[bine_j];
+                if (binding.index != V2RootRingBase + bine_root) {
+                    continue;
+                }
+                V2RootView view{&binding, nullptr, binding.size};
+                if (ring_stage.roots != nullptr && binding.address + binding.size <= ring_stage.root_size) {
+                    view.data = ring_stage.roots + binding.address;
+                }
+                return view;
+            }
+            return {};
+        }
+        return {};
+    }
+    /// Stage B: the root snapshots of the stage being bound, as V2BindTables::Resolve wants them.
+    /// Returns the count written to `bine_out` (at most NUM_USER_DATA_REGS).
+    u32 CollectV2StagedTables(const Shader::Info& bine_stage,
+                              std::span<V2BindTables::StagedTable> bine_out) const {
+        u32 count = 0;
+        for (u32 root = 0; root < Shader::NUM_USER_DATA_REGS && count < bine_out.size(); ++root) {
+            const V2RootView view = FindV2Root(bine_stage, root);
+            if (view.data != nullptr && view.size != 0) {
+                bine_out[count++] = {root, view.data, view.size};
+            }
+        }
+        return count;
+    }
     /// The v2 binder's storage buffer arm (render/v2_bind_buffer.cpp): a read-only V# of the plan,
     /// bound from the constant-ring copy or the BufferCache like the old path.
     void BindV2Buffer(const Pipeline& bine_pipeline, const Shader::Info& bine_stage, std::span<const u32> bine_flat,
                       const ShaderV2::DescriptorBinding& bine_resource, u32& bine_setWriteIndex,
-                      const PreparedStage* bine_prepared, DrawBindingContext& bine_ctx);
+                      const PreparedStage* bine_prepared,
+                      std::span<const V2BindTables::StagedTable> bine_staged,
+                      DrawBindingContext& bine_ctx);
     /// The compute slice's V# and GDS arms (render/v2_bind_compute.cpp): a dispatch's V# may be
     /// written, so it follows the old compute path's write tracking rather than the draw binder.
     void BindV2ComputeBuffer(const Shader::Info& bine_stage, std::span<const u32> bine_flat,

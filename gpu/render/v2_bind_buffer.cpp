@@ -105,6 +105,7 @@ bool V2OffsetsExclusive(const Pipeline& pipeline, const Shader::Info& stage) {
 void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stage, std::span<const u32> flat,
                               const ShaderV2::DescriptorBinding& resource,
                               u32& set_write_index, const PreparedStage* prepared,
+                              std::span<const V2BindTables::StagedTable> staged,
                               DrawBindingContext& ctx) {
     auto& set_writes = ctx.set_writes;
     auto& buffer_infos = ctx.buffer_infos;
@@ -115,7 +116,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         // The v2-tables slice: a V#/T#/S# stored in a guest constant table is read through the
         // user-data pointer, exactly as the old SRT walker read it. A descriptor whose words
         // cannot be read binds null below.
-        readable = V2BindTables::Resolve(resource, flat, dwords);
+        readable = V2BindTables::Resolve(resource, flat, dwords, staged);
     } else {
         // The hook6 slice: a V# held in the flattened user data or built from immediate bits.
         for (u32 i = 0; i < resource.dwords && i < dwords.size(); ++i) {

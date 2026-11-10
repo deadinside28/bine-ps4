@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (268)
+## Tuning (270)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -327,7 +327,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RENDER_RESOURCE_CACHE_MB` | =N (160: the game's own): the game's render resource cache size |
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
 | `BB_REPAIRED_WAIT_MS` | =N (default 500): waits of repaired command buffers give up after this |
-| `BB_RESOLVE_WORKERS` | =N (0-4): threads that check and copy draw resources (stage 2) |
+| `BB_RESOLVE_WORKERS` | =N (0-4, default 2 when 8 or more threads): threads that check and copy draw resources (stage 2) |
 | `BB_RING_CONTENT_DEDUP` | =1 (default 0): hash small stage-A constant-ring misses with XXH3_128bits to reuse identical earlier ring slices |
 | `BB_RING_DEDUP` | =1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
 | `BB_RING_MEMO` | =1: a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
@@ -361,12 +361,14 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_TILE_BIND_VRAM` | =0: tiled data read in place over the bus instead of from a VRAM copy |
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
+| `BB_V2_FLAT_RESOLVER` | =0 (default 1, with BB_RESOLVE_WORKERS): disable building a v2 stage's flat user-data record on a resolve worker; stage A copies it into the constant ring instead |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
 | `BB_V2_REFUSE_FS_MOTION` | =0 (default 1): allow v2 fragment motion vector emission instead of keeping the v1 fragment module on object-motion draws |
 | `BB_V2_REFUSE_TABLE_IMAGE_MODS` | =0 (default 1): allow v2 programs with modified image opcodes resolved through SRT tables |
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |
 | `BB_V2_STAGEA_SKIP` | =0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers |
+| `BB_V2_STAGEA_TABLES` | =0 (default 1): disable snapshotting the v2 SRT root tables into the constant ring on stage A; the old path notes them as pending reads instead (the constant engine then waits for stage B) |
 | `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
 | `BB_V2_UNIVERSAL_CAMERA` | =1 (default) / 0 / verify: the scene camera comes from the v2 vertex program's motion plan (the matrix its POS0 is built from) in a game without Bloodborne's 864-byte constants; =verify reads both in Bloodborne's G-buffer draws and prints the reprojection error of a frustum between them (Camera verify:), =0 keeps only the constants |
 | `BB_V2_UPSCALE_HINTS` | =0 (default on, with BB_SHADER_V2=on): the temporal upscaler tells sky, full-screen passes and translucent draws by the v2 programs' roles, not by draw size alone |

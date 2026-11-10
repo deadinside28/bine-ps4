@@ -45,6 +45,25 @@ void NoteUnreadable(VAddr address, u32 bytes) {
     }
 }
 
+const StagedTable* FindStaged(std::span<const StagedTable> staged, u32 root) {
+    for (const auto& table : staged) {
+        if (table.root == root) {
+            return &table;
+        }
+    }
+    return nullptr;
+}
+
+/// The staged bytes of table word `offset` of `root`, or null when the snapshot does not cover it
+/// (a capped or missing root: the live guest read below is the old behaviour then).
+const u8* StagedWord(std::span<const StagedTable> staged, u32 root, u32 offset) {
+    const StagedTable* table = FindStaged(staged, root);
+    if (table == nullptr || u64(offset) + sizeof(u32) > table->size) {
+        return nullptr;
+    }
+    return table->data + offset;
+}
+
 } // namespace
 
 void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
@@ -68,13 +87,20 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
 }
 
 bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
-             std::array<u32, 8>& dwords) {
+             std::array<u32, 8>& dwords, std::span<const StagedTable> staged) {
     // The common plan descriptor is a whole sharp stored contiguously in one table (a T#/S# at
     // offsets 0,4,..,28): one mapped-range check and one copy, instead of a word loop per draw.
     const u32 count = std::min<u32>(binding.dwords, 8);
     const u32 full_mask = (1u << count) - 1;
     if (count != 0 && (binding.table_mask & full_mask) == full_mask) {
         const u32 base = binding.table_offset[0];
+        // Stage A snapshotted this root before the constant engine could replace it: no guest
+        // read and no mapped-range check (the live words may already be the next draw's).
+        if (const StagedTable* snapshot = FindStaged(staged, binding.source[0]);
+            snapshot != nullptr && u64(base) + u64(count) * sizeof(u32) <= snapshot->size) {
+            std::memcpy(dwords.data(), snapshot->data + base, count * sizeof(u32));
+            return true;
+        }
         bool contiguous = true;
         if (count == 4) {
             contiguous = binding.table_offset[1] == base + 4 &&
@@ -127,6 +153,9 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
         if ((binding.table_mask & (1u << i)) == 0) {
             continue;
         }
+        if (StagedWord(staged, binding.source[i], binding.table_offset[i]) != nullptr) {
+            continue; // read from the snapshot below, no guest access
+        }
         if (!have_table) {
             const u32 root = binding.source[i];
             if (root + 1 >= flat.size()) {
@@ -153,6 +182,10 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     }
     for (u32 i = 0; i < binding.dwords && i < 8; ++i) {
         if ((binding.table_mask & (1u << i)) != 0) {
+            if (const u8* word = StagedWord(staged, binding.source[i], binding.table_offset[i])) {
+                std::memcpy(&dwords[i], word, sizeof(u32));
+                continue;
+            }
             if (!range_ok) {
                 readable = false;
                 continue;

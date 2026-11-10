@@ -53,6 +53,16 @@ void Rasterizer::CollectV2FlatRecord(
     const size_t words = std::max<size_t>(flat.size(), Shader::NUM_USER_DATA_REGS);
     const u32 size = u32(words * sizeof(u32));
     const size_t bytes = flat.size() * sizeof(u32);
+    // BB_V2_FLAT_RESOLVER: a resolve worker copies the record from the packet's own words while
+    // stage A goes on decoding; stage B waits for it like any other pending binding. No hash or
+    // ring copy here (the words are already in ordinary memory next to the binding).
+    if (draw_pipe && draw_pipe->ResolverCount() != 0 && BbToggle::V2FlatResolver()) {
+        out.push_back({FlatRingIndex, size, RingPending, 0, 0, 0});
+        if (V2FlatStats::Enabled()) {
+            V2FlatStats::stage_pending.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
     const XXH128_hash_t hash = XXH3_128bits(flat.data(), bytes);
     FlatRingMemo& memo = MemoSlot(hash);
     std::optional<u64> offset;

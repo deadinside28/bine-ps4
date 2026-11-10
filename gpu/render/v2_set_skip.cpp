@@ -826,6 +826,11 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
         return false;
     }
     const auto flat = stage.FlatUserData();
+    // BB_V2_STAGEA_TABLES: the root tables as stage A saw them; the live guest ring already
+    // holds the constant engine's later dumps, so the reuse check must read the snapshot.
+    std::array<V2BindTables::StagedTable, Shader::NUM_USER_DATA_REGS> staged_storage{};
+    const u32 staged_count = CollectV2StagedTables(stage, staged_storage);
+    const std::span<const V2BindTables::StagedTable> staged{staged_storage.data(), staged_count};
     bool lookups_prepared = false;
     const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
     for (u32 j = 0; j < descriptors.size(); ++j) {
@@ -841,7 +846,7 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
         // A table descriptor is read again through its guest pointer: the words are the same
         // check the binder's Resolve makes, and a table rewritten in place is caught by it.
         const bool readable = resource.table_mask != 0
-                                  ? V2BindTables::Resolve(resource, flat, words)
+                                  ? V2BindTables::Resolve(resource, flat, words, staged)
                                   : V2SetSkip::FlatWords(resource, flat, words);
         if (!readable || slot.readable == 0 ||
             std::memcmp(words.data(), slot.words.data(), resource.dwords * sizeof(u32)) != 0) {
@@ -976,23 +981,31 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
     for (const V2SetSkip::TableBindingMemo& table : memo.tables) {
         // The binder snapshots the range on every draw: a ring slot an earlier draw bound may be
         // recycled by now, so the replay takes the snapshot again from this draw's flat record
-        // (the V# words themselves were validated by V2StageReusable).
-        const auto flat_ud = stage.FlatUserData();
-        VAddr address = 0;
-        if (table.root + 1 < flat_ud.size()) {
-            address = (VAddr(flat_ud[table.root]) | (VAddr(flat_ud[table.root + 1]) << 32)) &
-                      0xFFFFFFFFFFFFull;
+        // (the V# words themselves were validated by V2StageReusable). With BB_V2_STAGEA_TABLES
+        // stage A already snapped this draw's root; bind that ring copy instead.
+        const V2RootView root_view = FindV2Root(stage, table.root);
+        if (root_view.binding != nullptr && root_view.binding->size >= table.bytes) {
+            ctx.constant_table_infos.emplace_back(RingHandle(root_view.binding->ring),
+                                                  root_view.binding->offset,
+                                                  root_view.binding->size);
+        } else {
+            const auto flat_ud = stage.FlatUserData();
+            VAddr address = 0;
+            if (table.root + 1 < flat_ud.size()) {
+                address = (VAddr(flat_ud[table.root]) | (VAddr(flat_ud[table.root + 1]) << 32)) &
+                          0xFFFFFFFFFFFFull;
+            }
+            auto& table_stream = buffer_cache.GetStreamBuffer();
+            const auto [mapped, table_stream_offset] =
+                table_stream.Map(table.bytes, instance.StorageMinAlignment());
+            ASSERT_MSG(mapped != nullptr, "v2 set skip: no room in the stream buffer");
+            V2BindTables::Snapshot(address, table.bytes,
+                                   std::span<u32>{reinterpret_cast<u32*>(mapped),
+                                                  table.bytes / sizeof(u32)});
+            table_stream.Commit();
+            ctx.constant_table_infos.emplace_back(table_stream.Handle(), table_stream_offset,
+                                                  table.bytes);
         }
-        auto& table_stream = buffer_cache.GetStreamBuffer();
-        const auto [mapped, table_stream_offset] =
-            table_stream.Map(table.bytes, instance.StorageMinAlignment());
-        ASSERT_MSG(mapped != nullptr, "v2 set skip: no room in the stream buffer");
-        V2BindTables::Snapshot(address, table.bytes,
-                               std::span<u32>{reinterpret_cast<u32*>(mapped),
-                                              table.bytes / sizeof(u32)});
-        table_stream.Commit();
-        ctx.constant_table_infos.emplace_back(table_stream.Handle(), table_stream_offset,
-                                              table.bytes);
         ctx.set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = Shader::AbiV2::ConstantTableBinding(
                 stage_index == u32(Shader::SwStage::Vertex), table.root),
