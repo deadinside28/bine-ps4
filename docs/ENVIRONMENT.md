@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (268)
+## Tuning (269)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -363,6 +363,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
+| `BB_V2_PUSH_DEDUP` | =0 (default 1): push every v2 set-0 descriptor and push-constant word on every draw; unset, only the descriptors and words the command buffer does not already hold for the draw's pipeline layout are recorded |
 | `BB_V2_REFUSE_FS_MOTION` | =0 (default 1): allow v2 fragment motion vector emission instead of keeping the v1 fragment module on object-motion draws |
 | `BB_V2_REFUSE_TABLE_IMAGE_MODS` | =0 (default 1): allow v2 programs with modified image opcodes resolved through SRT tables |
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |

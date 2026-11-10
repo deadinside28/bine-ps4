@@ -8,6 +8,8 @@
 #include "bbport_toggles.h"
 #include "render/bindless.h"
 #include "render/scheduler.h"
+#include "render/v2_table.h"
+#include "shader/abi_v2/mod_params.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
 
@@ -40,7 +42,7 @@ void ExecuteMultiDrawHeader(vk::CommandBuffer cmdbuf, const MultiDrawHeader& hdr
 }
 
 bool ExtractSet0Slot(const vk::WriteDescriptorSet& w, MultiDrawState::Set0Slot& slot) {
-    if (w.descriptorCount != 1 || w.pTexelBufferView != nullptr) {
+    if (w.descriptorCount != 1 || w.pTexelBufferView != nullptr || w.pNext != nullptr) {
         return false;
     }
     slot.dst_binding = w.dstBinding;
@@ -86,6 +88,174 @@ bool SameSet0Slot(const MultiDrawState::Set0Slot& a, const MultiDrawState::Set0S
     return a.sampler == b.sampler && a.view == b.view && a.image_layout == b.image_layout;
 }
 
+/// The same binding of the same set layout: the key a pushed slot is looked up by.
+bool SameSet0Key(const MultiDrawState::Set0Slot& a, const MultiDrawState::Set0Slot& b) noexcept {
+    return a.dst_binding == b.dst_binding && a.dst_array_element == b.dst_array_element &&
+           a.type == b.type && a.is_buffer == b.is_buffer;
+}
+
+void ForgetV2Set0(MultiDrawState& state) noexcept {
+    state.v2_set0_count = 0;
+    for (MultiDrawState::V2Slot& slot : state.v2_set0_slots) {
+        slot.valid = false;
+    }
+}
+
+/// BB_V2_PUSH_DEDUP: records only what the command buffer does not already hold for this exact
+/// pipeline layout. Push-descriptor updates are cumulative: a skipped write names a binding whose
+/// identical content was pushed earlier in this command buffer, and a layout/pass/segment change
+/// starts the state empty. This also covers the table row, the mod block and the bindless block,
+/// which the generic path leaves on the full-push branch.
+void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_push_descriptors,
+                    Pipeline::DescriptorWrites& writes, const Shader::PushData& push,
+                    u32 table_row, const Shader::AbiV2::ModPushData* mod_push_ptr,
+                    const Shader::AbiV2::BindlessPushData* bindless_push_ptr) {
+    MultiDrawState& state = scheduler.GetMultiDrawState();
+    const u64 cb_epoch = scheduler.CommandBufferEpoch();
+    const u64 pass_epoch = scheduler.PassEpoch();
+    const vk::PipelineLayout layout = pipeline.GetLayout();
+    const VkPipelineLayout vk_layout = VkPipelineLayout(layout);
+    if (state.v2_push_cb_epoch != cb_epoch || state.v2_push_pass_epoch != pass_epoch ||
+        state.v2_push_layout != vk_layout) {
+        state.v2_push_cb_epoch = cb_epoch;
+        state.v2_push_pass_epoch = pass_epoch;
+        state.v2_push_layout = vk_layout;
+        state.v2_push_mask = 0;
+        state.v2_bound_set1 = VK_NULL_HANDLE;
+        state.v2_bound_set2 = VK_NULL_HANDLE;
+        ForgetV2Set0(state);
+    }
+
+    const bool compute = pipeline.IsCompute();
+    const vk::PipelineBindPoint bind_point =
+        compute ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
+    const vk::ShaderStageFlags stage_flags =
+        compute ? vk::ShaderStageFlags(vk::ShaderStageFlagBits::eCompute) : AllGraphicsStageBits;
+
+    struct Block {
+        u32 offset;
+        const void* data;
+        u32 bytes;
+    };
+    std::array<Block, 3> blocks{};
+    u32 block_count = 0;
+    if (pipeline.UsesTable()) {
+        // The push constant is the row index; the row itself starts with the same PushData.
+        blocks[block_count++] = {0, &table_row, u32(sizeof(table_row))};
+    } else {
+        blocks[block_count++] = {0, &push, u32(sizeof(push))};
+    }
+    if (mod_push_ptr != nullptr) {
+        blocks[block_count++] = {Shader::AbiV2::ModPushOffset, mod_push_ptr,
+                                 u32(sizeof(*mod_push_ptr))};
+    }
+    if (bindless_push_ptr != nullptr) {
+        blocks[block_count++] = {Shader::AbiV2::BindlessPushOffset, bindless_push_ptr,
+                                 u32(sizeof(*bindless_push_ptr))};
+    }
+    for (u32 b = 0; b < block_count; ++b) {
+        const Block& block = blocks[b];
+        const u32 base_word = block.offset / sizeof(u32);
+        const u32 word_count = block.bytes / sizeof(u32);
+        ASSERT(base_word + word_count <= MultiDrawState::V2PushWords);
+        // The blocks are small (128 bytes at most, 32 dwords); the copy also keeps the reads
+        // legal whatever the source object's type is.
+        std::array<u32, 32> words{};
+        std::memcpy(words.data(), block.data, block.bytes);
+        u32 first = word_count, last = 0;
+        for (u32 w = 0; w < word_count; ++w) {
+            const u32 index = base_word + w;
+            if (((state.v2_push_mask >> index) & 1u) == 0 ||
+                state.v2_push_words[index] != words[w]) {
+                first = std::min(first, w);
+                last = w;
+            }
+        }
+        if (first < word_count) {
+            // Push the dirty span, clean words between two dirty ones included: one command
+            // instead of one per word, and the driver sees a contiguous range.
+            const u32 count = last - first + 1;
+            std::array<u32, 32> dirty{};
+            std::copy_n(words.begin() + first, count, dirty.begin());
+            const u32 offset = block.offset + first * u32(sizeof(u32));
+            scheduler.Record([layout, stage_flags, offset, count, dirty](vk::CommandBuffer cmdbuf) {
+                cmdbuf.pushConstants(layout, stage_flags, offset, count * u32(sizeof(u32)),
+                                     dirty.data());
+            });
+        }
+        for (u32 w = 0; w < word_count; ++w) {
+            state.v2_push_words[base_word + w] = words[w];
+        }
+        state.v2_push_mask |= ((u64{1} << word_count) - 1) << base_word;
+    }
+
+    const vk::DescriptorSet bindless_set =
+        pipeline.HasBindless() ? Bindless::Set() : vk::DescriptorSet{};
+    const vk::DescriptorSet table_set =
+        pipeline.UsesTable() ? V2Table::Set() : vk::DescriptorSet{};
+    const bool bind_set1 = bindless_set && state.v2_bound_set1 != VkDescriptorSet(bindless_set);
+    const bool bind_set2 = table_set && state.v2_bound_set2 != VkDescriptorSet(table_set);
+    if (bind_set1 || bind_set2) {
+        scheduler.Record([bind_point, layout, bindless_set, table_set, bind_set1,
+                          bind_set2](vk::CommandBuffer cmdbuf) {
+            if (bind_set1) {
+                cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::BindlessSet,
+                                          bindless_set, {});
+            }
+            if (bind_set2) {
+                cmdbuf.bindDescriptorSets(bind_point, layout, Shader::AbiV2::TableSet, table_set,
+                                          {});
+            }
+        });
+        if (bind_set1) {
+            state.v2_bound_set1 = VkDescriptorSet(bindless_set);
+        }
+        if (bind_set2) {
+            state.v2_bound_set2 = VkDescriptorSet(table_set);
+        }
+    }
+
+    if (!uses_push_descriptors || writes.empty()) {
+        return;
+    }
+    if (writes.size() > MultiDrawState::MaxDedupWrites) {
+        ForgetV2Set0(state);
+        return;
+    }
+    std::array<MultiDrawState::Set0Slot, MultiDrawState::MaxDedupWrites> current{};
+    for (size_t i = 0; i < writes.size(); ++i) {
+        if (!ExtractSet0Slot(writes[i], current[i])) {
+            // A kind the tracker cannot describe: the binding it changed has no reliable state.
+            ForgetV2Set0(state);
+            return;
+        }
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < writes.size(); ++i) {
+        MultiDrawState::V2Slot* found = nullptr;
+        for (u32 j = 0; j < state.v2_set0_count; ++j) {
+            MultiDrawState::V2Slot& slot = state.v2_set0_slots[j];
+            if (slot.valid && SameSet0Key(slot.slot, current[i])) {
+                found = &slot;
+                break;
+            }
+        }
+        if (found != nullptr && SameSet0Slot(found->slot, current[i])) {
+            continue; // the command buffer already holds this exact descriptor
+        }
+        writes[kept++] = writes[i];
+        if (found != nullptr) {
+            found->slot = current[i];
+        } else if (state.v2_set0_count < MultiDrawState::MaxDedupWrites) {
+            MultiDrawState::V2Slot& slot = state.v2_set0_slots[state.v2_set0_count++];
+            slot.slot = current[i];
+            slot.valid = true;
+        }
+        // The slot table is full: this write is still recorded, only not memoized.
+    }
+    writes.resize(kept);
+}
+
 } // namespace
 
 bool CmdDedupEnabled() noexcept {
@@ -100,16 +270,47 @@ bool IndexRebaseEnabled() noexcept {
 
 bool MultiDrawRecordResources(Scheduler& scheduler, const Pipeline& pipeline,
                               bool uses_push_descriptors,
-                              const Pipeline::DescriptorWrites& writes,
-                              const Shader::PushData& push,
+                              Pipeline::DescriptorWrites& writes,
+                              const Shader::PushData& push, u32 table_row,
                               const Shader::AbiV2::ModPushData* mod_push_ptr,
                               const Shader::AbiV2::BindlessPushData* bindless_push_ptr,
                               bool& skip_set0_writes) {
     skip_set0_writes = false;
+    MultiDrawState& state = scheduler.GetMultiDrawState();
+    // BB_DRAW_SPLIT=verify compares the record phase's copy of the context with the prepared
+    // one; filtering the writes in the caller's vector would read as a record-phase change.
+    static const bool draw_split_verify = [] {
+        const char* mode = bb_env("BB_DRAW_SPLIT");
+        return mode != nullptr && std::strcmp(mode, "verify") == 0;
+    }();
+    if (pipeline.V2Stages() != 0 && !pipeline.IsCompute() && BbToggle::V2PushDedup() &&
+        !draw_split_verify) {
+        // The v2 ABI's pushes are known exactly (set 0 under an exact pipeline layout, the
+        // push-constant blocks at their ABI offsets). This path also handles table rows and
+        // mod blocks, which BB_CMD_DEDUP leaves on the full-push branch.
+        // A draw that took the generic path below may have overwritten the same push-constant
+        // bytes (graphics range 0..127) or disturbed set 0: its memo must not claim them next
+        // time.
+        state.push_pass_epoch = 0;
+        state.set0_pass_epoch = 0;
+        V2RecordPushes(scheduler, pipeline, uses_push_descriptors, writes, push, table_row,
+                       mod_push_ptr, bindless_push_ptr);
+        return true;
+    }
+    // The generic path (or a draw that falls back to Pipeline::BindResources' own pushes) may
+    // overwrite a push-constant block and bind/push set 0 with another layout. Drop what the v2
+    // memo believes about this command buffer; the next v2 draw pushes it again.
+    if (state.v2_push_layout != VK_NULL_HANDLE || state.v2_push_mask != 0 ||
+        state.v2_set0_count != 0) {
+        state.v2_push_layout = VK_NULL_HANDLE;
+        state.v2_push_mask = 0;
+        state.v2_bound_set1 = VK_NULL_HANDLE;
+        state.v2_bound_set2 = VK_NULL_HANDLE;
+        ForgetV2Set0(state);
+    }
     if (!CmdDedupEnabled()) {
         return false;
     }
-    auto& state = scheduler.GetMultiDrawState();
     if (pipeline.IsCompute() || pipeline.UsesTable() || mod_push_ptr != nullptr) {
         state.push_pass_epoch = 0;
         state.set0_pass_epoch = 0;
