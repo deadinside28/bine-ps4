@@ -5,6 +5,8 @@
 
 #include <mutex>
 #include <optional>
+#include "buffers/memory_model.h"
+#include "gnm_lib/bbport_gnm_consts.h"
 #include "shim/bb_env.h"
 #include <set>
 #include <string>
@@ -34,6 +36,14 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+    // BB_GNM_DIRECT_CONSTS: the libGnm observers journal constant slices only where the mode can
+    // bind them. UMA on a discrete GPU can never take the direct path, and the journal is not
+    // free on the guest thread that calls setVsharp/initAsConstantBuffer for every draw.
+    const BbGnmConsts::Mode const_mode = BbGnmConsts::GetMode();
+    BbGnmConsts::SetSliceTracking(
+        const_mode == BbGnmConsts::Mode::On || const_mode == BbGnmConsts::Mode::Shadow ||
+        (const_mode == BbGnmConsts::Mode::Uma &&
+         VideoCore::SmallReadsInPlace(instance.IsIntegrated())));
     // BB_V2_BINDLESS: the set-1 arrays exist before the first v2 module is compiled (the
     // selection asks Bindless::Available()).
     if (Bindless::Requested()) {

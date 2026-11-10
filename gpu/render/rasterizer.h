@@ -38,6 +38,7 @@ class CommandProcessor;
 #include "upscale/vk_object_motion.h"
 #include "render/vk_draw_pipe.h"
 #include "render/vk_draw_prep.h"
+#include "render/v2_root_cache.h"
 #include "upscale/vk_temporal_upscaler.h"
 #include "upscale/inf_taa_fsr.h"
 #include "upscale/vk_vbao.h"
@@ -588,8 +589,9 @@ private:
     /// answered (a new copy is left to the caller's direct binding or to a real call).
     bool CopyRingMemoized(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
-                          bool bine_probeOnly = false, bool bine_skipLookup = false);
-    static bool RingMemoOn();
+                          bool bine_probeOnly = false, bool bine_skipLookup = false,
+                          V2RootCache* bine_rootCache = nullptr, u64* bine_snapshotAt = nullptr);
+    bool RingMemoOn() const;
     void TraceRingBinding(const Shader::Info& bine_stage, u32 bine_index, VAddr bine_address, u64 bine_size,
                           bool bine_copied, bool bine_copyable, bool bine_constantsInPlace,
                           bool bine_hleCandidate);
@@ -1430,6 +1432,9 @@ private:
     u64 ring_memo_hits = 0, ring_memo_misses = 0, ring_memo_stale = 0, ring_memo_ring_old = 0,
         ring_memo_full = 0, ring_memo_saved = 0;
     u32 ring_memo_printed = 0;
+    /// BB_V2_STAGEA_TABLES: the ordinary-memory copy of each root snapshot, so a ring-memo hit
+    /// does not walk the guest page tables again.
+    V2RootCache v2_root_cache;
     /// Copies into guest memory by the command processor since the GPU last ran everything
     /// (a ring; `copies_begin`..`copies_end` bounds them all, empty when begin >= end).
     struct CopyIntoMemory {

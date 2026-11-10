@@ -315,7 +315,9 @@ void ObserveBufferInitCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi,
     const u64 address = rsi & kAddressMask;
     if (!Enabled()) {
         BbHotConsts::NoteEngineConstant(address, u32(rdx));
-        BbGnmConsts::NoteSlice(address, u32(rdx), BbGnmConsts::Origin::BufferInitConst);
+        if (BbGnmConsts::SliceTracking()) {
+            BbGnmConsts::NoteSlice(address, u32(rdx), BbGnmConsts::Origin::BufferInitConst);
+        }
         return;
     }
     const bool sampled = SampleCycles();
@@ -339,7 +341,9 @@ void ObserveBufferInitCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi,
     // The engine's constant ring passes through here every draw: the census' class 3, and the
     // only place a lap (the address back at the ring's start) can be seen before the draw.
     BbHotConsts::NoteEngineConstant(address, u32(rdx));
-    BbGnmConsts::NoteSlice(address, u32(rdx), BbGnmConsts::Origin::BufferInitConst);
+    if (BbGnmConsts::SliceTracking()) {
+        BbGnmConsts::NoteSlice(address, u32(rdx), BbGnmConsts::Origin::BufferInitConst);
+    }
     g_buffer_calls.fetch_add(1, std::memory_order_relaxed);
     g_buffer_init_calls.fetch_add(1, std::memory_order_relaxed);
     AddCycles(sampled, start);
@@ -370,8 +374,10 @@ void ObserveBufferSetBaseCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi
     // The size comes from the object registry (the full-hook path); a fast hook that never made
     // an entry leaves it to dcb.setVsharpInUserData, which carries the exact bound size.
     if (const u32 payload = BbGnmLib::FastHooks() ? FindPayload(rdi) : PayloadFor(rdi, kBuffer)) {
-        BbGnmConsts::NoteSlice(address, u32(g_payloads[payload].size),
-                               BbGnmConsts::Origin::BufferSetBase);
+        if (BbGnmConsts::SliceTracking()) {
+            BbGnmConsts::NoteSlice(address, u32(g_payloads[payload].size),
+                                   BbGnmConsts::Origin::BufferSetBase);
+        }
     }
     g_buffer_calls.fetch_add(1, std::memory_order_relaxed);
     g_buffer_base_calls.fetch_add(1, std::memory_order_relaxed);
