@@ -17,12 +17,14 @@ constexpr u64 FnvOffset = 1469598103934665603ull;
 
 V2MaterialBundleEntry* V2MaterialBundleCache::Find(u64 bucket, u64 pgm_hash, u64 flat_hash,
                                                    u64 chunk_hash, u64 state_sig,
-                                                   u64 wide_generation, u64 release_epoch) {
+                                                   u64 wide_generation, u64 release_epoch,
+                                                   u64 border_base) {
     auto& set = sets[bucket & (Sets - 1)];
     for (auto& entry : set) {
         if (entry.valid && entry.pgm_hash == pgm_hash && entry.flat_hash == flat_hash &&
             entry.chunk_hash == chunk_hash && entry.state_sig == state_sig &&
-            entry.wide_generation == wide_generation && entry.release_epoch == release_epoch) {
+            entry.wide_generation == wide_generation && entry.release_epoch == release_epoch &&
+            entry.border_base == border_base) {
             entry.last_use = ++serial;
             return &entry;
         }

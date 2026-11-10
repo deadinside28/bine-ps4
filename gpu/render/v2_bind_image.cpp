@@ -716,8 +716,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     };
 
     // The per-draw state both stage memos key on: the sampler bias and anisotropy, the upscaler's
-    // mode, the scene proxy decision, the border-colour table and the stage. A change here changes
-    // the view, layout or sampler the binder would choose, so a memo entry must not outlive it.
+    // mode, the scene proxy decision and the stage. A change here changes the view, layout or
+    // sampler the binder would choose, so a memo entry must not outlive it. The border-colour
+    // table is a separate field of the material key (it is a 48-bit address, not a flag).
     const bool bind_force_aniso = ForceAnisoWanted();
     const VAddr bind_border_base = Regs().ta_bc_base.Address<VAddr>();
     const u64 bind_state_sig =
@@ -763,7 +764,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             if (V2MaterialBundleEntry* entry = material_cache->Find(
                     material_bucket, stage.pgm_hash, material_flat_hash, material_chunk_hash,
                     bind_state_sig, texture_cache.WideRangeGeneration(),
-                    Bindless::ReleaseEpoch())) {
+                    Bindless::ReleaseEpoch(), bind_border_base)) {
                 bool holds = true;
                 for (u32 k = 0; k < entry->num_images && holds; ++k) {
                     const VideoCore::ImageId raw_id = entry->images[k].raw_id;
@@ -1546,6 +1547,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         entry.state_sig = bind_state_sig;
         entry.wide_generation = texture_cache.WideRangeGeneration();
         entry.release_epoch = Bindless::ReleaseEpoch();
+        entry.border_base = bind_border_base;
         entry.num_images = u16(material_image_count);
         entry.num_samplers = u16(bindless_sampler);
         entry.push = ctx.bindless_push;
