@@ -4,12 +4,15 @@
 // stencil, primitive assembly, rasterization, blending), set on the scheduler's DynamicState
 // (only what changed is recorded), and debug markers.
 
+#include <cstring>
 #include <mutex>
 #include "shim/bb_env.h"
+#include "shim/bbport_toggles.h"
 #include <unordered_map>
 
 #include "render/raster_internal.h"
 #include "render/rate_limit.h"
+#include "render/shader_v2.h"
 
 namespace Vulkan {
 
@@ -86,6 +89,46 @@ bool UsesOpValue(Gcn::StencilFunc fail, Gcn::StencilFunc zpass, Gcn::StencilFunc
 }
 
 } // namespace
+
+void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
+                                           const bool is_indexed,
+                                           const DrawBindingContext& ctx) {
+    // The verify paths replay draws with their own dynamic state (and call UpdateDynamicState
+    // directly): the cache cannot describe the command buffer any more.
+    if (!Toggles::FastDrawState() || ShaderV2::Verify() || ShaderV2::Verify2()) {
+        UpdateDynamicState(pipeline, is_indexed, ctx);
+        dyn_state_cache.valid = false;
+        return;
+    }
+    // The packet's epoch changes only when its dirty register blocks touch viewports, scissors,
+    // depth/stencil, blend or primitive state. The command buffer's own state (invalidated by a
+    // new pass, a cut, a copy shader...) and the inputs not carried by the registers must also
+    // agree: the pipeline's colour write masks, the feedback loop, the upscaler's target scale
+    // and the draw's sub-pixel jitter.
+    const bool same = DrawPipe::OnStageB() && dyn_state_cache.valid &&
+                      packet_dyn_state_epoch == dyn_state_cache.epoch &&
+                      pipeline == dyn_state_cache.pipeline &&
+                      is_indexed == dyn_state_cache.indexed &&
+                      ctx.attachment_feedback_loop == dyn_state_cache.feedback_loop &&
+                      std::memcmp(draw_jitter.data(), dyn_state_cache.jitter.data(),
+                                  sizeof(draw_jitter)) == 0 &&
+                      std::memcmp(target_scale.data(), dyn_state_cache.scale.data(),
+                                  sizeof(target_scale)) == 0 &&
+                      !scheduler.GetDynamicState().AnyDirty();
+    if (same) {
+        BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    UpdateDynamicState(pipeline, is_indexed, ctx);
+    BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
+    if (DrawPipe::OnStageB()) {
+        dyn_state_cache = {packet_dyn_state_epoch, pipeline, is_indexed,
+                           ctx.attachment_feedback_loop, draw_jitter, target_scale, true};
+    } else {
+        // This thread set the command buffer's state; stage B's cache no longer describes it.
+        dyn_state_cache.valid = false;
+    }
+}
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
                                     const DrawBindingContext& ctx) const {
