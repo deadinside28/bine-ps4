@@ -902,59 +902,54 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     static const bool v2_stagea_skip = !bb_env_off("BB_V2_STAGEA_SKIP");
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
-    const auto snapshot_v2_roots = [&] {
-        if (v2_summary == nullptr || v2_summary->pending_read_mask == 0) {
-            return;
-        }
-        const auto flat = stage.FlatUserData();
-        // BB_V2_STAGEA_TABLES: the game's constant engine dumps its SRT tables into a ~25-page
-        // ring ~14000 times a second. A note here makes the next DumpConstRam wait for stage B
-        // to consume this packet (31% of stage A in Central Yharnam); the copy below is made
-        // before that dump can run, so stage B reads the draw's own words from either the
-        // constant ring (the GPU-side table descriptor) or the packet's ordinary-memory blob
-        // (every CPU-side descriptor resolution).
-        static const bool stagea_tables = BbToggle::V2StageATables();
-        const size_t reserve_for_flat = v2_flat ? 1u : 0u;
-        u32 mask = v2_summary->pending_read_mask;
-        while (mask != 0) {
-            const u32 root = u32(std::countr_zero(mask));
-            mask &= mask - 1u;
-            if (root + 1u >= flat.size()) {
-                continue;
-            }
-            const VAddr addr =
-                (VAddr(flat[root]) | (VAddr(flat[root + 1u]) << 32)) & 0xFFFFFFFFFFFFull;
-            const u32 note_bytes = v2_summary->pending_read_bytes[root];
-            const u32 read_bytes = std::min<u32>(note_bytes, 4096u);
-            if (addr == 0 || read_bytes == 0) {
-                continue;
-            }
-            bool copied = false;
-            if (stagea_tables && out.size() + reserve_for_flat < out.capacity()) {
-                copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes, alignment,
-                                          out);
-                if (copied) {
-                    RingBinding& binding = out.back();
-                    const size_t blob_offset = v2_roots.size();
-                    binding.address = blob_offset;
-                    v2_roots.resize(blob_offset + read_bytes);
-                    memory->CopySparseMemory(addr, v2_roots.data() + blob_offset,
-                                             read_bytes);
-                }
-            }
-            if (!copied) {
-                // The ring was full, or the toggle is off: the old pending-read note (a dump
-                // over these bytes waits for this packet).
-                NotePendingRead(addr, note_bytes);
-            } else if (note_bytes > read_bytes) {
-                // The snapshot covers 4 KiB; bytes past it are still read live on stage B.
-                NotePendingRead(addr + read_bytes, note_bytes - read_bytes);
-            }
-        }
-    };
     if (v2_stage && !v2_needs_buffers && v2_stagea_skip && cs == nullptr && !jitter_camera_draw &&
         !ShaderV2::Verify() && !ShaderV2::Verify2()) {
-        snapshot_v2_roots();
+        if (v2_summary != nullptr && v2_summary->pending_read_mask != 0) {
+            const auto flat = stage.FlatUserData();
+            // BB_V2_STAGEA_TABLES: the game's constant engine dumps its SRT tables into a ~25-page
+            // ring ~14000 times a second. A note here makes the next DumpConstRam wait for stage B
+            // to consume this packet (31% of stage A in Central Yharnam); the copy below is made
+            // before that dump can run, so stage B reads the draw's own words from either the
+            // constant ring (the GPU-side table descriptor) or the packet's ordinary-memory blob
+            // (every CPU-side descriptor resolution).
+            static const bool stagea_tables = BbToggle::V2StageATables();
+            u32 mask = v2_summary->pending_read_mask;
+            while (mask != 0) {
+                const u32 root = u32(std::countr_zero(mask));
+                mask &= mask - 1u;
+                if (root + 1u >= flat.size()) {
+                    continue;
+                }
+                const VAddr addr =
+                    (VAddr(flat[root]) | (VAddr(flat[root + 1u]) << 32)) & 0xFFFFFFFFFFFFull;
+                const u32 note_bytes = v2_summary->pending_read_bytes[root];
+                const u32 read_bytes = std::min<u32>(note_bytes, 4096u);
+                if (addr == 0 || read_bytes == 0) {
+                    continue;
+                }
+                bool copied = false;
+                if (stagea_tables) {
+                    copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes, alignment,
+                                              out);
+                    if (copied) {
+                        RingBinding& binding = out.back();
+                        const size_t blob_offset = v2_roots.size();
+                        binding.address = blob_offset;
+                        v2_roots.resize(blob_offset + read_bytes);
+                        memory->CopySparseMemory(addr, v2_roots.data() + blob_offset,
+                                                 read_bytes);
+                    }
+                }
+                if (!copied) {
+                    // The ring was full, or the toggle is off: the old pending-read note (a dump
+                    // over these bytes waits for this packet).
+                    NotePendingRead(addr, note_bytes);
+                } else if (note_bytes > read_bytes) {
+                    // The snapshot covers 4 KiB; bytes past it are still read live on stage B.
+                    NotePendingRead(addr + read_bytes, note_bytes - read_bytes);
+                }
+            }
+        }
         if (v2_flat) {
             CollectV2FlatRecord(stage, alignment, out);
         }
@@ -1247,9 +1242,6 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             TraceRingBinding(stage, index, address, size, copied, copyable, constants_in_place,
                              hle_candidate);
         }
-    }
-    if (v2_stage) {
-        snapshot_v2_roots();
     }
     // The v2 flat user-data record (only for a module that reads it): one copy guest->ring here,
     // so stage B binds it without a stream copy (the packet still carries the words the binder

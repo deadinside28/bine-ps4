@@ -111,26 +111,24 @@ enum : std::uint64_t {
 inline bool Disabled(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
 }
-/// BB_V2_PUSH_DEDUP (default on): a v2 draw records only the set-0 descriptors and push-constant
-/// words its command buffer does not already hold for the same pipeline layout. =0 restores the
-/// per-draw pushes (the A/B), which is also what an old-style runtime toggle needs when a wrong
-/// skip is suspected.
+/// BB_V2_PUSH_DEDUP (default off; =1 on): a v2 draw records only the set-0 descriptors and
+/// push-constant words its command buffer does not already hold for the same pipeline layout.
 inline bool V2PushDedup() {
-    static const bool enabled = !bb_env_off("BB_V2_PUSH_DEDUP");
+    static const bool enabled = bb_env_on("BB_V2_PUSH_DEDUP");
     return enabled;
 }
-/// BB_V2_MATERIAL_MEMO=0: disable the v2 stage's material bundle cache (the bindless image and
-/// sampler indices kept by the SRT table pointer and its ChunkEpoch). On by default; not a
-/// BB_TOGGLE_FILE bit (the 64 are taken).
+/// BB_V2_MATERIAL_MEMO=1: enable the v2 stage's material bundle cache (the bindless image and
+/// sampler indices kept by the SRT table pointer and its ChunkEpoch). Off by default (V2TexSetMemo
+/// is already faster without ChunkEpoch::Trapped walks); not a BB_TOGGLE_FILE bit.
 inline bool V2MaterialMemo() {
-    static const bool on = bb_env_off("BB_V2_MATERIAL_MEMO") == 0;
+    static const bool on = bb_env_on("BB_V2_MATERIAL_MEMO") != 0;
     return on;
 }
-/// BB_V2_STAGEA_TABLES (default on): a v2 stage's SRT root tables are copied into the constant ring
-/// on stage A, before the next constant-engine dump can replace them; stage B reads that copy
-/// instead of the game's memory. =0: the old pending-read note (stage A waits at the dump).
+/// BB_V2_STAGEA_TABLES (default off; =1 on): a v2 stage's SRT root tables are copied into the
+/// constant ring on stage A, before the next constant-engine dump can replace them; stage B reads
+/// that copy instead of the game's memory.
 inline bool V2StageATables() {
-    static const bool on = !bb_env_off("BB_V2_STAGEA_TABLES");
+    static const bool on = bb_env_on("BB_V2_STAGEA_TABLES");
     return on;
 }
 /// BB_V2_FLAT_RESOLVER (default on): a resolve worker builds the flat user-data record in its ring
