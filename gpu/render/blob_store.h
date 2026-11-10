@@ -30,6 +30,9 @@ enum class BlobType : u32 {
     /// A BB_SHADER_V2=on module: its Plan descriptors and SPIR-V, keyed by the stage hash the
     /// pipeline key names (pipeline_store.h ShaderV2ModuleKey).
     ShaderV2Module,
+    /// A v2 module's inputs (shader_v2_input.h): kept when the cache is cleared, like a shader
+    /// input, so the module is translated again for this build without the game.
+    ShaderV2Input,
 };
 
 class BlobStore {

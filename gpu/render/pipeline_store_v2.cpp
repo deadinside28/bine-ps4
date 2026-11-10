@@ -27,16 +27,13 @@ namespace Vulkan {
 
 namespace PipelineStore {
 
-void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
-                        std::vector<u32>&& spirv,
-                        const std::vector<ShaderV2::DescriptorBinding>& descriptors,
-                        const ShaderV2::FragmentInterface& interp,
-                        const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
-                        const GcnV2::Plan::UpscaleHints& upscale) {
-    if (!BbCache::BlobStore::Instance().IsOpened()) {
-        return;
-    }
-    const u64 key = ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state));
+std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
+                                        const std::vector<u32>& spirv,
+                                        const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+                                        const ShaderV2::FragmentInterface& interp,
+                                        const GcnV2::Plan::MotionPlan& motion, bool table,
+                                        bool uses_flat_ud,
+                                        const GcnV2::Plan::UpscaleHints& upscale) {
     Serialization::Archive ar;
     Serialization::Writer writer{ar};
     writer.Write(ShaderV2ModuleVersion);
@@ -51,7 +48,24 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     writer.Write(upscale);
     writer.Write(descriptors);
     writer.Write(spirv);
-    BbCache::BlobStore::Instance().Save(BbCache::BlobType::ShaderV2Module, fmt::format("{:#018x}", key), ar.TakeOff());
+    return ar.TakeOff();
+}
+
+void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
+                        std::vector<u32>&& spirv,
+                        const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+                        const ShaderV2::FragmentInterface& interp,
+                        const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
+                        const GcnV2::Plan::UpscaleHints& upscale) {
+    if (!BbCache::BlobStore::Instance().IsOpened()) {
+        return;
+    }
+    const u64 key = ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state));
+    auto bytes =
+        SerializeShaderV2Module(info, sw_stage, stage_state, spirv, descriptors, interp, motion,
+                                table, uses_flat_ud, upscale);
+    BbCache::BlobStore::Instance().Save(BbCache::BlobType::ShaderV2Module,
+                                        fmt::format("{:#018x}", key), std::move(bytes));
 }
 
 bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
