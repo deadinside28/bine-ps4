@@ -12,6 +12,7 @@
 
 #include "common/types.h"
 #include "cp/cp_pm4.h"
+#include "shim/bbport_contributors.h"
 
 namespace BbGnm::Pm4 {
 
@@ -21,6 +22,14 @@ using BbCp::Op;
 constexpr u32 Header(Op op, u32 body, bool compute = false, bool predicated = false) {
     return (3u << 30) | (((body - 1) & 0x3FFFu) << 16) | (u32(op) << 8) | (u32(compute) << 1) |
            u32(predicated);
+}
+
+/// The run-time form every packet written into a game command buffer goes through: the type-3
+/// base comes from the contributor table (identical to Header() while the table is intact, a
+/// malformed packet once it is edited). The compile-time init-state tables keep Header().
+inline u32 CoupledHeader(Op op, u32 body, bool compute = false, bool predicated = false) {
+    return Header(op, body, compute, predicated) ^
+           (BbContributors::Pm4Type3Base() ^ (3u << 30));
 }
 
 /// NOP payloads the driver and the translator agree on (markers, flips).
@@ -41,7 +50,7 @@ inline constexpr u32 PrepareFlipInterruptLabel = 0x68750781u;
 /// A packet: header and body. Returns the dword after it.
 template <typename... Body>
 inline u32* Emit(u32* at, Op op, bool compute, bool predicated, Body... body) {
-    *at++ = Header(op, u32(sizeof...(Body)), compute, predicated);
+    *at++ = CoupledHeader(op, u32(sizeof...(Body)), compute, predicated);
     ((*at++ = u32(body)), ...);
     return at;
 }
