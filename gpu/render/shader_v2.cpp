@@ -595,7 +595,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    const GcnV2::Spirv::VertexStageInfo* vertex_info,
                    const GcnV2::Spirv::FragmentStageInfo* fragment_info, bool buffer_offsets,
                    const GcnV2::Spirv::FloatModes* float_modes,
-                   const GcnV2::Inject::Program* injection, bool table) {
+                   const GcnV2::Inject::Program* injection, bool table,
+                   std::optional<bool> bindless_override) {
     Generated result;
     result.user_data_binding = user_data_binding;
     if (!Enabled() || !Allowed(info.pgm_hash)) {
@@ -611,7 +612,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     const bool vertex = info.hw_stage == Shader::HwStage::Vertex;
     const GcnV2::Spirv::Stage stage =
         vertex ? GcnV2::Spirv::Stage::Vertex : GcnV2::Spirv::Stage::Fragment;
-    const bool bindless = BindlessWanted(info);
+    const bool bindless = bindless_override.value_or(BindlessWanted(info));
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr, 0,
                          nullptr, user_data_binding, nullptr, nullptr,

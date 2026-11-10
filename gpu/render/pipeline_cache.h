@@ -416,6 +416,7 @@ private:
     void MergeImportedProgram(ShaderImport& bine_state, size_t bine_index);
     void AdoptImportedProgram(ShaderImport& bine_state, u64 bine_hash, std::span<const size_t> bine_perms);
     void MergeImportedKey(ShaderImport& bine_state, std::vector<u8>&& bine_bytes);
+    void MergeImportedV2(ShaderImport& bine_state, size_t bine_index);
     void QueueImportedCompute(ShaderImport& bine_state, Serialization::Archive& bine_ar);
     void QueueImportedGraphics(ShaderImport& bine_state, Serialization::Archive& bine_ar);
     /// An imported permutation of a program the game translated meanwhile (programs_mutex held):

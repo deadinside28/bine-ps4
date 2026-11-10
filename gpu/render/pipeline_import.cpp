@@ -57,6 +57,7 @@ extern char** environ;
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
 #include "render/shader_capture.h"
+#include "render/shader_v2.h"
 #include "render/vk_draw_prep.h"
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
@@ -90,6 +91,59 @@ bool PipelineCache::LaunchShaderImport(ShaderImport& state) {
 }
 #endif
 
+namespace {
+
+/// The cache's own records that still need translating (an update keeps `.in`/`.v2in` and moves
+/// the outputs away): an import without a recipe pack (any PS4 game) has work when one of them
+/// has no module yet.
+bool CacheNeedsImport(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::unordered_set<u64> failed;
+    {
+        std::ifstream list{dir / "import.failed"};
+        for (std::string line; std::getline(list, line);) {
+            failed.insert(std::strtoull(line.c_str(), nullptr, 16));
+        }
+    }
+    for (const auto& entry : std::filesystem::directory_iterator{dir, ec}) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const std::filesystem::path path = entry.path();
+        const std::string stem = path.stem().string();
+        const auto ext = path.extension();
+        if (ext == ".v2in") {
+            // ShaderV2::Generate refuses them without BB_SHADER_V2=on: no work then (the records
+            // stay for a run that has it).
+            if (ShaderV2::Enabled() && !std::filesystem::exists(dir / (stem + ".v2"), ec)) {
+                return true;
+            }
+            continue;
+        }
+        if (ext != ".in" || std::filesystem::exists(dir / (stem + ".spv"), ec)) {
+            continue;
+        }
+        const size_t underscore = stem.rfind('_');
+        if (underscore == std::string::npos) {
+            continue;
+        }
+        const u64 hash = std::strtoull(stem.c_str(), nullptr, 16);
+        const size_t perm = std::strtoull(stem.c_str() + underscore + 1, nullptr, 10);
+        // AddCacheTasks skips the same ones: without metadata the record gives no pipeline, and a
+        // program whose translation failed is not tried at every start.
+        if (hash == 0 || failed.contains(hash) ||
+            !std::filesystem::exists(dir / (fmt::format("{:#018x}", u64(HashCombine(hash, u64(perm)))) +
+                                 ".meta"),
+                          ec)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 void PipelineCache::StartShaderImport() {
     auto& store = BbCache::BlobStore::Instance();
     if (!store.IsOpened()) {
@@ -103,9 +157,21 @@ void PipelineCache::StartShaderImport() {
         import_ready.store(true, std::memory_order_relaxed);
     }
     // run.sh: the pack shipped with the port and the game's files the program code comes from.
+    // Without a pack (any other PS4 game) the cache's own `.in`/`.v2in` records are translated:
+    // an update keeps them and clears this build's modules.
     const char* pack = bb_env("BB_SHADER_RECIPES");
     const char* game = bb_env("BB_SHADER_GAME_DIR");
-    if (!pack || !*pack || !game || !*game || !std::filesystem::exists(pack, ec)) {
+    const bool has_game = game != nullptr && *game != '\0' &&
+                          std::filesystem::is_directory(game, ec);
+    const bool has_pack = pack != nullptr && *pack != '\0' &&
+                          std::filesystem::exists(pack, ec);
+    if (has_pack && !has_game) {
+        return; // a pack holds programs of the game's files: without them it cannot translate
+    }
+    const std::string pack_arg = has_pack ? pack : "-";
+    // A pack is re-imported at every start (a shipped update may name more programs than this
+    // cache holds); without one the cache's own records decide.
+    if (!has_pack && !CacheNeedsImport(store.Directory())) {
         return;
     }
     const std::string dir = store.Directory().string();
@@ -117,8 +183,9 @@ void PipelineCache::StartShaderImport() {
     }
     const std::string params = fmt::format("{:x}", Shader::MotionVectors::params_address);
     const std::string positions = fmt::format("{:x}", Shader::MotionVectors::positions_address);
+    const char* game_arg = has_game ? game : "";
 #ifndef _WIN32
-    const char* argv[] = {"bb-probe", "--import-shaders", dir.c_str(), pack, game,
+    const char* argv[] = {"bb-probe", "--import-shaders", dir.c_str(), pack_arg.c_str(), game_arg,
                           params.c_str(), positions.c_str(), nullptr};
     // Steam's overlay (run.sh preloads it for the game) has nothing to do in it.
     std::vector<char*> env;
@@ -136,7 +203,9 @@ void PipelineCache::StartShaderImport() {
         import->listed = import->done = false;
         import->programs.clear();
         import->keys.clear();
+        import->v2_modules.clear();
         import->next_program = import->next_key = 0;
+        import->next_v2 = 0;
     }
 #ifdef _WIN32
     {
@@ -145,7 +214,8 @@ void PipelineCache::StartShaderImport() {
         std::wstring command;
         if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
             command = L"\"" + std::wstring{exe} + L"\" --import-shaders";
-            for (const std::string& arg : {dir, std::string{pack}, std::string{game}, params, positions}) {
+            for (const std::string& arg :
+                 {dir, pack_arg, std::string{game_arg}, params, positions}) {
                 command += L" \"" + std::filesystem::path{arg}.wstring() + L"\"";
             }
         }
@@ -384,6 +454,11 @@ void PipelineCache::MergeShaderImport(bool at_start) {
                 by_program[hash].push_back(entry.path());
             } else if (ext == ".key") {
                 state.keys.push_back(entry.path());
+            } else if (ext == ".v2") {
+                state.v2_modules.push_back(entry.path());
+            } else if (ext == ".v2in") {
+                // The record of a module: kept where the cache keeps its inputs.
+                fs::rename(entry.path(), dir / entry.path().filename(), ec);
             }
         }
         state.programs.assign(by_program.begin(), by_program.end());
@@ -414,11 +489,16 @@ void PipelineCache::MergeShaderImport(bool at_start) {
     const auto in_budget = [&] {
         return at_start || std::chrono::steady_clock::now() < deadline;
     };
-    // The programs first, then the pipeline keys that name them.
+    // The programs first, then the v2 modules, then the pipeline keys that name them.
     while (state.next_program < state.programs.size() && in_budget()) {
         MergeImportedProgram(state, state.next_program++);
     }
-    while (state.next_program == state.programs.size() && state.next_key < state.keys.size() &&
+    while (state.next_program == state.programs.size() &&
+           state.next_v2 < state.v2_modules.size() && in_budget()) {
+        MergeImportedV2(state, state.next_v2++);
+    }
+    while (state.next_program == state.programs.size() &&
+           state.next_v2 == state.v2_modules.size() && state.next_key < state.keys.size() &&
            in_budget()) {
         const fs::path& path = state.keys[state.next_key++];
         std::vector<u8> bytes;
@@ -437,7 +517,8 @@ void PipelineCache::MergeShaderImport(bool at_start) {
         fs::rename(path, dir / path.filename(), ec);
         MergeImportedKey(state, std::move(bytes));
     }
-    if (state.next_program == state.programs.size() && state.next_key == state.keys.size()) {
+    if (state.next_program == state.programs.size() &&
+        state.next_v2 == state.v2_modules.size() && state.next_key == state.keys.size()) {
         fs::remove_all(from, ec);
         state.done = true;
         g_bb_shader_import_active.store(false, std::memory_order_relaxed);
@@ -544,6 +625,44 @@ void PipelineCache::MergeImportedKey(ShaderImport& state, std::vector<u8>&& byte
         // a damaged key: the game builds the pipeline if it needs it
     }
     sel = saved;
+}
+
+void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
+    const fs::path from = state.v2_modules[index];
+    const fs::path dir = BbCache::BlobStore::Instance().Directory();
+    std::error_code ec;
+    const fs::path path = dir / from.filename();
+    fs::rename(from, path, ec);
+    if (ec || !ShaderV2::Enabled()) {
+        return; // without BB_SHADER_V2=on the next start's LoadShaderV2Modules reads it
+    }
+    try {
+        PipelineStore::V2Module loaded{};
+        if (!PipelineStore::ParseShaderV2Module(ReadImportFile(path), loaded) ||
+            loaded.spirv.empty()) {
+            return;
+        }
+        {
+            std::shared_lock lk{v2_mutex};
+            if (v2_modules.contains(loaded.key)) {
+                return; // the module the game translated meanwhile
+            }
+        }
+        auto [result, module] = instance.GetDevice().createShaderModule(
+            {.codeSize = loaded.spirv.size() * sizeof(u32), .pCode = loaded.spirv.data()});
+        if (result != vk::Result::eSuccess) {
+            throw Serialization::CorruptData{"cached v2 SPIR-V rejected by the driver"};
+        }
+        SetObjectName(instance.GetDevice(), module, fmt::format("v2_{:#018x}", loaded.key));
+        std::unique_lock lk{v2_mutex};
+        v2_modules.emplace(loaded.key, V2ProgramModule{module, std::move(loaded.descriptors),
+                                                       loaded.interp, loaded.motion, loaded.table,
+                                                       loaded.uses_flat_ud, loaded.upscale});
+        v2_checked.insert(loaded.key);
+        ++state.v2_merged;
+    } catch (const std::exception&) {
+        // damaged: the game translates its programs again when it draws them
+    }
 }
 
 void PipelineCache::QueueImportedCompute(ShaderImport& state, Serialization::Archive& ar) {

@@ -89,6 +89,10 @@ struct V2Module {
 /// The shader binary version this process writes and accepts (BB_SHADER_OPT picks one).
 [[nodiscard]] u32 CurrentShaderBinaryVersion();
 
+/// Every cache version in one value: what a pipeline-cache directory and a game scan are valid
+/// for (a `.v2in` rebuild, the `scan_done.stamp` a game's scan leaves behind).
+[[nodiscard]] u64 CombinedVersionHash();
+
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata);
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata);
@@ -110,5 +114,13 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
 /// Reads one cache entry (WarmUp). False: another module version (the modules are translated
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
 [[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);
+
+/// The bytes of a module's cache entry (pipeline_store_v2.cpp). SaveShaderV2Module stores them
+/// in BlobStore; shader_rebuild.cpp writes `<key>.v2` for a record without the game.
+[[nodiscard]] std::vector<u8> SerializeShaderV2Module(
+    const Shader::Info& info, u32 sw_stage, u64 stage_state, const std::vector<u32>& spirv,
+    const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+    const ShaderV2::FragmentInterface& interp, const GcnV2::Plan::MotionPlan& motion, bool table,
+    bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale);
 
 } // namespace Vulkan::PipelineStore

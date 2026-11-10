@@ -29,6 +29,8 @@ const char* Extension(BlobType type) {
         return ".in";
     case BlobType::ShaderV2Module:
         return ".v2";
+    case BlobType::ShaderV2Input:
+        return ".v2in";
     }
     return ".blob";
 }
@@ -180,13 +182,13 @@ void BlobStore::Clear() {
     std::filesystem::create_directories(previous, ec);
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         const auto ext = entry.path().extension();
-        if (ext == ".in") {
+        if (ext == ".in" || ext == ".v2in") {
             continue; // the inputs translate again for this build (shader_rebuild.h)
         }
         if (!entry.is_regular_file(ec)) {
             continue;
         }
-        if (ext == ".meta" || ext == ".key") {
+        if (ext == ".meta" || ext == ".key" || ext == ".v2") {
             std::filesystem::rename(entry.path(), previous / entry.path().filename(), ec);
             if (!ec) {
                 ++kept;

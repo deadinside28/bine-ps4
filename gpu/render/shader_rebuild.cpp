@@ -56,6 +56,8 @@
 #include "render/pipeline.h"
 #include "render/pipeline_store.h"
 #include "render/shader_capture.h"
+#include "render/shader_v2.h"
+#include "render/shader_v2_input.h"
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -96,11 +98,55 @@ std::string HexName(u64 value) {
     return name;
 }
 
+bool ShaderV2InputKey(const fs::path& path, u64& key) {
+    // SerializeV2Input (shader_v2_input.cpp): version u32, key u64, pgm_hash u64, sw_stage u32,
+    // hw_stage u32, stage_state u64, then the draw state.
+    std::array<u8, 40> head{};
+    std::ifstream file{path, std::ios::binary};
+    if (!file.read(reinterpret_cast<char*>(head.data()), std::streamsize(head.size()))) {
+        return false;
+    }
+    u32 version = 0, sw_stage = 0;
+    u64 pgm_hash = 0, stage_state = 0;
+    std::memcpy(&version, head.data(), sizeof(version));
+    std::memcpy(&pgm_hash, head.data() + 12, sizeof(pgm_hash));
+    std::memcpy(&sw_stage, head.data() + 20, sizeof(sw_stage));
+    std::memcpy(&stage_state, head.data() + 28, sizeof(stage_state));
+    if (version != Vulkan::PipelineStore::ShaderV2InputVersion) {
+        return false;
+    }
+    key = Vulkan::PipelineStore::ShaderV2ModuleKey(
+        Vulkan::ShaderV2::StageHash(pgm_hash, sw_stage, stage_state));
+    return true;
+}
+
 namespace {
 struct Translated {
     std::vector<u32> spv;
     std::vector<u8> info; ///< Shader::Info::Serialize of the translated program
 };
+
+/// One unit a worker translates: a recipe program (all its permutations), one cache input whose
+/// SPIR-V is missing (an older build's, another GPU's, or a cleared one), or one `.v2in` record
+/// whose module is missing (shader_v2_input.h).
+struct ImportTask {
+    const RecipeProgram* program = nullptr;
+    u64 hash = 0;
+    size_t perm = 0;
+    fs::path input;    ///< the cache's `.in` when this task translates one
+    fs::path v2_input; ///< the cache's `.v2in` when this task rebuilds a v2 module
+    u64 v2_key = 0;
+};
+
+bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile& profile,
+                      const fs::path& out);
+void AddV2Tasks(const fs::path& dir, const std::unordered_set<u64>& skip,
+                std::vector<ImportTask>& tasks);
+#ifndef _WIN32
+void RunTasks(const fs::path& dir, const fs::path& staging, const std::vector<ImportTask>& tasks,
+              const GameShaders* game, const Shader::Profile& profile,
+              const std::pair<u64, u64>& motion);
+#endif
 
 /// Translates one record again with `profile`; nullopt when its memory cannot be mapped.
 std::optional<Translated> Translate(BbShaderCapture::Input& in, const Shader::Profile& profile) {
@@ -259,6 +305,35 @@ bool RebuildDirectory(const fs::path& dir, const Shader::Profile& profile, u32& 
             }
             ++translated;
         }
+    }
+    // The v2 modules whose inputs the cache kept (BlobStore::Clear moves `.v2` away and keeps
+    // `.v2in`): translated again for this build's module version, without the game.
+    std::vector<ImportTask> v2_tasks;
+    AddV2Tasks(dir, {}, v2_tasks);
+    if (!v2_tasks.empty()) {
+        const fs::path staging = dir / "v2rebuild.tmp";
+        ec.clear();
+        fs::remove_all(staging, ec);
+        fs::create_directories(staging, ec);
+#ifdef _WIN32
+        for (const auto& task : v2_tasks) {
+            TranslateV2Input(task.v2_input, task.v2_key, profile, staging);
+        }
+#else
+        RunTasks(dir, staging, v2_tasks, nullptr, profile, {0, 0});
+#endif
+        for (const auto& entry : fs::directory_iterator{staging, ec}) {
+            if (entry.path().extension() != ".v2") {
+                continue;
+            }
+            const fs::path to = dir / entry.path().filename();
+            fs::remove(to, ec);
+            fs::rename(entry.path(), to, ec);
+            if (!ec) {
+                ++translated;
+            }
+        }
+        fs::remove_all(staging, ec);
     }
     return true;
 }
@@ -812,15 +887,6 @@ bool ReadCacheProfile(const fs::path& dir, Shader::Profile& profile) {
     return true;
 }
 
-/// One unit a worker translates: a recipe program (all its permutations) or one cache input whose
-/// SPIR-V is missing (an older build's, another GPU's, or a cleared one).
-struct ImportTask {
-    const RecipeProgram* program = nullptr;
-    u64 hash = 0;
-    size_t perm = 0;
-    fs::path input; ///< the cache's `.in` when `program` is null
-};
-
 /// Reads a cache `.in` back and writes its SPIR-V and metadata for `profile` (no game code
 /// needed: the input holds the program). False when the record is damaged or does not translate.
 bool TranslateCachedInput(const fs::path& dir, const fs::path& input_path, u64 hash, size_t perm,
@@ -859,6 +925,59 @@ bool TranslateCachedInput(const fs::path& dir, const fs::path& input_path, u64 h
            WriteFile(out / (HexName(HashCombine(hash, u64(perm))) + ".meta"), meta);
 }
 
+/// Rebuilds a `<key>.v2` module from its `.v2in` record (shader_v2_input.h): the code and the
+/// stage's draw state are in the record, so no guest memory is needed. False when the record is
+/// of another build, damaged, or the translator refuses it (the record stays for a later run).
+bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile& profile,
+                      const fs::path& out) {
+    Vulkan::PipelineStore::V2Input record;
+    std::error_code ec;
+    try {
+        if (!Vulkan::PipelineStore::ParseV2Input(ReadFile(input_path), record)) {
+            // Another layout's record: of no use to this build (a module compiled again in it
+            // writes its own).
+            fs::remove(input_path, ec);
+            return false;
+        }
+    } catch (const std::exception&) {
+        fs::remove(input_path, ec);
+        return false;
+    }
+    if (record.key == 0 || record.code.empty()) {
+        return false;
+    }
+    // This build's key of the same module: the record's own key covers the module version of the
+    // build that saved it.
+    const u64 out_key = Vulkan::PipelineStore::ShaderV2ModuleKey(
+        Vulkan::ShaderV2::StageHash(record.pgm_hash, record.sw_stage, record.stage_state));
+    const std::span<const u32> code{record.code};
+    Shader::Info info{Shader::HwStage(record.hw_stage), Shader::SwStage(record.sw_stage),
+                      Shader::ShaderParams{std::span<const u32, 16>{record.user_data}, code,
+                                           record.pgm_hash}};
+    info.ud_mask.mask = record.ud_mask;
+    auto generated = Vulkan::ShaderV2::Generate(
+        info, code, Vulkan::ShaderV2::UserDataBinding(record.sw_stage),
+        record.has_vertex ? &record.vertex : nullptr,
+        record.has_fragment ? &record.fragment : nullptr, profile.needs_buffer_offsets,
+        &record.float_modes, nullptr, record.table, record.bindless);
+    if (!generated.ok) {
+        return false; // not_allowed without BB_SHADER_V2=on: tried again in such a run
+    }
+    auto bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
+        info, record.sw_stage, record.stage_state, generated.spirv, generated.descriptors,
+        generated.interp, generated.motion, generated.table, generated.uses_flat_ud,
+        generated.upscale);
+    // The module key covers the v2 module version: a record of an earlier one is filed under the
+    // key this build names, so the next start finds it there.
+    if (!WriteFile(out / (HexName(out_key) + ".v2"), bytes)) {
+        return false;
+    }
+    if (out_key != key) {
+        fs::rename(input_path, input_path.parent_path() / (HexName(out_key) + ".v2in"), ec);
+    }
+    return true;
+}
+
 /// The tasks only the cache's own `.in` records can give (no recipes, or a pack that lacks them):
 /// every permutation without SPIR-V. `skip` holds the permutations the recipes already cover.
 void AddCacheTasks(const fs::path& dir, const std::unordered_set<u64>& skip,
@@ -883,6 +1002,27 @@ void AddCacheTasks(const fs::path& dir, const std::unordered_set<u64>& skip,
             continue;
         }
         tasks.push_back({.hash = hash, .perm = perm, .input = entry.path()});
+    }
+}
+
+/// The tasks only the cache's `.v2in` records can give: a module cleared for this build
+/// (BlobStore::Clear moves the `.v2` away and keeps the record) is translated from it again.
+void AddV2Tasks(const fs::path& dir, const std::unordered_set<u64>& skip,
+                std::vector<ImportTask>& tasks) {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator{dir, ec}) {
+        if (entry.path().extension() != ".v2in") {
+            continue;
+        }
+        u64 key = 0;
+        if (!ShaderV2InputKey(entry.path(), key)) {
+            fs::remove(entry.path(), ec); // another layout's: of no use to this build
+            continue;
+        }
+        if (key == 0 || skip.contains(key) || fs::exists(dir / (HexName(key) + ".v2"), ec)) {
+            continue;
+        }
+        tasks.push_back({.v2_input = entry.path(), .v2_key = key});
     }
 }
 
@@ -969,6 +1109,8 @@ void WorkerLoop(u32 index, SharedQueue* queue, size_t count, const std::vector<I
         bool ok;
         if (tasks[task].program) {
             ok = TranslateRecipe(*tasks[task].program, *game, profile, motion, staging);
+        } else if (!tasks[task].v2_input.empty()) {
+            ok = TranslateV2Input(tasks[task].v2_input, tasks[task].v2_key, profile, staging);
         } else {
             ok = TranslateCachedInput(dir, tasks[task].input, tasks[task].hash, tasks[task].perm,
                                       profile, motion, staging);
@@ -1002,6 +1144,8 @@ void RunTasks(const fs::path& dir, const fs::path& staging, const std::vector<Im
         for (const auto& task : tasks) {
             if (task.program) {
                 TranslateRecipe(*task.program, *game, profile, motion, staging);
+            } else if (!task.v2_input.empty()) {
+                TranslateV2Input(task.v2_input, task.v2_key, profile, staging);
             } else {
                 TranslateCachedInput(dir, task.input, task.hash, task.perm, profile, motion,
                                      staging);
@@ -1181,9 +1325,11 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     // The cache of an older build, its metadata and pipeline keys kept by BlobStore::Clear: added
     // to the pack where an input gives each permutation (MergeMetas, as for another player's
     // cache), once; the merged pack is imported instead of the shipped one.
+    const bool has_pack = pack != nullptr && *pack != '\0' && std::strcmp(pack, "-") != 0 &&
+                          fs::exists(pack, ec);
     const fs::path previous = dir / "previous", merged = dir / "previous.bin";
     fs::remove(merged, ec);
-    if (fs::is_directory(previous, ec)) {
+    if (has_pack && fs::is_directory(previous, ec)) {
         const fs::path work = dir / "previous.work";
 #ifdef _WIN32
         // Kept from a run a translator crash ended: MergeMetas goes on from it.
@@ -1211,9 +1357,14 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     }
     std::vector<RecipeProgram> programs;
     std::vector<RecipeKey> keys;
-    if (!ReadPack(pack, programs, keys)) {
+    // "-": no recipe pack ships with this game (any other PS4 title); the cache's own `.in` and
+    // `.v2in` records still rebuild what an update cleared.
+    if (has_pack && !ReadPack(pack, programs, keys)) {
         std::printf("Shader recipes: %s is not for this build\n", pack);
         return 1;
+    }
+    if (!has_pack) {
+        std::printf("Shader recipes: no pack, translating the cache's own records\n");
     }
 #ifdef _WIN32
     // An import that crashed (no fork here: it translates in its own process): the program it was
@@ -1258,6 +1409,9 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
         tasks.push_back({.program = program, .hash = program->hash});
     }
     AddCacheTasks(dir, recipe_perms, failed, tasks);
+    // A key with v2_stages only loads when its module is in the cache: rebuild the cleared ones
+    // from their records in the same worklist.
+    AddV2Tasks(dir, {}, tasks);
     if (tasks.empty()) {
         return 0;
     }
@@ -1508,16 +1662,18 @@ int Precompile(const char* cache_dir, const char* pack, const char* game_dir) {
         return 1;
     }
     const auto start = std::chrono::steady_clock::now();
-    if (pack && *pack && fs::exists(pack)) {
-        if (const int rc = ImportRecipes(cache_dir, pack, game_dir, 0, 0); rc != 0) {
-            std::printf("precompile: importing the recipes failed (%d)\n", rc);
-            return rc;
-        }
+    std::error_code ec;
+    const bool has_pack = pack && *pack && std::strcmp(pack, "-") != 0 && fs::exists(pack, ec);
+    // "-" without a pack: the cache's own records (every PS4 game's cache after an update).
+    if (const int rc = ImportRecipes(cache_dir, has_pack ? pack : "-", game_dir, 0, 0); rc != 0) {
+        std::printf("precompile: importing the recipes failed (%d)\n", rc);
+        return rc;
     }
     const u32 merged = MergeStaged(dir);
     std::vector<ImportTask> tasks;
     std::unordered_set<u64> none;
     AddCacheTasks(dir, none, {}, tasks);
+    AddV2Tasks(dir, {}, tasks);
     std::printf("precompile: %u staged files merged, %zu cache permutations without SPIR-V\n",
                 merged, tasks.size());
     if (!tasks.empty()) {
@@ -1533,6 +1689,10 @@ int Precompile(const char* cache_dir, const char* pack, const char* game_dir) {
         // metadata goes first: a shortfall there leaves the cache unchanged, not new code with
         // the old description.
         u32 metas = 0, moved = 0, failed = 0;
+        u32 meta_count = 0; // a `.v2in` task writes only its module, no metadata
+        for (const auto& task : tasks) {
+            meta_count += task.v2_input.empty() ? 1 : 0;
+        }
         for (const auto& entry : fs::directory_iterator{staging, ec}) {
             if (entry.path().extension() != ".meta") {
                 continue;
@@ -1541,9 +1701,10 @@ int Precompile(const char* cache_dir, const char* pack, const char* game_dir) {
             ++metas;
             failed += ec ? 1 : 0;
         }
-        if (metas == tasks.size() && failed == 0) {
+        if (metas == meta_count && failed == 0) {
             for (const auto& entry : fs::directory_iterator{staging, ec}) {
-                if (entry.path().extension() != ".spv") {
+                const auto ext = entry.path().extension();
+                if (ext != ".spv" && ext != ".v2") {
                     continue;
                 }
                 fs::rename(entry.path(), dir / entry.path().filename(), ec);
