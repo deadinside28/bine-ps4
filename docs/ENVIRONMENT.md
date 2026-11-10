@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (268)
+## Tuning (269)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -268,6 +268,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_LAYER_VOLATILE_IN_PASS` | =0: volatile blocks refreshed in render passes too, as before |
 | `BB_LAYER_WATCH` | =0: blocks with unannounced bytes get no watched VRAM copy |
 | `BB_LAYER_WRITE_TRAPS` | =0: no write traps on layer blocks |
+| `BB_LIBC_PREWRITE_TRAP` | =0: no userspace pre-write of the game's libc copies (the trapped pages fault through SIGSEGV, for comparison) |
 | `BB_LIGHT_GRID_HOOK` | =0: without the light grid hook |
 | `BB_LIGHT_GRID_OPT` | =1 / 0: light grid optimization on / off, over the setting (tests) |
 | `BB_LIVE_HYBRID` | =1: the startup resolution patch with live presets over it |

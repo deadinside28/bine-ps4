@@ -273,6 +273,97 @@ static void write_traps(void) {
     assert(unmap(x,length)==0 && release(a,length)==0);
     puts("PASS: write and read traps by reason, kept across mprotect, forgotten on unmap");
 }
+/* BB_LIBC_PREWRITE_TRAP: the game's libc copy over a range with several trapped pages calls the
+ * GPU side once, the owners lift every reason, and the protection change is one mprotect for the
+ * whole run; without it the copy's trapped pages fault through the kernel's signal path (and the
+ * GPU handler's draw-pipe wait). The hook stands in for the owners here (the layer's Mirror
+ * reason): no GPU library in this test, and a fault would kill it. */
+static unsigned pre_write_calls;
+static uintptr_t pre_write_address;
+static uint64_t pre_write_size;
+static void pre_write_disarm(uintptr_t address, uint64_t size) {
+    ++pre_write_calls;
+    pre_write_address=address;
+    pre_write_size=size;
+    runtime_memory_trap(address,size,1,0);
+}
+static void pre_write_traps(void) {
+    Allocate alloc=GET(Allocate,"rTXw65xmLIA#p#J");
+    Map map=GET(Map,"L-Q3LEjIbgA#p#J");
+    Unmap unmap=GET(Unmap,"cQke9UuBQOk#p#J");
+    Release release=GET(Release,"MBuItvba6z8#p#J");
+    typedef void *(ABI *Copy)(void *,const void *,size_t);
+    Copy copy=GET(Copy,"Q3VBxCXhUHs#q#q");
+    const uint64_t pool=536870912, length=16384;
+    int64_t a=-1;
+    void *x=NULL;
+    assert(setenv("BB_LIBC_PREWRITE_TRAP","1",1)==0);
+    assert(alloc(0,pool,length,0,0,&a)==0 && map(&x,length,3,0,a,0)==0);
+    unsigned char *p=x;
+    static unsigned char source[16384];
+    for (size_t i=0;i<length;++i) source[i]=(unsigned char)i;
+    runtime_memory_set_cpu_write_hook(pre_write_disarm);
+    runtime_memory_trap((uintptr_t)p,length,1,1); /* Mirror trap on all four pages */
+    assert(runtime_memory_trap_reasons((uintptr_t)p)==1);
+    uint64_t ranges0,pages0,mprotects0;
+    runtime_memory_prewrite_stats(&ranges0,&pages0,&mprotects0,NULL);
+    pre_write_calls=0;
+    assert(copy(p,source,length)==p); /* guest memcpy: pre-write, then one 16 KiB store */
+    uint64_t ranges1,pages1,mprotects1;
+    runtime_memory_prewrite_stats(&ranges1,&pages1,&mprotects1,NULL);
+    assert(pre_write_calls==1);
+    assert(pre_write_address==(uintptr_t)p && pre_write_size==length);
+    assert(ranges1-ranges0==1 && pages1-pages0==length/4096);
+    assert(mprotects1-mprotects0==1); /* the whole four-page run lifted by one mprotect */
+    for (uint64_t page=0;page<length;page+=4096) assert(runtime_memory_trap_reasons((uintptr_t)p+page)==0);
+    assert(memcmp(p,source,length)==0 && !write_faults(p));
+    /* Untrapped copy: the zero-word fast path returns before the hook (and before any lock). */
+    pre_write_calls=0;
+    runtime_memory_prewrite_stats(&ranges0,&pages0,&mprotects0,NULL);
+    bb_gpu_pre_write_range(p,length);
+    runtime_memory_prewrite_stats(&ranges1,&pages1,&mprotects1,NULL);
+    assert(pre_write_calls==0 && ranges1==ranges0 && pages1==pages0 && mprotects1==mprotects0);
+    /* A start mid-page, after an untrapped first page, and three trapped pages below it: the
+     * scan's byte head, the count of the pages that held a reason, and still one mprotect for
+     * the run. */
+    runtime_memory_trap((uintptr_t)p+4096,3*4096,1,1);
+    pre_write_calls=0;
+    runtime_memory_prewrite_stats(&ranges0,&pages0,&mprotects0,NULL);
+    assert(copy(p+4096+123,source,2*4096)==p+4096+123);
+    runtime_memory_prewrite_stats(&ranges1,&pages1,&mprotects1,NULL);
+    assert(pre_write_calls==1 && pre_write_address==(uintptr_t)p+4096+123 && pre_write_size==2*4096);
+    assert(ranges1-ranges0==1 && pages1-pages0==3 && mprotects1-mprotects0==1);
+    assert(runtime_memory_trap_reasons((uintptr_t)p)==0 &&
+           runtime_memory_trap_reasons((uintptr_t)p+4096)==0 &&
+           runtime_memory_trap_reasons((uintptr_t)p+8192)==0 &&
+           runtime_memory_trap_reasons((uintptr_t)p+12288)==0);
+    runtime_memory_set_cpu_write_hook(NULL);
+    assert(unmap(x,length)==0 && release(a,length)==0);
+    puts("PASS: libc pre-write lifts multi-page trap runs in one mprotect (aligned and not), zero-cost when clear");
+}
+/* BB_LIBC_PREWRITE_TRAP=0: the switch is read once, so it is tested in its own process (the
+ * runtime-test's --prewrite-off run): the libc copy's pre-write leaves the traps and the fault
+ * handler's path would take them. No write here: it would fault. */
+static void pre_write_disabled(void) {
+    Allocate alloc=GET(Allocate,"rTXw65xmLIA#p#J");
+    Map map=GET(Map,"L-Q3LEjIbgA#p#J");
+    Unmap unmap=GET(Unmap,"cQke9UuBQOk#p#J");
+    Release release=GET(Release,"MBuItvba6z8#p#J");
+    const uint64_t pool=536870912, length=16384;
+    int64_t a=-1;
+    void *x=NULL;
+    assert(setenv("BB_LIBC_PREWRITE_TRAP","0",1)==0);
+    assert(alloc(0,pool,length,0,0,&a)==0 && map(&x,length,3,0,a,0)==0);
+    runtime_memory_set_cpu_write_hook(pre_write_disarm);
+    runtime_memory_trap((uintptr_t)x,length,1,1);
+    pre_write_calls=0;
+    bb_gpu_pre_write_range(x,length);
+    assert(pre_write_calls==0 && runtime_memory_trap_reasons((uintptr_t)x)==1);
+    runtime_memory_trap((uintptr_t)x,length,1,0);
+    runtime_memory_set_cpu_write_hook(NULL);
+    assert(unmap(x,length)==0 && release(a,length)==0);
+    puts("PASS: BB_LIBC_PREWRITE_TRAP=0 leaves the traps alone");
+}
 static void memory_primitives(void) {
     typedef void *(ABI *Set)(void *,int,size_t);
     typedef void *(ABI *Copy)(void *,const void *,size_t);
@@ -453,6 +544,8 @@ int main(int argc,char **argv) {
     assert(runtime_resolve("f7uOxY9mM1U#p#J",0)==0);
     uint64_t *canary=(uint64_t *)runtime_resolve("f7uOxY9mM1U#p#J",1);
     assert(canary && *canary && !(*canary & 255));
+    /* The env switch is cached on its first use: this mode must be its own process. */
+    if (argc>1 && !strcmp(argv[1],"--prewrite-off")) { pre_write_disabled(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--guard-recursion")) {
         uint64_t guard=0; Acquire acquire=GET(Acquire,"3GPpjQdAMTw#q#q");
         acquire(&guard); acquire(&guard); return 99;
@@ -469,7 +562,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-lifecycle")) { rw_lifecycle(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
-    libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); write_traps(); memory_primitives();
+    libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); write_traps(); pre_write_traps(); memory_primitives();
     rw_lifecycle(); rw_concurrency(); rw_timeouts(); guest_fpu();
     puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope, guest FPU state");
     return 0;

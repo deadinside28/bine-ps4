@@ -60,7 +60,11 @@ told first, the trap is lifted, and the store is retried. Ordering is fixed: arm
 the trap reason before `mprotect` and bumps the chunk epoch after it; lifting publishes zero
 before the chunk bump and the `mprotect`, so a memo stored in between cannot miss a change.
 Writes made outside guest code (file reads, DMA) call `runtime_memory_note_write` /
-`runtime_memory_prepare_cpu_write` before landing.
+`runtime_memory_prepare_cpu_write` before landing. The game's libc copies call
+`bb_gpu_pre_write_range` (`BB_LIBC_PREWRITE_TRAP=0` turns it off): a lock-free zero-word scan of
+the trap reasons, and one call to the GPU side for the whole copy when any page is trapped, so
+its owners lift a multi-page run in one `mprotect` instead of the copy faulting through the
+kernel (and the handler's draw-pipe wait).
 
 ## HLE modules and the dev SDK
 
