@@ -955,6 +955,11 @@ bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile
                       Shader::ShaderParams{std::span<const u32, 16>{record.user_data}, code,
                                            record.pgm_hash}};
     info.ud_mask.mask = record.ud_mask;
+    // The motion-vector translator bakes the buffers' addresses into the module from these
+    // globals (spirv_motion.cpp), not from the stage state: the live compile saw the draw's,
+    // and the record keeps them (shader_v2_stage.cpp fills them the same way).
+    Shader::MotionVectors::params_address = record.vertex.motion_params_address;
+    Shader::MotionVectors::positions_address = record.vertex.motion_positions_address;
     auto generated = Vulkan::ShaderV2::Generate(
         info, code, Vulkan::ShaderV2::UserDataBinding(record.sw_stage),
         record.has_vertex ? &record.vertex : nullptr,
