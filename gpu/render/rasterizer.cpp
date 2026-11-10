@@ -110,10 +110,14 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             }
         };
         // BB_RESOLVE_WORKERS=n (stage 2, docs/pipeline_4stage.ru.md): threads that check and copy
-        // the constants of draws between the GPU command thread and the recording thread.
+        // the constants of draws between the GPU command thread and the recording thread. Two on
+        // machines with at least eight hardware threads (the v2 flat record and the old path's
+        // small constants are copied there); =0 runs stage A alone, as before.
         static const u32 resolvers = [] {
-            const char* env = bb_env("BB_RESOLVE_WORKERS");
-            return env ? u32(std::clamp(std::atoi(env), 0, 4)) : 0u;
+            if (const char* env = bb_env("BB_RESOLVE_WORKERS")) {
+                return u32(std::clamp(std::atoi(env), 0, 4));
+            }
+            return BbThreads::Available() >= 8 ? 2u : 0u;
         }();
         // Without resolve workers stage A is the only thread noting reads (PendingReads::Raise).
         pending_reads.single_writer = resolvers == 0;
