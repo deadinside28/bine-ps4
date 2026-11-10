@@ -171,6 +171,7 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         blocks[block_count++] = {Shader::AbiV2::BindlessPushOffset, bindless_push_ptr,
                                  u32(sizeof(*bindless_push_ptr))};
     }
+    u32 skipped_blocks = 0;
     for (u32 b = 0; b < block_count; ++b) {
         const Block& block = blocks[b];
         const u32 base_word = block.offset / sizeof(u32);
@@ -181,6 +182,7 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         // cost of the memcmp rather than a word scan and a copy.
         if ((state.v2_push_mask & block_mask) == block_mask &&
             std::memcmp(&state.v2_push_words[base_word], block.data, block.bytes) == 0) {
+            ++skipped_blocks;
             continue;
         }
         // The blocks are small (128 bytes at most, 32 dwords); the copy also keeps the reads
@@ -208,6 +210,9 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
             state.v2_push_words[base_word + w] = words[w];
         }
         state.v2_push_mask |= block_mask;
+    }
+    if (block_count != 0 && skipped_blocks == block_count) {
+        BbStats::dedup_push.fetch_add(1, std::memory_order_relaxed);
     }
 
     batch.bindless_set = pipeline.HasBindless() ? Bindless::Set() : vk::DescriptorSet{};
@@ -266,6 +271,7 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
             }
         }
         if (same) {
+            BbStats::dedup_set0.fetch_add(1, std::memory_order_relaxed);
             writes.clear();
             return;
         }
@@ -297,6 +303,9 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
         state.v2_set0_last[i] = current[i];
     }
     state.v2_set0_last_count = u32(write_count);
+    if (kept == 0) {
+        BbStats::dedup_set0.fetch_add(1, std::memory_order_relaxed);
+    }
     writes.resize(kept);
 }
 
