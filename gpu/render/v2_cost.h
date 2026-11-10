@@ -34,9 +34,32 @@ inline constexpr const char* Names[Count] = {"prepare", "v2 binder", "resources"
 
 inline thread_local std::array<std::uint64_t, Count> cycles{};
 
+/// BB_V2_MATERIAL_MEMO decisions of this draw thread: a hit copies the cached bundle, a miss
+/// binds the full path but may populate an entry, unhashed means no usable key (a table outside
+/// stage A's snapshot with chunk tracking off).
+inline thread_local std::uint64_t material_hits = 0;
+inline thread_local std::uint64_t material_misses = 0;
+inline thread_local std::uint64_t material_unhashed = 0;
+
 inline bool Enabled() {
     static const bool on = bb_env_on("BB_V2_COST");
     return on;
+}
+
+inline void MaterialHit() {
+    if (Enabled()) {
+        ++material_hits;
+    }
+}
+inline void MaterialMiss() {
+    if (Enabled()) {
+        ++material_misses;
+    }
+}
+inline void MaterialUnhashed() {
+    if (Enabled()) {
+        ++material_unhashed;
+    }
 }
 
 struct Scope {
@@ -75,7 +98,15 @@ inline void Draw() {
         std::printf(" %s %.2f us", Names[i], per_draw);
         cycles[i] = 0;
     }
-    std::printf("\n");
+    const std::uint64_t material_total =
+        material_hits + material_misses + material_unhashed;
+    std::printf(" material hit %llu (%llu%%) miss %llu unhashed %llu\n",
+                (unsigned long long)material_hits,
+                (unsigned long long)(material_total != 0 ? material_hits * 100 / material_total
+                                                         : 0),
+                (unsigned long long)material_misses,
+                (unsigned long long)material_unhashed);
+    material_hits = material_misses = material_unhashed = 0;
     window_draws = 0;
     window_start = now;
     last = now;

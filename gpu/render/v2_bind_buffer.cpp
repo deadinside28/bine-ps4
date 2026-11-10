@@ -85,20 +85,9 @@ BufferMemo& BufferMemoSlot(const Gcn::Buffer& sharp, u64 size, u64 generation) {
 /// Whether this stage may use Shader::PushData::buf_offsets for its v2 buffer slots. The old
 /// backend indexes the same array by its own buffer binding, so a nonzero v2 offset could land
 /// in an old stage's entry: allowed only when every other stage of the draw is v2 too or binds
-/// no guest buffer.
+/// no guest buffer. Pipeline::CreateLayouts computes the per-stage mask once.
 bool V2OffsetsExclusive(const Pipeline& pipeline, const Shader::Info& stage) {
-    for (const Shader::Info* other : pipeline.GetStages()) {
-        if (other == nullptr || other == &stage) {
-            continue;
-        }
-        if ((pipeline.V2Stages() & (1u << u32(other->sw_stage))) != 0) {
-            continue;
-        }
-        if (!other->buffers.empty()) {
-            return false;
-        }
-    }
-    return true;
+    return (pipeline.V2OffsetsExclusiveStages() & (1u << u32(stage.sw_stage))) != 0;
 }
 
 } // namespace

@@ -561,8 +561,11 @@ private:
     const Gcn::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* bine_rasterizer, const u8* bine_packet, u32 bine_size);
     struct RingBinding;
+    /// Stage A ring entries: one per guest buffer of the old walker (`NUM_BUFFERS`) plus the v2
+    /// SRT root snapshots (`NUM_USER_DATA_REGS`), which now share a packet.
+    static constexpr u32 MaxRingBindings = Shader::NUM_BUFFERS + Shader::NUM_USER_DATA_REGS + 1;
     void CollectRingBindings(const Shader::Info& bine_stage, const PreparedDraw* bine_prepared,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
+                             boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
                              std::vector<u8>& bine_v2Roots, const Gcn::ComputeProgram* bine_cs = nullptr,
                              bool bine_v2Stage = false, bool bine_v2Flat = false,
                              bool bine_v2NeedsBuffers = true,
@@ -570,7 +573,7 @@ private:
     /// Stage A: the flat user-data record of a v2 stage whose module reads it, into the ring (an
     /// earlier packet's copy when the words are unchanged). render/v2_flat_ring.cpp.
     void CollectV2FlatRecord(const Shader::Info& bine_stage, u64 bine_alignment,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out);
+                             boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
     /// Stage A: decides whether the draw being packed writes the scene's camera space: the main
     /// G-buffer's extent, not screen-space (clip disabled), not its RG16F velocity pass and not
     /// the TAA replacement's UI/output target. Such a draw's viewport is shifted by the packet's
@@ -582,13 +585,24 @@ private:
     /// BB_RING_DEDUP: CollectRingBindings' copy of guest bytes, reusing the ring's earlier copy
     /// of the same bytes (fewer writes over the bus; on discrete GPUs, off integrated ones).
     bool CopyRingDeduplicated(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
-                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out);
+                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
+    /// Optional extra results of CopyRingMemoized: the ordinary-memory copy of the bytes stage A
+    /// put into the ring (`capture`), and the monotonic ring position (`at`, also for a hit served
+    /// from a content-identical copy). The v2 SRT root cache keeps the copy under `at`, so a later
+    /// hit for the same position does not read the guest bytes again.
+    struct RingCopyMemo {
+        u8* capture = nullptr;
+        u32 capture_capacity = 0;
+        u64 at = 0;
+        bool captured = false;
+    };
     /// BB_RING_MEMO: the same copy skipped while the guest range did not change since its last
     /// copy (no hashing: generations and the ring's hold say so). `probe_only`: only a hit is
     /// answered (a new copy is left to the caller's direct binding or to a real call).
     bool CopyRingMemoized(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
-                          boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
-                          bool bine_probeOnly = false, bool bine_skipLookup = false);
+                          boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
+                          bool bine_probeOnly = false, bool bine_skipLookup = false,
+                          RingCopyMemo* bine_memo = nullptr);
     static bool RingMemoOn();
     void TraceRingBinding(const Shader::Info& bine_stage, u32 bine_index, VAddr bine_address, u64 bine_size,
                           bool bine_copied, bool bine_copyable, bool bine_constantsInPlace,
@@ -1407,6 +1421,19 @@ private:
     };
     std::unique_ptr<RingMemoEntry[]> ring_memo;
     u32 ring_memo_bits = 0;
+    /// BB_V2_STAGEA_TABLES: the ordinary-memory copy of the last v2 SRT root snapshot, keyed by
+    /// guest address, size and the ring position CopyRingMemoized reported. A memo hit serves the
+    /// packet's CPU-side root blob from here (L1) instead of reading the guest bytes again.
+    /// 256 slots of 4 KiB: the game rewrites ~25 constant-ring pages, so a directory collision
+    /// only costs one sparse read.
+    struct V2RootCacheSlot {
+        VAddr address = 0;
+        u32 size = 0;
+        u64 at = 0;
+        std::array<u8, 4096> data{};
+    };
+    static constexpr u32 V2RootCacheSlots = 256;
+    std::unique_ptr<std::array<V2RootCacheSlot, V2RootCacheSlots>> v2_root_cache;
     /// BB_RING_MEMO_VERIFY (diagnostics): a plain-memory copy of each entry's bytes (any range the
     /// memo takes, in the first 4096 table slots), compared on a hit; a mismatch is counted and
     /// the copy is made again. 64 MiB with the default 4096 slots, allocated only with verify on.
@@ -1561,14 +1588,29 @@ private:
     /// Returns the count written to `bine_out` (at most NUM_USER_DATA_REGS).
     u32 CollectV2StagedTables(const Shader::Info& bine_stage,
                               std::span<V2BindTables::StagedTable> bine_out) const {
-        u32 count = 0;
-        for (u32 root = 0; root < Shader::NUM_USER_DATA_REGS && count < bine_out.size(); ++root) {
-            const V2RootView view = FindV2Root(bine_stage, root);
-            if (view.data != nullptr && view.size != 0) {
-                bine_out[count++] = {root, view.data, view.size};
+        // One pass over the stage's ring entries: the roots are the only entries in the
+        // V2RootRingBase range, and calling FindV2Root per register scanned them sixteen times.
+        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
+            const RingStage& ring_stage = ring_stages[bine_i];
+            if (ring_stage.info != &bine_stage) {
+                continue;
             }
+            u32 count = 0;
+            for (u32 bine_j = 0; bine_j < ring_stage.count && count < bine_out.size(); ++bine_j) {
+                const RingBinding& binding = ring_stage.bindings[bine_j];
+                if (binding.index < V2RootRingBase ||
+                    binding.index >= V2RootRingBase + Shader::NUM_USER_DATA_REGS ||
+                    ring_stage.roots == nullptr ||
+                    binding.address + binding.size > ring_stage.root_size ||
+                    binding.size == 0) {
+                    continue;
+                }
+                bine_out[count++] = {binding.index - V2RootRingBase,
+                                     ring_stage.roots + binding.address, binding.size};
+            }
+            return count;
         }
-        return count;
+        return 0;
     }
     /// The v2 binder's storage buffer arm (render/v2_bind_buffer.cpp): a read-only V# of the plan,
     /// bound from the constant-ring copy or the BufferCache like the old path.

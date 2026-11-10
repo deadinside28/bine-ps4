@@ -409,7 +409,9 @@ Rasterizer::V2FlatBinding Rasterizer::PrepareV2Flat(const Shader::Info& stage, u
     // at the stage's own binding, copied per draw into the stream buffer like the old backend's
     // Flatbuf resource. A module whose slots cover every read never names it.
     const auto flat = stage.FlatUserData();
-    V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+    if (V2SetSkip::CensusEnabled() || V2SetSkip::SkipEnabled()) {
+        V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+    }
     V2FlatStats::Report();
     // Stage A already copied the same words into the constant ring for this packet (the flat
     // record of a v2 stage, one copy guest->ring): bind that region, no copy on stage B.
@@ -533,7 +535,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     } else {
         // No record: no stage-A copy, no descriptor write, and the table's flat entry stays
         // {0, 0}. The reuse census still needs the stage's program and user-data hash.
-        V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+        if (V2SetSkip::CensusEnabled() || V2SetSkip::SkipEnabled()) {
+            V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+        }
         V2FlatStats::Report();
     }
     uses_dma |= stage.uses_dma;
@@ -785,10 +789,10 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
          (u32(stage_summary.material_flat_mask) >> flat.size()) == 0)) {
         if (MaterialFlatHash(stage.pgm_hash, stage_summary.material_flat_mask, flat,
                              material_flat_hash) &&
-            MaterialChunkHash(stage_summary.material_table_mask,
-                              stage_summary.material_table_min.data(),
-                              stage_summary.material_table_max.data(), flat,
-                              material_chunk_hash)) {
+            MaterialStagedOrChunkHash(stage_summary.material_table_mask,
+                                      stage_summary.material_table_min.data(),
+                                      stage_summary.material_table_max.data(), flat, staged,
+                                      material_chunk_hash)) {
             material_populate = true;
             material_bucket = MaterialBucket(stage.pgm_hash, material_flat_hash);
             auto& bundle_cache = ctx.material_bundles[stage_index];
@@ -830,11 +834,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 }
                 if (holds) {
                     BB_SECTION(V2Material);
-                    for (const auto& resource : descriptors) {
-                        if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
-                            resource.kind != ShaderV2::DescriptorKind::Sampler) {
-                            bind_non_image_resource(resource);
-                        }
+                    V2Cost::MaterialHit();
+                    for (const u16 index : stage_summary.non_image_descriptors) {
+                        bind_non_image_resource(descriptors[index]);
                     }
                     ctx.bindless_push = entry->push;
                     for (u32 k = 0; k < entry->num_images; ++k) {
@@ -848,6 +850,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     return;
                 }
             }
+            // Eligible but the bundle was not found (or its images moved): the full path binds.
+            V2Cost::MaterialMiss();
+        } else {
+            // No usable key (a table word outside stage A's snapshot and chunk tracking off).
+            V2Cost::MaterialUnhashed();
         }
     }
 
@@ -864,11 +871,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     BB_V2_COST_SCOPE(Resources);
     if (use_tex_set_memo) {
         auto& pre_resolved_words = tex_scratch->pre_resolved_words;
-        for (const auto& resource : descriptors) {
-            if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
-                resource.kind != ShaderV2::DescriptorKind::Sampler) {
-                bind_non_image_resource(resource);
-            }
+        for (const u16 index : stage_summary.non_image_descriptors) {
+            bind_non_image_resource(descriptors[index]);
         }
         {
             BB_SECTION(V2Image);

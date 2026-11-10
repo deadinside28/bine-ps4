@@ -102,6 +102,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
     // writes an index into the push block instead of a per-draw descriptor.
     has_bindless = false;
     v2_storage_buffer_stages = 0;
+    v2_offsets_exclusive_stages = 0;
     v2_stage_summaries = {};
     for (u32 s = 0; s < Shader::MaxStageTypes; ++s) {
         const auto& stage_descriptors = v2_descriptors[s];
@@ -113,6 +114,13 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         bool material_all_bindless = true;
         bool material_flat_ok = true;
         for (const auto& resource : stage_descriptors) {
+            if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
+                resource.kind != ShaderV2::DescriptorKind::Sampler) {
+                // The binder's fast paths must bind tables, buffers and GDS without walking the
+                // image descriptors again: keep the descriptor order, only the indices.
+                summary.non_image_descriptors.push_back(
+                    u16(&resource - stage_descriptors.data()));
+            }
             if (!resource.bindless) {
                 ++summary.non_bindless_count;
             } else {
@@ -240,6 +248,25 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
             if (needs_buffers) {
                 v2_storage_buffer_stages |= (1u << s);
             }
+        }
+    }
+    // The old backend indexes PushData::buf_offsets by its own buffer binding, so a nonzero v2
+    // offset could land in an old stage's entry: allowed only when every other stage of the draw
+    // is v2 too or binds no guest buffer. Computed once per pipeline: the binder asks per V#.
+    for (u32 s = 0; s < Shader::MaxStageTypes; ++s) {
+        if (stages[s] == nullptr || (v2_stages & (1u << s)) == 0) {
+            continue;
+        }
+        bool exclusive = true;
+        for (u32 other = 0; other < Shader::MaxStageTypes && exclusive; ++other) {
+            const Shader::Info* info = stages[other];
+            if (info == nullptr || other == s || (v2_stages & (1u << other)) != 0) {
+                continue;
+            }
+            exclusive = info->buffers.empty();
+        }
+        if (exclusive) {
+            v2_offsets_exclusive_stages |= (1u << s);
         }
     }
     // BB_V2_BINDLESS census: the first reason this pipeline's draws stay on per-slot
