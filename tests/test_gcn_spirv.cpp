@@ -1909,6 +1909,136 @@ void TestImageQueries() {
     }
 }
 
+void TestImageSpecializations() {
+    using Spirv::ImageDim;
+    using Spirv::ImageSampleClass;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    // The plan's image slot is what an ImageSpecialization names; it is stable for one program.
+    const auto image_slot = [](const std::vector<GcnInst>& insts) -> u32 {
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return Plan::NoSlot;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        for (const auto& resource : plan.resources) {
+            if (resource.kind == Plan::ResourceKind::Image) {
+                return resource.slot;
+            }
+        }
+        return Plan::NoSlot;
+    };
+    const auto check = [&](std::string_view what, const std::vector<GcnInst>& insts,
+                           ImageDim dim, bool arrayed, bool cube, ImageSampleClass sample,
+                           spv::Dim want_dim, bool want_arrayed) {
+        Spirv::FragmentStageInfo fragment{};
+        const u32 slot = image_slot(insts);
+        Expect(slot != Plan::NoSlot, std::string(what) + ": plan image slot");
+        fragment.images.push_back(
+            {slot, dim, arrayed || cube, cube, sample});
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
+                      nullptr, false, nullptr, nullptr, &fragment)) {
+            return;
+        }
+        Expect(Validate(words), std::string(what) + ": module validates");
+        const auto types = FindOps(words, spv::Op::OpTypeImage);
+        ExpectEq(u64(types.size()), 1u, std::string(what) + ": one image type");
+        if (!types.empty()) {
+            ExpectEq(types[0].operands[2], u32(want_dim), std::string(what) + ": dimension");
+            ExpectEq(types[0].operands[4], want_arrayed ? 1u : 0u,
+                     std::string(what) + ": arrayed bit");
+        }
+    };
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        check("1-D sample", insts, ImageDim::Dim1D, false, false, ImageSampleClass::Float,
+              spv::Dim::Dim1D, false);
+    }
+    {
+        // IMAGE_SAMPLE_* with DA reads a slice: the 1-D array view takes (w, slice).
+        GcnInst sample = MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0);
+        sample.control.mimg.da = 1;
+        const std::vector<GcnInst> insts{sample, end};
+        check("1-D array sample", insts, ImageDim::Dim1D, true, false,
+              ImageSampleClass::Float, spv::Dim::Dim1D, true);
+    }
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        check("3-D sample", insts, ImageDim::Dim3D, false, false, ImageSampleClass::Float,
+              spv::Dim::Dim3D, false);
+    }
+    {
+        // A cube T# is a 2-D array view; the GCN (ma, sc, tc) face word is fixed up in the
+        // coordinate, not in the declared type.
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        check("cube sample", insts, ImageDim::Dim2D, false, true, ImageSampleClass::Float,
+              spv::Dim::Dim2D, true);
+    }
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_LOAD", MimgModifier::Level0), end};
+        check("UInt 3-D load", insts, ImageDim::Dim3D, false, false, ImageSampleClass::UInt,
+              spv::Dim::Dim3D, false);
+    }
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_LOAD", MimgModifier::Level0), end};
+        check("SInt 2-D load", insts, ImageDim::Dim2D, false, false, ImageSampleClass::SInt,
+              spv::Dim::Dim2D, false);
+    }
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_STORE", MimgModifier::Level0), end};
+        check("UInt 2-D store", insts, ImageDim::Dim2D, false, false, ImageSampleClass::UInt,
+              spv::Dim::Dim2D, false);
+    }
+    {
+        // RESINFO's query result arity follows the declared dimension (a 1-D image's size is a
+        // scalar).
+        GcnInst resinfo = Make("IMAGE_GET_RESINFO", Encoding::MIMG, InstCategory::VectorMemory);
+        resinfo.control.mimg.dmask = 0xF;
+        Src(resinfo, 0, OperandField::VectorGPR, 0);
+        Src(resinfo, 2, OperandField::ScalarGPR, 4);
+        Dst(resinfo, 0, OperandField::VectorGPR, 4);
+        const std::vector<GcnInst> insts{resinfo, end};
+        check("1-D RESINFO", insts, ImageDim::Dim1D, false, false, ImageSampleClass::Float,
+              spv::Dim::Dim1D, false);
+    }
+    // A compare against an integer T# has no SPIR-V form, and a 3-D depth sample has none either.
+    const auto expect_refusal = [&](std::string_view what, const std::vector<GcnInst>& insts,
+                                    ImageDim dim, ImageSampleClass sample,
+                                    std::string_view want_reason) {
+        Spirv::FragmentStageInfo fragment{};
+        fragment.images.push_back({image_slot(insts), dim, false, false, sample});
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+                                        Spirv::Stage::Fragment, words, &error, nullptr, 64,
+                                        nullptr, nullptr, nullptr, 65535, nullptr, &fragment);
+        Expect(!ok, std::string(what) + ": refused");
+        Expect(error.reason == want_reason, std::string(what) + ": refusal reason");
+    };
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_C", MimgModifier::Pcf), end};
+        expect_refusal("integer compare", insts, ImageDim::Dim2D, ImageSampleClass::UInt,
+                       "image_format");
+    }
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_C", MimgModifier::Pcf), end};
+        expect_refusal("3-D compare", insts, ImageDim::Dim3D, ImageSampleClass::Float,
+                       "image_dim");
+    }
+}
+
 void TestDynamicSamplerReason() {
     // A bindless S# read from VGPRs is not traceable; the refusal must name the plan reason
     // instead of a bare "sampler", which is what the step-6 corpus breakdown needed.
@@ -3486,6 +3616,7 @@ int main() {
     TestGatherPlainAndSemantics();
     TestSwizzle();
     TestImageQueries();
+    TestImageSpecializations();
     TestDynamicSamplerReason();
     TestSamplerEdits();
     TestExportMap();
