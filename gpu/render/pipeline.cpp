@@ -463,7 +463,7 @@ void Pipeline::BindResources(DescriptorWrites& writes, const Shader::PushData& p
         IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
     bool skip_set0_writes = false;
-    if (!MultiDrawRecordResources(scheduler, *this, uses_push_descriptors, writes, push,
+    if (!MultiDrawRecordResources(scheduler, *this, uses_push_descriptors, writes, push, table_row,
                                   mod_push_ptr, bindless_push_ptr, skip_set0_writes)) {
         const bool push_mod = mod_push_ptr != nullptr;
         const bool push_bindless = bindless_push_ptr != nullptr;
