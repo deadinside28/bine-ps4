@@ -33,6 +33,7 @@ struct V2MaterialBundleEntry {
     u64 state_sig = 0;  ///< per-draw sampler/image state: bias, anisotropy, upscaler, border
     u64 wide_generation = 0;
     u64 release_epoch = 0;
+    u64 border_base = 0; ///< Regs().ta_bc_base: the cached samplers' border-colour table
     u64 last_use = 0;
     u16 num_images = 0;
     u16 num_samplers = 0;
@@ -52,7 +53,7 @@ public:
     /// The entry matching the key exactly, or null. A hit takes a new use serial.
     [[nodiscard]] V2MaterialBundleEntry* Find(u64 bucket, u64 pgm_hash, u64 flat_hash,
                                               u64 chunk_hash, u64 state_sig, u64 wide_generation,
-                                              u64 release_epoch);
+                                              u64 release_epoch, u64 border_base);
     /// A fresh entry in the bucket: an invalid way first, else the least recently used one.
     [[nodiscard]] V2MaterialBundleEntry& Insert(u64 bucket);
 
