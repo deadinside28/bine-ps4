@@ -612,6 +612,8 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
         }
         spec.is_srgb = force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
         if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
+            // The view carries no swizzle for storage use: the module applies the T#'s selects.
+            spec.storage_swizzle = GcnV2::Spirv::PackStorageSwizzle(sharp.DstSelect());
             const bool atomic = (resource.usage & GcnV2::Plan::UsageAtomic) != 0;
             const bool read = (resource.usage & GcnV2::Plan::UsageLoad) != 0;
             const bool write = (resource.usage & GcnV2::Plan::UsageStore) != 0;
@@ -639,7 +641,7 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
         // integer texel type and a non-2-D view are module content and must be listed.
         if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
             spec.sample != GcnV2::Spirv::ImageSampleClass::Float ||
-            spec.format != GcnV2::Spirv::ImageFormatClass::Unknown) {
+            spec.format != GcnV2::Spirv::ImageFormatClass::Unknown || spec.storage_swizzle != 0) {
             compute.images.push_back(spec);
         }
     }
@@ -831,7 +833,8 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
                                        (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
                                        (u64(u32(image.sample)) << 14) |
                                        (u64(u32(image.format)) << 16) |
-                                       (u64(image.is_srgb) << 20));
+                                       (u64(image.is_srgb) << 20) |
+                                       (u64(image.storage_swizzle) << 24));
     }
     for (const auto& sampler : compute.samplers) {
         state = HashCombine(state, u64(sampler.slot) | (u64(sampler.force_unnormalized) << 32) |
