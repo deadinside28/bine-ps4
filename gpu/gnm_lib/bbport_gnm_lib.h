@@ -56,7 +56,7 @@ void EnsureRegistered();
 /// of statically linked libGnm code. Without this call nothing is counted as imported.
 void SetImportedNames(const char* names, std::uint64_t stride, std::uint64_t count);
 
-/// BB_GNM_LIB=1 (read once).
+/// BB_GNM_LIB (default on; =0 disables the replacement layer; read once).
 bool Enabled();
 
 /// BB_GNM_LIB=1 and BB_GNM_LIB_VERIFY=1 (read once).

@@ -343,7 +343,7 @@ void EnsureRegistered() {
 }
 
 bool Enabled() {
-    static const bool enabled = bb_env_on("BB_GNM_LIB");
+    static const bool enabled = !bb_env_off("BB_GNM_LIB");
     return enabled;
 }
 
