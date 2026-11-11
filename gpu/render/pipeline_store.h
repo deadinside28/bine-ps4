@@ -35,7 +35,7 @@ constexpr u32 ShaderBinaryVersionSpecConst = ShaderBinaryVersion | 0x40000000u;
 constexpr u32 ShaderBinaryVersionGcnNanBit = 0x20000000u;
 constexpr u32 ShaderBinaryVersionGcnNan = ShaderBinaryVersion | ShaderBinaryVersionGcnNanBit;
 constexpr u32 ShaderMetaVersion = 8u;    // the object motion buffer addresses
-constexpr u32 PipelineKeyVersion = 15u;  // 7: GraphicsPipelineKey::v2_stages; 8: v2_backing; 9: v2_stages TableStageBit; 10: v2_stages FlatStageBit; 11: BB_SHADER_V2 on by default; 12: v2 fragment motion vectors; 13: refuse non-2D/LUT images and table image modifiers in v2; 14: refuse fs_motion by default and skybox pair b28f5a56/dda49e89; 15: v2 fragment motion vectors on by default
+constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fragment motion vectors on by default; 7: GraphicsPipelineKey::v2_stages; 8: v2_backing; 9: v2_stages TableStageBit; 10: v2_stages FlatStageBit; 11: BB_SHADER_V2 on by default; 12: v2 fragment motion vectors; 13: refuse non-2D/LUT images and table image modifiers in v2; 14: refuse fs_motion by default and skybox pair b28f5a56/dda49e89
 /// BB_SHADER_V2 module layout in the cache (descriptors, SPIR-V and the key's fields): bump when
 /// the v2 translator's output or the descriptor record changes. The key of a v2 stage mixes it
 /// in, so a bump makes the old modules and the pipeline keys naming them stale (they are skipped
@@ -64,8 +64,9 @@ constexpr u32 PipelineKeyVersion = 15u;  // 7: GraphicsPipelineKey::v2_stages; 8
 // 24: the cache entry carries the vertex program's POS0 motion plan (the universal camera and
 // instance history read it from the module; old entries have no plan and are translated again);
 // 25: the record carries the upscale hints and a sampler descriptor its surface-UV flag;
-// 26: rebuild cached v2 modules after restoring table+image_mods refusal and non-2D LUT gating.
-constexpr u32 ShaderV2ModuleVersion = 26u;
+// 26: rebuild cached v2 modules after restoring table+image_mods refusal and non-2D LUT gating;
+// 27: the module declares the draw T#'s dimension and sampled type (ImageSpecialization).
+constexpr u32 ShaderV2ModuleVersion = 27u;
 
 /// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the

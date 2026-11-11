@@ -16,6 +16,7 @@
 #include "common/types.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/v2/plan/motion_plan.h"
+#include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/upscale_hints.h"
 
 namespace Shader {
@@ -202,8 +203,16 @@ struct Generated {
     GcnV2::Plan::MotionPlan motion;
 };
 
+/// The descriptor of one plan resource, exactly as Generate declares it (without the module's
+/// bindless/surface-uv decisions, which the generated module sets). A stage adapter that needs
+/// the draw's T# before the module exists resolves this descriptor's dwords itself
+/// (V2BindTables::Resolve), which is how the image specializations are found.
+[[nodiscard]] DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, bool vertex);
+
 /// The vertex program's draw state as the v2 VS module needs it: the fetch shader's attributes
 /// (locations, types, conversions), the old prologue's VGPR ids and the old epilogue's flags.
+/// `code` is the program the module is built from: the plan's image slots (and each slot's T#)
+/// decide the image types the module declares, so they are stage info too.
 /// Returns false with `reason` when that state cannot be reproduced (a fetch shader that does
 /// not decode, a base-vertex register the fetch shader disagrees about, an sRGB attribute).
 /// Every field is module content and belongs to the module and pipeline keys.
@@ -211,6 +220,7 @@ struct Generated {
                                         const Shader::RuntimeInfo& runtime,
                                         const Shader::Profile& profile,
                                         const Gcn::VsOutputControl& output_control,
+                                        std::span<const u32> code,
                                         GcnV2::Spirv::VertexStageInfo& out,
                                         std::string& reason);
 
@@ -225,6 +235,7 @@ struct Generated {
 [[nodiscard]] bool BuildFragmentStageInfo(const Shader::Info& info,
                                           const Shader::RuntimeInfo& runtime,
                                           const Shader::Profile& profile,
+                                          std::span<const u32> code,
                                           GcnV2::Spirv::FragmentStageInfo& out,
                                           std::string& reason);
 

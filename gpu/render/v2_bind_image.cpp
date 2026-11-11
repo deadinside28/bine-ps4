@@ -35,6 +35,7 @@
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "upscale/upscaler_hints.h"
+#include "upscale/vk_frame_generation.h"
 
 namespace Vulkan::V2BindImage {
 
@@ -480,6 +481,18 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     const u32 buffer_begin = buffer_infos.size();
     const u32 write_begin = write_index;
     const auto flat = stage.FlatUserData();
+    // Bloodborne's display pass (fragment shader 0x38d65b32): image 1 is the LUT every byte of
+    // the finished frame goes through, sampler 0 reads it. The old path notes it in
+    // Rasterizer::NoteDisplayLut from its image_infos; the v2 plan orders its slots by first
+    // use, not by the old info's index, so the LUT is matched by its T# type (the stage's only
+    // 1-D array image) and its only sampler. The sharp words themselves are not compared: the
+    // old info's GetSharp applies the sharp post ops, which the resolved dwords do not have.
+    constexpr u64 display_lut_program = 0x38d65b32ull;
+    const bool note_display_lut = stage.pgm_hash == display_lut_program &&
+                                  stage.images.size() == 2 && stage.samplers.size() == 1;
+    vk::ImageView display_lut_view{};
+    vk::Sampler display_lut_sampler_handle{};
+    vk::ImageLayout display_lut_layout = vk::ImageLayout::eUndefined;
     // BB_V2_STAGEA_TABLES: the SRT root tables as stage A saw them (the constant engine has
     // rewritten the live guest ring by now). Every table-based descriptor word below reads these.
     std::array<V2BindTables::StagedTable, Shader::NUM_USER_DATA_REGS> staged_storage{};
@@ -616,8 +629,12 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     }
 
     static const bool tex_set_memo_env = !bb_env_off("BB_V2_TEX_SET_MEMO");
+    // The display pass is the one stage whose bind is also observed: the set memo replays the
+    // descriptor writes without the per-slot choices, so its LUT view and sampler would never be
+    // noted. Its descriptors are two, and the shader runs once per frame.
     const bool use_tex_set_memo =
-        tex_set_memo_env && num_img_smp >= 2 && num_img_smp <= MaxTexSetDescriptors &&
+        tex_set_memo_env && stage.pgm_hash != display_lut_program &&
+        num_img_smp >= 2 && num_img_smp <= MaxTexSetDescriptors &&
         !has_storage_img && stage.hw_stage != Shader::HwStage::Compute &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo) && !V2SetSkip::CensusEnabled() &&
         !V2SetSkip::SkipEnabled() && !Verify2RecordViews() && !BbGnmObjects::Enabled();
@@ -979,17 +996,19 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     }
                     if (sm.bindless) {
                         ctx.bindless_push = sm.bindless_push;
-                    } else {
-                        for (u32 k = 0; k < sm.non_bindless_count; ++k) {
-                            image_infos.push_back(sm.infos[k]);
-                            set_writes[write_index++] = vk::WriteDescriptorSet{
-                                .dstBinding = sm.bindings[k],
-                                .dstArrayElement = 0,
-                                .descriptorCount = 1,
-                                .descriptorType = sm.types[k],
-                                .pImageInfo = &image_infos.back(),
-                            };
-                        }
+                    }
+                    // A stage may keep some images on their set-0 descriptors while the rest use
+                    // the set-1 arrays (a 1-D/3-D/cube/integer image); those writes are stored
+                    // and must be replayed whether or not the stage is bindless.
+                    for (u32 k = 0; k < sm.non_bindless_count; ++k) {
+                        image_infos.push_back(sm.infos[k]);
+                        set_writes[write_index++] = vk::WriteDescriptorSet{
+                            .dstBinding = sm.bindings[k],
+                            .dstArrayElement = 0,
+                            .descriptorCount = 1,
+                            .descriptorType = sm.types[k],
+                            .pImageInfo = &image_infos.back(),
+                        };
                     }
                     set_writes.resize(write_index);
                     return;
@@ -1115,6 +1134,10 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     smemo.bindless_index = Bindless::InvalidIndex;
                     smemo.valid = true;
                 }
+            }
+            if (note_display_lut && readable) {
+                // The stage has one sampler (the old path's sampler 0); the LUT's.
+                display_lut_sampler_handle = sampler;
             }
             if (Verify2RecordViews()) {
                 ctx.NoteSampledSampler(sampler, sharp, resource.binding, depth);
@@ -1457,6 +1480,15 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 return upscaler->Enabled() &&
                        upscaler->RedirectSampled(image_id, *resolved_view_info, v, l);
             });
+        if (note_display_lut && readable) {
+            // Only the LUT's set-0 T# is a 1-D array; the frame it reads is a 2-D image.
+            ::Gcn::Image lut{};
+            std::memcpy(&lut, dwords.data(), sizeof(lut));
+            if (lut.Valid() && lut.GetType() == ::Gcn::ImageType::Color1DArray) {
+                display_lut_view = choice.view;
+                display_lut_layout = choice.layout;
+            }
+        }
         const bool memo_matches_sharp =
             image_memo.valid && image_memo.flags == image_flags && SameKey(image_memo.sharp, sharp_key);
         if (V2SetSkip::SkipEnabled()) {
@@ -1573,6 +1605,14 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             .descriptorType = image_type,
             .pImageInfo = &image_infos.back(),
         };
+    }
+    // The same capture the old path makes in BindTextures: the LUT view, its sampler and the
+    // layout it was transitioned to (frame generation compares the finished frame through it).
+    if (note_display_lut && display_lut_view && display_lut_sampler_handle) {
+        if (auto* generation = upscaler->GetFrameGeneration()) {
+            generation->NoteDisplayLut(display_lut_view, display_lut_sampler_handle,
+                                       display_lut_layout);
+        }
     }
     if (can_populate_set && set_memo_ptr != nullptr) {
         auto& sm = *set_memo_ptr;

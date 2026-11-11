@@ -20,7 +20,7 @@ struct Info;
 namespace Vulkan::PipelineStore {
 
 /// Increment when the record's layout changes (a record of another layout is dropped).
-constexpr u32 ShaderV2InputVersion = 1u;
+constexpr u32 ShaderV2InputVersion = 2u; // 2: the stage info carries the image specializations
 
 /// One module's inputs: what `ShaderV2::Generate` was called with, and the key its `.v2` is
 /// stored under (ShaderV2ModuleKey of the stage hash).

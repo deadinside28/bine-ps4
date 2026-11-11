@@ -174,9 +174,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     std::string vs_reason;
     GcnV2::Spirv::VertexStageInfo vs_state{};
     u64 vs_state_hash = 0;
+    const auto vs_code = Gcn::GetParams(regs.vs_program).code;
     const bool vs_state_ok = ShaderV2::BuildVertexStageInfo(
         *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], profile,
-        regs.vs_output_control, vs_state, vs_reason);
+        regs.vs_output_control, vs_code, vs_state, vs_reason);
     if (!vs_state_ok) {
         // A copy: the pair detail below names the reason for a not_generated draw.
         if (!worker) {
@@ -318,8 +319,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     GcnV2::Spirv::FragmentStageInfo fs_state{};
     u64 fs_state_hash = 0;
     const bool fs_state_ok = ShaderV2::BuildFragmentStageInfo(
-        *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile, fs_state,
-        fs_reason);
+        *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile,
+        Gcn::GetParams(regs.ps_program).code, fs_state, fs_reason);
     if (!fs_state_ok) {
         if (!worker) {
             ShaderV2::NoteRefusal(fs_reason);
