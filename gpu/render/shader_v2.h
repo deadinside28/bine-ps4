@@ -105,8 +105,8 @@ enum class BindlessRefusal : u8 {
 [[nodiscard]] bool TableWanted();
 
 /// The v2 module key half of TableWanted: a row-reading module and a descriptor-bound one must
-/// never share a cache entry.
-[[nodiscard]] u64 TableStageState(u64 stage_state, bool table);
+/// never share a cache entry. `draw_id` also separates the two row-addressing modes.
+[[nodiscard]] u64 TableStageState(u64 stage_state, bool table, bool draw_id = false);
 
 /// BB_SHADER_V2=verify / =verify2, or =on (unless BB_SHADER_V2_COMPUTE=0): compute dispatches
 /// may use a v2 module too. =verify and =verify2 compare the written buffers of direct
@@ -185,6 +185,9 @@ struct Generated {
     bool bindless = false;
     /// BB_V2_TABLE: the module reads PushData and its V# buffers from the row (set 2).
     bool table = false;
+    /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) and a flat
+    /// varying (fragment).
+    bool table_draw_id = false;
     /// The module declares the flat user-data record (Translation::uses_flat_ud): only then do
     /// stage A copy it and stage B bind it.
     bool uses_flat_ud = false;
@@ -260,7 +263,7 @@ void NoteRefusal(std::string reason);
                                  bool buffer_offsets = true,
                                  const GcnV2::Spirv::FloatModes* float_modes = nullptr,
                                  const GcnV2::Inject::Program* injection = nullptr,
-                                 bool table = false,
+                                 bool table = false, bool table_draw_id = false,
                                  std::optional<bool> bindless_override = std::nullopt);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,

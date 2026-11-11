@@ -35,7 +35,8 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
                                         const ShaderV2::FragmentInterface& interp,
                                         const GcnV2::Plan::MotionPlan& motion, bool table,
                                         bool uses_flat_ud,
-                                        const GcnV2::Plan::UpscaleHints& upscale) {
+                                        const GcnV2::Plan::UpscaleHints& upscale,
+                                        bool table_draw_id) {
     Serialization::Archive ar;
     Serialization::Writer writer{ar};
     writer.Write(ShaderV2ModuleVersion);
@@ -46,6 +47,7 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
     writer.Write(interp.locations.data(), interp.locations.size() * sizeof(u32));
     writer.Write(u32(table));
     writer.Write(u32(uses_flat_ud));
+    writer.Write(u32(table_draw_id));
     // The struct is written raw and AnalyzeMotionPlan builds its result on the stack: its padding
     // is indeterminate, so a module translated again without the game would differ from the live
     // one in bytes no reader reads (zero the padding, keep every member).
@@ -64,14 +66,14 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         const std::vector<ShaderV2::DescriptorBinding>& descriptors,
                         const ShaderV2::FragmentInterface& interp,
                         const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
-                        const GcnV2::Plan::UpscaleHints& upscale) {
+                        const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id) {
     if (!BbCache::BlobStore::Instance().IsOpened()) {
         return;
     }
     const u64 key = ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state));
     auto bytes =
         SerializeShaderV2Module(info, sw_stage, stage_state, spirv, descriptors, interp, motion,
-                                table, uses_flat_ud, upscale);
+                                table, uses_flat_ud, upscale, table_draw_id);
     BbCache::BlobStore::Instance().Save(BbCache::BlobType::ShaderV2Module,
                                         fmt::format("{:#018x}", key), std::move(bytes));
 }
@@ -98,6 +100,9 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     u32 uses_flat = 0;
     reader.Read(uses_flat);
     module.uses_flat_ud = uses_flat != 0;
+    u32 table_draw_id = 0;
+    reader.Read(table_draw_id);
+    module.table_draw_id = table_draw_id != 0;
     reader.Read(module.motion);
     reader.Read(module.upscale);
     reader.Read(module.descriptors);

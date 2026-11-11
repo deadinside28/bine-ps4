@@ -211,6 +211,10 @@ public:
     bool SupportsBufferDeviceAddress() const {
         return vk12_features.bufferDeviceAddress;
     }
+    /// shaderDrawParameters (Vulkan 1.1) enabled: a v2 table module may read gl_DrawID.
+    bool SupportsShaderDrawParameters() const {
+        return vk11_features.shaderDrawParameters;
+    }
     bool IsOcclusionQueryPrecise() const {
         return features.occlusionQueryPrecise;
     }
@@ -499,6 +503,7 @@ private:
     u32 max_push_descriptors = 0;
     u32 max_multi_draw_count = 0;
     vk::PhysicalDeviceFeatures features;
+    vk::PhysicalDeviceVulkan11Features vk11_features;
     vk::PhysicalDeviceVulkan12Features vk12_features;
     vk::PhysicalDeviceVulkan13Features vk13_features;
     Extensions ext{};

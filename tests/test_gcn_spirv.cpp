@@ -115,7 +115,7 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
               const Spirv::VertexStageInfo* vertex = nullptr,
               const Spirv::FragmentStageInfo* fragment = nullptr, bool table = false,
               const Inject::Program* injection = nullptr,
-              const Spirv::BindlessInfo* bindless = nullptr) {
+              const Spirv::BindlessInfo* bindless = nullptr, bool table_draw_id = false) {
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(insts, cfg, &cfg_error)) {
@@ -158,7 +158,7 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
     const Plan::Plan plan = Plan::BuildPlan(ir);
     if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
                          subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
-                         false, true, nullptr, injection, bindless, table)) {
+                         false, true, nullptr, injection, bindless, table, table_draw_id)) {
         if (refusal_expected) {
             return false;
         }
@@ -747,6 +747,44 @@ void TestTableModule() {
            "table module reads the set-2 row");
     Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
            "table module uses a buffer device address");
+}
+
+bool HasDecoration(std::span<const u32> words, spv::Decoration decoration);
+
+void TestTableDrawIdModule() {
+    // BB_V2_TABLE_DRAW_ID: the vertex stage reads the pushed base row plus gl_DrawID and writes
+    // it to the flat varying the fragment stage reads (DrawIndex is vertex-stage only). The
+    // capability is declared only by the module that reads the builtin.
+    GcnInst load = Make("BUFFER_LOAD_UBYTE", Encoding::MUBUF, InstCategory::VectorMemory);
+    load.control.mubuf.count = 1;
+    load.control.mubuf.size = 1;
+    load.control.mubuf.offset = 0;
+    Src(load, 0, OperandField::VectorGPR, 0);
+    Src(load, 1, OperandField::VectorGPR, 4);
+    Src(load, 2, OperandField::ScalarGPR, 4);
+    Src(load, 3, OperandField::ScalarGPR, 8);
+    Dst(load, 0, OperandField::VectorGPR, 4);
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{load, end};
+
+    for (const Spirv::Stage stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!Generate(insts, stage, words, error, nullptr, nullptr, 64, nullptr, nullptr, false,
+                      nullptr, nullptr, nullptr, true, nullptr, nullptr, true)) {
+            continue;
+        }
+        const bool vertex = stage == Spirv::Stage::Vertex;
+        Expect(Validate(words), vertex ? "table draw-id vertex module validates"
+                                      : "table draw-id fragment module validates");
+        // Both halves of the interface carry Flat: the fragment input requires it for an
+        // integer varying, and the vertex output names the same decoration.
+        Expect(HasDecoration(words, spv::Decoration::Flat),
+               vertex ? "the vertex stage writes the row varying flat"
+                      : "the fragment stage reads the row as a flat varying");
+        Expect(vertex == HasCapability(words, spv::Capability::DrawParameters),
+               "only the vertex module declares DrawParameters");
+    }
 }
 
 bool HasExtension(std::span<const u32> words, std::string_view name) {
@@ -3691,6 +3729,7 @@ int main() {
     TestVectorShiftB64();
     TestByteBufferLoad();
     TestTableModule();
+    TestTableDrawIdModule();
     TestBufferSubDwordStore();
     TestSampleInterpCapability();
     TestFlatInterpInput();

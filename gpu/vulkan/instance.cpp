@@ -277,6 +277,7 @@ void Instance::CreateDevice() {
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     features = bine_query.get().features;
     const auto& bine_vk11 = bine_query.get<vk::PhysicalDeviceVulkan11Features>();
+    vk11_features = bine_vk11;
     vk12_features = bine_query.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = bine_query.get<vk::PhysicalDeviceVulkan13Features>();
 
