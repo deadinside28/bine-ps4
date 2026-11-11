@@ -379,8 +379,8 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                         if ((descriptor.table_mask & (1u << i)) == 0) {
                             continue;
                         }
-                        const u32 table_binding = Shader::AbiV2::ConstantTableBinding(
-                            stage->sw_stage == Shader::SwStage::Vertex, descriptor.source[i]);
+                        const u32 table_binding = Shader::AbiV2::ConstantTableBindingForSlot(
+                            ShaderV2::StageSlot(u32(stage->sw_stage)), descriptor.source[i]);
                         const auto it = std::find_if(v2_tables.begin(), v2_tables.end(),
                                                      [table_binding](const auto& entry) {
                                                          return entry.first == table_binding;

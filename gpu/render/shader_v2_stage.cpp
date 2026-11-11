@@ -80,8 +80,42 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
                           std::span<const Gcn::ClipUserData> clip_planes,
                           std::span<const u32> code,
                           GcnV2::Spirv::VertexStageInfo& out, std::string& reason) {
-    if (info.hw_stage != Shader::HwStage::Vertex ||
-        info.sw_stage != Shader::SwStage::Vertex || runtime.sw_stage != Shader::SwStage::Vertex) {
+    if (info.sw_stage == Shader::SwStage::TessellationEval &&
+        info.hw_stage == Shader::HwStage::Vertex) {
+        // The domain stage is a Vulkan tessellation evaluation program: it has no vertex
+        // prologue or fetch shader, but it writes the same vertex output block as a vertex
+        // shader (the domain program runs in the VS slot), so it needs the draw's position
+        // epilogue registers, POS1..3 export map and its image/sampler specializations.
+        const auto& vs = runtime.hw.vs;
+        out.depth_negative_one_to_one = vs.emulate_depth_negative_one_to_one;
+        out.clip_disabled = vs.clip_disable;
+        out.max_viewport_width = profile.max_viewport_width;
+        out.max_viewport_height = profile.max_viewport_height;
+        out.motion_vectors = vs.motion_vectors;
+        if (out.motion_vectors) {
+            out.motion_params_address = Shader::MotionVectors::params_address;
+            out.motion_positions_address = Shader::MotionVectors::positions_address;
+            if (out.motion_params_address == 0 || out.motion_positions_address == 0) {
+                reason = "vs_motion_address";
+                return false;
+            }
+        }
+        out.exports = GcnV2::Spirv::VertexExportMapFromControl(output_control);
+        bool force_degamma = false;
+        if (!FillSamplerSpecs(info, code, out.samplers, force_degamma)) {
+            return false;
+        }
+        if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
+            return false;
+        }
+        reason.clear();
+        return true;
+    }
+    const bool vertex_class = info.hw_stage == Shader::HwStage::Vertex ||
+                              info.hw_stage == Shader::HwStage::Export ||
+                              info.hw_stage == Shader::HwStage::Local;
+    if (!vertex_class || info.sw_stage != Shader::SwStage::Vertex ||
+        runtime.sw_stage != Shader::SwStage::Vertex) {
         reason = "vs_stage";
         return false;
     }
@@ -238,6 +272,19 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.base_vertex_sgpr = base_vertex_sgpr != -1 ? u32(base_vertex_sgpr) : GcnV2::Spirv::VertexStageInfo::NoSgpr;
     out.base_instance_sgpr =
         base_instance_sgpr != -1 ? u32(base_instance_sgpr) : GcnV2::Spirv::VertexStageInfo::NoSgpr;
+    bool force_degamma = false;
+    if (!FillSamplerSpecs(info, code, out.samplers, force_degamma)) {
+        return false;
+    }
+    if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
+        return false;
+    }
+    reason.clear();
+    return true;
+}
+
+bool BuildAuxStageImageSpecs(const Shader::Info& info, std::span<const u32> code,
+                             GcnV2::Spirv::VertexStageInfo& out, std::string& reason) {
     bool force_degamma = false;
     if (!FillSamplerSpecs(info, code, out.samplers, force_degamma)) {
         return false;
@@ -531,13 +578,13 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
         std::string detail;
         if (GcnV2::BuildProgramPlan(code, plan, reason, detail)) {
             set->built = true;
-            const bool vertex = info.hw_stage == Shader::HwStage::Vertex;
+            const u32 stage_slot = ShaderV2::StageSlot(u32(info.sw_stage));
             for (const auto& resource : plan.resources) {
                 if (resource.kind != GcnV2::Plan::ResourceKind::Image &&
                     resource.kind != GcnV2::Plan::ResourceKind::Sampler) {
                     continue;
                 }
-                PlanImageSlot slot{resource.slot, ShaderV2::MakeDescriptor(resource, vertex)};
+                PlanImageSlot slot{resource.slot, ShaderV2::MakeDescriptor(resource, stage_slot)};
                 if (resource.kind == GcnV2::Plan::ResourceKind::Sampler) {
                     set->samplers.push_back(slot);
                 } else {
@@ -759,6 +806,8 @@ bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
     return true;
 }
 
+} // namespace
+
 /// The v2 image emitter lowers 2D/2D-array float sampled images, and with the image
 /// specialization (BB_V2_EXTENDED_IMAGES, on by default) also 1D/1D-array/3D/cube views and
 /// integer (UInt/SInt) texels. Stages whose bound T#/S# still require an MSAA view, a number
@@ -804,8 +853,6 @@ bool StageImagesCompatible(const Shader::Info& stage, std::string& reason) {
     return true;
 }
 
-} // namespace
-
 bool PairCompatibleVertex(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                           std::string& reason) {
     if (vs.hw_stage != Shader::HwStage::Vertex) {
@@ -818,31 +865,11 @@ bool PairCompatibleVertex(const Shader::Info& vs, const Shader::RuntimeInfo& vs_
     return VertexStageCompatible(vs_runtime, reason);
 }
 
-bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
-                    const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
-                    std::span<const Shader::PsColorBuffer> fs_key_colors,
-                    const Shader::Profile& profile, u32 v2_stages,
-                    const FragmentInterface& v2_fs_iface, std::string& reason) {
-    if (vs.hw_stage != Shader::HwStage::Vertex || fs.hw_stage != Shader::HwStage::Fragment) {
-        reason = "stage";
-        return false;
-    }
-    // A mixed pair keeps the old module for the stage the translator refused; that module carries
-    // its own vertex fetch, interpolation prologue and epilogues, so only the replaced stage's
-    // runtime state constrains the pair.
-    const bool v2_vs = (v2_stages & (1u << u32(Shader::SwStage::Vertex))) != 0;
-    const bool v2_fs = (v2_stages & (1u << u32(Shader::SwStage::Fragment))) != 0;
-    if (!v2_vs && !v2_fs) {
-        reason = "no_v2_stage";
-        return false;
-    }
-    if (v2_vs && (!VertexStageCompatible(vs_runtime, reason) || !StageImagesCompatible(vs, reason))) {
-        return false;
-    }
-    if (!v2_fs) {
-        reason.clear();
-        return true;
-    }
+bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
+                              u64 vs_pgm_hash, bool vs_motion_vectors,
+                              std::span<const Shader::PsColorBuffer> fs_key_colors,
+                              const Shader::Profile& profile,
+                              const FragmentInterface& v2_fs_iface, std::string& reason) {
     if (!StageImagesCompatible(fs, reason)) {
         return false;
     }
@@ -862,7 +889,7 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     // BB_SHADER_V2_PAIR_DIFF=1 re-enables the refusal so =verify can retest the pairs.
     static const bool pair_diff_refusal = bb_env_on("BB_SHADER_V2_PAIR_DIFF");
     for (const auto& pair : verify_diff_pairs) {
-        if (pair_diff_refusal && vs.pgm_hash == pair[0] && fs.pgm_hash == pair[1]) {
+        if (pair_diff_refusal && vs_pgm_hash == pair[0] && fs.pgm_hash == pair[1]) {
             reason = "pair_verify_diff";
             return false;
         }
@@ -871,7 +898,7 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     // Off by default now; =1 keeps the v1 fragment module on motion draws (the legacy refusal).
     static const bool refuse_fs_motion = bb_env_on("BB_V2_REFUSE_FS_MOTION");
     if (f.motion_vectors &&
-        (refuse_fs_motion || !vs_runtime.hw.vs.motion_vectors ||
+        (refuse_fs_motion || !vs_motion_vectors ||
          Shader::MotionVectors::positions_address == 0)) {
         reason = "fs_motion";
         return false;
@@ -1016,6 +1043,36 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     }
     reason.clear();
     return true;
+}
+
+bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
+                    const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
+                    std::span<const Shader::PsColorBuffer> fs_key_colors,
+                    const Shader::Profile& profile, u32 v2_stages,
+                    const FragmentInterface& v2_fs_iface, std::string& reason) {
+    if (vs.hw_stage != Shader::HwStage::Vertex || fs.hw_stage != Shader::HwStage::Fragment) {
+        reason = "stage";
+        return false;
+    }
+    // A mixed pair keeps the old module for the stage the translator refused; that module carries
+    // its own vertex fetch, interpolation prologue and epilogues, so only the replaced stage's
+    // runtime state constrains the pair.
+    const bool v2_vs = (v2_stages & (1u << u32(Shader::SwStage::Vertex))) != 0;
+    const bool v2_fs = (v2_stages & (1u << u32(Shader::SwStage::Fragment))) != 0;
+    if (!v2_vs && !v2_fs) {
+        reason = "no_v2_stage";
+        return false;
+    }
+    if (v2_vs && (!VertexStageCompatible(vs_runtime, reason) || !StageImagesCompatible(vs, reason))) {
+        return false;
+    }
+    if (!v2_fs) {
+        reason.clear();
+        return true;
+    }
+    return FragmentStageCompatible(fs, fs_runtime, vs.pgm_hash,
+                                   vs_runtime.hw.vs.motion_vectors, fs_key_colors, profile,
+                                   v2_fs_iface, reason);
 }
 
 } // namespace Vulkan::ShaderV2

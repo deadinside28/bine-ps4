@@ -38,14 +38,27 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                     const GcnV2::Spirv::FragmentStageInfo* fragment,
                                     const GcnV2::Spirv::FloatModes& float_modes,
                                     const GcnV2::Inject::Program* injection, bool table,
-                                    bool table_draw_id) {
+                                    bool table_draw_id,
+                                    const GcnV2::Spirv::TessellationInfo* tess,
+                                    const GcnV2::Spirv::GeometryInfo* geometry,
+                                    bool multistage) {
     if (!ShaderV2::Enabled() || code.empty()) {
         return;
     }
-    // Only the plain vertex and fragment stages of a Vs draw: the same hardware stages serve as
-    // the copy shader or a tessellation evaluation program in the other configurations.
-    if (info.sw_stage != Shader::SwStage::Vertex &&
-        info.sw_stage != Shader::SwStage::Fragment) {
+    // The plain Vs pair, and (BB_V2_MULTISTAGE) the local/hull/domain and export/geometry
+    // stages of the tessellation and geometry configurations.
+    switch (info.sw_stage) {
+    case Shader::SwStage::Vertex:
+    case Shader::SwStage::Fragment:
+        break;
+    case Shader::SwStage::TessellationControl:
+    case Shader::SwStage::TessellationEval:
+    case Shader::SwStage::Geometry:
+        if (!multistage) {
+            return;
+        }
+        break;
+    default:
         return;
     }
     if (info.sw_stage == Shader::SwStage::Vertex && vertex == nullptr) {
@@ -64,7 +77,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
                                         &float_modes, injection, table, table_draw_id,
-                                        std::nullopt, profile.subgroup_size);
+                                        std::nullopt, profile.subgroup_size, tess, geometry,
+                                        multistage);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
         ShaderV2::NoteModuleRefusal(key, generated.reason);
@@ -106,7 +120,12 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
     // draw state and the run's switches. An injected module is not recorded: its content comes
     // from the mod's file at run time, and an injected pipeline is never saved either.
-    if (injection == nullptr) {
+    // A multi-stage module is not recorded for rebuilding: its stage state is the whole
+    // pipeline's draw state (tessellation constants, ring map), not one stage's vertex/SPI
+    // info, and a plain rebuild would not reproduce the tessellation/geometry modules.
+    if (injection == nullptr && !multistage &&
+        (info.sw_stage == Shader::SwStage::Vertex ||
+         info.sw_stage == Shader::SwStage::Fragment)) {
         PipelineStore::SaveShaderV2Input(info, u32(info.sw_stage), stage_state, vertex, fragment,
                                          float_modes, generated.bindless, table, code,
                                          generated.table_draw_id);
@@ -157,7 +176,16 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     const auto& regs = *selection.regs;
     const auto* vs = selection.infos[u32(Shader::SwStage::Vertex)];
     const auto* fs = selection.infos[u32(Shader::SwStage::Fragment)];
-    if (regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs) {
+    using Vgt = Gcn::ShaderStageEnable::VgtStages;
+    if (regs.stage_enable.raw != Vgt::Vs) {
+        // BB_V2_MULTISTAGE: the LsHs and EsGs configurations translate as a whole pipeline (the
+        // local/export program as the vertex stage, the hull/domain or geometry programs around
+        // it). The combined LsHsEsGs configuration is not modelled yet.
+        if ((regs.stage_enable.raw == Vgt::LsHs || regs.stage_enable.raw == Vgt::EsGs) &&
+            !bb_env_off("BB_V2_MULTISTAGE")) {
+            TryV2MultiStage(selection);
+            return;
+        }
         // The v2 modules implement the plain vertex and fragment stages only: in the other
         // configurations the vertex program runs as an export/local shader next to its geometry,
         // hull or tessellation stages. Counted per pair and mode so the class is not silently
