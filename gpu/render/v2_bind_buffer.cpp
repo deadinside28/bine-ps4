@@ -249,9 +249,15 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         const u64 alignment = instance.StorageMinAlignment();
         const u64 offset_aligned = Common::AlignDown(offset, alignment);
         const u64 adjust = offset - offset_aligned;
-        const bool offset_ok = adjust == 0 || V2OffsetsExclusive(pipeline, stage);
+        // PushData::buf_offsets holds NUM_BUFFERS bytes. The plan accepts a slot above it only
+        // on a host that needs no offsets (BindablePlan); such a bind must skip the write, and
+        // a nonzero adjust it cannot express falls back to a null range like a mixed pair.
+        const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
+        const bool offset_ok = adjust == 0 || (V2OffsetsExclusive(pipeline, stage) && offset_fits);
         if (offset_ok) {
-            ctx.push_data.AddOffset(resource.offset_index, u32(adjust));
+            if (offset_fits) {
+                ctx.push_data.AddOffset(resource.offset_index, u32(adjust));
+            }
             buffer_infos.emplace_back(
                 buffer->Handle(), offset_aligned,
                 std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
@@ -433,11 +439,15 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         // descriptor can start at the alignment. A mixed pair's old stage writes the same bytes
         // by its own buffer index; a nonzero offset is only passed when no old stage of this
         // draw binds buffers.
-        const bool offset_ok = adjust == 0 || V2OffsetsExclusive(pipeline, stage);
+        // See the direct path above: a slot past PushData::buf_offsets has no byte to write.
+        const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
+        const bool offset_ok = adjust == 0 || (V2OffsetsExclusive(pipeline, stage) && offset_fits);
         if (buffer != nullptr && offset_ok) {
             // The module reads the same stage-split index (spirv_interface.cpp BufferOffset):
             // a vertex stage counts down from NUM_BUFFERS - 1 like the old backend's slots.
-            ctx.push_data.AddOffset(resource.offset_index, u32(adjust));
+            if (offset_fits) {
+                ctx.push_data.AddOffset(resource.offset_index, u32(adjust));
+            }
             // The old path's descriptor: min(size + adjust, buffer->SizeBytes() -
             // offset_aligned). No 1 MiB cap: a larger range binds like any other.
             buffer_infos.emplace_back(

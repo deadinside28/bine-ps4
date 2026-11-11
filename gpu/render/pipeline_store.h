@@ -66,7 +66,10 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 // 25: the record carries the upscale hints and a sampler descriptor its surface-UV flag;
 // 26: rebuild cached v2 modules after restoring table+image_mods refusal and non-2D LUT gating;
 // 27: the module declares the draw T#'s dimension and sampled type (ImageSpecialization).
-constexpr u32 ShaderV2ModuleVersion = 27u;
+// 28: coarse derivatives and the LOD clamp lower (BB_V2_IMAGE_MODS), formatted V# formats are
+//     part of the module key and read through a BufferFormatFetcher, and a buffer slot above
+//     NUM_BUFFERS is no longer refused on a host that needs no PushData::buf_offsets.
+constexpr u32 ShaderV2ModuleVersion = 28u;
 
 /// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
