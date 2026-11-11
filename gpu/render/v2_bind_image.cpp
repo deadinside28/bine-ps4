@@ -801,12 +801,24 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 bundle_cache = std::make_shared<V2MaterialBundleCache>();
             }
             material_cache = bundle_cache.get();
+            const u64 cur_wide = texture_cache.WideRangeGeneration();
+            const u64 cur_release_epoch = Bindless::ReleaseEpoch();
+            V2Cost::MaterialEpoch(cur_release_epoch);
             if (V2MaterialBundleEntry* entry = material_cache->Find(
                     material_bucket, stage.pgm_hash, material_flat_hash, material_chunk_hash,
-                    bind_state_sig, texture_cache.WideRangeGeneration(),
-                    Bindless::ReleaseEpoch(), bind_border_base)) {
+                    bind_state_sig, cur_release_epoch, bind_border_base)) {
+                const bool wide_ok = entry->wide_generation == cur_wide;
                 bool holds = true;
                 for (u32 k = 0; k < entry->num_images && holds; ++k) {
+                    const V2MaterialImage& cached = entry->images[k];
+                    // A wide-range invalidation says only that some range moved: the bundle
+                    // still holds while every image's own range generation is the one stored.
+                    if (!wide_ok &&
+                        texture_cache.RangeGeneration(cached.guest_address, cached.guest_size) !=
+                            cached.range_generation) {
+                        holds = false;
+                        break;
+                    }
                     const VideoCore::ImageId raw_id = entry->images[k].raw_id;
                     auto& raw = texture_cache.GetImage(raw_id);
                     const VideoCore::ImageId image_id = raw.depth_id ? associate(raw_id) : raw_id;
@@ -834,6 +846,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     }
                 }
                 if (holds) {
+                    if (!wide_ok) {
+                        // The remaining draws of the frame compare against this generation and
+                        // pay no per-image RangeGeneration walk.
+                        entry->wide_generation = cur_wide;
+                    }
                     BB_SECTION(V2Material);
                     V2Cost::MaterialHit();
                     for (const u16 index : stage_summary.non_image_descriptors) {
@@ -850,9 +867,10 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     set_writes.resize(write_index);
                     return;
                 }
+                V2Cost::MaterialStale();
             }
             // Eligible but the bundle was not found (or its images moved): the full path binds.
-            V2Cost::MaterialMiss();
+            V2Cost::MaterialMiss(material_flat_hash ^ material_chunk_hash);
         } else {
             // No usable key (a table word outside stage A's snapshot and chunk tracking off).
             V2Cost::MaterialUnhashed();
@@ -1469,7 +1487,12 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 material_image_count >= material_images.size()) {
                 material_populate = false;
             } else {
-                material_images[material_image_count++] = {raw_image_id, image_id};
+                const auto& material_raw = texture_cache.GetImage(raw_image_id);
+                const VAddr material_address = material_raw.info.guest_address;
+                const u64 material_size = material_raw.info.guest_size;
+                material_images[material_image_count++] = {
+                    raw_image_id, image_id, material_address, material_size,
+                    texture_cache.RangeGeneration(material_address, material_size)};
             }
         }
         if (can_populate_set) {

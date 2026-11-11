@@ -22,10 +22,16 @@
 namespace Vulkan {
 
 /// One sampled image of a cached bundle: the raw image the T# resolved to and the image bound
-/// after the depth association of a stencil view (both ids as the binder uses them).
+/// after the depth association of a stencil view (both ids as the binder uses them). The guest
+/// range and its RangeGeneration let a hit revalidate the image after a wide-range invalidation
+/// without throwing the whole bundle away (the same rule the image memo uses: a generation that
+/// stayed the same over the range means the bytes did not move).
 struct V2MaterialImage {
     VideoCore::ImageId raw_id{};
     VideoCore::ImageId image_id{};
+    VAddr guest_address = 0;
+    u64 guest_size = 0;
+    u64 range_generation = 0;
 };
 
 /// The bundle of one stage at one material table state: the complete set-1 push block and the
@@ -35,6 +41,8 @@ struct V2MaterialBundleEntry {
     u64 flat_hash = 0;  ///< the masked user-data words the image/sampler descriptors read
     u64 chunk_hash = 0; ///< the ChunkEpoch digests of their guest tables (table descriptors)
     u64 state_sig = 0;  ///< per-draw sampler/image state: bias, anisotropy, upscaler, border
+    /// The TextureCache wide-range generation the entries below were validated against. Not a
+    /// key: a hit whose generation moved rechecks each image's own range and refreshes this.
     u64 wide_generation = 0;
     u64 release_epoch = 0;
     u64 border_base = 0; ///< Regs().ta_bc_base: the cached samplers' border-colour table
@@ -54,10 +62,12 @@ public:
     static constexpr u32 Sets = 512;
     static constexpr u32 Ways = 4;
 
-    /// The entry matching the key exactly, or null. A hit takes a new use serial.
+    /// The entry matching the key exactly, or null. A hit takes a new use serial. The wide target
+    /// generation is not part of the key: it changes when anything anywhere invalidated, and the
+    /// caller revalidates the bundle's own image ranges instead and refreshes the entry.
     [[nodiscard]] V2MaterialBundleEntry* Find(u64 bucket, u64 pgm_hash, u64 flat_hash,
-                                              u64 chunk_hash, u64 state_sig, u64 wide_generation,
-                                              u64 release_epoch, u64 border_base);
+                                              u64 chunk_hash, u64 state_sig, u64 release_epoch,
+                                              u64 border_base);
     /// A fresh entry in the bucket: an invalid way first, else the least recently used one.
     [[nodiscard]] V2MaterialBundleEntry& Insert(u64 bucket);
 

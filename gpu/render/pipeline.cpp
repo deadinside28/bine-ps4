@@ -211,8 +211,9 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 }
                 const u32 end = resource.table_offset[i] + u32(sizeof(u32));
                 const u32 aligned_end = (end + 3u) & ~3u;
-                summary.root_max_bytes[root] =
-                    std::max(summary.root_max_bytes[root], aligned_end);
+                // No root_max_bytes: this V# table is only read on the CPU (V2BindTables::Resolve
+                // and stage A's snapshot), so stage A copies it into the packet blob instead of
+                // allocating and flushing a constant-ring slice no GPU descriptor names.
                 summary.pending_read_bytes[root] =
                     std::max(summary.pending_read_bytes[root], aligned_end);
                 summary.pending_read_mask |= (1u << root);
