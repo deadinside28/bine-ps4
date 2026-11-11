@@ -422,10 +422,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
             return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
         }
         // BB_BIND_MEMO_FAST: an in-place answer does not depend on what the CPU wrote elsewhere
-        // since; it stays right for the rest of the frame it was resolved in.
+        // since; it stays right for the rest of the frame it was resolved in. =0 keeps the old
+        // epoch-only rule (the A arm of an A/B on one binary).
         const u32 bine_curFrame =
             static_cast<u32>(BbStats::frame_number.load(std::memory_order_relaxed));
-        if (bine_othersMatch && !bine_memo.value.vram && bine_memo.value.frame == bine_curFrame) {
+        if (bine_othersMatch && !bine_memo.value.vram && bine_memo.value.frame == bine_curFrame &&
+            BindMemoFastOn()) {
             if (BindMemoFastVerify()) {
                 bine_bindMemoVerify = {bine_memo.value.buffer, bine_memo.value.offset};
             } else {
