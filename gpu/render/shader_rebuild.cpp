@@ -58,10 +58,8 @@
 #include "render/shader_capture.h"
 #include "render/shader_v2.h"
 #include "render/shader_v2_input.h"
-#include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/profile.h"
-#include "shader/recompiler.h"
 #include "shader/specialization.h"
 #include "render/shader_rebuild_internal.h"
 
@@ -149,55 +147,12 @@ void RunTasks(const fs::path& dir, const fs::path& staging, const std::vector<Im
 #endif
 
 /// Translates one record again with `profile`; nullopt when its memory cannot be mapped.
+/// The legacy (v1) translator is gone (14C): an old `.in` record has no rebuild path, and its
+/// module is never bound again, so the record is skipped (the caller leaves it as it is).
 std::optional<Translated> Translate(BbShaderCapture::Input& in, const Shader::Profile& profile) {
-    Shader::MotionVectors::params_address = in.params_address;
-    Shader::MotionVectors::positions_address = in.positions_address;
-    auto regions = in.regions;
-    regions.push_back({in.pgm_base, std::vector<u8>(reinterpret_cast<const u8*>(in.code.data()),
-                                                    reinterpret_cast<const u8*>(in.code.data()) +
-                                                        in.code.size() * sizeof(u32))});
-    GuestMemory memory;
-    if (!memory.Map(regions)) {
-        return std::nullopt;
-    }
-    auto runtime_info = in.runtime_info;
-    runtime_info.NormalizeColorBuffers(profile.needs_unorm_fixup); // recorded before it was
-    if (in.hw_stage == Shader::HwStage::Geometry) {
-        runtime_info.hw.gs.vs_copy = in.vs_copy;
-    }
-    const std::span<const u32> guest_code{reinterpret_cast<const u32*>(in.pgm_base),
-                                          in.code.size()};
-    Shader::Info info{in.hw_stage, in.sw_stage,
-                      Shader::ShaderParams{std::span<const u32, 16>{in.user_data}, guest_code,
-                                           in.pgm_hash}};
-    Shader::flat_buf_replay = &in.flat;
-    static Shader::Pools pools;
-    // Recorded before the vertex stage had a fixed start: translated at it (the start the game's
-    // draws look up now).
-    auto bindings = Shader::Backend::StageStart(in.sw_stage == Shader::SwStage::Vertex, in.bindings);
-    const auto program = Shader::TranslateProgram(guest_code, pools, info, runtime_info, profile);
-    if (info.fetch_shader_invalid) {
-        Shader::flat_buf_replay = nullptr;
-        return std::nullopt; // its fetch shader does not decode: no module to keep
-    }
-    Translated out;
-    out.spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
-    if (Shader::SpirvOpt::Enabled()) {
-        std::string error;
-        if (!Shader::SpirvOpt::Optimize(out.spv, &error, in.pgm_hash,
-                                       HashCombine(in.pgm_hash, u64(in.perm_idx)))) {
-            static std::atomic<u32> reported{0};
-            if (reported.fetch_add(1) < 8) {
-                std::printf("SPIRV-Tools: shader %#llx permutation %zu: %s (keeping the original)\n",
-                            (unsigned long long)in.pgm_hash, in.perm_idx, error.c_str());
-            }
-        }
-    }
-    Shader::flat_buf_replay = nullptr;
-    Serialization::Archive archive;
-    info.Serialize(archive);
-    out.info = archive.TakeOff();
-    return out;
+    (void)in;
+    (void)profile;
+    return std::nullopt;
 }
 
 /// A permutation's metadata with the new compiler's info and this build's binary version

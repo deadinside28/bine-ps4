@@ -43,10 +43,8 @@
 #include "render/pipeline_store.h"
 #include "render/shader_capture.h"
 #include "render/shader_scan.h"
-#include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/profile.h"
-#include "shader/recompiler.h"
 #include "shader/specialization.h"
 
 namespace BbShaderRebuild {

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2: the auxiliary SPIR-V emitters (rect/quad list tessellation and the
-// clip-distance discard fragment shader) against the legacy backend, and PopulateInfoFromV2 on
-// synthetic vertex, fragment and compute programs. The modules are validated with SPIRV-Tools
+// clip-distance discard fragment shader), and PopulateInfoFromV2 on synthetic vertex, fragment
+// and compute programs. The modules are validated with SPIRV-Tools
 // when it is linked (gcn-spirv-test's setup); the metadata is checked field by field, including
 // a T#/S# pair read from a guest constant table and refreshed after the table changed.
 #include <algorithm>
@@ -18,8 +18,6 @@
 #include "gcn/sharps.h"
 #include "render/shader_v2.h"
 #include "render/v2_stage_info.h"
-#include "shader/backend/spirv/emit_spirv_discard_frag.h"
-#include "shader/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader/info.h"
 #include "shader/profile.h"
 // RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
@@ -162,33 +160,24 @@ void TestAuxTessShaders() {
     struct Case {
         const char* name;
         GcnV2::Spirv::AuxTessKind kind;
-        Shader::Backend::SPIRV::AuxShaderType legacy;
     };
     const std::array cases{
-        Case{"quad-list TCS", GcnV2::Spirv::AuxTessKind::QuadListTCS,
-             Shader::Backend::SPIRV::AuxShaderType::QuadListTCS},
-        Case{"rect-list TCS", GcnV2::Spirv::AuxTessKind::RectListTCS,
-             Shader::Backend::SPIRV::AuxShaderType::RectListTCS},
-        Case{"passthrough TES", GcnV2::Spirv::AuxTessKind::PassthroughTES,
-             Shader::Backend::SPIRV::AuxShaderType::PassthroughTES},
+        Case{"quad-list TCS", GcnV2::Spirv::AuxTessKind::QuadListTCS},
+        Case{"rect-list TCS", GcnV2::Spirv::AuxTessKind::RectListTCS},
+        Case{"passthrough TES", GcnV2::Spirv::AuxTessKind::PassthroughTES},
     };
     for (const Case& test : cases) {
         const std::vector<u32> v2 = GcnV2::Spirv::EmitAuxTessShader(test.kind, fs);
-        const std::vector<u32> v1 =
-            Shader::Backend::SPIRV::EmitAuxilaryTessShader(test.legacy, fs);
         Expect(!v2.empty(), std::string(test.name) + ": module produced");
         ExpectEq(v2.front(), 0x07230203u, std::string(test.name) + ": SPIR-V magic");
         Expect(Validate(v2, SPV_ENV_VULKAN_1_3), std::string(test.name) + ": validates");
-        Expect(OpcodeSequence(v2) == OpcodeSequence(v1),
-               std::string(test.name) + ": opcode sequence matches the legacy emitter");
         Expect(DecoratedLocations(v2) == expected,
                std::string(test.name) + ": input/output locations are the slots' OFFSETs");
     }
 
     // The quad-list control points are reordered (1, 2, 0, 3), the rect list's fourth vertex is
-    // the interpolated one and the evaluation shader indexes int(v) * 2 + int(u): those are
-    // vector-shuffle/constant forms the opcode sequence above already fixes against the old
-    // emitter; the two TCS modules differ in structure, so they cannot be confused.
+    // the interpolated one and the evaluation shader indexes int(v) * 2 + int(u); the two TCS
+    // modules differ in structure, so they cannot be confused.
     const std::vector<u32> quad =
         GcnV2::Spirv::EmitAuxTessShader(GcnV2::Spirv::AuxTessKind::QuadListTCS, fs);
     const std::vector<u32> rect =
@@ -233,12 +222,8 @@ void TestDiscardFragmentShader() {
 
     for (const Case& test : std::array{one, two}) {
         const std::vector<u32> v2 = GcnV2::Spirv::EmitDiscardFragmentShader(test.outputs);
-        const std::vector<u32> v1 =
-            Shader::Backend::SPIRV::EmitDiscardFragmentShader(test.outputs);
         Expect(!v2.empty(), std::string(test.name) + ": module produced");
         Expect(Validate(v2, SPV_ENV_VULKAN_1_3), std::string(test.name) + ": validates");
-        Expect(OpcodeSequence(v2) == OpcodeSequence(v1),
-               std::string(test.name) + ": opcode sequence matches the legacy emitter");
         Expect(DecoratedLocations(v2) == test.locations,
                std::string(test.name) + ": one input per clip plane location");
         // One demote per negative plane, in the clip component's location.
