@@ -16,6 +16,7 @@
 
 #include "gcn/formats.h"
 #include "gcn/sharps.h"
+#include "render/shader_v2.h"
 #include "render/v2_stage_info.h"
 #include "shader/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader/backend/spirv/emit_spirv_quad_rect.h"
@@ -31,7 +32,15 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#include "shader/v2/spirv/spirv.h"
 #include "shader/v2/spirv/spirv_aux.h"
+
+extern "C" {
+// test_gpu_runtime_stubs.cpp: the renderer tests have no guest process; a test installs the
+// guest ranges the descriptor resolver asks about.
+extern int (*bb_test_memory_is_mapped)(uintptr_t, uint64_t);
+extern void (*bb_test_memory_read_backing)(uintptr_t, void*, uint64_t);
+}
 
 #ifdef BB_HAVE_SPIRV_TOOLS
 #include <spirv-tools/libspirv.h>
@@ -289,6 +298,14 @@ u64 Mimg(u32 opcode, u32 dmask, u32 vaddr, u32 vdst, u32 srsrc, u32 ssamp) {
     return word;
 }
 
+/// DS_SWIZZLE_B32: DS opcode 53, encoding 0x36; the swizzle fields are OFFSET0/OFFSET1
+/// (the old and v2 translators read the mode from them).
+u64 DsSwizzle(u32 offset0, u32 offset1, u32 vaddr, u32 vdst) {
+    return (0x36ull << 26) | (53ull << 18) | (u64(offset0 & 0xFFu)) |
+           (u64(offset1 & 0xFFu) << 8) | (u64(vaddr & 0xFFu) << 32) |
+           (u64(vdst & 0xFFu) << 56);
+}
+
 void Append(std::vector<u32>& words, u32 instruction) {
     words.push_back(instruction);
 }
@@ -334,6 +351,19 @@ Gcn::Image MakeImage(u32 width, u32 height) {
     return image;
 }
 
+// The T#/S# table this test builds lives in host memory; the v2 descriptor resolver asks the
+// runtime whether the guest range is mapped, so the test answers for exactly that range.
+uintptr_t GuestTableLo = 0;
+uint64_t GuestTableBytes = 0;
+
+int GuestTableMapped(uintptr_t address, uint64_t size) {
+    return address >= GuestTableLo && address + size <= GuestTableLo + GuestTableBytes;
+}
+
+void GuestTableRead(uintptr_t address, void* out, uint64_t size) {
+    std::memcpy(out, reinterpret_cast<const void*>(address), size);
+}
+
 Gcn::Sampler MakeSampler() {
     Gcn::Sampler sampler{};
     sampler.clamp_x = Gcn::ClampMode::Wrap;
@@ -343,6 +373,55 @@ Gcn::Sampler MakeSampler() {
     sampler.min_lod = 0;
     sampler.max_lod = 12;
     return sampler;
+}
+
+void TestFragmentSrgbDegamma() {
+    // A plain 2-D float sRGB T# with a FORCE_DEGAMMA S# is stage state even though it looks
+    // like the ABI's default view: the host decodes sRGB, so the module must see is_srgb and
+    // skip its own software decode (v1's `img.GetNumberFmt() != Srgb`).
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    std::array<u32, 12> table{};
+    Gcn::Image image = MakeImage(64, 32);
+    image.num_format = u64(Gcn::NumberFormat::Srgb);
+    std::memcpy(table.data(), &image, sizeof(image));
+    Gcn::Sampler sampler = MakeSampler();
+    sampler.force_degamma = 1;
+    std::memcpy(table.data() + 8, &sampler, sizeof(sampler));
+    GuestTableLo = reinterpret_cast<uintptr_t>(table.data());
+    GuestTableBytes = sizeof(table);
+    bb_test_memory_is_mapped = GuestTableMapped;
+    bb_test_memory_read_backing = GuestTableRead;
+    const auto table_pointer = PointerHalf(table.data());
+    user_data[2] = table_pointer[0];
+    user_data[3] = table_pointer[1];
+
+    std::vector<u32> code;
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 4, 0, true));  // T# dwords 0..3 from s[2:3]
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 8, 4, true));  // T# dwords 4..7
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 12, 8, true)); // S# at s[12:15]
+    Append(code, Vintrp(OpV_INTERP_P2_F32, 0, 4, 0, 0));  // Param 0, smooth
+    AppendWide(code, Mimg(OpIMAGE_SAMPLE, 0xF, 8, 10, 1, 3));
+    AppendWide(code, Exp(0, 0xF, false, {0, 1, 2, 3}));
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Fragment, Shader::SwStage::Fragment);
+    runtime.hw.fs.addr_flags.persp_center_ena = 1;
+    runtime.hw.fs.num_inputs = 1;
+    runtime.hw.fs.inputs[0].param_index = 2;
+    const Shader::Profile profile{};
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0xBEAD5ull};
+    Shader::Info info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, profile), "srgb: populates");
+    GcnV2::Spirv::FragmentStageInfo stage{};
+    std::string reason;
+    Expect(Vulkan::ShaderV2::BuildFragmentStageInfo(info, runtime, profile, code, stage, reason),
+           "srgb: stage info builds");
+    ExpectEq(stage.images.size(), 1, "srgb+degamma: the image specialization is kept");
+    if (stage.images.size() == 1) {
+        Expect(stage.images[0].is_srgb, "srgb+degamma: the module is told the view decodes");
+    }
 }
 
 void TestVertexInfo() {
@@ -529,6 +608,34 @@ void TestComputeInfo() {
            "compute: workgroup id loaded");
 }
 
+/// `ShaderV2::Generate` hands `Shader::Profile::subgroup_size` to the translator: a
+/// DS_SWIZZLE_B32 program must compile with the device's 64 and be refused with the "unknown"
+/// 0 (the regression was a literal 0 in Generate, independent of the profile).
+void TestV2GenerateWaveSize() {
+    std::vector<u32> code;
+    // AND 0, OR 0, XOR 1: the bitmask-swizzle form (VADDR v4, VDST v0).
+    AppendWide(code, DsSwizzle(0x00, 0x04, 4, 0));
+    Append(code, Sopp(OpS_END_PGM));
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    const auto params = Shader::ShaderParams{std::span<const u32, 16>{user_data},
+                                             std::span<const u32>{code}, 0x5A1F2ull};
+    Shader::Info info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, params};
+    const Vulkan::ShaderV2::Generated unknown = Vulkan::ShaderV2::Generate(
+        info, code, Vulkan::ShaderV2::UserDataBindingFragment, nullptr, nullptr, false, nullptr,
+        nullptr, false, false, std::nullopt, 0);
+    Expect(!unknown.ok, "v2 Generate: DS_SWIZZLE_B32 with wave size 0 is refused");
+    Expect(unknown.reason == "wave_size", "v2 Generate: wave-size refusal reason");
+    const Vulkan::ShaderV2::Generated generated = Vulkan::ShaderV2::Generate(
+        info, code, Vulkan::ShaderV2::UserDataBindingFragment, nullptr, nullptr, false, nullptr,
+        nullptr, false, false, std::nullopt, 64);
+    Expect(generated.ok, "v2 Generate: DS_SWIZZLE_B32 with subgroup 64 compiles");
+    if (generated.ok) {
+        // Generate runs the validator; the test's own pass keeps it explicit.
+        Expect(Validate(generated.spirv, SPV_ENV_VULKAN_1_3),
+               "v2 Generate: subgroup-64 module validates");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -536,7 +643,9 @@ int main() {
     TestDiscardFragmentShader();
     TestVertexInfo();
     TestFragmentInfo();
+    TestFragmentSrgbDegamma();
     TestComputeInfo();
+    TestV2GenerateWaveSize();
     if (failures != 0) {
         std::printf("v2-aux-and-info-test: %d failure(s)\n", failures);
         return 1;

@@ -317,6 +317,10 @@ void PrintAtExit() {
 
 void Bootstrap() {
     static const bool registered = [] {
+        // The exit handler prints the refusal maps; the stats object must be constructed first,
+        // so its destructor (registered after PrintAtExit) runs last. Otherwise a noted refusal
+        // makes the handler walk freed map nodes.
+        State();
         std::atexit(PrintAtExit);
         // Proves from the log that BB_SHADER_V2 reached this process, and which programs the
         // translator may take (the exit summary is lost when a test run is killed).
@@ -673,7 +677,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    const GcnV2::Spirv::FragmentStageInfo* fragment_info, bool buffer_offsets,
                    const GcnV2::Spirv::FloatModes* float_modes,
                    const GcnV2::Inject::Program* injection, bool table, bool table_draw_id,
-                   std::optional<bool> bindless_override) {
+                   std::optional<bool> bindless_override, u32 subgroup_size) {
     Generated result;
     result.user_data_binding = user_data_binding;
     if (!Enabled() || !Allowed(info.pgm_hash)) {
@@ -730,7 +734,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             return sharp.Valid();
         };
     GcnV2::Translation translation =
-        GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr, 0,
+        GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr,
+                         subgroup_size,
                          nullptr, user_data_binding, &format_fetcher, nullptr,
                          vertex ? vertex_info : nullptr,
                          vertex ? nullptr : fragment_info, info.ud_mask.mask, vertex,

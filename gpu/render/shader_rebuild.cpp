@@ -964,7 +964,8 @@ bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile
         info, code, Vulkan::ShaderV2::UserDataBinding(record.sw_stage),
         record.has_vertex ? &record.vertex : nullptr,
         record.has_fragment ? &record.fragment : nullptr, profile.needs_buffer_offsets,
-        &record.float_modes, nullptr, record.table, record.table_draw_id, record.bindless);
+        &record.float_modes, nullptr, record.table, record.table_draw_id, record.bindless,
+        profile.subgroup_size);
     if (!generated.ok) {
         return false; // not_allowed without BB_SHADER_V2=on: tried again in such a run
     }

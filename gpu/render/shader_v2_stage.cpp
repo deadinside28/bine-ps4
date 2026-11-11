@@ -284,7 +284,8 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
                                          (u64(image.arrayed) << 16) |
                                          (u64(image.cube) << 17) |
                                          (u64(u32(image.sample)) << 18) |
-                                         (u64(image.is_srgb) << 20));
+                                         (u64(image.is_srgb) << 20) |
+                                         (u64(u32(image.num_conversion)) << 21));
         }
     }
     // The sampler specializations change the emitted code (coordinate scaling, software
@@ -448,7 +449,8 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
                                          (u64(image.arrayed) << 16) |
                                          (u64(image.cube) << 17) |
                                          (u64(u32(image.sample)) << 18) |
-                                         (u64(image.is_srgb) << 20));
+                                         (u64(image.is_srgb) << 20) |
+                                         (u64(u32(image.num_conversion)) << 21));
         }
     }
     if (!info.samplers.empty()) {
@@ -601,14 +603,13 @@ const PlanImageSet* CachedPlanImages(const Shader::Info& info, std::span<const u
 }
 
 /// The sampled type class of one T#: an integer format reads its texel words, everything else
-/// (unorm/snorm/srgb) samples as float. A number conversion the old path applies (sRGB decode) is
-/// not modelled and keeps the stage old.
+/// (unorm/snorm/srgb) samples as float. `GetNumberFmt` is already remapped to the host view's
+/// class (uscaled/sscaled read as Uint/Sint, snorm-nyz as Sint), so the module's declared image
+/// type matches the view the binder creates. A number conversion the old path applies after the
+/// fetch is module code (ImageSpecialization::num_conversion).
 bool ImageSampleClassOf(const ::Gcn::Image& tsharp, GcnV2::Spirv::ImageSpecialization& spec,
-                        std::string& reason) {
-    if (tsharp.GetNumberConversion() != ::Gcn::NumberConversion::None) {
-        reason = "image_format";
-        return false;
-    }
+                        std::string& /*reason*/) {
+    spec.num_conversion = tsharp.GetNumberConversion();
     switch (::Gcn::GetNumberClass(tsharp.GetNumberFmt())) {
     case ::Gcn::NumberClass::Uint:
         spec.sample = GcnV2::Spirv::ImageSampleClass::UInt;
@@ -703,7 +704,11 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
         // Leaving such a stage's vector empty keeps its hash -- and the module cached under it --
         // as it was before the field existed, and costs no allocation per stage info.
         if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
-            spec.sample != GcnV2::Spirv::ImageSampleClass::Float) {
+            spec.sample != GcnV2::Spirv::ImageSampleClass::Float ||
+            spec.num_conversion != ::Gcn::NumberConversion::None || spec.is_srgb) {
+            // `is_srgb` is what tells the module the host view already decodes the sRGB T#; a
+            // plain 2-D float view with the flag set would otherwise look default and the
+            // module would decode a second time (v1's `GetNumberFmt() != Srgb`).
             images.push_back(spec);
         }
     }
@@ -775,7 +780,7 @@ bool StageImagesCompatible(const Shader::Info& stage, std::string& reason) {
             reason = "image_msaa";
             return false;
         }
-        if (tsharp.GetNumberConversion() != ::Gcn::NumberConversion::None) {
+        if (tsharp.GetNumberConversion() != ::Gcn::NumberConversion::None && !extended) {
             reason = "image_format";
             return false;
         }
@@ -854,8 +859,8 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         {0x0b0acf50u, 0xcbbca5dcu},
         {0xb28f5a56u, 0xdda49e89u},
     }};
-    // BB_SHADER_V2_PAIR_DIFF=0 lifts the refusal so =verify can retest the pairs.
-    static const bool pair_diff_refusal = !bb_env_off("BB_SHADER_V2_PAIR_DIFF");
+    // BB_SHADER_V2_PAIR_DIFF=1 re-enables the refusal so =verify can retest the pairs.
+    static const bool pair_diff_refusal = bb_env_on("BB_SHADER_V2_PAIR_DIFF");
     for (const auto& pair : verify_diff_pairs) {
         if (pair_diff_refusal && vs.pgm_hash == pair[0] && fs.pgm_hash == pair[1]) {
             reason = "pair_verify_diff";
@@ -863,9 +868,8 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         }
     }
     const auto& f = fs_runtime.hw.fs;
-    // On by default: the v2 fragment motion emitter measured slower than the v1 fragment module
-    // on Bloodborne (4-run ABBA 2026-11-11, 88.0-88.7 vs 100.6-102.1 FPS). =0 opts into it.
-    static const bool refuse_fs_motion = !bb_env_off("BB_V2_REFUSE_FS_MOTION");
+    // Off by default now; =1 keeps the v1 fragment module on motion draws (the legacy refusal).
+    static const bool refuse_fs_motion = bb_env_on("BB_V2_REFUSE_FS_MOTION");
     if (f.motion_vectors &&
         (refuse_fs_motion || !vs_runtime.hw.vs.motion_vectors ||
          Shader::MotionVectors::positions_address == 0)) {
@@ -888,9 +892,21 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason = "fs_mrtz";
         return false;
     }
-    if ((f.mrtz_mask & 1) != 0 && f.z_export_format != ::Gcn::ShaderExportFormat::ABGR_32) {
-        reason = "fs_depth_format";
-        return false;
+    if ((f.mrtz_mask & 1) != 0) {
+        // Every uncompressed 32-bit Z format exports depth from src[0] (the old frontend's
+        // ExportedComponents: R_32 keeps component 0, GR_32/AR_32/ABGR_32 keep it too), and the
+        // v2 emitter writes that first source to gl_FragDepth. Zero exports nothing, so the two
+        // paths would disagree; compressed formats have no depth form.
+        switch (f.z_export_format) {
+        case ::Gcn::ShaderExportFormat::R_32:
+        case ::Gcn::ShaderExportFormat::GR_32:
+        case ::Gcn::ShaderExportFormat::AR_32:
+        case ::Gcn::ShaderExportFormat::ABGR_32:
+            break;
+        default:
+            reason = "fs_depth_format";
+            return false;
+        }
     }
     // The module reads its VINTRP attributes at the location of the SPI_PS_INPUT_CNTL slot
     // (the old backend's OFFSET); a module built for another slot layout does not name the same

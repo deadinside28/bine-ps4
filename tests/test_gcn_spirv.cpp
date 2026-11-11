@@ -1477,6 +1477,43 @@ void TestImageModifiers() {
             Expect(Validate(words), "IMAGE_SAMPLE_O: module validates");
         }
     }
+    // A runtime VGPR offset has no valid operand on OpImageSample*: the translator folds it into
+    // the normalized coordinate through the level-0 extent instead (once refused as
+    // offset-dynamic).
+    {
+        GcnInst seed = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(seed, 0, OperandField::VectorGPR, 5); // undefined v5: a runtime value
+        Dst(seed, 0, OperandField::VectorGPR, 0);
+        GcnInst sample = MakeImage("IMAGE_SAMPLE_O", MimgModifier::Offset);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{seed, sample, end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (Generate(insts, Spirv::Stage::Fragment, words, error)) {
+            Expect(Validate(words), "IMAGE_SAMPLE_O runtime offset: module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpImageQuerySizeLod), 1,
+                     "IMAGE_SAMPLE_O runtime offset: one level-0 size query");
+            ExpectEq(CountOpcode(words, spv::Op::OpImageSampleImplicitLod), 1,
+                     "IMAGE_SAMPLE_O runtime offset: one implicit sample");
+        }
+    }
+    // A gather's Offset operand needs ImageGatherExtended even when the offset is a constant:
+    // the capability covers the operand form, not a constness of its value.
+    {
+        GcnInst off = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(off, 0, OperandField::LiteralConst, 2u | (3u << 8));
+        Dst(off, 0, OperandField::VectorGPR, 0);
+        GcnInst gather = MakeImage("IMAGE_GATHER4", MimgModifier::Offset, 1);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{off, gather, end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (Generate(insts, Spirv::Stage::Fragment, words, error)) {
+            Expect(Validate(words), "IMAGE_GATHER4 constant offset: module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpImageGather), 1,
+                     "IMAGE_GATHER4 constant offset: one gather");
+        }
+    }
     // Gather LZ has no level operand in core SPIR-V; it is emulated with four explicit-LOD
     // samples at the texel centres. Both the colour and the depth-compare form must validate.
     {
@@ -2022,6 +2059,7 @@ void TestImageSpecializations() {
         Spirv::Error error;
         if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
                       nullptr, false, nullptr, nullptr, &fragment)) {
+            Expect(false, std::string(what) + ": module generated");
             return;
         }
         Expect(Validate(words), std::string(what) + ": module validates");
@@ -2206,6 +2244,53 @@ void TestImageSpecializations() {
                      nullptr, nullptr, false, nullptr, nullptr, &fragment)) {
             Expect(bare != specialized, "3-D entry changes the module");
         }
+    }
+    // A T# number conversion runs in the module after the fetch (the old frontend's
+    // ApplyReadNumberConversionVec4). SrgbToNorm takes the sRGB curve per channel; the integer
+    // Sint8ToSnormNz form converts the SInt texel bits through the odd-value rescale.
+    const auto check_conversion = [&](std::string_view what, Gcn::NumberConversion conversion,
+                                      ImageSampleClass sample, spv::Op probe, u32 want) {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        Spirv::FragmentStageInfo fragment{};
+        Spirv::ImageSpecialization entry{};
+        entry.slot = image_slot(insts);
+        entry.sample = sample;
+        entry.num_conversion = conversion;
+        fragment.images.push_back(entry);
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
+                      nullptr, false, nullptr, nullptr, &fragment)) {
+            Expect(false, std::string(what) + ": module generated");
+            return;
+        }
+        Expect(Validate(words), std::string(what) + ": module validates");
+        ExpectEq(CountOpcode(words, probe), want, std::string(what) + ": converted channels");
+        // The converted value is float; each VGPR word is its bitcast, not the raw texel bits.
+        Expect(CountOpcode(words, spv::Op::OpBitcast) >= want,
+               std::string(what) + ": converted words bitcast");
+    };
+    {
+        check_conversion("SrgbToNorm", Gcn::NumberConversion::SrgbToNorm, ImageSampleClass::Float,
+                         spv::Op::OpFOrdGreaterThan, 4);
+    }
+    {
+        check_conversion("Sint8ToSnormNz", Gcn::NumberConversion::Sint8ToSnormNz,
+                         ImageSampleClass::SInt, spv::Op::OpConvertSToF, 4);
+    }
+    {
+        // A runtime sample offset folds into the coordinate through the level-0 extent. An
+        // arrayed view's size query carries the layer, so its result has the coordinate arity
+        // (1-D array: vec2, 2-D array/cube: vec3), while the offset itself stays spatial.
+        GcnInst seed = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(seed, 0, OperandField::VectorGPR, 5); // undefined v5: a runtime value
+        Dst(seed, 0, OperandField::VectorGPR, 0);
+        const std::vector<GcnInst> insts{seed, MakeImage("IMAGE_SAMPLE_O", MimgModifier::Offset),
+                                         end};
+        check("1-D array runtime offset", insts, ImageDim::Dim1D, true, false,
+              ImageSampleClass::Float, spv::Dim::Dim1D, true);
+        check("2-D array runtime offset", insts, ImageDim::Dim2D, true, false,
+              ImageSampleClass::Float, spv::Dim::Dim2D, true);
     }
 }
 
@@ -3638,6 +3723,42 @@ void TestStageInfoCompleteness() {
                 }
             }
             ExpectEq(pow, 3u, "force_degamma: the three colour channels are decoded");
+            // The old frontend replaces the converted sample with the degamma of the raw one
+            // (resource_patching_pass.cpp:805-807): the T# conversion must not compose with it.
+            Spirv::FragmentStageInfo degamma_conversion{};
+            degamma_conversion.samplers.push_back({slot, true, true});
+            u32 image_slot = Plan::NoSlot;
+            for (const Plan::Resource& resource : plan.resources) {
+                if (resource.kind == Plan::ResourceKind::Image) {
+                    image_slot = resource.slot;
+                }
+            }
+            Expect(image_slot != Plan::NoSlot, "force_degamma with a T# conversion: image slot");
+            Spirv::ImageSpecialization image_entry{};
+            image_entry.slot = image_slot;
+            image_entry.num_conversion = Gcn::NumberConversion::UnormToUbnorm;
+            degamma_conversion.images.push_back(image_entry);
+            std::vector<u32> both_words;
+            if (Generate(insts, Spirv::Stage::Fragment, both_words, error, nullptr, nullptr, 64,
+                         nullptr, nullptr, false, nullptr, nullptr, &degamma_conversion)) {
+                Expect(Validate(both_words), "force_degamma with a T# conversion: validates");
+                ExpectEq(CountOpcode(both_words, spv::Op::OpFSub), 0u,
+                         "force_degamma replaces the T# conversion (v1 order)");
+            } else {
+                Expect(false, "force_degamma with a T# conversion: the module was generated");
+            }
+            // Control: without the degamma sampler the same T# conversion does compose (four
+            // channels, four 2x-1 OpFSub), so the assertion above is not vacuous.
+            Spirv::FragmentStageInfo conversion_only{};
+            conversion_only.images.push_back(image_entry);
+            std::vector<u32> conversion_words;
+            if (Generate(insts, Spirv::Stage::Fragment, conversion_words, error, nullptr, nullptr,
+                         64, nullptr, nullptr, false, nullptr, nullptr, &conversion_only)) {
+                ExpectEq(CountOpcode(conversion_words, spv::Op::OpFSub), 4u,
+                         "without force_degamma the T# conversion applies");
+            } else {
+                Expect(false, "T# conversion without degamma: the module was generated");
+            }
         } else {
             Expect(false, "sampler specialization: the module was generated");
         }
