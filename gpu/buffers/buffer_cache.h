@@ -32,6 +32,7 @@ class DirtyTracker;
 
 #include "common/interval_set.h"
 #include "common/types.h"
+#include "buffers/bind_memo.h"
 #include "buffers/buffer.h"
 #include "buffers/fault_buffer.h"
 #include "buffers/range_set.h"
@@ -543,18 +544,10 @@ private:
     /// The lookup checks only the key: 32 bytes, so two of them share a cache line and probing
     /// inFAMOUS's ~20k bindings stays in L2. The 56-byte whole entry was ~2 MB and the key load
     /// alone was 3% of the draw thread.
-    struct BindMemoKey {
-        VAddr address = 0;
-        u64 generation = 0;
-        u32 size = 0, second = 0;
-        u64 epoch = 0;
-    };
-    static_assert(sizeof(BindMemoKey) == 32);
-    struct BindMemoValue {
-        const Buffer* buffer = nullptr;
-        u64 offset = 0;
-        bool vram = false;
-    };
+    /// BB_BIND_MEMO_FAST (default on): a pure in-place answer also holds for the rest of the frame
+    /// it was resolved in, though the CPU marked memory modified elsewhere since (the game's
+    /// memory is bound where it is: no upload is due). =0: every hit needs the epoch to hold, as
+    /// before; =verify: such hits are checked against the full path (mismatches must be 0).
     struct BindMemoSlotRef {
         BindMemoKey& key;
         BindMemoValue& value;
@@ -576,6 +569,8 @@ private:
                                bool bine_othersMatch);
     static BindMemoSlotRef BindMemoSlot(VAddr bine_address, u64 bine_size);
     static bool BindMemoOn();
+    static bool BindMemoFastOn();
+    static bool BindMemoFastVerify();
     void StoreBindMemo(VAddr bine_address, u64 bine_size, const BindMemoStamp& bine_stamp, const Buffer* bine_buffer,
                        u64 bine_offset, bool bine_vram);
     std::optional<std::pair<const Buffer*, u64>> LayerBind(VAddr bine_address, u64 bine_size, bool bine_isWritten,

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 extern "C" std::uint64_t runtime_disabled_optimizations;
 /// Temporary experiment bits: the second number in BB_TOGGLE_FILE (runtime_memory.c).
@@ -20,10 +21,26 @@ extern "C" __thread sigjmp_buf* runtime_fault_recover;
 namespace Toggles {
 /// BB_FAST_DRAW_STATE (default on): Stage B reuses the draw's dynamic state (viewports,
 /// scissors, depth/stencil, blend, primitive assembly) while its registers and the draw's other
-/// inputs did not change. =0 rebuilds it at every draw (A/B, or a suspected state bug).
-inline bool FastDrawState() {
-    static const bool enabled = !bb_env_off("BB_FAST_DRAW_STATE");
-    return enabled;
+/// inputs did not change. =0 rebuilds it at every draw (A/B, or a suspected state bug);
+/// =verify checks every skip against a rebuild without recording it (mismatches must be 0);
+/// =pipeline keys a skip on the pipeline pointer as the port did before the colour write masks
+/// (the masks of a new pipeline rebuild even when they are the same, for an A/B on one binary).
+enum class FastDrawStateMode { Off, On, Verify, Pipeline };
+inline FastDrawStateMode FastDrawStateModeNow() {
+    static const FastDrawStateMode mode = [] {
+        const char* value = bb_env("BB_FAST_DRAW_STATE");
+        if (value && value[0] == '0') {
+            return FastDrawStateMode::Off;
+        }
+        if (value && std::strcmp(value, "verify") == 0) {
+            return FastDrawStateMode::Verify;
+        }
+        if (value && std::strcmp(value, "pipeline") == 0) {
+            return FastDrawStateMode::Pipeline;
+        }
+        return FastDrawStateMode::On;
+    }();
+    return mode;
 }
 } // namespace Toggles
 
@@ -205,8 +222,18 @@ inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command 
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
 /// BB_SHADER_V2=on: the draws whose selected pipeline has a v2 stage (per-frame rate, frame stats).
 inline std::atomic<std::uint64_t> v2_draws{0};
-/// BB_FAST_DRAW_STATE: draws whose dynamic state was reused, and the ones it was rebuilt for.
-inline std::atomic<std::uint64_t> fast_draw_state_skips{0}, fast_draw_state_updates{0};
+/// BB_FAST_DRAW_STATE: draws whose dynamic state was reused, the ones only its colour write
+/// masks changed for, and the ones it was rebuilt for.
+inline std::atomic<std::uint64_t> fast_draw_state_skips{0}, fast_draw_state_mask_only{0},
+    fast_draw_state_updates{0};
+/// BB_FAST_DRAW_STATE=verify: skips checked against a rebuild, and those whose setters would have
+/// changed something (must be 0).
+inline std::atomic<std::uint64_t> fast_draw_state_verify_hits{0},
+    fast_draw_state_verify_mismatches{0};
+/// BB_BIND_MEMO_FAST: reading bindings the memo served within the frame their in-place answer was
+/// resolved in, and verify mode's checks and mismatches against the full path.
+inline std::atomic<std::uint64_t> bind_memo_frame_hits{0}, bind_memo_verify_hits{0},
+    bind_memo_verify_mismatches{0};
 /// BB_V2_BINDLESS=1: the v2 draws whose fragment stage reads the set-1 arrays (frame stats).
 inline std::atomic<std::uint64_t> v2_bindless_draws{0};
 /// BB_V2_BINDLESS step 2: draws whose image binds all reused a set-1 element (no descriptor was

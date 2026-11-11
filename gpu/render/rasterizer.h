@@ -41,6 +41,7 @@ class CommandProcessor;
 #include "upscale/vk_temporal_upscaler.h"
 #include "upscale/inf_taa_fsr.h"
 #include "upscale/vk_vbao.h"
+#include "render/dynamic_state_cache.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/pipeline_cache.h"
 #include "render/scheduler.h"
@@ -453,8 +454,11 @@ private:
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool bine_isIndexed) const;
     void UpdateRasterizationState() const;
-    void UpdateColorBlendingState(const GraphicsPipeline* bine_pipeline,
-                                  const DrawBindingContext& bine_ctx) const;
+    /// Hands the setters' changes to the recorder (raster_state.cpp).
+    void CommitDynamicState() const;
+    /// The setters other than the colour write masks: a draw that changes only those records
+    /// one command instead of rebuilding the state.
+    void UpdateDynamicStateWithoutMasks(bool bine_isIndexed, const DrawBindingContext& bine_ctx) const;
 
     bool FilterDraw();
     bool FilterDrawPasses() const;
@@ -1162,15 +1166,7 @@ private:
     bool pipe_synced = false;
     /// BB_FAST_DRAW_STATE: the inputs UpdateDynamicState last built the command buffer state
     /// from (stage B only; invalid while another path set the state).
-    struct DynamicStateCache {
-        u64 epoch = ~0ull;
-        const GraphicsPipeline* pipeline = nullptr;
-        bool indexed = false;
-        bool feedback_loop = false;
-        std::array<float, 2> jitter{};
-        std::array<float, 2> scale{};
-        bool valid = false;
-    } dyn_state_cache;
+    DynamicStateCache dyn_state_cache;
     std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> pipe_cb_extent{};
     Gcn::CbDbExtent pipe_db_extent{};
     /// Stage A: small read-only guest buffers copied into the constant ring for a packet.

@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <unordered_map>
 
@@ -42,14 +43,31 @@ inline void NoteBindMemo(u32 why) {
     thread_local std::array<u64, 5> counts{};
     thread_local u64 lookups = 0;
     ++counts[why];
-    if ((++lookups & 0xFFFFF) == 0 && BbStats::enabled) {
+    if ((++lookups & 0xFFFFF) != 0) {
+        return;
+    }
+    if (BbStats::enabled) {
         const auto pct = [&](u32 i) { return 100.0 * double(counts[i]) / double(lookups); };
         std::printf("Bind memo: %.1f%% of reading bindings hit; misses: other slot %.1f%%, layer "
-                    "%.1f%%, second %.1f%%, CPU writes %.1f%%\n",
-                    pct(0), pct(1), pct(2), pct(3), pct(4));
-        counts = {};
-        lookups = 0;
+                    "%.1f%%, second %.1f%%, CPU writes %.1f%% (%llu same-frame hits)\n",
+                    pct(0), pct(1), pct(2), pct(3), pct(4),
+                    (unsigned long long)BbStats::bind_memo_frame_hits.load(std::memory_order_relaxed));
     }
+    // BB_BIND_MEMO_FAST=verify: the same-frame rule's counters, printed periodically as well as
+    // at exit (a run stopped by a signal never reaches the atexit summary).
+    static const bool verify = [] {
+        const char* value = bb_env("BB_BIND_MEMO_FAST");
+        return value && std::strcmp(value, "verify") == 0;
+    }();
+    if (verify) {
+        std::printf("Bind memo fast path verify: %llu same-frame in-place hits checked, %llu "
+                    "mismatches\n",
+                    (unsigned long long)BbStats::bind_memo_verify_hits.load(std::memory_order_relaxed),
+                    (unsigned long long)BbStats::bind_memo_verify_mismatches.load(
+                        std::memory_order_relaxed));
+    }
+    counts = {};
+    lookups = 0;
 }
 
 bool BufferStatsEnabled();
