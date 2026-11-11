@@ -355,8 +355,16 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     // BB_V2_TABLE_DRAW_ID: the vertex stage adds gl_DrawID to the pushed row, and the fragment
     // stage reads the row from a flat varying the vertex stage writes. Without the feature a
     // table module keeps the pushed row (the shader cannot read the builtin at all).
+    // A rect/quad list is drawn through generated tessellation stages: the generated TES does
+    // not declare the row's varying, so the fragment input at TableRowLocation would have no
+    // producer in front of it (VUID-RuntimeSpirv-OpEntryPoint-08743). Such a pair keeps the
+    // pushed row.
+    const bool row_crosses_generated_tessellation =
+        key.prim_type == Gcn::PrimitiveType::RectList ||
+        key.prim_type == Gcn::PrimitiveType::QuadList;
     const bool table_draw_id = table && profile.supports_shader_draw_parameters &&
-                               !bb_env_off("BB_V2_TABLE_DRAW_ID");
+                               !bb_env_off("BB_V2_TABLE_DRAW_ID") && !selection.indirect &&
+                               !row_crosses_generated_tessellation;
     if (table && !worker) {
         if (vs_state_ok) {
             CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code,
