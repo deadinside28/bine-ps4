@@ -72,9 +72,12 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         static std::unordered_set<u64> logged;
         std::scoped_lock lock{reason_mutex};
         if (logged.size() < 64 && logged.insert(key).second) {
+            const std::string detail =
+                generated.detail.empty() ? generated.reason
+                                         : generated.reason + ": " + generated.detail;
             std::printf("V2 off: program %016llx stage %u: %s\n",
                         static_cast<unsigned long long>(info.pgm_hash),
-                        static_cast<unsigned>(info.hw_stage), generated.reason.c_str());
+                        static_cast<unsigned>(info.hw_stage), detail.c_str());
         }
         return; // ShaderV2 counted the refusal
     }
@@ -197,6 +200,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         vs_runtime.props.fp_round_mode32, vs_runtime.props.fp_round_mode16_64, profile,
         vs->uses_fp16, vs->uses_fp64);
     vs_state_hash = HashCombine(vs_state_hash, ShaderV2::FloatModesHash(vs_float_modes));
+    // The formatted V# formats the module lowers (see the fragment half below).
+    vs_state_hash = HashCombine(vs_state_hash, ShaderV2::BufferFormatsState(*vs));
     // The mod's injection of this vertex program (BB_SHADER_V2=on only). Its content hash is
     // part of the module key, so an edited file is a new module and pipeline next frame; a
     // program with no injection never reaches Find (Empty is the scanned state).
@@ -335,6 +340,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         fs_runtime.props.fp_round_mode32, fs_runtime.props.fp_round_mode16_64, profile,
         fs->uses_fp16, fs->uses_fp64);
     fs_state_hash = HashCombine(fs_state_hash, ShaderV2::FloatModesHash(fs_float_modes));
+    // BUFFER_*_FORMAT_* lowers from the draw's V# format into module code, so the format is
+    // module content (the old path's BufferSpecs are part of its permutation for the same
+    // reason). Both the GPU thread and a draw-prep worker hash the same info.
+    fs_state_hash = HashCombine(fs_state_hash, ShaderV2::BufferFormatsState(*fs));
     // BB_V2_BINDLESS is module content: the set-1 arrays redraw the descriptor interface, so a
     // module built with them and one without must not share a cache entry on disk or in memory.
     fs_state_hash = ShaderV2::BindlessStageState(*fs, fs_state_hash);

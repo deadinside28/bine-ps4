@@ -1352,8 +1352,9 @@ void Rasterizer::CollectRingBindings(
                                       binding.size};
         }
         // desc_index doubles as the RingBinding index (stage B reports it; a pure-v2 stage has no
-        // v1 buffer list to index). The v2 plan's BindablePlan rejects a buffer slot outside
-        // NUM_BUFFERS, so the value stays below the reserved root range by construction.
+        // v1 buffer list to index). A plan buffer slot outside NUM_BUFFERS is only accepted on a
+        // host whose storage alignment needs no PushData::buf_offsets (BindablePlan), and the
+        // descriptor count stays below the reserved root range by construction.
         ASSERT_MSG(v2_descriptors.size() <= V2RootRingBase,
                    "v2 plan has %zu descriptors, past the root index range", v2_descriptors.size());
         const auto flat = stage.FlatUserData();

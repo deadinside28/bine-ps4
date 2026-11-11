@@ -30,6 +30,7 @@
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/pipeline.h"
+#include "shader/v2/plan/plan.h"
 #include "shader/v2/slice.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shader/v2/validate.h"
@@ -327,7 +328,8 @@ void Bootstrap() {
     (void)registered;
 }
 
-bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
+bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
+                  std::string& reason) {
     // The draw-time binder rebuilds a sharp from the flattened user data and binds a Vulkan
     // sampled image, sampler or storage buffer (a read V#: the module addresses it from the
     // sharp's base address). A written V# needs the old path's write tracking, a formatted V#
@@ -346,10 +348,10 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
     // On by default: the heavy-scene frame is clean with the read V# binder, which follows the
     // old path's ring/ObtainBuffer choice; BB_SHADER_V2_BUFFER=0 keeps buffers on the old path.
     static const bool buffer_binder = !bb_env_off("BB_SHADER_V2_BUFFER");
-    // The image-modifier binder and the table binder were verified apart: a sampled image
-    // whose descriptor words come from a guest table reaches the modifier path only when both
-    // slices are on, and that combination has no verify evidence yet (the title-screen pair
-    // 0b0acf50/cbbca5dc diverges by 169/255 there). Keep it refused until a run proves it.
+    // The image-modifier binder and the table binder were verified apart. The combined case was
+    // once refused on no evidence but a divergence that Wave 6's material table span has since
+    // cut: the modifiers now lower (BB_V2_IMAGE_MODS) and the default takes the combination;
+    // BB_V2_REFUSE_TABLE_IMAGE_MODS=1 restores the refusal for an A/B or a rollback.
     bool uses_table_word = false;
     bool has_image_mods = false;
     for (const auto& resource : plan.resources) {
@@ -410,9 +412,12 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
             return false;
         }
         has_image_mods |= resource.kind == ResourceKind::Image && resource.image_mods != 0;
-        if (resource.kind == ResourceKind::Buffer && resource.slot >= Shader::NUM_BUFFERS) {
+        if (resource.kind == ResourceKind::Buffer && needs_buffer_offsets &&
+            resource.slot >= Shader::NUM_BUFFERS) {
             // The binder reports the bytes below the storage alignment in
-            // Shader::PushData::buf_offsets, one byte per plan slot below NUM_BUFFERS.
+            // Shader::PushData::buf_offsets, one byte per plan slot below NUM_BUFFERS. A host
+            // whose storage alignment is 4 bytes needs no offsets at all: the module never
+            // reads the array and slots above it bind like any other descriptor.
             reason = "plan_buffer_offset";
             return false;
         }
@@ -432,12 +437,13 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
             reason = "plan_sampler_tlod";
             return false;
         }
-        // The sampling modifiers (LOD, bias, derivatives, offsets, compare, LZ) select the
-        // value the module computes, not the descriptor; the one binding variant they need is
-        // the gather-LZ sampler clone (render/v2_bind_image.cpp). The modifiers the translator
-        // cannot lower (coarse derivatives, LOD clamp) fail the module before the plan.
+        // The sampling modifiers (LOD, bias, derivatives, offsets, compare, LZ, LOD clamp)
+        // select the value the module computes, not the descriptor; the one binding variant they
+        // need is the gather-LZ sampler clone (render/v2_bind_image.cpp). Coarse derivatives and
+        // the LOD clamp lower only with BB_V2_IMAGE_MODS (default on); with =0 the translator
+        // refuses them before the plan.
     }
-    static const bool refuse_table_image_mods = !bb_env_off("BB_V2_REFUSE_TABLE_IMAGE_MODS");
+    static const bool refuse_table_image_mods = bb_env_on("BB_V2_REFUSE_TABLE_IMAGE_MODS");
     if (refuse_table_image_mods && uses_table_word && has_image_mods) {
         reason = "plan_table_image_mods";
         return false;
@@ -606,6 +612,31 @@ u64 BindlessStageState(const Shader::Info& info, u64 stage_state) {
     return BindlessWanted(info) ? HashCombine(stage_state, 0x424E444C45535331ull) : stage_state;
 }
 
+u64 BufferFormatsState(const Shader::Info& info) {
+    // A formatted buffer's module contains its unpack and conversion code, so the key must name
+    // the draw's V# format. The old path's BufferSpecs do the same for the v1 permutation.
+    const std::span<const u32> flat = info.FlatUserData();
+    u64 hash = u64(info.buffers.size());
+    for (const auto& buffer : info.buffers) {
+        if (!buffer.is_formatted) {
+            continue;
+        }
+        Gcn::Buffer sharp;
+        if (flat.empty() || !buffer.sharp_fetch.Fetch(flat.data(), &sharp)) {
+            hash = HashCombine(hash, 0x464F524D41544E41ull); // "FORMATNA": no readable V#
+            continue;
+        }
+        const GcnV2::Plan::BufferFormat format = GcnV2::Plan::FormatOfSharp(sharp);
+        u64 words = u64(u32(format.data_format)) | (u64(u32(format.num_format)) << 8) |
+                    (u64(u32(format.num_conversion)) << 16);
+        for (u32 i = 0; i < 4; ++i) {
+            words |= u64(u32(format.swizzle.array[i])) << (24 + i * 8);
+        }
+        hash = HashCombine(hash, words);
+    }
+    return hash;
+}
+
 bool TableWanted() {
     // Not cached: the rasterizer initializes the mode after this file's statics may first run.
     return V2Table::Requested() && V2Table::Available();
@@ -652,9 +683,34 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     const GcnV2::Spirv::Stage stage =
         vertex ? GcnV2::Spirv::Stage::Vertex : GcnV2::Spirv::Stage::Fragment;
     const bool bindless = bindless_override.value_or(BindlessWanted(info));
+    // BUFFER_*_FORMAT_* takes its dfmt/nfmt from the V# the draw binds, and the module lowers
+    // the format to unpack/conversion code. The old resource discovery already read those V#s
+    // for this draw; find the one whose dwords the plan traced (the flat user-data locations
+    // agree) and hand its sharp to the translator.
+    const GcnV2::Plan::BufferFormatFetcher format_fetcher =
+        [&info](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
+            for (const auto& buffer : info.buffers) {
+                if (!buffer.is_formatted) {
+                    continue;
+                }
+                for (u32 i = 0; i < resource.source_count && i < buffer.sharp_fetch.N; ++i) {
+                    const auto& source = resource.sources[i];
+                    if (source.table || source.kind != GcnV2::Plan::RefKind::UserData) {
+                        continue;
+                    }
+                    if ((buffer.sharp_fetch.load_mask & (1u << i)) == 0 ||
+                        buffer.sharp_fetch.offsets[i] != FlatIndex(source)) {
+                        continue;
+                    }
+                    sharp = buffer.GetSharp(info);
+                    return sharp.Valid();
+                }
+            }
+            return false;
+        };
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr, 0,
-                         nullptr, user_data_binding, nullptr, nullptr,
+                         nullptr, user_data_binding, &format_fetcher, nullptr,
                          vertex ? vertex_info : nullptr,
                          vertex ? nullptr : fragment_info, info.ud_mask.mask, vertex,
                          buffer_offsets, float_modes, injection, bindless, table);
@@ -664,6 +720,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     result.upscale = translation.upscale;
     if (!translation.ok) {
         result.reason = translation.reason;
+        result.detail = translation.detail;
         Note(false, result.reason);
         return result;
     }
@@ -679,7 +736,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
         }
     }
-    if (!BindablePlan(translation.plan, result.reason)) {
+    if (!BindablePlan(translation.plan, buffer_offsets, result.reason)) {
         Note(false, result.reason);
         return result;
     }
