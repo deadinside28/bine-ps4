@@ -18,6 +18,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -69,8 +70,7 @@ public:
     /// zero means the scene is not shifted and FSR gets no offset (mode 1), even if the phase is
     /// nonzero.
     bool OnTaaDraw(u64 ps_hash, VideoCore::ImageId output,
-                   const boost::container::static_vector<VideoCore::ImageId,
-                                                         Shader::NUM_IMAGES>& images,
+                   std::span<const VideoCore::ImageId> images,
                    u32 jitter_phase, u32 scene_jitter_copies,
                    const std::array<float, 2>& game_jitter);
 

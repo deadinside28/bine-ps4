@@ -936,15 +936,26 @@ private:
         using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
         std::array<RenderTargetInfo, (Gcn::NUM_COLOR_BUFFERS)> cb_descs{};
         RenderTargetInfo db_desc{};
-        boost::container::static_vector<vk::DescriptorImageInfo, (Shader::NUM_IMAGES)> image_infos{};
-        boost::container::static_vector<vk::DescriptorBufferInfo, (Shader::NUM_BUFFERS)>
+        // Every stage of the draw appends to the same arrays until the descriptor set is
+        // written, and each stage may bind up to one array's worth (Shader::NUM_*): the caps
+        // cover all of them, not one stage. The v2 binder's SRT-table V#s add more buffer
+        // descriptors than the old list of the same stage had, so a pair could exceed one cap.
+        boost::container::static_vector<vk::DescriptorImageInfo,
+                                        (Shader::NUM_IMAGES + Shader::NUM_SAMPLERS) *
+                                            Shader::MaxStageTypes>
+            image_infos{};
+        boost::container::static_vector<vk::DescriptorBufferInfo,
+                                        Shader::NUM_BUFFERS * Shader::MaxStageTypes>
             buffer_infos{};
         /// The guest constant tables a v2 module reads a V#'s stride from
         /// (Shader::AbiV2::ConstantTableBinding(stage, SGPR)): separate from the buffers so the
         /// old path's capacity is not shared with the v2 table ABI.
-        boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_USER_DATA_REGS>
+        boost::container::static_vector<vk::DescriptorBufferInfo,
+                                        Shader::NUM_USER_DATA_REGS * Shader::MaxStageTypes>
             constant_table_infos;
-        boost::container::static_vector<VideoCore::ImageId, (Shader::NUM_IMAGES)> bound_images{};
+        boost::container::static_vector<VideoCore::ImageId,
+                                        Shader::NUM_IMAGES * Shader::MaxStageTypes>
+            bound_images{};
         struct BoundBuffer final {
             const VideoCore::Buffer* buffer = nullptr;
             u64 offset;
@@ -952,7 +963,8 @@ private:
             bool is_written;
             VAddr guest = 0; ///< the game's address it binds (0: not the game's memory)
         };
-        boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
+        boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS * Shader::MaxStageTypes>
+            bound_buffers;
         /// BB_SHADER_V2=verify2: the sampled image, view and layout each path actually put into
         /// its descriptor, in image_infos order (diagnostic; empty otherwise).
         struct SampledView {
