@@ -354,7 +354,9 @@ bool PipelineCache::RefreshProgramInfo(Program& program, const Shader::ShaderPar
     if (fetch && !worker && program_write_sync) {
         program_write_sync(reinterpret_cast<VAddr>(fetch), 256);
     }
-    if (fetch && !FetchCodeDecodes(fetch)) {
+    // BB_FAST_FETCH_CACHE: a parse valid under its range's stamp needs no decode check (which
+    // scanned the whole fetch shader and compared its copy on every draw).
+    if (fetch && !Shader::Gcn::VerifyFetchShaderCached(fetch) && !FetchCodeDecodes(fetch)) {
         SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
         if (!FetchCodeDecodes(fetch)) {
             const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;

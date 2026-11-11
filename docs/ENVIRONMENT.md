@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (279)
+## Tuning (281)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -170,7 +170,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DRIVER_PCACHE` | =0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache) |
 | `BB_DRIVER_PCACHE_MAX_MB` | =N (512): the driver cache file's limit in MiB (0: no limit) |
 | `BB_FAST_DRAW_STATE` | =0: the draw's dynamic state (viewports, depth/stencil, blend, cull) is rebuilt at every draw even when its registers did not change; =verify: every reused state is checked against a rebuild without recording it (mismatches must be 0); =pipeline: a reused state is keyed on the pipeline pointer, as before the colour write masks (every pipeline switch rebuilds it) |
+| `BB_FAST_FETCH_CACHE` | =0: the pipeline lookup re-decodes each fetch shader and compares its whole code on every draw; =1 (default) keeps the parse in a flat per-thread table and validates it by the code range's ChunkEpoch stamp, falling back to the code copy where the range is not write-trapped |
 | `BB_FAST_PASS_TARGETS` | =0: PrepareRenderState re-resolves every render target of a draw and BeginRendering rebuilds its pass signature; =verify checks the cached targets and the fast pass check against the full paths (default on) |
+| `BB_FAST_TEXTURE_SET` | =0: a stage's texture set is keyed by one hash per image (computed every draw without draw preparation) and its samplers are resolved at every bind; =1 (default) keys it by one hash over the raw T#, keeps the sets 4-way set-associative and reuses the samplers of a hit |
 | `BB_FAST_WRITER_FAULTS` | =1: fast path for guest write faults (off: a device loss on a GTX 1050) |
 | `BB_FAULT_WINDOW` | =KiB: window unprotected around a guest write fault (default 256) |
 | `BB_FFX_OWN_SHADERS` | =0: FSR frame generation with the packaged shaders instead of the port's own |

@@ -163,18 +163,26 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
     const u64* bine_hashes = bine_prepared ? bine_prepared->image_hashes : nullptr;
     std::array<Gcn::Image, TextureSet::MaxImages> bine_localSharps;
     std::array<u64, TextureSet::MaxImages> bine_localHashes;
+    // BB_FAST_TEXTURE_SET: without a draw preparation there is no per-image hash to reuse; the
+    // set is keyed by one hash over the raw T#s instead (ImageDescHash is then only computed
+    // where a set misses and resolves).
+    const bool bine_fastSet = FastTextureSet();
     if (!bine_prepared && !bine_onHelper && !bine_stage.images.empty() &&
         bine_stage.images.size() <= TextureSet::MaxImages &&
         !BbToggle::Disabled(BbToggle::TextureSetMemo)) {
         for (u32 bine_i = 0; bine_i < bine_stage.images.size(); ++bine_i) {
             bine_localSharps[bine_i] = bine_stage.images[bine_i].GetSharp(bine_stage);
-            bine_localHashes[bine_i] = ImageDescHash(bine_localSharps[bine_i], bine_stage.images[bine_i]);
+            if (!bine_fastSet) {
+                bine_localHashes[bine_i] = ImageDescHash(bine_localSharps[bine_i], bine_stage.images[bine_i]);
+            }
         }
         bine_sharps = bine_localSharps.data();
-        bine_hashes = bine_localHashes.data();
+        if (!bine_fastSet) {
+            bine_hashes = bine_localHashes.data();
+        }
     }
     TextureSet* bine_setSlot = nullptr;
-    if (!bine_onHelper && BindTexturesFromSet(bine_stage, bine_hashes, bine_firstImageIdx, bine_barrier, bine_setSlot, bine_ctx)) {
+    if (!bine_onHelper && BindTexturesFromSet(bine_stage, bine_hashes, bine_sharps, bine_firstImageIdx, bine_barrier, bine_setSlot, bine_ctx)) {
         if (BbGnmObjects::Enabled()) {
             for (u32 bine_i = 0; bine_i < bine_stage.images.size(); ++bine_i) {
                 const auto& bine_tsharp =
@@ -193,7 +201,13 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 .pImageInfo = &bine_imageInfos[bine_firstImageIdx + bine_i],
             };
         }
-        BindSamplers(bine_stage, bine_prepared, bine_binding, bine_writeIndex, bine_ctx);
+        if (!(bine_fastSet && bine_setSlot != nullptr && !Verify2RecordViews() &&
+              BindSamplersFromSet(*bine_setSlot, bine_stage, bine_prepared, bine_binding,
+                                  bine_writeIndex, bine_ctx))) {
+            // A sampler GC (or a state the set cannot remember) refreshes the set's samplers.
+            BindSamplers(bine_stage, bine_prepared, bine_binding, bine_writeIndex, bine_ctx,
+                         bine_fastSet ? bine_setSlot : nullptr);
+        }
         NoteDisplayLut(bine_stage, bine_firstImageIdx, bine_ctx);
         return;
     }
@@ -207,6 +221,7 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
     // TextureSetMemo: what this call resolves, to remember when the set qualifies.
     std::array<TextureSetEntry, TextureSet::MaxImages> bine_resolved{};
     bool bine_setOk = bine_setSlot != nullptr;
+    bool bine_setStored = false;
     // SampleSceneProxies: bindings that may read a reduced scene proxy instead of the native
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
     boost::container::small_vector<bool, 16> bine_bindingProxyOk;
@@ -585,11 +600,14 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
         bine_setSlot->count = static_cast<u32>(bine_stage.images.size());
         std::copy_n(bine_resolved.begin(), bine_setSlot->count, bine_setSlot->entries.begin());
         bine_setSlot->generation = TextureSetGeneration(*bine_setSlot);
+        bine_setStored = true;
     } else if (bine_setSlot) {
         if (bine_setOk) {
             ++texture_set_unstored[3]; // fewer bindings than images
         }
         bine_setSlot->key = 0;
+        bine_setSlot->sampler_count = 0;
+        bine_setSlot->sampler_epoch = 0;
     }
 
     // One descriptor write per image resource: an array of single-level views for dynamic mip
@@ -611,7 +629,8 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
         bine_binding.unified += bine_arraySize;
     }
 
-    BindSamplers(bine_stage, bine_prepared, bine_binding, bine_writeIndex, bine_ctx);
+    BindSamplers(bine_stage, bine_prepared, bine_binding, bine_writeIndex, bine_ctx,
+                 bine_setStored ? bine_setSlot : nullptr);
     NoteDisplayLut(bine_stage, bine_firstImageIdx, bine_ctx);
 }
 
@@ -670,22 +689,108 @@ void Rasterizer::ForceAnisotropy(Gcn::Sampler& bine_sharp, bool bine_isDepth,
     bine_sharp.max_aniso = bine_ratio;
 }
 
+bool Rasterizer::FastTextureSet() {
+    static const bool bine_on = !bb_env_off("BB_FAST_TEXTURE_SET");
+    return bine_on;
+}
+
+u64 Rasterizer::FastImageSetKey(const Shader::Info& bine_stage, const Gcn::Image* bine_sharps) {
+    const u32 bine_count = static_cast<u32>(bine_stage.images.size());
+    // The resource flags are part of the set (a T# sampled as a depth or array resource is another
+    // binding): two bits an image, in order.
+    u64 bine_flags = 0;
+    for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
+        bine_flags |= (u64(bine_stage.images[bine_i].is_depth) |
+                       (u64(bine_stage.images[bine_i].is_array) << 1))
+                      << (2 * bine_i);
+    }
+    const u64 bine_seed =
+        (reinterpret_cast<u64>(&bine_stage) * 0x9E3779B97F4A7C15ull) ^ bine_flags;
+    return XXH3_64bits_withSeed(bine_sharps, bine_count * sizeof(Gcn::Image), bine_seed);
+}
+
+u64 Rasterizer::SamplerSetKey(const Shader::Info& bine_stage, const Gcn::Sampler* bine_sharps,
+                              float bine_lodBias, VAddr bine_borderBase, bool bine_forceAniso) {
+    const u32 bine_count = static_cast<u32>(bine_stage.samplers.size());
+    u32 bine_lod = 0;
+    std::memcpy(&bine_lod, &bine_lodBias, sizeof(bine_lod));
+    // The depth flag changes the sampler (its bias is dropped): one bit a sampler.
+    u32 bine_flags = 0;
+    for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
+        bine_flags |= u32(bine_stage.samplers[bine_i].is_depth) << bine_i;
+    }
+    u64 bine_seed = bine_borderBase * 0x9E3779B97F4A7C15ull;
+    bine_seed ^= u64(bine_lod) << 32;
+    bine_seed ^= u64(bine_flags) << 16;
+    bine_seed ^= bine_forceAniso ? 0xD1B54A32D192ED03ull : 0;
+    // 0 marks "no samplers remembered".
+    return XXH3_64bits_withSeed(bine_sharps, bine_count * sizeof(Gcn::Sampler), bine_seed) | 1;
+}
+
+bool Rasterizer::BindSamplersFromSet(const TextureSet& bine_set, const Shader::Info& bine_stage,
+                                     const PreparedStage* bine_prepared,
+                                     Shader::Backend::Bindings& bine_binding, u32& bine_writeIndex,
+                                     DrawBindingContext& bine_ctx) {
+    const u32 bine_count = static_cast<u32>(bine_stage.samplers.size());
+    if (bine_count == 0) {
+        return true; // nothing to bind: the set's samplers are the empty set too
+    }
+    if (bine_count > TextureSet::MaxSamplers || bine_set.sampler_count != bine_count ||
+        bine_set.sampler_key == 0 ||
+        bine_set.sampler_epoch != texture_cache.SamplerEpoch()) {
+        return false;
+    }
+    std::array<Gcn::Sampler, TextureSet::MaxSamplers> bine_sharps;
+    for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
+        bine_sharps[bine_i] = bine_prepared ? bine_prepared->sampler_sharps[bine_i]
+                                            : bine_stage.samplers[bine_i].GetSharp(bine_stage);
+    }
+    if (bine_set.sampler_key != SamplerSetKey(bine_stage, bine_sharps.data(), bine_ctx.sampler_lod_bias,
+                                              Regs().ta_bc_base.Address<VAddr>(),
+                                              ForceAnisoWanted())) {
+        return false;
+    }
+    for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
+        bine_ctx.image_infos.emplace_back(bine_set.samplers[bine_i], VK_NULL_HANDLE,
+                                          vk::ImageLayout::eGeneral);
+        auto& bine_setWrite = bine_ctx.set_writes[bine_writeIndex++];
+        bine_setWrite.dstSet = VK_NULL_HANDLE;
+        bine_setWrite.dstBinding = bine_binding.unified++;
+        bine_setWrite.dstArrayElement = 0;
+        bine_setWrite.descriptorCount = 1;
+        bine_setWrite.descriptorType = vk::DescriptorType::eSampler;
+        bine_setWrite.pImageInfo = &bine_ctx.image_infos.back();
+    }
+    return true;
+}
+
 void Rasterizer::BindSamplers(const Shader::Info& bine_stage, const PreparedStage* bine_prepared,
                               Shader::Backend::Bindings& bine_binding, u32& bine_writeIndex,
-                              DrawBindingContext& bine_ctx) {
+                              DrawBindingContext& bine_ctx, TextureSet* bine_sink) {
     auto& bine_imageInfos = bine_ctx.image_infos;
     auto& bine_setWrites = bine_ctx.set_writes;
     const float bine_samplerLodBias = bine_ctx.sampler_lod_bias;
     const bool bine_pipelineIsCompute = bine_ctx.pipeline_is_compute;
-    for (u32 bine_samplerIndex = 0; bine_samplerIndex < bine_stage.samplers.size(); ++bine_samplerIndex) {
+    const u32 bine_count = static_cast<u32>(bine_stage.samplers.size());
+    std::array<Gcn::Sampler, TextureSet::MaxSamplers> bine_sharps;
+    const bool bine_sinkUsable =
+        bine_sink != nullptr && bine_count <= TextureSet::MaxSamplers && !Verify2RecordViews();
+    const u64 bine_samplerEpoch = bine_sinkUsable ? texture_cache.SamplerEpoch() : 0;
+    for (u32 bine_samplerIndex = 0; bine_samplerIndex < bine_count; ++bine_samplerIndex) {
         const auto& bine_sampler = bine_stage.samplers[bine_samplerIndex];
         auto bine_ssharp =
             bine_prepared ? bine_prepared->sampler_sharps[bine_samplerIndex] : bine_sampler.GetSharp(bine_stage);
+        if (bine_sinkUsable) {
+            bine_sharps[bine_samplerIndex] = bine_ssharp; // as the game wrote it, before forcing
+        }
         if (ForceAnisoWanted()) {
             ForceAnisotropy(bine_ssharp, bine_sampler.is_depth, bine_ctx);
         }
         const auto bine_vkSampler = texture_cache.GetSampler(
             bine_ssharp, Regs().ta_bc_base, bine_sampler.is_depth, bine_sampler.is_depth ? 0.0f : bine_samplerLodBias);
+        if (bine_sinkUsable) {
+            bine_sink->samplers[bine_samplerIndex] = bine_vkSampler;
+        }
         if (Verify2RecordViews()) {
             bine_ctx.NoteSampledSampler(bine_vkSampler, bine_ssharp, bine_binding.unified, bine_sampler.is_depth);
         }
@@ -697,6 +802,18 @@ void Rasterizer::BindSamplers(const Shader::Info& bine_stage, const PreparedStag
         bine_setWrite.descriptorCount = 1;
         bine_setWrite.descriptorType = vk::DescriptorType::eSampler;
         bine_setWrite.pImageInfo = &bine_imageInfos.back();
+    }
+    if (bine_sink != nullptr) {
+        // Remember for the next draw of the set (or drop what an unusable set had). A sampler GC
+        // during the loop has destroyed handles it returned: drop the memo then too.
+        const bool bine_kept = bine_sinkUsable && bine_count != 0 &&
+                               bine_samplerEpoch == texture_cache.SamplerEpoch();
+        bine_sink->sampler_count = bine_kept ? bine_count : 0;
+        bine_sink->sampler_epoch = bine_kept ? bine_samplerEpoch : 0;
+        bine_sink->sampler_key =
+            bine_kept ? SamplerSetKey(bine_stage, bine_sharps.data(), bine_samplerLodBias,
+                                      Regs().ta_bc_base.Address<VAddr>(), ForceAnisoWanted())
+                      : 0;
     }
 }
 
@@ -712,7 +829,8 @@ u64 Rasterizer::TextureSetGeneration(const TextureSet& bine_set) const {
 }
 
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* bine_imageHashes,
-                                     u32 bine_firstImageIdx, bool& bine_barrier, TextureSet*& bine_slot,
+                                     const Gcn::Image* bine_sharps, u32 bine_firstImageIdx,
+                                     bool& bine_barrier, TextureSet*& bine_slot,
                                      DrawBindingContext& bine_ctx) {
     auto& bine_imageInfos = bine_ctx.image_infos;
     auto& bine_setWrites = bine_ctx.set_writes;
@@ -720,8 +838,12 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
     auto& bine_imageBindingEntries = bine_ctx.image_binding_entries;
     auto& bine_boundImages = bine_ctx.bound_images;
     const u32 bine_count = static_cast<u32>(bine_stage.images.size());
-    if (!bine_imageHashes || bine_count == 0 || bine_count > TextureSet::MaxImages ||
-        BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {
+    // BB_FAST_TEXTURE_SET without a prepared draw: no per-image hashes were computed, so one hash
+    // over the raw T#s is the key (kind 1). A prepared draw's hashes are already there (kind 0).
+    const bool bine_fast = FastTextureSet() && bine_imageHashes == nullptr && bine_sharps != nullptr;
+    if ((!bine_fast && bine_imageHashes == nullptr) || bine_count == 0 ||
+        bine_count > TextureSet::MaxImages || BbToggle::Disabled(BbToggle::TextureSetMemo) ||
+        FrameCapture::Active()) {
         return false;
     }
     for (const auto& bine_image : bine_stage.images) {
@@ -729,29 +851,82 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
             return false;
         }
     }
-    u64 bine_key = XXH3_64bits_withSeed(bine_imageHashes, bine_count * sizeof(u64),
-                                   reinterpret_cast<u64>(&bine_stage));
+    const u32 bine_kind = bine_fast ? 1u : 0u;
+    u64 bine_key = bine_fast ? FastImageSetKey(bine_stage, bine_sharps)
+                             : XXH3_64bits_withSeed(bine_imageHashes, bine_count * sizeof(u64),
+                                                    reinterpret_cast<u64>(&bine_stage));
     bine_key |= 1; // 0 marks an empty slot
-    auto& bine_set = texture_sets[bine_key % texture_sets.size()];
-    bine_slot = &bine_set;
-    const bool bine_sameSet = bine_set.key == bine_key && bine_set.stage == &bine_stage && bine_set.count == bine_count &&
-                          bine_set.scene_generation == scene_targets->Generation() &&
-                          std::equal(bine_set.hashes.begin(), bine_set.hashes.begin() + bine_count,
-                                     bine_imageHashes);
-    const bool bine_current = bine_sameSet && bine_set.generation == TextureSetGeneration(bine_set);
-    if (!bine_current) {
-        ++texture_set_why[bine_set.key != bine_key ? 0 : bine_sameSet ? 1 : 3];
+    // Four ways per bucket: a set of T#s shared by a material's draws should stay despite the
+    // other materials of the scene that hash to the same bucket (the direct mapping collided).
+    // Bit 0 is the empty-slot marker, so the bucket comes from the bits above it: masking the
+    // key itself would use only the odd buckets.
+    const size_t bine_bucket = (bine_key >> 1) & (TextureSetBuckets - 1);
+    TextureSet* const bine_base = &texture_sets[bine_bucket * TextureSetWays];
+    TextureSet* bine_set = nullptr;
+    bool bine_sameKey = false;
+    for (u32 bine_way = 0; bine_way < TextureSetWays; ++bine_way) {
+        TextureSet& bine_candidate = bine_base[bine_way];
+        if (bine_candidate.key != bine_key || bine_candidate.kind != bine_kind) {
+            continue;
+        }
+        bine_sameKey = true;
+        if (bine_candidate.stage == &bine_stage && bine_candidate.count == bine_count) {
+            bine_set = &bine_candidate;
+            break;
+        }
+    }
+    if (bine_set == nullptr) {
+        // Not remembered: an empty way, else round-robin within the bucket.
+        bine_set = &bine_base[texture_set_clock[bine_bucket]++ & (TextureSetWays - 1)];
+        for (u32 bine_way = 0; bine_way < TextureSetWays; ++bine_way) {
+            if (bine_base[bine_way].key == 0) {
+                bine_set = &bine_base[bine_way];
+                break;
+            }
+        }
+        ++texture_set_why[bine_sameKey ? 3 : 0];
         ++texture_set_misses;
-        bine_set.key = bine_key;
-        bine_set.stage = &bine_stage;
-        bine_set.count = 0;
-        bine_set.generation = ~0ull;
-        std::copy_n(bine_imageHashes, bine_count, bine_set.hashes.begin());
+        bine_set->key = bine_key;
+        bine_set->kind = bine_kind;
+        bine_set->stage = &bine_stage;
+        bine_set->count = 0;
+        bine_set->generation = ~0ull;
+        bine_set->sampler_count = 0;
+        bine_set->sampler_key = 0;
+        bine_set->sampler_epoch = 0;
+        if (!bine_fast) {
+            std::copy_n(bine_imageHashes, bine_count, bine_set->hashes.begin());
+        }
+        bine_slot = bine_set;
+        return false;
+    }
+    bine_slot = bine_set;
+    const bool bine_sameSet =
+        bine_set->scene_generation == scene_targets->Generation() &&
+        (bine_fast || std::equal(bine_set->hashes.begin(), bine_set->hashes.begin() + bine_count,
+                                 bine_imageHashes));
+    if (!bine_sameSet) {
+        ++texture_set_why[3];
+        ++texture_set_misses;
+        bine_set->count = 0;
+        bine_set->generation = ~0ull;
+        bine_set->sampler_count = 0;
+        bine_set->sampler_key = 0;
+        bine_set->sampler_epoch = 0;
+        if (!bine_fast) {
+            std::copy_n(bine_imageHashes, bine_count, bine_set->hashes.begin());
+        }
+        return false;
+    }
+    if (bine_set->generation != TextureSetGeneration(*bine_set)) {
+        ++texture_set_why[1];
+        ++texture_set_misses;
+        bine_set->generation = ~0ull;
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
     for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
-        const auto& bine_entry = bine_set.entries[bine_i];
+        const auto& bine_entry = bine_set->entries[bine_i];
         if (!bine_entry.id) {
             continue;
         }
@@ -775,14 +950,14 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
             (inf_taa_fsr->Enabled() && inf_taa_fsr->RedirectsSampled(bine_entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
-            bine_set.generation = ~0ull;
+            bine_set->generation = ~0ull;
             return false;
         }
     }
     ++texture_set_hits;
-    bine_slot = nullptr;
+    // The slot stays for BindTextures: a hit also reuses the set's samplers.
     for (u32 bine_i = 0; bine_i < bine_count; ++bine_i) {
-        const auto& bine_entry = bine_set.entries[bine_i];
+        const auto& bine_entry = bine_set->entries[bine_i];
         if (!bine_entry.id) {
             bine_imageInfos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
             if (Verify2RecordViews()) {
