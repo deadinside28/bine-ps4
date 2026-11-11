@@ -1008,8 +1008,8 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
                                                   table.bytes);
         }
         ctx.set_writes[write_index++] = vk::WriteDescriptorSet{
-            .dstBinding = Shader::AbiV2::ConstantTableBinding(
-                stage_index == u32(Shader::SwStage::Vertex), table.root),
+            .dstBinding = Shader::AbiV2::ConstantTableBindingForSlot(
+                ShaderV2::StageSlot(stage_index), table.root),
             .dstArrayElement = 0,
             .descriptorCount = 1,
             .descriptorType = vk::DescriptorType::eStorageBuffer,

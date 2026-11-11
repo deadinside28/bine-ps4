@@ -461,11 +461,11 @@ u32 FlatIndex(const GcnV2::Plan::DwordSource& source) {
 
 } // namespace
 
-DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, bool vertex) {
+DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, u32 stage_slot) {
     using ResourceKind = GcnV2::Plan::ResourceKind;
     DescriptorBinding descriptor{};
-    descriptor.binding = Shader::AbiV2::ResourceBinding(vertex, resource.slot);
-    descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(vertex, resource.slot);
+    descriptor.binding = Shader::AbiV2::ResourceBindingForSlot(stage_slot, resource.slot);
+    descriptor.offset_index = Shader::AbiV2::BufferOffsetIndexForSlot(stage_slot, resource.slot);
     descriptor.dwords = u8(resource.dwords);
     descriptor.usage = u16(resource.usage);
     descriptor.sampler_edits = resource.sampler_edits;
@@ -501,8 +501,35 @@ DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, bool ver
 }
 
 u32 UserDataBinding(u32 sw_stage) {
-    return sw_stage == u32(Shader::SwStage::Vertex) ? UserDataBindingVertex
-                                                    : UserDataBindingFragment;
+    switch (Shader::SwStage(sw_stage)) {
+    case Shader::SwStage::Vertex:
+        return UserDataBindingVertex;
+    case Shader::SwStage::TessellationControl:
+        return UserDataBindingTessellationControl;
+    case Shader::SwStage::TessellationEval:
+        return UserDataBindingTessellationEval;
+    case Shader::SwStage::Geometry:
+        return UserDataBindingGeometry;
+    default:
+        return UserDataBindingFragment;
+    }
+}
+
+u32 StageSlot(u32 sw_stage) {
+    switch (Shader::SwStage(sw_stage)) {
+    case Shader::SwStage::Vertex:
+        return Shader::AbiV2::StageSlotVertex;
+    case Shader::SwStage::TessellationControl:
+        return Shader::AbiV2::StageSlotTessellationControl;
+    case Shader::SwStage::TessellationEval:
+        return Shader::AbiV2::StageSlotTessellationEval;
+    case Shader::SwStage::Geometry:
+        return Shader::AbiV2::StageSlotGeometry;
+    case Shader::SwStage::Compute:
+        return Shader::AbiV2::StageSlotCompute;
+    default:
+        return Shader::AbiV2::StageSlotFragment;
+    }
 }
 
 u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state) {
@@ -673,7 +700,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    const GcnV2::Spirv::FragmentStageInfo* fragment_info, bool buffer_offsets,
                    const GcnV2::Spirv::FloatModes* float_modes,
                    const GcnV2::Inject::Program* injection, bool table, bool table_draw_id,
-                   std::optional<bool> bindless_override) {
+                   std::optional<bool> bindless_override,
+                   const GcnV2::Spirv::TessellationInfo* tess,
+                   const GcnV2::Spirv::GeometryInfo* geometry, bool multistage) {
     Generated result;
     result.user_data_binding = user_data_binding;
     if (!Enabled() || !Allowed(info.pgm_hash)) {
@@ -681,21 +710,66 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         return result;
     }
     State().considered.fetch_add(1, std::memory_order_relaxed);
-    if (info.hw_stage != Shader::HwStage::Vertex && info.hw_stage != Shader::HwStage::Fragment) {
+    const bool vertex_class = info.hw_stage == Shader::HwStage::Vertex ||
+                              info.hw_stage == Shader::HwStage::Export ||
+                              info.hw_stage == Shader::HwStage::Local;
+    const bool fragment_class = info.hw_stage == Shader::HwStage::Fragment;
+    GcnV2::Spirv::Stage stage = GcnV2::Spirv::Stage::Fragment;
+    switch (info.sw_stage) {
+    case Shader::SwStage::TessellationControl:
+        stage = GcnV2::Spirv::Stage::Hull;
+        break;
+    case Shader::SwStage::TessellationEval:
+        stage = GcnV2::Spirv::Stage::Domain;
+        break;
+    case Shader::SwStage::Geometry:
+        stage = GcnV2::Spirv::Stage::Geometry;
+        break;
+    default:
+        if (info.hw_stage == Shader::HwStage::Vertex) {
+            stage = GcnV2::Spirv::Stage::Vertex;
+        } else if (info.hw_stage == Shader::HwStage::Export) {
+            stage = GcnV2::Spirv::Stage::Export;
+        } else if (info.hw_stage == Shader::HwStage::Local) {
+            stage = GcnV2::Spirv::Stage::Local;
+        }
+        break;
+    }
+    if (!vertex_class && !fragment_class && stage != GcnV2::Spirv::Stage::Hull &&
+        stage != GcnV2::Spirv::Stage::Domain && stage != GcnV2::Spirv::Stage::Geometry) {
         result.reason = "stage";
         Note(false, result.reason);
         return result;
     }
-    const bool vertex = info.hw_stage == Shader::HwStage::Vertex;
-    const GcnV2::Spirv::Stage stage =
-        vertex ? GcnV2::Spirv::Stage::Vertex : GcnV2::Spirv::Stage::Fragment;
+    if (stage == GcnV2::Spirv::Stage::Hull || stage == GcnV2::Spirv::Stage::Domain) {
+        if (tess == nullptr) {
+            result.reason = "tess_state";
+            Note(false, result.reason);
+            return result;
+        }
+    }
+    if (stage == GcnV2::Spirv::Stage::Geometry && geometry == nullptr) {
+        result.reason = "geometry_state";
+        Note(false, result.reason);
+        return result;
+    }
+    // The push block carries 32 user-data slots. A plain VS+PS pair gives the vertex stage the
+    // top and the fragment stage the bottom; a multi-stage draw's tessellation and geometry
+    // stages read their record through their own Set-0 descriptor instead, so a hull, domain
+    // or geometry module never shares a push slot with the fragment stage.
+    // The packed record's slot direction follows the push block's stage split, which the binder
+    // keys on the software stage: a vertex slot (the plain vertex, local or export program)
+    // counts down from the top, the hull, domain, geometry and fragment slots count up from 0.
+    const bool vertex_push = vertex_class && info.sw_stage == Shader::SwStage::Vertex;
+    const bool packed_user_data = vertex_class || fragment_class;
+    const u32 stage_slot = GcnV2::Spirv::BindingSlot(stage);
     const bool bindless = bindless_override.value_or(BindlessWanted(info));
     // BUFFER_*_FORMAT_* takes its dfmt/nfmt from the V# the draw binds, and the module lowers
     // the format to unpack/conversion code. The old resource discovery already read those V#s
     // for this draw; find the one whose dwords the plan traced (the flat user-data locations
     // agree) and hand its sharp to the translator.
     const GcnV2::Plan::BufferFormatFetcher format_fetcher =
-        [&info, vertex](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
+        [&info, stage_slot](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
             // A V# copied into the flattened user data (or held there in the first place): the
             // old resource discovery named its flat dwords. A table V# has no flat location to
             // match here: the walker copies its words to appended slots whose index this
@@ -720,7 +794,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             // A V# in an SRT table: read its dwords through the table pointer exactly as the
             // binder will (V2BindTables::Resolve), so a table-formatted buffer lowers from the
             // same sharp the draw binds.
-            const DescriptorBinding descriptor = MakeDescriptor(resource, vertex);
+            const DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot);
             std::array<u32, 8> dwords{};
             if (!V2BindTables::Resolve(descriptor, info.FlatUserData(), dwords)) {
                 return false;
@@ -731,11 +805,11 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         };
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr, 0,
-                         nullptr, user_data_binding, &format_fetcher, nullptr,
-                         vertex ? vertex_info : nullptr,
-                         vertex ? nullptr : fragment_info, info.ud_mask.mask, vertex,
+                         nullptr, user_data_binding, &format_fetcher, geometry,
+                         vertex_info, fragment_class ? fragment_info : nullptr,
+                         packed_user_data ? info.ud_mask.mask : 0u, vertex_push,
                          buffer_offsets, float_modes, injection, bindless, table,
-                         table_draw_id);
+                         table_draw_id, tess);
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
@@ -763,6 +837,19 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         Note(false, result.reason);
         return result;
     }
+    if (multistage) {
+        // The stages of one LsHs/EsGs pipeline share PushData::buf_offsets: each has its own
+        // eight-entry slice, so a plan with more buffers than that is refused, not aliased.
+        const u32 num_buffers = u32(std::ranges::count_if(
+            translation.plan.resources, [](const GcnV2::Plan::Resource& resource) {
+                return resource.kind == GcnV2::Plan::ResourceKind::Buffer;
+            }));
+        if (!Shader::AbiV2::MultistageBufferOffsetsFit(stage_slot, num_buffers)) {
+            result.reason = "plan_buffer_offsets";
+            Note(false, result.reason);
+            return result;
+        }
+    }
     // The descriptor layout of the module, exactly as the SPIR-V generator decorated it: one
     // descriptor per Plan resource at its stage's binding range, plus the stage's own index
     // into PushData::buf_offsets for a buffer bound below its base address. The vertex range
@@ -774,15 +861,15 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             // S_LOAD through a table pointer in the user data: the module reads the guest range
             // at the SMRD offsets, so the binder needs the pointer's flat index and the extent
             // the traced accesses cover (offset of the first dword, then the loaded words).
-            result.descriptors.push_back(MakeDescriptor(resource, vertex));
+            result.descriptors.push_back(MakeDescriptor(resource, stage_slot));
             continue;
         }
         if (resource.kind != ResourceKind::Buffer && resource.kind != ResourceKind::Image &&
             resource.kind != ResourceKind::Sampler) {
             continue; // refused by BindablePlan
         }
-        DescriptorBinding descriptor = MakeDescriptor(resource, vertex);
-        if (descriptor.kind == DescriptorKind::Sampler && !vertex) {
+        DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot);
+        if (descriptor.kind == DescriptorKind::Sampler && fragment_class) {
             descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
         }
         if (descriptor.kind == DescriptorKind::StorageBuffer) {

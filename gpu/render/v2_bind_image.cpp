@@ -661,8 +661,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                                                   bytes);
         }
         set_writes[write_index++] = vk::WriteDescriptorSet{
-            .dstBinding = Shader::AbiV2::ConstantTableBinding(
-                stage_index == u32(Shader::SwStage::Vertex), root),
+            .dstBinding = Shader::AbiV2::ConstantTableBindingForSlot(
+                ShaderV2::StageSlot(stage_index), root),
             .dstArrayElement = 0,
             .descriptorCount = 1,
             .descriptorType = vk::DescriptorType::eStorageBuffer,
