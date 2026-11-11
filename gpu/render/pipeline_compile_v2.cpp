@@ -186,7 +186,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     const auto vs_code = Gcn::GetParams(regs.vs_program).code;
     const bool vs_state_ok = ShaderV2::BuildVertexStageInfo(
         *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], profile,
-        regs.vs_output_control, vs_code, vs_state, vs_reason);
+        regs.vs_output_control, regs.clip_user_data, vs_code, vs_state, vs_reason);
     if (!vs_state_ok) {
         // A copy: the pair detail below names the reason for a not_generated draw.
         if (!worker) {
@@ -236,13 +236,15 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             ShaderV2::NotePair(false, reason);
             ShaderV2::NotePairDraw(vs->pgm_hash, 0, std::move(reason));
         };
-        // The draw must actually write fragment depth: `UpdateDepthStencilState` enables the
-        // write only when the depth test is on and the pass does not clear the target. A
-        // stencil-only or clearing draw would leave both verify scratch targets at the clear
-        // value, so binding the vertex module would be unproven; it stays on the old path.
-        if (key.z_format == Gcn::DepthBuffer::ZFormat::Invalid ||
-            !regs.depth_control.depth_enable || !regs.depth_control.depth_write_enable ||
-            regs.depth_render_control.depth_clear_enable) {
+        // =verify compares the two modules through the depth attachment: a stencil-only or
+        // clearing draw would leave both scratch targets at the clear value, so binding the
+        // vertex module would be unproven and it stays on the old path. The normal =on path
+        // needs no such proof: the old pipeline also has no fragment stage there, and the
+        // vertex module alone drives the same pass.
+        if (ShaderV2::Verify() &&
+            (key.z_format == Gcn::DepthBuffer::ZFormat::Invalid ||
+             !regs.depth_control.depth_enable || !regs.depth_control.depth_write_enable ||
+             regs.depth_render_control.depth_clear_enable)) {
             refuse_vertex("missing_ps_no_depth_write");
             return;
         }
@@ -262,12 +264,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             refuse_vertex("missing_ps_not_generated:vs " + ShaderV2::ModuleRefusal(vs_key));
             return;
         }
-        // A draw with no fragment program whose clip distances are emulated gets the old path's
-        // generated discard fragment shader; the v2 vertex module alone has no equivalent.
-        if (selection.runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
-            refuse_vertex("missing_ps_clip");
-            return;
-        }
+        // A draw whose clip distances are emulated (a host without clip distances, user clip
+        // planes) gets the generated discard fragment shader in GraphicsPipeline::Build
+        // (EmitDiscardFragmentShader), exactly as the old path does, so the depth-only pair
+        // needs no refusal of its own here.
         std::string reason;
         if (!ShaderV2::PairCompatibleVertex(
                 *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], reason)) {
