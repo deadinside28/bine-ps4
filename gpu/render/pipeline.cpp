@@ -102,17 +102,25 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
     // writes an index into the push block instead of a per-draw descriptor.
     has_bindless = false;
     v2_storage_buffer_stages = 0;
+    v2_offsets_exclusive_stages = 0;
     v2_stage_summaries = {};
     for (u32 s = 0; s < Shader::MaxStageTypes; ++s) {
         const auto& stage_descriptors = v2_descriptors[s];
         auto& summary = v2_stage_summaries[s];
-        summary.material_table_min.fill(~0u);
-        summary.material_table_max.fill(0);
         summary.material_flat_mask = 0;
+        summary.material_inline_flat_mask = 0;
         summary.material_table_mask = 0;
+        summary.material_spans.clear();
         bool material_all_bindless = true;
         bool material_flat_ok = true;
         for (const auto& resource : stage_descriptors) {
+            if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
+                resource.kind != ShaderV2::DescriptorKind::Sampler) {
+                // The binder's fast paths must bind tables, buffers and GDS without walking the
+                // image descriptors again: keep the descriptor order, only the indices.
+                summary.non_image_descriptors.push_back(
+                    u16(&resource - stage_descriptors.data()));
+            }
             if (!resource.bindless) {
                 ++summary.non_bindless_count;
             } else {
@@ -131,16 +139,17 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                     const bool from_table = (resource.table_mask & (1u << i)) != 0;
                     if (from_table) {
                         const u32 root = resource.source[i];
-                        if (root + 1 >= Shader::NUM_USER_DATA_REGS) {
+                        if (root + 1 >= Shader::NUM_USER_DATA_REGS ||
+                            resource.table_offset[i] > 0xFFFF0000u) {
                             material_flat_ok = false;
                             continue;
                         }
                         summary.material_flat_mask |= u16(1u << root) | u16(1u << (root + 1));
                         summary.material_table_mask |= u16(1u << root);
-                        summary.material_table_min[root] =
-                            std::min(summary.material_table_min[root], resource.table_offset[i]);
-                        summary.material_table_max[root] = std::max(
-                            summary.material_table_max[root], resource.table_offset[i] + 4u);
+                        // Only the words the descriptor reads: the S#/T# halves are contiguous,
+                        // the dynamic per-draw V# pointers between them are not part of a span.
+                        summary.material_spans.push_back(
+                            {u8(root), 0, 4, resource.table_offset[i]});
                         const u32 end = (resource.table_offset[i] + u32(sizeof(u32)) + 3u) & ~3u;
                         summary.pending_read_bytes[root] =
                             std::max(summary.pending_read_bytes[root], end);
@@ -152,6 +161,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                             continue;
                         }
                         summary.material_flat_mask |= u16(1u << root);
+                        summary.material_inline_flat_mask |= u16(1u << root);
                     }
                 }
                 continue;
@@ -201,8 +211,9 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 }
                 const u32 end = resource.table_offset[i] + u32(sizeof(u32));
                 const u32 aligned_end = (end + 3u) & ~3u;
-                summary.root_max_bytes[root] =
-                    std::max(summary.root_max_bytes[root], aligned_end);
+                // No root_max_bytes: this V# table is only read on the CPU (V2BindTables::Resolve
+                // and stage A's snapshot), so stage A copies it into the packet blob instead of
+                // allocating and flushing a constant-ring slice no GPU descriptor names.
                 summary.pending_read_bytes[root] =
                     std::max(summary.pending_read_bytes[root], aligned_end);
                 summary.pending_read_mask |= (1u << root);
@@ -217,6 +228,28 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 }
             }
         }
+        // Merge the image/sampler words into the contiguous ranges the material key hashes. The
+        // sort is by (root, offset): the spans become the key's byte list, so their order must
+        // not depend on descriptor order. Overlapping words (an S# read by two descriptors) and
+        // adjacent words of one sharp merge; a gap (the game's dynamic V# pointers) stays out.
+        std::ranges::sort(summary.material_spans, [](const MaterialTableSpan& a,
+                                                   const MaterialTableSpan& b) {
+            return a.root != b.root ? a.root < b.root : a.offset < b.offset;
+        });
+        u32 merged = 0;
+        for (const MaterialTableSpan& span : summary.material_spans) {
+            if (merged != 0) {
+                MaterialTableSpan& last = summary.material_spans[merged - 1];
+                const u64 end = std::max<u64>(last.End(), u64(span.offset) + span.size);
+                if (last.root == span.root && u32(span.offset) <= last.End() &&
+                    end - last.offset <= 0xFFFFu) {
+                    last.size = u16(end - last.offset);
+                    continue;
+                }
+            }
+            summary.material_spans[merged++] = span;
+        }
+        summary.material_spans.resize(merged);
         // BB_V2_MATERIAL_MEMO: a bundle is only meaningful when every image and sampler is a
         // set-1 index (so the whole bind is the push block) and no storage image can alias a
         // render target through it. The binder adds the fragment-stage and runtime-mode gates.
@@ -240,6 +273,25 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
             if (needs_buffers) {
                 v2_storage_buffer_stages |= (1u << s);
             }
+        }
+    }
+    // The old backend indexes PushData::buf_offsets by its own buffer binding, so a nonzero v2
+    // offset could land in an old stage's entry: allowed only when every other stage of the draw
+    // is v2 too or binds no guest buffer. Computed once per pipeline: the binder asks per V#.
+    for (u32 s = 0; s < Shader::MaxStageTypes; ++s) {
+        if (stages[s] == nullptr || (v2_stages & (1u << s)) == 0) {
+            continue;
+        }
+        bool exclusive = true;
+        for (u32 other = 0; other < Shader::MaxStageTypes && exclusive; ++other) {
+            const Shader::Info* info = stages[other];
+            if (info == nullptr || other == s || (v2_stages & (1u << other)) != 0) {
+                continue;
+            }
+            exclusive = info->buffers.empty();
+        }
+        if (exclusive) {
+            v2_offsets_exclusive_stages |= (1u << s);
         }
     }
     // BB_V2_BINDLESS census: the first reason this pipeline's draws stay on per-slot

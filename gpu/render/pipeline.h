@@ -22,6 +22,7 @@
 #include "gcn/regs_raster.h"
 #include "gcn/regs_targets.h"
 #include "render/shader_v2.h"
+#include "render/v2_material_memo.h"
 #include "render/v2_set_skip.h"
 #include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/mod_params.h"
@@ -117,6 +118,12 @@ public:
         return v2_storage_buffer_stages;
     }
 
+    /// The v2 stages (as a `1 << sw_stage` mask) whose non-aligned V# offsets may be passed in
+    /// PushData::buf_offsets: every other stage of the draw is v2 too or binds no guest buffer.
+    [[nodiscard]] u32 V2OffsetsExclusiveStages() const noexcept {
+        return v2_offsets_exclusive_stages;
+    }
+
     struct V2StageSummary {
         std::array<V2SetSkip::TableBindingMemo, Shader::NUM_USER_DATA_REGS> tables{};
         std::array<u32, Shader::NUM_USER_DATA_REGS> root_max_bytes{};
@@ -131,14 +138,25 @@ public:
         /// image, and the count fits the set-1 push block: the stage's whole image/sampler bind
         /// can be cached as one bundle.
         bool material_eligible = false;
-        /// The user-data words the image/sampler descriptors read (inline sharp words and table
-        /// pointer pairs). The per-draw hash of these is the material identity half of the key.
+        /// The user-data words the image/sampler descriptors read: inline sharp words and the
+        /// table pointer pairs. A table pointer is the guest ring address, which the constant
+        /// engine rewrites every frame, so this full mask is only the fallback key (a root
+        /// outside stage A's snapshot, where the table's ChunkEpoch digest is the identity).
         u16 material_flat_mask = 0;
+        /// The same, without the table pointer pairs: only the words held inline in the user
+        /// data. Stage A's snapshot of every table root covers the rest by its bytes, which is
+        /// what makes the material key stable across the ring's rewrites.
+        u16 material_inline_flat_mask = 0;
         /// The user-data roots that hold a table pointer of an image/sampler descriptor, and the
-        /// byte range of that table the descriptors read (for their ChunkEpoch digest).
+        /// byte ranges of that table the descriptors read (for their ChunkEpoch digest and the
+        /// staged snapshot hash). The ranges are sorted by root and offset and merged where they
+        /// touch, so the dynamic per-draw V# pointers between a game's S# and T# halves are not
+        /// part of the material key.
         u16 material_table_mask = 0;
-        std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_min{};
-        std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_max{};
+        std::vector<MaterialTableSpan> material_spans;
+        /// The plan descriptors that are not sampled images or samplers, in descriptor order.
+        /// The binder's fast paths walk only these to bind tables, buffers and GDS.
+        std::vector<u16> non_image_descriptors;
     };
 
     /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).
@@ -240,6 +258,7 @@ protected:
     bool uses_push_descriptors{};
     u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
     u32 v2_storage_buffer_stages = 0; ///< v2 stages with V# StorageBuffer or written buffers
+    u32 v2_offsets_exclusive_stages = 0; ///< v2 stages whose buf_offsets slots no old stage shares
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)

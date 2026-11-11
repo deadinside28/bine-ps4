@@ -307,17 +307,21 @@ u32 AcquireImageLocked(State& s, BindlessImageKind kind, u64 view_id, vk::ImageV
     return index;
 }
 
-void ReleaseViewLocked(State& s, u64 view_id) {
+/// Releases every bindless slot of a view. True when a slot was actually freed (and may be
+/// handed out again, which is what invalidates a cached index).
+bool ReleaseViewLocked(State& s, u64 view_id) {
     const auto it = s.view_slots.find(view_id);
     if (it == s.view_slots.end()) {
-        return;
+        return false;
     }
     const u64 tick = s.tick.load(std::memory_order_relaxed);
+    bool released = false;
     for (u32 i = 0; i < BindlessImageKindCount; ++i) {
         const auto kind = BindlessImageKind(i);
         for (const u64 key : it->second.keys[i]) {
             const u32 index = s.images[i]->ReleaseKey(key, tick);
             if (index != InvalidIndex) {
+                released = true;
                 // The handle dies now; the element must not name it even for the few frames
                 // before Collect hands the index out again.
                 WriteImage(s, kind, index, VK_NULL_HANDLE, NullImageLayout(kind));
@@ -325,6 +329,7 @@ void ReleaseViewLocked(State& s, u64 view_id) {
         }
     }
     s.view_slots.erase(it);
+    return released;
 }
 
 } // namespace
@@ -383,17 +388,20 @@ u32 AcquireSampler(u64 key, vk::Sampler sampler) {
 }
 
 void ReleaseView(u64 view_id) {
-    g_release_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!Available() || view_id == 0) {
         return;
     }
     State& s = *state;
     std::scoped_lock lock{s.mutex};
-    ReleaseViewLocked(s, view_id);
+    // The epoch is what invalidates a cached index: bump it only when the pool can hand the
+    // slot out again. A release of a view that held none (the guest drops an image the binder
+    // never sampled) must not wipe every v2 binding memo for the next frame.
+    if (ReleaseViewLocked(s, view_id)) {
+        g_release_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void ReleaseExternalView(vk::ImageView view) {
-    g_release_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!Available() || !view) {
         return;
     }
@@ -405,11 +413,14 @@ void ReleaseExternalView(vk::ImageView view) {
     }
     const u32 view_id = it->second;
     s.external_view_ids.erase(it);
+    // No epoch bump: these are the upscaler's and the port's own views, acquired through
+    // AcquireExternalImage, and no v2 memo caches their ids (the samplers and images that do
+    // are guest views released through ReleaseView/ReleaseSampler). Their slot reuse is
+    // harmless for the same reason.
     ReleaseViewLocked(s, view_id);
 }
 
 void ReleaseSampler(vk::Sampler sampler) {
-    g_release_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!Available() || !sampler) {
         return;
     }
@@ -418,6 +429,7 @@ void ReleaseSampler(vk::Sampler sampler) {
     const u32 index =
         s.samplers->ReleaseKey(HandleBits(sampler), s.tick.load(std::memory_order_relaxed));
     if (index != InvalidIndex) {
+        g_release_epoch.fetch_add(1, std::memory_order_relaxed);
         WriteSampler(s, index, s.fallback_sampler);
     }
 }
