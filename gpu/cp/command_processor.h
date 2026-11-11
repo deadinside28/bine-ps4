@@ -164,6 +164,7 @@ private:
         u32 prev_header = 0;
         int recoveries = 0;
         const u32* guest_begin = nullptr; ///< `begin` in guest memory (the buffer may be a copy)
+        u64 stamp = 0; ///< the submission's BbStats::guest_submit_stamp (BB_GAME_ASYNC)
     };
     /// Guest address of a packet in a level (the walk may see a copy of the buffer).
     static u64 GuestPacket(const Level& level, const u32* packet) {
@@ -180,6 +181,8 @@ private:
             const u32* begin = buffer.data();
             levels[++top] = {begin, begin, begin + buffer.size(), depth, prepared, false, nullptr, 0, 0,
                              guest ? guest : begin};
+            // An indirect buffer runs inside its caller's submission.
+            levels[top].stamp = top > 0 ? levels[top - 1].stamp : 0;
         }
         /// A chained INDIRECT_BUFFER replaces the buffer being walked at the same level: the
         /// command processor does not return to the dwords after the chain packet.

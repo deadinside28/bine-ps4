@@ -18,7 +18,9 @@
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_tasks.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "memory/chunk_epoch.h"
 #include "platform/interrupts.h"
 #include "render/vk_draw_pipe.h"
 #include "render/rasterizer.h"
@@ -373,12 +375,22 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         const u32* values = WriteData::Data(body);
         if (!rasterizer) {
             BbFreeCheck::Check(address, bytes, values, BbFreeCheck::ComputeWriteData);
+            // The same write as the graphics queue's: a BB_GAME_ASYNC snapshot over the range is
+            // stale once it lands, and a publisher reading across it must not keep torn tables.
+            BbGameAsync::BeginGpuMemWrite();
+            BbMem::ChunkEpoch::Bump(address, bytes);
             std::memcpy(reinterpret_cast<void*>(address), values, bytes);
+            BbGameAsync::EndGpuMemWrite();
             break;
         }
         // In order with the draws and dispatches (on the recording thread when in use).
-        if (rasterizer->RunInOrder(&Tasks::WriteDataTask, packet, (body_words + 1) * sizeof(u32),
-                                   BbToggle::PipelinedMemoryWrites, false)) {
+        BbGameAsync::BeginGpuMemWrite();
+        BbMem::ChunkEpoch::Bump(address, bytes);
+        const bool queued =
+            rasterizer->RunInOrder(&Tasks::WriteDataTask, packet, (body_words + 1) * sizeof(u32),
+                                   BbToggle::PipelinedMemoryWrites, false);
+        BbGameAsync::EndGpuMemWrite();
+        if (queued) {
             NotePendingWrite(address, values, bytes);
             rasterizer->NotePendingGpuWrite(address, bytes);
         }

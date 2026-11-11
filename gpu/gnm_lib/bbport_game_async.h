@@ -9,8 +9,9 @@
 // again. No thread of the port's own is created; with BB_GAME_ASYNC=1 the draw preparation
 // workers (bb:DrawScan/bb:DrawPrep*) are not started unless BB_PREP_WORKERS asks for them.
 //
-// BB_GAME_ASYNC=1: on; =verify: also walk the tables live on Stage A and compare; =0: off
-// (default). The libGnm draw hooks are installed while the mode is not off.
+// BB_GAME_ASYNC=1 (default): on; =verify: also walk the tables live on Stage A and compare;
+// =0/off: off, the draw preparation workers are started as before. The libGnm draw hooks are
+// installed while the mode is not off.
 #pragma once
 
 #include <cstdint>
@@ -54,6 +55,8 @@ struct Summary {
     std::uint64_t index_misses;     ///< the address was not in the index
     std::uint64_t vsharp_hits;      ///< draws whose V#s Stage A took from the slot
     std::uint64_t vsharp_mismatch;  ///< =verify: V#s that differed from the live read
+    std::uint64_t reused_gx;        ///< submission draws that kept the GX thread's snapshot
+    std::uint64_t ce_invalidated;   ///< slots whose tables a later write changed (walked live)
 };
 Summary GetSummary();
 void Report();
@@ -69,17 +72,32 @@ void PublishProgram(std::uint64_t pgm_base, const Shader::Info& info_template,
 /// command buffer's cmdptr). `draw_op` is the libGnm draw method for statistics.
 void ObserveDraw(std::uint64_t dcb_ptr, std::uint32_t draw_op);
 
+/// Producer: a whole graphics command buffer, on the game's submission thread and in exact
+/// submission order (CommandProcessor::SubmitGfx holds its queue mutex): the register file the
+/// GPU applies persists across the game's buffers, so a state-only buffer prepares the draws of
+/// the ones after it. `dcb_words` points at the words to read (a copy when the submission owns
+/// one); `guest_dcb_addr` is the original guest base address of the buffer, the origin of the
+/// guest packet addresses Stage A looks a draw up by. Draws a GX thread already published with
+/// the same state are kept.
+/// `submit_stamp` is the command processor's stamp of this submission: a draw the scanner
+/// publishes is usable only while Stage A processes that same submission (a slot the next
+/// frame overwrote would carry its tables).
+void ObserveSubmission(const std::uint32_t* dcb_words, std::size_t dwords,
+                       std::uint64_t guest_dcb_addr, std::uint64_t submit_stamp);
+
 /// A draw that entered through a libSceGnmDriver import: there is no Gnm::CommandBuffer to scan.
 void NoteImportedDraw();
 
 /// Consumer, Stage A: the direct draw whose DRAW_INDEX packet sits at `guest_draw_addr`.
 /// BeginDraw publishes the slot to Shader::flat_buf_provider; EndDraw clears it.
-void BeginDraw(std::uint64_t guest_draw_addr);
+/// `submit_stamp`: the stamp of the submission being consumed; a slot another submission
+/// published at the same guest address is not used (0 skips the check, as the unit tests need).
+void BeginDraw(std::uint64_t guest_draw_addr, std::uint64_t submit_stamp = 0);
 void EndDraw();
 
 /// Consumer, Stage A after the pipeline selection: the same slot, without installing the flat
 /// user data provider (the V#s of the vertex streams are taken later, in PostDraw).
-void BeginSlot(std::uint64_t guest_draw_addr);
+void BeginSlot(std::uint64_t guest_draw_addr, std::uint64_t submit_stamp = 0);
 void EndSlot();
 
 /// The published V#s of the draw's vertex streams (the fetch shader attributes). False: no slot
@@ -89,10 +107,16 @@ bool TakeVsharps(const Shader::Info& vs, Gcn::Buffer* out, std::uint32_t expecte
 /// =verify: Stage A's live V# read differed from the published one (the live value is used).
 void NoteVsharpVerifyMismatch();
 
+/// The command processor is about to write guest memory it decoded itself (DumpConstRam,
+/// WriteData, DmaData, CopyData): while a write is in flight a publisher reading the tables it
+/// may touch sees the odd sequence and does not publish. Nested on one thread.
+void BeginGpuMemWrite();
+void EndGpuMemWrite();
+
 /// RAII around one draw's pipeline selection (BeginDraw/EndDraw).
 struct ScopedDraw {
-    explicit ScopedDraw(std::uint64_t guest_draw_addr) {
-        BeginDraw(guest_draw_addr);
+    explicit ScopedDraw(std::uint64_t guest_draw_addr, std::uint64_t submit_stamp = 0) {
+        BeginDraw(guest_draw_addr, submit_stamp);
     }
     ~ScopedDraw() {
         EndDraw();
@@ -103,8 +127,8 @@ struct ScopedDraw {
 
 /// RAII around the rest of Stage A: the slot for the V#s, no flat user data provider.
 struct ScopedDrawSlot {
-    explicit ScopedDrawSlot(std::uint64_t guest_draw_addr) {
-        BeginSlot(guest_draw_addr);
+    explicit ScopedDrawSlot(std::uint64_t guest_draw_addr, std::uint64_t submit_stamp = 0) {
+        BeginSlot(guest_draw_addr, submit_stamp);
     }
     ~ScopedDrawSlot() {
         EndSlot();

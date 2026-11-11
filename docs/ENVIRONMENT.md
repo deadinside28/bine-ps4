@@ -189,7 +189,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FSR4_LINEAR` | =0: FSR 4 gets the encoded frame as before |
 | `BB_FSR4_OPT` | =0: FSR 4 v07 passes without the optimized set (opt/) |
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
-| `BB_GAME_ASYNC` | =1: the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) for stage A, and the draw preparation workers are not started unless BB_PREP_WORKERS asks for them; =verify: also walk the tables live on stage A and compare; =0 (default): off |
+| `BB_GAME_ASYNC` | =1 (default): the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) for stage A, and the draw preparation workers are not started unless BB_PREP_WORKERS asks for them; =verify: also walk the tables live on stage A and compare; =0/off: the draw preparation workers prepare the draws as before |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
 | `BB_GCN_NAN` | =1: the PS4 GPU's rules for NaN and infinity in shaders (min/max/med3, the clamp modifier, legacy MAC/MAD, clamped rcp/rsq, negated compares) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |

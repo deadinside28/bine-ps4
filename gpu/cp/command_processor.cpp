@@ -33,6 +33,7 @@
 #include "common/logging/log.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "core/emulator_settings.h"
 #include "bbport_sections.h"
@@ -666,6 +667,13 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         // Numbering, enqueueing and queueing under one lock keep the three orders the same.
         std::scoped_lock lock{queue.mutex};
         work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
+        // BB_GAME_ASYNC: the game's own submission thread sees every command buffer in this
+        // order, and the register file the GPU applies persists across them
+        // (gnm_lib/bbport_game_async.cpp). Stage A only takes the draws of its own submission.
+        BbGameAsync::ObserveSubmission(
+            dcb.data(), dcb.size(),
+            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
+            work->stamp);
         if (draw_prep) {
             work->seq = gfx_submit_seq++;
             draw_prep->Enqueue(work->seq, std::move(prepared));

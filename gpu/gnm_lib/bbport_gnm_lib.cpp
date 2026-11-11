@@ -344,8 +344,13 @@ void EnsureRegistered() {
 }
 
 bool Enabled() {
-    static const bool enabled = bb_env_on("BB_GNM_LIB") || BbGameAsync::ProducerWanted();
+    static const bool enabled = bb_env_on("BB_GNM_LIB");
     return enabled;
+}
+
+bool AnyHooksWanted() {
+    static const bool wanted = Enabled() || BbGameAsync::ProducerWanted();
+    return wanted;
 }
 
 bool VerifyEnabled() {
@@ -354,7 +359,7 @@ bool VerifyEnabled() {
 }
 
 bool FastHooks() {
-    static const bool fast = Enabled() && bb_env_int("BB_GNM_FAST_HOOKS", 1) != 0;
+    static const bool fast = AnyHooksWanted() && bb_env_int("BB_GNM_FAST_HOOKS", 1) != 0;
     return fast;
 }
 
@@ -432,7 +437,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         image, size, executable.data(), executable.size(), matches.data(), matches.size());
     matches.resize(stats.matched < matches.size() ? stats.matched : matches.size());
     ReportCoverage(matches, sdk);
-    if (!Enabled()) {
+    if (!AnyHooksWanted()) {
         return;
     }
     EnsureRegistered();
