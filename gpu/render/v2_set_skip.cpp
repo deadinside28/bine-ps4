@@ -829,7 +829,7 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
     // BB_V2_STAGEA_TABLES: the root tables as stage A saw them; the live guest ring already
     // holds the constant engine's later dumps, so the reuse check must read the snapshot.
     std::array<V2BindTables::StagedTable, Shader::NUM_USER_DATA_REGS> staged_storage{};
-    const u32 staged_count = CollectV2StagedTables(stage, staged_storage);
+    const u32 staged_count = CollectV2StagedTables(FindRingStage(stage), staged_storage);
     const std::span<const V2BindTables::StagedTable> staged{staged_storage.data(), staged_count};
     bool lookups_prepared = false;
     const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
@@ -966,7 +966,7 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
     ctx.set_writes.resize(ctx.set_writes.size() + flat_writes + memo.tables.size() +
                           memo.slots.size());
     if (uses_flat) {
-        const auto flat = PrepareV2Flat(stage, stage_index);
+        const auto flat = PrepareV2Flat(stage, stage_index, FindRingStage(stage));
         ctx.buffer_infos.emplace_back(flat.buffer, flat.offset, flat.size);
         ctx.set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = ShaderV2::UserDataBinding(stage_index),
@@ -984,7 +984,8 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
         // (the V# words themselves were validated by V2StageReusable). With BB_V2_STAGEA_TABLES
         // stage A already snapped this draw's root; bind that ring copy instead.
         const V2RootView root_view = FindV2Root(stage, table.root);
-        if (root_view.binding != nullptr && root_view.binding->size >= table.bytes) {
+        if (root_view.binding != nullptr && root_view.binding->size >= table.bytes &&
+            root_view.binding->offset < RingInPlaceDirect) {
             ctx.constant_table_infos.emplace_back(RingHandle(root_view.binding->ring),
                                                   root_view.binding->offset,
                                                   root_view.binding->size);

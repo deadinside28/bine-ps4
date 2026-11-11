@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <unordered_set>
 #include <x86intrin.h>
 
 #include "shim/bb_env.h"
@@ -34,9 +35,60 @@ inline constexpr const char* Names[Count] = {"prepare", "v2 binder", "resources"
 
 inline thread_local std::array<std::uint64_t, Count> cycles{};
 
+/// BB_V2_MATERIAL_MEMO decisions of this draw thread: a hit copies the cached bundle, a miss
+/// binds the full path but may populate an entry, unhashed means no usable key (a table outside
+/// stage A's snapshot with chunk tracking off), stale means an entry matched the key but one of
+/// its images had moved. With BB_V2_MATERIAL_TRACE the distinct material identities among the
+/// misses are counted: a count far below the misses means the key still varies per draw.
+inline thread_local std::uint64_t material_hits = 0;
+inline thread_local std::uint64_t material_misses = 0;
+inline thread_local std::uint64_t material_unhashed = 0;
+inline thread_local std::uint64_t material_stale = 0;
+inline thread_local std::uint64_t material_epochs = 0; ///< distinct release epochs seen
+inline thread_local std::uint64_t material_last_epoch = 0;
+inline thread_local std::unordered_set<std::uint64_t> material_miss_keys;
+
 inline bool Enabled() {
     static const bool on = bb_env_on("BB_V2_COST");
     return on;
+}
+
+inline bool MaterialTraceOn() {
+    static const bool on = bb_env_on("BB_V2_MATERIAL_TRACE");
+    return on;
+}
+
+inline void MaterialHit() {
+    if (Enabled()) {
+        ++material_hits;
+    }
+}
+inline void MaterialMiss(std::uint64_t key = 0) {
+    if (Enabled()) {
+        ++material_misses;
+        if (key != 0 && MaterialTraceOn()) {
+            material_miss_keys.insert(key);
+        }
+    }
+}
+inline void MaterialUnhashed() {
+    if (Enabled()) {
+        ++material_unhashed;
+    }
+}
+inline void MaterialStale() {
+    if (Enabled()) {
+        ++material_stale;
+    }
+}
+/// Counts how often the bindless release epoch the material key holds moved between draws: a
+/// bundle has to be rebuilt whenever it does, so a high count explains a low hit rate better
+/// than a varying material identity.
+inline void MaterialEpoch(std::uint64_t epoch) {
+    if (Enabled() && MaterialTraceOn() && epoch != material_last_epoch) {
+        material_last_epoch = epoch;
+        ++material_epochs;
+    }
 }
 
 struct Scope {
@@ -75,7 +127,23 @@ inline void Draw() {
         std::printf(" %s %.2f us", Names[i], per_draw);
         cycles[i] = 0;
     }
+    const std::uint64_t material_total =
+        material_hits + material_misses + material_unhashed;
+    std::printf(" material hit %llu (%llu%%) miss %llu unhashed %llu stale %llu",
+                (unsigned long long)material_hits,
+                (unsigned long long)(material_total != 0 ? material_hits * 100 / material_total
+                                                         : 0),
+                (unsigned long long)material_misses,
+                (unsigned long long)material_unhashed,
+                (unsigned long long)material_stale);
+    if (MaterialTraceOn()) {
+        std::printf(" distinct %zu epochs %llu", material_miss_keys.size(),
+                    (unsigned long long)material_epochs);
+        material_miss_keys.clear();
+        material_epochs = 0;
+    }
     std::printf("\n");
+    material_hits = material_misses = material_unhashed = material_stale = 0;
     window_draws = 0;
     window_start = now;
     last = now;

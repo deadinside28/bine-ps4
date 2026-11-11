@@ -51,7 +51,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     // BB_V2_TABLE: the set-2 row buffer exists before the first v2 module is compiled.
     if (V2Table::Requested()) {
-        V2Table::Initialize(instance, buffer_cache);
+        V2Table::Initialize(instance, buffer_cache, scheduler);
     }
     // BB_SHADER_V2=verify: the scratch targets and the per-program comparison (raster_verify.cpp).
     if (ShaderV2::Verify()) {
@@ -107,6 +107,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     BbGuestMemory::Install(instance); // bbport: before the runtime maps direct memory
     memory->SetRasterizer(this);
+    // Stage A's per-stage ring bindings (PostDraw): heap, not thread_local, because the static
+    // TLS block is carved out of the guest thread's stack (PT_TLS).
+    post_draw_rings =
+        std::make_unique<std::array<boost::container::static_vector<RingBinding, MaxRingBindings>,
+                                    Shader::MaxStageTypes>>();
 
     GpuProfiler::Init(instance, scheduler);
     if (DrawPipeWanted()) {

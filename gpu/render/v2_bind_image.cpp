@@ -405,22 +405,37 @@ bool ResolveFlat(const ShaderV2::DescriptorBinding& binding, std::span<const u32
 
 } // namespace
 
-Rasterizer::V2FlatBinding Rasterizer::PrepareV2Flat(const Shader::Info& stage, u32 stage_index) {
+Rasterizer::V2FlatBinding Rasterizer::PrepareV2Flat(const Shader::Info& stage, u32 stage_index,
+                                                    const RingStage* ring_stage) {
     // The v2 ABI: what is not a packed SGPR (the flattened SRT record) stays in a storage buffer
     // at the stage's own binding, copied per draw into the stream buffer like the old backend's
     // Flatbuf resource. A module whose slots cover every read never names it.
     const auto flat = stage.FlatUserData();
-    V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+    if (V2SetSkip::CensusEnabled() || V2SetSkip::SkipEnabled()) {
+        V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+    }
     V2FlatStats::Report();
     // Stage A already copied the same words into the constant ring for this packet (the flat
-    // record of a v2 stage, one copy guest->ring): bind that region, no copy on stage B.
-    if (num_ring_stages != 0) {
-        if (const RingBinding* ring = FindRingBinding(stage, FlatRingIndex)) {
+    // record of a v2 stage, one copy guest->ring): bind that region, no copy on stage B. The
+    // entry comes from the stage's RingStage, which BindV2Descriptors found once.
+    if (ring_stage != nullptr) {
+        const RingBinding* flat_ring = nullptr;
+        for (u32 i = 0; i < ring_stage->count; ++i) {
+            const RingBinding& binding = ring_stage->bindings[i];
+            if (binding.index != FlatRingIndex) {
+                continue;
+            }
+            if (binding.direct != nullptr || binding.offset < RingInPlaceDirect) {
+                flat_ring = &binding;
+            }
+            break;
+        }
+        if (flat_ring != nullptr) {
             if (V2FlatStats::Enabled()) {
                 V2FlatStats::ring_hits.fetch_add(1, std::memory_order_relaxed);
             }
-            return {RingHandle(ring->ring), ring->offset, ring->size,
-                    RingAddress(ring->ring) + ring->offset};
+            return {RingHandle(flat_ring->ring), flat_ring->offset, flat_ring->size,
+                    RingAddress(flat_ring->ring) + flat_ring->offset};
         }
         if (V2FlatStats::Enabled()) {
             V2FlatStats::no_entry.fetch_add(1, std::memory_order_relaxed);
@@ -493,8 +508,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     vk::ImageLayout display_lut_layout = vk::ImageLayout::eUndefined;
     // BB_V2_STAGEA_TABLES: the SRT root tables as stage A saw them (the constant engine has
     // rewritten the live guest ring by now). Every table-based descriptor word below reads these.
+    // The stage's ring entries are found once here: the old code rescanned every stage of the
+    // packet for each root (and the buffer arm searched them per V#).
+    const RingStage* const ring_stage = FindRingStage(stage);
     std::array<V2BindTables::StagedTable, Shader::NUM_USER_DATA_REGS> staged_storage{};
-    const u32 staged_count = CollectV2StagedTables(stage, staged_storage);
+    const u32 staged_count = CollectV2StagedTables(ring_stage, staged_storage);
     const std::span<const V2BindTables::StagedTable> staged{staged_storage.data(), staged_count};
     // Whether this stage pushes its flat record as the stage's first buffer info: the skip
     // pairs the storage-buffer infos from there (a stage without the record starts at 0).
@@ -524,7 +542,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         // The scope ends here: left at function scope it measured the whole descriptor loop
         // below (and read as a ~1 us "flat record" that was never the copy).
         BB_V2_COST_SCOPE(Flat);
-        const V2FlatBinding flat_binding = PrepareV2Flat(stage, stage_index);
+        const V2FlatBinding flat_binding = PrepareV2Flat(stage, stage_index, ring_stage);
         if (pipeline.UsesTable()) {
             // The module reads its flat record (SGPRs outside its packed mask) through the row's
             // flat entry, so set 0 has no per-draw user-data write at all.
@@ -546,7 +564,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     } else {
         // No record: no stage-A copy, no descriptor write, and the table's flat entry stays
         // {0, 0}. The reuse census still needs the stage's program and user-data hash.
-        V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+        if (V2SetSkip::CensusEnabled() || V2SetSkip::SkipEnabled()) {
+            V2SetSkip::StageBegin(stage_index, stage.pgm_hash, flat);
+        }
         V2FlatStats::Report();
     }
     uses_dma |= stage.uses_dma;
@@ -577,6 +597,29 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     }
     static thread_local u64 v2_draw_serial_gen = 0;
     const u64 draw_serial = ++v2_draw_serial_gen;
+
+    // BB_V2_STAGEA_TABLES: stage A indexed a pure v2 stage's ring entries by the plan descriptor
+    // (desc_index), so one pass collects them into a direct lookup. BindV2Buffer then binds the
+    // entry with an array read instead of decoding the V# and scanning the ring: the per-draw V#
+    // pointers change every draw, the ring entry stage A already resolved does not. Left null for
+    // a mixed stage (old-path buffer indices), for the BB_GNM object diagnostics (they read the
+    // sharp words) and when stage A made no entries for this stage.
+    std::array<const RingBinding*, V2RootRingBase> ring_by_desc{};
+    const RingBinding* const* ring_by_desc_ptr = nullptr;
+    if (ring_stage != nullptr && stage.buffers.empty() && !BbGnmObjects::Enabled()) {
+        for (u32 i = 0; i < ring_stage->count; ++i) {
+            const RingBinding& binding = ring_stage->bindings[i];
+            if (binding.index >= ring_by_desc.size()) {
+                continue;
+            }
+            // The same rule as FindRingBinding: an entry a resolve worker left pending, or a
+            // range stage A bound in place, is not a ring copy this fast path can bind.
+            if (binding.direct != nullptr || binding.offset < RingInPlaceDirect) {
+                ring_by_desc[binding.index] = &binding;
+            }
+        }
+        ring_by_desc_ptr = ring_by_desc.data();
+    }
 
     // The module's own sampled images and samplers: rebuild each sharp from the stage's
     // flattened user data (the same record the SSBO carries) and bind it at its Plan slot.
@@ -635,7 +678,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo) && !V2SetSkip::CensusEnabled() &&
         !V2SetSkip::SkipEnabled() && !Verify2RecordViews() && !BbGnmObjects::Enabled();
 
-    const auto bind_non_image_resource = [&](const ShaderV2::DescriptorBinding& resource) {
+    const auto bind_non_image_resource = [&](const ShaderV2::DescriptorBinding& resource,
+                                             u32 desc_index) {
         if (resource.kind == ShaderV2::DescriptorKind::Constants) {
             BB_V2_COST_SCOPE(Tables);
             if (V2SetSkip::CensusEnabled()) {
@@ -655,6 +699,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             const V2RootView root_view = FindV2Root(stage, root);
             const bool root_staged = root_view.binding != nullptr &&
                                      root_view.binding->size >= table_size &&
+                                     root_view.binding->offset < RingInPlaceDirect &&
                                      root_view.data != nullptr;
             if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
                 pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
@@ -753,7 +798,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             } else {
                 BB_SECTION(V2Buffer);
                 BB_V2_COST_SCOPE(Buffers);
-                BindV2Buffer(pipeline, stage, flat, resource, write_index, prepared, staged, ctx);
+                BindV2Buffer(pipeline, stage, flat, resource, desc_index, ring_by_desc_ptr,
+                             write_index, prepared, staged, ctx);
             }
             return;
         }
@@ -800,25 +846,36 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         !BbGnmObjects::Enabled() &&
         (flat.size() >= 16u ||
          (u32(stage_summary.material_flat_mask) >> flat.size()) == 0)) {
-        if (MaterialFlatHash(stage.pgm_hash, stage_summary.material_flat_mask, flat,
-                             material_flat_hash) &&
-            MaterialChunkHash(stage_summary.material_table_mask,
-                              stage_summary.material_table_min.data(),
-                              stage_summary.material_table_max.data(), flat,
-                              material_chunk_hash)) {
+        if (MaterialMemoKey(stage.pgm_hash, stage_summary.material_inline_flat_mask,
+                            stage_summary.material_flat_mask, stage_summary.material_table_mask,
+                            stage_summary.material_spans, flat, staged, material_flat_hash,
+                            material_chunk_hash)) {
             material_populate = true;
-            material_bucket = MaterialBucket(stage.pgm_hash, material_flat_hash);
+            material_bucket =
+                MaterialBucket(stage.pgm_hash, material_flat_hash, material_chunk_hash);
             auto& bundle_cache = ctx.material_bundles[stage_index];
             if (!bundle_cache) {
                 bundle_cache = std::make_shared<V2MaterialBundleCache>();
             }
             material_cache = bundle_cache.get();
+            const u64 cur_wide = texture_cache.WideRangeGeneration();
+            const u64 cur_release_epoch = Bindless::ReleaseEpoch();
+            V2Cost::MaterialEpoch(cur_release_epoch);
             if (V2MaterialBundleEntry* entry = material_cache->Find(
                     material_bucket, stage.pgm_hash, material_flat_hash, material_chunk_hash,
-                    bind_state_sig, texture_cache.WideRangeGeneration(),
-                    Bindless::ReleaseEpoch(), bind_border_base)) {
+                    bind_state_sig, cur_release_epoch, bind_border_base)) {
+                const bool wide_ok = entry->wide_generation == cur_wide;
                 bool holds = true;
                 for (u32 k = 0; k < entry->num_images && holds; ++k) {
+                    const V2MaterialImage& cached = entry->images[k];
+                    // A wide-range invalidation says only that some range moved: the bundle
+                    // still holds while every image's own range generation is the one stored.
+                    if (!wide_ok &&
+                        texture_cache.RangeGeneration(cached.guest_address, cached.guest_size) !=
+                            cached.range_generation) {
+                        holds = false;
+                        break;
+                    }
                     const VideoCore::ImageId raw_id = entry->images[k].raw_id;
                     auto& raw = texture_cache.GetImage(raw_id);
                     const VideoCore::ImageId image_id = raw.depth_id ? associate(raw_id) : raw_id;
@@ -846,12 +903,15 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     }
                 }
                 if (holds) {
+                    if (!wide_ok) {
+                        // The remaining draws of the frame compare against this generation and
+                        // pay no per-image RangeGeneration walk.
+                        entry->wide_generation = cur_wide;
+                    }
                     BB_SECTION(V2Material);
-                    for (const auto& resource : descriptors) {
-                        if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
-                            resource.kind != ShaderV2::DescriptorKind::Sampler) {
-                            bind_non_image_resource(resource);
-                        }
+                    V2Cost::MaterialHit();
+                    for (const u16 index : stage_summary.non_image_descriptors) {
+                        bind_non_image_resource(descriptors[index], index);
                     }
                     ctx.bindless_push = entry->push;
                     for (u32 k = 0; k < entry->num_images; ++k) {
@@ -864,7 +924,13 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     set_writes.resize(write_index);
                     return;
                 }
+                V2Cost::MaterialStale();
             }
+            // Eligible but the bundle was not found (or its images moved): the full path binds.
+            V2Cost::MaterialMiss(material_flat_hash ^ material_chunk_hash);
+        } else {
+            // No usable key (a table word outside stage A's snapshot and chunk tracking off).
+            V2Cost::MaterialUnhashed();
         }
     }
 
@@ -881,11 +947,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     BB_V2_COST_SCOPE(Resources);
     if (use_tex_set_memo) {
         auto& pre_resolved_words = tex_scratch->pre_resolved_words;
-        for (const auto& resource : descriptors) {
-            if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
-                resource.kind != ShaderV2::DescriptorKind::Sampler) {
-                bind_non_image_resource(resource);
-            }
+        for (const u16 index : stage_summary.non_image_descriptors) {
+            bind_non_image_resource(descriptors[index], index);
         }
         {
             BB_SECTION(V2Image);
@@ -1004,12 +1067,13 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     u32 pre_ord = 0;
     u32 pre_cursor = 0;
     const bool keep_image_infos = !stage_has_bindless || V2SetSkip::SkipEnabled();
-    for (const auto& resource : descriptors) {
+    for (u32 desc_index = 0; desc_index < descriptors.size(); ++desc_index) {
+        const auto& resource = descriptors[desc_index];
         if (resource.kind == ShaderV2::DescriptorKind::Constants ||
             resource.kind == ShaderV2::DescriptorKind::GdsBuffer ||
             resource.kind == ShaderV2::DescriptorKind::StorageBuffer) {
             if (!use_tex_set_memo) {
-                bind_non_image_resource(resource);
+                bind_non_image_resource(resource, desc_index);
             }
             continue;
         }
@@ -1496,7 +1560,12 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 material_image_count >= material_images.size()) {
                 material_populate = false;
             } else {
-                material_images[material_image_count++] = {raw_image_id, image_id};
+                const auto& material_raw = texture_cache.GetImage(raw_image_id);
+                const VAddr material_address = material_raw.info.guest_address;
+                const u64 material_size = material_raw.info.guest_size;
+                material_images[material_image_count++] = {
+                    raw_image_id, image_id, material_address, material_size,
+                    texture_cache.RangeGeneration(material_address, material_size)};
             }
         }
         if (can_populate_set) {

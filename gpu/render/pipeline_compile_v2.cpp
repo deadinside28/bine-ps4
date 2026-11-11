@@ -403,12 +403,12 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         ShaderV2::NotePairDraw(vs->pgm_hash, fs->pgm_hash, std::move(detail));
         return;
     }
-    // The v2 fragment module does not write the object motion vector yet (PairCompatible's
-    // fs_motion). A motion draw keeps the old fragment module, which reads the v2 vertex
-    // module's motion varyings at locations 30/31; dropping the v2 fragment module here lets
-    // the pair bind the v2 vertex stage instead of refusing the whole pair.
-    // A table pair has no old/table mixture: the motion draw drops the fragment stage, so it
-    // falls back to the descriptor-bound pair instead.
+    // The v2 fragment module writes the object motion vector (EmitFragmentMotion). The default
+    // keeps the v1 fragment module on such draws (measured faster; see shader_v2_stage.cpp): a
+    // motion draw then reads the v2 vertex module's motion varyings at locations 30/31 and binds
+    // the v2 vertex stage instead of refusing the whole pair. BB_V2_REFUSE_FS_MOTION=0 opts into
+    // the v2 emitter. A table pair has no old/table mixture: the motion draw drops the fragment
+    // stage, so it falls back to the descriptor-bound pair instead.
     static const bool refuse_fs_motion = !bb_env_off("BB_V2_REFUSE_FS_MOTION");
     if (refuse_fs_motion && table_pair && fs_runtime.hw.fs.motion_vectors) {
         table_pair = false;

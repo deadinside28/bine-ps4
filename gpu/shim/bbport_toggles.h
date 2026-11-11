@@ -128,24 +128,25 @@ enum : std::uint64_t {
 inline bool Disabled(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
 }
-/// BB_V2_PUSH_DEDUP (default off; =1 on): a v2 draw records only the set-0 descriptors and
+/// BB_V2_PUSH_DEDUP (=1; default off): a v2 draw records only the set-0 descriptors and
 /// push-constant words its command buffer does not already hold for the same pipeline layout.
+/// Off: the bookkeeping cost more than the writes it saved in a 4-run ABBA (4.63 vs 4.18 us).
 inline bool V2PushDedup() {
     static const bool enabled = bb_env_on("BB_V2_PUSH_DEDUP");
     return enabled;
 }
-/// BB_V2_MATERIAL_MEMO=1: enable the v2 stage's material bundle cache (the bindless image and
-/// sampler indices kept by the SRT table pointer and its ChunkEpoch). Off by default (V2TexSetMemo
-/// is already faster without ChunkEpoch::Trapped walks); not a BB_TOGGLE_FILE bit.
+/// BB_V2_MATERIAL_MEMO (default on; =0 off): enable the v2 stage's material bundle cache (the
+/// bindless image and sampler indices kept by the SRT table pointer and its ChunkEpoch or stage
+/// A's snapshot). Not a BB_TOGGLE_FILE bit.
 inline bool V2MaterialMemo() {
-    static const bool on = bb_env_on("BB_V2_MATERIAL_MEMO") != 0;
+    static const bool on = !bb_env_off("BB_V2_MATERIAL_MEMO");
     return on;
 }
-/// BB_V2_STAGEA_TABLES (default off; =1 on): a v2 stage's SRT root tables are copied into the
+/// BB_V2_STAGEA_TABLES (default on; =0 off): a v2 stage's SRT root tables are copied into the
 /// constant ring on stage A, before the next constant-engine dump can replace them; stage B reads
 /// that copy instead of the game's memory.
 inline bool V2StageATables() {
-    static const bool on = bb_env_on("BB_V2_STAGEA_TABLES");
+    static const bool on = !bb_env_off("BB_V2_STAGEA_TABLES");
     return on;
 }
 /// BB_V2_FLAT_RESOLVER (default on): a resolve worker builds the flat user-data record in its ring

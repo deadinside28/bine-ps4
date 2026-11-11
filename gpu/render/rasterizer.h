@@ -583,16 +583,23 @@ private:
     const Gcn::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* bine_rasterizer, const u8* bine_packet, u32 bine_size);
     struct RingBinding;
+    /// Stage A ring entries: one per guest buffer of the old walker (`NUM_BUFFERS`) or, for a
+    /// pure-v2 stage with no old buffer list, one per plan V# (also capped by the plan's
+    /// `NUM_BUFFERS` slots), plus the v2 SRT root snapshots (`NUM_USER_DATA_REGS`) and the flat
+    /// record. The two buffer lists are exclusive: a stage has one or the other.
+    static constexpr u32 MaxRingBindings = Shader::NUM_BUFFERS + Shader::NUM_USER_DATA_REGS + 1;
     void CollectRingBindings(const Shader::Info& bine_stage, const PreparedDraw* bine_prepared,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
-                             std::vector<u8>& bine_v2Roots, const Gcn::ComputeProgram* bine_cs = nullptr,
+                             boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
+                             std::vector<u8>& bine_v2Roots,
+                             std::span<const ShaderV2::DescriptorBinding> bine_v2Descriptors,
+                             const Gcn::ComputeProgram* bine_cs = nullptr,
                              bool bine_v2Stage = false, bool bine_v2Flat = false,
                              bool bine_v2NeedsBuffers = true,
                              const Pipeline::V2StageSummary* bine_v2Summary = nullptr);
     /// Stage A: the flat user-data record of a v2 stage whose module reads it, into the ring (an
     /// earlier packet's copy when the words are unchanged). render/v2_flat_ring.cpp.
     void CollectV2FlatRecord(const Shader::Info& bine_stage, u64 bine_alignment,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out);
+                             boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
     /// Stage A: decides whether the draw being packed writes the scene's camera space: the main
     /// G-buffer's extent, not screen-space (clip disabled), not its RG16F velocity pass and not
     /// the TAA replacement's UI/output target. Such a draw's viewport is shifted by the packet's
@@ -604,12 +611,12 @@ private:
     /// BB_RING_DEDUP: CollectRingBindings' copy of guest bytes, reusing the ring's earlier copy
     /// of the same bytes (fewer writes over the bus; on discrete GPUs, off integrated ones).
     bool CopyRingDeduplicated(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
-                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out);
+                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
     /// BB_RING_MEMO: the same copy skipped while the guest range did not change since its last
     /// copy (no hashing: generations and the ring's hold say so). `probe_only`: only a hit is
     /// answered (a new copy is left to the caller's direct binding or to a real call).
     bool CopyRingMemoized(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
-                          boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& bine_out,
+                          boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
                           bool bine_probeOnly = false, bool bine_skipLookup = false,
                           V2RootCache* bine_rootCache = nullptr, u64* bine_snapshotAt = nullptr);
     bool RingMemoOn() const;
@@ -655,7 +662,11 @@ private:
         u32 size;
         vk::DeviceAddress address; ///< device address of the same range (BB_V2_TABLE)
     };
-    [[nodiscard]] V2FlatBinding PrepareV2Flat(const Shader::Info& bine_stage, u32 bine_stageIndex);
+    struct RingStage;
+    /// `ring_stage`: this stage's ring entries, found once by BindV2Descriptors (null when stage
+    /// A left none).
+    [[nodiscard]] V2FlatBinding PrepareV2Flat(const Shader::Info& bine_stage, u32 bine_stageIndex,
+                                              const RingStage* bine_ringStage);
     /// BB_V2_SET_SKIP: this v2 stage's binding is exactly the previous draw's (same plan,
     /// descriptor words, buffer ranges and image generations), whether or not the other stage
     /// of a mixed pair is still on the old backend.
@@ -1208,6 +1219,13 @@ private:
     /// BB_SUBM_CONSTS=1: stage A found the buffer small and read-only and noted the read, copying
     /// nothing; stage B binds the game's memory (BufferCache::in_place_direct).
     static constexpr u64 RingInPlaceDirect = ~2ull;
+    /// BB_V2_STAGEA_TABLES: a v2 SRT root table that only the CPU reads (an image/sampler
+    /// descriptor table; no GPU-side table descriptor or constant buffer names the root). Stage A
+    /// copies it into the packet's ordinary-memory root blob and skips the constant-ring copy: a
+    /// ring entry would allocate WRITE_COMBINED space, copy and flush bytes only stage B reads
+    /// from the blob. Distinct from RingDirect (a buffer bound where it is); any value at or
+    /// above RingInPlaceDirect keeps the GPU-side ring decoders from using it as an offset.
+    static constexpr u64 RingCpuOnlyRoot = ~4ull;
     /// The flat user-data record of a v2 stage: stage A copies it into the ring, stage B binds
     /// it without a stream copy. Not a buffer resource of the stage.
     static constexpr u32 FlatRingIndex = ~0u;
@@ -1422,6 +1440,13 @@ private:
     };
     std::unique_ptr<RingMemoEntry[]> ring_memo;
     u32 ring_memo_bits = 0;
+    /// Stage A: the ring bindings of the packet being built, one vector per stage. PostDraw runs
+    /// only on the command thread, so this is a member, not a thread_local: the static TLS block
+    /// is carved out of the guest thread's stack (PT_TLS) and these ~19 KiB of vectors pushed it
+    /// over the limit.
+    std::unique_ptr<std::array<boost::container::static_vector<RingBinding, MaxRingBindings>,
+                               Shader::MaxStageTypes>>
+        post_draw_rings;
     /// BB_RING_MEMO_VERIFY (diagnostics): a plain-memory copy of each entry's bytes (any range the
     /// memo takes, in the first 4096 table slots), compared on a hit; a mismatch is counted and
     /// the copy is made again. 64 MiB with the default 4096 slots, allocated only with verify on.
@@ -1481,6 +1506,16 @@ private:
     };
     std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
     u32 num_ring_stages = 0;
+    /// The stage's ring entries, found once per bind instead of per descriptor: the v2 binder
+    /// used to rescan every stage of the packet for each V# and each root.
+    [[nodiscard]] const RingStage* FindRingStage(const Shader::Info& bine_stage) const {
+        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
+            if (ring_stages[bine_i].info == &bine_stage) {
+                return &ring_stages[bine_i];
+            }
+        }
+        return nullptr;
+    }
     /// bbport: the vertex stream V#s of the packet being recorded (stage B; empty elsewhere).
     std::span<const Gcn::Buffer> packet_vsharps;
     const RingBinding* FindRingBinding(const Shader::Info& bine_stage, u32 bine_index) const {
@@ -1576,22 +1611,37 @@ private:
         return {};
     }
     /// Stage B: the root snapshots of the stage being bound, as V2BindTables::Resolve wants them.
-    /// Returns the count written to `bine_out` (at most NUM_USER_DATA_REGS).
-    u32 CollectV2StagedTables(const Shader::Info& bine_stage,
+    /// Returns the count written to `bine_out` (at most NUM_USER_DATA_REGS). `ring_stage` is the
+    /// stage's RingStage found once by the caller.
+    u32 CollectV2StagedTables(const RingStage* bine_ringStage,
                               std::span<V2BindTables::StagedTable> bine_out) const {
+        if (bine_ringStage == nullptr) {
+            return 0;
+        }
+        // One pass over the stage's ring entries: the roots are the only entries in the
+        // V2RootRingBase range, and calling FindV2Root per register scanned them sixteen times.
         u32 count = 0;
-        for (u32 root = 0; root < Shader::NUM_USER_DATA_REGS && count < bine_out.size(); ++root) {
-            const V2RootView view = FindV2Root(bine_stage, root);
-            if (view.data != nullptr && view.size != 0) {
-                bine_out[count++] = {root, view.data, view.size};
+        for (u32 bine_j = 0; bine_j < bine_ringStage->count && count < bine_out.size(); ++bine_j) {
+            const RingBinding& binding = bine_ringStage->bindings[bine_j];
+            if (binding.index < V2RootRingBase ||
+                binding.index >= V2RootRingBase + Shader::NUM_USER_DATA_REGS ||
+                bine_ringStage->roots == nullptr ||
+                binding.address + binding.size > bine_ringStage->root_size ||
+                binding.size == 0) {
+                continue;
             }
+            bine_out[count++] = {binding.index - V2RootRingBase,
+                                 bine_ringStage->roots + binding.address, binding.size};
         }
         return count;
     }
     /// The v2 binder's storage buffer arm (render/v2_bind_buffer.cpp): a read-only V# of the plan,
-    /// bound from the constant-ring copy or the BufferCache like the old path.
+    /// bound from the constant-ring copy or the BufferCache like the old path. `desc_index` is
+    /// the plan descriptor being bound; `ring_by_desc` (when not null) is the stage's ring entries
+    /// indexed by it, collected once for a pure-v2 stage so the bind skips the V# decode.
     void BindV2Buffer(const Pipeline& bine_pipeline, const Shader::Info& bine_stage, std::span<const u32> bine_flat,
-                      const ShaderV2::DescriptorBinding& bine_resource, u32& bine_setWriteIndex,
+                      const ShaderV2::DescriptorBinding& bine_resource, u32 bine_descIndex,
+                      const RingBinding* const* bine_ringByDesc, u32& bine_setWriteIndex,
                       const PreparedStage* bine_prepared,
                       std::span<const V2BindTables::StagedTable> bine_staged,
                       DrawBindingContext& bine_ctx);

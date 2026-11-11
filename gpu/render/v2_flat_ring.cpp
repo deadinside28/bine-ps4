@@ -46,7 +46,7 @@ FlatRingMemo& MemoSlot(const XXH128_hash_t& hash) {
 
 void Rasterizer::CollectV2FlatRecord(
     const Shader::Info& stage, u64 alignment,
-    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS + 1>& out) {
+    boost::container::static_vector<RingBinding, MaxRingBindings>& out) {
     const auto flat = stage.FlatUserData();
     // At least the SGPR word the module may index, zero-filled: a descriptor range of zero bytes
     // is not a valid storage buffer.
