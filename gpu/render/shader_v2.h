@@ -134,6 +134,9 @@ enum class DescriptorKind : u8 {
     /// The 64 KiB GDS window (BufferCache::GetGdsBuffer) at byte offset 0: compute append/consume
     /// addresses the counter as `(M0[31:16] + DS offset) / 4` dwords from the window's start.
     GdsBuffer,
+    /// BB_LAYER_MEMORY: the compute module's BDA page table (AbiV2::BdaPageTableBinding). One
+    /// descriptor per dispatch whose plan has a paged buffer.
+    BdaPageTable,
 };
 
 /// One draw-time descriptor of a v2 module: where the dwords of its V#/T#/S# come from. The
@@ -161,6 +164,9 @@ struct DescriptorBinding {
     /// binder resolves it as usual, acquires a slot and puts the index into the push block
     /// instead of writing a descriptor binding.
     bool bindless = false;
+    /// BB_LAYER_MEMORY: the plan Buffer is paged on this dispatch. The binder binds the slot's
+    /// 32-byte PagedRecord instead of the V# range and the module follows the BDA page table.
+    bool paged = false;
     /// A fragment sampler every sample of which takes interpolated surface UVs
     /// (UpscaleHints::sampler_surface_mask): only those get the upscaler's negative LOD bias
     /// under BB_V2_SMART_MIP_BIAS. True for every other descriptor (the unchanged behaviour).
