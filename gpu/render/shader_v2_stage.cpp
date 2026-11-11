@@ -7,20 +7,26 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 
 #include "common/hash.h"
 #include "gcn/formats.h"
 #include "gcn/regs_raster.h"
+#include "gcn/sharps.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
 #include "shader/specialization.h"
+#include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
@@ -55,11 +61,17 @@ bool NeedsUnormFixup(const Shader::Profile& profile, const Shader::PsColorBuffer
             color.data_format == DataFormat::Format8_8_8_8);
 }
 
+/// Defined with the image gate below (stage_v2_stage.cpp's plan cache); declared here because
+/// both stage-info builders fill the image specializations the module is generated from.
+bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
+                    std::vector<GcnV2::Spirv::ImageSpecialization>& images, std::string& reason);
+
 } // namespace
 
 bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
                           const Shader::Profile& profile,
                           const Gcn::VsOutputControl& output_control,
+                          std::span<const u32> code,
                           GcnV2::Spirv::VertexStageInfo& out, std::string& reason) {
     if (info.hw_stage != Shader::HwStage::Vertex ||
         info.sw_stage != Shader::SwStage::Vertex || runtime.sw_stage != Shader::SwStage::Vertex) {
@@ -194,6 +206,9 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.base_vertex_sgpr = base_vertex_sgpr != -1 ? u32(base_vertex_sgpr) : GcnV2::Spirv::VertexStageInfo::NoSgpr;
     out.base_instance_sgpr =
         base_instance_sgpr != -1 ? u32(base_instance_sgpr) : GcnV2::Spirv::VertexStageInfo::NoSgpr;
+    if (!FillImageSpecs(info, code, out.images, reason)) {
+        return false;
+    }
     reason.clear();
     return true;
 }
@@ -223,6 +238,18 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
             hash = HashCombine(hash, u64(u32(slot.output)) | (u64(slot.index) << 8));
         }
     }
+    // The image specializations are module content (declared image types and coordinate
+    // arity). Left out when empty (a plan without image slots, or BB_V2_EXTENDED_IMAGES=0) so
+    // such a program keeps the hash -- and the cached module -- it had before the field existed.
+    if (!info.images.empty()) {
+        hash = HashCombine(hash, u64(info.images.size()));
+        for (const auto& image : info.images) {
+            hash = HashCombine(hash, u64(image.slot) | (u64(u32(image.dim)) << 8) |
+                                         (u64(image.arrayed) << 16) |
+                                         (u64(image.cube) << 17) |
+                                         (u64(u32(image.sample)) << 18));
+        }
+    }
     // Only a motion module bakes the addresses; leaving the other hashes untouched keeps the
     // modules generated before this field existed valid on disk. A cached motion module from an
     // earlier session must not be reused: its addresses belong to that session's buffers.
@@ -236,17 +263,16 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
 
 bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
                             const Shader::Profile& profile,
+                            std::span<const u32> code,
                             GcnV2::Spirv::FragmentStageInfo& out, std::string& reason) {
     if (info.hw_stage != Shader::HwStage::Fragment) {
         reason = "fs_stage";
         return false;
     }
-    // Bloodborne's display LUT pass (1025x3 1D-array LUT + FrameGeneration::NoteDisplayLut in
-    // BindTextures) must stay on the v1 path so both 1DArray sampling and FG LUT capture run.
-    if (info.pgm_hash == 0x38d65b32ull) {
-        reason = "fs_display_lut";
-        return false;
-    }
+    // Bloodborne's display LUT pass (0x38d65b32: a 1025x3 1D-array LUT plus the
+    // FrameGeneration::NoteDisplayLut capture in the binder) needs no refusal of its own any
+    // more: the LUT is an ImageSpecialization (Dim1D, arrayed) and v2_bind_image.cpp notes it
+    // like the old path. BB_V2_EXTENDED_IMAGES=0 keeps the whole class on the old module.
     if (profile.needs_manual_interpolation) {
         // The old fragment module interpolates from the per-vertex attributes by hand (the host
         // has fragment-shader barycentrics but no AMD barycentrics); the v2 module asks the host
@@ -308,6 +334,9 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     }
     out.supports_amd = profile.supports_amd_shader_explicit_vertex_parameter;
     out.motion_vectors = fs.motion_vectors;
+    if (!FillImageSpecs(info, code, out.images, reason)) {
+        return false;
+    }
     reason.clear();
     return true;
 }
@@ -346,6 +375,15 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
                                      (u64(input.is_flat) << 17) |
                                      (u64(input.is_passthrough) << 18));
     }
+    if (!info.images.empty()) {
+        hash = HashCombine(hash, u64(info.images.size()));
+        for (const auto& image : info.images) {
+            hash = HashCombine(hash, u64(image.slot) | (u64(u32(image.dim)) << 8) |
+                                         (u64(image.arrayed) << 16) |
+                                         (u64(image.cube) << 17) |
+                                         (u64(u32(image.sample)) << 18));
+        }
+    }
     if (info.motion_vectors) {
         hash = combine(hash, true);
     }
@@ -377,10 +415,227 @@ bool VertexStageCompatible(const Shader::RuntimeInfo& vs_runtime, std::string& r
     return true;
 }
 
-/// The v2 image/sampler emitter only lowers 2D and 2D-array float sampled images with normalized
-/// coordinates; stages whose bound T#/S# require 1D, 1D-array, 3D LUT, MSAA, integer, scaled or
-/// unnormalized/software-degamma paths stay on the v1 module.
+/// BB_V2_EXTENDED_IMAGES=0 restores the pre-specialization gate: only 2D/2D-array float T#s go
+/// to v2, and everything that reads a 1D/3D/cube or integer image stays on the old module.
+[[nodiscard]] bool ExtendedImages() {
+    static const bool enabled = !bb_env_off("BB_V2_EXTENDED_IMAGES");
+    return enabled;
+}
+
+/// The plan's image slots and where each T# dword comes from. The plan is built from the
+/// program's code alone: the same program is drawn many times, so the decode is cached per
+/// (program, hardware stage). Stage info and module generation then agree on the same slots
+/// without a second translation.
+struct PlanImageSlot {
+    u32 slot = 0;
+    ShaderV2::DescriptorBinding binding;
+};
+
+struct PlanImageSet {
+    bool built = false;
+    std::vector<PlanImageSlot> slots;
+};
+
+/// The key of one program's decode: the program cache's content hash plus the hardware stage
+/// (the same program can only be one of them, but MakeDescriptor's bindings are stage-specific).
+struct PlanKey {
+    u64 pgm_hash = 0;
+    u32 hw_stage = 0;
+
+    bool operator==(const PlanKey&) const noexcept = default;
+};
+
+struct PlanKeyHash {
+    size_t operator()(const PlanKey& key) const noexcept {
+        return size_t(HashCombine(key.pgm_hash, u64(key.hw_stage)));
+    }
+};
+
+std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
+                                                     std::span<const u32> code) {
+    auto set = std::make_shared<PlanImageSet>();
+    if (!code.empty()) {
+        GcnV2::Plan::Plan plan;
+        std::string reason;
+        std::string detail;
+        if (GcnV2::BuildProgramPlan(code, plan, reason, detail)) {
+            set->built = true;
+            const bool vertex = info.hw_stage == Shader::HwStage::Vertex;
+            for (const auto& resource : plan.resources) {
+                if (resource.kind != GcnV2::Plan::ResourceKind::Image) {
+                    continue;
+                }
+                set->slots.push_back({resource.slot,
+                                      ShaderV2::MakeDescriptor(resource, vertex)});
+            }
+        }
+    }
+    return set;
+}
+
+/// The program's decode, shared by every thread that draws it: the draw-prep workers and the GPU
+/// thread gate the same programs, and a frame touches hundreds of them, so a per-thread ring of a
+/// few entries decoded each program again on nearly every draw (the full GCN front end under
+/// `A: pipeline`). The store is never erased, so a set lives for the process and the per-thread
+/// cache can hold its address.
+const PlanImageSet* CachedPlanImages(const Shader::Info& info, std::span<const u32> code) {
+    struct L1Entry {
+        u64 pgm_hash = ~0ull;
+        u32 hw_stage = ~0u;
+        const PlanImageSet* set = nullptr; ///< owned by the store below
+    };
+    // Direct-mapped and on the heap: the array is ~96 KiB, which must not become static TLS
+    // (libbbgpu's PT_TLS is cut from the guest thread's stack). A conflict re-asks the store.
+    static constexpr size_t L1Slots = 4096;
+    static_assert((L1Slots & (L1Slots - 1)) == 0, "L1Slots must stay a power of two");
+    static thread_local std::unique_ptr<std::array<L1Entry, L1Slots>> l1;
+    static std::mutex mutex;
+    static std::unordered_map<PlanKey, std::shared_ptr<const PlanImageSet>, PlanKeyHash> store;
+
+    const u32 hw_stage = u32(info.hw_stage);
+    // A span with no code has no plan. Do not remember that answer: a call that raced the
+    // program's upload would otherwise keep the entry unbuilt for the rest of the process.
+    static const PlanImageSet no_code;
+    if (code.empty()) {
+        return &no_code;
+    }
+    if (!l1) {
+        l1 = std::make_unique<std::array<L1Entry, L1Slots>>();
+    }
+    L1Entry& entry = (*l1)[size_t(HashCombine(info.pgm_hash, u64(hw_stage))) & (L1Slots - 1)];
+    if (entry.pgm_hash == info.pgm_hash && entry.hw_stage == hw_stage) {
+        return entry.set;
+    }
+    const PlanKey key{info.pgm_hash, hw_stage};
+    const PlanImageSet* set = nullptr;
+    {
+        // The decode runs under the lock: the first sight of a program builds it once for the
+        // whole process, and a thread that missed L1 waits for that one instead of repeating the
+        // GCN front end. No fault-recovery jump buffer (runtime_fault_recover) is active on this
+        // path -- the draw-prep workers clear it when LookUpProgram returns, before the v2 stage
+        // info is built -- so a jump cannot skip the unlock; a guest-memory fault here ends the
+        // process as it did before this cache existed.
+        std::lock_guard lock{mutex};
+        auto& slot = store[key];
+        if (!slot) {
+            slot = DecodePlanImages(info, code);
+        }
+        set = slot.get();
+    }
+    entry = L1Entry{info.pgm_hash, hw_stage, set};
+    return set;
+}
+
+/// The sampled type class of one T#: an integer format reads its texel words, everything else
+/// (unorm/snorm/srgb) samples as float. A number conversion the old path applies (sRGB decode) is
+/// not modelled and keeps the stage old.
+bool ImageSampleClassOf(const ::Gcn::Image& tsharp, GcnV2::Spirv::ImageSpecialization& spec,
+                        std::string& reason) {
+    if (tsharp.GetNumberConversion() != ::Gcn::NumberConversion::None) {
+        reason = "image_format";
+        return false;
+    }
+    switch (::Gcn::GetNumberClass(tsharp.GetNumberFmt())) {
+    case ::Gcn::NumberClass::Uint:
+        spec.sample = GcnV2::Spirv::ImageSampleClass::UInt;
+        break;
+    case ::Gcn::NumberClass::Sint:
+        spec.sample = GcnV2::Spirv::ImageSampleClass::SInt;
+        break;
+    default:
+        spec.sample = GcnV2::Spirv::ImageSampleClass::Float;
+        break;
+    }
+    return true;
+}
+
+/// The image specializations of the stage: every plan image slot whose draw T# is readable and
+/// whose view is not the ABI's plain 2-D float default. The module declares exactly these types,
+/// and the draw gate above admits only the forms the emitter lowers. A slot with no readable T#
+/// keeps the module's 2-D default (the old gate let such a stage through: the draw binds a null
+/// descriptor then).
+bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
+                    std::vector<GcnV2::Spirv::ImageSpecialization>& images,
+                    std::string& reason) {
+    images.clear();
+    if (!ExtendedImages()) {
+        return true;
+    }
+    const PlanImageSet* set = CachedPlanImages(info, code);
+    if (set == nullptr || !set->built || set->slots.empty()) {
+        // The module generator reports the plan's own refusal with its reason. A program without
+        // an image slot has nothing to resolve, and no user data needs reading for it.
+        return true;
+    }
+    const auto flat = info.FlatUserData();
+    for (const auto& entry : set->slots) {
+        std::array<u32, 8> dwords{};
+        if (!V2BindTables::Resolve(entry.binding, flat, dwords)) {
+            // An unreadable T# binds a null descriptor at draw time; the module's 2-D default
+            // is then the type of the empty slot (and the draw is refused by the binder).
+            continue;
+        }
+        ::Gcn::Image tsharp{};
+        std::memcpy(&tsharp, dwords.data(), sizeof(tsharp));
+        if (!tsharp.Valid()) {
+            continue;
+        }
+        GcnV2::Spirv::ImageSpecialization spec{};
+        spec.slot = entry.slot;
+        // The instruction's array bit selects a view of the T#; a cube stays a 2-D array
+        // however it is sampled (the GCN face word is the third coordinate).
+        const bool arrayed = (entry.binding.usage & u32(GcnV2::Plan::UsageArray)) != 0;
+        const ::Gcn::ImageType view = tsharp.GetViewType(arrayed);
+        switch (view) {
+        case ::Gcn::ImageType::Color1D:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
+            break;
+        case ::Gcn::ImageType::Color1DArray:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
+            spec.arrayed = true;
+            break;
+        case ::Gcn::ImageType::Color2D:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
+            break;
+        case ::Gcn::ImageType::Color2DArray:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
+            spec.arrayed = true;
+            break;
+        case ::Gcn::ImageType::Color3D:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim3D;
+            break;
+        case ::Gcn::ImageType::Color2DMsaa:
+        case ::Gcn::ImageType::Color2DMsaaArray:
+            // The module declares a single-sampled image; binding a multisampled view to it is
+            // invalid, and v2 has no MSAA sample path.
+            reason = "image_msaa";
+            return false;
+        default:
+            reason = "image_dim";
+            return false;
+        }
+        spec.cube = tsharp.IsCube();
+        if (!ImageSampleClassOf(tsharp, spec, reason)) {
+            return false;
+        }
+        // A plain 2-D float view is the ABI's default: the generator declares and samples the
+        // same type for a slot with no entry (the array bit comes from the plan on both sides).
+        // Leaving such a stage's vector empty keeps its hash -- and the module cached under it --
+        // as it was before the field existed, and costs no allocation per stage info.
+        if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
+            spec.sample != GcnV2::Spirv::ImageSampleClass::Float) {
+            images.push_back(spec);
+        }
+    }
+    return true;
+}
+
+/// The v2 image emitter lowers 2D/2D-array float sampled images, and with the image
+/// specialization (BB_V2_EXTENDED_IMAGES, on by default) also 1D/1D-array/3D/cube views and
+/// integer (UInt/SInt) texels. Stages whose bound T#/S# still require an MSAA view, a number
+/// conversion, a sharp post op or an unnormalized/software-degamma sampler stay on v1.
 bool StageImagesCompatible(const Shader::Info& stage, std::string& reason) {
+    const bool extended = ExtendedImages();
     for (const auto& img_desc : stage.images) {
         if (img_desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
             img_desc.post_op != Shader::SharpFetchPostOp::None) {
@@ -391,16 +646,26 @@ bool StageImagesCompatible(const Shader::Info& stage, std::string& reason) {
         if (!tsharp || !tsharp.Valid()) {
             continue;
         }
-        const auto view_type = tsharp.GetViewType(img_desc.is_array);
-        if (view_type != ::Gcn::ImageType::Color2D &&
-            view_type != ::Gcn::ImageType::Color2DArray) {
-            reason = "image_dim";
+        if (tsharp.IsMsaa()) {
+            reason = "image_msaa";
             return false;
         }
-        if (::Gcn::IsInteger(tsharp.GetNumberFmt()) ||
-            tsharp.GetNumberConversion() != ::Gcn::NumberConversion::None) {
+        if (tsharp.GetNumberConversion() != ::Gcn::NumberConversion::None) {
             reason = "image_format";
             return false;
+        }
+        if (!extended) {
+            const auto view_type = tsharp.GetViewType(img_desc.is_array);
+            // A cube T#'s view is the 2-D array one, so it needs its own test.
+            if (tsharp.IsCube() || (view_type != ::Gcn::ImageType::Color2D &&
+                                    view_type != ::Gcn::ImageType::Color2DArray)) {
+                reason = "image_dim";
+                return false;
+            }
+            if (::Gcn::IsInteger(tsharp.GetNumberFmt())) {
+                reason = "image_format";
+                return false;
+            }
         }
     }
     for (const auto& smp_desc : stage.samplers) {
