@@ -289,8 +289,10 @@ private:
 
     /// Parameters of tests that are off: kept pending until the test is on.
     u32 Deferred() const noexcept {
-        return (depth_test ? 0 : DepthCompareBit) | (depth_bounds_test ? 0 : DepthBoundsBit) |
-               (depth_bias_enable ? 0 : DepthBiasBit) | (stencil_test ? 0 : StencilParameters);
+        return (depth_test ? 0u : u32(DepthCompareBit)) |
+               (depth_bounds_test ? 0u : u32(DepthBoundsBit)) |
+               (depth_bias_enable ? 0u : u32(DepthBiasBit)) |
+               (stencil_test ? 0u : u32(StencilParameters));
     }
 
     template <typename T>
