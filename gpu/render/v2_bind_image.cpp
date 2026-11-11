@@ -683,6 +683,22 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
 
     const auto bind_non_image_resource = [&](const ShaderV2::DescriptorBinding& resource,
                                              u32 desc_index) {
+        if (resource.kind == ShaderV2::DescriptorKind::BdaPageTable) {
+            // BB_LAYER_MEMORY: the compute module follows the page table of every paged buffer
+            // slot. The table is one allocation for the session; only its contents change.
+            const auto* table = buffer_cache.GetBdaPageTableBuffer();
+            if (table != nullptr) {
+                buffer_infos.emplace_back(table->Handle(), 0, table->SizeBytes());
+                set_writes[write_index++] = vk::WriteDescriptorSet{
+                    .dstBinding = resource.binding,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eStorageBuffer,
+                    .pBufferInfo = &buffer_infos.back(),
+                };
+            }
+            return;
+        }
         if (resource.kind == ShaderV2::DescriptorKind::Constants) {
             BB_V2_COST_SCOPE(Tables);
             if (V2SetSkip::CensusEnabled()) {
@@ -1074,6 +1090,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         const auto& resource = descriptors[desc_index];
         if (resource.kind == ShaderV2::DescriptorKind::Constants ||
             resource.kind == ShaderV2::DescriptorKind::GdsBuffer ||
+            resource.kind == ShaderV2::DescriptorKind::BdaPageTable ||
             resource.kind == ShaderV2::DescriptorKind::StorageBuffer) {
             if (!use_tex_set_memo) {
                 bind_non_image_resource(resource, desc_index);

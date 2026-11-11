@@ -2809,6 +2809,188 @@ void TestComputeStage() {
            "S_BARRIER outside compute is refused");
 }
 
+void TestComputeLoopHeaderSelection() {
+    // A block is both a loop header and an If header with a different selection merge:
+    // 0 cmp; 1 if -> 3 (then) else 2; 2 else arm -> 5; 3 then arm; 4 -> 5; 5 if -> 1
+    // (back edge), else 6; 6 join; 7 end. The loop's merge is 6, the If at block 1 joins at 5:
+    // SPIR-V allows one merge instruction per block, so the header must end with OpLoopMerge and
+    // a branch into a split label that holds the block's instructions and its OpSelectionMerge.
+    GcnInst cmp = Make("S_CMP_EQ_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(cmp, 0, OperandField::ScalarGPR, 0);
+    Src(cmp, 1, OperandField::ScalarGPR, 0);
+    GcnInst header = Branch("S_CBRANCH_SCC1", 1); // 1 -> 3, else 2
+    GcnInst else_mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(else_mov, 0, OperandField::LiteralConst, 1);
+    Dst(else_mov, 0, OperandField::VectorGPR, 0);
+    GcnInst else_skip = Branch("S_BRANCH", 2); // 2 -> 5
+    GcnInst then_mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(then_mov, 0, OperandField::LiteralConst, 2);
+    Dst(then_mov, 0, OperandField::VectorGPR, 1);
+    GcnInst then_join = Branch("S_BRANCH", 0); // 4 -> 5
+    GcnInst back = Branch("S_CBRANCH_SCC0", -5); // 5 -> 1, else 6
+    GcnInst join = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(join, 0, OperandField::LiteralConst, 3);
+    Dst(join, 0, OperandField::VectorGPR, 2);
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{cmp,  header, else_mov, else_skip, then_mov,
+                                     then_join, back, join, end};
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+        return;
+    }
+    const Plan::Plan plan = Plan::BuildPlan(ir);
+    Spirv::ComputeInfo info;
+    info.num_thread = {64, 1, 1};
+    info.tgid_enable = {false, false, false};
+    info.user_data_dwords = 2;
+    info.lds_size = 0;
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+                         nullptr, 64, &info)) {
+        std::printf("FAIL: loop header selection: %s %s\n", error.reason.c_str(),
+                    error.detail.c_str());
+        ++failures;
+        return;
+    }
+    Expect(Validate(words), "loop header selection: module validates");
+    ExpectEq(CountOpcode(words, spv::Op::OpLoopMerge), 1,
+             "loop header selection: one loop merge");
+    Expect(CountOpcode(words, spv::Op::OpSelectionMerge) >= 1,
+           "loop header selection: the split block declares its selection");
+}
+
+void TestComputePagedBuffer() {
+    // BB_LAYER_MEMORY: a plan buffer slot the binder marks paged holds the 32-byte PagedRecord;
+    // the module follows the BDA page table instead of addressing a bound V# range.
+    GcnInst load = Make("BUFFER_LOAD_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+    load.control.mubuf.count = 1;
+    load.control.mubuf.offset = 0;
+    Src(load, 0, OperandField::VectorGPR, 0);
+    Src(load, 1, OperandField::VectorGPR, 4);
+    Src(load, 2, OperandField::ScalarGPR, 4);
+    Src(load, 3, OperandField::ScalarGPR, 8);
+    Dst(load, 0, OperandField::VectorGPR, 4);
+    GcnInst store = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+    store.control.mubuf.count = 1;
+    store.control.mubuf.offset = 0;
+    Src(store, 0, OperandField::VectorGPR, 0);
+    Src(store, 1, OperandField::VectorGPR, 5);
+    Src(store, 2, OperandField::ScalarGPR, 4);
+    Src(store, 3, OperandField::ScalarGPR, 8);
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{load, store, end};
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+        return;
+    }
+    const Plan::Plan plan = Plan::BuildPlan(ir);
+    u32 ordinal = 0;
+    u32 paged_ordinal = ~0u;
+    for (const auto& resource : plan.resources) {
+        if (resource.kind != Plan::ResourceKind::Buffer &&
+            resource.kind != Plan::ResourceKind::Gds) {
+            continue;
+        }
+        if (resource.kind == Plan::ResourceKind::Buffer && paged_ordinal == ~0u) {
+            paged_ordinal = ordinal;
+        }
+        ++ordinal;
+    }
+    Expect(paged_ordinal != ~0u, "paged buffer: the plan has a buffer slot");
+    if (paged_ordinal == ~0u) {
+        return;
+    }
+    Spirv::ComputeInfo info;
+    info.num_thread = {64, 1, 1};
+    info.tgid_enable = {false, false, false};
+    info.user_data_dwords = 8;
+    info.lds_size = 0;
+    info.sparse_page_shift = 12;
+    info.bda_pagetable_binding = Shader::AbiV2::BdaPageTableBinding;
+    info.paged_buffer_mask = u64{1} << paged_ordinal;
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+                         nullptr, 64, &info)) {
+        std::printf("FAIL: paged buffer: %s %s\n", error.reason.c_str(), error.detail.c_str());
+        ++failures;
+        return;
+    }
+    Expect(Validate(words), "paged buffer: module validates");
+    Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+           "paged buffer: physical addressing for the page table");
+    Expect(HasDescriptorBinding(words, 0, Shader::AbiV2::BdaPageTableBinding),
+           "paged buffer: the page table is bound at its reserved binding");
+    Expect(CountOpcode(words, spv::Op::OpConvertUToPtr) >= 2,
+           "paged buffer: load and store convert a page table entry");
+    Expect(CountOpcode(words, spv::Op::OpStore) >= 1, "paged buffer: the store is lowered");
+}
+
+void TestComputeStorageImageAtomic() {
+    // A compute storage image with a concrete R32ui format: IMAGE_STORE writes uvec4 and
+    // IMAGE_ATOMIC_ADD takes an OpImageTexelPointer on the same image variable.
+    GcnInst mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(mov, 0, OperandField::LiteralConst, 1);
+    Dst(mov, 0, OperandField::VectorGPR, 4);
+    GcnInst store = MakeImage("IMAGE_STORE", MimgModifier::Level0);
+    GcnInst atomic = MakeImage("IMAGE_ATOMIC_ADD", MimgModifier::Level0);
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{mov, store, atomic, end};
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+        return;
+    }
+    const Plan::Plan plan = Plan::BuildPlan(ir);
+    u32 slot = Plan::NoSlot;
+    for (const auto& resource : plan.resources) {
+        if (resource.kind == Plan::ResourceKind::Image) {
+            slot = resource.slot;
+            break;
+        }
+    }
+    Expect(slot != Plan::NoSlot, "storage atomic: the plan has an image slot");
+    if (slot == Plan::NoSlot) {
+        return;
+    }
+    Spirv::ComputeInfo info;
+    info.num_thread = {64, 1, 1};
+    info.tgid_enable = {false, false, false};
+    info.user_data_dwords = 8;
+    info.lds_size = 0;
+    Spirv::ImageSpecialization spec{};
+    spec.slot = slot;
+    spec.sample = Spirv::ImageSampleClass::UInt;
+    spec.format = Spirv::ImageFormatClass::R32Uint;
+    info.images.push_back(spec);
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+                         nullptr, 64, &info)) {
+        std::printf("FAIL: storage atomic: %s %s\n", error.reason.c_str(), error.detail.c_str());
+        ++failures;
+        return;
+    }
+    Expect(Validate(words), "storage atomic: module validates");
+    ExpectEq(CountOpcode(words, spv::Op::OpImageWrite), 1, "storage atomic: one image write");
+    ExpectEq(CountOpcode(words, spv::Op::OpImageTexelPointer), 1,
+             "storage atomic: one texel pointer");
+    ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), 1, "storage atomic: one OpAtomicIAdd");
+    const auto images = FindOps(words, spv::Op::OpTypeImage);
+    Expect(!images.empty() && images[0].count >= 8 &&
+               images[0].operands[7] == u32(spv::ImageFormat::R32ui),
+           "storage atomic: the image declares R32ui");
+}
+
 void TestSharedExitMerge() {
     // Two selections both end at the virtual exit; the second gets the split merge. Its arms
     // are S_ENDPGM blocks, which have no successor and must still leave the construct through
@@ -3950,6 +4132,9 @@ int main() {
     TestSamplerEditGate();
     TestSamplerEditsAreKept();
     TestComputeStage();
+    TestComputeLoopHeaderSelection();
+    TestComputePagedBuffer();
+    TestComputeStorageImageAtomic();
     TestBufferAtomics();
     TestAtomicExecGuard();
     TestSharedAtomics();

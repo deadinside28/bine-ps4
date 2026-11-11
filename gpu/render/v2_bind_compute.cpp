@@ -228,6 +228,8 @@ bool PagedBuffer(const Shader::Info& info) {
     return false;
 }
 
+ShaderV2::DescriptorBinding SourceBinding(const GcnV2::Plan::Resource& resource);
+
 /// The V# formats the old path's specialization bakes in: a formatted buffer's access format is
 /// read from the dispatch's V#, so a module is only valid for the formats it was translated with.
 /// The module cache adds this to its key (the key otherwise has only the program and the compute
@@ -255,23 +257,6 @@ std::optional<u64> FormatSalt(const Shader::Info& info) {
     return salt;
 }
 
-/// The guest T# formats of the images this dispatch writes. The v2 storage image is declared
-/// format-less (one module serves every compatible format), but its sampled type is F32: a
-/// module built while the T# was float must not serve a later dispatch whose T# is integer, so
-/// the module cache key carries the written images' formats (the old path's ImageType does).
-u64 ImageFormatSalt(const Shader::Info& info) {
-    u64 salt = 0;
-    for (const auto& image : info.images) {
-        if (!image.is_written) {
-            continue;
-        }
-        const Gcn::Image sharp = image.GetSharp(info);
-        salt = HashCombine(salt, u64(u32(sharp.GetDataFmt())) |
-                                     (u64(u32(sharp.GetNumberFmt())) << 8));
-    }
-    return salt;
-}
-
 /// A formatted buffer access needs the V# the old path reads for its specialization: the plan
 /// knows which user-data dwords describe it, so read them from the flattened user data of this
 /// dispatch (the binder later resolves the same dwords). Constants the plan folded are read as
@@ -281,26 +266,13 @@ bool FetchBufferFormat(const Shader::Info& info, const GcnV2::Plan::Resource& re
     if (resource.dwords != 4 || resource.source_count != 4) {
         return false;
     }
-    std::array<u32, 4> dwords{};
-    const auto user_data = info.FlatUserData();
-    for (u32 i = 0; i < 4; ++i) {
-        const auto& source = resource.sources[i];
-        if (source.table) {
-            return false;
-        }
-        if (source.kind == GcnV2::Plan::RefKind::UserData) {
-            const u32 flat = FlatIndex(source);
-            if (flat >= user_data.size()) {
-                return false;
-            }
-            dwords[i] = user_data[flat];
-        } else if (source.kind == GcnV2::Plan::RefKind::Immediate) {
-            dwords[i] = u32(source.value);
-        } else {
-            return false;
-        }
+    // The dwords may live in a guest constant table (an SRT V#): V2BindTables::Resolve reads
+    // them through the user-data pointer, which a flat root + offset index cannot address.
+    std::array<u32, 8> dwords{};
+    if (!V2BindTables::Resolve(SourceBinding(resource), info.FlatUserData(), dwords)) {
+        return false;
     }
-    std::memcpy(&sharp, dwords.data(), sizeof(dwords));
+    std::memcpy(&sharp, dwords.data(), sizeof(sharp));
     return true;
 }
 
@@ -399,18 +371,13 @@ bool BindableComputePlan(const GcnV2::Plan::Plan& plan, const GcnV2::Spirv::Comp
             if (!BindableSources(resource, 8, reason)) {
                 return false;
             }
-            // A store-only image is a format-less storage image and the binder binds the guest
-            // T# view (CheckStorageImageFormats below refuses an integer-format one). Atomics
-            // need a module format, and an image load still goes through the sampled binder with
-            // a float type: both keep the old path.
-            if ((resource.usage & (GcnV2::Plan::UsageAtomic | GcnV2::Plan::UsageLoad)) != 0 ||
-                ((resource.usage & GcnV2::Plan::UsageStore) != 0 &&
-                 (resource.usage & (GcnV2::Plan::UsageSample | GcnV2::Plan::UsageGather)) != 0)) {
+            // A storage image (written or atomically updated) has its own descriptor kind and
+            // sampled type; FillComputeSpecializations resolves the T#'s concrete format. A
+            // store mixed with a sampled use of the same slot has no single descriptor and
+            // stays on the old path.
+            if ((resource.usage & GcnV2::Plan::UsageStore) != 0 &&
+                (resource.usage & (GcnV2::Plan::UsageSample | GcnV2::Plan::UsageGather)) != 0) {
                 reason = "plan_storage_image";
-                return false;
-            }
-            if (resource.image_mods != 0) {
-                reason = "plan_image_mods";
                 return false;
             }
             if ((resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0) {
@@ -443,11 +410,22 @@ bool BindableComputePlan(const GcnV2::Plan::Plan& plan, const GcnV2::Spirv::Comp
     return true;
 }
 
-std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Plan& plan) {
+std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Plan& plan,
+                                                          u64 paged_mask) {
     using Kind = GcnV2::Plan::ResourceKind;
     std::vector<ShaderV2::DescriptorBinding> out;
-    out.reserve(plan.resources.size());
+    out.reserve(plan.resources.size() + (paged_mask != 0 ? 1 : 0));
+    // The paged mask counts the plan's Buffer/GDS slots in plan order, as spirv_generate.cpp
+    // does when it maps the mask onto plan slots.
+    u32 ordinal = 0;
     for (const auto& resource : plan.resources) {
+        const bool ordinal_kind =
+            resource.kind == Kind::Buffer || resource.kind == Kind::Gds;
+        const bool paged =
+            ordinal_kind && ordinal < 64 && (paged_mask & (u64{1} << ordinal)) != 0;
+        if (ordinal_kind) {
+            ++ordinal;
+        }
         if (resource.kind == Kind::Shared) {
             continue; // Workgroup storage
         }
@@ -467,14 +445,18 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
             // The module adds PushData::buf_offsets[slot] (spirv_memory.cpp NodeBufferOffset);
             // compute is never the vertex stage, so its index is the plan slot.
             descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(false, resource.slot);
+            // BB_LAYER_MEMORY: this slot is bound as its 32-byte PagedRecord and the module
+            // reads through the BDA page table.
+            descriptor.paged = paged;
             break;
         case Kind::Gds:
             descriptor.kind = ShaderV2::DescriptorKind::GdsBuffer;
             break;
         case Kind::Image:
-            // A store-only image (the gate refuses the other classes) is a format-less storage
-            // image; the binder binds the guest T# view, whose format then decides the texels.
-            descriptor.kind = (resource.usage & GcnV2::Plan::UsageStore) != 0
+            // A written or atomically updated image is a storage image; the module's declared
+            // format and sampled type come from FillComputeSpecializations, and the binder
+            // binds the guest T# view in eGeneral.
+            descriptor.kind = GcnV2::Spirv::IsStorageImageUsage(resource)
                                   ? ShaderV2::DescriptorKind::StorageImage
                                   : ShaderV2::DescriptorKind::SampledImage;
             break;
@@ -490,6 +472,13 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
         }
         out.push_back(descriptor);
     }
+    if (paged_mask != 0) {
+        // One page table for every paged slot of the dispatch, at its reserved binding.
+        ShaderV2::DescriptorBinding table{};
+        table.kind = ShaderV2::DescriptorKind::BdaPageTable;
+        table.binding = Shader::AbiV2::BdaPageTableBinding;
+        out.push_back(table);
+    }
     return out;
 }
 
@@ -502,43 +491,228 @@ ShaderV2::DescriptorBinding SourceBinding(const GcnV2::Plan::Resource& resource)
     return binding;
 }
 
-/// The storage images the compute gate now accepts are declared format-less, but with the F32
-/// sampled type: an integer guest T# would be written through the wrong type. The gate reads the
-/// same T# words the binder will, so a per-dispatch format mismatch is refused, not corrupted.
-bool CheckStorageImageFormats(const Shader::Info& info, const GcnV2::Plan::Plan& plan,
-                              bool write_without_format, std::string& reason) {
+/// The 32-bit texel format the module can declare for a storage image. SPIR-V needs a concrete
+/// format for image atomics and for a read-write storage image (the device does not request
+/// shaderStorageImageReadWithoutFormat); only one-channel 32-bit T#s map onto an R32 format.
+GcnV2::Spirv::ImageFormatClass ImageFormatClassOf(const Gcn::Image& sharp) {
+    if (sharp.GetDataFmt() != Gcn::DataFormat::Format32) {
+        return GcnV2::Spirv::ImageFormatClass::Unknown;
+    }
+    switch (Gcn::GetNumberClass(sharp.GetNumberFmt())) {
+    case Gcn::NumberClass::Uint:
+        return GcnV2::Spirv::ImageFormatClass::R32Uint;
+    case Gcn::NumberClass::Sint:
+        return GcnV2::Spirv::ImageFormatClass::R32Sint;
+    default:
+        return GcnV2::Spirv::ImageFormatClass::R32Float;
+    }
+}
+
+/// The compute module's per-slot image/sampler specializations, resolved from the plan's own
+/// descriptors at dispatch time (the same dwords the binder reads): the T#'s view type and
+/// sampled class, a storage image's concrete format, and the S# force bits the old frontend
+/// folds into the program. A slot whose sharp is unreadable binds a null descriptor later, as
+/// in the graphics stages, so it is skipped here.
+bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Plan& plan,
+                                GcnV2::Spirv::ComputeInfo& compute, bool write_without_format,
+                                std::string& reason) {
     using Kind = GcnV2::Plan::ResourceKind;
+    compute.images.clear();
+    compute.samplers.clear();
     const auto user_data = info.FlatUserData();
+    bool force_degamma = false;
+    // Samplers first: an S# FORCE_DEGAMMA makes every image of the stage skip a view the host
+    // already decodes (the old frontend's `img.GetNumberFmt() != Srgb`).
     for (const auto& resource : plan.resources) {
-        if (resource.kind != Kind::Image ||
-            (resource.usage & GcnV2::Plan::UsageStore) == 0) {
+        if (resource.kind != Kind::Sampler || resource.dwords < 4) {
             continue;
-        }
-        if (!write_without_format) {
-            // The module declares the image format-less; without the device feature the module
-            // or the pipeline would be invalid.
-            reason = "plan_storage_image";
-            return false;
         }
         std::array<u32, 8> dwords{};
         if (!V2BindTables::Resolve(SourceBinding(resource), user_data, dwords)) {
-            reason = "plan_storage_image";
-            return false;
+            continue;
+        }
+        Gcn::Sampler sharp{};
+        std::memcpy(&sharp, dwords.data(), std::min(sizeof(sharp), size_t(resource.dwords) * 4));
+        if (!sharp) {
+            continue; // the null descriptor the binder binds for a missing slot
+        }
+        const bool unnormalized = sharp.force_unnormalized != 0;
+        const bool degamma = sharp.force_degamma != 0;
+        if (!unnormalized && !degamma) {
+            continue;
+        }
+        compute.samplers.push_back({resource.slot, unnormalized, degamma});
+        force_degamma |= degamma;
+    }
+    std::sort(compute.samplers.begin(), compute.samplers.end(),
+              [](const GcnV2::Spirv::SamplerSpecialization& left,
+                 const GcnV2::Spirv::SamplerSpecialization& right) { return left.slot < right.slot; });
+    for (const auto& resource : plan.resources) {
+        if (resource.kind != Kind::Image || resource.dwords < 8) {
+            continue;
+        }
+        std::array<u32, 8> dwords{};
+        if (!V2BindTables::Resolve(SourceBinding(resource), user_data, dwords)) {
+            continue;
         }
         Gcn::Image sharp{};
         std::memcpy(&sharp, dwords.data(), sizeof(sharp));
-        if (sharp.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
-            Gcn::IsBlockCoded(sharp.GetDataFmt())) {
-            reason = "plan_storage_image_fmt";
+        if (!sharp || !sharp.Valid()) {
+            continue;
+        }
+        if (sharp.IsMsaa()) {
+            // The module declares a single-sampled image; v2 has no MSAA sample path.
+            reason = "image_msaa";
             return false;
         }
-        if (Gcn::IsInteger(sharp.GetNumberFmt())) {
-            reason = "plan_storage_image_int";
+        if (sharp.GetNumberConversion() != Gcn::NumberConversion::None) {
+            reason = "image_format";
             return false;
+        }
+        GcnV2::Spirv::ImageSpecialization spec{};
+        spec.slot = resource.slot;
+        const bool arrayed = (resource.usage & GcnV2::Plan::UsageArray) != 0;
+        switch (sharp.GetViewType(arrayed)) {
+        case Gcn::ImageType::Color1D:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
+            break;
+        case Gcn::ImageType::Color1DArray:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
+            spec.arrayed = true;
+            break;
+        case Gcn::ImageType::Color2D:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
+            break;
+        case Gcn::ImageType::Color2DArray:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
+            spec.arrayed = true;
+            break;
+        case Gcn::ImageType::Color3D:
+            spec.dim = GcnV2::Spirv::ImageDim::Dim3D;
+            break;
+        case Gcn::ImageType::Color2DMsaa:
+        case Gcn::ImageType::Color2DMsaaArray:
+            reason = "image_msaa";
+            return false;
+        default:
+            reason = "image_dim";
+            return false;
+        }
+        spec.cube = sharp.IsCube();
+        switch (Gcn::GetNumberClass(sharp.GetNumberFmt())) {
+        case Gcn::NumberClass::Uint:
+            spec.sample = GcnV2::Spirv::ImageSampleClass::UInt;
+            break;
+        case Gcn::NumberClass::Sint:
+            spec.sample = GcnV2::Spirv::ImageSampleClass::SInt;
+            break;
+        default:
+            spec.sample = GcnV2::Spirv::ImageSampleClass::Float;
+            break;
+        }
+        spec.is_srgb = force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
+        if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
+            const bool atomic = (resource.usage & GcnV2::Plan::UsageAtomic) != 0;
+            const bool read = (resource.usage & GcnV2::Plan::UsageLoad) != 0;
+            const bool write = (resource.usage & GcnV2::Plan::UsageStore) != 0;
+            if (sharp.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
+                Gcn::IsBlockCoded(sharp.GetDataFmt())) {
+                reason = "plan_storage_image_fmt";
+                return false;
+            }
+            // A read or atomic storage image needs the concrete format; it is also what the
+            // texel pointer takes. Only integer 32-bit formats have a lowered atomic today.
+            if (atomic || (read && write)) {
+                spec.format = ImageFormatClassOf(sharp);
+                if (spec.format == GcnV2::Spirv::ImageFormatClass::Unknown ||
+                    (atomic && spec.format == GcnV2::Spirv::ImageFormatClass::R32Float)) {
+                    reason = "plan_storage_image_fmt";
+                    return false;
+                }
+            } else if (write && !write_without_format) {
+                // Write-only, format-less: the module needs the device capability.
+                reason = "plan_storage_image";
+                return false;
+            }
+        }
+        // A plain 2-D float sampled view is the ABI default; a storage image's format, an
+        // integer texel type and a non-2-D view are module content and must be listed.
+        if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
+            spec.sample != GcnV2::Spirv::ImageSampleClass::Float ||
+            spec.format != GcnV2::Spirv::ImageFormatClass::Unknown) {
+            compute.images.push_back(spec);
         }
     }
     reason.clear();
     return true;
+}
+
+/// BB_LAYER_MEMORY: the plan Buffer/GDS slots (in plan order, the order spirv_generate.cpp
+/// maps the mask with) whose V# spans paged guest memory on this dispatch.
+u64 ComputePagedMask(const Shader::Info& info, const GcnV2::Plan::Plan& plan) {
+    using Kind = GcnV2::Plan::ResourceKind;
+    if (!VideoCore::BufferCache::LayerPagedActive()) {
+        return 0;
+    }
+    const auto user_data = info.FlatUserData();
+    u64 mask = 0;
+    u32 ordinal = 0;
+    for (const auto& resource : plan.resources) {
+        if (resource.kind != Kind::Buffer && resource.kind != Kind::Gds) {
+            continue;
+        }
+        bool paged = false;
+        if (resource.kind == Kind::Buffer && resource.dwords == 4) {
+            std::array<u32, 8> dwords{};
+            if (V2BindTables::Resolve(SourceBinding(resource), user_data, dwords)) {
+                Gcn::Buffer sharp{};
+                std::memcpy(&sharp, dwords.data(), sizeof(sharp));
+                paged = Shader::IsPagedBuffer(true, sharp, false, info.pgm_hash);
+            }
+        }
+        if (paged && ordinal < 64) {
+            mask |= u64{1} << ordinal;
+        }
+        ++ordinal;
+    }
+    return mask;
+}
+
+/// The plan of one program (a program-only structure: Plan::BuildPlan reads no draw state).
+/// Computing it needs a translation pass, so it is cached by program hash and the per-dispatch
+/// values (paged mask, T#/S# specializations) are derived from it each time.
+struct CachedPlan {
+    bool ok = false;
+    std::string reason;
+    std::string detail;
+    GcnV2::Plan::Plan plan;
+};
+
+std::shared_ptr<const CachedPlan> DiscoverPlan(const Shader::Info& info,
+                                               std::span<const u32> code,
+                                               const Instance& instance,
+                                               const GcnV2::Spirv::ComputeInfo& base,
+                                               const GcnV2::Plan::BufferFormatFetcher& fetch) {
+    {
+        std::scoped_lock lock{CacheMutex()};
+        static std::unordered_map<u64, std::shared_ptr<const CachedPlan>> plans;
+        if (const auto it = plans.find(info.pgm_hash); it != plans.end()) {
+            return it->second;
+        }
+        GcnV2::Translation translation =
+            GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
+                             instance.SubgroupSize(), &base,
+                             ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr);
+        auto entry = std::make_shared<CachedPlan>();
+        entry->ok = translation.ok;
+        entry->reason = translation.reason.empty() ? "translate" : translation.reason;
+        entry->detail = translation.detail;
+        if (translation.ok) {
+            entry->plan = std::move(translation.plan);
+        }
+        plans.emplace(info.pgm_hash, entry);
+        return entry;
+    }
 }
 
 /// A refusal is counted once per (program, compute state), not once per dispatch.
@@ -576,8 +750,10 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
               const Shader::Profile& profile, u64& compute_key) {
     constexpr u32 stage = u32(Shader::SwStage::Compute);
     selection.v2_descriptors[stage] = nullptr;
+    // BB_SHADER_V2=on (and BB_SHADER_V2_COMPUTE not =0) takes every game's dispatches now; the
+    // per-game profile flag no longer gates v2 compute.
     if (!ShaderV2::Enabled() || !ShaderV2::ComputeEnabled() || ShaderV2::OldSelectionForced() ||
-        (!bb_env_on("BB_SHADER_V2_COMPUTE") && !Game::ShaderV2Compute()) || code.empty()) {
+        code.empty()) {
         return;
     }
     const Shader::Info* info = selection.infos[0];
@@ -595,6 +771,11 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     compute.tgid_enable = {cs.IsTgidEnabled(0), cs.IsTgidEnabled(1), cs.IsTgidEnabled(2)};
     compute.user_data_dwords = cs.settings.num_user_regs;
     compute.lds_size = cs.SharedMemSize();
+    compute.sparse_page_shift = profile.sparse_page_shift;
+    compute.bda_pagetable_binding = Shader::AbiV2::BdaPageTableBinding;
+    compute.is_buffer_copy_shader =
+        profile.buffer_copy_shader_hash != 0 &&
+        info->pgm_hash == profile.buffer_copy_shader_hash;
     // The dispatch's GCN FP modes are module state: the old backend declares them from
     // COMPUTE_PGM_RSRC1/RSRC2 and the device's float-controls support, and the driver sets the
     // wave's FP mode from the module. A v2 module without them runs in whatever mode was left
@@ -603,6 +784,31 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         ShaderV2::MakeFloatModes(cs.settings.fp_denorm_mode32, cs.settings.fp_denorm_mode64,
                                  cs.settings.fp_round_mode32, cs.settings.fp_round_mode64,
                                  profile, info->uses_fp16, info->uses_fp64);
+    const GcnV2::Plan::BufferFormatFetcher fetch =
+        [info](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
+            return FetchBufferFormat(*info, resource, sharp);
+        };
+    // The paged mask and the image/sampler types are per dispatch, but both are derived from the
+    // program's plan: cached once per program, resolved here from this dispatch's V#/T#/S# words.
+    std::string discovery_reason;
+    std::string discovery_detail;
+    u64 paged_mask = 0;
+    if (!info->images.empty() || PagedBuffer(*info)) {
+        const std::shared_ptr<const CachedPlan> plan =
+            DiscoverPlan(*info, code, instance, compute, fetch);
+        if (plan->ok) {
+            paged_mask = ComputePagedMask(*info, plan->plan);
+            compute.paged_buffer_mask = paged_mask;
+            if (!FillComputeSpecializations(*info, plan->plan, compute,
+                                            instance.IsStorageImageWriteWithoutFormatEnabled(),
+                                            discovery_reason)) {
+                discovery_detail = discovery_reason;
+            }
+        } else {
+            discovery_reason = plan->reason;
+            discovery_detail = plan->detail;
+        }
+    }
     u64 state = compute.user_data_dwords;
     for (u32 i = 0; i < 3; ++i) {
         state = HashCombine(state, u64(compute.num_thread[i]) |
@@ -614,19 +820,23 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (formats) {
         state = HashCombine(state, *formats);
     }
-    // The storage-image module is format-less but has the F32 sampled type; a dispatch whose
-    // written T# is integer must not reuse a module built from a float one, and the cache hit
-    // path never reaches CheckStorageImageFormats.
-    state = HashCombine(state, ImageFormatSalt(*info));
-    // Paging is per dispatch: the same program and formats can be dispatched once with a small
-    // buffer and then with a buffer that only the page table reaches. The module cache key must
-    // tell those apart, or the paged dispatch reuses the direct-binding module and its binder
-    // below cannot bind the sharp (a zero dword until now).
-    const bool paged = PagedBuffer(*info);
-    if (paged) {
-        static constexpr u64 kPagedSalt = 0x9e3779b97f4a7c15ull;
-        state = HashCombine(state, kPagedSalt);
+    // The module declares the images' dimensions, sampled types and storage-image formats; a
+    // dispatch whose T#s differ must not reuse another's module (the cache hit path performs no
+    // other format check).
+    for (const auto& image : compute.images) {
+        state = HashCombine(state, u64(image.slot) | (u64(u32(image.dim)) << 8) |
+                                       (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
+                                       (u64(u32(image.sample)) << 14) |
+                                       (u64(u32(image.format)) << 16) |
+                                       (u64(image.is_srgb) << 20));
     }
+    for (const auto& sampler : compute.samplers) {
+        state = HashCombine(state, u64(sampler.slot) | (u64(sampler.force_unnormalized) << 32) |
+                                       (u64(sampler.force_degamma) << 33));
+    }
+    state = HashCombine(state, compute.paged_buffer_mask);
+    state = HashCombine(state, u64(compute.sparse_page_shift) |
+                                   (u64(compute.is_buffer_copy_shader) << 32));
     const u64 key = HashCombine(info->pgm_hash, state);
     bool cached = false;
     {
@@ -655,26 +865,19 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (!formats) {
         // A formatted V# the old frontend cannot read cannot be part of the module key.
         reason = "format_unknown";
+    } else if (!discovery_reason.empty()) {
+        reason = discovery_reason;
+        entry.detail = discovery_detail;
     } else if (instance.SubgroupSize() != 64) {
         // The module's lane masks, MBCNT and LDS layout assume GCN's 64-lane wave; the old
         // pipeline asks the driver for it explicitly (pipeline.cpp Wave64).
         reason = "wave_size";
-    } else if (paged) {
-        // A V# this big (or crossing imports) goes through the page table in the old path: the
-        // module would have to read that record, which the v2 ABI does not model. Per dispatch,
-        // not per program: most compute work buffers are small and bind directly, and the same
-        // program is dispatched with both.
-        reason = "paged_buffer";
     } else if (compute.lds_size >
                instance.GetPhysicalDevice().getProperties().limits.maxComputeSharedMemorySize) {
         reason = "compute_lds";
     }
     GcnV2::Translation translation;
     if (reason.empty()) {
-        const GcnV2::Plan::BufferFormatFetcher fetch =
-            [info](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
-                return FetchBufferFormat(*info, resource, sharp);
-            };
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
                                        instance.SubgroupSize(), &compute,
                                        ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr);
@@ -685,10 +888,6 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     }
     if (reason.empty() && !BindableComputePlan(translation.plan, compute, reason)) {
         // reason set
-    }
-    if (reason.empty()) {
-        CheckStorageImageFormats(*info, translation.plan,
-                                 instance.IsStorageImageWriteWithoutFormatEnabled(), reason);
     }
     if (reason.empty()) {
         std::string validation;
@@ -713,7 +912,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     }
     if (reason.empty()) {
         entry.module = CompileSPV(translation.spirv, device);
-        entry.descriptors = BuildDescriptors(translation.plan);
+        entry.descriptors = BuildDescriptors(translation.plan, compute.paged_buffer_mask);
         entry.ok = true;
         SetObjectName(device, entry.module,
                       fmt::format("cs_{:016x}_v2", info->pgm_hash));
@@ -832,24 +1031,39 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     u64 bound_offset = 0;
     u64 bound_size = 0;
     const VAddr base = sharp.base_address;
-    // The gate refused programs with a paged V#, but the sharp is
-    // per dispatch: one that turns paged here would be read through a
-    // page table the module does not know (zeros say so once).
-    const bool paged = Shader::IsPagedBuffer(
-        VideoCore::BufferCache::LayerPagedActive(), sharp, false,
-        stage.pgm_hash);
-    if (paged) {
-        static std::atomic<u32> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-            std::printf("V2 buffer: %#llx+%u is paged at bind time\n",
-                        (unsigned long long)base,
-                        u32(sharp.GetSize()));
+    // BB_LAYER_MEMORY: the module of this state reads the slot through the page table, so bind
+    // the buffer cache's 32-byte PagedRecord instead of an obtained range. The record carries
+    // the guest base/size, the trash page and the guest-mirror table start the module follows.
+    if (resource.paged && readable && base != 0 && sharp.GetSize() != 0) {
+        const u64 guest_size = memory->ClampRangeSize(base, sharp.GetSize());
+        const auto [record, record_offset] =
+            buffer_cache.LayerPagedRecord(base, guest_size, written);
+        if (record != nullptr) {
+            if (resource.offset_index < Shader::NUM_BUFFERS) {
+                // The record's base is the exact V# base, as the old paged binder writes.
+                ctx.push_data.AddOffset(resource.offset_index, 0);
+            }
+            buffer_infos.emplace_back(record->Handle(), record_offset, 32);
+            ctx.bound_buffers.emplace_back(nullptr, 0, 0, written);
+            if (written) {
+                texture_cache.InvalidateMemoryFromGPU(base, guest_size);
+            }
+            ctx.needs_barrier |=
+                written || runtime.PagedReadNeedsBarrier(base, guest_size);
+            set_writes[set_write_index++] = vk::WriteDescriptorSet{
+                .dstBinding = resource.binding,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .pBufferInfo = &buffer_infos.back(),
+            };
+            return;
         }
     }
     u64 bound_adjust = 0;
     u64 guest_offset = 0;
     u64 guest_size = 0;
-    if (readable && !paged && base != 0 && sharp.GetSize() != 0) {
+    if (readable && base != 0 && sharp.GetSize() != 0) {
         guest_size = memory->ClampRangeSize(base, sharp.GetSize());
         std::tie(bound, bound_offset) =
             buffer_cache.ObtainBuffer(base, guest_size, written, false);
