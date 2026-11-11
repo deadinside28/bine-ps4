@@ -17,6 +17,7 @@
 #include <string>
 
 #include "render/raster_internal.h"
+#include "render/multi_draw.h"
 #include "render/shader_v2.h"
 #include "render/shader_v2_verify.h"
 
@@ -252,6 +253,8 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
             EmitIndexBuffer(v);
         }
         RecordDrawBindings(*pipe, v);
+        // BB_V2_TABLE_DRAW_ID: the scratch draw names the series' base row like the real one.
+        MultiDrawEnsureTableRow(scheduler, *pipe, v.table_row);
         scheduler.Record([pipe, draw_command](vk::CommandBuffer cmdbuf) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
             draw_command(cmdbuf);

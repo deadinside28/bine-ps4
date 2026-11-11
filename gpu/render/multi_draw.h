@@ -116,6 +116,17 @@ struct MultiDrawState {
     MultiDrawHeader* batch = nullptr;
     u64 batch_chunk_epoch = 0;
     const void* batch_last_cmd = nullptr;
+
+    // BB_V2_TABLE_DRAW_ID: the table row in the command buffer's push block. The row of a
+    // merged series is the batch's first row and every extension names base + index, so the
+    // push is recorded once, when the batch starts (the draw path decides, not the binder: a
+    // draw that turns out not to merge still has to name its own row).
+    u64 table_row_cb_epoch = 0;
+    VkPipelineLayout table_row_layout = VK_NULL_HANDLE;
+    u32 table_row_held = 0;
+    bool table_row_valid = false;
+    /// The first row of the open series (a table pipeline with draw-id).
+    u32 series_base_row = 0;
 };
 
 [[nodiscard]] bool CmdDedupEnabled() noexcept;
@@ -145,10 +156,29 @@ bool MultiDrawEmitVertexBuffers(
 bool MultiDrawSkipIndexBuffer(Scheduler& scheduler, vk::Buffer handle, u64 offset,
                               vk::IndexType type);
 
+/// BB_V2_TABLE_DRAW_ID: makes the command buffer's push block name `table_row` (the first row of
+/// a series). A draw path that records its own draw (breadcrumbs, verification, indirect) calls
+/// this first; MultiDrawEmitDraw does it for the merged/direct path.
+void MultiDrawEnsureTableRow(Scheduler& scheduler, const Pipeline& pipeline, u32 table_row);
+
+/// BB_VERTEX_REBASE: rewrites a draw's vertex bindings to the buffer's start and returns the
+/// vertex offset the draws of the series share. Only when every binding names the same buffer,
+/// has a stride and an offset that is the same multiple of it, none is per-instance, and the
+/// resulting `first_vertex + offset` stays inside int32 (the multi-draw field). Modifies
+/// `offsets`/`sizes` in place; returns 0 (and leaves them alone) when the rebase does not apply.
+u32 MultiDrawVertexRebase(std::span<vk::Buffer>& buffers, std::span<vk::DeviceSize>& offsets,
+                          std::span<vk::DeviceSize>& sizes,
+                          std::span<const vk::DeviceSize> strides,
+                          std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+                          u32 first_vertex);
+
+/// BB_VERTEX_REBASE on (default 1; =0 off).
+[[nodiscard]] bool VertexRebaseEnabled() noexcept;
+
 /// Records or coalesces a direct graphics draw, skipping redundant `bindPipeline` within the pass
 /// and merging back-to-back draws into `vkCmdDrawMultiIndexedEXT` / `vkCmdDrawMultiEXT`.
 void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pipeline* pipe,
                        bool is_indexed, u32 num_indices, u32 num_instances, u32 first_index,
-                       u32 first_vertex, u32 first_instance);
+                       u32 first_vertex, u32 first_instance, u32 table_row = ~0u);
 
 } // namespace Vulkan

@@ -37,7 +37,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                     const GcnV2::Spirv::VertexStageInfo* vertex,
                                     const GcnV2::Spirv::FragmentStageInfo* fragment,
                                     const GcnV2::Spirv::FloatModes& float_modes,
-                                    const GcnV2::Inject::Program* injection, bool table) {
+                                    const GcnV2::Inject::Program* injection, bool table,
+                                    bool table_draw_id) {
     if (!ShaderV2::Enabled() || code.empty()) {
         return;
     }
@@ -62,7 +63,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     }
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
-                                        &float_modes, injection, table);
+                                        &float_modes, injection, table, table_draw_id);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
         ShaderV2::NoteModuleRefusal(key, generated.reason);
@@ -96,18 +97,22 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     PipelineStore::SaveShaderV2Module(info, u32(info.sw_stage), stage_state,
                                       std::move(generated.spirv), generated.descriptors,
                                       generated.interp, generated.motion, generated.table,
-                                      generated.uses_flat_ud, generated.upscale);
+                                      generated.uses_flat_ud, generated.upscale,
+                                      generated.table_draw_id);
     // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
     // draw state and the run's switches. An injected module is not recorded: its content comes
     // from the mod's file at run time, and an injected pipeline is never saved either.
     if (injection == nullptr) {
         PipelineStore::SaveShaderV2Input(info, u32(info.sw_stage), stage_state, vertex, fragment,
-                                         float_modes, generated.bindless, table, code);
+                                         float_modes, generated.bindless, table, code,
+                                         generated.table_draw_id);
     }
+    V2ProgramModule compiled{module, std::move(generated.descriptors), generated.interp,
+                             generated.motion, generated.table, generated.uses_flat_ud,
+                             generated.upscale};
+    compiled.table_draw_id = generated.table_draw_id;
     std::unique_lock lk{v2_mutex};
-    v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors),
-                                            generated.interp, generated.motion, generated.table,
-                                            generated.uses_flat_ud, generated.upscale});
+    v2_modules.emplace(key, std::move(compiled));
 }
 
 const V2ProgramModule* PipelineCache::FindV2ModuleByKey(u64 key) const {
@@ -124,6 +129,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_upscale.fill({});
     selection.v2_backing = {};
     selection.v2_mod_push = false;
+    selection.v2_table_draw_id = false;
     selection.v2_mod_params = {};
     if (!GcnV2::Inject::Active()) {
         // A one-time look at the mods: which programs carry an injection, while the old path
@@ -346,16 +352,21 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     // the row, so a table pair needs both stages: the row names both halves and a mixed
     // table/old pair would read the other stage's push words from the wrong place.
     const bool table = ShaderV2::TableWanted();
+    // BB_V2_TABLE_DRAW_ID: the vertex stage adds gl_DrawID to the pushed row, and the fragment
+    // stage reads the row from a flat varying the vertex stage writes. Without the feature a
+    // table module keeps the pushed row (the shader cannot read the builtin at all).
+    const bool table_draw_id = table && profile.supports_shader_draw_parameters &&
+                               !bb_env_off("BB_V2_TABLE_DRAW_ID");
     if (table && !worker) {
         if (vs_state_ok) {
             CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code,
-                            ShaderV2::TableStageState(vs_state_hash, true), &vs_state, nullptr,
-                            vs_float_modes, injection, true);
+                            ShaderV2::TableStageState(vs_state_hash, true, table_draw_id),
+                            &vs_state, nullptr, vs_float_modes, injection, true, table_draw_id);
         }
         if (fs_state_ok) {
             CompileV2Module(*fs, Gcn::GetParams(regs.ps_program).code,
-                            ShaderV2::TableStageState(fs_state_hash, true), nullptr, &fs_state,
-                            fs_float_modes, nullptr, true);
+                            ShaderV2::TableStageState(fs_state_hash, true, table_draw_id), nullptr,
+                            &fs_state, fs_float_modes, nullptr, true, table_draw_id);
         }
     }
     u64 vs_key = PipelineStore::ShaderV2ModuleKey(
@@ -378,13 +389,18 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     if (table && vs_state_ok && fs_state_ok && ShaderV2::Allowed(vs->pgm_hash) &&
         ShaderV2::Allowed(fs->pgm_hash)) {
         vs_table_key = PipelineStore::ShaderV2ModuleKey(ShaderV2::StageHash(
-            vs->pgm_hash, u32(vs->sw_stage), ShaderV2::TableStageState(vs_state_hash, true)));
+            vs->pgm_hash, u32(vs->sw_stage),
+            ShaderV2::TableStageState(vs_state_hash, true, table_draw_id)));
         fs_table_key = PipelineStore::ShaderV2ModuleKey(ShaderV2::StageHash(
-            fs->pgm_hash, u32(fs->sw_stage), ShaderV2::TableStageState(fs_state_hash, true)));
+            fs->pgm_hash, u32(fs->sw_stage),
+            ShaderV2::TableStageState(fs_state_hash, true, table_draw_id)));
         vs_table_module = FindV2ModuleByKey(vs_table_key);
         fs_table_module = FindV2ModuleByKey(fs_table_key);
+        // A series row (gl_DrawID) only works when both stages address the row the same way:
+        // a cached module of the other mode would read the wrong words.
         table_pair = vs_table_module != nullptr && fs_table_module != nullptr &&
-                     vs_table_module->table && fs_table_module->table;
+                     vs_table_module->table && fs_table_module->table &&
+                     vs_table_module->table_draw_id == fs_table_module->table_draw_id;
     }
     if (vs_module == nullptr && fs_module == nullptr) {
         if (worker) {
@@ -479,6 +495,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_mod_params = injection->params;
     }
     key.v2_stages = stages | (table_pair ? Shader::AbiV2::TableStageBit : 0u);
+    selection.v2_table_draw_id = table_pair && table_draw_id;
     selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = vs_module != nullptr
                                                                  ? &vs_module->descriptors
                                                                  : nullptr;

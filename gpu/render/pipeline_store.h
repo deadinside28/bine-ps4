@@ -66,7 +66,7 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 // 25: the record carries the upscale hints and a sampler descriptor its surface-UV flag;
 // 26: rebuild cached v2 modules after restoring table+image_mods refusal and non-2D LUT gating;
 // 27: the module declares the draw T#'s dimension and sampled type (ImageSpecialization).
-constexpr u32 ShaderV2ModuleVersion = 27u;
+constexpr u32 ShaderV2ModuleVersion = 28u; // 28: the table row may add gl_DrawID
 
 /// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
@@ -84,6 +84,9 @@ struct V2Module {
     GcnV2::Plan::MotionPlan motion;
     bool table = false; ///< BB_V2_TABLE: the module reads the set-2 rows
     bool uses_flat_ud = false; ///< the module reads the flat user-data record
+    /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (a flat varying in the
+    /// fragment stage). A module of the other row-addressing mode must not be reused.
+    bool table_draw_id = false;
     GcnV2::Plan::UpscaleHints upscale;
 };
 
@@ -107,7 +110,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         const ShaderV2::FragmentInterface& interp,
                         const GcnV2::Plan::MotionPlan& motion, bool table = false,
                         bool uses_flat_ud = false,
-                        const GcnV2::Plan::UpscaleHints& upscale = {});
+                        const GcnV2::Plan::UpscaleHints& upscale = {},
+                        bool table_draw_id = false);
 /// Reads one cache entry (WarmUp). False: another module version (the modules are translated
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
 [[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);
@@ -118,6 +122,6 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     const Shader::Info& info, u32 sw_stage, u64 stage_state, const std::vector<u32>& spirv,
     const std::vector<ShaderV2::DescriptorBinding>& descriptors,
     const ShaderV2::FragmentInterface& interp, const GcnV2::Plan::MotionPlan& motion, bool table,
-    bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale);
+    bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id = false);
 
 } // namespace Vulkan::PipelineStore

@@ -161,6 +161,9 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
                                             ? Game::BufferCopyShader()
                                             : 0,
                                     Game::BufferCopyShader()),
+        // BB_V2_TABLE_DRAW_ID: a table module reads gl_DrawID; without the feature the modules
+        // keep the push-constant row.
+        .supports_shader_draw_parameters = bine_instance.SupportsShaderDrawParameters(),
     };
 }
 

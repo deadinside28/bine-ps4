@@ -246,6 +246,36 @@ void FillVertexInput(const GraphicsPipeline::SerializationSupport& support,
     };
 }
 
+/// BB_VERTEX_REBASE: whether the vertex stage's v0 can still read the draw's vertex id after
+/// firstVertex moves. The fetch shader's stores replace v0 when an attribute starts there, and
+/// the prologue subtracts gl_BaseVertex when the driver carries the base in user data; both
+/// backends make that choice from the same draw state (translate.cpp EmitPrologue,
+/// spirv_value.cpp VertexInputValue).
+bool VertexIdMovesWithFirstVertex(const Shader::RuntimeInfo& vs_runtime,
+                                  const std::optional<Shader::Gcn::FetchShaderData>& fetch) {
+    if (fetch) {
+        for (const auto& attribute : fetch->attributes) {
+            if (attribute.dest_vgpr == 0) {
+                return false;
+            }
+        }
+    }
+    if (vs_runtime.sw.vs.vertex_sgpr_offset == 0) {
+        return true;
+    }
+    // The SPI_SHADER_USER_DATA offset of a vertex base in this stage's register window.
+    static constexpr std::array<u32, 6> StageUserDataBase{0u, 0x4cu, 0u, 0xccu, 0u, 0x14cu};
+    const u32 hw_stage = u32(vs_runtime.hw_stage);
+    if (hw_stage >= StageUserDataBase.size()) {
+        return true;
+    }
+    const s32 reg = s32(vs_runtime.sw.vs.vertex_sgpr_offset) - s32(StageUserDataBase[hw_stage]);
+    // When the fetch shader adds the base itself, the prologue leaves v0 as the raw id.
+    const bool subtracts = reg >= 0 && reg < s32(Shader::NUM_USER_DATA_REGS) &&
+                           (!fetch || fetch->vertex_offset_sgpr == -1);
+    return !subtracts;
+}
+
 } // namespace
 
 GraphicsPipeline::GraphicsPipeline(
@@ -259,11 +289,12 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors_,
     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion_,
     bool mod_push, const std::array<float, 16>& mod_params_,
-    std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_)
+    std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_, bool table_draw_id_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
       fetch_shader{std::move(initial_fetch)} {
     v2_stages = key.v2_stages;
     uses_table = (v2_stages & Shader::AbiV2::TableStageBit) != 0;
+    table_draw_id = uses_table && table_draw_id_;
     has_mod_push = mod_push;
     mod_params = mod_params_;
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
@@ -277,6 +308,14 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
     std::ranges::copy(stage_infos, stages.begin());
+    // BB_VERTEX_REBASE: folding a vertex-buffer offset into firstVertex is invisible only while
+    // the vertex stage does not read the id that moves with it. The old motion path also
+    // subtracts the draw's own (unshifted) vertex offset from gl_VertexIndex.
+    const Shader::RuntimeInfo& vs_runtime = runtime_list[u32(Shader::SwStage::Vertex)];
+    can_rebase_first_vertex =
+        stages[u32(Shader::SwStage::Vertex)] != nullptr && key.motion_vectors == 0 &&
+        vs_runtime.sw_stage == Shader::SwStage::Vertex &&
+        !VertexIdMovesWithFirstVertex(vs_runtime, fetch_shader);
     NoteDevSemantics(stage_infos, v2_descriptors_, v2_motion_, v2_upscale_);
     CreateLayouts(AllGraphicsStageBits, "Graphics", GetDebugString());
     const std::vector<Shader::RuntimeInfo> stage_runtime_infos(runtime_list.begin(),
