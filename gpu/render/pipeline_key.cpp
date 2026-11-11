@@ -59,7 +59,6 @@ extern char** environ;
 #include "render/shader_capture.h"
 #include "render/v2_bind_compute.h"
 #include "render/vk_draw_prep.h"
-#include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/runtime_info.h"
 #include "upscale/motion_history.h"
@@ -491,8 +490,25 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             graphics_key.num_samples = graphics_key.depth_samples;
         }
     }
-    // BB_V2_STAGE_INFO: the stages the v2 pair gate left old get their v1 module compiled now.
-    return CompileDeferredStages(sel);
+    // Every stage the v2 front end filled needs the module the v2 gate bound for it: there is no
+    // old translator to make one later. A draw with no module for a present stage is skipped
+    // (the pipeline is not built and the failure is counted); a depth-only draw has no fragment
+    // stage at all, and the aux discard module runtime_data may still attach one.
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+        if (sel.infos[stage] == nullptr || sel.modules[stage]) {
+            continue;
+        }
+        if (sel.worker == nullptr) {
+            static std::atomic<u32> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+                LOG_WARNING(Render_Vulkan,
+                            "stage {} program {:#x}: no v2 module for the stage: draw skipped",
+                            stage, sel.infos[stage]->pgm_hash);
+            }
+        }
+        return false;
+    }
+    return true;
 }
 
 bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
@@ -503,10 +519,6 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.fetch_shader = std::nullopt;
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
-    sel.stage_programs.fill(nullptr);
-    sel.stage_perms.fill(0);
-    sel.stage_code.fill({});
-    sel.stage_starts.fill(Shader::Backend::Bindings{});
 
     Shader::Backend::Bindings bindings{};
     const auto select_stage = [&](HwStage hw_stage, SwStage sw_stage_out) -> bool {
@@ -648,6 +660,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 }
 
 bool PipelineCache::RefreshComputeKey() {
+    sel.infos[0] = nullptr;
+    sel.modules[0] = vk::ShaderModule{};
+    sel.v2_descriptors[u32(SwStage::Compute)] = nullptr;
     Shader::Backend::Bindings bindings{};
     const auto& cs = liverpool->GetCsRegs();
     if (!cs.Address<u32*>() || !LooksLikeProgram(cs.Address<u32*>(), HwStage::Compute, true)) {
@@ -659,11 +674,23 @@ bool PipelineCache::RefreshComputeKey() {
     }
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, bindings);
-    // BB_SHADER_V2=on: the dispatch's program through the v2 translator, when the plan's resources
-    // are the ones the compute binder rebuilds from the dispatch's user data. A refusal leaves the
-    // old selection (and its graphics_key) as it was.
+    if (!sel.infos[0]) {
+        return false;
+    }
+    // The dispatch's program through the v2 translator, when the plan's resources are the ones the
+    // compute binder rebuilds from the dispatch's user data.
     ShaderV2Compute::TryStage(sel, cs, cs_params.code, instance, GetProfile(),
                               compute_key.value);
+    if (!sel.modules[0]) {
+        // The v2 translator refused the dispatch: there is no old module to fall back to.
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(Render_Vulkan,
+                        "compute program {:#x}: no v2 module for the dispatch: dispatch skipped",
+                        cs_params.hash);
+        }
+        return false;
+    }
     return true;
 }
 

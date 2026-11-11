@@ -11,7 +11,7 @@
 #include "memory/chunk_epoch.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
-#include "shader/ir/passes/srt.h"
+#include "shader/srt_walker.h"
 
 #include <array>
 #include <atomic>

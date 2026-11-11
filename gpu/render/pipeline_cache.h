@@ -33,7 +33,6 @@
 #include "render/pipeline_select_memo.h"
 #include "render/shader_v2.h"
 #include "shader/profile.h"
-#include "shader/recompiler.h"
 #include "shader/specialization.h"
 #include "vulkan/descriptor_heap.h"
 
@@ -129,13 +128,6 @@ struct PipelineSelection {
     /// The old permutation hash (ShaderMeta) each v2 stage's selection came from: saved with
     /// the pipeline so a preload restores the Program::info and draw state (v2_backing).
     std::array<u64, MaxShaderStages> v2_backing{};
-    /// BB_V2_STAGE_INFO: the program, permutation, code and start bindings of each stage whose
-    /// Info came from the v2 front end (GetProgram). CompileDeferredStages compiles the old
-    /// module from them when the v2 pair gate leaves the stage old.
-    std::array<Program*, MaxShaderStages> stage_programs{};
-    std::array<size_t, MaxShaderStages> stage_perms{};
-    std::array<std::span<const u32>, MaxShaderStages> stage_code{};
-    std::array<Shader::Backend::Bindings, MaxShaderStages> stage_starts{};
     /// BB_SHADER_V2 mod injection of the vertex module: the pipeline layout gets the second
     /// push range and each draw pushes the mod's vec4 x4 (AbiV2::ModPushData).
     bool v2_mod_push = false;
@@ -325,13 +317,6 @@ private:
 
     void DumpShader(std::span<const u32> bine_code, u64 bine_hash, Shader::HwStage bine_stage, size_t bine_permIdx,
                     std::string_view bine_ext);
-    vk::ShaderModule CompileModule(Shader::Info& bine_info, Shader::RuntimeInfo& bine_runtimeInfo,
-                                   std::span<const u32> bine_code, size_t bine_permIdx,
-                                   Shader::Backend::Bindings& bine_binding);
-    /// BB_V2_STAGE_INFO: a stage the v2 pair gate left old gets its v1 module compiled now (from
-    /// the Program the stage selected, with the same start bindings GetProgram would have used).
-    /// False: the draw is skipped (a draw-preparation worker gives the prepared key up).
-    bool CompileDeferredStages(PipelineSelection& bine_sel);
     /// BB_SHADER_V2=on: translates a program for the v2 runtime adapter once and keeps the
     /// module (keyed by program, stage and the stage's draw state). Refusals are counted by
     /// ShaderV2. A vertex module needs the fetch shader state; without it the module cannot be
@@ -369,8 +354,11 @@ private:
     /// A preloaded graphics pipeline still to create (WarmUp creates them on several threads).
     using PreloadJob = std::pair<GraphicsPipelineKey, std::function<std::unique_ptr<GraphicsPipeline>()>>;
     bool LoadGraphicsPipeline(Serialization::Archive& bine_ar, std::vector<PreloadJob>& bine_jobs);
+    /// `binary`: load the legacy SPIR-V module a meta was written with. False for a v2 stage's
+    /// backing meta (its module comes from the v2 cache; the .spv is not part of a 14C cache).
     bool LoadPipelineStage(Serialization::Archive& bine_ar, size_t bine_stage,
-                           const Shader::StageSpecialization** bine_spec = nullptr);
+                           const Shader::StageSpecialization** bine_spec = nullptr,
+                           bool bine_binary = true);
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -380,7 +368,6 @@ private:
     /// The driver cache's file (driver_pcache.h): destroyed before the cache it snapshots.
     std::unique_ptr<DriverPcache::Saver> driver_pcache;
     Shader::Profile profile{};
-    Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     std::function<void(VAddr, u64)> program_memory_sync;
     std::function<void(VAddr, u64)> program_write_sync;

@@ -14,7 +14,7 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 
-#include "shader/ir/passes/srt.h"
+#include "shader/srt_walker.h"
 #include "shader/info.h"
 
 extern "C" int bbgpu_handle_fault(void*, void*);
