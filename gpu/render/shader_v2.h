@@ -98,6 +98,11 @@ enum class BindlessRefusal : u8 {
 /// the per-slot descriptors must never share a cache entry.
 [[nodiscard]] u64 BindlessStageState(const Shader::Info& info, u64 stage_state);
 
+/// The formats of the stage's formatted V# buffers (info.buffers with is_formatted). A
+/// BUFFER_*_FORMAT_* load lowers to unpack/conversion code chosen by the draw's V# format, so
+/// the v2 module key has to name it exactly like the old path's BufferSpecs.
+[[nodiscard]] u64 BufferFormatsState(const Shader::Info& info);
+
 /// BB_V2_TABLE=1 and the device has buffer device addresses: this stage may read its PushData
 /// and V# buffers from the per-draw row (set 2), leaving the row index in the push constant.
 /// The plan still decides (TableCompatible): a written, atomic or formatted buffer keeps the
@@ -179,6 +184,7 @@ struct FragmentInterface {
 struct Generated {
     bool ok = false;
     std::string reason; ///< refusal class when !ok
+    std::string detail; ///< context of the refusal (the V# format, opcode, ...)
     std::vector<u32> spirv;
     std::vector<DescriptorBinding> descriptors; ///< Plan resources (empty in this slice)
     /// BB_V2_BINDLESS: the fragment module reads its sampled images and samplers from set 1.

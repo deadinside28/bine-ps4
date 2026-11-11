@@ -831,8 +831,7 @@ bool InfTaaFsr::IsTaaResolve(u64 ps_hash) const noexcept {
 }
 
 bool InfTaaFsr::OnTaaDraw(
-    u64 ps_hash, VideoCore::ImageId output,
-    const boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES>& images,
+    u64 ps_hash, VideoCore::ImageId output, std::span<const VideoCore::ImageId> images,
     u32 jitter_phase, u32 scene_jitter_copies, const std::array<float, 2>& game_jitter) {
     // Modes 3/4 are measurement runs of the viewport shift with the game's own TAA left in place:
     // no FSR dispatch is recorded, so the dump shows the native resolve, not an upscaler.
