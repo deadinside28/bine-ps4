@@ -3456,6 +3456,160 @@ void TestDomainStage() {
     Expect(refused_error.reason == "tess_state", "domain: refusal reason tess_state");
 }
 
+void TestStageInfoCompleteness() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const auto decorations = [](const std::vector<u32>& words, spv::Decoration decoration,
+                                std::vector<u32>* literals) {
+        u32 count = 0;
+        for (const SpvOp& op : FindOps(words, spv::Op::OpDecorate)) {
+            if (op.count >= 2 && op.operands[1] == u32(decoration)) {
+                ++count;
+                if (literals != nullptr && op.count >= 3) {
+                    literals->push_back(op.operands[2]);
+                }
+            }
+        }
+        return count;
+    };
+
+    // Dual-source blending is output 0's two indices, not two locations.
+    {
+        const std::vector<GcnInst> insts{MakeExp(0, 0xF), MakeExp(1, 0xF), end};
+        Spirv::FragmentStageInfo fragment{};
+        fragment.dual_source_blending = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
+                     nullptr, false, nullptr, nullptr, &fragment)) {
+            Expect(Validate(words), "dual source: module validates");
+            std::vector<u32> indices;
+            ExpectEq(decorations(words, spv::Decoration::Index, &indices), 2u,
+                     "dual source: both sources carry Index");
+            Expect(std::find(indices.begin(), indices.end(), 0u) != indices.end() &&
+                       std::find(indices.begin(), indices.end(), 1u) != indices.end(),
+                   "dual source: Index 0 and Index 1");
+            ExpectEq(decorations(words, spv::Decoration::Location, nullptr), 2u,
+                     "dual source: both sources share Location 0");
+        } else {
+            Expect(false, "dual source: the module was generated");
+        }
+        std::vector<u32> plain;
+        if (Generate(insts, Spirv::Stage::Fragment, plain, error)) {
+            ExpectEq(decorations(plain, spv::Decoration::Index, nullptr), 0u,
+                     "no dual source: locations only");
+        }
+    }
+
+    // The user clip planes are gl_ClipDistance the epilogue writes from the position before the
+    // depth/window transforms; a program that exports its own distances keeps them.
+    {
+        const std::vector<GcnInst> insts{MakeExp(12, 0xF), end};
+        Spirv::VertexStageInfo vertex{};
+        std::vector<u32> base;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Vertex, base, error, nullptr, nullptr, 64, nullptr,
+                      nullptr, false, nullptr, &vertex)) {
+            Expect(false, "user clip planes: the plane-less module was generated");
+            return;
+        }
+        std::vector<u32> builtins;
+        decorations(base, spv::Decoration::BuiltIn, &builtins);
+        Expect(std::find(builtins.begin(), builtins.end(), u32(spv::BuiltIn::ClipDistance)) ==
+                   builtins.end(),
+               "user clip planes: no gl_ClipDistance without a mask");
+
+        Spirv::VertexStageInfo planes = vertex;
+        planes.user_clip_plane_mask = 0x5;
+        planes.user_clip_planes[0] = {0x3f800000u, 0u, 0u, 0u}; // (1, 0, 0, 0)
+        planes.user_clip_planes[2] = {0u, 0x3f800000u, 0u, 0u};
+        std::vector<u32> words;
+        if (Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                     nullptr, false, nullptr, &planes)) {
+            Expect(Validate(words), "user clip planes: module validates");
+            std::vector<u32> used;
+            decorations(words, spv::Decoration::BuiltIn, &used);
+            Expect(std::find(used.begin(), used.end(), u32(spv::BuiltIn::ClipDistance)) !=
+                       used.end(),
+                   "user clip planes: gl_ClipDistance is declared");
+            ExpectEq(CountAccessChainsTo(words, spv::StorageClass::Output),
+                     CountAccessChainsTo(base, spv::StorageClass::Output) + 2u,
+                     "user clip planes: one store per enabled plane");
+        } else {
+            Expect(false, "user clip planes: the masked module was generated");
+        }
+
+        // The same two planes on a program that exports ClipDist0 itself: no second writer.
+        Spirv::VertexExportMap map;
+        map.position[1][0] = {Spirv::ExportOutput::ClipDistance, 0};
+        const std::vector<GcnInst> own{MakeExp(12, 0xF), MakeExp(14, 0x1), end};
+        Spirv::VertexStageInfo own_vertex = planes;
+        own_vertex.user_clip_plane_mask = 0;
+        std::vector<u32> own_base;
+        std::vector<u32> own_words;
+        if (Generate(own, Spirv::Stage::Vertex, own_base, error, nullptr, &map, 64, nullptr,
+                     nullptr, false, nullptr, &own_vertex) &&
+            Generate(own, Spirv::Stage::Vertex, own_words, error, nullptr, &map, 64, nullptr,
+                     nullptr, false, nullptr, &planes)) {
+            std::vector<u32> own_builtins;
+            decorations(own_words, spv::Decoration::BuiltIn, &own_builtins);
+            Expect(std::find(own_builtins.begin(), own_builtins.end(),
+                             u32(spv::BuiltIn::ClipDistance)) != own_builtins.end(),
+                   "exported distances: gl_ClipDistance is declared");
+            ExpectEq(CountAccessChainsTo(own_words, spv::StorageClass::Output),
+                     CountAccessChainsTo(own_base, spv::StorageClass::Output),
+                     "exported distances: the user planes add no second writer");
+        } else {
+            Expect(false, "exported distances: the module was generated");
+        }
+    }
+
+    // A forced sampler changes the emitted code: the coordinates are normalized by a size query
+    // and the RGB of the sample is decoded from sRGB.
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        u32 slot = Plan::NoSlot;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            Expect(false, "sampler specialization: the pipeline did not build");
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        for (const Plan::Resource& resource : plan.resources) {
+            if (resource.kind == Plan::ResourceKind::Sampler) {
+                slot = resource.slot;
+            }
+        }
+        Expect(slot != Plan::NoSlot, "sampler specialization: plan sampler slot");
+        Spirv::FragmentStageInfo fragment{};
+        fragment.samplers.push_back({slot, true, true});
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (slot != Plan::NoSlot &&
+            Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
+                     nullptr, false, nullptr, nullptr, &fragment)) {
+            Expect(Validate(words), "sampler specialization: module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpImageQuerySizeLod), 1u,
+                     "force_unnormalized: the extent is queried once");
+            u32 pow = 0;
+            for (const SpvOp& op : FindOps(words, spv::Op::OpExtInst)) {
+                if (op.count >= 4 && op.operands[3] == GLSLstd450Pow) {
+                    ++pow;
+                }
+            }
+            ExpectEq(pow, 3u, "force_degamma: the three colour channels are decoded");
+        } else {
+            Expect(false, "sampler specialization: the module was generated");
+        }
+        std::vector<u32> bare;
+        if (Generate(insts, Spirv::Stage::Fragment, bare, error)) {
+            Expect(bare != words, "sampler specialization: the module differs from the plain one");
+        }
+    }
+}
+
 void TestVertexStageInputs() {
     // A vertex program that reads v4, the first VGPR of one fetch attribute: the module reads
     // the input variable the pipeline declares at the attribute's location.
@@ -3765,6 +3919,7 @@ int main() {
     TestGeometryStage();
     TestDomainStage();
     TestVertexStageInputs();
+    TestStageInfoCompleteness();
     TestVertexMotion();
     TestInjectionVertexPosition();
     TestGrassTrampleAsset();

@@ -23,9 +23,8 @@
 #include "render/shader_stats.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/spec_constants.h"
-#include "shader/backend/spirv/emit_spirv_discard_frag.h"
-#include "shader/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader/info.h"
+#include "shader/v2/spirv/spirv_aux.h"
 #include "shader/resource.h"
 #include "render/pipeline_cache.h"
 #include "render/driver_pcache.h"
@@ -405,9 +404,9 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
         add_stage(vk::ShaderStageFlagBits::eTessellationControl, module);
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
-            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-                is_quad_list ? Shader::Backend::SPIRV::AuxShaderType::QuadListTCS
-                             : Shader::Backend::SPIRV::AuxShaderType::RectListTCS,
+            sdata.tcs = GcnV2::Spirv::EmitAuxTessShader(
+                is_quad_list ? GcnV2::Spirv::AuxTessKind::QuadListTCS
+                             : GcnV2::Spirv::AuxTessKind::RectListTCS,
                 fs_info);
         }
         add_stage(vk::ShaderStageFlagBits::eTessellationControl, CompileSPV(sdata.tcs, device));
@@ -416,8 +415,9 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
         add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, module);
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
-            sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-                Shader::Backend::SPIRV::AuxShaderType::PassthroughTES, fs_info);
+            sdata.tes =
+                GcnV2::Spirv::EmitAuxTessShader(GcnV2::Spirv::AuxTessKind::PassthroughTES,
+                                                fs_info);
         }
         add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, CompileSPV(sdata.tes, device));
     }
@@ -427,7 +427,7 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     } else if (preloading ? !sdata.fragment.empty() : fs_info.clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs;
-            sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
+            sdata.fragment = GcnV2::Spirv::EmitDiscardFragmentShader(vs.outputs);
         }
         add_stage(vk::ShaderStageFlagBits::eFragment, CompileSPV(sdata.fragment, device));
     }

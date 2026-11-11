@@ -29,6 +29,7 @@ u32 FragmentFlags(const GcnV2::Spirv::FragmentStageInfo& in) {
         in.front_face,        in.ancillary,        in.sample_coverage, in.en_pos_x,
         in.en_pos_y,          in.en_pos_z,         in.en_pos_w,       in.en_front_face,
         in.en_ancillary,      in.en_sample_coverage, in.front_face_all_bits,
+        in.dual_source_blending,
     };
     u32 packed = 0;
     for (size_t i = 0; i < std::size(flags); ++i) {
@@ -45,6 +46,7 @@ void UnpackFragmentFlags(u32 packed, GcnV2::Spirv::FragmentStageInfo& out) {
         &out.front_face,        &out.ancillary,        &out.sample_coverage, &out.en_pos_x,
         &out.en_pos_y,          &out.en_pos_z,         &out.en_pos_w,       &out.en_front_face,
         &out.en_ancillary,      &out.en_sample_coverage, &out.front_face_all_bits,
+        &out.dual_source_blending,
     };
     for (size_t i = 0; i < std::size(fields); ++i) {
         *fields[i] = (packed & (1u << i)) != 0;
@@ -83,7 +85,8 @@ void WriteImages(Serialization::Writer& writer,
     for (const auto& image : images) {
         writer.Write(image.slot);
         writer.Write(u32(image.dim));
-        writer.Write(u32(image.arrayed) | (u32(image.cube) << 1) | (u32(image.sample) << 2));
+        writer.Write(u32(image.arrayed) | (u32(image.cube) << 1) | (u32(image.sample) << 2) |
+                     (u32(image.is_srgb) << 4));
     }
 }
 
@@ -107,7 +110,38 @@ void ReadImages(Serialization::Reader& reader,
         image.arrayed = (flags & 1u) != 0;
         image.cube = (flags & 2u) != 0;
         image.sample = GcnV2::Spirv::ImageSampleClass((flags >> 2) & 3u);
+        image.is_srgb = (flags & 16u) != 0;
         out.push_back(image);
+    }
+}
+
+void WriteSamplers(Serialization::Writer& writer,
+                   const std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers) {
+    writer.Write(u32(samplers.size()));
+    for (const auto& sampler : samplers) {
+        writer.Write(sampler.slot);
+        writer.Write(u32(sampler.force_unnormalized) |
+                     (u32(sampler.force_degamma) << 1));
+    }
+}
+
+void ReadSamplers(Serialization::Reader& reader,
+                  std::vector<GcnV2::Spirv::SamplerSpecialization>& out) {
+    u32 count = 0;
+    reader.Read(count);
+    if (count > 256) {
+        throw Serialization::CorruptData{"v2 input: sampler specializations"};
+    }
+    out.clear();
+    out.reserve(count);
+    for (u32 i = 0; i < count; ++i) {
+        GcnV2::Spirv::SamplerSpecialization sampler{};
+        u32 flags = 0;
+        reader.Read(sampler.slot);
+        reader.Read(flags);
+        sampler.force_unnormalized = (flags & 1u) != 0;
+        sampler.force_degamma = (flags & 2u) != 0;
+        out.push_back(sampler);
     }
 }
 
@@ -141,7 +175,18 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
     writer.Write(u32(in.motion_vectors));
     writer.Write(in.motion_params_address);
     writer.Write(in.motion_positions_address);
+    writer.Write(u32(in.user_clip_plane_mask));
+    // The planes are module content only for the enabled bits; the empty case keeps the record
+    // short and a zero mask can never select a stale plane.
+    if (in.user_clip_plane_mask != 0) {
+        for (const auto& plane : in.user_clip_planes) {
+            for (const u32 value : plane) {
+                writer.Write(value);
+            }
+        }
+    }
     WriteImages(writer, in.images);
+    WriteSamplers(writer, in.samplers);
 }
 
 void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& out) {
@@ -194,7 +239,18 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
     out.motion_vectors = motion != 0;
     reader.Read(out.motion_params_address);
     reader.Read(out.motion_positions_address);
+    u32 clip_mask = 0;
+    reader.Read(clip_mask);
+    out.user_clip_plane_mask = u8(clip_mask);
+    if (clip_mask != 0) {
+        for (auto& plane : out.user_clip_planes) {
+            for (u32& value : plane) {
+                reader.Read(value);
+            }
+        }
+    }
     ReadImages(reader, out.images);
+    ReadSamplers(reader, out.samplers);
 }
 
 void WriteFragment(Serialization::Writer& writer, const GcnV2::Spirv::FragmentStageInfo& in) {
@@ -211,6 +267,7 @@ void WriteFragment(Serialization::Writer& writer, const GcnV2::Spirv::FragmentSt
     writer.Write(u32(in.supports_amd));
     writer.Write(u32(in.motion_vectors));
     WriteImages(writer, in.images);
+    WriteSamplers(writer, in.samplers);
 }
 
 void ReadFragment(Serialization::Reader& reader, GcnV2::Spirv::FragmentStageInfo& out) {
@@ -234,6 +291,7 @@ void ReadFragment(Serialization::Reader& reader, GcnV2::Spirv::FragmentStageInfo
     out.supports_amd = supports_amd != 0;
     out.motion_vectors = motion != 0;
     ReadImages(reader, out.images);
+    ReadSamplers(reader, out.samplers);
 }
 
 } // namespace
