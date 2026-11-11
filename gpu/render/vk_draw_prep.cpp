@@ -87,24 +87,12 @@ u32 DefaultWorkerCount(bool integrated) {
     if (const char* env = bb_env("BB_PREP_WORKERS")) {
         return static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
     }
-    // BB_GAME_ASYNC: the game's own GX threads prepare every draw's resource tables. The scanner
-    // and its workers replay and copy the whole stream for the same data, so they stay off
-    // unless BB_PREP_WORKERS explicitly asks for both.
-    if (BbGameAsync::Enabled()) {
-        return 0;
-    }
-    // Workers are SCHED_IDLE and claim whole buffers, but more of them were slower: CPU-bound
-    // (docs/pipeline_4stage.ru.md, three interleaved runs each) 16 threads with 4 workers +5%
-    // over 8 (and +27 % over none, 2026-10-25). A quarter of the hardware threads from 12, one
-    // from 8, none below 8 or with a GPU sharing the CPU's power (Steam Deck: one worker prepared
-    // only ~13 % of the draws in time, the GPU thread did the rest again, and its CPU time came
-    // out of the 15 W budget: 68.6 -> 70.7 FPS, GPU clock 1345 -> 1378 MHz without it; a 4-thread
-    // laptop: 30.0 -> 31.9 FPS).
-    const u32 available = BbThreads::Available();
-    if (available >= 12) {
-        return std::min<u32>(available / 4, 8);
-    }
-    return available >= 8 && !integrated ? 1 : 0;
+    // The architecture of the port: no draw-preparation threads of its own by default. The draws
+    // are prepared on the game's GX threads (BB_GAME_ASYNC) or on the GPU thread; the scanner and
+    // its workers replay and copy the whole stream for the same data. BB_PREP_WORKERS=N still
+    // starts them explicitly, for comparison runs.
+    (void)integrated;
+    return 0;
 }
 
 /// Flattened user data of one submission: chunks never move, so the GPU thread can read a

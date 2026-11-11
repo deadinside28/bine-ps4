@@ -23,6 +23,8 @@
 #include <mutex>
 #include <vector>
 
+#include <xxhash.h>
+
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
 #endif
@@ -1145,10 +1147,13 @@ bool FlatProvider(const Shader::Info& info, std::vector<u32>& flat) {
 Mode ParseMode() {
     const char* const value = bb_env("BB_GAME_ASYNC");
     if (value == nullptr || *value == '\0') {
-        return Mode::On; // the game's own threads prepare the draws: no worker threads of ours
+        return Mode::Off; // the ABBA of the stage-A memo: the scan costs more than it saves
     }
     if (std::strcmp(value, "verify") == 0) {
         return Mode::Verify;
+    }
+    if (std::strcmp(value, "sub") == 0) {
+        return Mode::Submission;
     }
     if (std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0) {
         return Mode::Off;
@@ -1189,6 +1194,14 @@ bool Enabled() {
 }
 
 bool ProducerWanted() {
+    const Mode mode = GetMode();
+    // Mode::Submission: the submission scan already publishes every draw it sees; a GX thread
+    // walking the same DCB again only burns the game's CPU (its slot is never reused while the
+    // SRT pages are untrapped, see ChunksTrappedAndHold).
+    return mode == Mode::On || mode == Mode::Verify;
+}
+
+bool SubmissionWanted() {
     return Enabled();
 }
 
@@ -1239,9 +1252,57 @@ void Report() {
                 static_cast<unsigned long long>(s.ce_invalidated));
 }
 
+namespace {
+
+// Stage A publishes a program's metadata on every draw that selects it: the SRT walker and the
+// fetch shader pair with its code. After the first draw of a program the tables hold everything,
+// so the per-thread direct-mapped cache below lets the common call return on a comparison, with
+// no sigsetjmp and no hash-table probes. The key is exactly what the tables were built from; the
+// code signature is the XXH3 of the bytes the caller has just decoded on this thread.
+struct PublishedKey {
+    u64 pgm_base = 0;
+    u64 fetch_addr = 0;
+    u64 code_sig = 0;
+    s32 fetch_sgpr = -1;
+    u8 hw_stage = 0;
+    u8 pad[3]{};
+};
+static_assert(sizeof(PublishedKey) == 32);
+
+constexpr u32 kPublishedSlots = 256;
+
+// Heap-allocated on first use: a static 8 KiB array would be cut from the guest thread's stack
+// area (see PITFALLS, PT_TLS), the pointer is the only static TLS the cache costs.
+thread_local std::unique_ptr<PublishedKey[]> tls_published;
+
+u32 PublishedIndex(u64 pgm_base, u64 fetch_addr) {
+    u64 v = (pgm_base >> 4) ^ (fetch_addr >> 2);
+    v ^= v >> 33;
+    return u32(v) & (kPublishedSlots - 1);
+}
+
+bool Published(const PublishedKey& key) {
+    if (!tls_published) {
+        return false;
+    }
+    const PublishedKey& slot = tls_published[PublishedIndex(key.pgm_base, key.fetch_addr)];
+    return slot.pgm_base == key.pgm_base && slot.fetch_addr == key.fetch_addr &&
+           slot.code_sig == key.code_sig && slot.fetch_sgpr == key.fetch_sgpr &&
+           slot.hw_stage == key.hw_stage;
+}
+
+void RememberPublished(const PublishedKey& key) {
+    if (!tls_published) {
+        tls_published = std::make_unique<PublishedKey[]>(kPublishedSlots);
+    }
+    tls_published[PublishedIndex(key.pgm_base, key.fetch_addr)] = key;
+}
+
+} // namespace
+
 void PublishProgram(u64 pgm_base, const Shader::Info& info,
                     const std::optional<Shader::Gcn::FetchShaderData>& fetch) {
-    if (!ProducerWanted() || pgm_base == 0) {
+    if (!Enabled() || pgm_base == 0) {
         return;
     }
     const Shader::PersistentSrtInfo& srt = info.srt_info;
@@ -1267,27 +1328,41 @@ void PublishProgram(u64 pgm_base, const Shader::Info& info,
     }
     // The fetch shader's code is part of the key: the game puts fetch shaders in memory it
     // rewrites, so the address alone names another shader later (the parse cache in
-    // fetch_shader.cpp compares the code for the same reason).
+    // fetch_shader.cpp compares the code for the same reason). The signature is computed here,
+    // directly: every caller just decoded this very code on this thread (RefreshProgramInfo or
+    // StageSpecialization), so the pointer and the bytes through S_SETPC_B64 are valid.
     u32 code_bytes = 0;
-    std::array<u32, kMaxFetchCodeDwords> code{};
-    bool have_code = false;
+    u64 code_sig = 0;
     if (have_fetch) {
         code_bytes = fetch->size;
-        have_code = code_bytes != 0 && (code_bytes & 3) == 0 &&
-                    code_bytes <= kMaxFetchCodeDwords * sizeof(u32);
-        if (have_code) {
-            have_code = Guarded([&] {
-                std::memcpy(code.data(),
-                            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(fetch_addr)),
-                            code_bytes);
-            });
-        }
-        if (!have_code) {
+        if (code_bytes == 0 || (code_bytes & 3) != 0 ||
+            code_bytes > kMaxFetchCodeDwords * sizeof(u32)) {
             // A fetch shader the cache cannot identify: still publish the SRT walker, only the
             // V# snapshot is skipped (Stage A reads the live descriptors, as before).
             have_fetch = false;
             fetch_addr = 0;
+            code_bytes = 0;
+        } else {
+            code_sig = XXH3_64bits(
+                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(fetch_addr)),
+                code_bytes);
         }
+    }
+    PublishedKey key{pgm_base, fetch_addr, code_sig, fetch_sgpr, u8(info.hw_stage), {}};
+    if (Published(key)) {
+        return;
+    }
+    std::array<u32, kMaxFetchCodeDwords> code{};
+    if (have_fetch &&
+        !Guarded([&] {
+            std::memcpy(code.data(),
+                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(fetch_addr)),
+                        code_bytes);
+        })) {
+        have_fetch = false;
+        fetch_addr = 0;
+        code_bytes = 0;
+        key = {pgm_base, 0, 0, fetch_sgpr, u8(info.hw_stage), {}};
     }
     // Fast path: everything this program needs is published; every draw of it goes through here.
     {
@@ -1295,18 +1370,21 @@ void PublishProgram(u64 pgm_base, const Shader::Info& info,
         if (meta != nullptr &&
             meta->fetch_sgpr.load(std::memory_order_acquire) == fetch_sgpr &&
             (!have_fetch || FindFetch(pgm_base, fetch_addr) != nullptr)) {
+            RememberPublished(key);
             return;
         }
     }
     std::scoped_lock lock{g_meta_mutex};
     const u64 hash = MetaHash(pgm_base, u32(info.hw_stage));
     StageMeta* stage = nullptr;
+    bool meta_ok = false; // this call left the StageMeta entry in the table
     for (u32 probe = 0; probe < 8; ++probe) {
         StageMeta* const existing = const_cast<StageMeta*>(
             g_metas[(hash + probe) & (kMetaSlots - 1)].load(std::memory_order_relaxed));
         if (existing != nullptr && existing->pgm_base == pgm_base &&
             existing->hw_stage == info.hw_stage) {
             stage = existing;
+            meta_ok = true;
             break;
         }
     }
@@ -1325,10 +1403,12 @@ void PublishProgram(u64 pgm_base, const Shader::Info& info,
             const StageMeta* expected = nullptr;
             if (g_metas[index].compare_exchange_strong(expected, pointer,
                                                        std::memory_order_release)) {
+                meta_ok = true;
                 break;
             }
             if (expected != nullptr && expected->pgm_base == pgm_base &&
                 expected->hw_stage == info.hw_stage) {
+                meta_ok = true;
                 break;
             }
         }
@@ -1337,6 +1417,9 @@ void PublishProgram(u64 pgm_base, const Shader::Info& info,
         stage->fetch_sgpr.store(fetch_sgpr, std::memory_order_release);
     }
     if (!have_fetch) {
+        if (meta_ok) {
+            RememberPublished(key);
+        }
         return;
     }
     const u64 fetch_hash = FetchHash(pgm_base, fetch_addr);
@@ -1353,6 +1436,9 @@ void PublishProgram(u64 pgm_base, const Shader::Info& info,
         }
         if (existing->code_bytes == code_bytes &&
             std::memcmp(existing->code, code.data(), code_bytes) == 0) {
+            if (meta_ok) {
+                RememberPublished(key);
+            }
             return;
         }
         // Another fetch shader at the same reused address: keep probing for a free variant slot.
@@ -1371,6 +1457,9 @@ void PublishProgram(u64 pgm_base, const Shader::Info& info,
     g_fetch_storage.push_back(std::move(meta));
     g_fetches[(fetch_hash + free_probe) & (kMetaSlots - 1)].store(pointer,
                                                                   std::memory_order_release);
+    if (meta_ok) {
+        RememberPublished(key);
+    }
 }
 
 void ObserveDraw(u64 dcb_ptr, u32 draw_op) {
@@ -1421,7 +1510,7 @@ void NoteImportedDraw() {
 
 void ObserveSubmission(const u32* dcb_words, std::size_t dwords, u64 guest_dcb_addr,
                        u64 submit_stamp) {
-    if (!ProducerWanted() || dcb_words == nullptr || dwords == 0) {
+    if (!SubmissionWanted() || dcb_words == nullptr || dwords == 0) {
         return;
     }
     if (!ScanSubmissionBuffer(dcb_words, dwords, guest_dcb_addr, 0, submit_stamp)) {

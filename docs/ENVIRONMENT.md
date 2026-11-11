@@ -191,7 +191,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FSR4_LINEAR` | =0: FSR 4 gets the encoded frame as before |
 | `BB_FSR4_OPT` | =0: FSR 4 v07 passes without the optimized set (opt/) |
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
-| `BB_GAME_ASYNC` | =1 (default): the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) for stage A, and the draw preparation workers are not started unless BB_PREP_WORKERS asks for them; =verify: also walk the tables live on stage A and compare; =0/off: the draw preparation workers prepare the draws as before |
+| `BB_GAME_ASYNC` | =0/off (default): nothing is published, stage A walks the tables itself; =1: the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) and the submission thread scans each command buffer, for stage A; =sub: the submission scan only (no GX walk, which cannot be reused while the SRT pages are untrapped); =verify: both, and stage A also walks the tables live and compares |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
 | `BB_GCN_NAN` | =1: the PS4 GPU's rules for NaN and infinity in shaders (min/max/med3, the clamp modifier, legacy MAC/MAD, clamped rcp/rsq, negated compares) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |
@@ -320,7 +320,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PM4_REPAIR` | =0: corrupt submitted command buffers decoded as they are |
 | `BB_PM4_WAIT_US` | =N (default 20000): command processor wait timeout in microseconds |
 | `BB_PRELOAD_BACKGROUND` | =0: cached pipelines loaded before the game starts instead of in the background |
-| `BB_PREP_WORKERS` | =N (0-16): draw preparation threads |
+| `BB_PREP_WORKERS` | =N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers) |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PROMOTE_MB_PER_FRAME` | =N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame |

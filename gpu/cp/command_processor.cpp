@@ -664,16 +664,18 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
     auto* draw_prep = rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
     auto prepared = draw_prep ? draw_prep->Build(dcb) : nullptr;
     {
-        // Numbering, enqueueing and queueing under one lock keep the three orders the same.
-        std::scoped_lock lock{queue.mutex};
+        // Numbering, the BB_GAME_ASYNC scan and enqueueing keep the three orders the same.
+        // The scan walks the whole buffer to mirror the GPU's register file across submissions
+        // (gnm_lib/bbport_game_async.cpp): it runs under submission_order but OUTSIDE
+        // queue.mutex, so it never stalls the GPU thread decoding the queue (or another
+        // submitter) for as long as a whole command buffer takes to walk.
+        std::scoped_lock order_lock{submission_order};
         work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
-        // BB_GAME_ASYNC: the game's own submission thread sees every command buffer in this
-        // order, and the register file the GPU applies persists across them
-        // (gnm_lib/bbport_game_async.cpp). Stage A only takes the draws of its own submission.
         BbGameAsync::ObserveSubmission(
             dcb.data(), dcb.size(),
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
             work->stamp);
+        std::scoped_lock lock{queue.mutex};
         if (draw_prep) {
             work->seq = gfx_submit_seq++;
             draw_prep->Enqueue(work->seq, std::move(prepared));
