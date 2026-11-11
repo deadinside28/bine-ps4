@@ -128,6 +128,13 @@ struct PipelineSelection {
     /// The old permutation hash (ShaderMeta) each v2 stage's selection came from: saved with
     /// the pipeline so a preload restores the Program::info and draw state (v2_backing).
     std::array<u64, MaxShaderStages> v2_backing{};
+    /// BB_V2_STAGE_INFO: the program, permutation, code and start bindings of each stage whose
+    /// Info came from the v2 front end (GetProgram). CompileDeferredStages compiles the old
+    /// module from them when the v2 pair gate leaves the stage old.
+    std::array<Program*, MaxShaderStages> stage_programs{};
+    std::array<size_t, MaxShaderStages> stage_perms{};
+    std::array<std::span<const u32>, MaxShaderStages> stage_code{};
+    std::array<Shader::Backend::Bindings, MaxShaderStages> stage_starts{};
     /// BB_SHADER_V2 mod injection of the vertex module: the pipeline layout gets the second
     /// push range and each draw pushes the mod's vec4 x4 (AbiV2::ModPushData).
     bool v2_mod_push = false;
@@ -314,6 +321,10 @@ private:
     vk::ShaderModule CompileModule(Shader::Info& bine_info, Shader::RuntimeInfo& bine_runtimeInfo,
                                    std::span<const u32> bine_code, size_t bine_permIdx,
                                    Shader::Backend::Bindings& bine_binding);
+    /// BB_V2_STAGE_INFO: a stage the v2 pair gate left old gets its v1 module compiled now (from
+    /// the Program the stage selected, with the same start bindings GetProgram would have used).
+    /// False: the draw is skipped (a draw-preparation worker gives the prepared key up).
+    bool CompileDeferredStages(PipelineSelection& bine_sel);
     /// BB_SHADER_V2=on: translates a program for the v2 runtime adapter once and keeps the
     /// module (keyed by program, stage and the stage's draw state). Refusals are counted by
     /// ShaderV2. A vertex module needs the fetch shader state; without it the module cannot be
