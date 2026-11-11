@@ -40,6 +40,8 @@ const char* V2KindName(ShaderV2::DescriptorKind kind) {
         return "sampler";
     case ShaderV2::DescriptorKind::GdsBuffer:
         return "gds";
+    case ShaderV2::DescriptorKind::BdaPageTable:
+        return "page-table";
     }
     return "?";
 }
