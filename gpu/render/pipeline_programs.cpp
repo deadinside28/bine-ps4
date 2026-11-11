@@ -61,7 +61,6 @@ extern char** environ;
 #include "render/shader_capture.h"
 #include "render/v2_stage_info.h"
 #include "render/vk_draw_prep.h"
-#include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/runtime_info.h"
 #include "upscale/motion_history.h"
@@ -77,24 +76,6 @@ namespace {
 /// reused) holds garbage there (another game: "illegal instruction" while loading).
 u32 FetchCodeDwords(const u32* code) {
     return Shader::Gcn::FetchShaderDwords(code);
-}
-
-/// BB_V2_STAGE_INFO: a plain vertex or fragment stage's Shader::Info comes from the v2 front
-/// end, and its old module is compiled later, only if the v2 pair gate leaves the stage old
-/// (PipelineCache::CompileDeferredStages). Verify keeps the old translator: the comparison needs
-/// both modules of the same program on every draw.
-bool V2StageInfo() {
-    static const bool enabled = !bb_env_off("BB_V2_STAGE_INFO") && ShaderV2::Enabled() &&
-                                !ShaderV2::Verify();
-    return enabled;
-}
-
-/// Whether GetProgram fills this stage from the v2 front end. The pair (Vertex, Vertex) and
-/// (Fragment, Fragment) only occurs in the plain Vs configuration, the only one TryV2Stages can
-/// replace; the copies of the other configurations keep the old path.
-bool V2InfoStage(HwStage hw_stage, SwStage sw_stage) {
-    return V2StageInfo() && ((hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex) ||
-                             (hw_stage == HwStage::Fragment && sw_stage == SwStage::Fragment));
 }
 
 /// Checked on every draw of a vertex program: decoded once per code (cached per thread by address
@@ -402,7 +383,6 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         return LookUpProgram(sel, runtime_info, params, binding, hw_stage);
     }
     const auto stage_start = binding;
-    const bool v2_info = V2InfoStage(hw_stage, sw_stage);
 
     const auto found = program_cache.find(params.hash); // this thread is the only writer
     if (found == program_cache.end()) {
@@ -422,48 +402,32 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                         params.code.size() > 3 ? params.code[3] : 0);
         }
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
-        bool deferred = false;
-        if (v2_info) {
-            // BB_V2_STAGE_INFO: the Info (the resource lists the pair gate, the pipeline key and
-            // the binder read) comes from the v2 front end. The old translator and its module run
-            // later, in CompileDeferredStages, only if the pair gate leaves this stage old.
-            if (!PopulateInfoFromV2(new_program->info, params.code, runtime_info, profile)) {
-                // The v2 front end cannot translate it: the old translator makes the Info (and
-                // the module) as before.
-                new_program->info = Shader::Info{hw_stage, sw_stage, params};
-            } else if (new_program->info.fetch_shader_invalid) {
-                fetch_shader_skips.fetch_add(1, std::memory_order_relaxed);
-                return {};
-            } else {
-                deferred = true;
+        // The Info (the resource lists the pair gate, the pipeline key and the binder read) always
+        // comes from the v2 front end; the module is bound later, by TryV2Stages.
+        if (!PopulateInfoFromV2(new_program->info, params.code, runtime_info, profile) ||
+            new_program->info.fetch_shader_invalid) {
+            // The fetch shader this program calls does not decode (guest memory still being
+            // copied in), or the v2 front end cannot translate it: the draw is skipped, nothing
+            // is cached, and a later draw translates it again.
+            const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+            static std::atomic<u32> reported{0};
+            if (count % 8 == 0 && reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+                LOG_WARNING(Render_Vulkan,
+                            "stage {} program {:#x}: the v2 front end has no Info ({} skipped so "
+                            "far): draw skipped",
+                            u32(hw_stage), params.hash, count);
             }
-        }
-        vk::ShaderModule module{};
-        if (!deferred) {
-            module = CompileModule(new_program->info, runtime_info, params.code, 0, binding);
-            if (!module) {
-                // Its fetch shader did not decode: the draw is skipped, nothing is cached.
-                fetch_shader_skips.fetch_add(1, std::memory_order_relaxed);
-                return {};
-            }
+            return {};
         }
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, stage_start);
         const u64 perm_hash = HashCombine(params.hash, 0);
         PipelineStore::SaveShaderMeta(new_program->info, spec, perm_hash, 0);
-        new_program->AddPermut(module, std::move(spec));
-        if (deferred) {
-            // The binding cursor follows the stage's layout even while its module is deferred:
-            // the stages after it start where the old module will end.
-            new_program->info.AddBindings(binding);
-        }
+        new_program->AddPermut(vk::ShaderModule{}, std::move(spec));
+        // The binding cursor follows the stage's layout: the stages after it start where the v2
+        // module's interface continues.
+        new_program->info.AddBindings(binding);
         new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
         Program* program = new_program.get();
-        if (deferred) {
-            sel.stage_programs[u32(sw_stage)] = program;
-            sel.stage_perms[u32(sw_stage)] = 0;
-            sel.stage_code[u32(sw_stage)] = params.code;
-            sel.stage_starts[u32(sw_stage)] = stage_start;
-        }
         {
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
@@ -476,20 +440,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             program->modules.empty()
                 ? std::optional<Shader::Gcn::FetchShaderData>{}
                 : program->modules[0].spec.fetch_shader_data);
-        return {&program->info, module, program->modules[0].spec.fetch_shader_data, perm_hash};
+        return {&program->info, vk::ShaderModule{}, program->modules[0].spec.fetch_shader_data,
+                perm_hash};
     }
 
     Program& program = *found.value();
-    // BB_V2_STAGE_INFO: if the pair gate leaves this stage old, CompileDeferredStages compiles
-    // its old module from this permutation and start.
-    const auto note_deferred = [&](size_t perm_idx) {
-        if (v2_info) {
-            sel.stage_programs[u32(sw_stage)] = &program;
-            sel.stage_perms[u32(sw_stage)] = perm_idx;
-            sel.stage_code[u32(sw_stage)] = params.code;
-            sel.stage_starts[u32(sw_stage)] = stage_start;
-        }
-    };
     if (!program.info_template) {
         // Programs preloaded from the pipeline cache get their template on first use.
         {
@@ -552,7 +507,6 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         if (found < modules.size()) {
             program.last_used = found;
             info.AddBindings(binding);
-            note_deferred(found);
             BbGameAsync::PublishProgram(params.Base(), info,
                                         modules[found].spec.fetch_shader_data);
             return {&info, modules[found].module, modules[found].spec.fetch_shader_data,
@@ -570,29 +524,14 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = std::distance(modules.begin(), it);
         program.last_used = perm_idx;
         info.AddBindings(binding);
-        note_deferred(perm_idx);
     } else {
         perm_idx = modules.size();
-        if (v2_info && !info.fetch_shader_invalid) {
-            // BB_V2_STAGE_INFO: the permutation is kept with a placeholder module; the old one
-            // is compiled by CompileDeferredStages if the pair gate leaves this stage old.
-            PipelineStore::SaveShaderMeta(info, spec, HashCombine(params.hash, perm_idx), perm_idx);
-            info.AddBindings(binding);
-            std::unique_lock lk{programs_mutex};
-            program.AddPermut(vk::ShaderModule{}, std::move(spec));
-            note_deferred(perm_idx);
-        } else {
-            auto new_info = Shader::Info(hw_stage, sw_stage, params);
-            const auto module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
-            if (!module) {
-                // Its fetch shader did not decode: the draw is skipped.
-                fetch_shader_skips.fetch_add(1, std::memory_order_relaxed);
-                return {};
-            }
-            PipelineStore::SaveShaderMeta(info, spec, HashCombine(params.hash, perm_idx), perm_idx);
-            std::unique_lock lk{programs_mutex};
-            program.AddPermut(module, std::move(spec));
-        }
+        // The permutation is kept with a placeholder module: TryV2Stages binds the v2 module the
+        // pipeline key names.
+        PipelineStore::SaveShaderMeta(info, spec, HashCombine(params.hash, perm_idx), perm_idx);
+        info.AddBindings(binding);
+        std::unique_lock lk{programs_mutex};
+        program.AddPermut(vk::ShaderModule{}, std::move(spec));
     }
     // BB_GAME_ASYNC: every permutation's fetch shader attributes are keyed by the vertex
     // program and the fetch shader address; the live info carries this draw's user data.

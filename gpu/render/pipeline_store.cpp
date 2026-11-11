@@ -344,8 +344,13 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     return true;
 }
 
+/// Loads one stage of a cached pipeline key: its meta (Info and specialization) and, unless
+/// `binary` is false, the v2 backing's old SPIR-V module. A v2 stage's backing meta only restores
+/// the Program::info and draw state the rasterizer reads; its module comes from the v2 cache and
+/// the legacy `<perm_hash>.spv` no longer exists (a 14C cache), so requiring it would refuse
+/// every preloaded v2 pipeline.
 bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
-                                      const Shader::StageSpecialization** spec_out) {
+                                      const Shader::StageSpecialization** spec_out, bool binary) {
     auto program = std::make_unique<Program>();
     Shader::StageSpecialization spec{};
     spec.info = &program->info;
@@ -360,19 +365,19 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
         sel.fetch_shader = spec.fetch_shader_data; // the vertex stage's (as when selected)
     }
 
-    std::vector<u32> spv{};
-    Store().Load(BbCache::BlobType::ShaderBinary, BinaryName(program->info.pgm_hash, perm_idx),
-                 spv);
-    // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged file
-    // (a crash or power loss while it was written) the driver must not see.
-    if (spv.size() < 5 || spv[0] != 0x07230203u) {
-        if (!spv.empty()) {
-            throw Serialization::CorruptData{"damaged SPIR-V in the shader cache"};
-        }
-        return false;
-    }
     // A module the driver rejects is a damaged entry (the cache is rebuilt), not a fatal error.
     const auto compile = [&] {
+        std::vector<u32> spv{};
+        Store().Load(BbCache::BlobType::ShaderBinary, BinaryName(program->info.pgm_hash, perm_idx),
+                     spv);
+        // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged
+        // file (a crash or power loss while it was written) the driver must not see.
+        if (spv.size() < 5 || spv[0] != 0x07230203u) {
+            if (!spv.empty()) {
+                throw Serialization::CorruptData{"damaged SPIR-V in the shader cache"};
+            }
+            return vk::ShaderModule{};
+        }
         auto [result, created] = instance.GetDevice().createShaderModule(
             {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
         if (result != vk::Result::eSuccess) {
@@ -384,14 +389,24 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     vk::ShaderModule module{};
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = compile();
+        if (binary) {
+            module = compile();
+            if (!module) {
+                return false;
+            }
+        }
         it_pgm.value() = std::move(program);
     } else {
         auto& modules = it_pgm.value()->modules;
         const auto it = std::ranges::find_if(
             modules, [&](const Program::Module& module) { return SameCachedSpec(module.spec, spec); });
         if (it == modules.end()) {
-            module = compile();
+            if (binary) {
+                module = compile();
+                if (!module) {
+                    return false;
+                }
+            }
         } else {
             // A permutation is valid only at its original index (its hash includes it): another
             // index means entries of more than one cache generation, so the pipeline is left to
@@ -414,7 +429,9 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
                 }
                 return false;
             }
-            module = it->module;
+            if (binary) {
+                module = it->module;
+            }
         }
     }
     spec.info = &it_pgm.value()->info; // not the loaded program's temporary Info
@@ -570,7 +587,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
             }
             Serialization::Archive meta_ar{std::move(meta)};
             const Shader::StageSpecialization* spec = nullptr;
-            if (!LoadPipelineStage(meta_ar, stage, &spec)) {
+            if (!LoadPipelineStage(meta_ar, stage, &spec, false)) {
                 return false;
             }
             if (spec) {
