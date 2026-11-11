@@ -149,6 +149,7 @@ void TextureCache::ApplyTextureReplacement(Image& image, const TextureReplace::K
     UploadReplacementLevels(image, *texture);
     image.flags &= ~ImageFlagBits::Dirty;
     image.resident_level = 0;
+    BumpImageStateEpoch();
     NoteImagesChanged(image);
     std::printf("Texture replace: %s for guest %#lx %ux%u %s: %s %ux%u, %u level%s (%.1f MiB)\n",
                 key.Stem().c_str(), static_cast<unsigned long>(image.info.guest_address),

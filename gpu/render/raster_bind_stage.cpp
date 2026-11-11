@@ -16,6 +16,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
 #include "render/v2_set_skip.h"
+#include "render/vb_ib_memo.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/inject.h"
 #include "upscale/motion_history.h"
@@ -273,68 +274,129 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     std::optional<Motion::VertexRange> bine_readVertices;
     bool bine_verticesTried = false;
     bine_ctx.census_guest_vertices = 0;
+    // BB_VB_IB_RANGE_MEMO: the streams of the next draw over the same ranges reuse the lookup.
+    // Only when no vertex read-copy or in-place diagnostic is on: those change where a range is
+    // bound (and the diagnostic reads the stream reasons), and the full path is their reference.
+    const bool bine_vbMemo =
+        VbIbMemo::Enabled() && !VertexInPlaceDiag() && !buffer_cache.VertexReadCopyOn();
+    const u64 bine_vbPassGen = bine_vbMemo ? PassGeneration() : 0;
+    auto& bine_vbStream = buffer_cache.GetStreamBuffer();
+    u64 bine_vbTick = 0;
+    u32 bine_vbSecond = 0;
+    u64 bine_vbCacheGen = 0;
+    if (bine_vbMemo) {
+        // The v2 buffer memo's order: settle the residency lookups, then read the generation.
+        buffer_cache.PrepareBindingLookups();
+        bine_vbTick = scheduler.CurrentTick();
+        bine_vbCacheGen = buffer_cache.BindingGeneration();
+        bine_vbSecond = BbStats::coarse_second.load(std::memory_order_relaxed);
+    }
     for (auto& bine_range : bine_ranges) {
         if (DrawCensus::Enabled() || FrameCapture::WantsDraws()) {
             bine_ctx.census_guest_vertices =
                 XXH3_64bits_withSeed(&bine_range, 2 * sizeof(VAddr), bine_ctx.census_guest_vertices);
         }
         const u64 bine_size = memory->ClampRangeSize(bine_range.begin, bine_range.end - bine_range.begin);
-        std::tie(bine_range.buffer, bine_range.offset) =
-            buffer_cache.ObtainBuffer(bine_range.begin, bine_size, false);
-        if (bine_range.buffer->mem_type == VideoCore::MemoryType::HostCached) {
-            buffer_cache.NoteVertexInPlace(bine_range.begin, bine_size);
-            if (VertexInPlaceDiag()) {
-                for (const auto& bine_b : bine_guestBuffers) {
-                    if (bine_b.base_address >= bine_range.begin && bine_b.base_address < bine_range.end) {
-                        in_place_streams.push_back({bine_b.base_address, bine_b.GetStride(), bine_b.GetSize()});
-                    }
-                }
+        bool bine_memoHit = false;
+        VbIbMemo::Entry* bine_entry = bine_vbMemo ? VbIbMemo::Slot(bine_range.begin, bine_size)
+                                                  : nullptr;
+        if (bine_entry != nullptr && bine_size != 0 && bine_entry->buffer != &bine_vbStream &&
+            bine_entry->Holds(bine_range.begin, bine_size, bine_vbPassGen, bine_vbCacheGen,
+                              bine_vbTick, bine_vbSecond) &&
+            PassEpochHolds(bine_entry->chunk_stamp, bine_range.begin, bine_size) &&
+            !buffer_cache.IsRegionGpuModified(bine_range.begin, bine_size)) {
+            // The same note ObtainBuffer makes for an in-place read (a constant-RAM dump over
+            // the range waits for this packet), then the barrier/range bookkeeping below.
+            bine_range.buffer = bine_entry->buffer;
+            bine_range.offset = bine_entry->offset;
+            bine_entry->tick = bine_vbTick;
+            bine_entry->second = bine_vbSecond;
+            if (bine_range.buffer->mem_type == VideoCore::MemoryType::HostCached) {
+                buffer_cache.NoteVertexInPlace(bine_range.begin, bine_size);
             }
-            if (buffer_cache.VertexReadCopyOn() && read_draw.pipeline == bine_pipeline && bine_pipeline &&
-                bine_size == bine_range.end - bine_range.begin) {
-                // Only what the draw reads: its vertex range of the per-vertex streams, the whole
-                // of the others (per instance, or one element for all).
-                if (!bine_verticesTried) {
-                    bine_verticesTried = true;
-                    bine_readVertices = DrawVertexRange(bine_regs, *bine_pipeline, read_draw.is_indexed,
-                                                    read_draw.index_offset, buffer_cache, *memory);
-                }
-                u64 bine_lo = ~0ull, bine_hi = 0;
-                for (size_t bine_i = 0; bine_readVertices && bine_i < bine_guestBuffers.size(); ++bine_i) {
-                    const auto& bine_b = bine_guestBuffers[bine_i];
-                    if (bine_b.base_address < bine_range.begin || bine_b.base_address >= bine_range.end ||
-                        bine_b.GetSize() == 0) {
-                        continue;
-                    }
-                    const u64 bine_rel = bine_b.base_address - bine_range.begin, bine_streamSize = bine_b.GetSize();
-                    const u64 bine_stride = bine_b.GetStride();
-                    u64 bine_begin = 0, bine_end = bine_streamSize;
-                    if (bine_i < bine_bindings.size() && bine_bindings[bine_i].inputRate == vk::VertexInputRate::eVertex &&
-                        bine_stride != 0) {
-                        u32 bine_lastOffset = 0;
-                        for (const auto& bine_attribute : bine_attributes) {
-                            if (bine_attribute.binding == bine_bindings[bine_i].binding) {
-                                bine_lastOffset = std::max(bine_lastOffset, bine_attribute.offset);
-                            }
+            buffer_cache.NoteBoundBufferRead(bine_entry->buffer, bine_range.begin, u32(bine_size));
+            bine_memoHit = true;
+        }
+        if (!bine_memoHit) {
+            const auto bine_preStamp =
+                bine_vbMemo ? BbMem::ChunkEpoch::CaptureStamp(bine_range.begin, bine_size)
+                            : BbMem::ChunkEpoch::Stamp{};
+            std::tie(bine_range.buffer, bine_range.offset) =
+                buffer_cache.ObtainBuffer(bine_range.begin, bine_size, false);
+            if (bine_range.buffer->mem_type == VideoCore::MemoryType::HostCached) {
+                buffer_cache.NoteVertexInPlace(bine_range.begin, bine_size);
+                if (VertexInPlaceDiag()) {
+                    for (const auto& bine_b : bine_guestBuffers) {
+                        if (bine_b.base_address >= bine_range.begin && bine_b.base_address < bine_range.end) {
+                            in_place_streams.push_back({bine_b.base_address, bine_b.GetStride(), bine_b.GetSize()});
                         }
-                        bine_begin = u64(bine_readVertices->first) * bine_stride;
-                        bine_end = (u64(bine_readVertices->first) + bine_readVertices->count) * bine_stride +
-                              bine_lastOffset + 16;
-                    }
-                    bine_begin = std::min(bine_begin, bine_streamSize);
-                    bine_end = std::min(bine_end, bine_streamSize);
-                    if (bine_begin < bine_end) {
-                        bine_lo = std::min(bine_lo, bine_rel + bine_begin);
-                        bine_hi = std::max(bine_hi, std::min(bine_rel + bine_end, bine_size));
                     }
                 }
-                if (const auto bine_copy = bine_readVertices && bine_lo < bine_hi
-                                          ? buffer_cache.HotVertexCopySpan(bine_range.begin, bine_size, bine_lo, bine_hi)
-                                          : std::nullopt) {
+                if (buffer_cache.VertexReadCopyOn() && read_draw.pipeline == bine_pipeline && bine_pipeline &&
+                    bine_size == bine_range.end - bine_range.begin) {
+                    // Only what the draw reads: its vertex range of the per-vertex streams, the whole
+                    // of the others (per instance, or one element for all).
+                    if (!bine_verticesTried) {
+                        bine_verticesTried = true;
+                        bine_readVertices = DrawVertexRange(bine_regs, *bine_pipeline, read_draw.is_indexed,
+                                                        read_draw.index_offset, buffer_cache, *memory);
+                    }
+                    u64 bine_lo = ~0ull, bine_hi = 0;
+                    for (size_t bine_i = 0; bine_readVertices && bine_i < bine_guestBuffers.size(); ++bine_i) {
+                        const auto& bine_b = bine_guestBuffers[bine_i];
+                        if (bine_b.base_address < bine_range.begin || bine_b.base_address >= bine_range.end ||
+                            bine_b.GetSize() == 0) {
+                            continue;
+                        }
+                        const u64 bine_rel = bine_b.base_address - bine_range.begin, bine_streamSize = bine_b.GetSize();
+                        const u64 bine_stride = bine_b.GetStride();
+                        u64 bine_begin = 0, bine_end = bine_streamSize;
+                        if (bine_i < bine_bindings.size() && bine_bindings[bine_i].inputRate == vk::VertexInputRate::eVertex &&
+                            bine_stride != 0) {
+                            u32 bine_lastOffset = 0;
+                            for (const auto& bine_attribute : bine_attributes) {
+                                if (bine_attribute.binding == bine_bindings[bine_i].binding) {
+                                    bine_lastOffset = std::max(bine_lastOffset, bine_attribute.offset);
+                                }
+                            }
+                            bine_begin = u64(bine_readVertices->first) * bine_stride;
+                            bine_end = (u64(bine_readVertices->first) + bine_readVertices->count) * bine_stride +
+                                  bine_lastOffset + 16;
+                        }
+                        bine_begin = std::min(bine_begin, bine_streamSize);
+                        bine_end = std::min(bine_end, bine_streamSize);
+                        if (bine_begin < bine_end) {
+                            bine_lo = std::min(bine_lo, bine_rel + bine_begin);
+                            bine_hi = std::max(bine_hi, std::min(bine_rel + bine_end, bine_size));
+                        }
+                    }
+                    if (const auto bine_copy = bine_readVertices && bine_lo < bine_hi
+                                              ? buffer_cache.HotVertexCopySpan(bine_range.begin, bine_size, bine_lo, bine_hi)
+                                              : std::nullopt) {
+                        std::tie(bine_range.buffer, bine_range.offset) = *bine_copy;
+                    }
+                } else if (const auto bine_copy = buffer_cache.HotVertexCopy(bine_range.begin, bine_size)) {
                     std::tie(bine_range.buffer, bine_range.offset) = *bine_copy;
                 }
-            } else if (const auto bine_copy = buffer_cache.HotVertexCopy(bine_range.begin, bine_size)) {
-                std::tie(bine_range.buffer, bine_range.offset) = *bine_copy;
+            }
+            if (bine_entry != nullptr) {
+                // The stream ring is per submission: its offset must not outlive the submission.
+                if (bine_size != 0 && bine_range.buffer != &bine_vbStream &&
+                    buffer_cache.IsReadBindingReusable(bine_range.buffer, bine_range.begin,
+                                                       bine_size)) {
+                    *bine_entry = {bine_range.begin,
+                                   bine_size,
+                                   bine_range.buffer,
+                                   bine_range.offset,
+                                   bine_vbPassGen,
+                                   bine_vbCacheGen,
+                                   bine_preStamp.Finalize(bine_range.begin, bine_size),
+                                   bine_vbTick,
+                                   bine_vbSecond,
+                                   true};
+                } else {
+                    bine_entry->valid = false;
+                }
             }
         }
         BbStats::vertex_bytes[bine_range.buffer->mem_type == VideoCore::MemoryType::HostCached ? 0 : 1]
@@ -439,7 +501,58 @@ void Rasterizer::ResolveIndexBuffer(u32 bine_indexOffset, DrawBindingContext& bi
     const VAddr bine_address = bine_regs.index_base_address.Address<VAddr>() + u64(bine_indexOffset) * bine_indexSize;
     const u32 bine_size = bine_regs.num_indices * bine_indexSize;
     bine_ctx.census_guest_index = bine_address;
-    const auto [buffer, offset] = buffer_cache.ObtainBuffer(bine_address, bine_size, false);
+    // BB_VB_IB_RANGE_MEMO: the next draw's index range over the same bytes reuses the lookup.
+    const bool bine_ibMemo = VbIbMemo::Enabled() && bine_size != 0;
+    const u64 bine_ibPassGen = bine_ibMemo ? PassGeneration() : 0;
+    u64 bine_ibTick = 0;
+    u32 bine_ibSecond = 0;
+    u64 bine_ibCacheGen = 0;
+    if (bine_ibMemo) {
+        // The v2 buffer memo's order: settle the residency lookups, then read the generation.
+        buffer_cache.PrepareBindingLookups();
+        bine_ibTick = scheduler.CurrentTick();
+        bine_ibCacheGen = buffer_cache.BindingGeneration();
+        bine_ibSecond = BbStats::coarse_second.load(std::memory_order_relaxed);
+    }
+    const VideoCore::Buffer* buffer = nullptr;
+    u64 offset = 0;
+    bool bine_memoHit = false;
+    VbIbMemo::Entry* bine_entry = bine_ibMemo ? VbIbMemo::Slot(bine_address, bine_size) : nullptr;
+    if (bine_entry != nullptr && bine_entry->buffer != &buffer_cache.GetStreamBuffer() &&
+        bine_entry->Holds(bine_address, bine_size, bine_ibPassGen, bine_ibCacheGen, bine_ibTick,
+                          bine_ibSecond) &&
+        PassEpochHolds(bine_entry->chunk_stamp, bine_address, bine_size) &&
+        !buffer_cache.IsRegionGpuModified(bine_address, bine_size)) {
+        buffer = bine_entry->buffer;
+        offset = bine_entry->offset;
+        bine_entry->tick = bine_ibTick;
+        bine_entry->second = bine_ibSecond;
+        buffer_cache.NoteBoundBufferRead(buffer, bine_address, bine_size);
+        bine_memoHit = true;
+    }
+    if (!bine_memoHit) {
+        const auto bine_preStamp = bine_ibMemo ? BbMem::ChunkEpoch::CaptureStamp(bine_address, bine_size)
+                                               : BbMem::ChunkEpoch::Stamp{};
+        std::tie(buffer, offset) = buffer_cache.ObtainBuffer(bine_address, bine_size, false);
+        if (bine_entry != nullptr) {
+            // The stream ring is per submission: its offset must not outlive the submission.
+            if (buffer != &buffer_cache.GetStreamBuffer() &&
+                buffer_cache.IsReadBindingReusable(buffer, bine_address, bine_size)) {
+                *bine_entry = {bine_address,
+                               bine_size,
+                               buffer,
+                               offset,
+                               bine_ibPassGen,
+                               bine_ibCacheGen,
+                               bine_preStamp.Finalize(bine_address, bine_size),
+                               bine_ibTick,
+                               bine_ibSecond,
+                               true};
+            } else {
+                bine_entry->valid = false;
+            }
+        }
+    }
     BbStats::index_bytes[buffer->mem_type == VideoCore::MemoryType::HostCached ? 0 : 1]
         .fetch_add(bine_size, std::memory_order_relaxed);
     BbStats::geometry_draws.fetch_add(1, std::memory_order_relaxed);
@@ -469,7 +582,9 @@ bool Rasterizer::PassEpochHolds(u64 bine_stored, VAddr bine_address, u64 bine_si
 void Rasterizer::ResetBindings(bool bine_isCompute, DrawBindingContext& bine_ctx) {
     // BB_PASS_MT: the pass's read slices, stamped for the next pass's preflight (pass_mt.cpp).
     // Only the game's memory has a ChunkEpoch stamp; ring copies do not (guest == 0 there).
-    if (PassMt::Enabled() && !bine_isCompute && !bine_ctx.bound_buffers.empty()) {
+    // PreflightActive() is false without BB_PASS_WORKERS (the default): no mutex, no slices.
+    if (PassMt::Enabled() && PassMt::PreflightActive() && !bine_isCompute &&
+        !bine_ctx.bound_buffers.empty()) {
         const u64 bine_generation = PassMt::GenerationNow(
             buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
             BbLayer::GpuMemory::Get().SourceVersion());

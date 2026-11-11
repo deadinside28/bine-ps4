@@ -152,6 +152,8 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
+    // BB_V2_PASS_IMAGE_FAST: the image's guest bytes may now differ from what a bind validated.
+    BumpImageStateEpoch();
     if (image.hash == 0) {
         image.hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
                                  image.info.guest_size);
@@ -213,6 +215,8 @@ void TextureCache::DeleteImage(ImageId image_id) {
 }
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
+    // BB_V2_PASS_IMAGE_FAST: some image's sampled bytes may change (dirty/untracked below).
+    BumpImageStateEpoch();
     std::scoped_lock lock{mutex};
     const VAddr pages_begin = BbMem::PageStart(addr);
     const VAddr pages_end = BbMem::NextPage(addr + size - 1);
