@@ -21,6 +21,7 @@
 #include "cp/cp_packets.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_tasks.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "platform/gnm/gnm.h"
 #include "platform/kernel.h"
 #include "platform/interrupts.h"
@@ -274,8 +275,12 @@ void GpuClockCopyTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     }
     const u64 value = GpuClock64();
     if (!rasterizer.WriteDataOnGpu(target, &value, sizeof(value))) {
+        // Stage B's own host thread: the write and its counters are one in-flight GPU-side
+        // write for the BB_GAME_ASYNC publishers on the game's threads.
+        BbGameAsync::BeginGpuMemWrite();
         std::memcpy(reinterpret_cast<void*>(target), &value, sizeof(value));
         BbMem::ChunkEpoch::Bump(target, sizeof(value));
+        BbGameAsync::EndGpuMemWrite();
     }
 }
 
@@ -300,8 +305,10 @@ void WriteDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.WaitForInPlaceReadsOf(address, bytes);
     BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
     BbWriteLog::Note(address, values, bytes, BbWriteLog::WriteData);
+    BbGameAsync::BeginGpuMemWrite();
     std::memcpy(reinterpret_cast<void*>(address), values, bytes);
     BbMem::ChunkEpoch::Bump(address, bytes);
+    BbGameAsync::EndGpuMemWrite();
     rasterizer.NoteCommandWrite(address, values, bytes, true);
 }
 

@@ -476,7 +476,7 @@ BB_ENV(BB_FSR4_MODEL_CYCLE, DEBUG, "=N: the FSR 4 model switched to the next one
 BB_ENV(BB_FSR4_PROFILE, DEBUG, "=1: FSR 4.1.1 GPU time per pass every 300 frames")
 BB_ENV(BB_FSR4_STATS, DEBUG, "=1: driver statistics of every FSR 4 pass (fsr4-bench --stats)")
 BB_ENV(BB_GAME_ASSERT_STOP, DEBUG, "=1: the game's known harmless asserts stop it, as before")
-BB_ENV(BB_GAME_ASYNC, TUNING, "=1: the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) for stage A, and the draw preparation workers are not started unless BB_PREP_WORKERS asks for them; =verify: also walk the tables live on stage A and compare; =0 (default): off")
+BB_ENV(BB_GAME_ASYNC, TUNING, "=1 (default): the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) for stage A, and the draw preparation workers are not started unless BB_PREP_WORKERS asks for them; =verify: also walk the tables live on stage A and compare; =0/off: the draw preparation workers prepare the draws as before")
 BB_ENV(BB_GAME_ASYNC_REPORT, DEBUG, "=seconds: BB_GAME_ASYNC prepared/hit/mismatch statistics every N seconds (default 0: off)")
 BB_ENV(BB_GAME_HUGE, DEBUG, "=0 (tests): no huge pages for the game's image")
 BB_ENV(BB_GAME_MENU_TRACE, DEBUG, "=1: how often the game asks for the port's menu texts")

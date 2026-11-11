@@ -162,7 +162,7 @@ bool Rasterizer::InfDisplayOverride(VAddr address, TemporalUpscaler::Display& di
 
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared,
-                      u64 guest_draw_addr) {
+                      u64 guest_draw_addr, u64 submit_stamp) {
     BB_SECTION(ADraw);
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
 
@@ -183,7 +183,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         }
     }
     const GraphicsPipeline* pipeline =
-        pipeline_cache.GetGraphicsPipeline({}, prepared, false, guest_draw_addr);
+        pipeline_cache.GetGraphicsPipeline({}, prepared, false, guest_draw_addr, submit_stamp);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);
@@ -199,7 +199,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     // BB_GAME_ASYNC: PostDraw reads the vertex streams' V#s below. Hold the slot the game thread
     // published for this packet; the pipeline selection above has already used its flat tables.
-    BbGameAsync::ScopedDrawSlot game_async_slot{guest_draw_addr};
+    BbGameAsync::ScopedDrawSlot game_async_slot{guest_draw_addr, submit_stamp};
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }

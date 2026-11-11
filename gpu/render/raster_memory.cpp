@@ -10,7 +10,9 @@
 
 #include "render/raster_internal.h"
 #include "bbgpu.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_census.h"
+#include "memory/chunk_epoch.h"
 #include "memory/writer_census.h"
 
 namespace Vulkan {
@@ -40,8 +42,15 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         }
         if (!GpuHolds(buffer_cache, address, num_bytes)) {
             BbFreeCheck::Check(address, num_bytes, &value, BbFreeCheck::DmaFill);
+            // BB_GAME_ASYNC publishers read these tables from the game's threads: the fill and
+            // its chunk counters become visible as one write they can check against.
+            BbGameAsync::BeginGpuMemWrite();
             u32* words = std::bit_cast<u32*>(address);
             std::fill(words, words + num_bytes / sizeof(u32), value);
+            // The GPU thread wrote guest memory that may hold a draw's tables: any snapshot the
+            // game's threads published before this is stale (BB_GAME_ASYNC).
+            BbMem::ChunkEpoch::Bump(address, num_bytes);
+            BbGameAsync::EndGpuMemWrite();
             BbWriteLog::Note(address, words, num_bytes, BbWriteLog::Dma);
             BbGnmCensus::NoteWrite(address, num_bytes, BbGnmCensus::Dma);
             if (BbMem::WriterCensus::Enabled()) {
@@ -72,7 +81,12 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         !VideoCore::BufferCache::LayerMirrored(src, num_bytes) &&
         !texture_cache.FindImageFromRange(src, num_bytes)) {
         BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
+        // Same as FillBuffer: the copy and the counters of the chunks it covers are published
+        // to BB_GAME_ASYNC readers as one in-flight GPU-side write.
+        BbGameAsync::BeginGpuMemWrite();
         std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
+        BbMem::ChunkEpoch::Bump(dst, num_bytes);
+        BbGameAsync::EndGpuMemWrite();
         BbWriteLog::Note(dst, std::bit_cast<const void*>(dst), num_bytes, BbWriteLog::Dma);
         BbGnmCensus::NoteWrite(dst, num_bytes, BbGnmCensus::Dma);
         if (BbMem::WriterCensus::Enabled()) {
