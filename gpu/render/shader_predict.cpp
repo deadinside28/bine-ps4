@@ -51,6 +51,7 @@
 #include "shader/profile.h"
 #include "shader/recompiler.h"
 #include "shader/specialization.h"
+#include "render/v2_stage_info.h"
 #include "render/shader_rebuild_internal.h"
 
 namespace BbShaderRebuild {
@@ -160,8 +161,14 @@ std::optional<PredictedSpec> SpecWith(const BbShaderCapture::Input& donor, u64 h
     try {
         Shader::Pools pools;
         auto info_runtime = runtime_info;
-        (void)Shader::TranslateProgram(guest_code, pools, *out.info, info_runtime, profile);
-        ok = !out.info->fetch_shader_invalid &&
+        // BB_V2_STAGE_INFO: the v2 front end names the stage; the prediction follows the run's
+        // path, so a cache built by one is not compared against a specialization of the other.
+        if (bb_env_off("BB_V2_STAGE_INFO")) {
+            (void)Shader::TranslateProgram(guest_code, pools, *out.info, info_runtime, profile);
+        } else {
+            ok = Vulkan::PopulateInfoFromV2(*out.info, guest_code, info_runtime, profile);
+        }
+        ok = ok && !out.info->fetch_shader_invalid &&
              (out.info->srt_info.flattened_bufsize_dw == in.flat.size() || in.flat.empty());
         predict_fail = ok ? 0 : 4;
         if (ok) {
