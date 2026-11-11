@@ -21,6 +21,22 @@
 
 namespace Vulkan {
 
+/// One contiguous run of user-data table words that the stage's sampled-image and sampler
+/// descriptors read. Bloodborne's SRT tables hold S# at the start, per-draw V# pointer tables in
+/// the middle (rewritten every object and every frame) and T# at the end. Hashing one interval
+/// from the first word to the last would therefore hash the dynamic V#s and produce a new
+/// material key on almost every draw; this list keeps only the ranges the bind actually reads.
+struct MaterialTableSpan {
+    u8 root;   ///< user-data register pair that points at the table
+    u8 pad;
+    u16 size;  ///< bytes, never more than 0xFFFF (a longer merge is left split)
+    u32 offset; ///< bytes from the table's start
+
+    [[nodiscard]] constexpr u32 End() const noexcept {
+        return offset + u32(size);
+    }
+};
+
 /// One sampled image of a cached bundle: the raw image the T# resolved to and the image bound
 /// after the depth association of a stencil view (both ids as the binder uses them). The guest
 /// range and its RangeGeneration let a hit revalidate the image after a wide-range invalidation
@@ -54,12 +70,12 @@ struct V2MaterialBundleEntry {
     std::array<V2MaterialImage, Shader::AbiV2::BindlessMaxStageImages> images{};
 };
 
-/// Fixed-size, 4-way set-associative per-stage cache (512 sets, 2048 entries: a scene's material
+/// Fixed-size, 4-way set-associative per-stage cache (1024 sets, 4096 entries: a scene's material
 /// tables, not only the previous frame's). It belongs to one DrawBindingContext (heap-allocated
 /// there), never to a thread: two preparation workers must not share entries without a lock.
 class V2MaterialBundleCache {
 public:
-    static constexpr u32 Sets = 512;
+    static constexpr u32 Sets = 1024;
     static constexpr u32 Ways = 4;
 
     /// The entry matching the key exactly, or null. A hit takes a new use serial. The wide target
@@ -90,18 +106,19 @@ private:
 /// descriptor would not be readable, so the bundle must not be cached).
 [[nodiscard]] bool MaterialFlatHash(u64 pgm_hash, u16 mask, std::span<const u32> flat, u64& out);
 
-/// The guest-table half: one ChunkEpoch digest per table-pointer root. False when chunk tracking
+/// The guest-table half: one ChunkEpoch digest per MaterialTableSpan. False when chunk tracking
 /// is off, the range is not covered or trapped (a CPU store there would be invisible), or a
 /// pointer/offset is unusable; the caller then leaves the draw to the normal resolver.
-[[nodiscard]] bool MaterialChunkHash(u16 table_mask, const u32* table_min, const u32* table_max,
+[[nodiscard]] bool MaterialChunkHash(u16 table_mask, std::span<const MaterialTableSpan> spans,
                                      std::span<const u32> flat, u64& out);
 
-/// The staged-table half: the bytes stage A captured for every root of `table_mask`
+/// The staged-table half: the bytes stage A captured for every MaterialTableSpan
 /// (BB_V2_STAGEA_TABLES). The ring address is not part of the hash: the constant engine moves a
 /// table to a new ring page every frame, and two draws that read the same descriptor bytes name
-/// the same material wherever those bytes live. False when a root has no snapshot covering the
-/// range the descriptors read; the caller then uses MaterialChunkHash and the full flat mask.
-[[nodiscard]] bool MaterialStagedHash(u16 table_mask, const u32* table_min, const u32* table_max,
+/// the same material wherever those bytes live. False when a span's root has no snapshot
+/// covering it or a root of `table_mask` has no span; the caller then uses MaterialChunkHash and
+/// the full flat mask.
+[[nodiscard]] bool MaterialStagedHash(u16 table_mask, std::span<const MaterialTableSpan> spans,
                                       std::span<const V2BindTables::StagedTable> staged, u64& out);
 
 /// The whole material identity of one stage: `flat_hash` over the user-data words and
@@ -110,7 +127,7 @@ private:
 /// and the table half hashes the snapshot bytes; otherwise the old key is used (pointer pair in
 /// the flat half, ChunkEpoch digest in the table half). False: do not cache this draw.
 [[nodiscard]] bool MaterialMemoKey(u64 pgm_hash, u16 inline_flat_mask, u16 full_flat_mask,
-                                   u16 table_mask, const u32* table_min, const u32* table_max,
+                                   u16 table_mask, std::span<const MaterialTableSpan> spans,
                                    std::span<const u32> flat,
                                    std::span<const V2BindTables::StagedTable> staged,
                                    u64& flat_hash, u64& chunk_hash);

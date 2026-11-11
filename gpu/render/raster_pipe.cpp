@@ -30,6 +30,12 @@ static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSe
                   BbContributors::kExpectedDigestD,
               "contributor table digest D changed: recompute all four digests");
 
+// The guest mapping table (runtime_memory/gpu_traps.c): stage A's v2 buffer fast path caches
+// fully mapped pages against the table generation.
+extern "C" int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end,
+                                     int* mapped);
+extern "C" const uint64_t* runtime_memory_generation(void);
+
 namespace Vulkan {
 
 // bbport: two-stage draw pipeline (vk_draw_pipe.h). Packet layout, 8-byte aligned parts:
@@ -74,6 +80,53 @@ struct PacketStage {
 };
 constexpr u32 AlignPacket(u32 size) {
     return (size + 7) & ~7u;
+}
+/// Stage A's v2 plan V#s (~2800 a frame) mostly read a handful of guest pages, and
+/// MemoryManager::ClampRangeSize's own region cache is 16 entries shared with every other
+/// query. A whole page the runtime reports as one mapped region is remembered in four
+/// thread-local slots; the next range on it is answered without the mapping-table walk. Every
+/// page a range touches is checked, so a V# crossing a mapping's end still clamps.
+bool V2MappedPages(VAddr address, u64 size) {
+    constexpr u64 PageSize = 4096;
+    if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD) {
+        return false;
+    }
+    struct Page {
+        VAddr begin = 0;
+        u64 generation = 0;
+    };
+    static thread_local std::array<Page, 4> pages{};
+    static thread_local u32 next = 0;
+    static const u64* const generation = runtime_memory_generation();
+    const u64 now = __atomic_load_n(generation, __ATOMIC_ACQUIRE);
+    if ((now & 1) != 0) {
+        return false; // the table is being changed
+    }
+    const VAddr first = address & ~(PageSize - 1);
+    const VAddr last = (address + size - 1) & ~(PageSize - 1);
+    for (VAddr page = first;; page += PageSize) {
+        bool known = false;
+        for (const Page& entry : pages) {
+            if (entry.generation == now && entry.begin == page) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            uintptr_t start = 0;
+            uintptr_t end = 0;
+            int mapped = 0;
+            if (runtime_memory_region(page, &start, &end, &mapped) == 0 || mapped == 0 ||
+                start > page || end < page + PageSize) {
+                return false;
+            }
+            pages[next++ & 3u] = Page{page, now};
+        }
+        if (page == last) {
+            break;
+        }
+    }
+    return true;
 }
 u32 VerifyInterval() {
     static const u32 interval = [] {
@@ -1339,7 +1392,9 @@ void Rasterizer::CollectRingBindings(
             if (address == 0 || sharp_size == 0) {
                 continue;
             }
-            const u64 size = memory->ClampRangeSize(address, sharp_size);
+            const u64 size = V2MappedPages(address, sharp_size)
+                                 ? sharp_size
+                                 : memory->ClampRangeSize(address, sharp_size);
             // The V# counts as written when the plan writes, stores or atomically updates it.
             // Its bytes are the next work's: note the range instead of copying stale words.
             if ((resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
