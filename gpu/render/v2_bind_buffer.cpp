@@ -117,7 +117,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr;
     const RingBinding* fast_ring = nullptr;
     if (ring_by_desc != nullptr && !log_stage && !motion_stage &&
-        !V2SetSkip::CensusEnabled() && !V2SetSkip::SkipEnabled()) {
+        !V2SetSkip::CensusEnabled()) {
         fast_ring = ring_by_desc[desc_index];
     }
 

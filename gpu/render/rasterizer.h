@@ -156,6 +156,14 @@ public:
     /// memory with the CPU (a constant RAM dump), waits until the recording thread has run the
     /// queued packets that read those bytes (their buffer bindings, DMA), not all of them.
     void WaitForPendingReads(VAddr bine_address, u64 bine_size);
+    /// The constant engine is about to dump constant RAM (BB_CE_LAZY_ROOTS): from now on stage A
+    /// snapshots every v2 SRT root into the heap/ring copy again, because a dump may replace the
+    /// live table between a draw's recording and stage B's CPU-side resolution. Called before
+    /// WaitForPendingReads, so the packets recorded lazily (which noted their reads) are consumed
+    /// before the dump writes.
+    void NoteConstRamDump() noexcept {
+        const_ram_used_.store(true, std::memory_order_relaxed);
+    }
     /// Stage A, the game's memory in place: waits until the GPU has run `packet` (drawn reading in
     /// place what a CPU write is about to replace), when it has not yet.
     void WaitForInPlaceReads(u64 bine_packet);
@@ -597,7 +605,8 @@ private:
                              const Gcn::ComputeProgram* bine_cs = nullptr,
                              bool bine_v2Stage = false, bool bine_v2Flat = false,
                              bool bine_v2NeedsBuffers = true,
-                             const Pipeline::V2StageSummary* bine_v2Summary = nullptr);
+                             const Pipeline::V2StageSummary* bine_v2Summary = nullptr,
+                             bool* bine_v2DescIndexed = nullptr);
     /// Stage A: the flat user-data record of a v2 stage whose module reads it, into the ring (an
     /// earlier packet's copy when the words are unchanged). render/v2_flat_ring.cpp.
     void CollectV2FlatRecord(const Shader::Info& bine_stage, u64 bine_alignment,
@@ -1272,6 +1281,12 @@ private:
     /// from the blob. Distinct from RingDirect (a buffer bound where it is); any value at or
     /// above RingInPlaceDirect keeps the GPU-side ring decoders from using it as an offset.
     static constexpr u64 RingCpuOnlyRoot = ~4ull;
+    /// BB_CE_LAZY_ROOTS: a v2 SRT root table that only reads through the constant ring on the GPU
+    /// while no constant-engine dump has been seen. A RingBinding in the root range with this
+    /// address holds the ring copy (the GPU-side table descriptor binds it) but no bytes in the
+    /// packet's ordinary-memory blob: the CPU-side descriptor resolution reads the live guest
+    /// table instead (a dump over it waits for this packet, WaitForPendingReads).
+    static constexpr VAddr RingRootRingOnly = ~VAddr{0};
     /// The flat user-data record of a v2 stage: stage A copies it into the ring, stage B binds
     /// it without a stream copy. Not a buffer resource of the stage.
     static constexpr u32 FlatRingIndex = ~0u;
@@ -1452,6 +1467,9 @@ private:
         }
     };
     PendingReads pending_reads;
+    /// BB_CE_LAZY_ROOTS: a constant-engine DumpConstRam has run (cp_graphics.cpp); from then on
+    /// stage A keeps the v2 SRT root snapshot instead of resolving them from live memory.
+    std::atomic<bool> const_ram_used_{false};
     /// Stage B: the bindings it gave the GPU where they are (not stream copies), by the packet
     /// that bound them (BufferCache::in_place_read_hook). A dump over memory only stage B read
     /// (copied) waits for stage B, not for the GPU (the laptop: ~30 GPU waits a second, 35 % of
@@ -1549,6 +1567,9 @@ private:
         u32 count;
         const u8* roots;
         u32 root_size;
+        /// BB_V2_PLAN_RING: the entries' `index` are v2 plan descriptor indices (desc_index),
+        /// not the stage's legacy buffer indices, even on a stage that still has a buffer list.
+        bool indexed_by_v2_desc = false;
     };
     std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
     u32 num_ring_stages = 0;
@@ -1647,7 +1668,8 @@ private:
                     continue;
                 }
                 V2RootView view{&binding, nullptr, binding.size};
-                if (ring_stage.roots != nullptr && binding.address + binding.size <= ring_stage.root_size) {
+                if (binding.address != RingRootRingOnly && ring_stage.roots != nullptr &&
+                    binding.address + binding.size <= ring_stage.root_size) {
                     view.data = ring_stage.roots + binding.address;
                 }
                 return view;
@@ -1671,7 +1693,7 @@ private:
             const RingBinding& binding = bine_ringStage->bindings[bine_j];
             if (binding.index < V2RootRingBase ||
                 binding.index >= V2RootRingBase + Shader::NUM_USER_DATA_REGS ||
-                bine_ringStage->roots == nullptr ||
+                binding.address == RingRootRingOnly || bine_ringStage->roots == nullptr ||
                 binding.address + binding.size > bine_ringStage->root_size ||
                 binding.size == 0) {
                 continue;
