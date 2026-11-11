@@ -582,6 +582,7 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
         tracked.insert(dst.image_uid);
     }
     dst.scene_proxy = true;
+    VideoCore::BumpImageStateEpoch();
     Entry& to = *slot;
     if (from.image.image_ci.extent != to.image.image_ci.extent) {
         return false;
@@ -692,6 +693,7 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
     }
     auto& entry = entries[key];
     original.scene_proxy = true;
+    VideoCore::BumpImageStateEpoch();
     if (!entry) {
         entry = std::make_unique<Entry>();
         entry->source = id;

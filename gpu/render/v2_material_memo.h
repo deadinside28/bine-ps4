@@ -63,6 +63,12 @@ struct V2MaterialBundleEntry {
     u64 release_epoch = 0;
     u64 border_base = 0; ///< Regs().ta_bc_base: the cached samplers' border-colour table
     u64 last_use = 0;
+    /// BB_V2_PASS_IMAGE_FAST: the render pass serial and the image-state epoch under which every
+    /// image below was validated above (its layout checked, marked found, its guest range
+    /// checked). The wide generation at the same moment is `wide_generation`; a hit needs all
+    /// three unchanged since that validation.
+    u64 validated_pass = 0;
+    u64 validated_img_epoch = 0;
     u16 num_images = 0;
     u16 num_samplers = 0;
     bool valid = false;

@@ -347,6 +347,10 @@ struct V2TexSetMemo {
     u64 readable_mask = 0;
     u64 wide_gen = 0;
     u64 release_epoch = 0;
+    /// BB_V2_PASS_IMAGE_FAST: the pass serial and image-state epoch of the last full validation
+    /// (all layouts checked, all images marked found in that pass).
+    u64 validated_pass = 0;
+    u64 validated_img_epoch = 0;
     u32 word_count = 0;
     u16 num_valid_images = 0;
     u16 non_bindless_count = 0;
@@ -846,6 +850,23 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                                           << 39) |
         (u64(stage_index & 7u) << 41);
 
+    // BB_V2_PASS_IMAGE_FAST: a bundle (or a whole tex set) validated once in this exact render
+    // pass needs no per-image re-validation on its later hits. RenderPassSerial changes when the
+    // pass opens or closes (attachments and targets are then fixed), and every change that could
+    // alter one of the validated images — a layout transition, upload progress, the target or
+    // redirect flags, a CPU write into its guest memory — bumps ImageStateEpoch. The image
+    // ranges' wide generation is part of the hit key below. The diagnostics that record the
+    // per-image decisions (verify2, the GNM census, set census, the TAA resolve's image list)
+    // stay on the full path.
+    static const bool pass_image_fast_env = !bb_env_off("BB_V2_PASS_IMAGE_FAST");
+    const bool pass_image_fast =
+        pass_image_fast_env && !ShaderV2::Verify2() && !Verify2RecordViews() &&
+        !BbGnmObjects::Enabled() && !V2SetSkip::CensusEnabled() && !FrameCapture::WantsDraws() &&
+        !(inf_taa_fsr->Enabled() && stage.hw_stage == Shader::HwStage::Fragment &&
+          inf_taa_fsr->IsTaaResolve(stage.pgm_hash));
+    const u64 pass_serial = pass_image_fast ? scheduler.RenderPassSerial() : 0;
+    const u64 image_epoch = pass_image_fast ? VideoCore::ImageStateEpoch() : 0;
+
     // BB_V2_MATERIAL_MEMO: a fragment stage whose images and samplers are all set-1 indices binds
     // as one bundle while its material table is unchanged. The key is the user-data words the
     // descriptors read and the ChunkEpoch of the guest tables they name, not the resolved T#/S#
@@ -884,6 +905,19 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     material_bucket, stage.pgm_hash, material_flat_hash, material_chunk_hash,
                     bind_state_sig, cur_release_epoch, bind_border_base)) {
                 const bool wide_ok = entry->wide_generation == cur_wide;
+                if (pass_image_fast && wide_ok && entry->validated_pass == pass_serial &&
+                    entry->validated_img_epoch == image_epoch) {
+                    // O(1) hit: this bundle's images were validated and marked found earlier in
+                    // this very pass, and nothing that could change them has happened since.
+                    BB_SECTION(V2Material);
+                    V2Cost::MaterialHit();
+                    for (const u16 index : stage_summary.non_image_descriptors) {
+                        bind_non_image_resource(descriptors[index], index);
+                    }
+                    ctx.bindless_push = entry->push;
+                    set_writes.resize(write_index);
+                    return;
+                }
                 bool holds = true;
                 for (u32 k = 0; k < entry->num_images && holds; ++k) {
                     const V2MaterialImage& cached = entry->images[k];
@@ -939,6 +973,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         image.binding.is_bound = 1u;
                         image.usage.texture = 1u;
                         ctx.bound_images.emplace_back(entry->images[k].image_id);
+                    }
+                    if (pass_image_fast && VideoCore::ImageStateEpoch() == image_epoch &&
+                        scheduler.RenderPassSerial() == pass_serial) {
+                        entry->validated_pass = pass_serial;
+                        entry->validated_img_epoch = image_epoch;
                     }
                     set_writes.resize(write_index);
                     return;
@@ -1012,6 +1051,29 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                             pre_word_count * sizeof(u32)) == 0) {
                 const u64 cur_wide = texture_cache.WideRangeGeneration();
                 const bool wide_ok = (sm.wide_gen == cur_wide);
+                if (pass_image_fast && wide_ok && pass_serial != 0 &&
+                    sm.validated_pass == pass_serial &&
+                    sm.validated_img_epoch == image_epoch) {
+                    // O(1) hit: every image below was validated (its layout checked, marked
+                    // found) earlier in this very pass, and no image state changed since. The
+                    // zero serial is no pass (the sentinel a fresh population stores) and never
+                    // takes this path.
+                    if (sm.bindless) {
+                        ctx.bindless_push = sm.bindless_push;
+                    }
+                    for (u32 k = 0; k < sm.non_bindless_count; ++k) {
+                        image_infos.push_back(sm.infos[k]);
+                        set_writes[write_index++] = vk::WriteDescriptorSet{
+                            .dstBinding = sm.bindings[k],
+                            .dstArrayElement = 0,
+                            .descriptorCount = 1,
+                            .descriptorType = sm.types[k],
+                            .pImageInfo = &image_infos.back(),
+                        };
+                    }
+                    set_writes.resize(write_index);
+                    return;
+                }
                 bool all_ok = true;
                 for (u32 k = 0; k < sm.num_valid_images; ++k) {
                     const auto& e = sm.valid_images[k];
@@ -1052,6 +1114,12 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         img.binding.is_bound = 1u;
                         img.usage.texture = 1u;
                         ctx.bound_images.emplace_back(e.image_id);
+                    }
+                    // A later hit in this same pass and image-state epoch can replay the set.
+                    if (pass_image_fast && VideoCore::ImageStateEpoch() == image_epoch &&
+                        scheduler.RenderPassSerial() == pass_serial) {
+                        sm.validated_pass = pass_serial;
+                        sm.validated_img_epoch = image_epoch;
                     }
                     if (sm.bindless) {
                         ctx.bindless_push = sm.bindless_push;
@@ -1416,7 +1484,13 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         }
         auto& image = texture_cache.GetImage(image_id);
         if (image.binding.is_bound) {
+            const bool was_general = image.binding.force_general != 0;
             image.binding.force_general |= descriptor.is_written;
+            if (!was_general && image.binding.force_general) {
+                // BB_V2_PASS_IMAGE_FAST: a bundle validated while the image was a plain sample
+                // must not be reused now that it is bound in the general layout.
+                VideoCore::BumpImageStateEpoch();
+            }
         }
         image.binding.is_bound = 1u;
         ctx.bound_images.emplace_back(image_id);
@@ -1683,6 +1757,10 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         sm.readable_mask = pre_readable_mask;
         sm.wide_gen = texture_cache.WideRangeGeneration();
         sm.release_epoch = Bindless::ReleaseEpoch();
+        // This population's images were bound by the full path, but not all were checked and
+        // marked found as a set in this pass: the next hit revalidates before it may stamp.
+        sm.validated_pass = 0;
+        sm.validated_img_epoch = 0;
         sm.word_count = pre_word_count;
         sm.num_valid_images = set_valid_images;
         sm.non_bindless_count = set_non_bindless;
