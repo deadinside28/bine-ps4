@@ -387,15 +387,16 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     };
 
     vk::ShaderModule module{};
-    auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
-    if (new_program) {
+    auto it_pgm = program_cache.find(program->info.pgm_hash);
+    if (it_pgm == program_cache.end()) {
         if (binary) {
             module = compile();
             if (!module) {
                 return false;
             }
         }
-        it_pgm.value() = std::move(program);
+        const u64 pgm_hash = program->info.pgm_hash;
+        it_pgm = program_cache.emplace(pgm_hash, std::move(program)).first;
     } else {
         auto& modules = it_pgm.value()->modules;
         const auto it = std::ranges::find_if(
