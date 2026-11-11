@@ -22,6 +22,7 @@
 
 #include "gcn/regs_raster.h"
 #include "gcn/sharps.h"
+#include "render/shader_v2.h"
 #include "render/shader_v2_shadow.h"
 // RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
 // the project's own TUs do not use -Wclass-memaccess, only this -Werror test does.
@@ -3906,6 +3907,116 @@ void TestGrassTrampleAsset() {
            "grass-trample: the four mod_params vectors are read");
 }
 
+// A minimal hull program: the module is a TessellationControl stage whose patch size comes from
+// the draw's tessellation constants, so it must declare them and refuse to guess without them.
+void TestHullStage() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{end};
+
+    Spirv::TessellationInfo tess;
+    tess.constants.ls_stride = 128;
+    tess.constants.hs_cp_stride = 128;
+    tess.constants.num_patches = 1;
+    tess.constants.patch_const_size = 32;
+    tess.constants.patch_const_base = 512;
+    tess.constants.patch_output_size = 512;
+    tess.input_control_points = 3;
+    tess.output_control_points = 4;
+
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Hull, words, error, nullptr, nullptr, 64, nullptr, nullptr,
+                  false, &tess)) {
+        return;
+    }
+    Expect(Validate(words), "hull: module validates");
+    u32 model = 0xFFFFFFFFu;
+    for (const SpvOp& op : FindOps(words, spv::Op::OpEntryPoint)) {
+        model = op.operands[0];
+    }
+    ExpectEq(model, u32(spv::ExecutionModel::TessellationControl), "hull: execution model");
+    bool output_vertices = false;
+    for (const SpvOp& op : FindOps(words, spv::Op::OpExecutionMode)) {
+        if (op.operands[1] == u32(spv::ExecutionMode::OutputVertices)) {
+            output_vertices = true;
+            ExpectEq(op.operands[2], tess.output_control_points,
+                     "hull: OutputVertices is the draw's control-point count");
+        }
+    }
+    Expect(output_vertices, "hull: OutputVertices declared");
+
+    // The LDS strides decide which control point an address names; without the constants a
+    // module would read the wrong one, so the program is refused instead.
+    std::vector<u32> refused_words;
+    Spirv::Error refused_error;
+    const bool gave_module = Generate(insts, Spirv::Stage::Hull, refused_words, refused_error,
+                                      nullptr, nullptr, 64, nullptr, nullptr, true);
+    Expect(!gave_module, "hull: refused without TessellationInfo");
+    Expect(refused_error.reason == "tess_state", "hull: refusal reason tess_state");
+}
+
+// BB_V2_MULTISTAGE: up to four software stages share Set 0 and the push block's buffer-offset
+// bytes, so every per-stage number a module emits has to be disjoint. A colliding resource
+// binding reads another stage's descriptor, and a colliding buffer-offset index overwrites
+// another stage's sub-alignment bytes.
+void TestMultistageSet0Bindings() {
+    constexpr std::array<u32, 5> slots{Shader::AbiV2::StageSlotFragment,
+                                       Shader::AbiV2::StageSlotTessellationControl,
+                                       Shader::AbiV2::StageSlotTessellationEval,
+                                       Shader::AbiV2::StageSlotGeometry,
+                                       Shader::AbiV2::StageSlotVertex};
+    const auto disjoint = [](const auto& ranges, std::string_view what) {
+        for (size_t first = 0; first < ranges.size(); ++first) {
+            for (size_t second = first + 1; second < ranges.size(); ++second) {
+                const auto& [first_lo, first_hi] = ranges[first];
+                const auto& [second_lo, second_hi] = ranges[second];
+                Expect(first_hi < second_lo || second_hi < first_lo, what);
+            }
+        }
+    };
+    // One range per stage: every slot the old backend can use (buffers, images, samplers).
+    constexpr u32 slots_per_stage = Shader::NUM_BUFFERS + Shader::NUM_IMAGES +
+                                    Shader::NUM_SAMPLERS;
+    // The same stages as software stages: the module's user-data binding is keyed by SwStage.
+    constexpr std::array<Shader::SwStage, 5> sw_stages{
+        Shader::SwStage::Fragment, Shader::SwStage::TessellationControl,
+        Shader::SwStage::TessellationEval, Shader::SwStage::Geometry, Shader::SwStage::Vertex};
+    std::array<std::pair<u32, u32>, slots.size()> resources{};
+    std::array<std::pair<u32, u32>, slots.size()> tables{};
+    std::array<u32, slots.size()> user_data{};
+    for (size_t index = 0; index < slots.size(); ++index) {
+        const u32 base = Shader::AbiV2::ResourceBindingForSlot(slots[index], 0);
+        resources[index] = {base, base + slots_per_stage - 1};
+        const u32 table = Shader::AbiV2::ConstantTableBindingForSlot(slots[index], 0);
+        tables[index] = {table, table + Shader::AbiV2::ConstantTableBindingStride - 1};
+        user_data[index] = Vulkan::ShaderV2::UserDataBinding(u32(sw_stages[index]));
+    }
+    disjoint(resources, "multistage: resource bindings of the five stages do not overlap");
+    disjoint(tables, "multistage: constant-table bindings of the five stages do not overlap");
+    for (size_t first = 0; first < user_data.size(); ++first) {
+        for (size_t second = first + 1; second < user_data.size(); ++second) {
+            Expect(user_data[first] != user_data[second],
+                   "multistage: user-data bindings of the five stages differ");
+        }
+    }
+    // The push block's offset array: eight buffers of each stage must not share a byte.
+    std::array<bool, Shader::NUM_BUFFERS> taken{};
+    for (size_t stage = 0; stage < slots.size(); ++stage) {
+        for (u32 slot = 0; slot < Shader::AbiV2::MultistageBufferOffsetSlice; ++slot) {
+            const u32 index = Shader::AbiV2::BufferOffsetIndexForSlot(slots[stage], slot);
+            Expect(index < Shader::NUM_BUFFERS, "multistage: buffer-offset index in range");
+            Expect(!taken[index], "multistage: buffer-offset index used by one stage only");
+            taken[index] = true;
+        }
+    }
+    Expect(Shader::AbiV2::MultistageBufferOffsetsFit(Shader::AbiV2::StageSlotFragment,
+                                                     Shader::AbiV2::MultistageBufferOffsetSlice),
+           "multistage: a fragment stage of eight buffers fits its slice");
+    Expect(!Shader::AbiV2::MultistageBufferOffsetsFit(Shader::AbiV2::StageSlotTessellationEval,
+                                                      Shader::AbiV2::MultistageBufferOffsetSlice + 1),
+           "multistage: a ninth buffer of a tessellation stage is refused");
+}
+
 int main() {
     TestMultiWordScalarLoad();
     TestSelectionWithPhi();
@@ -3957,6 +4068,8 @@ int main() {
     TestFpClass();
     TestGeometryStage();
     TestDomainStage();
+    TestHullStage();
+    TestMultistageSet0Bindings();
     TestVertexStageInputs();
     TestStageInfoCompleteness();
     TestVertexMotion();
