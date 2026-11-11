@@ -11,10 +11,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -644,6 +647,20 @@ u64 BindlessStageState(const Shader::Info& info, u64 stage_state) {
     return BindlessWanted(info) ? HashCombine(stage_state, 0x424E444C45535331ull) : stage_state;
 }
 
+namespace {
+
+/// A buffer format as one key word: the module's unpack and conversion code depend on all of it.
+u64 FormatWords(const GcnV2::Plan::BufferFormat& format) {
+    u64 words = u64(u32(format.data_format)) | (u64(u32(format.num_format)) << 8) |
+                (u64(u32(format.num_conversion)) << 16);
+    for (u32 i = 0; i < 4; ++i) {
+        words |= u64(u32(format.swizzle.array[i])) << (24 + i * 8);
+    }
+    return words;
+}
+
+} // namespace
+
 u64 BufferFormatsState(const Shader::Info& info) {
     // A formatted buffer's module contains its unpack and conversion code, so the key must name
     // the draw's V# format. The old path's BufferSpecs do the same for the v1 permutation.
@@ -658,13 +675,87 @@ u64 BufferFormatsState(const Shader::Info& info) {
             hash = HashCombine(hash, 0x464F524D41544E41ull); // "FORMATNA": no readable V#
             continue;
         }
-        const GcnV2::Plan::BufferFormat format = GcnV2::Plan::FormatOfSharp(sharp);
-        u64 words = u64(u32(format.data_format)) | (u64(u32(format.num_format)) << 8) |
-                    (u64(u32(format.num_conversion)) << 16);
-        for (u32 i = 0; i < 4; ++i) {
-            words |= u64(u32(format.swizzle.array[i])) << (24 + i * 8);
+        hash = HashCombine(hash, FormatWords(GcnV2::Plan::FormatOfSharp(sharp)));
+    }
+    return hash;
+}
+
+namespace {
+
+/// The formatted buffers of one program whose V# words come from a constant table, as binder
+/// descriptors (only the word sources are used). Built once per program from its plan.
+struct TableFormatSources {
+    u64 pgm_hash = 0;
+    std::vector<DescriptorBinding> buffers;
+};
+
+const TableFormatSources& TableFormatSourcesOf(u64 pgm_hash, std::span<const u32> code) {
+    // A small per-thread direct-mapped front: the shared map's lock is off the per-draw path.
+    struct Front {
+        u64 pgm_hash = 0;
+        const TableFormatSources* sources = nullptr;
+    };
+    static thread_local std::array<Front, 64> front{};
+    Front& slot = front[(pgm_hash ^ (pgm_hash >> 17)) & 63u];
+    if (slot.sources != nullptr && slot.pgm_hash == pgm_hash) {
+        return *slot.sources;
+    }
+    static std::shared_mutex mutex;
+    static std::unordered_map<u64, std::unique_ptr<TableFormatSources>> programs;
+    const TableFormatSources* found = nullptr;
+    {
+        std::shared_lock lock{mutex};
+        if (const auto it = programs.find(pgm_hash); it != programs.end()) {
+            found = it->second.get();
         }
-        hash = HashCombine(hash, words);
+    }
+    if (found == nullptr) {
+        auto sources = std::make_unique<TableFormatSources>();
+        sources->pgm_hash = pgm_hash;
+        GcnV2::Plan::Plan plan;
+        std::string reason;
+        std::string detail;
+        // A program the plan refuses never gets a module, so it has no format to key.
+        if (!code.empty() && GcnV2::BuildProgramPlan(code, plan, reason, detail)) {
+            for (const auto& resource : plan.resources) {
+                if (resource.kind != GcnV2::Plan::ResourceKind::Buffer ||
+                    (resource.usage & GcnV2::Plan::UsageFormatted) == 0) {
+                    continue;
+                }
+                bool table = false;
+                for (u32 i = 0; i < resource.source_count && i < resource.dwords; ++i) {
+                    table |= resource.sources[i].table;
+                }
+                if (table) {
+                    sources->buffers.push_back(MakeDescriptor(resource, 0));
+                }
+            }
+        }
+        std::unique_lock lock{mutex};
+        found = programs.try_emplace(pgm_hash, std::move(sources)).first->second.get();
+    }
+    slot = {pgm_hash, found};
+    return *found;
+}
+
+} // namespace
+
+u64 TableFormatsState(const Shader::Info& info, std::span<const u32> code) {
+    const TableFormatSources& sources = TableFormatSourcesOf(info.pgm_hash, code);
+    if (sources.buffers.empty()) {
+        return 0;
+    }
+    const std::span<const u32> flat = info.FlatUserData();
+    u64 hash = 0x5442464D54535431ull; // "TBFMTST1"
+    for (const DescriptorBinding& descriptor : sources.buffers) {
+        std::array<u32, 8> dwords{};
+        if (flat.empty() || !V2BindTables::Resolve(descriptor, flat, dwords)) {
+            hash = HashCombine(hash, 0x464F524D41544E41ull); // "FORMATNA": no readable V#
+            continue;
+        }
+        Gcn::Buffer sharp;
+        std::memcpy(&sharp, dwords.data(), sizeof(sharp));
+        hash = HashCombine(hash, FormatWords(GcnV2::Plan::FormatOfSharp(sharp)));
     }
     return hash;
 }

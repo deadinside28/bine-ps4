@@ -286,6 +286,9 @@ private:
         u32 vs_perm = ~0u;
         u32 ps_perm = ~0u;
         u8 motion = 0;
+        /// ShaderV2::TableFormatsState of both stages when the pipeline was selected: a v2
+        /// module lowers those formats, so another format is another pipeline.
+        u64 table_formats = 0;
         const GraphicsPipeline* pipeline = nullptr; ///< null: an empty slot
     };
     static constexpr size_t RememberedHeaderWays = 2;

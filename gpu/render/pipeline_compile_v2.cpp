@@ -237,6 +237,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     vs_state_hash = HashCombine(vs_state_hash, ShaderV2::FloatModesHash(vs_float_modes));
     // The formatted V# formats the module lowers (see the fragment half below).
     vs_state_hash = HashCombine(vs_state_hash, ShaderV2::BufferFormatsState(*vs));
+    // The same for the formatted V#s the program reads from a constant table.
+    vs_state_hash = HashCombine(vs_state_hash, ShaderV2::TableFormatsState(*vs, vs_code));
     // The mod's injection of this vertex program (BB_SHADER_V2=on only). Its content hash is
     // part of the module key, so an edited file is a new module and pipeline next frame; a
     // program with no injection never reaches Find (Empty is the scanned state).
@@ -379,6 +381,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     // module content (the old path's BufferSpecs are part of its permutation for the same
     // reason). Both the GPU thread and a draw-prep worker hash the same info.
     fs_state_hash = HashCombine(fs_state_hash, ShaderV2::BufferFormatsState(*fs));
+    fs_state_hash = HashCombine(fs_state_hash, ShaderV2::TableFormatsState(
+                                                   *fs, Gcn::GetParams(regs.ps_program).code));
     // BB_V2_BINDLESS is module content: the set-1 arrays redraw the descriptor interface, so a
     // module built with them and one without must not share a cache entry on disk or in memory.
     fs_state_hash = ShaderV2::BindlessStageState(*fs, fs_state_hash);
