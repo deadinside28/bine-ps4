@@ -4,7 +4,7 @@
 
 #include "shader/info.h"
 #include "shader/frontend/fetch_shader.h"
-#include "shader/ir/passes/srt.h"
+#include "shader/srt_walker.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
 #include "cp/cp_packets.h"

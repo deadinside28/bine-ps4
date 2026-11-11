@@ -485,18 +485,15 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         vs_key = vs_table_key;
         fs_key = fs_table_key;
     }
-    // Mixed pairs: the stage the translator refuses keeps the old module (its vertex fetch,
-    // interpolation state and epilogues are exactly what v2 does not emit yet). The other
-    // stage's v2 module is bound alone; the interfaces must still agree (PairCompatible).
-    // Under BB_V2_STAGE_INFO=1 a deferred stage has no module yet (CompileDeferredStages runs
-    // after TryV2Stages) but its stage program is present: that is not a mixed pair.
-    if (vs_module == nullptr && selection.modules[u32(Shader::SwStage::Vertex)] == nullptr &&
-        selection.stage_programs[u32(Shader::SwStage::Vertex)] == nullptr) {
+    // Under pure v2 there is no old module to fall back to: a stage the front end filled
+    // (selection.infos, not selection.modules, which TryV2Stages has not filled yet) needs its v2
+    // module, or the whole draw is left to FillGraphicsPipelineKey, which skips it with a warning.
+    // The interfaces must still agree (PairCompatible) when only some stages are replaced.
+    if (vs_module == nullptr && selection.infos[u32(Shader::SwStage::Vertex)] != nullptr) {
         refuse("missing_vertex_module");
         return;
     }
-    if (fs_module == nullptr && selection.modules[u32(Shader::SwStage::Fragment)] == nullptr &&
-        selection.stage_programs[u32(Shader::SwStage::Fragment)] == nullptr) {
+    if (fs_module == nullptr && selection.infos[u32(Shader::SwStage::Fragment)] != nullptr) {
         refuse("missing_fragment_module");
         return;
     }
