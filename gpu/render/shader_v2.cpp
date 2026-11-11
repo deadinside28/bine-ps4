@@ -454,6 +454,45 @@ u32 FlatIndex(const GcnV2::Plan::DwordSource& source) {
 
 } // namespace
 
+DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, bool vertex) {
+    using ResourceKind = GcnV2::Plan::ResourceKind;
+    DescriptorBinding descriptor{};
+    descriptor.binding = Shader::AbiV2::ResourceBinding(vertex, resource.slot);
+    descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(vertex, resource.slot);
+    descriptor.dwords = u8(resource.dwords);
+    descriptor.usage = u16(resource.usage);
+    descriptor.sampler_edits = resource.sampler_edits;
+    if (resource.kind == ResourceKind::Constant) {
+        // S_LOAD through a table pointer in the user data: the module reads the guest range at
+        // the SMRD offsets, so the binder needs the pointer's flat index and the extent the
+        // traced accesses cover (offset of the first dword, then the loaded words).
+        descriptor.kind = DescriptorKind::Constants;
+        descriptor.source[0] = resource.root;
+        descriptor.immediate[0] = resource.offset;
+        return descriptor;
+    }
+    descriptor.kind = resource.kind == ResourceKind::Buffer ? DescriptorKind::StorageBuffer
+                      : resource.kind == ResourceKind::Image ? DescriptorKind::SampledImage
+                                                             : DescriptorKind::Sampler;
+    for (u32 i = 0; i < resource.dwords && i < 8; ++i) {
+        const auto& source = resource.sources[i];
+        if (source.table) {
+            // A V#/T#/S# in a constant table: source.root is the user-data SGPR holding the
+            // 64-bit table pointer, source.offset the byte offset of this dword in it. The
+            // binder reads the word from guest memory (the old SRT walker's read).
+            descriptor.source[i] = source.root;
+            descriptor.table_offset[i] = source.offset;
+            descriptor.table_mask |= u8(1u << i);
+        } else if (source.kind == GcnV2::Plan::RefKind::UserData) {
+            descriptor.source[i] = FlatIndex(source);
+        } else {
+            descriptor.source[i] = DescriptorBinding::FlatNone;
+            descriptor.immediate[i] = u32(source.value);
+        }
+    }
+    return descriptor;
+}
+
 u32 UserDataBinding(u32 sw_stage) {
     return sw_stage == u32(Shader::SwStage::Vertex) ? UserDataBindingVertex
                                                     : UserDataBindingFragment;
@@ -655,29 +694,14 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             // S_LOAD through a table pointer in the user data: the module reads the guest range
             // at the SMRD offsets, so the binder needs the pointer's flat index and the extent
             // the traced accesses cover (offset of the first dword, then the loaded words).
-            DescriptorBinding descriptor{};
-            descriptor.binding = Shader::AbiV2::ResourceBinding(vertex, resource.slot);
-            descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(vertex, resource.slot);
-            descriptor.kind = DescriptorKind::Constants;
-            descriptor.dwords = u8(resource.dwords);
-            descriptor.source[0] = resource.root;
-            descriptor.immediate[0] = resource.offset;
-            result.descriptors.push_back(descriptor);
+            result.descriptors.push_back(MakeDescriptor(resource, vertex));
             continue;
         }
         if (resource.kind != ResourceKind::Buffer && resource.kind != ResourceKind::Image &&
             resource.kind != ResourceKind::Sampler) {
             continue; // refused by BindablePlan
         }
-        DescriptorBinding descriptor{};
-        descriptor.binding = Shader::AbiV2::ResourceBinding(vertex, resource.slot);
-        descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(vertex, resource.slot);
-        descriptor.kind = resource.kind == ResourceKind::Buffer ? DescriptorKind::StorageBuffer
-                          : resource.kind == ResourceKind::Image ? DescriptorKind::SampledImage
-                                                                 : DescriptorKind::Sampler;
-        descriptor.dwords = u8(resource.dwords);
-        descriptor.usage = u16(resource.usage);
-        descriptor.sampler_edits = resource.sampler_edits;
+        DescriptorBinding descriptor = MakeDescriptor(resource, vertex);
         if (descriptor.kind == DescriptorKind::Sampler && !vertex) {
             descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
         }
@@ -687,25 +711,17 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         }
         // The translator's own bindless decision: the module of an image or sampler reads the
         // set-1 array, so the layout must not declare its slot and the binder pushes an index.
+        // A stage may keep a 1-D/3-D/cube/integer image on its set-0 descriptor while the rest
+        // of its images use the arrays (ImageBindlessEligible is the generator's same test).
+        const GcnV2::Spirv::ImageSpecialization* image_spec =
+            descriptor.kind == DescriptorKind::SampledImage && fragment_info != nullptr
+                ? GcnV2::Spirv::FindImageSpecialization(&fragment_info->images, resource.slot)
+                : nullptr;
         descriptor.bindless =
-            translation.bindless && (descriptor.kind == DescriptorKind::SampledImage ||
-                                     descriptor.kind == DescriptorKind::Sampler);
-        for (u32 i = 0; i < resource.dwords && i < 8; ++i) {
-            const auto& source = resource.sources[i];
-            if (source.table) {
-                // A V#/T#/S# in a constant table: source.root is the user-data SGPR holding the
-                // 64-bit table pointer, source.offset the byte offset of this dword in it. The
-                // binder reads the word from guest memory (the old SRT walker's read).
-                descriptor.source[i] = source.root;
-                descriptor.table_offset[i] = source.offset;
-                descriptor.table_mask |= u8(1u << i);
-            } else if (source.kind == GcnV2::Plan::RefKind::UserData) {
-                descriptor.source[i] = FlatIndex(source);
-            } else {
-                descriptor.source[i] = DescriptorBinding::FlatNone;
-                descriptor.immediate[i] = u32(source.value);
-            }
-        }
+            translation.bindless &&
+            (descriptor.kind == DescriptorKind::Sampler ||
+             (descriptor.kind == DescriptorKind::SampledImage &&
+              GcnV2::Spirv::ImageBindlessEligible(resource, image_spec)));
         result.descriptors.push_back(descriptor);
     }
     std::string validation;
