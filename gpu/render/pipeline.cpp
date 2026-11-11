@@ -20,8 +20,6 @@
 #include "render/shader_stats.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/spec_constants.h"
-#include "shader/backend/spirv/emit_spirv_discard_frag.h"
-#include "shader/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader/info.h"
 #include "shader/resource.h"
 #include "render/pipeline_cache.h"

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "gcn/regs_raster.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/plan.h"
@@ -226,6 +227,7 @@ struct Generated {
                                         const Shader::RuntimeInfo& runtime,
                                         const Shader::Profile& profile,
                                         const Gcn::VsOutputControl& output_control,
+                                        std::span<const Gcn::ClipUserData> clip_planes,
                                         std::span<const u32> code,
                                         GcnV2::Spirv::VertexStageInfo& out,
                                         std::string& reason);

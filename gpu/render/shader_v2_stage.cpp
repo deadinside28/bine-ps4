@@ -5,6 +5,7 @@
 // vertex/fragment pair must pass before its modules are bound. The statistics, allow/deny lists,
 // plan check and SPIR-V generation the stage info feeds are in shader_v2.cpp.
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -62,15 +63,21 @@ bool NeedsUnormFixup(const Shader::Profile& profile, const Shader::PsColorBuffer
 }
 
 /// Defined with the image gate below (stage_v2_stage.cpp's plan cache); declared here because
-/// both stage-info builders fill the image specializations the module is generated from.
-bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
+/// both stage-info builders fill the image specializations the module is generated from. The
+/// samplers come first: an S# that forces a software degamma tells the image specializations
+/// their T#'s sRGB bit (the module decodes only a non-sRGB view).
+bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool force_degamma,
                     std::vector<GcnV2::Spirv::ImageSpecialization>& images, std::string& reason);
+bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
+                      std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers,
+                      bool& force_degamma);
 
 } // namespace
 
 bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
                           const Shader::Profile& profile,
                           const Gcn::VsOutputControl& output_control,
+                          std::span<const Gcn::ClipUserData> clip_planes,
                           std::span<const u32> code,
                           GcnV2::Spirv::VertexStageInfo& out, std::string& reason) {
     if (info.hw_stage != Shader::HwStage::Vertex ||
@@ -104,6 +111,31 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
                 reason = "vs_motion_param";
                 return false;
             }
+        }
+    }
+    // PA_CL_CLIP_CNTL.UCP_ENA: the user clip planes the old frontend lowers into the program
+    // (ir/passes/lower_user_clip_planes.cpp). The equations are draw registers, so the module
+    // bakes the raw dwords and the key must carry them; the four words are copied as they are
+    // (the emitter reads them back as floats). A plane the draw does not enable stays zero.
+    out.user_clip_plane_mask = u8(vs.user_clip_plane_mask & 0x3Fu);
+    if (out.user_clip_plane_mask != 0) {
+        if (profile.needs_clip_distance_emulation) {
+            // Such a host has no clip distances: the old path lowers the planes to fragment
+            // inputs instead, so the module's built-in would have no reader.
+            reason = "vs_clip_emulation";
+            return false;
+        }
+        if (clip_planes.size() < out.user_clip_planes.size()) {
+            reason = "vs_clip_planes";
+            return false;
+        }
+        for (u32 plane = 0; plane < out.user_clip_planes.size(); ++plane) {
+            if ((out.user_clip_plane_mask & (1u << plane)) == 0) {
+                continue;
+            }
+            const Gcn::ClipUserData& plane_data = clip_planes[plane];
+            out.user_clip_planes[plane] = {plane_data.data_x, plane_data.data_y,
+                                           plane_data.data_z, plane_data.data_w};
         }
     }
     // POS1..3 carry draw state, not program state: the same EXP target means the point size, a
@@ -206,7 +238,11 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.base_vertex_sgpr = base_vertex_sgpr != -1 ? u32(base_vertex_sgpr) : GcnV2::Spirv::VertexStageInfo::NoSgpr;
     out.base_instance_sgpr =
         base_instance_sgpr != -1 ? u32(base_instance_sgpr) : GcnV2::Spirv::VertexStageInfo::NoSgpr;
-    if (!FillImageSpecs(info, code, out.images, reason)) {
+    bool force_degamma = false;
+    if (!FillSamplerSpecs(info, code, out.samplers, force_degamma)) {
+        return false;
+    }
+    if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
         return false;
     }
     reason.clear();
@@ -247,7 +283,31 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
             hash = HashCombine(hash, u64(image.slot) | (u64(u32(image.dim)) << 8) |
                                          (u64(image.arrayed) << 16) |
                                          (u64(image.cube) << 17) |
-                                         (u64(u32(image.sample)) << 18));
+                                         (u64(u32(image.sample)) << 18) |
+                                         (u64(image.is_srgb) << 20));
+        }
+    }
+    // The sampler specializations change the emitted code (coordinate scaling, software
+    // degamma); the same rule as the images keeps a stage without one on its old hash.
+    if (!info.samplers.empty()) {
+        hash = HashCombine(hash, u64(info.samplers.size()));
+        for (const auto& sampler : info.samplers) {
+            hash = HashCombine(hash, u64(sampler.slot) |
+                                         (u64(sampler.force_unnormalized) << 32) |
+                                         (u64(sampler.force_degamma) << 33));
+        }
+    }
+    // The user clip planes are module content when the draw enables them: the module writes
+    // their dot products into gl_ClipDistance. A draw without planes keeps its old hash.
+    if (info.user_clip_plane_mask != 0) {
+        hash = HashCombine(hash, u64(info.user_clip_plane_mask));
+        for (u32 plane = 0; plane < info.user_clip_planes.size(); ++plane) {
+            if ((info.user_clip_plane_mask & (1u << plane)) == 0) {
+                continue;
+            }
+            const auto& equation = info.user_clip_planes[plane];
+            hash = HashCombine(hash, u64(equation[0]) | (u64(equation[1]) << 32));
+            hash = HashCombine(hash, u64(equation[2]) | (u64(equation[3]) << 32));
         }
     }
     // Only a motion module bakes the addresses; leaving the other hashes untouched keeps the
@@ -304,6 +364,7 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     out.linear_center = addr.linear_center_ena != 0;
     out.linear_centroid = addr.linear_centroid_ena != 0;
     out.line_stipple = addr.line_stipple_tex_ena != 0;
+    out.dual_source_blending = fs.dual_source_blending;
     out.pos_x = addr.pos_x_float_ena != 0;
     out.pos_y = addr.pos_y_float_ena != 0;
     out.pos_z = addr.pos_z_float_ena != 0;
@@ -334,7 +395,11 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     }
     out.supports_amd = profile.supports_amd_shader_explicit_vertex_parameter;
     out.motion_vectors = fs.motion_vectors;
-    if (!FillImageSpecs(info, code, out.images, reason)) {
+    bool force_degamma = false;
+    if (!FillSamplerSpecs(info, code, out.samplers, force_degamma)) {
+        return false;
+    }
+    if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
         return false;
     }
     reason.clear();
@@ -352,6 +417,7 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
     hash = combine(hash, info.linear_center);
     hash = combine(hash, info.linear_centroid);
     hash = combine(hash, info.line_stipple);
+    hash = combine(hash, info.dual_source_blending);
     hash = combine(hash, info.pos_x);
     hash = combine(hash, info.pos_y);
     hash = combine(hash, info.pos_z);
@@ -381,7 +447,16 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
             hash = HashCombine(hash, u64(image.slot) | (u64(u32(image.dim)) << 8) |
                                          (u64(image.arrayed) << 16) |
                                          (u64(image.cube) << 17) |
-                                         (u64(u32(image.sample)) << 18));
+                                         (u64(u32(image.sample)) << 18) |
+                                         (u64(image.is_srgb) << 20));
+        }
+    }
+    if (!info.samplers.empty()) {
+        hash = HashCombine(hash, u64(info.samplers.size()));
+        for (const auto& sampler : info.samplers) {
+            hash = HashCombine(hash, u64(sampler.slot) |
+                                         (u64(sampler.force_unnormalized) << 32) |
+                                         (u64(sampler.force_degamma) << 33));
         }
     }
     if (info.motion_vectors) {
@@ -396,21 +471,14 @@ namespace {
 /// vertex state. The same check gates a VS/PS pair and a depth-only pair (a draw with no
 /// fragment program), so the two cannot drift apart.
 bool VertexStageCompatible(const Shader::RuntimeInfo& vs_runtime, std::string& reason) {
-    const auto& v = vs_runtime.hw.vs;
-    // The v2 vertex module emits the fetch inputs, the prologue's v0..v3, the old epilogue
-    // and the POS1..3 exports the draw's PA_CL_VS_OUT_CNTL maps (point size, layer, viewport
-    // index, clip/cull distances). The GCN-only edge/kill/cut flags have no Vulkan output; a
-    // draw that actually exported one does not run through the old path either, so dropping
-    // them is not observed. Only what v2 still does not model keeps the pair old.
-    if (v.user_clip_plane_mask != 0) {
-        reason = "vs_clip_planes";
-        return false;
-    }
-    // Draws whose output map exports clip distances on a host without them never reach this
-    // gate with a v2 vertex module: BuildVertexStageInfo refuses to build one (the module
-    // would write the built-in the old path lowers to fragment inputs). Object motion vectors
-    // are part of the module now (EmitVertexMotion), so a motion draw no longer keeps the pair
-    // old; BuildVertexStageInfo refuses only when the session's motion buffers are missing.
+    // The v2 vertex module emits the fetch inputs, the prologue's v0..v3, the old epilogue,
+    // the POS1..3 exports the draw's PA_CL_VS_OUT_CNTL maps (point size, layer, viewport
+    // index, clip/cull distances) and the user clip planes' distances. The GCN-only
+    // edge/kill/cut flags have no Vulkan output; a draw that actually exported one does not run
+    // through the old path either, so dropping them is not observed. Nothing here keeps the
+    // pair old any more: the remaining refusals are in BuildVertexStageInfo (a host without clip
+    // distances, an unmodeled fetch shader) and build no module at all.
+    (void)vs_runtime;
     reason.clear();
     return true;
 }
@@ -434,6 +502,7 @@ struct PlanImageSlot {
 struct PlanImageSet {
     bool built = false;
     std::vector<PlanImageSlot> slots;
+    std::vector<PlanImageSlot> samplers;
 };
 
 /// The key of one program's decode: the program cache's content hash plus the hardware stage
@@ -462,11 +531,16 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
             set->built = true;
             const bool vertex = info.hw_stage == Shader::HwStage::Vertex;
             for (const auto& resource : plan.resources) {
-                if (resource.kind != GcnV2::Plan::ResourceKind::Image) {
+                if (resource.kind != GcnV2::Plan::ResourceKind::Image &&
+                    resource.kind != GcnV2::Plan::ResourceKind::Sampler) {
                     continue;
                 }
-                set->slots.push_back({resource.slot,
-                                      ShaderV2::MakeDescriptor(resource, vertex)});
+                PlanImageSlot slot{resource.slot, ShaderV2::MakeDescriptor(resource, vertex)};
+                if (resource.kind == GcnV2::Plan::ResourceKind::Sampler) {
+                    set->samplers.push_back(slot);
+                } else {
+                    set->slots.push_back(slot);
+                }
             }
         }
     }
@@ -553,8 +627,10 @@ bool ImageSampleClassOf(const ::Gcn::Image& tsharp, GcnV2::Spirv::ImageSpecializ
 /// whose view is not the ABI's plain 2-D float default. The module declares exactly these types,
 /// and the draw gate above admits only the forms the emitter lowers. A slot with no readable T#
 /// keeps the module's 2-D default (the old gate let such a stage through: the draw binds a null
-/// descriptor then).
-bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
+/// descriptor then). `force_degamma` is set when some S# of the stage asks for a software
+/// sRGB->linear decode: the module then needs the T#'s own sRGB bit to skip a view the host
+/// already decodes (the old frontend's `img.GetNumberFmt() != Srgb`).
+bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool force_degamma,
                     std::vector<GcnV2::Spirv::ImageSpecialization>& images,
                     std::string& reason) {
     images.clear();
@@ -618,6 +694,10 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
         if (!ImageSampleClassOf(tsharp, spec, reason)) {
             return false;
         }
+        // The host decodes an sRGB view itself, so only a non-sRGB T# needs the module's
+        // software decode (the old frontend's condition). The flag is code when a degamma
+        // sampler exists; without one it stays false and the module is unchanged.
+        spec.is_srgb = force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
         // A plain 2-D float view is the ABI's default: the generator declares and samples the
         // same type for a slot with no entry (the array bit comes from the plan on both sides).
         // Leaving such a stage's vector empty keeps its hash -- and the module cached under it --
@@ -630,10 +710,55 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
     return true;
 }
 
+/// The sampler specializations of the stage: every plan Sampler slot whose draw S# sets one of
+/// the two bits the old frontend folds into the program at translation time. The module then
+/// scales coordinates or decodes colour itself (resource_patching_pass.cpp PatchImageSample);
+/// a stage without such an S# keeps an empty list, its old hash and its old module.
+bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
+                      std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers,
+                      bool& force_degamma) {
+    samplers.clear();
+    force_degamma = false;
+    const PlanImageSet* set = CachedPlanImages(info, code);
+    if (set == nullptr || !set->built || set->samplers.empty()) {
+        return true;
+    }
+    const auto flat = info.FlatUserData();
+    for (const auto& entry : set->samplers) {
+        std::array<u32, 8> dwords{};
+        if (!V2BindTables::Resolve(entry.binding, flat, dwords)) {
+            // A dynamic S# falls back to a sampler the module does not see; the draw gate
+            // refuses it before a module is bound.
+            continue;
+        }
+        ::Gcn::Sampler sharp{};
+        std::memcpy(&sharp, dwords.data(),
+                    std::min(sizeof(sharp), size_t(entry.binding.dwords) * sizeof(u32)));
+        if (!sharp) {
+            // An all-zero S# is the null descriptor the draw binds for a missing slot.
+            continue;
+        }
+        const bool unnormalized = sharp.force_unnormalized != 0;
+        const bool degamma = sharp.force_degamma != 0;
+        if (!unnormalized && !degamma) {
+            continue;
+        }
+        samplers.push_back({entry.slot, unnormalized, degamma});
+        force_degamma |= degamma;
+    }
+    std::sort(samplers.begin(), samplers.end(),
+              [](const GcnV2::Spirv::SamplerSpecialization& left,
+                 const GcnV2::Spirv::SamplerSpecialization& right) {
+                  return left.slot < right.slot;
+              });
+    return true;
+}
+
 /// The v2 image emitter lowers 2D/2D-array float sampled images, and with the image
 /// specialization (BB_V2_EXTENDED_IMAGES, on by default) also 1D/1D-array/3D/cube views and
 /// integer (UInt/SInt) texels. Stages whose bound T#/S# still require an MSAA view, a number
-/// conversion, a sharp post op or an unnormalized/software-degamma sampler stay on v1.
+/// conversion or a sharp post op stay on v1. The unnormalized/degamma S# bits are module
+/// content now (SamplerSpecialization), so they no longer keep the stage old.
 bool StageImagesCompatible(const Shader::Info& stage, std::string& reason) {
     const bool extended = ExtendedImages();
     for (const auto& img_desc : stage.images) {
@@ -668,16 +793,9 @@ bool StageImagesCompatible(const Shader::Info& stage, std::string& reason) {
             }
         }
     }
-    for (const auto& smp_desc : stage.samplers) {
-        const auto ssharp = smp_desc.GetSharp(stage);
-        if (!ssharp) {
-            continue;
-        }
-        if (ssharp.force_unnormalized || ssharp.force_degamma) {
-            reason = "sampler_state";
-            return false;
-        }
-    }
+    // The S# force-unnormalized and force-degamma bits are not refusals any more: the module
+    // reproduces the old frontend's coordinate scaling and software decode from them
+    // (SamplerSpecialization above).
     return true;
 }
 
@@ -756,10 +874,6 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     }
     if (f.clip_distance_emulation) {
         reason = "fs_clip";
-        return false;
-    }
-    if (f.dual_source_blending) {
-        reason = "fs_dual_source";
         return false;
     }
     // The v2 module reproduces the old prologue's SPI_PS_INPUT_ADDR allocations in its entry
