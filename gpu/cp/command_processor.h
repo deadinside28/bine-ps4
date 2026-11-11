@@ -339,6 +339,9 @@ private:
     std::jthread stall_watch;
     std::thread::id thread_id;
     u32 thread_tid = 0;
+    /// The game's submission order: stamping and BB_GAME_ASYNC's scan of the buffer. Held across
+    /// the queue enqueue, never by the GPU thread, so the scan does not wait for it either.
+    std::mutex submission_order;
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::deque<Common::UniqueFunction<void>> commands;

@@ -6,12 +6,14 @@
 // observer scans the DCB slice since the previous draw, mirrors the SH register block, and
 // publishes the flattened user data into a lock-free ring keyed by the exact guest address of
 // the DRAW_INDEX packet. Stage A then uses that copy instead of walking the resource tables
-// again. No thread of the port's own is created; with BB_GAME_ASYNC=1 the draw preparation
-// workers (bb:DrawScan/bb:DrawPrep*) are not started unless BB_PREP_WORKERS asks for them.
+// again. No thread of the port's own is created: the draw preparation workers (bb:DrawScan/
+// bb:DrawPrep*) start only when BB_PREP_WORKERS asks for them.
 //
-// BB_GAME_ASYNC=1 (default): on; =verify: also walk the tables live on Stage A and compare;
-// =0/off: off, the draw preparation workers are started as before. The libGnm draw hooks are
-// installed while the mode is not off.
+// BB_GAME_ASYNC=1: the game's GX threads observe the draws; =sub: only the submission thread's
+// scan (the GX walk is skipped: with untrapped SRT pages its slots can never be reused);
+// =verify: GX threads and submission, and Stage A walks the tables live to compare; =0/off
+// (default): off — the two ABBA runs on Bloodborne and inFAMOUS measured the scan costing more
+// of Stage A than the tables it saves now that the remembered selection hits nearly always.
 #pragma once
 
 #include <cstdint>
@@ -31,14 +33,17 @@ namespace BbGameAsync {
 
 enum class Mode : std::uint8_t {
     Off = 0,
-    On = 1,
-    Verify = 2,
+    On = 1,     ///< GX threads and the submission scan both publish
+    Verify = 2, ///< On, and Stage A walks the tables live to compare
+    Submission = 3, ///< the submission scan only (no GX dcb.drawIndex* walking)
 };
 
 Mode GetMode();
 bool Enabled();
 /// The game's threads prepare draws: the libGnm dcb.drawIndex* hooks are worth installing.
 bool ProducerWanted();
+/// The submission thread's scan publishes draws (the consumer side runs in both modes).
+bool SubmissionWanted();
 
 struct Summary {
     std::uint64_t prepared;         ///< draws the game threads published

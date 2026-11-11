@@ -174,7 +174,8 @@ PipelineCache::PipelineCache(const Instance& bine_instance, Scheduler& bine_sche
     sel.regs = &liverpool->regs;
     if (RegsState::Mode() != 0) {
         select_regs = std::make_unique<RegsState>(liverpool->regs);
-        remembered = std::make_unique<RememberedSelection[]>(RememberedSlots);
+        remembered_headers = std::make_unique<RememberedHeader[]>(RememberedHeaderSlots);
+        remembered_entries = std::make_unique<RememberedEntry[]>(RememberedEntrySlots);
     }
     pipeline_cache = DriverPcache::Create(instance);
     if (DriverPcache::Enabled()) {

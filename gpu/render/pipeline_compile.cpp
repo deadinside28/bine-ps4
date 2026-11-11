@@ -178,8 +178,7 @@ void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared,
-                                                           bool indirect, u64 guest_draw_addr,
-                                                           u64 submit_stamp) {
+                                                           bool indirect) {
     BB_SECTION(APipeline);
     if (Shader::DrawSharpsEnabled()) {
         Shader::CurrentDrawSharps().Reset();
@@ -195,10 +194,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return pipeline;
         }
     }
-    // BB_GAME_ASYNC: from here on the stages' flat user data comes from the game thread that
-    // built this draw (a miss falls back to the live SRT walk). Not around the prepared check
-    // above: that path compares the live walk with the worker's copy.
-    BbGameAsync::ScopedDraw game_async{guest_draw_addr, submit_stamp};
+    // BB_GAME_ASYNC: the caller holds the slot of this packet (ScopedDraw around this call), so
+    // the stages' flat user data comes from the thread that built the draw (a miss falls back to
+    // the live SRT walk). The prepared path above compares the live walk with the worker's copy.
     // The previous draw's selection while it holds (pipeline_select_fast.cpp); BB_PIPELINE_MEMO=2
     // makes the full one too and compares. The verify path's forced old selection must not take
     // a remembered v2 pipeline.

@@ -197,8 +197,16 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             return;
         }
     }
+    // BB_GAME_ASYNC: the pipeline selection below and the V# read in PostDraw both need the slot
+    // the submission thread published for this packet. Hold it once around the whole draw: the
+    // selection used to look it up again, and the second lookup ran 15 lines after the first for
+    // the same (guest_draw_addr, submit_stamp). Prepared draws have their own flat data.
+    std::optional<BbGameAsync::ScopedDraw> game_async_slot;
+    if (prepared == nullptr) {
+        game_async_slot.emplace(guest_draw_addr, submit_stamp);
+    }
     const GraphicsPipeline* pipeline =
-        pipeline_cache.GetGraphicsPipeline({}, prepared, false, guest_draw_addr, submit_stamp);
+        pipeline_cache.GetGraphicsPipeline({}, prepared, false);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);
@@ -212,9 +220,6 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
-    // BB_GAME_ASYNC: PostDraw reads the vertex streams' V#s below. Hold the slot the game thread
-    // published for this packet; the pipeline selection above has already used its flat tables.
-    BbGameAsync::ScopedDrawSlot game_async_slot{guest_draw_addr, submit_stamp};
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
