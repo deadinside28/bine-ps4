@@ -1376,6 +1376,11 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             // Earlier draws on the recording thread may still read constants here: only those
             // reading these bytes are waited for.
             if (rasterizer) {
+                // BB_CE_LAZY_ROOTS: this engine does use the constant-engine dump; from now on
+                // stage A snapshots the v2 SRT roots again instead of resolving them live. Before
+                // the wait, so the lazily recorded packets (which noted their reads) are consumed
+                // before the dump overwrites them.
+                rasterizer->NoteConstRamDump();
                 rasterizer->WaitForPendingReads(address, bytes);
             }
             WatchCommandWrite("DumpConstRam", address, bytes, from);
