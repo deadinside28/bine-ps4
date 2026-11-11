@@ -21,7 +21,8 @@ namespace Vulkan::PipelineStore {
 
 /// Increment when the record's layout changes (a record of another layout is dropped).
 constexpr u32 ShaderV2InputVersion =
-    5u; // 3: table_draw_id; 5: is_srgb, samplers and the user clip planes in the stage info
+    6u; // 3: table_draw_id; 5: is_srgb, samplers and the user clip planes in the stage info;
+        // 6: the image specialization's number conversion
 
 /// One module's inputs: what `ShaderV2::Generate` was called with, and the key its `.v2` is
 /// stored under (ShaderV2ModuleKey of the stage hash).

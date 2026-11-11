@@ -263,7 +263,9 @@ void NoteRefusal(std::string reason);
 /// state of a Stage::Vertex program and `fragment` that of a Stage::Fragment program (null for
 /// the other stages and for synthetic modules). `bindless_override` is for translating a cached
 /// module again without a device (shader_rebuild.cpp): the record says whether the module read
-/// the set-1 arrays, which `BindlessWanted` cannot answer there.
+/// the set-1 arrays, which `BindlessWanted` cannot answer there. `subgroup_size` is the device's
+/// wave size (`Shader::Profile::subgroup_size`): DS_SWIZZLE_B32 needs it (0 refuses that op),
+/// so a caller that knows the device must pass it.
 [[nodiscard]] Generated Generate(const Shader::Info& info, std::span<const u32> code,
                                  u32 user_data_binding = UserDataBindingFragment,
                                  const GcnV2::Spirv::VertexStageInfo* vertex = nullptr,
@@ -272,7 +274,8 @@ void NoteRefusal(std::string reason);
                                  const GcnV2::Spirv::FloatModes* float_modes = nullptr,
                                  const GcnV2::Inject::Program* injection = nullptr,
                                  bool table = false, bool table_draw_id = false,
-                                 std::optional<bool> bindless_override = std::nullopt);
+                                 std::optional<bool> bindless_override = std::nullopt,
+                                 u32 subgroup_size = 0);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,
 /// and two v2 programs (or one program with different vertex state) never share a pipeline.

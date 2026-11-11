@@ -63,7 +63,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     }
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
-                                        &float_modes, injection, table, table_draw_id);
+                                        &float_modes, injection, table, table_draw_id,
+                                        std::nullopt, profile.subgroup_size);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
         ShaderV2::NoteModuleRefusal(key, generated.reason);
@@ -436,13 +437,13 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         ShaderV2::NotePairDraw(vs->pgm_hash, fs->pgm_hash, std::move(detail));
         return;
     }
-    // The v2 fragment module writes the object motion vector (EmitFragmentMotion). The default
-    // keeps the v1 fragment module on such draws (measured faster; see shader_v2_stage.cpp): a
+    // The v2 fragment module writes the object motion vector (EmitFragmentMotion).
+    // BB_V2_REFUSE_FS_MOTION=1 keeps the v1 fragment module on such draws (the legacy refusal): a
     // motion draw then reads the v2 vertex module's motion varyings at locations 30/31 and binds
-    // the v2 vertex stage instead of refusing the whole pair. BB_V2_REFUSE_FS_MOTION=0 opts into
-    // the v2 emitter. A table pair has no old/table mixture: the motion draw drops the fragment
-    // stage, so it falls back to the descriptor-bound pair instead.
-    static const bool refuse_fs_motion = !bb_env_off("BB_V2_REFUSE_FS_MOTION");
+    // the v2 vertex stage instead of refusing the whole pair. A table pair has no old/table
+    // mixture: the motion draw drops the fragment stage, so it falls back to the
+    // descriptor-bound pair instead.
+    static const bool refuse_fs_motion = bb_env_on("BB_V2_REFUSE_FS_MOTION");
     if (refuse_fs_motion && table_pair && fs_runtime.hw.fs.motion_vectors) {
         table_pair = false;
     }
@@ -459,11 +460,15 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     // Mixed pairs: the stage the translator refuses keeps the old module (its vertex fetch,
     // interpolation state and epilogues are exactly what v2 does not emit yet). The other
     // stage's v2 module is bound alone; the interfaces must still agree (PairCompatible).
-    if (vs_module == nullptr && selection.modules[u32(Shader::SwStage::Vertex)] == nullptr) {
+    // Under BB_V2_STAGE_INFO=1 a deferred stage has no module yet (CompileDeferredStages runs
+    // after TryV2Stages) but its stage program is present: that is not a mixed pair.
+    if (vs_module == nullptr && selection.modules[u32(Shader::SwStage::Vertex)] == nullptr &&
+        selection.stage_programs[u32(Shader::SwStage::Vertex)] == nullptr) {
         refuse("missing_vertex_module");
         return;
     }
-    if (fs_module == nullptr && selection.modules[u32(Shader::SwStage::Fragment)] == nullptr) {
+    if (fs_module == nullptr && selection.modules[u32(Shader::SwStage::Fragment)] == nullptr &&
+        selection.stage_programs[u32(Shader::SwStage::Fragment)] == nullptr) {
         refuse("missing_fragment_module");
         return;
     }

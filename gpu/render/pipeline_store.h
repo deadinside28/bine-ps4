@@ -71,8 +71,9 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 //     NUM_BUFFERS is no longer refused on a host that needs no PushData::buf_offsets;
 // 29: the table row may add gl_DrawID (Location 29 flat varying);
 // 30: dual-source blending exports output 0's two indices; 31: software degamma, the
-//     unnormalized-coordinate scaling and the user clip planes change the emitted code.
-constexpr u32 ShaderV2ModuleVersion = 31u;
+//     unnormalized-coordinate scaling and the user clip planes change the emitted code;
+// 32: the image specialization's number conversion and a runtime sample offset change the code.
+constexpr u32 ShaderV2ModuleVersion = 32u;
 
 /// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
