@@ -812,7 +812,11 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
             : Gcn::Buffer::Null();
     if (copy_control.buffer != nullptr &&
         std::memcmp(&sharp, &control_sharp, sizeof(sharp)) == 0) {
-        ctx.push_data.AddOffset(resource.offset_index, 0);
+        // A plan slot at or above the array is accepted only when the host needs no offsets:
+        // there is no byte to write then.
+        if (resource.offset_index < Shader::NUM_BUFFERS) {
+            ctx.push_data.AddOffset(resource.offset_index, 0);
+        }
         buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
                                   copy_control.size);
         set_writes[set_write_index++] = vk::WriteDescriptorSet{
@@ -853,7 +857,10 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
         const u64 alignment = instance.StorageMinAlignment();
         const u64 offset_aligned = Common::AlignDown(bound_offset, alignment);
         bound_adjust = bound_offset - offset_aligned;
-        if (bound == nullptr || bound_adjust >= 256) {
+        // PushData::buf_offsets holds NUM_BUFFERS bytes; a slot past it is only accepted when
+        // the host needs no offsets, so its nonzero adjust cannot be passed to the module.
+        const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
+        if (bound == nullptr || bound_adjust >= 256 || (bound_adjust != 0 && !offset_fits)) {
             // PushData::buf_offsets holds one byte per slot; a descriptor further below its
             // range cannot be expressed.
             bound = nullptr;
@@ -870,7 +877,9 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
                                 (unsigned long long)bound_adjust);
                 }
             }
-            ctx.push_data.AddOffset(resource.offset_index, u32(bound_adjust));
+            if (offset_fits) {
+                ctx.push_data.AddOffset(resource.offset_index, u32(bound_adjust));
+            }
             bound_offset = offset_aligned;
             bound_size =
                 std::min<u64>(guest_size + bound_adjust, bound->SizeBytes() - bound_offset);

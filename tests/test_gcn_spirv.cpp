@@ -1373,6 +1373,47 @@ void TestImageModifiers() {
             Expect(Validate(words), "IMAGE_SAMPLE_D: module validates");
         }
     }
+    // Coarse derivatives carry the same (dPdx, dPdy) block: the module emits Grad.
+    {
+        GcnInst sample = MakeImage("IMAGE_SAMPLE_CD", MimgModifier::CoarseDerivative);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{sample, end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (Generate(insts, Spirv::Stage::Fragment, words, error)) {
+            Expect(Validate(words), "IMAGE_SAMPLE_CD: module validates");
+            Expect(CountOpcode(words, spv::Op::OpImageSampleExplicitLod) != 0,
+                   "IMAGE_SAMPLE_CD: lowers to an explicit-LOD sample");
+        }
+    }
+    // The compare form of a coarse derivative takes the same Grad operands on Dref.
+    {
+        GcnInst sample = MakeImage("IMAGE_SAMPLE_C_CD", MimgModifier::Pcf);
+        sample.control.mimg.mod = GcnV2::MimgModifiersOf("IMAGE_SAMPLE_C_CD");
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{sample, end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (Generate(insts, Spirv::Stage::Fragment, words, error)) {
+            Expect(Validate(words), "IMAGE_SAMPLE_C_CD: module validates");
+            Expect(CountOpcode(words, spv::Op::OpImageSampleDrefExplicitLod) != 0,
+                   "IMAGE_SAMPLE_C_CD: lowers to an explicit-LOD Dref sample");
+        }
+    }
+    // The LOD clamp word follows the coordinates. The translator consumes it (as the v1
+    // frontend does) and emits the same implicit-LOD sample.
+    {
+        GcnInst sample = MakeImage("IMAGE_SAMPLE_CL", MimgModifier::LodClamp);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{sample, end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (Generate(insts, Spirv::Stage::Fragment, words, error)) {
+            Expect(Validate(words), "IMAGE_SAMPLE_CL: module validates");
+            Expect(CountOpcode(words, spv::Op::OpImageSampleImplicitLod) == 1,
+                   "IMAGE_SAMPLE_CL: one implicit-LOD sample");
+        }
+    }
     // Compare: a depth-compare sample returns R and one in alpha.
     {
         GcnInst sample = MakeImage("IMAGE_SAMPLE_C", MimgModifier::Pcf);
