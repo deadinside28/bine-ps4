@@ -304,7 +304,11 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
             }
             bine_debugNative(*bine_image);
             if (bine_image->binding.is_bound) {
+                const bool bine_wasGeneral = bine_image->binding.force_general != 0;
                 bine_image->binding.force_general |= bine_imageDesc.is_written;
+                if (!bine_wasGeneral && bine_image->binding.force_general) {
+                    VideoCore::BumpImageStateEpoch();
+                }
             }
             bine_image->binding.is_bound = 1u;
         };

@@ -455,6 +455,7 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
 
 void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                         vk::PipelineStageFlags2 dst_stage, std::optional<SubresourceRange> range) {
+    const size_t barriers_before = out.size();
     // A replaced image is sampled read-only from its own host image: one whole-image state, no
     // per-level/layer walk (its level count may differ from the guest's, so guest ranges do not
     // apply to it).
@@ -481,6 +482,7 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
         replacement->state_stage = dst_stage;
         replacement->state_access = dst_mask;
         replacement->state_layout = dst_layout;
+        BumpImageStateEpoch();
         return;
     }
     auto& whole = backing->state;
@@ -505,10 +507,14 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
 
     if (!partial && parts.empty()) {
         backing->settled = false;
+        const bool changed = NeedsBarrier(whole, dst_layout, dst_mask) || !(whole == target);
         if (NeedsBarrier(whole, dst_layout, dst_mask)) {
             barrier(whole, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS);
         }
         whole = target;
+        if (changed) {
+            BumpImageStateEpoch();
+        }
         return;
     }
 
@@ -564,7 +570,10 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     if (backing->settled && backing->settled_state == target &&
         (backing->settled_uniform || backing->settled_range == walk) &&
         !NeedsBarrier(target, dst_layout, dst_mask)) {
-        whole = target;
+        if (!(whole == target)) {
+            whole = target;
+            BumpImageStateEpoch();
+        }
         return;
     }
     // After the walk every part is in `target` when the rest was in it already.
@@ -598,7 +607,11 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     backing->settled_range = walk;
     backing->settled_state = target;
     backing->settled_uniform = partial && uniform_after;
+    const bool whole_changed = !(whole == target);
     whole = target;
+    if (whole_changed || out.size() != barriers_before) {
+        BumpImageStateEpoch();
+    }
 }
 
 } // namespace VideoCore

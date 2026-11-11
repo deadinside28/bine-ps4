@@ -126,10 +126,12 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     if (threaded_recording && !bb_env_off("BB_VK_RECORD_THREAD")) {
         record_chunk = AcquireChunk();
         ordered_chunk = AcquireChunk();
-        // A segment of ~64 KiB of closures is ~60 draws: a frame of ~700 draws gives each
-        // thread several segments, and the render passes a cut reopens stay few.
+        // A segment of ~256 KiB of closures is ~240 draws: a frame of ~700 draws gives each
+        // recording thread one or two segments, and the render passes a cut reopens stay few.
+        // On inFAMOUS's ~12,000-draw bridge, 64 KiB made ~73 vkQueueSubmit ioctls a frame;
+        // render-pass cuts (BB_PASS_MT) and this size cut the kernel time ~4x.
         const char* segment_kb = bb_env("BB_VK_SEGMENT_KB");
-        split_bytes = size_t(segment_kb ? std::max(1, std::atoi(segment_kb)) : 64) * 1024;
+        split_bytes = size_t(segment_kb ? std::max(1, std::atoi(segment_kb)) : 256) * 1024;
         const u32 count = RecordingThreadCount();
         for (u32 i = 0; i < count; ++i) {
             auto worker = std::make_unique<Worker>();
@@ -184,6 +186,7 @@ void Scheduler::BeginRendering(const RenderState& state) {
     if (is_rendering && render_state == state) {
         return;
     }
+    render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     // A cut of the command stream (MaybeSplit) closed this render pass: it goes on in the next
     // command buffer, its attachments not cleared again.
     const bool resume = resume_rendering && !is_rendering && render_state == state;
@@ -275,6 +278,7 @@ void Scheduler::EndRendering() {
     if (!is_rendering) {
         return;
     }
+    render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
     if (trace) {
         pass_end_caller = __builtin_return_address(0);
