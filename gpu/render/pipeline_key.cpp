@@ -491,7 +491,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             graphics_key.num_samples = graphics_key.depth_samples;
         }
     }
-    return true;
+    // BB_V2_STAGE_INFO: the stages the v2 pair gate left old get their v1 module compiled now.
+    return CompileDeferredStages(sel);
 }
 
 bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
@@ -502,6 +503,10 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.fetch_shader = std::nullopt;
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
+    sel.stage_programs.fill(nullptr);
+    sel.stage_perms.fill(0);
+    sel.stage_code.fill({});
+    sel.stage_starts.fill(Shader::Backend::Bindings{});
 
     Shader::Backend::Bindings bindings{};
     const auto select_stage = [&](HwStage hw_stage, SwStage sw_stage_out) -> bool {

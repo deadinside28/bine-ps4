@@ -34,6 +34,7 @@
 #include "shader/v2/slice.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shader/v2/validate.h"
+#include "render/v2_bind_tables.h"
 #include "render/v2_table.h"
 
 namespace Vulkan::ShaderV2 {
@@ -694,7 +695,11 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     // for this draw; find the one whose dwords the plan traced (the flat user-data locations
     // agree) and hand its sharp to the translator.
     const GcnV2::Plan::BufferFormatFetcher format_fetcher =
-        [&info](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
+        [&info, vertex](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
+            // A V# copied into the flattened user data (or held there in the first place): the
+            // old resource discovery named its flat dwords. A table V# has no flat location to
+            // match here: the walker copies its words to appended slots whose index this
+            // translation does not know, so it is resolved through its descriptor below.
             for (const auto& buffer : info.buffers) {
                 if (!buffer.is_formatted) {
                     continue;
@@ -712,7 +717,17 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                     return sharp.Valid();
                 }
             }
-            return false;
+            // A V# in an SRT table: read its dwords through the table pointer exactly as the
+            // binder will (V2BindTables::Resolve), so a table-formatted buffer lowers from the
+            // same sharp the draw binds.
+            const DescriptorBinding descriptor = MakeDescriptor(resource, vertex);
+            std::array<u32, 8> dwords{};
+            if (!V2BindTables::Resolve(descriptor, info.FlatUserData(), dwords)) {
+                return false;
+            }
+            std::memcpy(&sharp, dwords.data(),
+                        std::min(sizeof(sharp), size_t(descriptor.dwords) * sizeof(u32)));
+            return sharp.Valid();
         };
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr, 0,

@@ -543,5 +543,61 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     return module;
 }
 
+bool PipelineCache::CompileDeferredStages(PipelineSelection& sel) {
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+        if (sel.infos[stage] == nullptr || sel.modules[stage]) {
+            continue;
+        }
+        // BB_V2_STAGE_INFO: GetProgram filled this stage's Info from the v2 front end and did not
+        // run the old translator; the pair gate left the stage old, so its module is made now,
+        // from the same program, permutation and start bindings.
+        if (sel.worker != nullptr) {
+            sel.worker->failed = true; // draw-preparation workers never compile modules
+            return false;
+        }
+        Program* program = sel.stage_programs[stage];
+        if (program == nullptr) {
+            // No deferred permutation was recorded: the draw cannot be built (never a v2 stage
+            // this gate left old).
+            return false;
+        }
+        const std::span<const u32> code = sel.stage_code[stage];
+        const size_t perm_idx = sel.stage_perms[stage];
+        // The translation gets its own copies: the selection keeps the draw's state, and the
+        // stage's Info stays as the v2 front end made it until the translation succeeds.
+        Shader::Info info{};
+        info.hw_stage = program->info.hw_stage;
+        info.sw_stage = program->info.sw_stage;
+        info.pgm_hash = program->info.pgm_hash;
+        info.pgm_base = program->info.pgm_base;
+        info.user_data = program->info.user_data;
+        auto runtime_info = sel.runtime_infos[stage];
+        auto binding = sel.stage_starts[stage];
+        const auto module = CompileModule(info, runtime_info, code, perm_idx, binding);
+        if (!module) {
+            // Its fetch shader does not decode: the draw is skipped, as on the old path.
+            fetch_shader_skips.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        {
+            std::unique_lock lk{programs_mutex};
+            if (perm_idx >= program->modules.size()) {
+                return false;
+            }
+            program->info = std::move(info);
+            program->info_template = std::make_unique<Shader::Info>(program->info);
+            program->modules[perm_idx].module = module;
+            // The specialization's `info` must point at the program's live Info, not a copy.
+            program->modules[perm_idx].spec = Shader::StageSpecialization(
+                program->info, runtime_info, profile, sel.stage_starts[stage]);
+            PipelineStore::SaveShaderMeta(program->info, program->modules[perm_idx].spec,
+                                          HashCombine(program->info.pgm_hash, perm_idx), perm_idx);
+        }
+        sel.modules[stage] = module;
+        sel.infos[stage] = &program->info;
+    }
+    return true;
+}
+
 
 } // namespace Vulkan
