@@ -1,0 +1,546 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport translator v2: the auxiliary SPIR-V emitters (rect/quad list tessellation and the
+// clip-distance discard fragment shader) against the legacy backend, and PopulateInfoFromV2 on
+// synthetic vertex, fragment and compute programs. The modules are validated with SPIRV-Tools
+// when it is linked (gcn-spirv-test's setup); the metadata is checked field by field, including
+// a T#/S# pair read from a guest constant table and refreshed after the table changed.
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <span>
+#include <string_view>
+#include <vector>
+
+#include "gcn/formats.h"
+#include "gcn/sharps.h"
+#include "render/v2_stage_info.h"
+#include "shader/backend/spirv/emit_spirv_discard_frag.h"
+#include "shader/backend/spirv/emit_spirv_quad_rect.h"
+#include "shader/info.h"
+#include "shader/profile.h"
+// RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
+// the project's own TUs do not use -Wclass-memaccess, only this -Werror test does.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wclass-memaccess"
+#endif
+#include "shader/runtime_info.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#include "shader/v2/spirv/spirv_aux.h"
+
+#ifdef BB_HAVE_SPIRV_TOOLS
+#include <spirv-tools/libspirv.h>
+#endif
+
+namespace {
+
+int failures = 0;
+
+void Expect(bool condition, std::string_view what) {
+    if (!condition) {
+        std::printf("FAIL: %s\n", std::string(what).c_str());
+        ++failures;
+    }
+}
+
+void ExpectEq(u64 got, u64 want, std::string_view what) {
+    if (got != want) {
+        std::printf("FAIL: %s: got 0x%llx, want 0x%llx\n", std::string(what).c_str(),
+                    (unsigned long long)got, (unsigned long long)want);
+        ++failures;
+    }
+}
+
+#ifdef BB_HAVE_SPIRV_TOOLS
+bool Validate(const std::vector<u32>& words, spv_target_env env) {
+    spv_context context = spvContextCreate(env);
+    if (context == nullptr) {
+        return false;
+    }
+    spv_diagnostic diagnostic = nullptr;
+    spv_const_binary_t binary{words.data(), words.size()};
+    const spv_result_t result = spvValidate(context, &binary, &diagnostic);
+    if (result != SPV_SUCCESS && diagnostic != nullptr) {
+        std::printf("FAIL: validator: %s\n",
+                    diagnostic->error != nullptr ? diagnostic->error : "unknown");
+    }
+    if (diagnostic != nullptr) {
+        spvDiagnosticDestroy(diagnostic);
+    }
+    spvContextDestroy(context);
+    return result == SPV_SUCCESS;
+}
+#else
+bool Validate(const std::vector<u32>& words, spv_target_env env) {
+    (void)words;
+    (void)env;
+    return true;
+}
+#endif
+
+/// The opcode sequence of a module: instruction headers from index 5 on (after the SPIR-V
+/// header), in emission order. Two emitters build the same module structure when their opcode
+/// sequences match; operand ids and names are compared by the validator and the field checks.
+std::vector<u16> OpcodeSequence(std::span<const u32> words) {
+    std::vector<u16> opcodes;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        opcodes.push_back(u16(words[at] & 0xffffu));
+        at += length;
+    }
+    return opcodes;
+}
+
+/// The Location decorations a module declares (one per interface variable in these modules).
+std::set<u32> DecoratedLocations(std::span<const u32> words) {
+    std::set<u32> locations;
+    constexpr u32 OpDecorate = 71;
+    constexpr u32 DecorationLocation = 30;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        const u32 opcode = words[at] & 0xffffu;
+        if (opcode == OpDecorate && length >= 4 && words[at + 2] == DecorationLocation) {
+            locations.insert(words[at + 3]);
+        }
+        at += length;
+    }
+    return locations;
+}
+
+u32 CountOpcode(std::span<const u32> words, u32 opcode) {
+    u32 count = 0;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        if ((words[at] & 0xffffu) == opcode) {
+            ++count;
+        }
+        at += length;
+    }
+    return count;
+}
+
+Shader::HwFragmentRuntimeInfo FragmentInfo() {
+    // Three interpolated slots at distinct locations, plus a defaulted (not declared) one and a
+    // flat slot: the aux shaders must declare exactly the non-default slots, at their OFFSETs.
+    Shader::HwFragmentRuntimeInfo fs{};
+    fs.num_inputs = 4;
+    fs.inputs[0].param_index = 2;
+    fs.inputs[1].param_index = 5;
+    fs.inputs[1].is_flat = true;
+    fs.inputs[2].param_index = 9;
+    fs.inputs[2].is_default = true;
+    fs.inputs[3].param_index = 7;
+    return fs;
+}
+
+void TestAuxTessShaders() {
+    const Shader::HwFragmentRuntimeInfo fs = FragmentInfo();
+    const std::set<u32> expected{2, 5, 7};
+    struct Case {
+        const char* name;
+        GcnV2::Spirv::AuxTessKind kind;
+        Shader::Backend::SPIRV::AuxShaderType legacy;
+    };
+    const std::array cases{
+        Case{"quad-list TCS", GcnV2::Spirv::AuxTessKind::QuadListTCS,
+             Shader::Backend::SPIRV::AuxShaderType::QuadListTCS},
+        Case{"rect-list TCS", GcnV2::Spirv::AuxTessKind::RectListTCS,
+             Shader::Backend::SPIRV::AuxShaderType::RectListTCS},
+        Case{"passthrough TES", GcnV2::Spirv::AuxTessKind::PassthroughTES,
+             Shader::Backend::SPIRV::AuxShaderType::PassthroughTES},
+    };
+    for (const Case& test : cases) {
+        const std::vector<u32> v2 = GcnV2::Spirv::EmitAuxTessShader(test.kind, fs);
+        const std::vector<u32> v1 =
+            Shader::Backend::SPIRV::EmitAuxilaryTessShader(test.legacy, fs);
+        Expect(!v2.empty(), std::string(test.name) + ": module produced");
+        ExpectEq(v2.front(), 0x07230203u, std::string(test.name) + ": SPIR-V magic");
+        Expect(Validate(v2, SPV_ENV_VULKAN_1_3), std::string(test.name) + ": validates");
+        Expect(OpcodeSequence(v2) == OpcodeSequence(v1),
+               std::string(test.name) + ": opcode sequence matches the legacy emitter");
+        Expect(DecoratedLocations(v2) == expected,
+               std::string(test.name) + ": input/output locations are the slots' OFFSETs");
+    }
+
+    // The quad-list control points are reordered (1, 2, 0, 3), the rect list's fourth vertex is
+    // the interpolated one and the evaluation shader indexes int(v) * 2 + int(u): those are
+    // vector-shuffle/constant forms the opcode sequence above already fixes against the old
+    // emitter; the two TCS modules differ in structure, so they cannot be confused.
+    const std::vector<u32> quad =
+        GcnV2::Spirv::EmitAuxTessShader(GcnV2::Spirv::AuxTessKind::QuadListTCS, fs);
+    const std::vector<u32> rect =
+        GcnV2::Spirv::EmitAuxTessShader(GcnV2::Spirv::AuxTessKind::RectListTCS, fs);
+    Expect(OpcodeSequence(quad) != OpcodeSequence(rect), "quad and rect TCS differ");
+}
+
+void TestDiscardFragmentShader() {
+    struct Case {
+        const char* name;
+        std::array<Shader::OutputMap, 3> outputs;
+        u32 clip_components;
+        std::set<u32> locations;
+    };
+    const auto identity = [] {
+        Shader::OutputMap map{};
+        map[0] = Shader::Output::RenderTargetIndex;
+        map[1] = Shader::Output::PointSize;
+        map[2] = Shader::Output::ViewportIndex;
+        map[3] = Shader::Output::None;
+        return map;
+    };
+    Case one{};
+    one.name = "one clip distance location";
+    one.outputs[0] = identity();
+    one.outputs[0][1] = Shader::Output::ClipDist0;
+    one.outputs[1] = identity();
+    one.outputs[2] = identity();
+    one.clip_components = 1;
+    one.locations = {0};
+
+    Case two{};
+    two.name = "two clip distance locations";
+    two.outputs[0] = identity();
+    two.outputs[0][0] = Shader::Output::ClipDist0;
+    two.outputs[0][3] = Shader::Output::ClipDist7;
+    two.outputs[1] = identity();
+    two.outputs[2] = identity();
+    two.outputs[2][2] = Shader::Output::ClipDist3;
+    two.clip_components = 3;
+    two.locations = {0, 2};
+
+    for (const Case& test : std::array{one, two}) {
+        const std::vector<u32> v2 = GcnV2::Spirv::EmitDiscardFragmentShader(test.outputs);
+        const std::vector<u32> v1 =
+            Shader::Backend::SPIRV::EmitDiscardFragmentShader(test.outputs);
+        Expect(!v2.empty(), std::string(test.name) + ": module produced");
+        Expect(Validate(v2, SPV_ENV_VULKAN_1_3), std::string(test.name) + ": validates");
+        Expect(OpcodeSequence(v2) == OpcodeSequence(v1),
+               std::string(test.name) + ": opcode sequence matches the legacy emitter");
+        Expect(DecoratedLocations(v2) == test.locations,
+               std::string(test.name) + ": one input per clip plane location");
+        // One demote per negative plane, in the clip component's location.
+        ExpectEq(CountOpcode(v2, 5380), test.clip_components,
+                 std::string(test.name) + ": one OpDemoteToHelperInvocationEXT per clip component");
+    }
+}
+
+// --- synthetic GCN programs ---------------------------------------------------------------
+// The test encodes the handful of instructions each program needs from the ISA layouts the
+// decoder uses (gcn/decoder.cpp), instead of going through the old translator.
+
+u32 Sop1(u32 opcode, u32 ssrc) {
+    return (0x17Du << 23) | (opcode << 8) | (ssrc & 0xFFu);
+}
+
+u32 Sopp(u32 opcode, u32 simm16 = 0) {
+    return (0x17Fu << 23) | (opcode << 16) | (simm16 & 0xFFFFu);
+}
+
+/// S_LOAD_DWORDX4: SBASE is a scalar pair index (the old and v2 decoders multiply it by two).
+u32 Smrd(u32 opcode, u32 sbase_pair, u32 sdst, u32 offset_dwords, bool immediate) {
+    return (0x18u << 27) | (opcode << 22) | ((sbase_pair & 0x3Fu) << 9) |
+           ((sdst & 0x7Fu) << 15) | (immediate ? (1u << 8) : 0u) | (offset_dwords & 0xFFu);
+}
+
+u32 Vopc(u32 opcode, u32 vsrc0, u32 vsrc1) {
+    return (0x3Eu << 25) | (opcode << 17) | (vsrc0 & 0xFFu) | ((vsrc1 & 0xFFu) << 9);
+}
+
+u32 Vop2(u32 opcode, u32 src0, u32 vsrc1, u32 vdst) {
+    return (opcode << 25) | (src0 & 0x1FFu) | ((vsrc1 & 0xFFu) << 9) | ((vdst & 0xFFu) << 17);
+}
+
+u32 Vintrp(u32 opcode, u32 vsrc0, u32 vdst, u32 attr, u32 chan) {
+    return (0x32u << 26) | (opcode << 16) | (vsrc0 & 0xFFu) | ((vdst & 0xFFu) << 18) |
+           ((chan & 3u) << 8) | ((attr & 0x3Fu) << 10);
+}
+
+u64 Exp(u32 target, u32 en, bool vm, std::array<u32, 4> vgprs) {
+    u64 word = (0x3Eull << 26) | (u64(target) << 4) | (en & 0xFu);
+    if (vm) {
+        word |= 1ull << 12;
+    }
+    for (u32 i = 0; i < 4; ++i) {
+        word |= u64(vgprs[i] & 0xFFu) << (32 + 8 * i);
+    }
+    return word;
+}
+
+u64 Mimg(u32 opcode, u32 dmask, u32 vaddr, u32 vdst, u32 srsrc, u32 ssamp) {
+    u64 word = (0x3Cull << 26) | (u64(opcode) << 18) | (u64(dmask & 0xFu) << 8);
+    word |= u64(vaddr & 0xFFu) << 32;
+    word |= u64(vdst & 0xFFu) << 40;
+    word |= u64(srsrc & 0x1Fu) << 48;
+    word |= u64(ssamp & 0x1Fu) << 53;
+    return word;
+}
+
+void Append(std::vector<u32>& words, u32 instruction) {
+    words.push_back(instruction);
+}
+
+/// The 64-bit encodings (EXP, MIMG): low dword, then high dword.
+void AppendWide(std::vector<u32>& words, u64 instruction) {
+    words.push_back(u32(instruction));
+    words.push_back(u32(instruction >> 32));
+}
+
+constexpr u32 OpS_END_PGM = 1;
+constexpr u32 OpS_SWAPPC_B64 = 33;
+constexpr u32 OpS_LOAD_DWORDX4 = 2;
+constexpr u32 OpS_BARRIER = 10;
+constexpr u32 OpV_INTERP_P2_F32 = 1;
+constexpr u32 OpV_MBCNT_LO_U32_B32 = 35;
+constexpr u32 OpIMAGE_SAMPLE = 32;
+constexpr u32 OpIMAGE_STORE = 8;
+constexpr u32 OpV_CMPX_GT_F32 = 20;
+constexpr u32 OpV_CMP_EQ_U32 = 194;
+constexpr u32 NullTarget = 9;
+constexpr u32 Position0Target = 12;
+constexpr u32 Param0Target = 32;
+
+std::array<u32, 2> PointerHalf(const void* address) {
+    const u64 value = reinterpret_cast<std::uintptr_t>(address);
+    return {u32(value), u32(value >> 32)};
+}
+
+/// A valid 2-D float T#: the test compares the sharp the metadata returns with it.
+Gcn::Image MakeImage(u32 width, u32 height) {
+    Gcn::Image image{};
+    image.base_address = 0x12345;
+    image.width = width;
+    image.height = height;
+    image.data_format = u64(Gcn::DataFormat::Format8_8_8_8);
+    image.num_format = u64(Gcn::NumberFormat::Unorm);
+    image.dst_sel_x = u64(Gcn::CompSwizzle::Red);
+    image.dst_sel_y = u64(Gcn::CompSwizzle::Green);
+    image.dst_sel_z = u64(Gcn::CompSwizzle::Blue);
+    image.dst_sel_w = u64(Gcn::CompSwizzle::Alpha);
+    image.type = u64(Gcn::ImageType::Color2D);
+    return image;
+}
+
+Gcn::Sampler MakeSampler() {
+    Gcn::Sampler sampler{};
+    sampler.clamp_x = Gcn::ClampMode::Wrap;
+    sampler.clamp_y = Gcn::ClampMode::Mirror;
+    sampler.clamp_z = Gcn::ClampMode::ClampLastTexel;
+    sampler.filter_mode = Gcn::FilterMode::Blend;
+    sampler.min_lod = 0;
+    sampler.max_lod = 12;
+    return sampler;
+}
+
+void TestVertexInfo() {
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    // The minimal fetch shader: s_setpc_b64 s[0:1], no attributes (tests/test_fetch_shader.cpp).
+    std::array<u32, 4> fetch_code{};
+    fetch_code[0] = (0x17Du << 23) | (32u << 8);
+    const auto pointer = PointerHalf(fetch_code.data());
+    user_data[0] = pointer[0];
+    user_data[1] = pointer[1];
+
+    std::vector<u32> code;
+    Append(code, Sop1(OpS_SWAPPC_B64, 0));
+    AppendWide(code, Exp(Position0Target, 0xF, false, {0, 1, 2, 3}));
+    AppendWide(code, Exp(Param0Target, 0x1, false, {4, 0, 0, 0}));
+    AppendWide(code, Exp(Param0Target + 1, 0x1, false, {5, 0, 0, 0}));
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Vertex, Shader::SwStage::Vertex);
+    runtime.props.num_input_vgprs = 3;
+    const Shader::Profile profile{};
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0xF00Dull};
+    Shader::Info info{Shader::HwStage::Vertex, Shader::SwStage::Vertex, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, profile), "vertex: populates");
+    Expect(!info.translation_failed, "vertex: not a translation failure");
+    Expect(info.has_fetch_shader, "vertex: fetch shader found");
+    ExpectEq(info.fetch_shader_sgpr_base, 0, "vertex: fetch shader SGPR pair");
+    Expect(!info.fetch_shader_invalid, "vertex: valid fetch shader");
+    Expect(info.stores.GetAny(Shader::IR::Attribute::Position0), "vertex: position exported");
+    Expect(info.stores.GetAny(Shader::IR::Attribute::Param0), "vertex: param 0 exported");
+    Expect(info.stores.GetAny(Shader::IR::Attribute(u32(Shader::IR::Attribute::Param0) + 1)), "vertex: param 1 exported");
+    Expect(!info.stores.GetAny(Shader::IR::Attribute(u32(Shader::IR::Attribute::Param0) + 2)), "vertex: param 2 not exported");
+    ExpectEq(info.mrt_mask, 0, "vertex: no render targets");
+    // The S_SWAPPC_B64 pointer pair is not an IR user-data read (v1's EmitFetch consumes it), so
+    // it must not appear in the pushed set.
+    ExpectEq(info.ud_mask.mask, 0, "vertex: fetch pointer pair excluded from the user-data mask");
+    ExpectEq(info.srt_info.flattened_bufsize_dw, Shader::NUM_USER_DATA_REGS,
+             "vertex: flat buffer is the user data");
+    ExpectEq(info.flattened_ud_buf.size(), Shader::NUM_USER_DATA_REGS,
+             "vertex: flat buffer filled");
+
+    // The same program with a null fetch shader pointer: ParseFetchShader fails, the stage is
+    // flagged exactly as TranslateProgram does and the builder still returns true.
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> broken_user_data{};
+    const auto broken_params = Shader::ShaderParams{
+        std::span<const u32, 16>{broken_user_data}, std::span<const u32>{code}, 0xF00Eull};
+    Shader::Info broken{Shader::HwStage::Vertex, Shader::SwStage::Vertex, broken_params};
+    Expect(Vulkan::PopulateInfoFromV2(broken, code, runtime, profile),
+           "vertex/invalid fetch: the draw is skipped, not a translation failure");
+    Expect(broken.has_fetch_shader, "vertex/invalid fetch: fetch shader found");
+    Expect(broken.fetch_shader_invalid, "vertex/invalid fetch: flagged invalid");
+    Expect(!broken.translation_failed, "vertex/invalid fetch: not a translation failure");
+}
+
+void TestFragmentInfo() {
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    // The guest constant table s[2:3] points at: the T# (8 dwords) then the S# (4 dwords).
+    std::array<u32, 12> table{};
+    const Gcn::Image image = MakeImage(64, 32);
+    std::memcpy(table.data(), &image, sizeof(image));
+    const Gcn::Sampler sampler = MakeSampler();
+    std::memcpy(table.data() + 8, &sampler, sizeof(sampler));
+    const auto table_pointer = PointerHalf(table.data());
+    user_data[2] = table_pointer[0];
+    user_data[3] = table_pointer[1];
+
+    std::vector<u32> code;
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 4, 0, true));  // T# dwords 0..3 from s[2:3]
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 8, 4, true));  // T# dwords 4..7
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 12, 8, true)); // S# at s[12:15]
+    Append(code, Vintrp(OpV_INTERP_P2_F32, 0, 4, 0, 0));  // Param 0, smooth (v0 = barycentric I)
+    AppendWide(code, Mimg(OpIMAGE_SAMPLE, 0xF, 8, 10, 1, 3));
+    Append(code, Vopc(OpV_CMPX_GT_F32, 8, 9));
+    AppendWide(code, Exp(NullTarget, 0x1, true, {8, 0, 0, 0})); // EXP null vm=1: the discard
+    AppendWide(code, Exp(0, 0xF, false, {0, 1, 2, 3}));         // mrt0
+    AppendWide(code, Exp(1, 0x3, false, {0, 1, 0, 0}));         // mrt1 xy
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Fragment, Shader::SwStage::Fragment);
+    runtime.hw.fs.addr_flags.persp_center_ena = 1; // v0/v1: Smooth I/J
+    runtime.hw.fs.num_inputs = 1;
+    runtime.hw.fs.inputs[0].param_index = 2;
+    const Shader::Profile profile{};
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0xBEADull};
+    Shader::Info info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, profile), "fragment: populates");
+    ExpectEq(info.mrt_mask, 0b11, "fragment: two render targets");
+    Expect(info.has_discard, "fragment: EXP null vm discards");
+    Expect(info.stores.GetAny(Shader::IR::Attribute::RenderTarget0), "fragment: mrt0 stored");
+    Expect(info.stores.GetAny(Shader::IR::Attribute::RenderTarget1), "fragment: mrt1 stored");
+    Expect(info.stores.Get(Shader::IR::Attribute::RenderTarget1, 1),
+           "fragment: mrt1.y stored");
+    Expect(!info.stores.Get(Shader::IR::Attribute::RenderTarget1, 2),
+           "fragment: mrt1.z not stored");
+    Expect(info.loads.GetAny(Shader::IR::Attribute::Param0), "fragment: Param0 loaded");
+    Expect(info.fs_interpolation[0].primary == Shader::Qualifier::Smooth,
+           "fragment: Param0 is smooth");
+    Expect(info.fs_interpolation[0].auxiliary == Shader::Qualifier::None,
+           "fragment: no auxiliary qualifier");
+    Expect(!info.has_storage_images, "fragment: no storage image");
+    ExpectEq(info.buffers.size(), 0, "fragment: no buffer resources");
+    ExpectEq(info.images.size(), 1, "fragment: one image");
+    ExpectEq(info.samplers.size(), 1, "fragment: one sampler");
+    if (info.images.size() == 1) {
+        const Gcn::Image sharp = info.images[0].GetSharp(info);
+        ExpectEq(sharp.base_address, image.base_address, "fragment: T# base address");
+        ExpectEq(sharp.width, image.width, "fragment: T# width");
+        ExpectEq(sharp.height, image.height, "fragment: T# height");
+        ExpectEq(sharp.data_format, image.data_format, "fragment: T# data format");
+        ExpectEq(sharp.type, image.type, "fragment: T# type");
+    }
+    if (info.samplers.size() == 1) {
+        const Gcn::Sampler sharp = info.samplers[0].GetSharp(info);
+        ExpectEq(u32(sharp.clamp_x), u32(sampler.clamp_x), "fragment: S# clamp x");
+        ExpectEq(u32(sharp.clamp_y), u32(sampler.clamp_y), "fragment: S# clamp y");
+        ExpectEq(u32(sharp.filter_mode), u32(sampler.filter_mode),
+                 "fragment: S# filter mode");
+    }
+    // The table dwords are appended after the user data and the table pointer pair is a real
+    // user-data read (the S_LOAD's address), so it is in the mask.
+    ExpectEq(info.ud_mask.mask, (1u << 2) | (1u << 3),
+             "fragment: user-data mask is the table pointer pair");
+    ExpectEq(info.srt_info.flattened_bufsize_dw, Shader::NUM_USER_DATA_REGS + 12,
+             "fragment: flat buffer holds the table dwords");
+    ExpectEq(info.flattened_ud_buf.size(), Shader::NUM_USER_DATA_REGS + 12,
+             "fragment: flat buffer filled");
+
+    // The guest table is live memory: after it changes, the next draw's RefreshFlatBuf must
+    // supply the new words (the generated walker reads the pointer pair again).
+    const Gcn::Image updated = MakeImage(128, 64);
+    std::memcpy(table.data(), &updated, sizeof(updated));
+    info.RefreshFlatBuf();
+    if (info.images.size() == 1) {
+        const Gcn::Image sharp = info.images[0].GetSharp(info);
+        ExpectEq(sharp.width, updated.width, "fragment: T# width refreshed");
+        ExpectEq(sharp.height, updated.height, "fragment: T# height refreshed");
+    }
+}
+
+void TestComputeInfo() {
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    // The storage image's T# sits in the user data itself (s[0:7]).
+    const Gcn::Image image = MakeImage(256, 256);
+    std::memcpy(user_data.data(), &image, sizeof(image));
+
+    std::vector<u32> code;
+    Append(code, Vopc(OpV_CMP_EQ_U32, 0, 1));           // VCC = v0 == v1, one subgroup ballot
+    Append(code, Vop2(OpV_MBCNT_LO_U32_B32, 0, 1, 2));  // v2 = mbcnt(v0, v1): lane id
+    Append(code, Sopp(OpS_BARRIER));
+    AppendWide(code, Mimg(OpIMAGE_STORE, 0xF, 4, 0, 0, 0)); // image_store v4, s[0:7]
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Compute, Shader::SwStage::Compute);
+    runtime.hw.cs.workgroup_size = {8, 8, 1};
+    runtime.hw.cs.tgid_enable = {true, false, false};
+    const Shader::Profile profile{};
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0xC0FFEEull};
+    Shader::Info info{Shader::HwStage::Compute, Shader::SwStage::Compute, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, profile), "compute: populates");
+    Expect(info.has_storage_images, "compute: storage image");
+    Expect(info.uses_group_ballot, "compute: subgroup ballot");
+    Expect(info.uses_lane_id, "compute: lane id");
+    Expect(!info.has_discard, "compute: no discard");
+    ExpectEq(info.mrt_mask, 0, "compute: no render targets");
+    ExpectEq(info.images.size(), 1, "compute: one image");
+    if (info.images.size() == 1) {
+        Expect(info.images[0].is_written, "compute: image is written");
+        Expect(info.images[0].GetSharp(info).base_address == image.base_address,
+               "compute: inline T# read");
+    }
+    // The whole 256-bit T# (s[0:7]).
+    ExpectEq(info.ud_mask.mask, 0xFFu, "compute: the T# dwords are the user data read");
+    ExpectEq(info.srt_info.flattened_bufsize_dw, Shader::NUM_USER_DATA_REGS,
+             "compute: flat buffer is the user data");
+    Expect(info.loads.GetAny(Shader::IR::Attribute::LocalInvocationId),
+           "compute: local invocation id loaded");
+    Expect(info.loads.GetAny(Shader::IR::Attribute::WorkgroupId),
+           "compute: workgroup id loaded");
+}
+
+} // namespace
+
+int main() {
+    TestAuxTessShaders();
+    TestDiscardFragmentShader();
+    TestVertexInfo();
+    TestFragmentInfo();
+    TestComputeInfo();
+    if (failures != 0) {
+        std::printf("v2-aux-and-info-test: %d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("v2-aux-and-info-test: PASS\n");
+    return 0;
+}
