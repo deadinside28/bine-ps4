@@ -2104,18 +2104,37 @@ void Rasterizer::PrintPipeStats() {
                 (draw_pipe->drains - last_drains) / seconds,
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
-    static u64 last_state_skips = 0, last_state_updates = 0;
+    static u64 last_state_skips = 0, last_state_mask_only = 0, last_state_updates = 0;
     const u64 state_skips = BbStats::fast_draw_state_skips.load(std::memory_order_relaxed);
+    const u64 state_mask_only = BbStats::fast_draw_state_mask_only.load(std::memory_order_relaxed);
     const u64 state_updates = BbStats::fast_draw_state_updates.load(std::memory_order_relaxed);
-    if (state_skips != last_state_skips || state_updates != last_state_updates) {
+    if (state_skips != last_state_skips || state_mask_only != last_state_mask_only ||
+        state_updates != last_state_updates) {
         const double draws = double((state_skips - last_state_skips) +
+                                    (state_mask_only - last_state_mask_only) +
                                     (state_updates - last_state_updates));
-        std::printf("  BB_FAST_DRAW_STATE: %.1f%% of draws reused the dynamic state (%llu skipped, "
-                    "%llu rebuilt)\n",
-                    draws > 0 ? 100.0 * double(state_skips - last_state_skips) / draws : 0.0,
-                    (unsigned long long)state_skips, (unsigned long long)state_updates);
+        std::printf("  BB_FAST_DRAW_STATE: %.1f%% of draws reused the dynamic state (%.1f%% "
+                    "changed only the colour write masks; %llu skipped, %llu mask-only, %llu "
+                    "rebuilt)\n",
+                    draws > 0 ? 100.0 * double((state_skips - last_state_skips) +
+                                               (state_mask_only - last_state_mask_only)) / draws
+                              : 0.0,
+                    draws > 0 ? 100.0 * double(state_mask_only - last_state_mask_only) / draws
+                              : 0.0,
+                    (unsigned long long)state_skips, (unsigned long long)state_mask_only,
+                    (unsigned long long)state_updates);
         last_state_skips = state_skips;
+        last_state_mask_only = state_mask_only;
         last_state_updates = state_updates;
+    }
+    const u64 state_verify_hits =
+        BbStats::fast_draw_state_verify_hits.load(std::memory_order_relaxed);
+    const u64 state_verify_mismatches =
+        BbStats::fast_draw_state_verify_mismatches.load(std::memory_order_relaxed);
+    if (state_verify_hits != 0 || state_verify_mismatches != 0) {
+        std::printf("  BB_FAST_DRAW_STATE=verify: %llu skips checked, %llu mismatches\n",
+                    (unsigned long long)state_verify_hits,
+                    (unsigned long long)state_verify_mismatches);
     }
     std::printf("  drains by reason/s:");
     for (u32 r = 0; r < DrawPipe::NumReasons; ++r) {

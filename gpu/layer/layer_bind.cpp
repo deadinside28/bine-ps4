@@ -449,6 +449,30 @@ bool BufferCache::BindMemoOn() {
     return on;
 }
 
+bool BufferCache::BindMemoFastOn() {
+    static const bool on = !bb_env_off("BB_BIND_MEMO_FAST");
+    return on;
+}
+
+bool BufferCache::BindMemoFastVerify() {
+    static const bool verify = [] {
+        const char* value = bb_env("BB_BIND_MEMO_FAST");
+        const bool on = value && std::string_view{value} == "verify";
+        if (on) {
+            std::atexit([] {
+                std::printf("Bind memo fast path verify: %llu same-frame in-place hits checked, "
+                            "%llu mismatches\n",
+                            (unsigned long long)BbStats::bind_memo_verify_hits.load(
+                                std::memory_order_relaxed),
+                            (unsigned long long)BbStats::bind_memo_verify_mismatches.load(
+                                std::memory_order_relaxed));
+            });
+        }
+        return on;
+    }();
+    return verify;
+}
+
 BufferCache::BindMemoStamp BufferCache::BindMemoStampNow(VAddr address, u64 size) {
     BindMemoStamp stamp{.global = BbMem::cpu_change_epoch.load(std::memory_order_acquire)};
     if (BbMem::ChunkEpoch::GetMode() != BbMem::ChunkEpoch::Mode::Off &&
@@ -590,7 +614,11 @@ void BufferCache::StoreBindMemo(VAddr address, u64 size, const BindMemoStamp& st
     if (memo.shadow) {
         *memo.shadow = chunk_epoch;
     }
-    memo.value = {.buffer = buffer, .offset = offset, .vram = vram};
+    memo.value = {.buffer = buffer,
+                  .offset = offset,
+                  .vram = vram,
+                  .frame = static_cast<u32>(
+                      BbStats::frame_number.load(std::memory_order_relaxed))};
 }
 
 bool BufferCache::LayerEligible(u64 block) {

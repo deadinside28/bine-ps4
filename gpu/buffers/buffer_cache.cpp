@@ -4,6 +4,7 @@
 #include <chrono>
 #include "shim/bb_env.h"
 #include <array>
+#include <cstdio>
 #include <map>
 #include <unordered_map>
 #include <algorithm>
@@ -364,11 +365,39 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
         BbStats::write_shadow_hits.fetch_add(1, std::memory_order_relaxed);
         return *bine_shadow;
     };
+    // BB_BIND_MEMO_FAST=verify: the memo's answer against the full path's, counted and logged.
+    // The full path for a pure in-place answer is LayerBind's LayerInPlace: the same (buffer,
+    // offset) the memo holds (before bine_smallToVram, which both paths share).
+    std::optional<std::pair<const Buffer*, u64>> bine_bindMemoVerify;
+    const auto bine_checkBindMemo = [&](const std::pair<const Buffer*, u64>& bine_bound) {
+        if (!bine_bindMemoVerify) {
+            return;
+        }
+        const bool bine_same = bine_bound == *bine_bindMemoVerify;
+        (bine_same ? BbStats::bind_memo_verify_hits : BbStats::bind_memo_verify_mismatches)
+            .fetch_add(1, std::memory_order_relaxed);
+        if (!bine_same) {
+            std::fprintf(stderr,
+                         "Bind memo fast path verify: %#llx+%#x the full path bound %p+%llu, the "
+                         "memo had %p+%llu\n",
+                         (unsigned long long)bine_deviceAddr, bine_size,
+                         static_cast<const void*>(bine_bound.first),
+                         (unsigned long long)bine_bound.second,
+                         static_cast<const void*>(bine_bindMemoVerify->first),
+                         (unsigned long long)bine_bindMemoVerify->second);
+        }
+        bine_bindMemoVerify.reset();
+    };
     // BB_SUBM_CONSTS=1: a small constant whose slice slides along a ring misses the memo every
     // time, and the miss costs a trap pass and a full LayerBind; the in-place lookup below is
     // memoized by range and already what such a binding takes.
+    // BB_BIND_MEMO_FAST: the memo never holds a small reading binding that is neither mirrored
+    // nor a constant bound in place (those are stream copies): the probe, Maintain and the trap
+    // pass for them were 29.5% of its lookups, all misses.
     if (LayerMode() && !bine_isWritten && !bine_isTexelBuffer && !bine_stats && BindMemoOn() &&
-        !in_place_direct) {
+        !in_place_direct &&
+        (bine_size > STREAM_THRESHOLD || ConstantsInPlace() || !BindMemoFastOn() ||
+         LayerMirrored(bine_deviceAddr, bine_size))) {
         // A reading binding resolved before, with nothing changed since (BindMemo).
         if (maintained_epoch != packet_epoch) {
             Maintain();
@@ -392,6 +421,22 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
             NoteBindMemo(0);
             return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
         }
+        // BB_BIND_MEMO_FAST: an in-place answer does not depend on what the CPU wrote elsewhere
+        // since; it stays right for the rest of the frame it was resolved in. =0 keeps the old
+        // epoch-only rule (the A arm of an A/B on one binary).
+        const u32 bine_curFrame =
+            static_cast<u32>(BbStats::frame_number.load(std::memory_order_relaxed));
+        if (bine_othersMatch && !bine_memo.value.vram && bine_memo.value.frame == bine_curFrame &&
+            BindMemoFastOn()) {
+            if (BindMemoFastVerify()) {
+                bine_bindMemoVerify = {bine_memo.value.buffer, bine_memo.value.offset};
+            } else {
+                BbStats::bound_in_place_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+                BbStats::bind_memo_frame_hits.fetch_add(1, std::memory_order_relaxed);
+                NoteBindMemo(0);
+                return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
+            }
+        }
         if (!bine_memo.shadow && bine_addrGenMatch &&
             !(bine_memo.key.epoch & BbMem::ChunkEpoch::GlobalFlag) &&
             BindMemoHolds(bine_memo.key, bine_deviceAddr, bine_size)) {
@@ -406,6 +451,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
             (bine_memo.value.vram ? BbStats::bound_vram_bytes : BbStats::bound_in_place_bytes)
                 .fetch_add(bine_size, std::memory_order_relaxed);
             NoteBindMemo(0);
+            bine_bindMemoVerify.reset(); // the memo held by its epoch: not the frame rule's case
             return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
         }
         NoteBindMemo(bine_memo.key.address != bine_deviceAddr || bine_memo.key.size != bine_size ? 1
@@ -422,13 +468,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
         bine_size <= STREAM_THRESHOLD && !LayerMirrored(bine_deviceAddr, bine_size)) {
         if (const auto bine_bound = LayerInPlace(bine_deviceAddr, bine_size)) {
             BbStats::bound_in_place_bytes.fetch_add(bine_size, std::memory_order_relaxed);
+            bine_checkBindMemo(*bine_bound);
             return *bine_bound;
         }
     }
     if (LayerMode() && (bine_isWritten || bine_size > STREAM_THRESHOLD || ConstantsInPlace() ||
                         IsRegionGpuModified(bine_deviceAddr, bine_size) || LayerMirrored(bine_deviceAddr, bine_size))) {
         if (const auto bine_bound = LayerBind(bine_deviceAddr, bine_size, bine_isWritten, bine_isTexelBuffer)) {
+            bine_checkBindMemo(*bine_bound);
             return bine_smallToVram(*bine_bound);
+        }
+        if (bine_bindMemoVerify) {
+            // The memo said in place; LayerBind declined (the range is not one chunk buffer now).
+            BbStats::bind_memo_verify_mismatches.fetch_add(1, std::memory_order_relaxed);
+            bine_bindMemoVerify.reset();
         }
         if (!bine_isWritten && !bine_isTexelBuffer) {
             if (const auto bine_stitched = LayerStitch(bine_deviceAddr, bine_size)) {
@@ -436,6 +489,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
             }
         }
         NoteLayerMiss(bine_deviceAddr, bine_size, bine_isWritten);
+    }
+    if (bine_bindMemoVerify) {
+        // The full path did not take LayerBind at all (the layer changed under the memo).
+        BbStats::bind_memo_verify_mismatches.fetch_add(1, std::memory_order_relaxed);
+        bine_bindMemoVerify.reset();
     }
     thread_local std::array<InPlaceMemo, 256> bine_inPlaceReads{};
     const u64 bine_memoFirst = bine_deviceAddr >> block_shift;

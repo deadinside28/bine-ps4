@@ -4,6 +4,8 @@
 // stencil, primitive assembly, rasterization, blending), set on the scheduler's DynamicState
 // (only what changed is recorded), and debug markers.
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include "shim/bb_env.h"
@@ -93,9 +95,10 @@ bool UsesOpValue(Gcn::StencilFunc fail, Gcn::StencilFunc zpass, Gcn::StencilFunc
 void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
                                            const bool is_indexed,
                                            const DrawBindingContext& ctx) {
+    const auto mode = Toggles::FastDrawStateModeNow();
     // The verify paths replay draws with their own dynamic state (and call UpdateDynamicState
     // directly): the cache cannot describe the command buffer any more.
-    if (!Toggles::FastDrawState() || ShaderV2::Verify() || ShaderV2::Verify2()) {
+    if (mode == Toggles::FastDrawStateMode::Off || ShaderV2::Verify() || ShaderV2::Verify2()) {
         UpdateDynamicState(pipeline, is_indexed, ctx);
         dyn_state_cache.valid = false;
         return;
@@ -103,27 +106,104 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
     // The packet's epoch changes only when its dirty register blocks touch viewports, scissors,
     // depth/stencil, blend or primitive state. The command buffer's own state (invalidated by a
     // new pass, a cut, a copy shader...) and the inputs not carried by the registers must also
-    // agree: the pipeline's colour write masks, the feedback loop, the upscaler's target scale
-    // and the draw's sub-pixel jitter.
-    const bool same = DrawPipe::OnStageB() && dyn_state_cache.valid &&
-                      packet_dyn_state_epoch == dyn_state_cache.epoch &&
-                      pipeline == dyn_state_cache.pipeline &&
-                      is_indexed == dyn_state_cache.indexed &&
-                      ctx.attachment_feedback_loop == dyn_state_cache.feedback_loop &&
-                      std::memcmp(draw_jitter.data(), dyn_state_cache.jitter.data(),
-                                  sizeof(draw_jitter)) == 0 &&
-                      std::memcmp(target_scale.data(), dyn_state_cache.scale.data(),
-                                  sizeof(target_scale)) == 0 &&
-                      !scheduler.GetDynamicState().AnyDirty();
-    if (same) {
-        BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
+    // agree: the feedback loop, the upscaler's target scale and the draw's sub-pixel jitter.
+    const bool base_same = DrawPipe::OnStageB() &&
+                           dyn_state_cache.SameBase(packet_dyn_state_epoch, is_indexed,
+                                                    ctx.attachment_feedback_loop, draw_jitter,
+                                                    target_scale,
+                                                    !scheduler.GetDynamicState().AnyDirty());
+    const bool verify = mode == Toggles::FastDrawStateMode::Verify;
+    if (mode == Toggles::FastDrawStateMode::Pipeline) {
+        // BB_FAST_DRAW_STATE=pipeline: the keying before the colour write masks replaced the
+        // pipeline pointer (every pipeline switch rebuilds the state). The same binary serves
+        // both arms of an A/B; =0 remains the reference that rebuilds at every draw.
+        const bool same = base_same && dyn_state_cache.pipeline == pipeline;
+        if (same) {
+            BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        UpdateDynamicState(pipeline, is_indexed, ctx);
+        BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
+        if (DrawPipe::OnStageB()) {
+            dyn_state_cache = {.epoch = packet_dyn_state_epoch,
+                               .write_masks = pipeline->GetGraphicsKey().write_masks,
+                               .pipeline = pipeline,
+                               .indexed = is_indexed,
+                               .feedback_loop = ctx.attachment_feedback_loop,
+                               .jitter = draw_jitter,
+                               .scale = target_scale,
+                               .valid = true};
+        } else {
+            // This thread set the command buffer's state; stage B's cache no longer describes it.
+            dyn_state_cache.valid = false;
+        }
+        return;
+    }
+    // UpdateDynamicState reads one field from the pipeline: the colour write masks. Bloodborne
+    // switches pipeline for 62% of draws with the same masks; those draws need no rebuild.
+    const auto& write_masks = pipeline->GetGraphicsKey().write_masks;
+    if (base_same && write_masks == dyn_state_cache.write_masks) {
+        if (!verify) {
+            BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // Rebuilding from the same inputs must change nothing (BB_FAST_DRAW_STATE=verify).
+        static const bool armed = [] {
+            std::atexit([] {
+                std::printf("Fast draw state verify: %llu skips checked, %llu mismatches\n",
+                            (unsigned long long)BbStats::fast_draw_state_verify_hits.load(
+                                std::memory_order_relaxed),
+                            (unsigned long long)BbStats::fast_draw_state_verify_mismatches.load(
+                                std::memory_order_relaxed));
+            });
+            return true;
+        }();
+        (void)armed;
+        UpdateDynamicStateWithoutMasks(is_indexed, ctx);
+        scheduler.GetDynamicState().SetColorWriteMasks(write_masks);
+        if (!scheduler.GetDynamicState().AnyDirty()) {
+            BbStats::fast_draw_state_verify_hits.fetch_add(1, std::memory_order_relaxed);
+            BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        BbStats::fast_draw_state_verify_mismatches.fetch_add(1, std::memory_order_relaxed);
+        // The setters changed something the cache said would not: record it as an unskipped draw.
+        CommitDynamicState();
+        BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
+        dyn_state_cache = {.epoch = packet_dyn_state_epoch,
+                           .write_masks = write_masks,
+                           .indexed = is_indexed,
+                           .feedback_loop = ctx.attachment_feedback_loop,
+                           .jitter = draw_jitter,
+                           .scale = target_scale,
+                           .valid = true};
+        return;
+    }
+    if (base_same) {
+        // Only the colour write masks differ: record that one change.
+        if (verify) {
+            UpdateDynamicStateWithoutMasks(is_indexed, ctx);
+            const bool others_changed = scheduler.GetDynamicState().AnyDirty();
+            (others_changed ? BbStats::fast_draw_state_verify_mismatches
+                            : BbStats::fast_draw_state_verify_hits)
+                .fetch_add(1, std::memory_order_relaxed);
+        }
+        scheduler.GetDynamicState().SetColorWriteMasks(write_masks);
+        CommitDynamicState();
+        dyn_state_cache.write_masks = write_masks;
+        BbStats::fast_draw_state_mask_only.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     UpdateDynamicState(pipeline, is_indexed, ctx);
     BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
     if (DrawPipe::OnStageB()) {
-        dyn_state_cache = {packet_dyn_state_epoch, pipeline, is_indexed,
-                           ctx.attachment_feedback_loop, draw_jitter, target_scale, true};
+        dyn_state_cache = {.epoch = packet_dyn_state_epoch,
+                           .write_masks = write_masks,
+                           .indexed = is_indexed,
+                           .feedback_loop = ctx.attachment_feedback_loop,
+                           .jitter = draw_jitter,
+                           .scale = target_scale,
+                           .valid = true};
     } else {
         // This thread set the command buffer's state; stage B's cache no longer describes it.
         dyn_state_cache.valid = false;
@@ -133,11 +213,23 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
                                     const DrawBindingContext& ctx) const {
     BB_SECTION(UpdateDynamicState);
+    UpdateDynamicStateWithoutMasks(is_indexed, ctx);
+    scheduler.GetDynamicState().SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    CommitDynamicState();
+}
+
+void Rasterizer::UpdateDynamicStateWithoutMasks(const bool is_indexed,
+                                                const DrawBindingContext& ctx) const {
     UpdateViewportScissorState();
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
     UpdateRasterizationState();
-    UpdateColorBlendingState(pipeline, ctx);
+    auto& dynamic_state = scheduler.GetDynamicState();
+    dynamic_state.SetBlendConstants(Regs().blend_constants);
+    dynamic_state.SetAttachmentFeedbackLoopEnabled(ctx.attachment_feedback_loop);
+}
+
+void Rasterizer::CommitDynamicState() const {
     scheduler.GetDynamicState().CommitWith(
         instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
         instance.IsAttachmentFeedbackLoopLayoutSupported(),
@@ -396,14 +488,6 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
 
 void Rasterizer::UpdateRasterizationState() const {
     scheduler.GetDynamicState().SetLineWidth(Regs().line_control.Width());
-}
-
-void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline,
-                                            const DrawBindingContext& ctx) const {
-    auto& dynamic_state = scheduler.GetDynamicState();
-    dynamic_state.SetBlendConstants(Regs().blend_constants);
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
-    dynamic_state.SetAttachmentFeedbackLoopEnabled(ctx.attachment_feedback_loop);
 }
 
 namespace {
