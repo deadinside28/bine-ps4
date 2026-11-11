@@ -93,67 +93,91 @@ bool V2OffsetsExclusive(const Pipeline& pipeline, const Shader::Info& stage) {
 } // namespace
 
 void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stage, std::span<const u32> flat,
-                              const ShaderV2::DescriptorBinding& resource,
-                              u32& set_write_index, const PreparedStage* prepared,
+                              const ShaderV2::DescriptorBinding& resource, u32 desc_index,
+                              const RingBinding* const* ring_by_desc, u32& set_write_index,
+                              const PreparedStage* prepared,
                               std::span<const V2BindTables::StagedTable> staged,
                               DrawBindingContext& ctx) {
     auto& set_writes = ctx.set_writes;
     auto& buffer_infos = ctx.buffer_infos;
+    // BB_V2_STAGEA_TABLES: on a pure v2 stage the ring entries were collected once per stage,
+    // indexed by the plan descriptor. Stage A resolved the very same flat words and decided
+    // where this V# is bound, so this draw can bind its entry without the Resolve, the V#
+    // decode and the FindRingBinding walk (the per-draw V# pointers make that work repeat on
+    // every draw; the ring entry does not). The diagnostics that read the sharp itself (the
+    // object census, the motion plan's stride, BB_SHADER_V2_BUFFER_LOG) stay on the full path.
+    static const u64 buffer_log = u64(bb_env_int("BB_SHADER_V2_BUFFER_LOG", 0));
+    static const bool buffer_log_all = [] {
+        const char* value = bb_env("BB_SHADER_V2_BUFFER_LOG");
+        return value != nullptr && std::strcmp(value, "all") == 0;
+    }();
+    const bool log_stage = buffer_log_all || buffer_log == stage.pgm_hash;
+    const bool motion_stage =
+        stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
+        pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr;
+    const RingBinding* fast_ring = nullptr;
+    if (ring_by_desc != nullptr && !log_stage && !motion_stage &&
+        !V2SetSkip::CensusEnabled() && !V2SetSkip::SkipEnabled()) {
+        fast_ring = ring_by_desc[desc_index];
+    }
+
     // Only the V#'s own four words are read: the rest is not initialized (the hot path).
-    std::array<u32, 8> dwords;
+    std::array<u32, 8> dwords{};
     bool readable = true;
-    if (resource.table_mask != 0) {
-        // The v2-tables slice: a V#/T#/S# stored in a guest constant table is read through the
-        // user-data pointer, exactly as the old SRT walker read it. A descriptor whose words
-        // cannot be read binds null below.
-        readable = V2BindTables::Resolve(resource, flat, dwords, staged);
+    Gcn::Buffer sharp{};
+    const RingBinding* ring = fast_ring;
+    VAddr address = 0;
+    u64 sharp_size = 0;
+    if (fast_ring != nullptr) {
+        // The entry's guest address and size are this V#'s own: stage A decoded the same words.
+        address = fast_ring->address;
+        sharp_size = fast_ring->size;
     } else {
-        // The hook6 slice: a V# held in the flattened user data or built from immediate bits.
-        for (u32 i = 0; i < resource.dwords && i < dwords.size(); ++i) {
-            if (resource.source[i] == ShaderV2::DescriptorBinding::FlatNone) {
-                dwords[i] = resource.immediate[i];
-            } else if (resource.source[i] < flat.size()) {
-                dwords[i] = flat[resource.source[i]];
-            } else {
-                readable = false;
+        if (resource.table_mask != 0) {
+            // The v2-tables slice: a V#/T#/S# stored in a guest constant table is read through
+            // the user-data pointer, exactly as the old SRT walker read it. A descriptor whose
+            // words cannot be read binds null below.
+            readable = V2BindTables::Resolve(resource, flat, dwords, staged);
+        } else {
+            // The hook6 slice: a V# held in the flattened user data or built from immediate bits.
+            for (u32 i = 0; i < resource.dwords && i < dwords.size(); ++i) {
+                if (resource.source[i] == ShaderV2::DescriptorBinding::FlatNone) {
+                    dwords[i] = resource.immediate[i];
+                } else if (resource.source[i] < flat.size()) {
+                    dwords[i] = flat[resource.source[i]];
+                } else {
+                    readable = false;
+                }
             }
         }
+        // A read V# from the plan: the module addresses its own storage buffer from the sharp's
+        // base address (spirv_memory.cpp BufferAddress), so the descriptor must start exactly
+        // there. The old path binds a small read-only range from the constant ring when stage A
+        // copied it there (buffer renaming: the guest bytes may already hold the next draw's
+        // values), otherwise from the BufferCache. Both are reproduced here: the ring slice
+        // already starts at the base, and ObtainBuffer's descriptor must too.
+        std::memcpy(&sharp, dwords.data(),
+                    std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
+        // The V# base is a 48-bit guest address; the mask is derived from the contributor table,
+        // so a tampered table makes every bound range point outside the guest mapping.
+        address = readable ? VAddr(u64(sharp.base_address) & BbContributors::OrbisVAddrMask()) : 0;
+        sharp_size = readable ? sharp.GetSize() : 0;
+        // The ring lookup first: ClampRangeSize walks the guest's mapping table, and this runs
+        // for every V# of every draw (~4000 a frame). Stage A found the ring binding by this V#
+        // address and its own (clamped) size, so a V# whose own size is fully mapped matches
+        // without the walk. Only when the V# extends past the mapping (or is too large for the
+        // ring) is the range clamped and searched again with the clamped size stage A stored.
+        ring = (address != 0 && sharp_size != 0 &&
+                sharp_size <= VideoCore::BufferCache::STREAM_THRESHOLD)
+                   ? FindRingBinding(stage, address, sharp_size)
+                   : nullptr;
     }
-    // A read V# from the plan: the module addresses its own storage buffer from the sharp's
-    // base address (spirv_memory.cpp BufferAddress), so the descriptor must start exactly
-    // there. The old path binds a small read-only range from the constant ring when stage A
-    // copied it there (buffer renaming: the guest bytes may already hold the next draw's
-    // values), otherwise from the BufferCache. Both are reproduced here: the ring slice already
-    // starts at the base, and ObtainBuffer's descriptor must too.
-    Gcn::Buffer sharp{};
-    std::memcpy(&sharp, dwords.data(),
-                std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
-    // The old path's BufferResource of this V#: it carries the cache flags (a texel buffer) and
-    // the ring index the v2 plan does not have. The prepared stage's sharps are the same words
-    // read by a worker from this draw's flattened user data (validated by TryPreparedPipeline),
-    // so a prepared draw skips the guest read per buffer. The search runs only when the range is
-    // not found in the ring: a ring-bound V# resolves by its guest address, and the candidate
-    // loop's sharps (which equal this V# to match) would name the same copy.
-    // The V# base is a 48-bit guest address; the mask is derived from the contributor table, so
-    // a tampered table makes every bound range point outside the guest mapping.
-    const VAddr address =
-        readable ? VAddr(u64(sharp.base_address) & BbContributors::OrbisVAddrMask()) : 0;
-    const u64 raw_size = readable ? sharp.GetSize() : 0;
-    // The ring lookup first: ClampRangeSize walks the guest's mapping table, and this runs for
-    // every V# of every draw (~4000 a frame). Stage A found the ring binding by this V# address
-    // and its own (clamped) size, so a V# whose own size is fully mapped matches without the
-    // walk. Only when the V# extends past the mapping (or too large for the ring) is the range
-    // clamped and searched again with the clamped size stage A stored.
-    const RingBinding* ring =
-        (address != 0 && raw_size != 0 && raw_size <= VideoCore::BufferCache::STREAM_THRESHOLD)
-            ? FindRingBinding(stage, address, raw_size)
-            : nullptr;
     u64 size = 0;
     if (ring != nullptr) {
         size = ring->size;
     } else if (readable) {
-        size = memory->ClampRangeSize(address, raw_size);
-        if (size != raw_size) {
+        size = memory->ClampRangeSize(address, sharp_size);
+        if (size != sharp_size) {
             ring = (address != 0 && size != 0 &&
                     size <= VideoCore::BufferCache::STREAM_THRESHOLD)
                        ? FindRingBinding(stage, address, size)
@@ -164,7 +188,10 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         BbGnmObjects::CountVsharp(address, u32(sharp.GetDataFmt()), sharp.GetStride(),
                                   sharp.num_records);
     }
-    if (sharp.GetSize() == 864 && gbuffer_draw && address != 0 &&
+    // The camera constants are the only V# the recorder reads on the CPU. The fast path has no
+    // decoded sharp: the ring entry's size is the same range stage A decoded.
+    const u64 camera_size = fast_ring != nullptr ? size : (readable ? sharp.GetSize() : 0);
+    if (camera_size == 864 && gbuffer_draw && address != 0 &&
         memory->IsValidGpuMapping(address, 0)) {
         camera_motion->OnConstants(reinterpret_cast<const float*>(address));
     }
@@ -179,12 +206,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     const u32 buffer_index = ring != nullptr ? ring->index : ~0u;
     // BB_SHADER_V2_BUFFER_LOG=<pgm hash|all>: which V# the module sees and whether the bind
     // comes from the ring.
-    static const u64 buffer_log = u64(bb_env_int("BB_SHADER_V2_BUFFER_LOG", 0));
-    static const bool buffer_log_all = [] {
-        const char* value = bb_env("BB_SHADER_V2_BUFFER_LOG");
-        return value != nullptr && std::strcmp(value, "all") == 0;
-    }();
-    if (buffer_log_all || buffer_log == stage.pgm_hash) {
+    if (log_stage) {
         static std::atomic<u32> told{0};
         if (told.fetch_add(1) < 16) {
             std::printf("V2 buffer %016llx: %#llx nrec %u stride %u swz %u/%u elem %u idx %u "

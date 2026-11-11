@@ -22,6 +22,7 @@
 #include "gcn/regs_raster.h"
 #include "gcn/regs_targets.h"
 #include "render/shader_v2.h"
+#include "render/v2_material_memo.h"
 #include "render/v2_set_skip.h"
 #include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/mod_params.h"
@@ -147,10 +148,12 @@ public:
         /// what makes the material key stable across the ring's rewrites.
         u16 material_inline_flat_mask = 0;
         /// The user-data roots that hold a table pointer of an image/sampler descriptor, and the
-        /// byte range of that table the descriptors read (for their ChunkEpoch digest).
+        /// byte ranges of that table the descriptors read (for their ChunkEpoch digest and the
+        /// staged snapshot hash). The ranges are sorted by root and offset and merged where they
+        /// touch, so the dynamic per-draw V# pointers between a game's S# and T# halves are not
+        /// part of the material key.
         u16 material_table_mask = 0;
-        std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_min{};
-        std::array<u32, Shader::NUM_USER_DATA_REGS> material_table_max{};
+        std::vector<MaterialTableSpan> material_spans;
         /// The plan descriptors that are not sampled images or samplers, in descriptor order.
         /// The binder's fast paths walk only these to bind tables, buffers and GDS.
         std::vector<u16> non_image_descriptors;
