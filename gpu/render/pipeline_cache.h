@@ -138,6 +138,10 @@ struct PipelineSelection {
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
+    /// The draw's arguments are in memory. gl_DrawID counts the commands of one indirect draw,
+    /// so a table module that adds it would read another row per command; such a draw keeps the
+    /// pushed row (all its commands share one draw state anyway).
+    bool indirect = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
 };

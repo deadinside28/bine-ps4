@@ -185,6 +185,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     }
     PollShaderImport();
     used_prepared = nullptr;
+    sel.indirect = indirect;
     NoteDrawTarget(liverpool->regs);
     if (prepared) {
         // The workers apply the same v2 pair gate to the modules they can see, so their key

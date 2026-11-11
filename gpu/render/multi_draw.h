@@ -117,15 +117,9 @@ struct MultiDrawState {
     u64 batch_chunk_epoch = 0;
     const void* batch_last_cmd = nullptr;
 
-    // BB_V2_TABLE_DRAW_ID: the table row in the command buffer's push block. The row of a
-    // merged series is the batch's first row and every extension names base + index, so the
-    // push is recorded once, when the batch starts (the draw path decides, not the binder: a
-    // draw that turns out not to merge still has to name its own row).
-    u64 table_row_cb_epoch = 0;
-    VkPipelineLayout table_row_layout = VK_NULL_HANDLE;
-    u32 table_row_held = 0;
-    bool table_row_valid = false;
-    /// The first row of the open series (a table pipeline with draw-id).
+    /// BB_V2_TABLE_DRAW_ID: the first row of the open series (a table pipeline with draw-id).
+    /// The row itself is pushed when the series starts; the push is not memoized because any
+    /// other draw's offset-0 push overwrites the same command-buffer state.
     u32 series_base_row = 0;
 };
 

@@ -667,7 +667,7 @@ BB_ENV(BB_V2_SMART_MIP_BIAS, TUNING, "=0 (default on, with BB_SHADER_V2=on): eve
 BB_ENV(BB_V2_UPSCALE_HINTS, TUNING, "=0 (default on, with BB_SHADER_V2=on): the temporal upscaler tells sky, full-screen passes and translucent draws by the v2 programs' roles, not by draw size alone")
 BB_ENV(BB_V2_SERIES_CENSUS, DEBUG, "=1 (with BB_V2_TABLE=1): the distribution of runs of table draws a series could merge, and why a run ends")
 BB_ENV(BB_V2_TABLE, DEBUG, "=1 (with BB_SHADER_V2=on, default off): the push constant is a row index into a set-2 storage buffer of per-draw PushData and V# {address, size}; a table pair needs both stages")
-BB_ENV(BB_V2_TABLE_DRAW_ID, TUNING, "=0 (with BB_V2_TABLE=1, default 1): a table vertex module adds gl_DrawID to the pushed row and hands it to the fragment stage as a flat varying, so a run of consecutive rows needs one push constant and merges into one multi-draw")
+BB_ENV(BB_V2_TABLE_DRAW_ID, TUNING, "=0 (with BB_V2_TABLE=1, default 1): a table vertex module adds gl_DrawID to the pushed row and hands it to the fragment stage as a flat varying, so a run of consecutive rows needs one push constant and merges into one multi-draw (indirect draws and rect/quad lists keep the pushed row)")
 BB_ENV(BB_V2_TABLE_LOG, DEBUG, "=1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault)")
 BB_ENV(BB_V2_TEX_SET_MEMO, TUNING, "=0 (default 1): disable whole-stage v2 sampled image and sampler set memoization")
 BB_ENV(BB_V2_PUSH_DEDUP, TUNING, "=1 (default 0): deduplicate per-slot v2 set-0 descriptor and push-constant words per command buffer; its bookkeeping cost more than the writes it saved (4.63 vs 4.18 us per packet in a 4-run ABBA)")

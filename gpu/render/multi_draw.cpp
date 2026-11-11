@@ -679,23 +679,16 @@ bool MultiDrawSkipIndexBuffer(Scheduler& scheduler, vk::Buffer handle, u64 offse
 }
 
 void MultiDrawEnsureTableRow(Scheduler& scheduler, const Pipeline& pipeline, u32 table_row) {
-    if (!pipeline.UsesTableDrawId() || table_row == ~0u) {
+    if (!pipeline.UsesTableDrawId() || table_row == ~u32{0}) {
         return;
     }
-    MultiDrawState& state = scheduler.GetMultiDrawState();
-    const u64 cb_epoch = scheduler.CommandBufferEpoch();
+    // No memo: push constants are one command-buffer block, and every other draw's offset-0
+    // push (another layout, another stage) overwrites these bytes. The merged path names the
+    // row once per series, so the push costs one word per batch.
     const VkPipelineLayout layout = VkPipelineLayout(pipeline.GetLayout());
-    if (state.table_row_valid && state.table_row_cb_epoch == cb_epoch &&
-        state.table_row_layout == layout && state.table_row_held == table_row) {
-        return;
-    }
     scheduler.Record([layout, table_row](vk::CommandBuffer cmdbuf) {
         cmdbuf.pushConstants(layout, AllGraphicsStageBits, 0u, u32(sizeof(u32)), &table_row);
     });
-    state.table_row_cb_epoch = cb_epoch;
-    state.table_row_layout = layout;
-    state.table_row_held = table_row;
-    state.table_row_valid = true;
 }
 
 void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pipeline* pipe,
