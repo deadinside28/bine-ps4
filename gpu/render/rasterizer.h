@@ -561,12 +561,16 @@ private:
     const Gcn::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* bine_rasterizer, const u8* bine_packet, u32 bine_size);
     struct RingBinding;
-    /// Stage A ring entries: one per guest buffer of the old walker (`NUM_BUFFERS`) plus the v2
-    /// SRT root snapshots (`NUM_USER_DATA_REGS`), which now share a packet.
+    /// Stage A ring entries: one per guest buffer of the old walker (`NUM_BUFFERS`) or, for a
+    /// pure-v2 stage with no old buffer list, one per plan V# (also capped by the plan's
+    /// `NUM_BUFFERS` slots), plus the v2 SRT root snapshots (`NUM_USER_DATA_REGS`) and the flat
+    /// record. The two buffer lists are exclusive: a stage has one or the other.
     static constexpr u32 MaxRingBindings = Shader::NUM_BUFFERS + Shader::NUM_USER_DATA_REGS + 1;
     void CollectRingBindings(const Shader::Info& bine_stage, const PreparedDraw* bine_prepared,
                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
-                             std::vector<u8>& bine_v2Roots, const Gcn::ComputeProgram* bine_cs = nullptr,
+                             std::vector<u8>& bine_v2Roots,
+                             std::span<const ShaderV2::DescriptorBinding> bine_v2Descriptors,
+                             const Gcn::ComputeProgram* bine_cs = nullptr,
                              bool bine_v2Stage = false, bool bine_v2Flat = false,
                              bool bine_v2NeedsBuffers = true,
                              const Pipeline::V2StageSummary* bine_v2Summary = nullptr);

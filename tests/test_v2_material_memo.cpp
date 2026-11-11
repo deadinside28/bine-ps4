@@ -63,8 +63,8 @@ void TestStagedKey() {
     entry.pgm_hash = pgm;
     entry.flat_hash = flat_a_hash;
     entry.chunk_hash = chunk_a;
-    assert(cache->Find(bucket_a, pgm, flat_a_hash, chunk_a, 0, 0, 0, 0) != nullptr);
-    assert(cache->Find(bucket_a, pgm, flat_b_hash, chunk_b, 0, 0, 0, 0) != nullptr);
+    assert(cache->Find(bucket_a, pgm, flat_a_hash, chunk_a, 0, 0, 0) != nullptr);
+    assert(cache->Find(bucket_a, pgm, flat_b_hash, chunk_b, 0, 0, 0) != nullptr);
 
     // A byte inside the range the descriptors read: another material, another bucket, a miss.
     table[0x10] ^= 0xFF;
@@ -75,7 +75,7 @@ void TestStagedKey() {
     assert(chunk_c != chunk_a);
     const u64 bucket_c = Vulkan::MaterialBucket(pgm, flat_c_hash, chunk_c);
     assert(bucket_c != bucket_a);
-    assert(cache->Find(bucket_c, pgm, flat_c_hash, chunk_c, 0, 0, 0, 0) == nullptr);
+    assert(cache->Find(bucket_c, pgm, flat_c_hash, chunk_c, 0, 0, 0) == nullptr);
 
     // A byte outside it does not change the key: the game rewrites the rest of the page freely.
     table[0x31] ^= 0xFF;
@@ -142,16 +142,16 @@ void TestBundleCache() {
     }
     for (u64 i = 0; i < Vulkan::V2MaterialBundleCache::Sets * Vulkan::V2MaterialBundleCache::Ways;
          ++i) {
-        auto* entry = cache->Find(i, 0x1000 + i, i, chunk, state, wide, epoch, border);
+        auto* entry = cache->Find(i, 0x1000 + i, i, chunk, state, epoch, border);
         assert(entry != nullptr && entry->flat_hash == i);
     }
     // Every entry was found above in ascending order: set 0's ways are 0 (oldest), 512, 1024 and
     // 1536. A fifth material in the same set evicts the least recently used one, 0.
     fill(Vulkan::V2MaterialBundleCache::Sets);
-    assert(cache->Find(0, 0x1000, 0, chunk, state, wide, epoch, border) == nullptr);
-    assert(cache->Find(Vulkan::V2MaterialBundleCache::Sets, 0x1000 + Vulkan::V2MaterialBundleCache::Sets,
-                       Vulkan::V2MaterialBundleCache::Sets, chunk, state, wide, epoch,
-                       border) != nullptr);
+    assert(cache->Find(0, 0x1000, 0, chunk, state, epoch, border) == nullptr);
+    assert(cache->Find(Vulkan::V2MaterialBundleCache::Sets,
+                       0x1000 + Vulkan::V2MaterialBundleCache::Sets,
+                       Vulkan::V2MaterialBundleCache::Sets, chunk, state, epoch, border) != nullptr);
 }
 
 } // namespace
