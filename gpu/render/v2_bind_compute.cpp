@@ -820,6 +820,9 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (formats) {
         state = HashCombine(state, *formats);
     }
+    // FetchBufferFormat also lowers formatted V#s read from a constant table; FormatSalt sees
+    // only the user-data ones, so the table V#s' formats are keyed here.
+    state = HashCombine(state, ShaderV2::TableFormatsState(*info, code));
     // The module declares the images' dimensions, sampled types and storage-image formats; a
     // dispatch whose T#s differ must not reuse another's module (the cache hit path performs no
     // other format check).

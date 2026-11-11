@@ -3507,8 +3507,10 @@ void TestDataShareCounter() {
     Expect(Validate(words), "GDS counter: module validates");
     ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), 1, "GDS counter: one OpAtomicIAdd");
     ExpectEq(CountOpcode(words, spv::Op::OpAtomicISub), 1, "GDS counter: one OpAtomicISub");
-    ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformBallot), 2,
-             "GDS counter: one ballot per instruction");
+    // One ballot per GDS instruction, plus the entry EXEC: a compute wave starts with the lanes
+    // it was launched with (ballot(true) in the entry block), not with all 64.
+    ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformBallot), 3,
+             "GDS counter: one ballot per instruction and the entry EXEC");
     ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformBallotBitCount), 2,
              "GDS counter: one bit count per instruction");
     ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformShuffle), 2,

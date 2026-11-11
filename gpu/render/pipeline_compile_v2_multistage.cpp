@@ -331,10 +331,12 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
     };
     // One module per stage: the program, the switch-independent draw state of the stage itself
     // and the pipeline-wide tessellation/ring state are module content, so all of it is hashed.
-    const auto stage_state = [&](const Shader::Info& info, u64 base, u64 pipeline_state) {
+    const auto stage_state = [&](const Shader::Info& info, std::span<const u32> code, u64 base,
+                                 u64 pipeline_state) {
         u64 hash = HashCombine(base, pipeline_state);
         hash = HashCombine(hash, ShaderV2::FloatModesHash(float_modes_for(info.sw_stage)));
         hash = HashCombine(hash, ShaderV2::BufferFormatsState(info));
+        hash = HashCombine(hash, ShaderV2::TableFormatsState(info, code));
         return hash;
     };
     const u64 pipeline_state =
@@ -404,7 +406,7 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                           const GcnV2::Spirv::VertexStageInfo* vertex,
                           const GcnV2::Spirv::FragmentStageInfo* fragment, bool bindless) {
         const Shader::Info& info = *selection.infos[u32(sw)];
-        u64 hash = stage_state(info, state, pipeline_state);
+        u64 hash = stage_state(info, code, state, pipeline_state);
         if (bindless) {
             hash = ShaderV2::BindlessStageState(info, hash);
         }

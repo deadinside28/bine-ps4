@@ -13,7 +13,9 @@
 
 #include "cp/command_processor.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "common/hash.h"
 #include "render/pipeline_cache.h"
+#include "render/shader_v2.h"
 #include "shader/backend/bindings.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
@@ -110,7 +112,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         return RefreshProgramInfo(*program, *out_params, false) ? 0 : 4;
     };
     const auto match_stage = [&](Program* program, u64 expected_hash, HwStage hw, SwStage sw,
-                                 bool refresh, u32& out_perm,
+                                 bool refresh, u32& out_perm, std::span<const u32>& out_code,
                                  const std::optional<Shader::ShaderParams>& checked) -> u32 {
         std::optional<Shader::ShaderParams> local;
         if (!checked) {
@@ -161,6 +163,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             return 5;
         }
         out_perm = u32(found);
+        out_code = params.code;
         // The pipeline was selected through this program: its fetch shader variant is now known
         // to the game threads. A program preloaded from the cache publishes its metadata here on
         // the first frame, when GetProgram is never called for it.
@@ -192,6 +195,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         binding = {};
         u32 ps_perm = ~0u;
         u32 vs_perm = ~0u;
+        std::span<const u32> ps_code;
+        std::span<const u32> vs_code;
         u32 way_reason = 2;
         // The permutations are selected for the draw's motion state (BuildRuntimeInfo carries
         // it), and motion is decided from the vertex program's resources: refresh that program
@@ -208,7 +213,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         // The stage order of RememberSelection: Fragment first, then Vertex.
         if (h.ps != nullptr) {
             if ((way_reason = match_stage(h.ps, h.ps_hash, HwStage::Fragment, SwStage::Fragment,
-                                          true, ps_perm, std::nullopt)) != 0) {
+                                          true, ps_perm, ps_code, std::nullopt)) != 0) {
                 if (way_reason == 2) {
                     h.valid = false; // the memory the program was in holds something else
                 }
@@ -231,7 +236,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 continue;
             }
             if ((way_reason = match_stage(h.vs, h.vs_hash, HwStage::Vertex, SwStage::Vertex,
-                                          false, vs_perm, vs_params)) != 0) {
+                                          false, vs_perm, vs_code, vs_params)) != 0) {
                 if (way_reason == 2) {
                     h.valid = false;
                 }
@@ -248,13 +253,23 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         // The pipeline the pair selected for this permutation pair and motion state. v2 stages
         // share one GraphicsPipeline across many v1 permutations: the entry, not the programs,
         // names it.
+        // The formatted V#s the stages read from constant tables are module content the
+        // permutations do not name (ShaderV2::TableFormatsState); zero for most programs.
+        u64 table_formats = 0;
+        if (h.vs != nullptr) {
+            table_formats = ShaderV2::TableFormatsState(h.vs->info, vs_code);
+        }
+        if (h.ps != nullptr) {
+            table_formats = HashCombine(table_formats,
+                                        ShaderV2::TableFormatsState(h.ps->info, ps_code));
+        }
         const size_t entry_base =
             PermEntrySet(select_key, vs_perm, ps_perm, motion) * RememberedEntryWays;
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             const RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
                 e.ps != h.ps || e.vs_perm != vs_perm || e.ps_perm != ps_perm ||
-                e.motion != u8(motion)) {
+                e.motion != u8(motion) || e.table_formats != table_formats) {
                 continue;
             }
             sel.motion = motion;
@@ -301,6 +316,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     Program* vs_prog = nullptr;
     u64 ps_hash = 0, vs_hash = 0;
     u32 ps_perm = ~0u, vs_perm = ~0u;
+    u64 ps_formats = 0, vs_formats = 0;
     for (const auto [hw, sw] : {std::pair{HwStage::Fragment, SwStage::Fragment},
                                 std::pair{HwStage::Vertex, SwStage::Vertex}}) {
         const auto* info = sel.infos[u32(sw)];
@@ -312,7 +328,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
             ++remembered_why[8];
             return;
         }
-        const u64 hash = Gcn::GetParams(*pgm).hash;
+        const Shader::ShaderParams params = Gcn::GetParams(*pgm);
+        const u64 hash = params.hash;
         const auto found = program_cache.find(hash);
         if (found == program_cache.end()) {
             ++remembered_why[8];
@@ -341,10 +358,12 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         }
         if (sw == SwStage::Fragment) {
             ps_prog = program;
+            ps_formats = ShaderV2::TableFormatsState(program->info, params.code);
             ps_hash = hash;
             ps_perm = u32(program->last_used);
         } else {
             vs_prog = program;
+            vs_formats = ShaderV2::TableFormatsState(program->info, params.code);
             vs_hash = hash;
             vs_perm = u32(program->last_used);
         }
@@ -354,6 +373,9 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         ++remembered_why[8];
         return;
     }
+    // As TryRememberedSelection hashes them: the vertex stage, then the fragment stage.
+    const u64 table_formats =
+        ps_prog != nullptr ? HashCombine(vs_formats, ps_formats) : vs_formats;
     RememberedHeader* header = nullptr;
     const size_t header_set = select_key.low & (RememberedHeaderSets - 1);
     const size_t header_base = header_set * RememberedHeaderWays;
@@ -383,7 +405,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     for (size_t way = 0; way < RememberedEntryWays; ++way) {
         RememberedEntry& e = remembered_entries[entry_base + way];
         if (e.pipeline != nullptr && e.key == select_key && e.vs == vs_prog && e.ps == ps_prog &&
-            e.vs_perm == vs_perm && e.ps_perm == ps_perm && e.motion == u8(motion)) {
+            e.vs_perm == vs_perm && e.ps_perm == ps_perm && e.motion == u8(motion) &&
+            e.table_formats == table_formats) {
             e.pipeline = pipeline;
             return;
         }
@@ -396,6 +419,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .vs_perm = vs_perm,
          .ps_perm = ps_perm,
          .motion = u8(motion),
+         .table_formats = table_formats,
          .pipeline = pipeline};
 }
 

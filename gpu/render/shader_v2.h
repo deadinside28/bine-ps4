@@ -106,6 +106,15 @@ enum class BindlessRefusal : u8 {
 /// the v2 module key has to name it exactly like the old path's BufferSpecs.
 [[nodiscard]] u64 BufferFormatsState(const Shader::Info& info);
 
+/// The formats of the stage's formatted V# buffers that live in a guest constant table (an SRT
+/// V#). The plan reads them through the table pointer when it lowers BUFFER_*_FORMAT_* (the
+/// format fetcher), so they are module content exactly like BufferFormatsState's flat V#s; the
+/// old resource discovery never saw them, so neither that state nor the old permutation names
+/// them. The program's table V#s come from its plan (BuildProgramPlan, once per program); each
+/// draw's words are read as the binder reads them (V2BindTables::Resolve). Zero for a program
+/// without such a V#.
+[[nodiscard]] u64 TableFormatsState(const Shader::Info& info, std::span<const u32> code);
+
 /// BB_V2_TABLE=1 and the device has buffer device addresses: this stage may read its PushData
 /// and V# buffers from the per-draw row (set 2), leaving the row index in the push constant.
 /// The plan still decides (TableCompatible): a written, atomic or formatted buffer keeps the
