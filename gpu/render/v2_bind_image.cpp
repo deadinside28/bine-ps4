@@ -601,12 +601,15 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // BB_V2_STAGEA_TABLES: stage A indexed a pure v2 stage's ring entries by the plan descriptor
     // (desc_index), so one pass collects them into a direct lookup. BindV2Buffer then binds the
     // entry with an array read instead of decoding the V# and scanning the ring: the per-draw V#
-    // pointers change every draw, the ring entry stage A already resolved does not. Left null for
-    // a mixed stage (old-path buffer indices), for the BB_GNM object diagnostics (they read the
+    // pointers change every draw, the ring entry stage A already resolved does not. A mixed stage
+    // (old-path buffer indices) keeps the old lookup, unless BB_V2_PLAN_RING made stage A index it
+    // by the plan descriptor as well. Left null for the BB_GNM object diagnostics (they read the
     // sharp words) and when stage A made no entries for this stage.
     std::array<const RingBinding*, V2RootRingBase> ring_by_desc{};
     const RingBinding* const* ring_by_desc_ptr = nullptr;
-    if (ring_stage != nullptr && stage.buffers.empty() && !BbGnmObjects::Enabled()) {
+    if (ring_stage != nullptr &&
+        (stage.buffers.empty() || ring_stage->indexed_by_v2_desc) &&
+        !BbGnmObjects::Enabled()) {
         for (u32 i = 0; i < ring_stage->count; ++i) {
             const RingBinding& binding = ring_stage->bindings[i];
             if (binding.index >= ring_by_desc.size()) {
