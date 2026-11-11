@@ -34,6 +34,8 @@ struct VsOutputControl;
 namespace GcnV2::Spirv {
 struct FloatModes;
 struct FragmentStageInfo;
+struct GeometryInfo;
+struct TessellationInfo;
 struct VertexStageInfo;
 } // namespace GcnV2::Spirv
 
@@ -175,10 +177,20 @@ struct DescriptorBinding {
 
 inline constexpr u32 UserDataBindingVertex = 65534;
 inline constexpr u32 UserDataBindingFragment = 65535;
+/// The tessellation and geometry stages of a multi-stage pipeline bind their flat user-data
+/// records at these, so one draw's four stages never share the descriptor.
+inline constexpr u32 UserDataBindingTessellationControl = 65533;
+inline constexpr u32 UserDataBindingTessellationEval = 65532;
+inline constexpr u32 UserDataBindingGeometry = 65531;
 
 /// The user-data binding of a software stage (u32(Shader::SwStage)); the vertex stage has its
 /// own because both stages of a draw bind different records at the same time.
 [[nodiscard]] u32 UserDataBinding(u32 sw_stage);
+
+/// The Shader::AbiV2 stage slot of a software stage (u32(Shader::SwStage)): the order the
+/// Set-0 resource, constant-table and buffer-offset ranges are laid out in. Fragment and
+/// Vertex return the slots a plain VS+PS pair always had.
+[[nodiscard]] u32 StageSlot(u32 sw_stage);
 
 /// The fragment module's VINTRP interface: bit i of `inputs` says the module reads attribute i;
 /// `locations[i]` is the input location it is bound at (the old backend's SPI_PS_INPUT_CNTL
@@ -223,7 +235,8 @@ struct Generated {
 /// bindless/surface-uv decisions, which the generated module sets). A stage adapter that needs
 /// the draw's T# before the module exists resolves this descriptor's dwords itself
 /// (V2BindTables::Resolve), which is how the image specializations are found.
-[[nodiscard]] DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, bool vertex);
+[[nodiscard]] DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource,
+                                               u32 stage_slot);
 
 /// The vertex program's draw state as the v2 VS module needs it: the fetch shader's attributes
 /// (locations, types, conversions), the old prologue's VGPR ids and the old epilogue's flags.
@@ -243,6 +256,15 @@ struct Generated {
 
 /// The hash of the fields above: the v2 module of one program differs per vertex state.
 [[nodiscard]] u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info);
+
+/// The image and sampler specializations of a hull or geometry stage. Those stages have no
+/// fetch shader or prologue VGPRs, but the module declares the plan's image types and the
+/// sampler behaviours the same way the vertex and fragment stages do (spirv_generate reads the
+/// carrier's `images`/`samplers`). The carrier's other fields stay default; its hash is
+/// VertexStageHash, which covers the two lists.
+[[nodiscard]] bool BuildAuxStageImageSpecs(const Shader::Info& info, std::span<const u32> code,
+                                           GcnV2::Spirv::VertexStageInfo& out,
+                                           std::string& reason);
 
 /// The fragment program's draw state as the v2 PS module needs it: the SPI_PS_INPUT_ADDR
 /// allocations (barycentrics, position, front face, ...), SPI_PS_INPUT_ENA, and the
@@ -281,7 +303,10 @@ void NoteRefusal(std::string reason);
                                  const GcnV2::Inject::Program* injection = nullptr,
                                  bool table = false, bool table_draw_id = false,
                                  std::optional<bool> bindless_override = std::nullopt,
-                                 u32 subgroup_size = 0);
+                                 u32 subgroup_size = 0,
+                                 const GcnV2::Spirv::TessellationInfo* tess = nullptr,
+                                 const GcnV2::Spirv::GeometryInfo* geometry = nullptr,
+                                 bool multistage = false);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,
 /// and two v2 programs (or one program with different vertex state) never share a pipeline.
@@ -308,6 +333,20 @@ void NoteRefusal(std::string reason);
 [[nodiscard]] bool PairCompatibleVertex(const Shader::Info& vs,
                                         const Shader::RuntimeInfo& vs_runtime,
                                         std::string& reason);
+
+/// The fragment half of PairCompatible, for a multi-stage pipeline whose vertex-class stage is
+/// an export or local program (a domain stage exports the fragment attributes there too). The
+/// caller passes the program that owns the fragment's varying layout and whether it writes
+/// motion vectors.
+/// The stage's bound images the v2 emitter can lower: no MSAA view, no number conversion and no
+/// sharp post op. A stage that samples anything else keeps its old module, because the v2 image
+/// type would not match the view the draw binds. Shared by the pair gate and BB_V2_MULTISTAGE.
+[[nodiscard]] bool StageImagesCompatible(const Shader::Info& stage, std::string& reason);
+
+[[nodiscard]] bool FragmentStageCompatible(
+    const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime, u64 vs_pgm_hash,
+    bool vs_motion_vectors, std::span<const Shader::PsColorBuffer> fs_key_colors,
+    const Shader::Profile& profile, const FragmentInterface& v2_fs, std::string& reason);
 
 /// Statistics: a pair was bound to v2 modules, or refused for `reason` after both modules existed.
 void NotePair(bool used, std::string reason);

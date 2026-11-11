@@ -341,13 +341,20 @@ private:
                          const GcnV2::Spirv::FragmentStageInfo* bine_fragment,
                          const GcnV2::Spirv::FloatModes& bine_floatModes,
                          const GcnV2::Inject::Program* bine_injection = nullptr, bool bine_table = false,
-                         bool bine_tableDrawId = false);
+                         bool bine_tableDrawId = false,
+                         const GcnV2::Spirv::TessellationInfo* bine_tess = nullptr,
+                         const GcnV2::Spirv::GeometryInfo* bine_geometry = nullptr,
+                         bool bine_multistage = false);
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
     [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;
     /// The pair half of the v2 gate: both modules exist and are compatible with this draw, so
     /// the selection swaps them in and marks the pipeline key. Counts refusals by reason.
     void TryV2Stages(PipelineSelection& bine_sel);
+    /// BB_V2_MULTISTAGE: the whole LsHs (local+hull+domain) or EsGs (export+geometry) pipeline
+    /// through the v2 translator, all stages or none. Called from TryV2Stages for those two
+    /// stage configurations; `selection` is left untouched when any stage is refused.
+    void TryV2MultiStage(PipelineSelection& bine_sel);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& bine_sel, Shader::HwStage bine_stage,
                                                 Shader::SwStage bine_lStage);
 
