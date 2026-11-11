@@ -114,7 +114,8 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
               const Spirv::TessellationInfo* tess = nullptr,
               const Spirv::VertexStageInfo* vertex = nullptr,
               const Spirv::FragmentStageInfo* fragment = nullptr, bool table = false,
-              const Inject::Program* injection = nullptr) {
+              const Inject::Program* injection = nullptr,
+              const Spirv::BindlessInfo* bindless = nullptr) {
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(insts, cfg, &cfg_error)) {
@@ -157,7 +158,7 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
     const Plan::Plan plan = Plan::BuildPlan(ir);
     if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
                          subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
-                         false, true, nullptr, injection, nullptr, table)) {
+                         false, true, nullptr, injection, bindless, table)) {
         if (refusal_expected) {
             return false;
         }
@@ -2036,6 +2037,96 @@ void TestImageSpecializations() {
         const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_C", MimgModifier::Pcf), end};
         expect_refusal("3-D compare", insts, ImageDim::Dim3D, ImageSampleClass::Float,
                        "image_dim");
+    }
+    // A plain 2-D float entry is exactly the generator's own default: the stage-info filler omits
+    // such an entry (keeping the vector -- and the stage hash -- empty for those stages), so the
+    // module must be the one generated with no entry at all.
+    const auto same_as_no_spec = [&](std::string_view what, const std::vector<GcnInst>& insts,
+                                     bool arrayed) {
+        Spirv::FragmentStageInfo fragment{};
+        fragment.images.push_back(
+            {image_slot(insts), ImageDim::Dim2D, arrayed, false, ImageSampleClass::Float});
+        std::vector<u32> bare;
+        std::vector<u32> plain;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, bare, error)) {
+            return;
+        }
+        if (!Generate(insts, Spirv::Stage::Fragment, plain, error, nullptr, nullptr, 64, nullptr,
+                      nullptr, false, nullptr, nullptr, &fragment)) {
+            return;
+        }
+        Expect(bare == plain, std::string(what) + ": default entry changes no word");
+    };
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        same_as_no_spec("plain 2-D sample", insts, false);
+    }
+    {
+        GcnInst sample = MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0);
+        sample.control.mimg.da = 1;
+        const std::vector<GcnInst> insts{sample, end};
+        same_as_no_spec("2-D array sample", insts, true);
+    }
+    // The same equality in the bindless form: the set-1 array choice (ImageBindlessEligible) and
+    // the array's declared type must not differ between an omitted entry and a plain 2-D float
+    // one, while the module must really use the arrays (else the comparison is vacuous).
+    const auto bindless_same_as_no_spec = [&](std::string_view what,
+                                              const std::vector<GcnInst>& insts, bool arrayed) {
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Spirv::BindlessInfo bindless = Spirv::BindlessInfoFor(plan);
+        Spirv::FragmentStageInfo fragment{};
+        fragment.images.push_back(
+            {image_slot(insts), ImageDim::Dim2D, arrayed, false, ImageSampleClass::Float});
+        std::vector<u32> bare;
+        std::vector<u32> plain;
+        std::vector<u32> set0;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, bare, error, nullptr, nullptr, 64, nullptr,
+                      nullptr, false, nullptr, nullptr, nullptr, false, nullptr, &bindless)) {
+            return;
+        }
+        if (!Generate(insts, Spirv::Stage::Fragment, plain, error, nullptr, nullptr, 64, nullptr,
+                      nullptr, false, nullptr, nullptr, &fragment, false, nullptr, &bindless)) {
+            return;
+        }
+        if (!Generate(insts, Spirv::Stage::Fragment, set0, error)) {
+            return;
+        }
+        Expect(bare == plain, std::string(what) + ": bindless default entry changes no word");
+        Expect(bare != set0, std::string(what) + ": bindless module differs from set 0");
+    };
+    {
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        bindless_same_as_no_spec("plain 2-D sample", insts, false);
+    }
+    {
+        GcnInst sample = MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0);
+        sample.control.mimg.da = 1;
+        const std::vector<GcnInst> insts{sample, end};
+        bindless_same_as_no_spec("2-D array sample", insts, true);
+    }
+    {
+        // Control: the comparison above is only meaningful if another view is another module.
+        const std::vector<GcnInst> insts{MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end};
+        Spirv::FragmentStageInfo fragment{};
+        fragment.images.push_back(
+            {image_slot(insts), ImageDim::Dim3D, false, false, ImageSampleClass::Float});
+        std::vector<u32> bare;
+        std::vector<u32> specialized;
+        Spirv::Error error;
+        if (Generate(insts, Spirv::Stage::Fragment, bare, error) &&
+            Generate(insts, Spirv::Stage::Fragment, specialized, error, nullptr, nullptr, 64,
+                     nullptr, nullptr, false, nullptr, nullptr, &fragment)) {
+            Expect(bare != specialized, "3-D entry changes the module");
+        }
     }
 }
 

@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 
 #include "common/hash.h"
 #include "gcn/formats.h"
@@ -423,8 +424,8 @@ bool VertexStageCompatible(const Shader::RuntimeInfo& vs_runtime, std::string& r
 
 /// The plan's image slots and where each T# dword comes from. The plan is built from the
 /// program's code alone: the same program is drawn many times, so the decode is cached per
-/// (program, hardware stage) on this thread. Stage info and module generation then agree on the
-/// same slots without a second translation.
+/// (program, hardware stage). Stage info and module generation then agree on the same slots
+/// without a second translation.
 struct PlanImageSlot {
     u32 slot = 0;
     ShaderV2::DescriptorBinding binding;
@@ -435,23 +436,23 @@ struct PlanImageSet {
     std::vector<PlanImageSlot> slots;
 };
 
-constexpr u32 PlanImageCacheSize = 8;
+/// The key of one program's decode: the program cache's content hash plus the hardware stage
+/// (the same program can only be one of them, but MakeDescriptor's bindings are stage-specific).
+struct PlanKey {
+    u64 pgm_hash = 0;
+    u32 hw_stage = 0;
 
-/// Returns the cached set; the pointer stays valid until this thread decodes PlanImageCacheSize
-/// other programs, which is beyond the one call that uses it.
-const PlanImageSet* CachedPlanImages(const Shader::Info& info, std::span<const u32> code) {
-    struct Entry {
-        u64 key = ~0ull;
-        std::shared_ptr<const PlanImageSet> set;
-    };
-    static thread_local std::array<Entry, PlanImageCacheSize> entries{};
-    static thread_local u32 next = 0;
-    const u64 key = HashCombine(info.pgm_hash, u64(info.hw_stage));
-    for (const auto& entry : entries) {
-        if (entry.key == key) {
-            return entry.set.get();
-        }
+    bool operator==(const PlanKey&) const noexcept = default;
+};
+
+struct PlanKeyHash {
+    size_t operator()(const PlanKey& key) const noexcept {
+        return size_t(HashCombine(key.pgm_hash, u64(key.hw_stage)));
     }
+};
+
+std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
+                                                     std::span<const u32> code) {
     auto set = std::make_shared<PlanImageSet>();
     if (!code.empty()) {
         GcnV2::Plan::Plan plan;
@@ -469,10 +470,60 @@ const PlanImageSet* CachedPlanImages(const Shader::Info& info, std::span<const u
             }
         }
     }
-    const PlanImageSet* result = set.get();
-    entries[next] = Entry{key, std::move(set)};
-    next = (next + 1) % PlanImageCacheSize;
-    return result;
+    return set;
+}
+
+/// The program's decode, shared by every thread that draws it: the draw-prep workers and the GPU
+/// thread gate the same programs, and a frame touches hundreds of them, so a per-thread ring of a
+/// few entries decoded each program again on nearly every draw (the full GCN front end under
+/// `A: pipeline`). The store is never erased, so a set lives for the process and the per-thread
+/// cache can hold its address.
+const PlanImageSet* CachedPlanImages(const Shader::Info& info, std::span<const u32> code) {
+    struct L1Entry {
+        u64 pgm_hash = ~0ull;
+        u32 hw_stage = ~0u;
+        const PlanImageSet* set = nullptr; ///< owned by the store below
+    };
+    // Direct-mapped and on the heap: the array is ~96 KiB, which must not become static TLS
+    // (libbbgpu's PT_TLS is cut from the guest thread's stack). A conflict re-asks the store.
+    static constexpr size_t L1Slots = 4096;
+    static_assert((L1Slots & (L1Slots - 1)) == 0, "L1Slots must stay a power of two");
+    static thread_local std::unique_ptr<std::array<L1Entry, L1Slots>> l1;
+    static std::mutex mutex;
+    static std::unordered_map<PlanKey, std::shared_ptr<const PlanImageSet>, PlanKeyHash> store;
+
+    const u32 hw_stage = u32(info.hw_stage);
+    // A span with no code has no plan. Do not remember that answer: a call that raced the
+    // program's upload would otherwise keep the entry unbuilt for the rest of the process.
+    static const PlanImageSet no_code;
+    if (code.empty()) {
+        return &no_code;
+    }
+    if (!l1) {
+        l1 = std::make_unique<std::array<L1Entry, L1Slots>>();
+    }
+    L1Entry& entry = (*l1)[size_t(HashCombine(info.pgm_hash, u64(hw_stage))) & (L1Slots - 1)];
+    if (entry.pgm_hash == info.pgm_hash && entry.hw_stage == hw_stage) {
+        return entry.set;
+    }
+    const PlanKey key{info.pgm_hash, hw_stage};
+    const PlanImageSet* set = nullptr;
+    {
+        // The decode runs under the lock: the first sight of a program builds it once for the
+        // whole process, and a thread that missed L1 waits for that one instead of repeating the
+        // GCN front end. No fault-recovery jump buffer (runtime_fault_recover) is active on this
+        // path -- the draw-prep workers clear it when LookUpProgram returns, before the v2 stage
+        // info is built -- so a jump cannot skip the unlock; a guest-memory fault here ends the
+        // process as it did before this cache existed.
+        std::lock_guard lock{mutex};
+        auto& slot = store[key];
+        if (!slot) {
+            slot = DecodePlanImages(info, code);
+        }
+        set = slot.get();
+    }
+    entry = L1Entry{info.pgm_hash, hw_stage, set};
+    return set;
 }
 
 /// The sampled type class of one T#: an integer format reads its texel words, everything else
@@ -498,10 +549,11 @@ bool ImageSampleClassOf(const ::Gcn::Image& tsharp, GcnV2::Spirv::ImageSpecializ
     return true;
 }
 
-/// The image specializations of the stage: every plan image slot whose draw T# is readable. The
-/// module declares exactly these types, and the draw gate above admits only the forms the
-/// emitter lowers. A slot with no readable T# keeps the module's 2-D default (the old gate let
-/// such a stage through: the draw binds a null descriptor then).
+/// The image specializations of the stage: every plan image slot whose draw T# is readable and
+/// whose view is not the ABI's plain 2-D float default. The module declares exactly these types,
+/// and the draw gate above admits only the forms the emitter lowers. A slot with no readable T#
+/// keeps the module's 2-D default (the old gate let such a stage through: the draw binds a null
+/// descriptor then).
 bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
                     std::vector<GcnV2::Spirv::ImageSpecialization>& images,
                     std::string& reason) {
@@ -510,8 +562,9 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
         return true;
     }
     const PlanImageSet* set = CachedPlanImages(info, code);
-    if (set == nullptr || !set->built) {
-        // The module generator reports the plan's own refusal with its reason.
+    if (set == nullptr || !set->built || set->slots.empty()) {
+        // The module generator reports the plan's own refusal with its reason. A program without
+        // an image slot has nothing to resolve, and no user data needs reading for it.
         return true;
     }
     const auto flat = info.FlatUserData();
@@ -565,7 +618,14 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code,
         if (!ImageSampleClassOf(tsharp, spec, reason)) {
             return false;
         }
-        images.push_back(spec);
+        // A plain 2-D float view is the ABI's default: the generator declares and samples the
+        // same type for a slot with no entry (the array bit comes from the plan on both sides).
+        // Leaving such a stage's vector empty keeps its hash -- and the module cached under it --
+        // as it was before the field existed, and costs no allocation per stage info.
+        if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
+            spec.sample != GcnV2::Spirv::ImageSampleClass::Float) {
+            images.push_back(spec);
+        }
     }
     return true;
 }
