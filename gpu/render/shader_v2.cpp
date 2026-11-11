@@ -642,8 +642,14 @@ bool TableWanted() {
     return V2Table::Requested() && V2Table::Available();
 }
 
-u64 TableStageState(u64 stage_state, bool table) {
-    return table ? HashCombine(stage_state, 0x5441424C45343130ull) : stage_state;
+u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
+    if (!table) {
+        return stage_state;
+    }
+    u64 state = HashCombine(stage_state, 0x5441424C45343130ull);
+    // The row-addressing mode is module content: a module built from the push row alone and one
+    // that adds gl_DrawID read different words and must not share a cache entry.
+    return draw_id ? HashCombine(state, 0x4452415749443031ull) : state;
 }
 
 bool ComputeEnabled() {
@@ -665,7 +671,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    const GcnV2::Spirv::VertexStageInfo* vertex_info,
                    const GcnV2::Spirv::FragmentStageInfo* fragment_info, bool buffer_offsets,
                    const GcnV2::Spirv::FloatModes* float_modes,
-                   const GcnV2::Inject::Program* injection, bool table,
+                   const GcnV2::Inject::Program* injection, bool table, bool table_draw_id,
                    std::optional<bool> bindless_override) {
     Generated result;
     result.user_data_binding = user_data_binding;
@@ -713,8 +719,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                          nullptr, user_data_binding, &format_fetcher, nullptr,
                          vertex ? vertex_info : nullptr,
                          vertex ? nullptr : fragment_info, info.ud_mask.mask, vertex,
-                         buffer_offsets, float_modes, injection, bindless, table);
+                         buffer_offsets, float_modes, injection, bindless, table,
+                         table_draw_id);
     result.table = translation.table;
+    result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
     result.motion = translation.motion;
     result.upscale = translation.upscale;

@@ -1040,6 +1040,9 @@ private:
         /// False when a V# of a table draw could not be resolved: the draw still names its row
         /// (the shader reads zero) but the frame stats do not count it as fully table-driven.
         bool table_complete{};
+        /// BB_V2_TABLE: this draw's row (the push constant names it; with BB_V2_TABLE_DRAW_ID it
+        /// is the base row of the draw's multi-draw series).
+        u32 table_row = ~0u;
         // bbport: bindings point at their description instead of copying it (a hot spot): into
         // image_desc_cache for memoized lookups (pinned for the current BindTextures call), else
         // into image_desc_storage.

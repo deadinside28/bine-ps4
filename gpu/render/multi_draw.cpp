@@ -159,7 +159,12 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
     u32 block_count = 0;
     if (pipeline.UsesTable()) {
         // The push constant is the row index; the row itself starts with the same PushData.
-        blocks[block_count++] = {0, &table_row, u32(sizeof(table_row))};
+        // BB_V2_TABLE_DRAW_ID: the push names the first row of a series and the draw path
+        // records it (MultiDrawEnsureTableRow), once per series, so a whole run of draws
+        // shares one value and one batch.
+        if (!pipeline.UsesTableDrawId()) {
+            blocks[block_count++] = {0, &table_row, u32(sizeof(table_row))};
+        }
     } else {
         blocks[block_count++] = {0, &push, u32(sizeof(push))};
     }
@@ -321,6 +326,63 @@ bool IndexRebaseEnabled() noexcept {
     return enabled;
 }
 
+bool VertexRebaseEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_VERTEX_REBASE");
+    return enabled;
+}
+
+u32 MultiDrawVertexRebase(std::span<vk::Buffer>& buffers, std::span<vk::DeviceSize>& offsets,
+                          std::span<vk::DeviceSize>& sizes,
+                          std::span<const vk::DeviceSize> strides,
+                          std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+                          u32 first_vertex) {
+    if (!VertexRebaseEnabled() || buffers.empty() || bindings.size() < buffers.size() ||
+        offsets.size() != buffers.size() || sizes.size() != buffers.size() ||
+        strides.size() != buffers.size()) {
+        return 0;
+    }
+    // One base buffer and one integer step: the draw's streams are the same allocation at
+    // consecutive element starts (submeshes of a mesh), so the whole series binds the buffer
+    // once at zero and carries the step in each draw's vertexOffset.
+    const vk::Buffer base = buffers[0];
+    if (base == VK_NULL_HANDLE) {
+        return 0;
+    }
+    u64 step = ~u64{0};
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        if (buffers[i] != base) {
+            return 0;
+        }
+        // A per-instance stream moves its instance index, which the multi-draw info has no
+        // field for.
+        if (bindings[i].inputRate != vk::VertexInputRate::eVertex) {
+            return 0;
+        }
+        const u64 stride = strides[i];
+        if (stride == 0 || (offsets[i] % stride) != 0) {
+            return 0;
+        }
+        const u64 current = offsets[i] / stride;
+        if (step == ~u64{0}) {
+            step = current;
+        } else if (step != current) {
+            return 0;
+        }
+    }
+    // The draw's first vertex and the step share the multi-draw's s32 vertexOffset field.
+    if (step > u64{std::numeric_limits<s32>::max()} ||
+        u64(first_vertex) + step > u64{std::numeric_limits<s32>::max()}) {
+        return 0;
+    }
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        // The bound range must keep reaching everything the stream did: the same end, the size
+        // grown by the offset left behind.
+        sizes[i] += offsets[i];
+        offsets[i] = 0;
+    }
+    return u32(step);
+}
+
 bool MultiDrawRecordResources(Scheduler& scheduler, const Pipeline& pipeline,
                               bool uses_push_descriptors,
                               Pipeline::DescriptorWrites& writes,
@@ -336,11 +398,13 @@ bool MultiDrawRecordResources(Scheduler& scheduler, const Pipeline& pipeline,
         const char* mode = bb_env("BB_DRAW_SPLIT");
         return mode != nullptr && std::strcmp(mode, "verify") == 0;
     }();
-    if (pipeline.V2Stages() != 0 && !pipeline.IsCompute() && BbToggle::V2PushDedup() &&
-        !draw_split_verify) {
+    if (pipeline.V2Stages() != 0 && !pipeline.IsCompute() &&
+        (BbToggle::V2PushDedup() || pipeline.UsesTableDrawId()) && !draw_split_verify) {
         // The v2 ABI's pushes are known exactly (set 0 under an exact pipeline layout, the
         // push-constant blocks at their ABI offsets). This path also handles table rows and
-        // mod blocks, which BB_CMD_DEDUP leaves on the full-push branch.
+        // mod blocks, which BB_CMD_DEDUP leaves on the full-push branch. A table series needs
+        // it even without BB_V2_PUSH_DEDUP: the set-2 bind and the row must not be recorded
+        // between the draws of a run, or nothing can merge.
         // A draw that took the generic path below may have overwritten the same push-constant
         // bytes (graphics range 0..127) or disturbed set 0: its memo must not claim them next
         // time.
@@ -614,9 +678,22 @@ bool MultiDrawSkipIndexBuffer(Scheduler& scheduler, vk::Buffer handle, u64 offse
     return false;
 }
 
+void MultiDrawEnsureTableRow(Scheduler& scheduler, const Pipeline& pipeline, u32 table_row) {
+    if (!pipeline.UsesTableDrawId() || table_row == ~u32{0}) {
+        return;
+    }
+    // No memo: push constants are one command-buffer block, and every other draw's offset-0
+    // push (another layout, another stage) overwrites these bytes. The merged path names the
+    // row once per series, so the push costs one word per batch.
+    const VkPipelineLayout layout = VkPipelineLayout(pipeline.GetLayout());
+    scheduler.Record([layout, table_row](vk::CommandBuffer cmdbuf) {
+        cmdbuf.pushConstants(layout, AllGraphicsStageBits, 0u, u32(sizeof(u32)), &table_row);
+    });
+}
+
 void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pipeline* pipe,
                        bool is_indexed, u32 num_indices, u32 num_instances, u32 first_index,
-                       u32 first_vertex, u32 first_instance) {
+                       u32 first_vertex, u32 first_instance, u32 table_row) {
     auto& state = scheduler.GetMultiDrawState();
     const u64 pass_ep = scheduler.PassEpoch();
     const bool dedup = CmdDedupEnabled();
@@ -630,12 +707,18 @@ void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pip
 
     const bool can_multi =
         instance.IsMultiDrawSupported() && scheduler.IsRecordingDeferred() && dedup;
+    // BB_V2_TABLE_DRAW_ID: the push names the first row of a series and the vertex stage adds
+    // gl_DrawID, so only a draw whose row is the batch's next one may join it. A draw that
+    // starts a series records the base row once (the push is part of the draw's command stream,
+    // not of the per-draw binding, which is why a merged run records no push at all).
+    const bool series = pipe != nullptr && pipe->UsesTableDrawId() && table_row != ~0u;
 
     if (same_pipe && can_multi && state.batch != nullptr &&
         state.batch_chunk_epoch == scheduler.ChunkEpoch() &&
         state.batch_last_cmd == scheduler.LastRecordedCommand() &&
         state.batch->is_indexed == is_indexed && state.batch->instance_count == num_instances &&
-        state.batch->first_instance == first_instance) {
+        state.batch->first_instance == first_instance &&
+        (!series || table_row == state.series_base_row + state.batch->count)) {
         MultiDrawHeader* hdr = state.batch;
         if (hdr->count == 1) {
             const u32 cap =
@@ -680,6 +763,10 @@ void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pip
         }
     }
 
+    if (series) {
+        MultiDrawEnsureTableRow(scheduler, *pipe, table_row);
+        state.series_base_row = table_row;
+    }
     if (can_multi) {
         auto* hdr = static_cast<MultiDrawHeader*>(
             scheduler.AllocateChunkBytes(sizeof(MultiDrawHeader), alignof(MultiDrawHeader), 128));

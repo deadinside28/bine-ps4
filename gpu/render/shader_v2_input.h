@@ -20,7 +20,7 @@ struct Info;
 namespace Vulkan::PipelineStore {
 
 /// Increment when the record's layout changes (a record of another layout is dropped).
-constexpr u32 ShaderV2InputVersion = 2u; // 2: the stage info carries the image specializations
+constexpr u32 ShaderV2InputVersion = 3u; // 3: the table module may add gl_DrawID
 
 /// One module's inputs: what `ShaderV2::Generate` was called with, and the key its `.v2` is
 /// stored under (ShaderV2ModuleKey of the stage hash).
@@ -40,6 +40,7 @@ struct V2Input {
     bool has_fragment = false;
     bool table = false;    ///< BB_V2_TABLE: the module reads the set-2 rows
     bool bindless = false; ///< BB_V2_BINDLESS: the module reads the set-1 arrays
+    bool table_draw_id = false; ///< BB_V2_TABLE_DRAW_ID: the row adds gl_DrawID
     std::vector<u32> code;
 };
 
@@ -50,7 +51,8 @@ struct V2Input {
                                                const GcnV2::Spirv::VertexStageInfo* vertex,
                                                const GcnV2::Spirv::FragmentStageInfo* fragment,
                                                const GcnV2::Spirv::FloatModes& float_modes,
-                                               bool bindless, bool table, std::span<const u32> code);
+                                               bool bindless, bool table, std::span<const u32> code,
+                                               bool table_draw_id = false);
 
 /// Reads a record; false for another layout or a damaged one (the game translates the module).
 [[nodiscard]] bool ParseV2Input(std::span<const u8> bytes, V2Input& out);
@@ -60,6 +62,6 @@ void SaveShaderV2Input(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                        const GcnV2::Spirv::VertexStageInfo* vertex,
                        const GcnV2::Spirv::FragmentStageInfo* fragment,
                        const GcnV2::Spirv::FloatModes& float_modes, bool bindless, bool table,
-                       std::span<const u32> code);
+                       std::span<const u32> code, bool table_draw_id = false);
 
 } // namespace Vulkan::PipelineStore

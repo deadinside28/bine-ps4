@@ -593,6 +593,10 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
             sel.v2_descriptors[stage] = &v2->descriptors;
             sel.v2_motion[stage] = &v2->motion;
             sel.v2_upscale[stage] = v2->upscale;
+            // The module (its key covers the mode) says how a table pipeline addresses its row.
+            if (v2->table_draw_id) {
+                sel.v2_table_draw_id = true;
+            }
             continue;
         }
         std::vector<u8> meta;
@@ -650,12 +654,13 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
                        runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
                        modules = sel.modules, v2_descriptors = sel.v2_descriptors,
                        v2_motion = sel.v2_motion, v2_upscale = sel.v2_upscale,
-                       sdata = std::move(sdata)]() mutable {
+                       sdata = std::move(sdata),
+                       table_draw_id = sel.v2_table_draw_id]() mutable {
                           return std::make_unique<GraphicsPipeline>(
                               instance, scheduler, desc_heap, profile, key, *pipeline_cache,
                               infos, runtime_infos, fetch, modules, sdata, true, nullptr,
                               nullptr, v2_descriptors, v2_motion, false,
-                              std::array<float, 16>{}, v2_upscale);
+                              std::array<float, 16>{}, v2_upscale, table_draw_id);
                       });
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
