@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 #include "cp/command_processor.h"
@@ -81,8 +82,10 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         return nullptr;
     }
     sel.motion = false;
-    // As RefreshGraphicsKey has it when the stages are looked up: the targets' formats.
-    std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
+    // As RefreshGraphicsKey has it when the stages are looked up: the targets' formats. Only the
+    // color targets are read from the key here (BuildRuntimeInfo's fragment stage); the rest of
+    // the key is the full selection's.
+    std::memset(sel.graphics_key.color_buffers.data(), 0, sizeof(sel.graphics_key.color_buffers));
     FillColorTargets(regs, sel.graphics_key);
     // The program pair is looked up once per key (2 ways); the permutation pair and motion then
     // pick the pipeline (4 ways per tuple). A stage's check is the expensive part (the program's
@@ -92,28 +95,36 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
     Shader::DrawSharps* capture =
         Shader::DrawSharpsEnabled() ? &Shader::CurrentDrawSharps() : nullptr;
     // The vertex program's checks before the stage matches: its refreshed info decides the
-    // motion state both stages are specialized for. Returns a match_stage reason (0: ready).
-    const auto precheck_stage = [&](Program* program, u64 expected_hash, HwStage hw) -> u32 {
+    // motion state both stages are specialized for. Returns a match_stage reason (0: ready) and
+    // the params the stage match below reuses (its program and hash are checked once).
+    const auto precheck_stage = [&](Program* program, u64 expected_hash, HwStage hw,
+                                    std::optional<Shader::ShaderParams>& out_params) -> u32 {
         const auto* pgm = regs.ProgramForStage(u32(hw));
         if (!pgm || !pgm->Address<u32*>() || !LooksLikeProgram(pgm->Address<u32*>(), hw, true)) {
             return 2;
         }
-        const auto params = Gcn::GetParams(*pgm);
-        if (params.hash != expected_hash) {
+        out_params = Gcn::GetParams(*pgm);
+        if (out_params->hash != expected_hash) {
             return 3;
         }
-        return RefreshProgramInfo(*program, params, false) ? 0 : 4;
+        return RefreshProgramInfo(*program, *out_params, false) ? 0 : 4;
     };
     const auto match_stage = [&](Program* program, u64 expected_hash, HwStage hw, SwStage sw,
-                                 bool refresh, u32& out_perm) -> u32 {
-        const auto* pgm = regs.ProgramForStage(u32(hw));
-        if (!pgm || !pgm->Address<u32*>() || !LooksLikeProgram(pgm->Address<u32*>(), hw, true)) {
-            return 2;
+                                 bool refresh, u32& out_perm,
+                                 const std::optional<Shader::ShaderParams>& checked) -> u32 {
+        std::optional<Shader::ShaderParams> local;
+        if (!checked) {
+            const auto* pgm = regs.ProgramForStage(u32(hw));
+            if (!pgm || !pgm->Address<u32*>() || !LooksLikeProgram(pgm->Address<u32*>(), hw, true)) {
+                return 2;
+            }
+            local = Gcn::GetParams(*pgm);
+            if (local->hash != expected_hash) {
+                return 3; // another program at that address: try the other header way
+            }
         }
-        const auto params = Gcn::GetParams(*pgm);
-        if (params.hash != expected_hash) {
-            return 3; // another program at that address: try the other header way
-        }
+        // precheck_stage looked the program up and hashed it this draw
+        const Shader::ShaderParams& params = checked ? *checked : *local;
         const bool vertex = sw == SwStage::Vertex;
         const auto before = binding;
         binding = Shader::Backend::StageStart(vertex, binding);
@@ -188,15 +199,16 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         // reuses the refreshed info.
         u32 vs_status = 0;
         bool motion = false;
+        std::optional<Shader::ShaderParams> vs_params;
         if (h.vs != nullptr) {
-            vs_status = precheck_stage(h.vs, h.vs_hash, HwStage::Vertex);
+            vs_status = precheck_stage(h.vs, h.vs_hash, HwStage::Vertex, vs_params);
             motion = vs_status == 0 && MotionPossible(regs) && MotionWanted(&h.vs->info);
         }
         sel.motion = motion;
         // The stage order of RememberSelection: Fragment first, then Vertex.
         if (h.ps != nullptr) {
             if ((way_reason = match_stage(h.ps, h.ps_hash, HwStage::Fragment, SwStage::Fragment,
-                                          true, ps_perm)) != 0) {
+                                          true, ps_perm, std::nullopt)) != 0) {
                 if (way_reason == 2) {
                     h.valid = false; // the memory the program was in holds something else
                 }
@@ -219,7 +231,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 continue;
             }
             if ((way_reason = match_stage(h.vs, h.vs_hash, HwStage::Vertex, SwStage::Vertex,
-                                          false, vs_perm)) != 0) {
+                                          false, vs_perm, vs_params)) != 0) {
                 if (way_reason == 2) {
                     h.valid = false;
                 }

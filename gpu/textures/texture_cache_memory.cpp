@@ -441,6 +441,9 @@ void TextureCache::GarbageCollectSamplers() {
             return true;
         }
         --deletions;
+        // A memoized handle of this sampler (Rasterizer's TextureSet) stops being usable with
+        // this: the bump precedes the destroy, so a reader past it falls back to GetSampler.
+        sampler_epoch.fetch_add(1, std::memory_order_release);
         // BB_V2_BINDLESS: the set-1 sampler slot names this handle; retire it before the
         // sampler cache destroys the handle.
         Vulkan::Bindless::ReleaseSampler(samplers.at(key).Handle());

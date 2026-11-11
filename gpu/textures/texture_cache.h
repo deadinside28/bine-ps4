@@ -125,6 +125,10 @@ public:
     [[nodiscard]] vk::Sampler GetSampler(const Gcn::Sampler& bine_sampler,
                                          Gcn::BorderColorBuffer bine_borderColorBase, bool bine_isDepth,
                                          float bine_extraLodBias = 0.0f);
+    /// Counts sampler evictions (GarbageCollectSamplers): a handle read at another epoch is dead.
+    [[nodiscard]] u64 SamplerEpoch() const {
+        return sampler_epoch.load(std::memory_order_acquire);
+    }
 
     Image* TryGetImage(ImageId bine_id, u64 bine_uid) {
         if (!slot_images.is_allocated(bine_id)) {
@@ -414,6 +418,9 @@ private:
     // Samplers.
     std::mutex samplers_mutex;
     tsl::robin_map<u64, Sampler> samplers;
+    /// Bumped (under samplers_mutex) before a sampler is destroyed: the rasterizer's memoized
+    /// handles are checked against it.
+    std::atomic<u64> sampler_epoch{0};
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;

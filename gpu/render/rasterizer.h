@@ -701,9 +701,6 @@ private:
     /// BB_ANISO asks for more anisotropy and the game's samplers are not kept
     /// (BbToggle::ForcedAniso): the binders skip ForceAnisotropy entirely, not just its body.
     static bool ForceAnisoWanted() noexcept;
-    void BindSamplers(const Shader::Info& bine_stage, const PreparedStage* bine_prepared,
-                      Shader::Backend::Bindings& bine_binding, u32& bine_writeIndex,
-                      DrawBindingContext& bine_ctx);
     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
     /// (TextureSetMemo): a hit only redoes the per-draw effects (binding flags, transitions).
     struct TextureSetEntry {
@@ -721,11 +718,37 @@ private:
         u64 generation = ~0ull;   ///< TextureSetGeneration when it was resolved
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
         u32 count = 0;
+        /// 0: `hashes` (a prepared draw's per-image hashes) is the key; 1: the key hashes the
+        /// raw T#s (BB_FAST_TEXTURE_SET, no draw preparation).
+        u32 kind = 0;
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
+        /// BB_FAST_TEXTURE_SET: the stage's resolved samplers and what they were resolved from.
+        static constexpr u32 MaxSamplers = 16; ///< larger sets take the normal sampler path
+        std::array<vk::Sampler, MaxSamplers> samplers{};
+        u64 sampler_key = 0;
+        u64 sampler_epoch = 0; ///< TextureCache::SamplerEpoch of the handles (see GC)
+        u32 sampler_count = 0;
     };
-    std::array<TextureSet, 32768> texture_sets{};
+    void BindSamplers(const Shader::Info& bine_stage, const PreparedStage* bine_prepared,
+                      Shader::Backend::Bindings& bine_binding, u32& bine_writeIndex,
+                      DrawBindingContext& bine_ctx, TextureSet* bine_sink = nullptr);
+    /// BB_FAST_TEXTURE_SET: emits the samplers remembered with a set (the raw S#s, the stage's
+    /// LOD bias, the border base and the forced anisotropy unchanged): no ForceAnisotropy, no
+    /// sampler cache lookup. False: resolve them as usual.
+    bool BindSamplersFromSet(const TextureSet& bine_set, const Shader::Info& bine_stage,
+                             const PreparedStage* bine_prepared,
+                             Shader::Backend::Bindings& bine_binding, u32& bine_writeIndex,
+                             DrawBindingContext& bine_ctx);
+    /// 32768 sets, 4 ways each: the direct mapping collided on 98.8 % of the misses (a whole
+    /// material's textures re-resolved). Same memory, different layout.
+    static constexpr u32 TextureSetWays = 4;
+    static constexpr u32 TextureSetSlots = 32768;
+    static constexpr u32 TextureSetBuckets = TextureSetSlots / TextureSetWays;
+    static_assert(TextureSetBuckets * TextureSetWays == TextureSetSlots);
+    std::array<TextureSet, TextureSetSlots> texture_sets{};
+    std::array<u8, TextureSetBuckets> texture_set_clock{};
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Sets resolved but not remembered: storage, bound twice and written (general layout),
@@ -733,9 +756,18 @@ private:
     std::array<u64, 4> texture_set_unstored{};
     /// The images over the set's T#s changed when this does (RangeGeneration of each).
     u64 TextureSetGeneration(const TextureSet& bine_set) const;
+    /// BB_FAST_TEXTURE_SET (default on): the set key is one hash over the raw T#s instead of a
+    /// hash per image, and a hit reuses the stage's resolved samplers.
+    static bool FastTextureSet();
+    /// The key of the raw T#s of `stage`'s images and their resource flags.
+    static u64 FastImageSetKey(const Shader::Info& bine_stage, const Gcn::Image* bine_sharps);
+    /// The key of a stage's raw S#s and the draw's sampler state.
+    static u64 SamplerSetKey(const Shader::Info& bine_stage, const Gcn::Sampler* bine_sharps,
+                             float bine_lodBias, VAddr bine_borderBase, bool bine_forceAniso);
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& bine_stage, const u64* bine_imageHashes,
-                             u32 bine_firstImageIdx, bool& bine_barrier, TextureSet*& bine_slot,
+                             const Gcn::Image* bine_sharps, u32 bine_firstImageIdx,
+                             bool& bine_barrier, TextureSet*& bine_slot,
                              DrawBindingContext& bine_ctx);
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& bine_stage,
