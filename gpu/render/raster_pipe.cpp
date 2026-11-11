@@ -78,6 +78,9 @@ struct PacketStage {
     u32 flat_size;
     u32 num_ring;
     u32 root_size; ///< BB_V2_STAGEA_TABLES: bytes of the SRT root blob after the user-data words
+    /// BB_V2_PLAN_RING: `num_ring` entries are indexed by v2 plan descriptor (desc_index), not by
+    /// the stage's legacy buffer index (a stage that still has a buffer list takes this path too).
+    u32 indexed_by_v2_desc;
 };
 constexpr u32 AlignPacket(u32 size) {
     return (size + 7) & ~7u;
@@ -994,9 +997,13 @@ void Rasterizer::CollectRingBindings(
     boost::container::static_vector<RingBinding, MaxRingBindings>& out, std::vector<u8>& v2_roots,
     std::span<const ShaderV2::DescriptorBinding> v2_descriptors, const Gcn::ComputeProgram* cs,
     bool v2_stage, bool v2_flat, bool v2_needs_buffers,
-    const Pipeline::V2StageSummary* v2_summary) {
+    const Pipeline::V2StageSummary* v2_summary, bool* v2_desc_indexed) {
     BB_SECTION(ARing);
     static const bool v2_stagea_skip = !bb_env_off("BB_V2_STAGEA_SKIP");
+    static const bool v2_plan_ring_env = !bb_env_off("BB_V2_PLAN_RING");
+    if (v2_desc_indexed != nullptr) {
+        *v2_desc_indexed = false;
+    }
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
     // v2_roots is one blob for every stage of the draw (PostDraw packs each stage's slice from
@@ -1014,6 +1021,12 @@ void Rasterizer::CollectRingBindings(
             // constant ring (the GPU-side table descriptor) or the packet's ordinary-memory blob
             // (every CPU-side descriptor resolution).
             static const bool stagea_tables = BbToggle::V2StageATables();
+            static const bool lazy_roots_env = bb_env_on("BB_CE_LAZY_ROOTS") != 0;
+            // A game that has never run the constant engine's dump (most non-CE engines) keeps
+            // the tables it wrote: the CPU-side resolution can read them live, and only the
+            // GPU-side table descriptor needs a snapshot (stage A's constant-ring copy).
+            const bool lazy_ce_roots =
+                lazy_roots_env && !const_ram_used_.load(std::memory_order_relaxed);
             u32 mask = v2_summary->pending_read_mask;
             while (mask != 0) {
                 const u32 root = u32(std::countr_zero(mask));
@@ -1029,54 +1042,76 @@ void Rasterizer::CollectRingBindings(
                     continue;
                 }
                 bool copied = false;
+                bool noted = false;
                 if (stagea_tables) {
                     if (v2_summary->root_max_bytes[root] == 0) {
-                        // The root is read only on the CPU (image/sampler descriptors): no GPU
-                        // descriptor names it, so a constant-ring copy would be a WRITE_COMBINED
-                        // allocation, memcpy and flush for bytes stage B reads from the packet's
-                        // ordinary-memory blob anyway. The snapshot is still taken here, before
-                        // the constant engine can replace the table.
-                        const size_t blob_offset = v2_roots.size();
-                        v2_roots.resize(blob_offset + read_bytes);
-                        u8* const dst = v2_roots.data() + blob_offset;
-                        if (const u8* source = memory->DirectRead(addr, read_bytes)) {
-                            std::memcpy(dst, source, read_bytes);
+                        if (lazy_ce_roots) {
+                            // CPU-only root: stage B resolves the descriptor from the live guest
+                            // table (V2BindTables::Resolve); a ring copy would only be read by
+                            // nobody. The note makes a later dump wait for this packet.
+                            NotePendingRead(addr, note_bytes);
+                            noted = true;
                         } else {
-                            memory->CopySparseMemory(addr, dst, read_bytes);
+                            // The root is read only on the CPU (image/sampler descriptors): no GPU
+                            // descriptor names it, so a constant-ring copy would be a
+                            // WRITE_COMBINED allocation, memcpy and flush for bytes stage B reads
+                            // from the packet's ordinary-memory blob anyway. The snapshot is still
+                            // taken here, before the constant engine can replace the table.
+                            const size_t blob_offset = v2_roots.size();
+                            v2_roots.resize(blob_offset + read_bytes);
+                            u8* const dst = v2_roots.data() + blob_offset;
+                            if (const u8* source = memory->DirectRead(addr, read_bytes)) {
+                                std::memcpy(dst, source, read_bytes);
+                            } else {
+                                memory->CopySparseMemory(addr, dst, read_bytes);
+                            }
+                            out.push_back({V2RootRingBase + root, read_bytes, RingCpuOnlyRoot,
+                                           blob_offset - stage_blob_base, 0, 0});
+                            copied = true;
                         }
-                        out.push_back({V2RootRingBase + root, read_bytes, RingCpuOnlyRoot,
-                                       blob_offset - stage_blob_base, 0, 0});
-                        copied = true;
                     } else {
                         u64 root_at = ~0ull;
-                        copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes,
-                                                  alignment, out, /*probe_only=*/false,
-                                                  /*skip_lookup=*/false, &v2_root_cache, &root_at);
+                        // BB_CE_LAZY_ROOTS: the GPU-side table descriptor binds the ring slice;
+                        // no private snapshot of the words is kept for the packet (stage B's CPU
+                        // resolution reads the live table).
+                        copied = CopyRingMemoized(
+                            V2RootRingBase + root, addr, read_bytes, alignment, out,
+                            /*probe_only=*/false, /*skip_lookup=*/false,
+                            lazy_ce_roots ? nullptr : &v2_root_cache,
+                            lazy_ce_roots ? nullptr : &root_at);
                         if (copied) {
-                            RingBinding& binding = out.back();
-                            const size_t blob_offset = v2_roots.size();
-                            binding.address = blob_offset - stage_blob_base;
-                            v2_roots.resize(blob_offset + read_bytes);
-                            // A memo hit carries no bytes here: the snapshot cache has the copy
-                            // that made the entry (ordinary memory, no WC read-back); a sparse
-                            // walk is only the fallback when that slot was reused.
-                            const V2RootCache::View root_view =
-                                v2_root_cache.Find(root_at, read_bytes);
-                            if (root_view.bytes != nullptr) {
-                                std::memcpy(v2_roots.data() + blob_offset, root_view.bytes,
-                                            read_bytes);
+                            if (lazy_ce_roots) {
+                                // GPU constant-ring binding only, no CPU v2_roots blob. The CPU
+                                // resolution reads the live table: note it, so a dump waits.
+                                out.back().address = RingRootRingOnly;
+                                NotePendingRead(addr, note_bytes);
+                                noted = true;
                             } else {
-                                memory->CopySparseMemory(addr, v2_roots.data() + blob_offset,
-                                                         read_bytes);
+                                RingBinding& binding = out.back();
+                                const size_t blob_offset = v2_roots.size();
+                                binding.address = blob_offset - stage_blob_base;
+                                v2_roots.resize(blob_offset + read_bytes);
+                                // A memo hit carries no bytes here: the snapshot cache has the copy
+                                // that made the entry (ordinary memory, no WC read-back); a sparse
+                                // walk is only the fallback when that slot was reused.
+                                const V2RootCache::View root_view =
+                                    v2_root_cache.Find(root_at, read_bytes);
+                                if (root_view.bytes != nullptr) {
+                                    std::memcpy(v2_roots.data() + blob_offset, root_view.bytes,
+                                                read_bytes);
+                                } else {
+                                    memory->CopySparseMemory(addr, v2_roots.data() + blob_offset,
+                                                             read_bytes);
+                                }
                             }
                         }
                     }
                 }
-                if (!copied) {
+                if (!copied && !noted) {
                     // The ring was full, or the toggle is off: the old pending-read note (a dump
                     // over these bytes waits for this packet).
                     NotePendingRead(addr, note_bytes);
-                } else if (note_bytes > read_bytes) {
+                } else if (!noted && note_bytes > read_bytes) {
                     // The snapshot covers 4 KiB; bytes past it are still read live on stage B.
                     NotePendingRead(addr + read_bytes, note_bytes - read_bytes);
                 }
@@ -1332,19 +1367,55 @@ void Rasterizer::CollectRingBindings(
                              hle_candidate);
         }
     };
+    // BB_INF_TAA_JITTER=game: the scene camera's 240-byte constants (a combined view-
+    // projection or the depth prepass's projection-only matrix) carry the game's own
+    // two-phase sub-pixel jitter in rows 0/1. The game binds the same camera buffer to a few
+    // scene draws per frame (and hundreds of other 240-byte vertex constants): read one
+    // camera a frame, and after the first observation only the stage+slot it was found at.
+    // `index` is the stage's legacy buffer index, or its plan descriptor index under
+    // BB_V2_PLAN_RING (the walk that found it).
+    const auto probe_camera = [&](u32 index, bool is_written, VAddr address, u64 size) {
+        const bool camera_probe =
+            jitter_camera_draw && !is_written &&
+            stage.sw_stage == Shader::SwStage::Vertex &&
+            inf_game_jitter_frame != inf_jitter_phase &&
+            (inf_camera_index == ~0u ||
+             (stage.pgm_hash == inf_camera_stage && index == inf_camera_index));
+        if (!camera_probe || size != 240) {
+            return;
+        }
+        std::array<u8, 240> camera{};
+        memory->CopySparseMemory(address, camera.data(), camera.size());
+        std::array<float, 2> game_jitter{};
+        if (inf_taa_fsr->ObserveCameraMatrix(camera.data(), inf_scene_width, inf_scene_height,
+                                             inf_jitter_phase, game_jitter)) {
+            inf_game_jitter_frame = inf_jitter_phase;
+            inf_game_jitter = game_jitter;
+            inf_camera_stage = stage.pgm_hash;
+            inf_camera_index = index;
+        }
+    };
     // BB_V2_REFUSE_FS_MOTION: a fragment stage compiled purely through v2 has no old
     // Shader::Info::buffers, yet its plan reads V# storage buffers. Without a stage-A ring copy
     // every such V# missed FindRingBinding on stage B, which then clamped the range and copied
     // ~240 bytes into the stream ring per draw (~850 copies a frame). Walk the plan's storage
     // descriptors here, against the root snapshots taken above, so stage B binds the ring slice
     // exactly as it does for an old-path constant buffer.
-    if (v2_stage && v2_needs_buffers && stage.buffers.empty() && !v2_descriptors.empty()) {
+    // BB_V2_PLAN_RING (default on): the same walk replaces the old buffer list on any v2 stage,
+    // not only one without a legacy list; the descriptor index is what stage B's fast path uses.
+    const bool v2_plan_ring = v2_stage && v2_plan_ring_env && !ShaderV2::Verify();
+    const bool v2_desc_loop = v2_stage && v2_needs_buffers &&
+                              (stage.buffers.empty() || v2_plan_ring) && !v2_descriptors.empty();
+    if (v2_desc_loop) {
+        if (v2_desc_indexed != nullptr) {
+            *v2_desc_indexed = true;
+        }
         std::array<V2BindTables::StagedTable, Shader::NUM_USER_DATA_REGS> staged{};
         u32 staged_count = 0;
         for (const auto& binding : out) {
             if (binding.index < V2RootRingBase ||
                 binding.index >= V2RootRingBase + Shader::NUM_USER_DATA_REGS ||
-                binding.size == 0) {
+                binding.address == RingRootRingOnly || binding.size == 0) {
                 continue;
             }
             staged[staged_count++] = {binding.index - V2RootRingBase,
@@ -1397,10 +1468,13 @@ void Rasterizer::CollectRingBindings(
             const u64 size = V2MappedPages(address, sharp_size)
                                  ? sharp_size
                                  : memory->ClampRangeSize(address, sharp_size);
+            const bool is_written =
+                (resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                                   GcnV2::Plan::UsageAtomic)) != 0;
+            probe_camera(desc_index, is_written, address, size);
             // The V# counts as written when the plan writes, stores or atomically updates it.
             // Its bytes are the next work's: note the range instead of copying stale words.
-            if ((resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
-                                   GcnV2::Plan::UsageAtomic)) != 0) {
+            if (is_written) {
                 NotePendingGpuWrite(address, size);
                 continue;
             }
@@ -1408,57 +1482,37 @@ void Rasterizer::CollectRingBindings(
             collect_buffer(desc_index, address, size, sharp_size, false, is_formatted);
         }
     }
-    for (u32 index = 0; index < stage.buffers.size(); ++index) {
-        const auto& desc = stage.buffers[index];
-        if (desc.IsSpecial()) {
-            // A v2 stage reads its flat record through the user-data binding, not the old
-            // backend's Flatbuf buffer: the entry below serves it.
-            if (desc.buffer_type == Shader::BufferType::Flatbuf && !v2_stage &&
-                !stage.flattened_ud_buf.empty()) {
-                copy(index, stage.flattened_ud_buf.data(), 0,
-                     stage.flattened_ud_buf.size() * sizeof(u32));
-            }
-            continue;
-        }
-        VAddr address;
-        u64 size;
-        u64 sharp_size;
-        {
-            BB_SECTION(ARingSharp);
-            const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index]
-                                : snapshot      ? snapshot->sharps[index]
-                                                : desc.GetSharp(stage);
-            address = vsharp.base_address;
-            if (address == 0 || vsharp.GetSize() == 0) {
+    if (!v2_desc_loop) {
+        for (u32 index = 0; index < stage.buffers.size(); ++index) {
+            const auto& desc = stage.buffers[index];
+            if (desc.IsSpecial()) {
+                // A v2 stage reads its flat record through the user-data binding, not the old
+                // backend's Flatbuf buffer: the entry below serves it.
+                if (desc.buffer_type == Shader::BufferType::Flatbuf && !v2_stage &&
+                    !stage.flattened_ud_buf.empty()) {
+                    copy(index, stage.flattened_ud_buf.data(), 0,
+                         stage.flattened_ud_buf.size() * sizeof(u32));
+                }
                 continue;
             }
-            sharp_size = vsharp.GetSize();
-            size = memory->ClampRangeSize(address, sharp_size);
-        }
-        // BB_INF_TAA_JITTER=game: the scene camera's 240-byte constants (a combined view-
-        // projection or the depth prepass's projection-only matrix) carry the game's own
-        // two-phase sub-pixel jitter in rows 0/1. The game binds the same camera buffer to a few
-        // scene draws per frame (and hundreds of other 240-byte vertex constants): read one
-        // camera a frame, and after the first observation only the stage+slot it was found at.
-        const bool camera_probe =
-            jitter_camera_draw && !desc.is_written &&
-            stage.sw_stage == Shader::SwStage::Vertex &&
-            inf_game_jitter_frame != inf_jitter_phase &&
-            (inf_camera_index == ~0u ||
-             (stage.pgm_hash == inf_camera_stage && index == inf_camera_index));
-        if (camera_probe && size == 240) {
-            std::array<u8, 240> camera{};
-            memory->CopySparseMemory(address, camera.data(), camera.size());
-            std::array<float, 2> game_jitter{};
-            if (inf_taa_fsr->ObserveCameraMatrix(camera.data(), inf_scene_width, inf_scene_height,
-                                                 inf_jitter_phase, game_jitter)) {
-                inf_game_jitter_frame = inf_jitter_phase;
-                inf_game_jitter = game_jitter;
-                inf_camera_stage = stage.pgm_hash;
-                inf_camera_index = index;
+            VAddr address;
+            u64 size;
+            u64 sharp_size;
+            {
+                BB_SECTION(ARingSharp);
+                const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index]
+                                    : snapshot      ? snapshot->sharps[index]
+                                                    : desc.GetSharp(stage);
+                address = vsharp.base_address;
+                if (address == 0 || vsharp.GetSize() == 0) {
+                    continue;
+                }
+                sharp_size = vsharp.GetSize();
+                size = memory->ClampRangeSize(address, sharp_size);
             }
+            probe_camera(index, desc.is_written, address, size);
+            collect_buffer(index, address, size, sharp_size, desc.is_written, desc.is_formatted);
         }
-        collect_buffer(index, address, size, sharp_size, desc.is_written, desc.is_formatted);
     }
     // The v2 flat user-data record (only for a module that reads it): one copy guest->ring here,
     // so stage B binds it without a stream copy (the packet still carries the words the binder
@@ -1646,6 +1700,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     v2_root_blob.clear();
     std::array<u32, Shader::MaxStageTypes> v2_root_begin{};
     std::array<u32, Shader::MaxStageTypes> v2_root_size{};
+    std::array<bool, Shader::MaxStageTypes> v2_desc_indexed_stages{};
     u32 num_stages = 0;
     bool resolve = false; // constants left to a resolve worker
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
@@ -1753,8 +1808,11 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     v2_stage ? pipeline->V2Descriptors(u32(stage->sw_stage))
                              : std::span<const ShaderV2::DescriptorBinding>{};
                 v2_root_begin[num_stages] = u32(v2_root_blob.size());
+                bool v2_desc_indexed = false;
                 CollectRingBindings(*stage, used_prepared, ring, v2_root_blob, v2_descriptors,
-                                    cs, v2_stage, v2_flat, v2_needs_buffers, v2_summary);
+                                    cs, v2_stage, v2_flat, v2_needs_buffers, v2_summary,
+                                    &v2_desc_indexed);
+                v2_desc_indexed_stages[num_stages] = v2_desc_indexed;
                 v2_root_size[num_stages] =
                     u32(v2_root_blob.size() - v2_root_begin[num_stages]);
                 for (const auto& binding : ring) {
@@ -1764,8 +1822,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     // packet used to store the packet-wide offset, so the fragment stage's
                     // snapshots were all rejected (and, when they fit, read the vertex stage's
                     // bytes). Keep the invariant checked where both numbers are known.
+                    // BB_CE_LAZY_ROOTS: RingRootRingOnly means no blob entry at all.
                     if (binding.index >= V2RootRingBase &&
-                        binding.index < V2RootRingBase + Shader::NUM_USER_DATA_REGS) {
+                        binding.index < V2RootRingBase + Shader::NUM_USER_DATA_REGS &&
+                        binding.address != RingRootRingOnly) {
                         ASSERT_MSG(binding.address + binding.size <= v2_root_size[num_stages],
                                    "v2 root binding %u: %llu+%u past the stage's %u-byte blob",
                                    binding.index - V2RootRingBase,
@@ -1922,7 +1982,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                   static_cast<u32>(stage->user_data.size()),
                   static_cast<u32>(stage->flattened_ud_buf.size()),
                   static_cast<u32>(ring.size()),
-                  root_size};
+                  root_size,
+                  v2_desc_indexed_stages[stage_index - 1] ? 1u : 0u};
         out += sizeof(PacketStage);
         std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
@@ -2073,7 +2134,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         const auto& stage = *reinterpret_cast<const PacketStage*>(in);
         in += sizeof(PacketStage);
         self.ring_stages[i] = {stage.info, reinterpret_cast<const RingBinding*>(in),
-                               stage.num_ring, nullptr, 0};
+                               stage.num_ring, nullptr, 0, stage.indexed_by_v2_desc != 0};
         in += stage.num_ring * sizeof(RingBinding);
         const auto* words = reinterpret_cast<const u32*>(in);
         Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.ud_size,
