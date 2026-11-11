@@ -185,6 +185,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     }
     PollShaderImport();
     used_prepared = nullptr;
+    sel.indirect = indirect;
     NoteDrawTarget(liverpool->regs);
     if (prepared) {
         // The workers apply the same v2 pair gate to the modules they can see, so their key
@@ -297,7 +298,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             copy.v2_backing = backing;
             PipelineStore::SaveGraphics(key, pipeline_hash, copy);
         },
-        sel.v2_descriptors, sel.v2_motion, sel.v2_mod_push, sel.v2_mod_params, sel.v2_upscale);
+        sel.v2_descriptors, sel.v2_motion, sel.v2_mod_push, sel.v2_mod_params, sel.v2_upscale,
+        sel.v2_table_draw_id);
     if (!slot->Deferred()) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
@@ -364,14 +366,15 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
                       v2_upscale = selection.v2_upscale,
                       v2_backing = selection.v2_backing,
                       mod_push = selection.v2_mod_push,
-                      mod_params = selection.v2_mod_params]() mutable {
+                      mod_params = selection.v2_mod_params,
+                      table_draw_id = selection.v2_table_draw_id]() mutable {
         const auto start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
         sdata.v2_backing = v2_backing;
         auto pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
             fetch, modules, sdata, false, nullptr, nullptr, v2_descriptors, v2_motion, mod_push,
-            mod_params, v2_upscale);
+            mod_params, v2_upscale, table_draw_id);
         BbCompileLog::Record(BbCompileLog::Kind::Background, std::hash<GraphicsPipelineKey>{}(key),
                              start);
         std::scoped_lock lk{job->mutex};

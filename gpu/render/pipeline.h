@@ -200,6 +200,18 @@ public:
     [[nodiscard]] bool UsesTable() const noexcept {
         return uses_table;
     }
+    /// BB_V2_TABLE_DRAW_ID: a table pipeline whose modules add gl_DrawID to the pushed row, so
+    /// consecutive draws with consecutive rows share one push constant and can merge.
+    [[nodiscard]] bool UsesTableDrawId() const noexcept {
+        return uses_table && table_draw_id;
+    }
+    /// BB_VERTEX_REBASE: whether folding an aligned vertex-buffer offset into the draw's
+    /// firstVertex leaves every value the vertex stage reads unchanged. False when v0 may be the
+    /// vertex id (gl_VertexIndex moves with firstVertex), when the old motion path subtracts the
+    /// draw's own, unshifted vertex offset from it, or when there is no vertex stage at all.
+    [[nodiscard]] bool CanRebaseFirstVertex() const noexcept {
+        return can_rebase_first_vertex;
+    }
     /// BB_V2_BINDLESS census: the first reason this pipeline's draw is not read from set 1
     /// (`None` when HasBindless()). Set from the stage and its plan descriptors at creation.
     [[nodiscard]] ShaderV2::BindlessRefusal BindlessRefusalReason() const noexcept {
@@ -261,6 +273,8 @@ protected:
     u32 v2_offsets_exclusive_stages = 0; ///< v2 stages whose buf_offsets slots no old stage shares
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
+    bool table_draw_id = false; ///< the row is the pushed base plus gl_DrawID
+    bool can_rebase_first_vertex = false; ///< BB_VERTEX_REBASE: the shift cannot alter v0
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
     vk::UniqueDescriptorSetLayout table_gap_layout; ///< an empty set 1 between set 0 and the table
     ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
@@ -394,7 +408,8 @@ public:
                                 MaxShaderStages> descriptors_v2 = {},
                      std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> motion = {},
                      bool mod_push = false, const std::array<float, 16>& mod_params = {},
-                     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> upscale = {});
+                     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> upscale = {},
+                     bool table_draw_id = false);
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()

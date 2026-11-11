@@ -104,6 +104,7 @@ struct V2ProgramModule {
     bool table = false; ///< BB_V2_TABLE: the module reads the set-2 per-draw row
     bool uses_flat_ud = false; ///< Generated::uses_flat_ud: the stage binds a flat record
     GcnV2::Plan::UpscaleHints upscale; ///< Generated::upscale
+    bool table_draw_id = false; ///< BB_V2_TABLE_DRAW_ID: the row is base + gl_DrawID
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.
@@ -131,10 +132,16 @@ struct PipelineSelection {
     /// BB_SHADER_V2 mod injection of the vertex module: the pipeline layout gets the second
     /// push range and each draw pushes the mod's vec4 x4 (AbiV2::ModPushData).
     bool v2_mod_push = false;
+    /// BB_V2_TABLE_DRAW_ID: both table modules add gl_DrawID to the pushed row.
+    bool v2_table_draw_id = false;
     std::array<float, 16> v2_mod_params{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
+    /// The draw's arguments are in memory. gl_DrawID counts the commands of one indirect draw,
+    /// so a table module that adds it would read another row per command; such a draw keeps the
+    /// pushed row (all its commands share one draw state anyway).
+    bool indirect = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
 };
@@ -322,7 +329,8 @@ private:
                          const GcnV2::Spirv::VertexStageInfo* bine_vertex,
                          const GcnV2::Spirv::FragmentStageInfo* bine_fragment,
                          const GcnV2::Spirv::FloatModes& bine_floatModes,
-                         const GcnV2::Inject::Program* bine_injection = nullptr, bool bine_table = false);
+                         const GcnV2::Inject::Program* bine_injection = nullptr, bool bine_table = false,
+                         bool bine_tableDrawId = false);
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
     [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;

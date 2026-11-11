@@ -19,6 +19,7 @@
 
 #include "render/pass_mt.h"
 #include "render/raster_internal.h"
+#include "render/multi_draw.h"
 #include "render/shader_v2.h"
 #include "render/v2_series.h"
 #include "render/v2_set_skip.h"
@@ -256,6 +257,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             });
         }
     }
+    // BB_V2_TABLE_DRAW_ID: the indirect draw records its own command, so it names the row here
+    // (the batch path handles it inside MultiDrawEmitDraw).
+    MultiDrawEnsureTableRow(scheduler, *pipe, ctx.table_row);
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
         if (is_indexed) {

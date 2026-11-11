@@ -683,6 +683,7 @@ void Rasterizer::RecordDrawBindings(const Pipeline& bine_pipeline, DrawBindingCo
             bine_entries[bine_i].size = bine_ctx.table_size[bine_i];
         }
         bine_tableRow = V2Table::WriteRow(bine_ctx.push_data, bine_entries);
+        bine_ctx.table_row = bine_tableRow;
         BbStats::v2_table_draws.fetch_add(1, std::memory_order_relaxed);
         if (bine_ctx.table_complete) {
             BbStats::v2_table_full_draws.fetch_add(1, std::memory_order_relaxed);

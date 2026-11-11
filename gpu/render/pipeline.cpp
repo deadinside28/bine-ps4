@@ -555,7 +555,9 @@ void Pipeline::BindResources(DescriptorWrites& writes, const Shader::PushData& p
         const vk::DescriptorSet bindless_set =
             has_bindless ? Bindless::Set() : vk::DescriptorSet{};
         const vk::DescriptorSet table_set = uses_table ? V2Table::Set() : vk::DescriptorSet{};
-        const bool push_table = uses_table;
+        // BB_V2_TABLE_DRAW_ID: the row is the series' base and comes from
+        // MultiDrawEnsureTableRow, once per run; a per-draw push would break the run.
+        const bool push_table = uses_table && !table_draw_id;
         if (!push_table && !push_mod && !table_set) {
             if (push_bindless) {
                 struct CombinedPush {
@@ -590,14 +592,15 @@ void Pipeline::BindResources(DescriptorWrites& writes, const Shader::PushData& p
             const Shader::AbiV2::BindlessPushData bindless =
                 bindless_push_ptr != nullptr ? *bindless_push_ptr
                                              : Shader::AbiV2::BindlessPushData{};
+            const bool push_base = !uses_table;
             scheduler.Record([layout, stage_flags, push, mod, push_mod, bindless, push_bindless,
-                              bindless_set, table_set, push_table, table_row,
+                              bindless_set, table_set, push_table, push_base, table_row,
                               bind_point](vk::CommandBuffer cmdbuf) {
                 if (push_table) {
                     // The row index is the only draw state in the push block; the module reads the
                     // rest from the row.
                     cmdbuf.pushConstants(layout, stage_flags, 0u, u32(sizeof(u32)), &table_row);
-                } else {
+                } else if (push_base) {
                     cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push), &push);
                 }
                 if (push_mod) {

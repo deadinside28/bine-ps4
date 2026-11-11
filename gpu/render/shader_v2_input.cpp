@@ -242,7 +242,7 @@ std::vector<u8> SerializeV2Input(const Shader::Info& info, u32 sw_stage, u64 sta
                                  const GcnV2::Spirv::VertexStageInfo* vertex,
                                  const GcnV2::Spirv::FragmentStageInfo* fragment,
                                  const GcnV2::Spirv::FloatModes& float_modes, bool bindless,
-                                 bool table, std::span<const u32> code) {
+                                 bool table, std::span<const u32> code, bool table_draw_id) {
     Serialization::Archive ar;
     Serialization::Writer writer{ar};
     writer.Write(ShaderV2InputVersion);
@@ -267,6 +267,7 @@ std::vector<u8> SerializeV2Input(const Shader::Info& info, u32 sw_stage, u64 sta
     writer.Write(u32(fragment != nullptr));
     writer.Write(u32(table));
     writer.Write(u32(bindless));
+    writer.Write(u32(table_draw_id));
     WriteVertex(writer, vertex != nullptr ? *vertex : GcnV2::Spirv::VertexStageInfo{});
     WriteFragment(writer, fragment != nullptr ? *fragment : GcnV2::Spirv::FragmentStageInfo{});
     writer.Write(u32(code.size()));
@@ -284,7 +285,7 @@ bool ParseV2Input(std::span<const u8> bytes, V2Input& out) {
     if (version != ShaderV2InputVersion) {
         return false;
     }
-    u32 has_vertex = 0, has_fragment = 0, table = 0, bindless = 0;
+    u32 has_vertex = 0, has_fragment = 0, table = 0, bindless = 0, table_draw_id = 0;
     reader.Read(out.key);
     reader.Read(out.pgm_hash);
     reader.Read(out.sw_stage);
@@ -302,10 +303,12 @@ bool ParseV2Input(std::span<const u8> bytes, V2Input& out) {
     reader.Read(has_fragment);
     reader.Read(table);
     reader.Read(bindless);
+    reader.Read(table_draw_id);
     out.has_vertex = has_vertex != 0;
     out.has_fragment = has_fragment != 0;
     out.table = table != 0;
     out.bindless = bindless != 0;
+    out.table_draw_id = table_draw_id != 0;
     ReadVertex(reader, out.vertex);
     ReadFragment(reader, out.fragment);
     u32 words = 0;
@@ -327,13 +330,13 @@ void SaveShaderV2Input(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                        const GcnV2::Spirv::VertexStageInfo* vertex,
                        const GcnV2::Spirv::FragmentStageInfo* fragment,
                        const GcnV2::Spirv::FloatModes& float_modes, bool bindless, bool table,
-                       std::span<const u32> code) {
+                       std::span<const u32> code, bool table_draw_id) {
     if (!BbCache::BlobStore::Instance().IsOpened()) {
         return;
     }
     const u64 key = ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state));
     auto bytes = SerializeV2Input(info, sw_stage, stage_state, vertex, fragment, float_modes,
-                                  bindless, table, code);
+                                  bindless, table, code, table_draw_id);
     BbCache::BlobStore::Instance().Save(BbCache::BlobType::ShaderV2Input,
                                         fmt::format("{:#018x}", key), std::move(bytes));
 }

@@ -587,6 +587,25 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             ctx.emit_index_offset = 0;
         }
     }
+    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto& fetch_shader = pipeline->GetFetchShader();
+    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
+    u32 first_vertex = vertex_offset;
+    if (instance.IsVertexInputDynamicState() && pipeline->CanRebaseFirstVertex()) {
+        // BB_VERTEX_REBASE: the submeshes of one mesh start at consecutive element offsets of
+        // the same buffer. Binding that buffer once at zero and carrying the step in firstVertex
+        // keeps the vertex binds of a run identical (they dedup, and a series can merge). The
+        // pipeline's check keeps the shift away from a vertex id the module could read.
+        auto& bine_v = ctx.vertex_binds;
+        const u32 bine_n = bine_v.num_buffers;
+        std::span<vk::Buffer> bine_buffers{bine_v.host_buffers.data(), bine_n};
+        std::span<vk::DeviceSize> bine_offsets{bine_v.host_offsets.data(), bine_n};
+        std::span<vk::DeviceSize> bine_sizes{bine_v.host_sizes.data(), bine_n};
+        const std::span<const vk::DeviceSize> bine_strides{bine_v.host_strides.data(), bine_n};
+        first_vertex += MultiDrawVertexRebase(
+            bine_buffers, bine_offsets, bine_sizes, bine_strides,
+            {bine_v.bindings.data(), bine_v.bindings.size()}, first_vertex);
+    }
     EmitVertexBuffers(ctx);
     if (is_indexed) {
         EmitIndexBuffer(ctx);
@@ -638,12 +657,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         traced_inputs_frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
     }
     const bool census_pass_begins = DrawCensus::Enabled() && scheduler.WillBeginRendering(state);
-    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
-    const auto& fetch_shader = pipeline->GetFetchShader();
-    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
-    const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
     VerifyDraw verify{};
     const bool verify_draw =
@@ -710,8 +725,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!Breadcrumbs::DrawCrumbsEnabled() && !DynCheck::Enabled() && !verify_draw &&
         !FrameCapture::Active() && !gpu_profile_per_draw) {
         MultiDrawEmitDraw(scheduler, instance, pipe, is_indexed, num_indices, num_instances,
-                          draw_first_index, first_vertex, first_instance);
+                          draw_first_index, first_vertex, first_instance, ctx.table_row);
     } else {
+        // BB_V2_TABLE_DRAW_ID: this path records its own draw, so it names the series' base row
+        // here (the merged path does it in MultiDrawEmitDraw).
+        MultiDrawEnsureTableRow(scheduler, *pipe, ctx.table_row);
         Breadcrumbs::Crumb crumb{
             .kind = is_indexed ? Breadcrumbs::Kind::DrawIndexed : Breadcrumbs::Kind::Draw,
             .hash = {vs_info.pgm_hash, ps_info ? ps_info->pgm_hash : 0},
