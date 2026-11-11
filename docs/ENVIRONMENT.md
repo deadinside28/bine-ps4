@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (278)
+## Tuning (279)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -191,6 +191,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FSR4_LINEAR` | =0: FSR 4 gets the encoded frame as before |
 | `BB_FSR4_OPT` | =0: FSR 4 v07 passes without the optimized set (opt/) |
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
+| `BB_GAME_ASYNC` | =1 (default): the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) for stage A, and the draw preparation workers are not started unless BB_PREP_WORKERS asks for them; =verify: also walk the tables live on stage A and compare; =0/off: the draw preparation workers prepare the draws as before |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
 | `BB_GCN_NAN` | =1: the PS4 GPU's rules for NaN and infinity in shaders (min/max/med3, the clamp modifier, legacy MAC/MAD, clamped rcp/rsq, negated compares) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |
@@ -402,7 +403,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (338)
+## Diagnostics (339)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -506,6 +507,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_FSR4_PROFILE` | =1: FSR 4.1.1 GPU time per pass every 300 frames |
 | `BB_FSR4_STATS` | =1: driver statistics of every FSR 4 pass (fsr4-bench --stats) |
 | `BB_GAME_ASSERT_STOP` | =1: the game's known harmless asserts stop it, as before |
+| `BB_GAME_ASYNC_REPORT` | =seconds: BB_GAME_ASYNC prepared/hit/mismatch statistics every N seconds (default 0: off) |
 | `BB_GAME_HUGE` | =0 (tests): no huge pages for the game's image |
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |

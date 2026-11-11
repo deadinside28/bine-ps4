@@ -51,6 +51,7 @@ extern char** environ;
 #include "game_profile.h"
 #include "gcn/decoder.h"
 #include "bbport_free_check.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "render/gcn_to_vk.h"
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"
@@ -415,14 +416,24 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
+        // BB_GAME_ASYNC: the game's own threads can now walk this program's resource tables
+        // and read its vertex streams. The fetch shader data is per permutation. `info` carries
+        // this draw's user data: the fetch shader's address lives in it.
+        BbGameAsync::PublishProgram(
+            params.Base(), program->info,
+            program->modules.empty()
+                ? std::optional<Shader::Gcn::FetchShaderData>{}
+                : program->modules[0].spec.fetch_shader_data);
         return {&program->info, module, program->modules[0].spec.fetch_shader_data, perm_hash};
     }
 
     Program& program = *found.value();
     if (!program.info_template) {
         // Programs preloaded from the pipeline cache get their template on first use.
-        std::unique_lock lk{programs_mutex};
-        program.info_template = std::make_unique<Shader::Info>(program.info);
+        {
+            std::unique_lock lk{programs_mutex};
+            program.info_template = std::make_unique<Shader::Info>(program.info);
+        }
     }
     auto& info = program.info;
     if (!RefreshProgramInfo(program, params, sel.worker != nullptr)) {
@@ -479,6 +490,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         if (found < modules.size()) {
             program.last_used = found;
             info.AddBindings(binding);
+            BbGameAsync::PublishProgram(params.Base(), info,
+                                        modules[found].spec.fetch_shader_data);
             return {&info, modules[found].module, modules[found].spec.fetch_shader_data,
                     HashCombine(params.hash, found)};
         }
@@ -507,6 +520,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         std::unique_lock lk{programs_mutex};
         program.AddPermut(module, std::move(spec));
     }
+    // BB_GAME_ASYNC: every permutation's fetch shader attributes are keyed by the vertex
+    // program and the fetch shader address; the live info carries this draw's user data.
+    BbGameAsync::PublishProgram(params.Base(), info, modules[perm_idx].spec.fetch_shader_data);
     return {&info, modules[perm_idx].module, modules[perm_idx].spec.fetch_shader_data,
             HashCombine(params.hash, perm_idx)};
 }

@@ -38,6 +38,7 @@ extern char** environ;
 #include "bbport_toggles.h"
 #include "buffers/buffer_cache.h"
 #include "common/hash.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "common/scope_exit.h"
 #include "render/compile_log.h"
 #include "common/io_file.h"
@@ -177,7 +178,8 @@ void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared,
-                                                           bool indirect) {
+                                                           bool indirect, u64 guest_draw_addr,
+                                                           u64 submit_stamp) {
     BB_SECTION(APipeline);
     if (Shader::DrawSharpsEnabled()) {
         Shader::CurrentDrawSharps().Reset();
@@ -193,6 +195,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return pipeline;
         }
     }
+    // BB_GAME_ASYNC: from here on the stages' flat user data comes from the game thread that
+    // built this draw (a miss falls back to the live SRT walk). Not around the prepared check
+    // above: that path compares the live walk with the worker's copy.
+    BbGameAsync::ScopedDraw game_async{guest_draw_addr, submit_stamp};
     // The previous draw's selection while it holds (pipeline_select_fast.cpp); BB_PIPELINE_MEMO=2
     // makes the full one too and compares. The verify path's forced old selection must not take
     // a remembered v2 pipeline.

@@ -199,9 +199,12 @@ public:
     }
 
     /// `indirect`: the draw's arguments are in memory (never skipped while compiling).
+    /// `guest_draw_addr`: BB_GAME_ASYNC, the guest address of the DRAW_INDEX packet.
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams bine_params = {},
                                                 const PreparedDraw* bine_prepared = nullptr,
-                                                bool bine_indirect = false);
+                                                bool bine_indirect = false,
+                                                u64 bine_guestDrawAddr = 0,
+                                                u64 bine_submitStamp = 0);
 
     /// Worker side of draw preparation: selects the pipeline key for `sel.regs` without
     /// creating anything. False when a program or permutation does not exist yet.
@@ -260,7 +263,9 @@ private:
     bool MotionWanted(const Shader::Info* bine_vs) const;
 
     // Direct draws' selections by the key of their registers, reused while their programs and
-    // specializations still hold (pipeline_select_fast.cpp).
+    // specializations still hold (pipeline_select_fast.cpp). Four ways per set: one key can
+    // select several fetch shader variants (a static and an instanced mesh), and a direct-mapped
+    // slot ping-pongs between them.
     struct RememberedSelection {
         struct Stage {
             Program* program;
@@ -274,11 +279,14 @@ private:
         boost::container::static_vector<Stage, 2> stages;
         bool motion = false;
     };
-    static constexpr size_t RememberedSlots = 4096;
+    static constexpr size_t RememberedWays = 4;
+    static constexpr size_t RememberedSets = 1024; ///< RememberedWays * RememberedSets slots
+    static constexpr size_t RememberedSlots = RememberedSets * RememberedWays;
     const GraphicsPipeline* TryRememberedSelection();
     void RememberSelection(const GraphicsPipeline* bine_pipeline);
     void ForgetRemembered();
     std::unique_ptr<RememberedSelection[]> remembered;
+    std::array<u8, RememberedSets> remembered_clock{}; ///< round-robin insertion within a set
     std::unique_ptr<RegsState> select_regs;
     RegsState::Key select_key{}; ///< the key of the draw being selected
     u64 remembered_hits = 0, remembered_misses = 0, remembered_mismatches = 0;

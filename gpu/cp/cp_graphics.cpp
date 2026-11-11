@@ -30,6 +30,7 @@
 #include "cp/cp_packets.h"
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "gnm_lib/bbport_hot_consts.h"
 #include "shim/bbport_contributors.h"
@@ -215,6 +216,7 @@ void CommandProcessor::BeginGraphics(Work& work) {
     }
     const u32* guest_dcb = work.copy ? work.copy->guest_dcb : work.dcb.data();
     work.walk.Push(work.dcb, 0, top, guest_dcb);
+    work.walk.levels[work.walk.top].stamp = work.stamp;
     work.walk.levels[work.walk.top].entered = true; // scanned and reset above
     if (!selftest.before.empty()) {
         work.walk.Push(selftest.before, 1);
@@ -819,9 +821,18 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         if (dma.SrcIsMemory()) {
             rasterizer->NotePendingRead(dma.SrcAddress(), dma.Bytes());
         }
-        if (rasterizer->RunInOrder(&Tasks::DmaDataTask, &dma, sizeof(dma),
-                                   BbToggle::PipelinedMemoryWrites, false) &&
-            dma.DstIsMemory()) {
+        // BB_GAME_ASYNC: a draw's resource tables may live in this memory; a snapshot taken by
+        // the game's threads before the write is stale once it lands (and while it lands).
+        if (dma.DstIsMemory()) {
+            BbGameAsync::BeginGpuMemWrite();
+            BbMem::ChunkEpoch::Bump(dma.DstAddress(), dma.Bytes());
+        }
+        const bool queued = rasterizer->RunInOrder(&Tasks::DmaDataTask, &dma, sizeof(dma),
+                                                   BbToggle::PipelinedMemoryWrites, false);
+        if (dma.DstIsMemory()) {
+            BbGameAsync::EndGpuMemWrite();
+        }
+        if (queued && dma.DstIsMemory()) {
             rasterizer->NotePendingGpuWrite(dma.DstAddress(), dma.Bytes());
         }
         if (dma.DstIsMemory()) {
@@ -838,7 +849,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         const u32* values = WriteData::Data(body);
         if (!rasterizer) {
             BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
+            BbGameAsync::BeginGpuMemWrite();
+            BbMem::ChunkEpoch::Bump(address, bytes);
             std::memcpy(reinterpret_cast<void*>(address), values, bytes);
+            BbGameAsync::EndGpuMemWrite();
             break;
         }
         // In order with the draws (on the draw recording thread when in use).
@@ -847,8 +861,13 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         }
         BbWriteLog::NoteIntent(address, values, bytes, BbWriteLog::WriteDataIntent);
         WatchCommandWrite("WriteData", address, bytes, values);
-        if (rasterizer->RunInOrder(&Tasks::WriteDataTask, packet, (body_words + 1) * sizeof(u32),
-                                   BbToggle::PipelinedMemoryWrites, false)) {
+        BbGameAsync::BeginGpuMemWrite();
+        BbMem::ChunkEpoch::Bump(address, bytes);
+        const bool queued = rasterizer->RunInOrder(&Tasks::WriteDataTask, packet,
+                                                  (body_words + 1) * sizeof(u32),
+                                                  BbToggle::PipelinedMemoryWrites, false);
+        BbGameAsync::EndGpuMemWrite();
+        if (queued) {
             NotePendingWrite(address, values, bytes);
             rasterizer->NotePendingGpuWrite(address, bytes);
         }
@@ -1015,6 +1034,10 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         // The submission's own draws were prepared ahead (taken even when skipped).
         const auto* prepared =
             level.prepared ? rasterizer->GetDrawPreparation().NextDraw() : nullptr;
+        // BB_GAME_ASYNC: the exact guest address of this DRAW_INDEX packet, the key the game's
+        // GX thread published its prepared user data under.
+        const u64 guest_draw_addr = GuestPacket(level, packet);
+        const u64 submit_stamp = level.stamp;
         if (PredicationSkips(header) || skip_repaired_work) {
             return;
         }
@@ -1026,15 +1049,24 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         switch (op) {
         case Op::DrawIndex2:
             rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(at),
-                                    [&] { rasterizer->Draw(true, 0, prepared); });
+                                    [&] {
+                                        rasterizer->Draw(true, 0, prepared, guest_draw_addr,
+                                                         submit_stamp);
+                                    });
             break;
         case Op::DrawIndexOffset2:
             rasterizer->ScopeMarker("gfx:{}:DrawIndexOffset2", fmt::make_format_args(at),
-                                    [&] { rasterizer->Draw(true, body[1], prepared); });
+                                    [&] {
+                                        rasterizer->Draw(true, body[1], prepared,
+                                                         guest_draw_addr, submit_stamp);
+                                    });
             break;
         default:
             rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(at),
-                                    [&] { rasterizer->Draw(false, 0, prepared); });
+                                    [&] {
+                                        rasterizer->Draw(false, 0, prepared, guest_draw_addr,
+                                                         submit_stamp);
+                                    });
             break;
         }
         return;
@@ -1179,16 +1211,26 @@ void CommandProcessor::CopyData(const u32* body) {
     default:
         break;
     }
+    if (to_memory) {
+        BbGameAsync::BeginGpuMemWrite();
+        BbMem::ChunkEpoch::Bump(copy.DstAddress(), bytes);
+    }
     if (src == BbCp::CopyData::SrcClock && rasterizer && to_memory && bytes == 8) {
         const VAddr target = copy.DstAddress();
-        if (rasterizer->RunInOrder(&Tasks::GpuClockCopyTask, &target, sizeof(target),
-                                   BbToggle::PipelinedMemoryWrites, false)) {
+        const bool queued = rasterizer->RunInOrder(&Tasks::GpuClockCopyTask, &target,
+                                                   sizeof(target), BbToggle::PipelinedMemoryWrites,
+                                                   false);
+        BbGameAsync::EndGpuMemWrite();
+        if (queued) {
             rasterizer->NotePendingGpuWrite(target, bytes);
         }
         return;
     }
     const bool handled_source = value || from_memory || src == BbCp::CopyData::SrcGds;
     if (!rasterizer || !handled_source || !(to_memory || dst == BbCp::CopyData::DstGds)) {
+        if (to_memory) {
+            BbGameAsync::EndGpuMemWrite();
+        }
         static bool warned = false;
         if (!std::exchange(warned, true)) {
             LOG_WARNING(Render, "COPY_DATA from {} to {} ({} bytes) not done", u32(src),
@@ -1207,9 +1249,11 @@ void CommandProcessor::CopyData(const u32* body) {
         packet[2] = u32(copy.DstAddress());
         packet[3] = u32(copy.DstAddress() >> 32);
         std::memcpy(&packet[4], &*value, bytes);
-        if (rasterizer->RunInOrder(&Tasks::WriteDataTask, packet.data(),
-                                   (Header{packet[0]}.BodyWords() + 1) * sizeof(u32),
-                                   BbToggle::PipelinedMemoryWrites, false)) {
+        const bool queued = rasterizer->RunInOrder(&Tasks::WriteDataTask, packet.data(),
+                                                   (Header{packet[0]}.BodyWords() + 1) * sizeof(u32),
+                                                   BbToggle::PipelinedMemoryWrites, false);
+        BbGameAsync::EndGpuMemWrite();
+        if (queued) {
             NotePendingWrite(copy.DstAddress(), &packet[4], bytes);
             rasterizer->NotePendingGpuWrite(copy.DstAddress(), bytes);
         }
@@ -1231,6 +1275,9 @@ void CommandProcessor::CopyData(const u32* body) {
     }
     rasterizer->RunInOrder(&Tasks::CopyDataTask, &task, sizeof(task),
                            BbToggle::PipelinedMemoryWrites, false);
+    if (to_memory) {
+        BbGameAsync::EndGpuMemWrite();
+    }
     if (!task.dst_gds) {
         rasterizer->NotePendingGpuWrite(task.dst, bytes);
     }
@@ -1333,7 +1380,9 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             }
             WatchCommandWrite("DumpConstRam", address, bytes, from);
             BbFreeCheck::Check(address, bytes, from, BbFreeCheck::ConstRam);
+            BbGameAsync::BeginGpuMemWrite();
             std::memcpy(reinterpret_cast<void*>(address), from, bytes);
+            BbGameAsync::EndGpuMemWrite();
             // BB_HOT_CONSTS_CENSUS: the constant engine's data is where a small binding may
             // read it (and, later, where the port can write it straight into its ring).
             BbHotConsts::NoteConstRamWrite(address, bytes);

@@ -13,6 +13,7 @@
 #include "bbport_toggles.h"
 #include "common/thread.h"
 #include "cp/command_processor.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "render/vk_draw_prep.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_cache.h"
@@ -85,6 +86,12 @@ void AppendFlattened(std::vector<u32>& out, std::span<const u32> commands, u32 d
 u32 DefaultWorkerCount(bool integrated) {
     if (const char* env = bb_env("BB_PREP_WORKERS")) {
         return static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
+    }
+    // BB_GAME_ASYNC: the game's own GX threads prepare every draw's resource tables. The scanner
+    // and its workers replay and copy the whole stream for the same data, so they stay off
+    // unless BB_PREP_WORKERS explicitly asks for both.
+    if (BbGameAsync::Enabled()) {
+        return 0;
     }
     // Workers are SCHED_IDLE and claim whole buffers, but more of them were slower: CPU-bound
     // (docs/pipeline_4stage.ru.md, three interleaved runs each) 16 threads with 4 workers +5%
@@ -249,8 +256,8 @@ DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
     for (u32 i = 0; i < worker_count; ++i) {
         workers.emplace_back([this, i](std::stop_token stop) { WorkerLoop(stop, i); });
     }
-    std::printf("GPU: draw preparation workers: %u (+1 scanner, %u hardware threads)\n",
-                worker_count, BbThreads::Available());
+    std::printf("GPU: draw preparation workers: %u (+%u scanner, %u hardware threads)\n",
+                worker_count, worker_count != 0 ? 1u : 0u, BbThreads::Available());
 }
 
 DrawPreparation::~DrawPreparation() {
