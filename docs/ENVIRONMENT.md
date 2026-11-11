@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (287)
+## Tuning (290)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -311,7 +311,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_HOLES` | =1 (experiment): paged reads skip memory the game never wrote |
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
-| `BB_PASS_MT` | =1: cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
+| `BB_PASS_MT` | =0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
 | `BB_PASS_WORKERS` | =N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md) |
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
@@ -375,6 +375,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
 | `BB_V2_MATERIAL_MEMO` | =0 (default 1): disable the v2 fragment stage's material bundle cache: the bindless image and sampler indices of a whole stage are reused while its SRT table pointers and their ChunkEpoch or stage A's snapshot, the draw state and the texture cache generations are unchanged |
+| `BB_V2_PASS_IMAGE_FAST` | =0 (default 1, with BB_V2_TEX_SET_MEMO / BB_V2_MATERIAL_MEMO): disable the O(1) hit of a v2 image set or material bundle already validated in the open render pass: while the render-pass serial and the image-state epoch are unchanged, a repeated bind skips the per-image layout, target, upload and range-generation checks (a layout transition, upload progress, a target/redirect flag or a CPU write into the image bumps the epoch) |
 | `BB_V2_PLAN_RING` | =0 (default 1): disable indexing a v2 stage's ring entries by its plan descriptor even when the stage still has an old buffer list (the legacy buffer walk is skipped; stage B binds by descriptor index) |
 | `BB_V2_PUSH_DEDUP` | =1 (default 0): deduplicate per-slot v2 set-0 descriptor and push-constant words per command buffer; its bookkeeping cost more than the writes it saved (4.63 vs 4.18 us per packet in a 4-run ABBA) |
 | `BB_V2_REFUSE_FS_MOTION` | =0 (default 1): allow the v2 fragment module's object motion vector emitter; the default keeps the v1 fragment module on motion draws (faster on Bloodborne 2026-11-11: 88.0-88.7 vs 100.6-102.1 FPS, stage B packet 3.69 vs 3.26-3.31 us) |
@@ -383,6 +384,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_STAGEA_SKIP` | =0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers |
 | `BB_V2_STAGEA_TABLES` | =0 (default 1): disable snapshotting the v2 SRT root tables on stage A (GPU-side tables into the constant ring, CPU-only tables into the packet) instead of noting them as pending reads |
 | `BB_V2_STAGE_INFO` | =0 (default 1, with BB_SHADER_V2=on): a vertex or fragment stage's Shader::Info comes from the v2 front end; the old translator and its module run only when the v2 pair gate leaves the stage old |
+| `BB_V2_SYNC_LIVE_ROOTS` | =0 (default 1): disable resolving a v2 SRT table root from live guest memory on stage B when no constant-RAM dump can run between the draw's stage A and its bind (without the draw pipeline); the root then keeps its snapshot and pending-read note as before |
 | `BB_V2_TABLE_DRAW_ID` | =0 (with BB_V2_TABLE=1, default 1): a table vertex module adds gl_DrawID to the pushed row and hands it to the fragment stage as a flat varying, so a run of consecutive rows needs one push constant and merges into one multi-draw (indirect draws and rect/quad lists keep the pushed row) |
 | `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
 | `BB_V2_UNIVERSAL_CAMERA` | =1 (default) / 0 / verify: the scene camera comes from the v2 vertex program's motion plan (the matrix its POS0 is built from) in a game without Bloodborne's 864-byte constants; =verify reads both in Bloodborne's G-buffer draws and prints the reprojection error of a frustum between them (Camera verify:), =0 keeps only the constants |
@@ -394,12 +396,13 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VBAO_POWER` | =f (default 1.5): VBAO strength |
 | `BB_VBAO_RADIUS` | =metres (default 1.5): VBAO radius |
 | `BB_VBAO_THICKNESS` | =metres (default 0.4): VBAO assumed thickness |
+| `BB_VB_IB_RANGE_MEMO` | =0 (default 1): disable reusing a draw's vertex and index range lookups (BufferCache::ObtainBuffer) while the range's ChunkEpoch stamp, BindingGeneration and pass generation are unchanged; a hit still notes the in-place read and the access barrier |
 | `BB_VERTEX_LAYOUT_MEMO` | =0: ResolveVertexBuffers recomputes the draw's vertex input layout (GetVertexInputs, merged stream ranges, stream range indices) at every draw; =verify checks every cache hit against the full computation (default on) |
 | `BB_VERTEX_READ_COPY` | =1 (experimental): vertex data bound in place copied into VRAM for the vertices each draw reads (once per guest submission) |
 | `BB_VERTEX_REBASE` | =0 (default 1): disable rebasing aligned vertex-buffer offsets of one base buffer into the draw's firstVertex (the series then keeps one vertex bind) |
 | `BB_VK_RECORD_THREAD` | =0: Vulkan commands recorded on the calling thread |
 | `BB_VK_RECORD_THREADS` | =N (1-8): Vulkan recording threads (default 2 from 8 hardware threads) |
-| `BB_VK_SEGMENT_KB` | =N (default 64): recording segment size |
+| `BB_VK_SEGMENT_KB` | =N (default 256): recording segment size in KiB |
 | `BB_VMA_BLOCK_MB` | =N (default 64): VMA block size |
 | `BB_VMA_DEDICATED_MB` | =N (default 4): images from this size get dedicated memory |
 | `BB_VRAM_FLOOR_IDLE_SECONDS` | =N (default 30): mirror floor idle time before textures make room |

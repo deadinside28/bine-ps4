@@ -1006,11 +1006,28 @@ void Rasterizer::CollectRingBindings(
     }
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
+    // BB_INF_TAA_JITTER=game: only one stage per frame can carry the scene camera the probe
+    // looks for (a vertex stage, while this frame's phase has not been read yet, and either the
+    // first camera candidate of the frame or the stage the probe already found). Every other
+    // scene stage takes the v2 fast path below: the jitter flag is set for all of them, but a
+    // probe there would only walk their buffers to reject every binding.
+    const bool need_camera_probe =
+        jitter_camera_draw && stage.sw_stage == Shader::SwStage::Vertex &&
+        inf_game_jitter_frame != inf_jitter_phase &&
+        (inf_camera_index == ~0u || stage.pgm_hash == inf_camera_stage);
+    // BB_V2_SYNC_LIVE_ROOTS (default on, =0 restores the snapshots): without the draw pipeline
+    // stage B runs in this call, so no constant-RAM dump can replace (or read over) the tables
+    // between this stage's collection and the bind. A CPU-only root is then resolved from live
+    // guest memory on stage B, and a GPU-side table root needs only its constant-ring slice; no
+    // private blob and no pending-read note. With the pipeline the packet runs later on the
+    // recording thread (or a constant engine dump may land first), so the snapshots stay.
+    static const bool sync_live_roots_env = !bb_env_off("BB_V2_SYNC_LIVE_ROOTS");
+    const bool sync_live_roots = sync_live_roots_env && !UseDrawPipe();
     // v2_roots is one blob for every stage of the draw (PostDraw packs each stage's slice from
     // its own begin). A RingBinding's address is relative to this stage's slice: stage B reads
     // it from ring_stage.roots, which points at the slice, not at the blob.
     const size_t stage_blob_base = v2_roots.size();
-    if (v2_stage && v2_stagea_skip && cs == nullptr && !jitter_camera_draw &&
+    if (v2_stage && v2_stagea_skip && cs == nullptr && !need_camera_probe &&
         !ShaderV2::Verify() && !ShaderV2::Verify2()) {
         if (v2_summary != nullptr && v2_summary->pending_read_mask != 0) {
             const auto flat = stage.FlatUserData();
@@ -1044,6 +1061,21 @@ void Rasterizer::CollectRingBindings(
                 bool copied = false;
                 bool noted = false;
                 if (stagea_tables) {
+                    if (sync_live_roots) {
+                        // No dump can run before this draw's stage B: the live table is the
+                        // draw's own data. A CPU-only root needs nothing at all; a GPU-side
+                        // table descriptor binds only the constant-ring slice.
+                        if (v2_summary->root_max_bytes[root] == 0) {
+                            continue;
+                        }
+                        copied = CopyRingMemoized(
+                            V2RootRingBase + root, addr, read_bytes, alignment, out,
+                            /*probe_only=*/false, /*skip_lookup=*/false, nullptr, nullptr);
+                        if (copied) {
+                            out.back().address = RingRootRingOnly;
+                        }
+                        continue;
+                    }
                     if (v2_summary->root_max_bytes[root] == 0) {
                         if (lazy_ce_roots) {
                             // CPU-only root: stage B resolves the descriptor from the live guest

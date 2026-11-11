@@ -144,6 +144,14 @@ public:
     /// Opens a render pass with `state`, unless one with exactly it is open.
     void BeginRendering(const RenderState& bine_state);
 
+    /// BB_V2_PASS_IMAGE_FAST: a serial unique to the open render pass (a new value every
+    /// BeginRendering that opens or switches a pass, and every EndRendering). A binding memo
+    /// validated under one serial cannot be reused in another pass: attachments and target
+    /// usage may then differ, and anything that changes an image's state ends the pass.
+    [[nodiscard]] u64 RenderPassSerial() const noexcept {
+        return render_pass_serial.load(std::memory_order_relaxed);
+    }
+
     /// Closes the open render pass, if any.
     [[gnu::noinline]] void EndRendering();
     /// BB_PASS_BREAK_TRACE: names the caller of the code that just ended the pass instead.
@@ -626,6 +634,8 @@ private:
     std::jthread priority_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    /// BB_V2_PASS_IMAGE_FAST: bumps when a pass opens or closes (RenderPassSerial).
+    std::atomic<u64> render_pass_serial{0};
     // Threaded recording. Commands go into chunks of the current segment; segments are
     // recorded in parallel, each into its own command buffer, and a submission runs their
     // command buffers in order. Guest memory copies and fence signals go into ordered chunks,

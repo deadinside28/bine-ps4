@@ -95,7 +95,9 @@ Check CheckRange(const PassSlices& pass, u32 begin, u32 end) {
 } // namespace
 
 bool Enabled() {
-    static const bool on = bb_env_on("BB_PASS_MT");
+    // Default on: a segment always ends at a render-pass boundary, never inside an open pass.
+    // BB_PASS_WORKERS keeps its own default of 0 (the pool is opt-in), so this adds no thread.
+    static const bool on = !bb_env_off("BB_PASS_MT");
     return on;
 }
 

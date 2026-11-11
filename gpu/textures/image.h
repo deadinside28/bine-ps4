@@ -5,6 +5,7 @@
 // it (dirty flags, the pages watched, when it was used).
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -30,6 +31,18 @@ VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaAllocation)
 
 namespace VideoCore {
+
+/// BB_V2_PASS_IMAGE_FAST: changes whenever any image's sampled state may have: layout/access
+/// (Image::GetBarriers), upload progress (resident_level), proxy/prompt/target flags, and a CPU
+/// write (TextureCache::InvalidateMemory/MarkAsMaybeDirty). A memo that validated an image in a
+/// render pass may skip the per-image checks while the pass and this epoch are unchanged.
+inline std::atomic<u64> image_state_epoch{0};
+[[nodiscard]] inline u64 ImageStateEpoch() noexcept {
+    return image_state_epoch.load(std::memory_order_relaxed);
+}
+inline void BumpImageStateEpoch() noexcept {
+    image_state_epoch.fetch_add(1, std::memory_order_relaxed);
+}
 
 enum ImageFlagBits : u32 {
     Empty = 0,
