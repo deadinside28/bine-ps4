@@ -525,9 +525,18 @@ bool Rasterizer::CopyRingDeduplicated(
     return true;
 }
 
-bool Rasterizer::RingMemoOn() {
-    static const bool on = bb_env_on("BB_RING_MEMO");
-    return on;
+bool Rasterizer::RingMemoOn() const {
+    // On discrete GPUs by default (a hit skips the guest read, the bus copy and the hash); on
+    // integrated ones the copy avoids the bus, but the constant path already binds guest memory
+    // in place there (small_reads_in_place), like RingDedupOn. BB_RING_MEMO=1/0 forces it.
+    static const int forced = [] {
+        const char* value = bb_env("BB_RING_MEMO");
+        if (!value || !value[0]) {
+            return -1;
+        }
+        return value[0] == '1' ? 1 : (value[0] == '0' ? 0 : -1);
+    }();
+    return forced >= 0 ? forced == 1 : !instance.IsIntegrated();
 }
 
 bool Rasterizer::RingMemoVerifyOn() {
@@ -567,22 +576,10 @@ void Rasterizer::NoteStreamWrite(VAddr address, u64 size) {
 
 bool Rasterizer::CopyRingMemoized(
     u32 index, VAddr address, u64 size, u64 alignment,
-    boost::container::static_vector<RingBinding, MaxRingBindings>& out, bool probe_only,
-    bool skip_lookup, RingCopyMemo* memo) {
+    boost::container::static_vector<RingBinding, MaxRingBindings>& out,
+    bool probe_only, bool skip_lookup, V2RootCache* root_cache, u64* snapshot_at) {
     if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD) {
         return false;
-    }
-    u8* capture = nullptr;
-    bool captured_bytes = false;
-    if (memo != nullptr) {
-        u8* const capture_buffer = memo->capture;
-        const u32 capture_capacity = memo->capture_capacity;
-        *memo = {};
-        if (capture_buffer != nullptr && capture_capacity >= size) {
-            capture = capture_buffer;
-            memo->capture = capture;
-            memo->capture_capacity = capture_capacity;
-        }
     }
     if (!ring_memo) {
         if (probe_only) {
@@ -680,7 +677,7 @@ bool Rasterizer::CopyRingMemoized(
             u64 at = 0;
         };
         static constexpr u32 ContentSlots = 16384;
-        static const bool content_dedup = bb_env_on("BB_RING_CONTENT_DEDUP");
+        static const bool content_dedup = !bb_env_off("BB_RING_CONTENT_DEDUP");
         thread_local std::unique_ptr<std::array<ContentSlot, ContentSlots>> by_content;
         thread_local std::unique_ptr<std::array<u8, VideoCore::BufferCache::STREAM_THRESHOLD>>
             scratch;
@@ -697,10 +694,18 @@ bool Rasterizer::CopyRingMemoized(
         XXH128_hash_t content_hash{};
         ContentSlot* cslot = nullptr;
         if (!verify && content_dedup && size <= VideoCore::BufferCache::STREAM_THRESHOLD) {
-            src_bytes = memory->DirectRead(address, size);
-            if (!src_bytes) {
-                memory->CopySparseMemory(address, scratch->data(), size);
+            const u8* const direct = memory->DirectRead(address, size);
+            if (direct == nullptr || root_cache != nullptr) {
+                // BB_V2_STAGEA_TABLES: hash (and later record) a private copy, not guest bytes
+                // another thread may write between the hash and the record.
+                if (direct != nullptr) {
+                    std::memcpy(scratch->data(), direct, size);
+                } else {
+                    memory->CopySparseMemory(address, scratch->data(), size);
+                }
                 src_bytes = scratch->data();
+            } else {
+                src_bytes = direct;
             }
             content_hash = XXH3_128bits(src_bytes, size);
             cslot = &(*by_content)[content_hash.low64 & (ContentSlots - 1)];
@@ -714,6 +719,9 @@ bool Rasterizer::CopyRingMemoized(
                      stream_write_seq};
             ++ring_memo_hits;
             ring_memo_saved += size;
+            if (root_cache != nullptr && src_bytes != nullptr) {
+                root_cache->Record(cslot->at, src_bytes, u32(size));
+            }
         } else {
             offset = constant_ring->Allocate(size, alignment);
             if (!offset) {
@@ -723,28 +731,35 @@ bool Rasterizer::CopyRingMemoized(
                 }
                 return false;
             }
+            const u64 alloc_at = constant_ring->LastAllocated();
             u8* dst = constant_ring->Data(*offset);
+            u8* snapshot =
+                root_cache != nullptr ? root_cache->Scratch(alloc_at, u32(size)) : nullptr;
             if (verify && slot < ring_memo_shadow_slots && size <= RingMemoShadowBytes) {
                 u8* shadow = ring_memo_shadow.get() + size_t{slot} * RingMemoShadowBytes;
                 memory->CopySparseMemory(address, shadow, size);
                 std::memcpy(dst, shadow, size);
-                if (capture != nullptr) {
-                    std::memcpy(capture, shadow, size);
+                if (snapshot != nullptr) {
+                    std::memcpy(snapshot, shadow, size);
                 }
             } else if (src_bytes != nullptr) {
-                std::memcpy(dst, src_bytes, size);
-                if (capture != nullptr) {
-                    std::memcpy(capture, src_bytes, size);
+                if (snapshot != nullptr) {
+                    std::memcpy(snapshot, src_bytes, size);
+                    std::memcpy(dst, snapshot, size);
+                } else {
+                    std::memcpy(dst, src_bytes, size);
                 }
             } else if (const u8* in_place = memory->DirectRead(address, size)) {
-                std::memcpy(dst, in_place, size);
-                if (capture != nullptr) {
-                    std::memcpy(capture, in_place, size);
+                if (snapshot != nullptr) {
+                    std::memcpy(snapshot, in_place, size);
+                    std::memcpy(dst, snapshot, size);
+                } else {
+                    std::memcpy(dst, in_place, size);
                 }
-            } else if (capture != nullptr) {
-                // One sparse read: the capture is the source of the ring copy.
-                memory->CopySparseMemory(address, capture, size);
-                std::memcpy(dst, capture, size);
+            } else if (snapshot != nullptr) {
+                // BB_V2_STAGEA_TABLES: the snapshot waits in ordinary memory, not the WC ring.
+                memory->CopySparseMemory(address, snapshot, size);
+                std::memcpy(dst, snapshot, size);
             } else {
                 memory->CopySparseMemory(address, dst, size);
             }
@@ -752,15 +767,16 @@ bool Rasterizer::CopyRingMemoized(
             if (hot_consts) {
                 hot_consts->Copied(size);
             }
-            const u64 alloc_at = constant_ring->LastAllocated();
             if (cslot != nullptr) {
                 *cslot = {constant_ring.get(), size, content_hash, alloc_at};
             }
             entry = {address, size, pre_stamp.Finalize(address, size), generation, tick, alloc_at,
                      stream_write_seq};
-            captured_bytes = capture != nullptr;
             ++ring_memo_misses;
         }
+    }
+    if (snapshot_at != nullptr) {
+        *snapshot_at = entry.at;
     }
     if (BbSections::Enabled()) {
         BbSections::ring_copies.fetch_add(1, std::memory_order_relaxed);
@@ -785,10 +801,6 @@ bool Rasterizer::CopyRingMemoized(
         ring_memo_hits = ring_memo_misses = ring_memo_stale = ring_memo_ring_old = ring_memo_full =
             ring_memo_saved = 0;
         ring_memo_verify_checked = ring_memo_verify_bad = 0;
-    }
-    if (memo != nullptr) {
-        memo->at = entry.at;
-        memo->captured = captured_bytes;
     }
     out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
     return true;
@@ -982,41 +994,26 @@ void Rasterizer::CollectRingBindings(
                                        blob_offset - stage_blob_base, 0, 0});
                         copied = true;
                     } else {
-                        if (!v2_root_cache) {
-                            v2_root_cache =
-                                std::make_unique<std::array<V2RootCacheSlot, V2RootCacheSlots>>();
-                        }
-                        auto& cache_slot =
-                            (*v2_root_cache)[size_t((addr >> 6) & (V2RootCacheSlots - 1))];
-                        RingCopyMemo copy_memo;
-                        copy_memo.capture = cache_slot.data.data();
-                        copy_memo.capture_capacity = u32(cache_slot.data.size());
+                        u64 root_at = ~0ull;
                         copied = CopyRingMemoized(V2RootRingBase + root, addr, read_bytes,
                                                   alignment, out, /*probe_only=*/false,
-                                                  /*skip_lookup=*/false, &copy_memo);
+                                                  /*skip_lookup=*/false, &v2_root_cache, &root_at);
                         if (copied) {
                             RingBinding& binding = out.back();
                             const size_t blob_offset = v2_roots.size();
                             binding.address = blob_offset - stage_blob_base;
                             v2_roots.resize(blob_offset + read_bytes);
-                            u8* const dst = v2_roots.data() + blob_offset;
-                            if (cache_slot.address == addr && cache_slot.size == read_bytes &&
-                                cache_slot.at == copy_memo.at) {
-                                // The ring memo served the same bytes: the ordinary-memory copy
-                                // from the last visit is still this draw's root table.
-                                std::memcpy(dst, cache_slot.data.data(), read_bytes);
+                            // A memo hit carries no bytes here: the snapshot cache has the copy
+                            // that made the entry (ordinary memory, no WC read-back); a sparse
+                            // walk is only the fallback when that slot was reused.
+                            const V2RootCache::View root_view =
+                                v2_root_cache.Find(root_at, read_bytes);
+                            if (root_view.bytes != nullptr) {
+                                std::memcpy(v2_roots.data() + blob_offset, root_view.bytes,
+                                            read_bytes);
                             } else {
-                                if (!copy_memo.captured) {
-                                    // A content-identical copy elsewhere in the ring filled no
-                                    // capture: read the guest bytes once into both copies.
-                                    memory->CopySparseMemory(addr, dst, read_bytes);
-                                    std::memcpy(cache_slot.data.data(), dst, read_bytes);
-                                } else {
-                                    std::memcpy(dst, cache_slot.data.data(), read_bytes);
-                                }
-                                cache_slot.address = addr;
-                                cache_slot.size = read_bytes;
-                                cache_slot.at = copy_memo.at;
+                                memory->CopySparseMemory(addr, v2_roots.data() + blob_offset,
+                                                         read_bytes);
                             }
                         }
                     }

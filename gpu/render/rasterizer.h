@@ -36,8 +36,11 @@ class CommandProcessor;
 #include "render/vk_constant_ring.h"
 #include "upscale/vk_scene_resolution.h"
 #include "upscale/vk_object_motion.h"
+#include "render/pass_target_fastpath.h"
+#include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
 #include "render/vk_draw_prep.h"
+#include "render/v2_root_cache.h"
 #include "upscale/vk_temporal_upscaler.h"
 #include "upscale/inf_taa_fsr.h"
 #include "upscale/vk_vbao.h"
@@ -357,6 +360,19 @@ private:
     /// RenderState copy per draw was ~1 % of the draw thread in inFAMOUS's bridge).
     const RenderState& BeginRendering(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     RenderState BeginRenderingFull(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    /// BB_FAST_PASS_TARGETS: the target lookup and the pass-state hints of PrepareRenderState,
+    /// split so the cached lookup skips only the six FindTargetMemoized calls.
+    void ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    void ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    bool TryFastPassTargets(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    bool FastPassBeginUsable(const GraphicsPipeline* bine_pipeline);
+    void StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
+    void RestoreTargetSnapshotDescs(DrawBindingContext& bine_ctx) const;
+    /// BB_FAST_PASS_TARGETS: the targets of the last draw and what identified them.
+    std::unique_ptr<PassTargetFastPath::Snap> pass_target_snap;
+    bool fast_pass_hit = false;
+    /// Bumped whenever the render-state memo below is replaced or invalidated.
+    u64 begin_memo_epoch = 0;
     /// What BeginRendering resolved on the full path (referenced until the next call).
     RenderState current_state;
     /// BB_DRAW_CENSUS=1: the bound draw's parts for render/draw_census.
@@ -439,6 +455,8 @@ private:
         UiPlacement ui_placement;
     } begin_memo;
     u64 begin_memo_hits = 0, begin_memo_misses = 0;
+    /// BB_VERTEX_LAYOUT_MEMO: the cached dynamic vertex input layouts, allocated on first use.
+    std::unique_ptr<VertexLayoutMemo::Table> vertex_layout_memo;
     void Resolve();
     void DepthStencilCopy(bool bine_isDepth, bool bine_isStencil);
     void EliminateFastClear();
@@ -590,24 +608,14 @@ private:
     /// of the same bytes (fewer writes over the bus; on discrete GPUs, off integrated ones).
     bool CopyRingDeduplicated(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
                               boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
-    /// Optional extra results of CopyRingMemoized: the ordinary-memory copy of the bytes stage A
-    /// put into the ring (`capture`), and the monotonic ring position (`at`, also for a hit served
-    /// from a content-identical copy). The v2 SRT root cache keeps the copy under `at`, so a later
-    /// hit for the same position does not read the guest bytes again.
-    struct RingCopyMemo {
-        u8* capture = nullptr;
-        u32 capture_capacity = 0;
-        u64 at = 0;
-        bool captured = false;
-    };
     /// BB_RING_MEMO: the same copy skipped while the guest range did not change since its last
     /// copy (no hashing: generations and the ring's hold say so). `probe_only`: only a hit is
     /// answered (a new copy is left to the caller's direct binding or to a real call).
     bool CopyRingMemoized(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_alignment,
                           boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
                           bool bine_probeOnly = false, bool bine_skipLookup = false,
-                          RingCopyMemo* bine_memo = nullptr);
-    static bool RingMemoOn();
+                          V2RootCache* bine_rootCache = nullptr, u64* bine_snapshotAt = nullptr);
+    bool RingMemoOn() const;
     void TraceRingBinding(const Shader::Info& bine_stage, u32 bine_index, VAddr bine_address, u64 bine_size,
                           bool bine_copied, bool bine_copyable, bool bine_constantsInPlace,
                           bool bine_hleCandidate);
@@ -1432,19 +1440,6 @@ private:
     };
     std::unique_ptr<RingMemoEntry[]> ring_memo;
     u32 ring_memo_bits = 0;
-    /// BB_V2_STAGEA_TABLES: the ordinary-memory copy of the last v2 SRT root snapshot, keyed by
-    /// guest address, size and the ring position CopyRingMemoized reported. A memo hit serves the
-    /// packet's CPU-side root blob from here (L1) instead of reading the guest bytes again.
-    /// 256 slots of 4 KiB: the game rewrites ~25 constant-ring pages, so a directory collision
-    /// only costs one sparse read.
-    struct V2RootCacheSlot {
-        VAddr address = 0;
-        u32 size = 0;
-        u64 at = 0;
-        std::array<u8, 4096> data{};
-    };
-    static constexpr u32 V2RootCacheSlots = 256;
-    std::unique_ptr<std::array<V2RootCacheSlot, V2RootCacheSlots>> v2_root_cache;
     /// Stage A: the ring bindings of the packet being built, one vector per stage. PostDraw runs
     /// only on the command thread, so this is a member, not a thread_local: the static TLS block
     /// is carved out of the guest thread's stack (PT_TLS) and these ~19 KiB of vectors pushed it
@@ -1475,6 +1470,9 @@ private:
     u64 ring_memo_hits = 0, ring_memo_misses = 0, ring_memo_stale = 0, ring_memo_ring_old = 0,
         ring_memo_full = 0, ring_memo_saved = 0;
     u32 ring_memo_printed = 0;
+    /// BB_V2_STAGEA_TABLES: the ordinary-memory copy of each root snapshot, so a ring-memo hit
+    /// does not walk the guest page tables again.
+    V2RootCache v2_root_cache;
     /// Copies into guest memory by the command processor since the GPU last ran everything
     /// (a ring; `copies_begin`..`copies_end` bounds them all, empty when begin >= end).
     struct CopyIntoMemory {

@@ -101,6 +101,9 @@ std::once_flag g_tables_once;
 
 std::atomic<int> g_test_mode_override{-1};
 std::atomic<bool> g_test_gnm_override{false};
+/// -1: not decided yet (the mode alone is used); 0/1: the draw path decided whether this GPU's
+/// mode can actually bind the journaled slices.
+std::atomic<int> g_slice_tracking{-1};
 
 void EnsureTables() {
     std::call_once(g_tables_once, [] {
@@ -489,7 +492,13 @@ Mode GetMode() {
     }
     static const Mode mode = [] {
         const char* env = bb_env("BB_GNM_DIRECT_CONSTS");
-        if (!env || !*env || std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0) {
+        if (!env || !*env) {
+            // UMA / integrated: the guest bytes are already where the GPU reads them. A discrete
+            // GPU needs =1 (the copy over the bus is usually still cheaper than reading guest
+            // memory over PCIe).
+            return Mode::Uma;
+        }
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0) {
             return Mode::Off;
         }
         if (std::strcmp(env, "shadow") == 0) {
@@ -513,6 +522,15 @@ bool DirectEnabled(bool small_reads_in_place, bool layer_memory) {
 
 bool ShadowEnabled(bool layer_memory) {
     return layer_memory && GnmLayerActive() && GetMode() == Mode::Shadow;
+}
+
+bool SliceTracking() {
+    const int on = g_slice_tracking.load(std::memory_order_relaxed);
+    return on < 0 ? GetMode() != Mode::Off : on != 0;
+}
+
+void SetSliceTracking(bool on) {
+    g_slice_tracking.store(on ? 1 : 0, std::memory_order_relaxed);
 }
 
 u64 MakeChunkCacheGeneration(u64 unmaps_queued, u64 layer_generation, u64 source_version) {
@@ -742,6 +760,7 @@ void SetModeForTest(Mode mode, bool force_gnm_lib) {
 
 void ResetForTest() {
     EnsureTables();
+    g_slice_tracking.store(-1, std::memory_order_relaxed);
     if (g_slabs) {
         madvise(g_slabs, kSlabSlots * sizeof(SlabRing), MADV_DONTNEED);
     }

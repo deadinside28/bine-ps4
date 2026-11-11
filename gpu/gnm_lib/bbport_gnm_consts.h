@@ -72,7 +72,8 @@ struct Summary {
     std::uint64_t shadow_rejected_changed_eop;
 };
 
-/// BB_GNM_DIRECT_CONSTS=0|1|uma|shadow (default 0 before A/B; read once unless overridden in tests).
+/// BB_GNM_DIRECT_CONSTS=0|1|uma|shadow (default uma: zero-copy only where small reads are in
+/// place; =1 forces it on discrete GPUs too; read once unless overridden in tests).
 Mode GetMode();
 
 /// True when direct zero-copy binding should run on the draw path.
@@ -80,6 +81,13 @@ bool DirectEnabled(bool small_reads_in_place, bool layer_memory);
 
 /// True when =shadow byte verification and dry-run classification are active.
 bool ShadowEnabled(bool layer_memory);
+
+/// Whether the guest-thread observers must journal constant slices for the direct/shadow modes on
+/// this machine: set once by the draw path (the default UMA mode journals nothing on a discrete
+/// GPU, where the direct binding is never taken). The journal costs a memcpy and atomics in the
+/// game's own setVsharp/initAsConstantBuffer calls, so a mode that cannot use it must not pay.
+bool SliceTracking();
+void SetSliceTracking(bool on);
 
 /// Combined cache generation key for O(1) 64-KiB chunk resolution.
 std::uint64_t MakeChunkCacheGeneration(std::uint64_t unmaps_queued, std::uint64_t layer_generation,

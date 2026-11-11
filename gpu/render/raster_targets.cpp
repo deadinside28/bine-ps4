@@ -7,8 +7,10 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "render/raster_internal.h"
 #include "render/rate_limit.h"
+#include "render/shader_v2.h"
 #include "shim/bb_env.h"
 #include "upscale/upscaler_hints.h"
+#include "upscale/v2_camera_tracker.h"
 
 namespace Vulkan {
 
@@ -140,21 +142,13 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     return bine_imageId;
 }
 
-void Rasterizer::PrepareRenderState(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
+void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
     auto& bine_cbDescs = bine_ctx.cb_descs;
     auto& bine_dbDesc = bine_ctx.db_desc;
     auto& bine_boundImages = bine_ctx.bound_images;
-    auto& bine_pushData = bine_ctx.push_data;
-    BB_SECTION(PrepareRenderState);
-    UpscalerHints::NoteDraw(bine_pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
-                            bine_pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& bine_key = bine_pipeline->GetGraphicsKey();
     const auto& bine_regs = Regs();
-    if (bine_regs.color_control.degamma_enable) {
-        static RateLimitedLog bine_report{std::chrono::seconds{10}};
-        LOG_WARNING_RATE(bine_report, Render_Vulkan, "Color buffers require gamma correction");
-    }
 
     const bool bine_skipCbBinding =
         bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
@@ -200,6 +194,13 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* bine_pipeline, DrawB
     } else {
         bine_dbDesc.first = {};
     }
+}
+
+void Rasterizer::ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
+    auto& bine_cbDescs = bine_ctx.cb_descs;
+    auto& bine_dbDesc = bine_ctx.db_desc;
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
+    const auto& bine_regs = Regs();
     // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera).
     gbuffer_draw = camera_motion->Enabled() && std::popcount(bine_key.mrt_mask) >= 5 && bine_dbDesc.first;
@@ -265,6 +266,230 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* bine_pipeline, DrawB
                 break;
             }
         }
+    }
+}
+
+void Rasterizer::PrepareRenderState(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
+    BB_SECTION(PrepareRenderState);
+    UpscalerHints::NoteDraw(bine_pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
+                            bine_pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
+    const auto& bine_regs = Regs();
+    if (bine_regs.color_control.degamma_enable) {
+        static RateLimitedLog bine_report{std::chrono::seconds{10}};
+        LOG_WARNING_RATE(bine_report, Render_Vulkan, "Color buffers require gamma correction");
+    }
+    fast_pass_hit = false;
+    if (!TryFastPassTargets(bine_pipeline, bine_ctx)) {
+        ResolveTargetsFull(bine_pipeline, bine_ctx);
+    }
+    ApplyTargetHints(bine_pipeline, bine_ctx);
+}
+
+bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
+                                    DrawBindingContext& bine_ctx) {
+    const auto bine_mode = PassTargetFastPath::GetMode();
+    if (bine_mode == PassTargetFastPath::Mode::Off || !pass_target_snap || !begin_memo.valid ||
+        BbToggle::Disabled(BbToggle::RenderStateMemo) ||
+        BbToggle::Disabled(BbToggle::TextureBindingMemo) || FrameCapture::Active() ||
+        BbGnmObjects::Enabled() || draw_split_verify || ShaderV2::Verify() ||
+        ShaderV2::Verify2()) {
+        return false;
+    }
+    const auto& bine_regs = Regs();
+    if (bine_regs.color_control.degamma_enable || !scheduler.IsRenderingWith(begin_memo.state)) {
+        return false;
+    }
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
+    std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> bine_cbExtent;
+    for (u32 bine_cb = 0; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_cbExtent[bine_cb] = CbExtent(bine_cb);
+    }
+    if (!PassTargetFastPath::Matches(
+            pass_target_snap->key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
+            bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, DbExtent(),
+            texture_cache.RegistryGeneration(), scene_started, upscaler->Enabled(),
+            upscaler->RasterScaling(), upscaler->RedirectState(), inf_taa_fsr->RedirectState(),
+            static_cast<u8>(V2Camera::GetMode()), begin_memo_epoch)) {
+        return false;
+    }
+
+    const auto& bine_snap = *pass_target_snap;
+    auto& bine_cbDescs = bine_ctx.cb_descs;
+    auto& bine_dbDesc = bine_ctx.db_desc;
+    auto& bine_boundImages = bine_ctx.bound_images;
+    const u32 bine_numColor = std::bit_width(bine_key.mrt_mask);
+    const bool bine_skipCbBinding =
+        bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
+        auto& bine_imageId = bine_cbDescs[bine_cb].first;
+        const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
+        const bool bine_active = !bine_skipCbBinding && bine_colBuf &&
+                                 bine_regs.color_target_mask.GetMask(bine_cb) &&
+                                 (bine_key.mrt_mask & (1u << bine_cb));
+        bine_imageId = bine_active ? bine_snap.cb_ids[bine_cb] : VideoCore::ImageId{};
+        if (bine_active) {
+            // The same side effects as FindTargetMemoized + GetImage below.
+            bine_boundImages.emplace_back(bine_imageId);
+            if (bine_imageId) {
+                texture_cache.MarkFound(bine_imageId);
+                texture_cache.GetImage(bine_imageId).binding.is_target = 1u;
+            }
+        }
+    }
+    const bool bine_hasDepth =
+        (bine_regs.depth_control.depth_enable && bine_regs.depth_buffer.DepthValid()) ||
+        (bine_regs.depth_control.stencil_enable && bine_regs.depth_buffer.StencilValid());
+    if (bine_hasDepth) {
+        bine_dbDesc.first = bine_snap.db_id;
+        bine_boundImages.emplace_back(bine_dbDesc.first);
+        if (bine_dbDesc.first) {
+            texture_cache.MarkFound(bine_dbDesc.first);
+            texture_cache.GetImage(bine_dbDesc.first).binding.is_target = 1u;
+        }
+    } else {
+        bine_dbDesc.first = {};
+    }
+    fast_pass_hit = true;
+
+    // BB_FAST_PASS_TARGETS=verify: the full lookup runs too and the ids (and the views of the
+    // active targets) must agree; the full result stays in the context.
+    if (bine_mode == PassTargetFastPath::Mode::Verify) {
+        static u64 bine_checked = 0, bine_bad = 0;
+        const auto bine_savedIds = bine_snap.cb_ids;
+        const auto bine_savedDescs = bine_snap.cb_descs;
+        const auto bine_savedDbId = bine_snap.db_id;
+        const auto bine_savedDbDesc = bine_snap.db_desc;
+        ResolveTargetsFull(bine_pipeline, bine_ctx);
+        bool bine_same = true;
+        for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
+            bine_same = bine_same && bine_cbDescs[bine_cb].first == bine_savedIds[bine_cb];
+            if (bine_savedIds[bine_cb]) {
+                bine_same = bine_same &&
+                            bine_cbDescs[bine_cb].second.view_info == bine_savedDescs[bine_cb].view_info;
+            }
+        }
+        bine_same = bine_same && bine_dbDesc.first == bine_savedDbId;
+        if (bine_savedDbId) {
+            bine_same = bine_same && bine_dbDesc.second.view_info == bine_savedDbDesc.view_info;
+        }
+        ++bine_checked;
+        if (!bine_same) {
+            ++bine_bad;
+            fast_pass_hit = false;
+            if (bine_bad <= 8) {
+                std::fprintf(stderr,
+                             "BB_FAST_PASS_TARGETS=verify: mismatch (cols %u/%u, depth %u/%u)\n",
+                             unsigned(bine_cbDescs[0].first.index),
+                             unsigned(bine_savedIds[0].index),
+                             unsigned(bine_dbDesc.first.index), unsigned(bine_savedDbId.index));
+            }
+        }
+        if ((bine_checked & 0xFFFF) == 0) {
+            std::printf("Pass targets fast path verify: %llu hits checked, %llu mismatches\n",
+                        static_cast<unsigned long long>(bine_checked),
+                        static_cast<unsigned long long>(bine_bad));
+        }
+    }
+    return fast_pass_hit;
+}
+
+bool Rasterizer::FastPassBeginUsable(const GraphicsPipeline* bine_pipeline) {
+    const auto bine_mode = PassTargetFastPath::GetMode();
+    if (bine_mode == PassTargetFastPath::Mode::Off || !pass_target_snap || !begin_memo.valid ||
+        begin_memo_epoch != pass_target_snap->key.memo_epoch ||
+        !scheduler.IsRenderingWith(begin_memo.state)) {
+        return false;
+    }
+    const auto& bine_regs = Regs();
+    if (bine_regs.depth_render_control.depth_clear_enable ||
+        bine_regs.depth_render_control.stencil_clear_enable) {
+        return false;
+    }
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
+    std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> bine_cbExtent;
+    for (u32 bine_cb = 0; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_cbExtent[bine_cb] = CbExtent(bine_cb);
+    }
+    if (!PassTargetFastPath::Matches(
+            pass_target_snap->key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
+            bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, DbExtent(),
+            texture_cache.RegistryGeneration(), scene_started, upscaler->Enabled(),
+            upscaler->RasterScaling(), upscaler->RedirectState(), inf_taa_fsr->RedirectState(),
+            static_cast<u8>(V2Camera::GetMode()), begin_memo_epoch)) {
+        return false;
+    }
+    const u32 bine_numColor = std::bit_width(bine_key.mrt_mask);
+    for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
+        const auto bine_id = pass_target_snap->cb_ids[bine_cb];
+        if (bine_id) {
+            const auto& bine_image = texture_cache.GetImage(bine_id);
+            if (bine_image.binding.is_bound || bine_image.binding.needs_rebind) {
+                return false;
+            }
+        }
+    }
+    if (pass_target_snap->db_id) {
+        const auto& bine_image = texture_cache.GetImage(pass_target_snap->db_id);
+        if (bine_image.binding.is_bound || bine_image.binding.needs_rebind) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Rasterizer::StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline,
+                                     const DrawBindingContext& bine_ctx) {
+    if (PassTargetFastPath::GetMode() == PassTargetFastPath::Mode::Off || !begin_memo.valid ||
+        FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify ||
+        ShaderV2::Verify() || ShaderV2::Verify2()) {
+        return;
+    }
+    const auto& bine_regs = Regs();
+    if (bine_regs.color_control.degamma_enable || bine_ctx.attachment_feedback_loop ||
+        bine_regs.depth_render_control.depth_clear_enable ||
+        bine_regs.depth_render_control.stencil_clear_enable) {
+        return;
+    }
+    if (!pass_target_snap) {
+        pass_target_snap = std::make_unique<PassTargetFastPath::Snap>();
+    }
+    std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> bine_cbExtent;
+    for (u32 bine_cb = 0; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_cbExtent[bine_cb] = CbExtent(bine_cb);
+    }
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
+    PassTargetFastPath::CaptureKey(
+        pass_target_snap->key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
+        bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, DbExtent(),
+        texture_cache.RegistryGeneration(), scene_started, upscaler->Enabled(),
+        upscaler->RasterScaling(), upscaler->RedirectState(), inf_taa_fsr->RedirectState(),
+        static_cast<u8>(V2Camera::GetMode()), begin_memo_epoch);
+    const u32 bine_numColor = std::bit_width(bine_key.mrt_mask);
+    for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
+        pass_target_snap->cb_ids[bine_cb] = bine_ctx.cb_descs[bine_cb].first;
+        if (bine_ctx.cb_descs[bine_cb].first) {
+            pass_target_snap->cb_descs[bine_cb] = bine_ctx.cb_descs[bine_cb].second;
+        }
+    }
+    pass_target_snap->db_id = bine_ctx.db_desc.first;
+    if (bine_ctx.db_desc.first) {
+        pass_target_snap->db_desc = bine_ctx.db_desc.second;
+    }
+}
+
+void Rasterizer::RestoreTargetSnapshotDescs(DrawBindingContext& bine_ctx) const {
+    if (!pass_target_snap) {
+        return;
+    }
+    // FindImage may adjust a target's base mip/slice and registers the target's metadata; the
+    // snapshot kept what the pass memo saw.
+    for (u32 bine_cb = 0; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        if (pass_target_snap->cb_ids[bine_cb]) {
+            bine_ctx.cb_descs[bine_cb].second = pass_target_snap->cb_descs[bine_cb];
+        }
+    }
+    if (pass_target_snap->db_id) {
+        bine_ctx.db_desc.second = pass_target_snap->db_desc;
     }
 }
 
@@ -360,29 +585,88 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
         begin_memo_hits = begin_memo_misses = texture_set_hits = texture_set_misses = 0;
     }
     if (bine_memoOn) {
-        const BeginSignature bine_signature = MakeBeginSignature(bine_pipeline, bine_ctx);
-        const auto& bine_regs = Regs();
-        bool bine_usable = begin_memo.valid && scheduler.IsRenderingWith(begin_memo.state) &&
-                      !bine_regs.depth_render_control.depth_clear_enable &&
-                      !bine_regs.depth_render_control.stencil_clear_enable &&
-                      bine_signature == begin_memo.signature;
-        for (const auto bine_id : bine_signature.ids) {
-            if (bine_usable && bine_id) {
-                const auto& bine_image = texture_cache.GetImage(bine_id);
-                bine_usable = !bine_image.binding.is_bound && !bine_image.binding.needs_rebind;
+        bool bine_fastUsable = false;
+        if (fast_pass_hit && pass_target_snap) {
+            bine_fastUsable = FastPassBeginUsable(bine_pipeline);
+            if (PassTargetFastPath::GetMode() == PassTargetFastPath::Mode::Verify) {
+                static u64 bine_fastChecked = 0, bine_fastBad = 0;
+                const BeginSignature bine_signature = MakeBeginSignature(bine_pipeline, bine_ctx);
+                const auto& bine_regs = Regs();
+                bool bine_normalUsable = begin_memo.valid &&
+                                         scheduler.IsRenderingWith(begin_memo.state) &&
+                                         !bine_regs.depth_render_control.depth_clear_enable &&
+                                         !bine_regs.depth_render_control.stencil_clear_enable &&
+                                         bine_signature == begin_memo.signature;
+                for (const auto bine_id : bine_signature.ids) {
+                    if (bine_normalUsable && bine_id) {
+                        const auto& bine_image = texture_cache.GetImage(bine_id);
+                        bine_normalUsable =
+                            !bine_image.binding.is_bound && !bine_image.binding.needs_rebind;
+                    }
+                }
+                ++bine_fastChecked;
+                if (bine_fastUsable != bine_normalUsable) {
+                    ++bine_fastBad;
+                    if (bine_fastBad <= 8) {
+                        std::fprintf(stderr,
+                                     "BB_FAST_PASS_TARGETS=verify: begin usable fast %d, full %d\n",
+                                     int(bine_fastUsable), int(bine_normalUsable));
+                    }
+                }
+                if ((bine_fastChecked & 0xFFFF) == 0) {
+                    std::printf("Pass targets fast begin verify: %llu states checked, %llu "
+                                "mismatches\n",
+                                static_cast<unsigned long long>(bine_fastChecked),
+                                static_cast<unsigned long long>(bine_fastBad));
+                }
+                if (!bine_normalUsable) {
+                    bine_fastUsable = false;
+                } else {
+                    bine_fastUsable = true;
+                }
             }
         }
-        if (bine_usable) {
+        if (bine_fastUsable) {
             ++begin_memo_hits;
             bine_attachmentFeedbackLoop = false;
             bine_pushData.scene_size = begin_memo.scene_size;
             target_scale = begin_memo.target_scale;
             ui_placement = begin_memo.ui_placement;
+            fast_pass_hit = false;
             return begin_memo.state;
         }
-        ++begin_memo_misses;
+        if (!fast_pass_hit) {
+            const BeginSignature bine_signature = MakeBeginSignature(bine_pipeline, bine_ctx);
+            const auto& bine_regs = Regs();
+            bool bine_usable = begin_memo.valid && scheduler.IsRenderingWith(begin_memo.state) &&
+                          !bine_regs.depth_render_control.depth_clear_enable &&
+                          !bine_regs.depth_render_control.stencil_clear_enable &&
+                          bine_signature == begin_memo.signature;
+            for (const auto bine_id : bine_signature.ids) {
+                if (bine_usable && bine_id) {
+                    const auto& bine_image = texture_cache.GetImage(bine_id);
+                    bine_usable = !bine_image.binding.is_bound && !bine_image.binding.needs_rebind;
+                }
+            }
+            if (bine_usable) {
+                ++begin_memo_hits;
+                bine_attachmentFeedbackLoop = false;
+                bine_pushData.scene_size = begin_memo.scene_size;
+                target_scale = begin_memo.target_scale;
+                ui_placement = begin_memo.ui_placement;
+                StoreTargetSnapshot(bine_pipeline, bine_ctx);
+                return begin_memo.state;
+            }
+            ++begin_memo_misses;
+        } else if (PassTargetFastPath::GetMode() != PassTargetFastPath::Mode::Verify) {
+            // The fast setup resolved the targets but the fast Begin check failed (a target was
+            // bound, the generation moved): the full beginning needs the descriptions.
+            RestoreTargetSnapshotDescs(bine_ctx);
+        }
     }
+    fast_pass_hit = false;
     begin_memo.valid = false;
+    ++begin_memo_epoch;
     current_state = BeginRenderingFull(bine_pipeline, bine_ctx);
     if (bine_memoOn && !bine_attachmentFeedbackLoop) {
         // (is_clear of the depth attachment shares its bytes with has_depth.)
@@ -395,6 +679,8 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
             // Recomputed after the full path: it may have started the scene (scene_started).
             begin_memo = {true, MakeBeginSignature(bine_pipeline, bine_ctx), current_state,
                           bine_pushData.scene_size, target_scale, ui_placement};
+            ++begin_memo_epoch;
+            StoreTargetSnapshot(bine_pipeline, bine_ctx);
         }
     }
     return current_state;
