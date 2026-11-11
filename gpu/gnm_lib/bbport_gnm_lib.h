@@ -59,6 +59,11 @@ void SetImportedNames(const char* names, std::uint64_t stride, std::uint64_t cou
 /// BB_GNM_LIB (default on; =0 disables the replacement layer; read once).
 bool Enabled();
 
+/// BB_GNM_LIB=1, or BB_GAME_ASYNC wants its draw producers: the implementations must be
+/// registered and the image patched. The layer's own consumers (gnm_consts, the object census)
+/// stay gated by Enabled() alone.
+bool AnyHooksWanted();
+
 /// BB_GNM_LIB=1 and BB_GNM_LIB_VERIFY=1 (read once).
 bool VerifyEnabled();
 

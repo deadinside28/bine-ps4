@@ -1,0 +1,848 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: unit test for BB_GAME_ASYNC's game-thread preparation: a PM4 slice is scanned up to the
+// DRAW_INDEX packet, the SH register block mirrored, the flattened user data published under the
+// packet's guest address and used by Stage A's provider; only the user data registers the shader
+// declares are required; the stages are prepared independently; the fetch shader's V#s are read
+// on the game thread; a changed user data register is rejected; the ring wrap makes an old
+// address a miss; =0 publishes nothing.
+#include "gnm_lib/bbport_game_async.h"
+
+#include "memory/chunk_epoch.h"
+#include "shader/frontend/fetch_shader.h"
+#include "shader/info.h"
+#include "shader/ir/passes/srt.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/mman.h>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+constexpr u32 kPsBase = 0x12345000u;
+constexpr u32 kVsBase = 0x23456000u;
+constexpr u32 kUnknownPsBase = 0x34567000u;
+constexpr u32 kPartialVsBase = 0x45678000u;
+constexpr u32 kVsharpBase = 0x56789000u;
+constexpr u32 kSubVsBase = 0x67890000u;
+constexpr u32 kFetchVsBase = 0x789A0000u;
+constexpr u32 kFlatWords = 32;
+constexpr u32 kDynVsBase = 0x7A000000u;
+constexpr u32 kEpochVsBase = 0x7B000000u;
+constexpr u32 kEpochSharpVsBase = 0x7C000000u;
+
+struct Dcb {
+    u64 begin;
+    u64 end;
+    u64 cmd;
+};
+static_assert(sizeof(Dcb) == 0x18 && offsetof(Dcb, cmd) == 0x10);
+
+void Check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        std::exit(1);
+    }
+}
+
+Shader::Info MakeInfo(Shader::HwStage hw_stage, Shader::SwStage sw_stage, u64 hash) {
+    Shader::Info info{};
+    info.hw_stage = hw_stage;
+    info.sw_stage = sw_stage;
+    info.pgm_hash = hash;
+    return info;
+}
+
+/// A deterministic walker: the published copy and the live walk are the same function here.
+u64 g_walks = 0;
+void Walk(const u32* user_data, u32* flat) {
+    ++g_walks;
+    for (u32 i = 0; i < kFlatWords; ++i) {
+        flat[i] = user_data[i % Shader::NUM_USER_DATA_REGS] ^ (0x5A5A0000u + i * 0x101u);
+    }
+}
+
+/// A walker that reads only the four user data registers its shader declares.
+void Walk4(const u32* user_data, u32* flat) {
+    ++g_walks;
+    for (u32 i = 0; i < kFlatWords; ++i) {
+        flat[i] = user_data[i % 4] ^ (0x5A5A0000u + i * 0x101u);
+    }
+}
+
+std::array<u32, kFlatWords> Expected(const std::array<u32, Shader::NUM_USER_DATA_REGS>& ud,
+                                     Shader::PFN_SrtWalker walker = &Walk) {
+    std::array<u32, kFlatWords> flat{};
+    walker(ud.data(), flat.data());
+    return flat;
+}
+
+/// What RefreshFlatBuf produces: the draw's user data registers, then the walker's copy. The
+/// generated walker computes offsets through the flat buffer, so its result depends on that copy
+/// being there.
+std::array<u32, kFlatWords> ExpectedLive(const std::array<u32, 16>& ud,
+                                         Shader::PFN_SrtWalker walker) {
+    std::array<u32, kFlatWords> flat{};
+    std::memcpy(flat.data(), ud.data(), sizeof(u32) * ud.size());
+    walker(ud.data(), flat.data());
+    return flat;
+}
+
+/// Reads a dynamic table dword offset from flat[0] (what the generated code's Compute does: it
+/// loads a GetUserData offset from rsi, i.e. flat[0..15]) and records which entry it took.
+u32* g_dyn_table = nullptr;
+void WalkDynamic(const u32* user_data, u32* flat) {
+    ++g_walks;
+    const u32 offset = flat[0] & 3;
+    flat[16] = offset;
+    const u64 table = (u64(user_data[2]) | (u64(user_data[3]) << 32)) & 0xFFFFFFFFFFFull;
+    if (table != 0) {
+        flat[17] = *reinterpret_cast<const u32*>(table + u64(offset) * sizeof(u32));
+    }
+}
+
+/// Reads the dword a user data table pointer points at.
+void WalkTable(const u32* user_data, u32* flat) {
+    ++g_walks;
+    const u64 table = (u64(user_data[2]) | (u64(user_data[3]) << 32)) & 0xFFFFFFFFFFFull;
+    if (table != 0) {
+        flat[16] = *reinterpret_cast<const u32*>(table);
+    }
+}
+
+/// Appends one PM4 type-3 packet with `body` dwords after the header (`body` includes the
+/// register-offset dword of the SET_* packets).
+void PutPacket(std::vector<u32>& out, u32 opcode, const u32* body, u32 body_words) {
+    out.push_back(0xC0000000u | ((body_words - 1) << 16) | (opcode << 8));
+    out.insert(out.end(), body, body + body_words);
+}
+
+/// SPI_SHADER_PGM_LO_xS..PGM_RSRC2_xS (4 dwords) and the `ud_count` user data registers the
+/// shader uses, as dcb.setVsShader + setPointerInUserData write them. RSRC2 carries
+/// num_user_regs: the game writes exactly that many USER_DATA dwords, not all 16.
+std::array<u32, 20> ProgramBlock(u32 address, const std::array<u32, 16>& user_data,
+                                 u32 ud_count) {
+    std::array<u32, 20> block{};
+    const u64 units = u64(address) >> 8;
+    block[0] = u32(units);
+    block[1] = u32(units >> 32);
+    block[3] = ud_count << 1; // settings.num_user_regs
+    std::memcpy(block.data() + 4, user_data.data(), sizeof(user_data));
+    return block;
+}
+
+void PutShader(std::vector<u32>& out, u32 sh_offset, u32 address,
+               const std::array<u32, 16>& user_data, u32 ud_count = 16) {
+    const auto block = ProgramBlock(address, user_data, ud_count);
+    const u32 block_words = 4 + ud_count;
+    std::array<u32, 1 + 20> body{};
+    body[0] = sh_offset;
+    std::memcpy(body.data() + 1, block.data(), block_words * sizeof(u32));
+    PutPacket(out, 0x76, body.data(), 1 + block_words);
+}
+
+/// The program header with `ud_count` declared user data registers, but only the first `written`
+/// written (what a game does after CLEAR_STATE: the rest stay at their reset value, zero).
+void PutShaderPart(std::vector<u32>& out, u32 sh_offset, u32 address,
+                   const std::array<u32, 16>& user_data, u32 ud_count, u32 written) {
+    const auto block = ProgramBlock(address, user_data, ud_count);
+    std::vector<u32> body(1 + 4 + written);
+    body[0] = sh_offset;
+    std::memcpy(body.data() + 1, block.data(), 4 * sizeof(u32));
+    std::memcpy(body.data() + 5, user_data.data(), written * sizeof(u32));
+    PutPacket(out, 0x76, body.data(), u32(body.size()));
+}
+
+/// One user data pair of a stage (the fetch shader's code address, a table pointer).
+void PutShPair(std::vector<u32>& out, u32 sh_block, u32 ud_index, u64 value) {
+    const std::array<u32, 3> body{sh_block + 4 + ud_index, u32(value), u32(value >> 32)};
+    PutPacket(out, 0x76, body.data(), u32(body.size()));
+}
+
+void PutDrawIndex2(std::vector<u32>& out) {
+    const std::array<u32, 5> body{0x40, 0x100, 0, 3, 2}; // max size, base lo/hi, count, initiator
+    PutPacket(out, 0x27, body.data(), u32(body.size()));
+}
+
+void PutDrawIndexAuto(std::vector<u32>& out, u32 count = 3) {
+    const std::array<u32, 2> body{count, 2};
+    PutPacket(out, 0x2D, body.data(), u32(body.size()));
+}
+
+void PutIndirectBuffer(std::vector<u32>& out, const u32* address, u32 dwords) {
+    const u64 base = reinterpret_cast<u64>(address);
+    const std::array<u32, 3> body{u32(base), u32(base >> 32), dwords};
+    PutPacket(out, 0x3F, body.data(), u32(body.size()));
+}
+
+std::array<u32, 16> Ud(u32 seed) {
+    std::array<u32, 16> ud{};
+    for (u32 i = 0; i < ud.size(); ++i) {
+        ud[i] = seed + i * 0x01010101u;
+    }
+    return ud;
+}
+
+/// The fake fetch shader, its V# table and the user data pointing at both.
+std::array<u32, 4> g_fetch_code{0x00800000u, 0, 0, 0};
+u32* g_vsharp_table = nullptr;
+std::array<u32, 16> g_vsharp_ud{};
+/// The submission test's vertex program: its fetch shader code address is UD[4..5], so a buffer
+/// can change UD[0..1] without moving the fetch shader.
+std::array<u32, 4> g_sub_fetch_code{0x00800000u, 0, 0, 0};
+std::array<u32, 16> g_sub_ud{};
+
+void PublishStages() {
+    Shader::Info ps = MakeInfo(Shader::HwStage::Fragment, Shader::SwStage::Fragment, 0x1111);
+    ps.srt_info.walker_func = &Walk;
+    ps.srt_info.flattened_bufsize_dw = kFlatWords;
+    BbGameAsync::PublishProgram(kPsBase, ps);
+
+    Shader::Info vs = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x2222);
+    vs.srt_info.walker_func = &Walk;
+    vs.srt_info.flattened_bufsize_dw = kFlatWords;
+    BbGameAsync::PublishProgram(kVsBase, vs);
+
+    Shader::Info partial = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x3333);
+    partial.srt_info.walker_func = &Walk4;
+    partial.srt_info.flattened_bufsize_dw = kFlatWords;
+    BbGameAsync::PublishProgram(kPartialVsBase, partial);
+
+    // No SRT walker at all: only the vertex streams' V#s are captured from this program.
+    g_fetch_code[0] = 0x00800000u;
+    // The V# table must be a guest-range address (the port masks table pointers to 40 bits):
+    // a low mapping stands in for the game's constant ring.
+    g_vsharp_table = static_cast<u32*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+    Check(g_vsharp_table != MAP_FAILED, "the low V# table mapping failed");
+    Gcn::Buffer sharp{};
+    sharp.base_address = 0x4000;
+    sharp.stride = 8;
+    sharp.num_records = 4;
+    std::memcpy(g_vsharp_table, &sharp, sizeof(sharp));
+    const u64 fetch_code = reinterpret_cast<u64>(g_fetch_code.data());
+    std::memcpy(&g_vsharp_ud[0], &fetch_code, sizeof(fetch_code));
+    const u64 table = reinterpret_cast<u64>(g_vsharp_table);
+    g_vsharp_ud[2] = u32(table);
+    g_vsharp_ud[3] = u32(table >> 32);
+
+    Shader::Info vsharp = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x4444);
+    vsharp.pgm_base = kVsharpBase;
+    vsharp.user_data = std::span<const u32>(g_vsharp_ud.data(), g_vsharp_ud.size());
+    vsharp.has_fetch_shader = true;
+    vsharp.fetch_shader_sgpr_base = 0;
+    Shader::Gcn::FetchShaderData fetch;
+    fetch.size = u32(sizeof(u32) * g_fetch_code.size());
+    Shader::Gcn::VertexAttribute attribute{};
+    attribute.semantic = 0;
+    attribute.dest_vgpr = 0;
+    attribute.num_elements = 1;
+    attribute.sgpr_base = 2;
+    attribute.dword_offset = 0;
+    attribute.instance_data = Shader::Gcn::VertexAttribute::None;
+    attribute.inst_offset = 4;
+    fetch.attributes.push_back(attribute);
+    BbGameAsync::PublishProgram(kVsharpBase, vsharp, fetch);
+
+    // A vertex program whose fetch shader address is UD[4..5] (UD[0..1] stay ordinary): the
+    // submission tests change UD[0..1] between buffers and keep the V#s.
+    const u64 sub_fetch = reinterpret_cast<u64>(g_sub_fetch_code.data());
+    const u64 sub_table = reinterpret_cast<u64>(g_vsharp_table);
+    g_sub_ud = Ud(0x9000);
+    g_sub_ud[2] = u32(sub_table);
+    g_sub_ud[3] = u32(sub_table >> 32);
+    g_sub_ud[4] = u32(sub_fetch);
+    g_sub_ud[5] = u32(sub_fetch >> 32);
+    Shader::Info sub = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x5555);
+    sub.pgm_base = kSubVsBase;
+    sub.user_data = std::span<const u32>(g_sub_ud.data(), g_sub_ud.size());
+    sub.has_fetch_shader = true;
+    sub.fetch_shader_sgpr_base = 4;
+    sub.srt_info.walker_func = &Walk;
+    sub.srt_info.flattened_bufsize_dw = kFlatWords;
+    Shader::Gcn::FetchShaderData sub_fetch_data;
+    sub_fetch_data.size = u32(sizeof(u32) * g_sub_fetch_code.size());
+    Shader::Gcn::VertexAttribute sub_attribute{};
+    sub_attribute.sgpr_base = 2;
+    sub_attribute.dword_offset = 0;
+    sub_attribute.inst_offset = 4;
+    sub_fetch_data.attributes.push_back(sub_attribute);
+    BbGameAsync::PublishProgram(kSubVsBase, sub, sub_fetch_data);
+}
+
+/// The flat user data Stage A gets for a draw with `ud` (false when the provider declined).
+bool LiveFlat(u32 base, const std::array<u32, 16>& ud, std::array<u32, kFlatWords>& out,
+              Shader::PFN_SrtWalker walker = &Walk, u32 words = kFlatWords) {
+    Shader::Info info = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x2222);
+    info.pgm_base = base;
+    info.user_data = std::span<const u32>(ud.data(), ud.size());
+    info.srt_info.walker_func = walker;
+    info.srt_info.flattened_bufsize_dw = words;
+    info.RefreshFlatBuf();
+    if (info.flattened_ud_buf.size() != words) {
+        return false;
+    }
+    std::memcpy(out.data(), info.flattened_ud_buf.data(), sizeof(u32) * words);
+    return true;
+}
+
+/// True when RefreshFlatBuf took the published copy (the walker did not run).
+bool ProviderFlat(u64 address, u32 base, const std::array<u32, 16>& ud,
+                  std::array<u32, kFlatWords>& out, bool& hit,
+                  Shader::PFN_SrtWalker walker = &Walk, u32 words = kFlatWords, u64 stamp = 0) {
+    BbGameAsync::BeginDraw(address, stamp);
+    g_walks = 0;
+    const bool ok = LiveFlat(base, ud, out, walker, words);
+    hit = ok && g_walks == 0;
+    BbGameAsync::EndDraw();
+    return ok;
+}
+
+} // namespace
+
+int main() {
+    BbGameAsync::SetModeForTest(BbGameAsync::Mode::On);
+    PublishStages();
+
+    // ---- the PM4 scan, the publication and Stage A's provider --------------------------------
+    constexpr u32 kPacketCount = 1u << 17;
+    std::vector<u32> stream(kPacketCount);
+    Dcb dcb{reinterpret_cast<u64>(stream.data()),
+            reinterpret_cast<u64>(stream.data()) + stream.size() * sizeof(u32),
+            reinterpret_cast<u64>(stream.data())};
+    std::vector<u32> packets;
+    const auto ps_ud = Ud(0x1000);
+    const auto vs_ud = Ud(0x2000);
+    const std::array<u32, 1> clear{0};
+    PutPacket(packets, 0x12, clear.data(), 1); // CLEAR_STATE (its body dword is unused)
+    PutShader(packets, 0x08, kPsBase, ps_ud);
+    PutShader(packets, 0x48, kVsBase, vs_ud);
+    std::memcpy(reinterpret_cast<void*>(dcb.begin), packets.data(),
+                packets.size() * sizeof(u32));
+    u64 cmd = dcb.begin + packets.size() * sizeof(u32);
+    dcb.cmd = cmd;
+    // Two GPU-side writers in flight (here on two host threads) must keep the publisher off the
+    // tables: the counter packs generation and active writers, so a second writer does not make
+    // the sequence look idle again.
+    {
+        BbGameAsync::BeginGpuMemWrite(); // writer 1: this (submission) thread
+        std::atomic<bool> began{false};
+        std::atomic<bool> finish{false};
+        std::thread second{[&] {
+            BbGameAsync::BeginGpuMemWrite(); // writer 2: its own depth, the same counter
+            began.store(true, std::memory_order_release);
+            while (!finish.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            BbGameAsync::EndGpuMemWrite();
+        }};
+        while (!began.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+        Check(!BbGameAsync::LookupForTest(cmd),
+              "a draw was published while two GPU-side writers were in flight");
+        finish.store(true, std::memory_order_release);
+        second.join();
+        BbGameAsync::EndGpuMemWrite();
+    }
+    // The DCB header lives outside the stream in reality; the observer reads it through `dcb`.
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    // Slot 0 must be found: the index stores slot + 1, so a stored 0 means "empty".
+    Check(BbGameAsync::LookupForTest(cmd), "the draw's address is not in the ring");
+    Check(BbGameAsync::GetSummary().prepared == 1, "one draw should have been prepared");
+
+    std::array<u32, kFlatWords> got{};
+    bool hit = false;
+    Check(LiveFlat(kVsBase, vs_ud, got), "the vertex stage's flat data was not provided");
+    Check(got == Expected(vs_ud), "the vertex stage's flat data differs from the walker's");
+    Check(LiveFlat(kPsBase, ps_ud, got), "the pixel stage's flat data was not provided");
+    Check(got == Expected(ps_ud), "the pixel stage's flat data differs from the walker's");
+    // The walker must not run for a hit: this is the slot-0/index +1 path.
+    Check(ProviderFlat(cmd, kVsBase, vs_ud, got, hit) && hit,
+          "the vertex stage did not take the published copy");
+    Check(got == Expected(vs_ud), "the provided vertex data differs from the walker's");
+    Check(ProviderFlat(cmd, kPsBase, ps_ud, got, hit) && hit,
+          "the pixel stage did not take the published copy");
+    Check(got == Expected(ps_ud), "the provided pixel data differs from the walker's");
+
+    // The provider is off outside BeginDraw/EndDraw.
+    {
+        Shader::Info info = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x2222);
+        info.pgm_base = kVsBase;
+        info.user_data = std::span<const u32>(vs_ud.data(), vs_ud.size());
+        info.srt_info.walker_func = &Walk;
+        info.srt_info.flattened_bufsize_dw = kFlatWords;
+        info.RefreshFlatBuf();
+        Check(info.flattened_ud_buf.size() == kFlatWords, "the live walk must still fill the data");
+    }
+
+    // A wrong user data register must be rejected and walked live (the value is the live one).
+    std::array<u32, kFlatWords> mismatch{};
+    auto other_ud = vs_ud;
+    other_ud[3] ^= 0xDEADBEEFu;
+    Check(ProviderFlat(cmd, kVsBase, other_ud, mismatch, hit), "the draw's data is missing");
+    Check(!hit, "a wrong user data register was accepted");
+    Check(mismatch == Expected(other_ud), "a wrong user data register was not walked live");
+    Check(BbGameAsync::GetSummary().ud_mismatch >= 1, "the mismatch was not counted");
+
+    // ---- the next draw: the walk skips the previous DRAW_INDEX packet ------------------------
+    packets.clear();
+    PutDrawIndex2(packets); // what dcb.drawIndex writes at the previous cmdptr
+    std::memcpy(reinterpret_cast<void*>(dcb.cmd), packets.data(),
+                packets.size() * sizeof(u32));
+    u64 at = dcb.cmd + packets.size() * sizeof(u32);
+    packets.clear();
+    auto next_ud = vs_ud;
+    next_ud[7] ^= 0x00FF00FFu;
+    PutShader(packets, 0x48, kVsBase, next_ud);
+    PutShader(packets, 0x08, kPsBase, ps_ud);
+    std::memcpy(reinterpret_cast<void*>(at), packets.data(), packets.size() * sizeof(u32));
+    at += packets.size() * sizeof(u32);
+    dcb.cmd = at;
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    Check(BbGameAsync::LookupForTest(at), "the second draw was not published");
+    Check(ProviderFlat(at, kVsBase, next_ud, got, hit) && hit,
+          "the second draw did not take the published copy");
+    Check(got == Expected(next_ud), "the scan did not pick up the second draw's user data");
+
+    // ---- only the vertex stage has metadata: the slot is still published ---------------------
+    packets.clear();
+    PutShader(packets, 0x48, kVsBase, next_ud);
+    PutShader(packets, 0x08, kUnknownPsBase, ps_ud); // no published PS program
+    std::memcpy(reinterpret_cast<void*>(dcb.cmd), packets.data(),
+                packets.size() * sizeof(u32));
+    u64 only_vs = dcb.cmd + packets.size() * sizeof(u32);
+    dcb.cmd = only_vs;
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    Check(BbGameAsync::LookupForTest(only_vs), "a VS-only draw was not published");
+    Check(ProviderFlat(only_vs, kVsBase, next_ud, got, hit) && hit,
+          "a VS-only draw did not provide its VS data");
+    Check(ProviderFlat(only_vs, kUnknownPsBase, ps_ud, got, hit) && !hit,
+          "a stage without metadata provided data");
+
+    // ---- num_user_regs: only the declared registers are required and compared ----------------
+    auto partial_ud = Ud(0x3000);
+    packets.clear();
+    PutShader(packets, 0x48, kPartialVsBase, partial_ud, 4);
+    PutShader(packets, 0x08, kPsBase, ps_ud);
+    std::memcpy(reinterpret_cast<void*>(dcb.cmd), packets.data(),
+                packets.size() * sizeof(u32));
+    u64 partial_at = dcb.cmd + packets.size() * sizeof(u32);
+    dcb.cmd = partial_at;
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    Check(BbGameAsync::LookupForTest(partial_at), "a 4-register shader was skipped");
+    Check(ProviderFlat(partial_at, kPartialVsBase, partial_ud, got, hit, &Walk4) && hit,
+          "the partial stage did not take the published copy");
+    Check(got == Expected(partial_ud, &Walk4), "the partial stage's data is wrong");
+    // The registers beyond num_user_regs are stale in the SH bank: they must not decide a hit.
+    auto stale_ud = partial_ud;
+    stale_ud[9] ^= 0xDEADBEEFu;
+    Check(ProviderFlat(partial_at, kPartialVsBase, stale_ud, got, hit, &Walk4) && hit,
+          "an unused user data register rejected the slot");
+    Check(got == Expected(partial_ud, &Walk4), "the stale registers changed the provided data");
+
+    // ---- CLEAR_STATE: the whole SH block is known zero again ---------------------------------
+    // The game writes the program headers and only the first two user data registers; the rest
+    // keep the zero CLEAR_STATE left them at. Those registers are known, not unknown, so the
+    // draw is published and Stage A hits when its live registers carry the same zeros.
+    auto clear_ps_ud = Ud(0x7000);
+    auto clear_vs_ud = Ud(0x8000);
+    packets.clear();
+    PutPacket(packets, 0x12, clear.data(), 1);
+    PutShaderPart(packets, 0x08, kPsBase, clear_ps_ud, 8, 2);
+    PutShaderPart(packets, 0x48, kVsBase, clear_vs_ud, 8, 2);
+    std::memcpy(reinterpret_cast<void*>(dcb.cmd), packets.data(),
+                packets.size() * sizeof(u32));
+    u64 clear_at = dcb.cmd + packets.size() * sizeof(u32);
+    dcb.cmd = clear_at;
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    Check(BbGameAsync::LookupForTest(clear_at), "a draw after CLEAR_STATE was not published");
+    auto clear_live_ud = clear_vs_ud;
+    std::fill(clear_live_ud.begin() + 2, clear_live_ud.end(), 0u); // what the game left alone
+    auto clear_walked_ud = clear_live_ud;
+    clear_live_ud[9] = 0xDEADBEEFu; // beyond num_user_regs: stale, not compared
+    Check(ProviderFlat(clear_at, kVsBase, clear_live_ud, got, hit) && hit,
+          "the zeroed user data of CLEAR_STATE was not used");
+    Check(got == Expected(clear_walked_ud), "the CLEAR_STATE user data differs");
+
+    // ---- the fetch shader's V#s are read on the game thread ----------------------------------
+    packets.clear();
+    PutShader(packets, 0x48, kVsharpBase, g_vsharp_ud, 4);
+    PutShader(packets, 0x08, kPsBase, ps_ud);
+    std::memcpy(reinterpret_cast<void*>(dcb.cmd), packets.data(),
+                packets.size() * sizeof(u32));
+    u64 vsharp_at = dcb.cmd + packets.size() * sizeof(u32);
+    dcb.cmd = vsharp_at;
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    Check(BbGameAsync::LookupForTest(vsharp_at), "the V# draw was not published");
+
+    Shader::Info vsharp_info = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x4444);
+    vsharp_info.pgm_base = kVsharpBase;
+    vsharp_info.user_data = std::span<const u32>(g_vsharp_ud.data(), g_vsharp_ud.size());
+    Gcn::Buffer taken[2]{};
+    BbGameAsync::BeginDraw(vsharp_at);
+    Check(BbGameAsync::TakeVsharps(vsharp_info, taken, 1), "the published V#s were not taken");
+    Gcn::Buffer expected_sharp{};
+    std::memcpy(&expected_sharp, g_vsharp_table, sizeof(expected_sharp));
+    expected_sharp.base_address += 4; // the fetch shader's load offset
+    Check(taken[0] == expected_sharp, "the published V# differs from the table's");
+    Check(BbGameAsync::TakeVsharps(vsharp_info, taken, 2) == false, "a wrong count was accepted");
+    auto moved_ud = g_vsharp_ud;
+    moved_ud[3] ^= 0x00010000u;
+    Shader::Info moved_info = vsharp_info;
+    moved_info.user_data = std::span<const u32>(moved_ud.data(), moved_ud.size());
+    Check(BbGameAsync::TakeVsharps(moved_info, taken, 1) == false,
+          "a moved user data register was accepted");
+    BbGameAsync::EndDraw();
+
+    // ---- the ring wraps: an old address becomes a miss ---------------------------------------
+    BbGameAsync::ResetForTest();
+    std::fill(stream.begin(), stream.end(), 0);
+    dcb.begin = reinterpret_cast<u64>(stream.data());
+    dcb.end = dcb.begin + stream.size() * sizeof(u32);
+    dcb.cmd = dcb.begin;
+    packets.clear();
+    PutShader(packets, 0x48, kVsBase, vs_ud);
+    PutShader(packets, 0x08, kPsBase, ps_ud);
+    std::memcpy(reinterpret_cast<void*>(dcb.begin), packets.data(),
+                packets.size() * sizeof(u32));
+    dcb.cmd = dcb.begin + packets.size() * sizeof(u32);
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    const u64 first = dcb.cmd;
+    Check(BbGameAsync::LookupForTest(first), "the first draw of the wrap run is missing");
+    // Each draw's packet sits where the previous observation started; the next scan skips it.
+    std::vector<u32> draw;
+    PutDrawIndex2(draw);
+    // More draws than the slot ring holds: the first publication must be overwritten.
+    for (u32 i = 0; i < 16600; ++i) {
+        std::memcpy(reinterpret_cast<void*>(dcb.cmd), draw.data(),
+                    draw.size() * sizeof(u32));
+        dcb.cmd += draw.size() * sizeof(u32);
+        BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    }
+    Check(!BbGameAsync::LookupForTest(first), "the ring did not wrap the first address away");
+    Check(BbGameAsync::LookupForTest(dcb.cmd), "the newest draw of the wrap run is missing");
+
+    // ---- ObserveSubmission: state inherited across the game's command buffers -----------------
+    BbGameAsync::ResetForTest();
+    {
+        std::vector<u32> state;
+        PutPacket(state, 0x12, clear.data(), 1);
+        auto state_ps_ud = Ud(0xA000);
+        PutShaderPart(state, 0x08, kPsBase, state_ps_ud, 8, 8);
+        PutShaderPart(state, 0x48, kSubVsBase, g_sub_ud, 8, 6);
+        BbGameAsync::ObserveSubmission(state.data(), state.size(),
+                                       reinterpret_cast<u64>(state.data()), 1);
+        Check(BbGameAsync::GetSummary().prepared == 0, "a state-only submission prepared a draw");
+
+        std::vector<u32> inner;
+        PutDrawIndexAuto(inner, 4);
+        std::vector<u32> draws;
+        const std::array<u32, 3> changed_pair{0x4C, 0x11112222u, 0x33334444u};
+        PutPacket(draws, 0x76, changed_pair.data(), u32(changed_pair.size()));
+        const size_t direct_at = draws.size();
+        PutDrawIndex2(draws);
+        PutIndirectBuffer(draws, inner.data(), u32(inner.size()));
+        const u64 draws_base = reinterpret_cast<u64>(draws.data());
+        BbGameAsync::ObserveSubmission(draws.data(), draws.size(), draws_base, 2);
+        const u64 direct_addr = draws_base + direct_at * sizeof(u32);
+        const u64 auto_addr = reinterpret_cast<u64>(inner.data());
+        Check(BbGameAsync::LookupForTest(direct_addr), "the submission's direct draw is missing");
+        Check(BbGameAsync::LookupForTest(auto_addr), "the submission's indirect draw is missing");
+        Check(BbGameAsync::GetSummary().prepared == 2,
+              "the two submission draws were not prepared");
+
+        auto live_ud = g_sub_ud;
+        live_ud[0] = 0x11112222u;
+        live_ud[1] = 0x33334444u;
+        live_ud[6] = 0;
+        live_ud[7] = 0; // never written: CLEAR_STATE left them zero
+        auto walked_ud = live_ud;
+        std::fill(walked_ud.begin() + 8, walked_ud.end(), 0u);
+        Check(ProviderFlat(direct_addr, kSubVsBase, live_ud, got, hit, &Walk, kFlatWords, 2) &&
+                  hit,
+              "the submission's draw did not take the published copy");
+        Check(got == Expected(walked_ud), "the submission's flat data differs");
+        // The slot belongs to submission 2: an earlier submission at the same guest address
+        // must walk live (its frame's tables were overwritten by the later publication).
+        Check(ProviderFlat(direct_addr, kSubVsBase, live_ud, got, hit, &Walk, kFlatWords, 1) &&
+                  !hit,
+              "a slot of another submission was taken");
+
+        Shader::Info sub_info =
+            MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x5555);
+        sub_info.pgm_base = kSubVsBase;
+        sub_info.user_data = std::span<const u32>(live_ud.data(), live_ud.size());
+        Gcn::Buffer taken[2]{};
+        BbGameAsync::BeginDraw(auto_addr, 2);
+        Check(BbGameAsync::TakeVsharps(sub_info, taken, 1),
+              "the submission's indirect draw has no V#s");
+        Gcn::Buffer expected_sharp{};
+        std::memcpy(&expected_sharp, g_vsharp_table, sizeof(expected_sharp));
+        expected_sharp.base_address += 4;
+        Check(taken[0] == expected_sharp, "the submission's V# differs from the table's");
+        BbGameAsync::EndDraw();
+    }
+
+    // ---- FetchMeta: the pair arrives with the first live draw; every variant is published -----
+    BbGameAsync::ResetForTest();
+    {
+        std::array<u32, 4> fetch_a{0x00800011u, 0, 0, 0};
+        std::array<u32, 4> fetch_b{0x00800022u, 0, 0, 0};
+        // A second descriptor after the first one in the same V# table.
+        Gcn::Buffer second{};
+        second.base_address = 0x8000;
+        second.stride = 16;
+        second.num_records = 8;
+        std::memcpy(g_vsharp_table + 6, &second, sizeof(second));
+
+        auto fetch_ud = Ud(0xC000);
+        fetch_ud[6] = 0;
+        fetch_ud[7] = 0; // the game declares 8 but writes 6
+        const u64 table = reinterpret_cast<u64>(g_vsharp_table);
+        fetch_ud[2] = u32(table);
+        fetch_ud[3] = u32(table >> 32);
+        fetch_ud[4] = u32(reinterpret_cast<u64>(fetch_a.data()));
+        fetch_ud[5] = u32(reinterpret_cast<u64>(fetch_a.data()) >> 32);
+
+        Shader::Info template_info =
+            MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x6666);
+        template_info.pgm_base = kFetchVsBase;
+        template_info.user_data = std::span<const u32>(fetch_ud.data(), fetch_ud.size());
+        template_info.has_fetch_shader = false;
+        BbGameAsync::PublishProgram(kFetchVsBase, template_info); // no fetch shader pair yet
+
+        Shader::Info live = template_info;
+        live.has_fetch_shader = true;
+        live.fetch_shader_sgpr_base = 4;
+        Shader::Gcn::FetchShaderData fetch_a_data;
+        fetch_a_data.size = u32(sizeof(u32) * fetch_a.size());
+        Shader::Gcn::VertexAttribute attribute_a{};
+        attribute_a.sgpr_base = 2;
+        attribute_a.dword_offset = 0;
+        attribute_a.inst_offset = 4;
+        fetch_a_data.attributes.push_back(attribute_a);
+        BbGameAsync::PublishProgram(kFetchVsBase, live, fetch_a_data); // learns s[4:5]
+
+        auto fetch_ud_b = fetch_ud;
+        fetch_ud_b[4] = u32(reinterpret_cast<u64>(fetch_b.data()));
+        fetch_ud_b[5] = u32(reinterpret_cast<u64>(fetch_b.data()) >> 32);
+        Shader::Info live_b = live;
+        live_b.user_data = std::span<const u32>(fetch_ud_b.data(), fetch_ud_b.size());
+        Shader::Gcn::FetchShaderData fetch_b_data;
+        fetch_b_data.size = u32(sizeof(u32) * fetch_b.size());
+        Shader::Gcn::VertexAttribute attribute_b{};
+        attribute_b.sgpr_base = 2;
+        attribute_b.dword_offset = 6;
+        attribute_b.inst_offset = 8;
+        fetch_b_data.attributes.push_back(attribute_b);
+        BbGameAsync::PublishProgram(kFetchVsBase, live_b, fetch_b_data);
+
+        std::vector<u32> words;
+        PutPacket(words, 0x12, clear.data(), 1);
+        PutShaderPart(words, 0x48, kFetchVsBase, fetch_ud, 8, 6);
+        const size_t draw_a_at = words.size();
+        PutDrawIndex2(words);
+        PutShPair(words, 0x48, 4, reinterpret_cast<u64>(fetch_b.data()));
+        const size_t draw_b_at = words.size();
+        PutDrawIndex2(words);
+        const u64 base = reinterpret_cast<u64>(words.data());
+        BbGameAsync::ObserveSubmission(words.data(), words.size(), base, 3);
+        const u64 draw_a_addr = base + draw_a_at * sizeof(u32);
+        const u64 draw_b_addr = base + draw_b_at * sizeof(u32);
+        Check(BbGameAsync::LookupForTest(draw_a_addr),
+              "the first fetch variant was not published");
+        Check(BbGameAsync::LookupForTest(draw_b_addr),
+              "the second fetch variant was not published");
+
+        Gcn::Buffer taken[2]{};
+        Shader::Info info_a = live;
+        BbGameAsync::BeginDraw(draw_a_addr, 3);
+        Check(BbGameAsync::TakeVsharps(info_a, taken, 1), "variant A's V# was not published");
+        Check(taken[0].base_address == 0x4004, "variant A's V# is wrong");
+        BbGameAsync::EndDraw();
+        Shader::Info info_b = live_b;
+        BbGameAsync::BeginDraw(draw_b_addr, 3);
+        Check(BbGameAsync::TakeVsharps(info_b, taken, 1), "variant B's V# was not published");
+        Check(taken[0].base_address == 0x8008, "variant B's V# is wrong");
+        BbGameAsync::EndDraw();
+    }
+
+    // ---- flat[0..15] is the draw's user data: the walker reads its dynamic offsets there ------
+    BbGameAsync::ResetForTest();
+    {
+        g_dyn_table = static_cast<u32*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+        Check(g_dyn_table != MAP_FAILED, "the dynamic table mapping failed");
+        for (u32 i = 0; i < 4; ++i) {
+            g_dyn_table[i] = 0xD0000000u + i * 7u;
+        }
+        auto dyn_ud = Ud(0xE000);
+        dyn_ud[0] = 0x12345679u; // & 3 = 1: a non-zero dynamic offset
+        const u64 table = reinterpret_cast<u64>(g_dyn_table);
+        dyn_ud[2] = u32(table);
+        dyn_ud[3] = u32(table >> 32);
+        Shader::Info dyn = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x7777);
+        dyn.pgm_base = kDynVsBase;
+        dyn.user_data = std::span<const u32>(dyn_ud.data(), 8);
+        dyn.srt_info.walker_func = &WalkDynamic;
+        dyn.srt_info.flattened_bufsize_dw = 18; // the user data and the two slots the walker writes
+        BbGameAsync::PublishProgram(kDynVsBase, dyn);
+
+        std::vector<u32> words;
+        PutPacket(words, 0x12, clear.data(), 1);
+        PutShader(words, 0x48, kDynVsBase, dyn_ud, 16);
+        const size_t draw_at = words.size();
+        PutDrawIndex2(words);
+        const u64 base = reinterpret_cast<u64>(words.data());
+        BbGameAsync::ObserveSubmission(words.data(), words.size(), base, 4);
+        const u64 draw_addr = base + draw_at * sizeof(u32);
+        Check(BbGameAsync::LookupForTest(draw_addr), "the dynamic-walker draw is missing");
+        got.fill(0);
+        Check(ProviderFlat(draw_addr, kDynVsBase, dyn_ud, got, hit, &WalkDynamic, 18, 4) && hit,
+              "the dynamic-walker draw did not take the published copy");
+        Check(got == ExpectedLive(dyn_ud, &WalkDynamic),
+              "the published flat data differs from the live walk");
+        Check(std::memcmp(got.data(), dyn_ud.data(), sizeof(u32) * 8) == 0,
+              "flat[0..8) is not the draw's user data");
+        Check(got[16] == (dyn_ud[0] & 3), "the walker did not read its dynamic offset from flat");
+        Check(got[17] == g_dyn_table[dyn_ud[0] & 3], "the walker read the wrong table entry");
+        Check(got[18] == 0, "the copy beyond the walker's slots is not zero");
+    }
+
+    // ---- a table rewritten after the snapshot invalidates it (ChunkEpoch) ---------------------
+    BbMem::ChunkEpoch::Init();
+    BbGameAsync::ResetForTest();
+    {
+        u32* const epoch_table = static_cast<u32*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+                                                        -1, 0));
+        Check(epoch_table != MAP_FAILED, "the epoch table mapping failed");
+        *epoch_table = 0x11111111u;
+        auto epoch_ud = Ud(0xF000);
+        const u64 table = reinterpret_cast<u64>(epoch_table);
+        epoch_ud[2] = u32(table);
+        epoch_ud[3] = u32(table >> 32);
+        Shader::Info epoch = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x8888);
+        epoch.pgm_base = kEpochVsBase;
+        epoch.user_data = std::span<const u32>(epoch_ud.data(), 8);
+        epoch.srt_info.walker_func = &WalkTable;
+        epoch.srt_info.flattened_bufsize_dw = 17; // the user data and the one slot the walker writes
+        BbGameAsync::PublishProgram(kEpochVsBase, epoch);
+
+        std::vector<u32> words;
+        PutPacket(words, 0x12, clear.data(), 1);
+        PutShader(words, 0x48, kEpochVsBase, epoch_ud, 8);
+        const size_t draw_at = words.size();
+        PutDrawIndex2(words);
+        const u64 base = reinterpret_cast<u64>(words.data());
+        BbGameAsync::ObserveSubmission(words.data(), words.size(), base, 5);
+        const u64 draw_addr = base + draw_at * sizeof(u32);
+        Check(BbGameAsync::LookupForTest(draw_addr), "the epoch draw is missing");
+        got.fill(0);
+        Check(ProviderFlat(draw_addr, kEpochVsBase, epoch_ud, got, hit, &WalkTable, 17, 5) && hit,
+              "the epoch draw did not take the published copy");
+        Check(got[16] == 0x11111111u, "the published table value is wrong");
+        const u64 invalidated = BbGameAsync::GetSummary().ce_invalidated;
+        *epoch_table = 0x22222222u;                  // the constant engine's write
+        BbMem::ChunkEpoch::Bump(table, sizeof(u32)); // ...and its chunk counter
+        got.fill(0);
+        Check(ProviderFlat(draw_addr, kEpochVsBase, epoch_ud, got, hit, &WalkTable, 17, 5),
+              "the live walk failed after the write");
+        Check(!hit, "a snapshot over a bumped chunk was taken");
+        Check(got[16] == 0x22222222u, "the live fallback did not read the new table value");
+        Check(BbGameAsync::GetSummary().ce_invalidated > invalidated,
+              "the chunk invalidation was not counted");
+
+        // The same for the fetch shader's V# table: a write after the snapshot falls back live.
+        u32* const sharp_code = static_cast<u32*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                                                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+                                                       -1, 0));
+        Check(sharp_code != MAP_FAILED, "the fetch code mapping failed");
+        sharp_code[0] = 0x00800000u;
+        Gcn::Buffer sharp{};
+        sharp.base_address = 0x4000;
+        sharp.stride = 8;
+        sharp.num_records = 4;
+        std::memcpy(g_vsharp_table, &sharp, sizeof(sharp));
+        auto sharp_ud = Ud(0x1200);
+        sharp_ud[6] = 0;
+        sharp_ud[7] = 0; // the game declares 8 but writes 6
+        const u64 sharp_table = reinterpret_cast<u64>(g_vsharp_table);
+        const u64 code = reinterpret_cast<u64>(sharp_code);
+        sharp_ud[2] = u32(sharp_table);
+        sharp_ud[3] = u32(sharp_table >> 32);
+        sharp_ud[4] = u32(code);
+        sharp_ud[5] = u32(code >> 32);
+        Shader::Info sharp_info = MakeInfo(Shader::HwStage::Vertex, Shader::SwStage::Vertex, 0x9999);
+        sharp_info.pgm_base = kEpochSharpVsBase;
+        sharp_info.user_data = std::span<const u32>(sharp_ud.data(), sharp_ud.size());
+        sharp_info.has_fetch_shader = true;
+        sharp_info.fetch_shader_sgpr_base = 4;
+        Shader::Gcn::FetchShaderData sharp_fetch;
+        sharp_fetch.size = 4 * sizeof(u32);
+        Shader::Gcn::VertexAttribute sharp_attribute{};
+        sharp_attribute.sgpr_base = 2;
+        sharp_attribute.dword_offset = 0;
+        sharp_attribute.inst_offset = 4;
+        sharp_fetch.attributes.push_back(sharp_attribute);
+        BbGameAsync::PublishProgram(kEpochSharpVsBase, sharp_info, sharp_fetch);
+
+        words.clear();
+        PutPacket(words, 0x12, clear.data(), 1);
+        PutShaderPart(words, 0x48, kEpochSharpVsBase, sharp_ud, 8, 6);
+        const size_t sharp_at = words.size();
+        PutDrawIndex2(words);
+        BbGameAsync::ObserveSubmission(words.data(), words.size(), base, 6);
+        const u64 sharp_addr = base + sharp_at * sizeof(u32);
+        Check(BbGameAsync::LookupForTest(sharp_addr), "the V# epoch draw is missing");
+        Gcn::Buffer taken[1]{};
+        BbGameAsync::BeginDraw(sharp_addr, 6);
+        Check(BbGameAsync::TakeVsharps(sharp_info, taken, 1),
+              "the V# snapshot was not published");
+        Gcn::Buffer expected_sharp = sharp;
+        expected_sharp.base_address += 4;
+        Check(taken[0] == expected_sharp, "the published V# is wrong");
+        BbGameAsync::EndDraw();
+
+        Gcn::Buffer changed = sharp;
+        changed.base_address = 0x9000;
+        Gcn::Buffer changed_live = changed;
+        changed_live.base_address += 4; // the fetch shader's load offset
+        std::memcpy(g_vsharp_table, &changed, sizeof(changed));
+        BbMem::ChunkEpoch::Bump(sharp_table, sizeof(Gcn::Buffer));
+        BbGameAsync::BeginDraw(sharp_addr, 6);
+        Check(!BbGameAsync::TakeVsharps(sharp_info, taken, 1),
+              "a V# snapshot over a bumped chunk was taken");
+        BbGameAsync::EndDraw();
+        Check(sharp_fetch.attributes[0].GetSharp(sharp_info) == changed_live,
+              "the live V# read did not see the new descriptor");
+    }
+
+    // ---- =0: nothing is prepared, nothing is looked up ---------------------------------------
+    BbGameAsync::SetModeForTest(BbGameAsync::Mode::Off);
+    BbGameAsync::ResetForTest();
+    packets.clear();
+    PutShader(packets, 0x48, kVsBase, vs_ud);
+    PutShader(packets, 0x08, kPsBase, ps_ud);
+    std::memcpy(reinterpret_cast<void*>(dcb.begin), packets.data(),
+                packets.size() * sizeof(u32));
+    dcb.cmd = dcb.begin + packets.size() * sizeof(u32);
+    BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
+    Check(BbGameAsync::GetSummary().prepared == 0, "=0 prepared a draw");
+    Check(!BbGameAsync::LookupForTest(dcb.cmd), "=0 published an address");
+
+    std::printf("game-async-test: passed\n");
+    return 0;
+}

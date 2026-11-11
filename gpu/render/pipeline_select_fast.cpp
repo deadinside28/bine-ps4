@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "cp/command_processor.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "render/pipeline_cache.h"
 #include "shader/backend/bindings.h"
 #include "shader/v2/inject.h"
@@ -58,67 +59,99 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
     }
     const auto& regs = liverpool->regs;
     select_key = select_regs->Update(regs, liverpool->pipe_dirty);
-    auto& r = remembered[select_key.low % RememberedSlots];
-    if (!r.pipeline || !(r.key == select_key)) {
-        ++remembered_misses;
-        ++remembered_why[r.pipeline ? 1 : 0];
-        return nullptr;
-    }
-    u32 reason = 2;
-    const auto forget = [&]() -> const GraphicsPipeline* {
-        r.pipeline = nullptr;
-        ++remembered_misses;
-        ++remembered_why[reason];
-        return nullptr;
-    };
-    sel.motion = r.motion;
+    sel.motion = false;
     // As RefreshGraphicsKey has it when the stages are looked up: the targets' formats.
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     FillColorTargets(regs, sel.graphics_key);
-    Shader::Backend::Bindings binding{};
-    for (auto& s : r.stages) {
-        const auto* pgm = regs.ProgramForStage(u32(s.hw));
-        if (!pgm || !pgm->Address<u32*>() || !LooksLikeProgram(pgm->Address<u32*>(), s.hw, true)) {
-            return forget();
+    // 4-way set-associative: the same registers can select a static and an instanced fetch
+    // shader (different permutations and pipelines under one select_key), so a mismatching way
+    // must not drop the others. Only memory that is no longer a program drops a way.
+    const size_t set_base = (select_key.low & (RememberedSets - 1)) * RememberedWays;
+    bool any_pipeline = false;
+    bool matched_key = false;
+    u32 reason = 2;
+    for (size_t way = 0; way < RememberedWays; ++way) {
+        RememberedSelection& r = remembered[set_base + way];
+        if (r.pipeline == nullptr) {
+            continue;
         }
-        const auto params = Gcn::GetParams(*pgm);
-        reason = 3;
-        if (params.hash != s.hash) {
-            return forget(); // another program at that address
+        any_pipeline = true;
+        if (!(r.key == select_key)) {
+            continue;
         }
-        reason = 4;
-        const bool vertex = s.sw == SwStage::Vertex;
-        const auto before = binding;
-        binding = Shader::Backend::StageStart(vertex, binding);
-        const auto& runtime_info = BuildRuntimeInfo(sel, s.hw, s.sw);
-        Program& program = *s.program;
-        if (!RefreshProgramInfo(program, params, false)) {
-            return forget();
+        matched_key = true;
+        u32 way_reason = 2;
+        bool way_ok = true;
+        Shader::Backend::Bindings binding{};
+        for (auto& s : r.stages) {
+            const auto* pgm = regs.ProgramForStage(u32(s.hw));
+            if (!pgm || !pgm->Address<u32*>() ||
+                !LooksLikeProgram(pgm->Address<u32*>(), s.hw, true)) {
+                r.pipeline = nullptr; // the memory the program was in holds something else
+                way_ok = false;
+                break;
+            }
+            const auto params = Gcn::GetParams(*pgm);
+            way_reason = 3;
+            if (params.hash != s.hash) {
+                way_ok = false; // another program at that address: try the next way
+                break;
+            }
+            way_reason = 4;
+            const bool vertex = s.sw == SwStage::Vertex;
+            const auto before = binding;
+            binding = Shader::Backend::StageStart(vertex, binding);
+            const auto& runtime_info = BuildRuntimeInfo(sel, s.hw, s.sw);
+            Program& program = *s.program;
+            if (!RefreshProgramInfo(program, params, false)) {
+                way_ok = false;
+                break;
+            }
+            auto& info = program.info;
+            const auto* fetch_data = Shader::Gcn::ParseFetchShaderRef(info);
+            way_reason = 5;
+            Shader::DrawSharps* capture =
+                Shader::DrawSharpsEnabled() ? &Shader::CurrentDrawSharps() : nullptr;
+            if (!program.modules[s.perm].spec.Matches(info, runtime_info, profile, binding,
+                                                      fetch_data, capture)) {
+                way_ok = false;
+                break;
+            }
+            // The pipeline was selected through this program: its fetch shader variant is now
+            // known to the game threads. A program preloaded from the cache publishes its
+            // metadata here on the first frame, when GetProgram is never called for it.
+            BbGameAsync::PublishProgram(params.Base(), info,
+                                        program.modules[s.perm].spec.fetch_shader_data);
+            info.AddBindings(binding);
+            program.last_used = s.perm;
+            if (vertex) {
+                binding = before;
+            }
         }
-        auto& info = program.info;
-        const auto* fetch_data = Shader::Gcn::ParseFetchShaderRef(info);
-        reason = 5;
-        Shader::DrawSharps* capture =
-            Shader::DrawSharpsEnabled() ? &Shader::CurrentDrawSharps() : nullptr;
-        if (!program.modules[s.perm].spec.Matches(info, runtime_info, profile, binding, fetch_data,
-                                                  capture)) {
-            return forget();
+        if (!way_ok) {
+            reason = way_reason;
+            continue;
         }
-        info.AddBindings(binding);
-        program.last_used = s.perm;
-        if (vertex) {
-            binding = before;
+        const auto vs =
+            std::ranges::find(r.stages, SwStage::Vertex, &RememberedSelection::Stage::sw);
+        const bool motion = MotionPossible(regs) &&
+                            MotionWanted(vs != r.stages.end() ? &vs->program->info : nullptr);
+        way_reason = 6;
+        if (motion != r.motion) {
+            reason = way_reason;
+            continue;
         }
+        sel.motion = r.motion;
+        ++remembered_hits;
+        return r.pipeline;
     }
-    const auto vs = std::ranges::find(r.stages, SwStage::Vertex, &RememberedSelection::Stage::sw);
-    const bool motion = MotionPossible(regs) &&
-                        MotionWanted(vs != r.stages.end() ? &vs->program->info : nullptr);
-    reason = 6;
-    if (motion != r.motion) {
-        return forget();
+    ++remembered_misses;
+    if (matched_key) {
+        ++remembered_why[reason];
+    } else {
+        ++remembered_why[any_pipeline ? 1 : 0];
     }
-    ++remembered_hits;
-    return r.pipeline;
+    return nullptr;
 }
 
 void PipelineCache::ForgetRemembered() {
@@ -126,12 +159,11 @@ void PipelineCache::ForgetRemembered() {
         for (size_t i = 0; i < RememberedSlots; ++i) {
             remembered[i] = {};
         }
+        remembered_clock.fill(0);
     }
 }
 
 void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
-    auto& slot = remembered[select_key.low % RememberedSlots];
-    slot.pipeline = nullptr;
     const auto& regs = liverpool->regs;
     // The plain vertex-fragment configuration (the hardware stages of most draws); geometry and
     // tessellation stages take the full selection.
@@ -180,7 +212,18 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         }
         r.stages.push_back({program, program->last_used, hash, hw, sw});
     }
-    slot = r;
+    const size_t set = select_key.low & (RememberedSets - 1);
+    const size_t set_base = set * RememberedWays;
+    // The same pipeline selected again (the common case) updates its way in place; otherwise
+    // round-robin within the set keeps the four variants that share a select_key.
+    for (size_t way = 0; way < RememberedWays; ++way) {
+        RememberedSelection& slot = remembered[set_base + way];
+        if (slot.pipeline == pipeline && slot.key == select_key) {
+            slot = std::move(r);
+            return;
+        }
+    }
+    remembered[set_base + (remembered_clock[set]++ & (RememberedWays - 1))] = std::move(r);
 }
 
 } // namespace Vulkan

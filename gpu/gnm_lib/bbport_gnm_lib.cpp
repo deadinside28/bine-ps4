@@ -3,6 +3,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 
 #include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_signatures.h"
 #include "shim/bb_env.h"
@@ -347,13 +348,18 @@ bool Enabled() {
     return enabled;
 }
 
+bool AnyHooksWanted() {
+    static const bool wanted = Enabled() || BbGameAsync::ProducerWanted();
+    return wanted;
+}
+
 bool VerifyEnabled() {
     static const bool verify = Enabled() && bb_env_on("BB_GNM_LIB_VERIFY");
     return verify;
 }
 
 bool FastHooks() {
-    static const bool fast = Enabled() && bb_env_int("BB_GNM_FAST_HOOKS", 1) != 0;
+    static const bool fast = AnyHooksWanted() && bb_env_int("BB_GNM_FAST_HOOKS", 1) != 0;
     return fast;
 }
 
@@ -431,7 +437,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         image, size, executable.data(), executable.size(), matches.data(), matches.size());
     matches.resize(stats.matched < matches.size() ? stats.matched : matches.size());
     ReportCoverage(matches, sdk);
-    if (!Enabled()) {
+    if (!AnyHooksWanted()) {
         return;
     }
     EnsureRegistered();
@@ -461,7 +467,14 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
             (std::strcmp(implementation.name, "dcb.allocateFromCommandBuffer") == 0 ||
              std::strcmp(implementation.name, "dcb.setVsharpInUserData") == 0 ||
              std::strcmp(implementation.name, "Buffer.initAsConstantBuffer") == 0);
-        if (!replace && !BbGnmObjects::Enabled() && !const_producer) {
+        // BB_GAME_ASYNC only needs the three direct draw entries; the rest stay unhooked unless
+        // the libGnm layer's own consumers ask for them.
+        const bool draw_producer =
+            BbGameAsync::ProducerWanted() && implementation.name &&
+            (std::strcmp(implementation.name, "dcb.drawIndex") == 0 ||
+             std::strcmp(implementation.name, "dcb.drawIndexAuto") == 0 ||
+             std::strcmp(implementation.name, "dcb.drawIndexOffset") == 0);
+        if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer) {
             g_hooked[index] = true;
             continue;
         }
