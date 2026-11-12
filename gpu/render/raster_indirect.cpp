@@ -141,8 +141,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const u32 max_count = indirect.max_count;
 
     // Indirect arguments may be GPU-written: leave these draws on camera fallback.
-    motion_draw = false;
-    motion_geometry = 0;
+    W().motion_draw = false;
+    W().motion_geometry = 0;
     const size_t prepared_before = split_verify ? scheduler.CurrentRecordBytes() : 0;
     PrepareRenderState(pipeline, ctx);
     NoteUpscalerDraw(pipeline, ctx);
@@ -365,7 +365,7 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
     }
     if (object_motion->Tracing()) {
         std::printf("Motion trace: vs %016llx geometry %llx indices %llx count %u inst %u gated %d",
-                    (unsigned long long)vs.pgm_hash, (unsigned long long)motion_geometry,
+                    (unsigned long long)vs.pgm_hash, (unsigned long long)W().motion_geometry,
                     (unsigned long long)index_address, regs.num_indices,
                     regs.num_instances.NumInstances(), int(gated));
         for (const auto& resource : vs.buffers) {
@@ -390,7 +390,7 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
     if (!moving) {
         BB_SECTION(MotionGate);
         moving = object_motion->Moving({.shader = vs.pgm_hash,
-                                         .geometry = motion_geometry,
+                                         .geometry = W().motion_geometry,
                                          .indices = index_address,
                                          .index_count = regs.num_indices,
                                          .instances = instances,
@@ -430,19 +430,19 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
         if (instance_plan != nullptr) {
             ctx.push_data.motion_param = object_motion->PrepareInstancedDraw({
                 .shader = vs.pgm_hash,
-                .geometry = motion_geometry,
+                .geometry = W().motion_geometry,
                 .indices = index_address,
                 .topology = topology,
                 .index_count = regs.num_indices,
                 .instances = instances,
                 .first_instance = first_instance,
                 .vertices = range,
-            }, v2_instance_hashes, !instance_plan->has_procedural_vertex_offset ||
+            }, W().v2_instance_hashes, !instance_plan->has_procedural_vertex_offset ||
                                        v2_motion.camera_relative);
         } else
         ctx.push_data.motion_param = object_motion->PrepareDraw({
             .shader = vs.pgm_hash,
-            .geometry = motion_geometry,
+            .geometry = W().motion_geometry,
             .indices = index_address,
             .topology = topology,
             .instance_data = instance_data,
@@ -473,8 +473,8 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // MVP that already contains the camera; the depth prepass and the G-buffer therefore land on
     // the same pixel grid. Stage A marked the scene draws; the packet carries the frame's phase.
     const bool stage_b = DrawPipe::OnStageB();
-    const u32 jitter_phase = stage_b ? packet_jitter_phase : inf_jitter_phase;
-    const bool scene_draw = stage_b ? packet_jitter_scene != 0 : jitter_scene_draw;
+    const u32 jitter_phase = stage_b ? W().packet_jitter_phase : inf_jitter_phase;
+    const bool scene_draw = stage_b ? W().packet_jitter_scene != 0 : jitter_scene_draw;
 
     if (scene_draw && inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled()) {
         draw_jitter = inf_taa_fsr->JitterForPhase(jitter_phase);

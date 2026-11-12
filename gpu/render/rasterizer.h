@@ -813,9 +813,6 @@ private:
     void EmitIndexBuffer(const DrawBindingContext& bine_ctx);
 
     void ResetBindings(bool bine_isCompute, DrawBindingContext& bine_ctx);
-    /// bbport: the dispatch being reset wrote its paged bindings at known ranges only (the copy
-    /// shader's destination list), handed to BufferCache::ShadowGpuWrites.
-    bool paged_writes_known = false;
     /// bbport BB_DRAW_WATCH=1 (diagnostics): a draw whose viewport, targets or textures differ from
     /// what the same shaders and target had before, for one frame.
     void WatchDraw(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state,
@@ -848,9 +845,6 @@ private:
     u64 frame_end_task = 0, early_retired = 0, work_after_early = 0;
     /// BB_COPY_WHERE: draws and dispatches recorded, and the count at the last copy shader call.
     u64 work_total = 0, last_copy_work = 0;
-    /// BB_VERTEX_IN_PLACE: the draw's vertex streams bound in place {base, stride, size}
-    /// (ResolveVertexBuffers), for what its indices read of them (DrawRecord).
-    std::vector<std::array<u64, 3>> in_place_streams;
     /// BB_UI_DRAWS_PS: the direct draw's index offset and whether it is indexed (for the trace).
     struct {
         u32 index_offset = 0;
@@ -873,8 +867,6 @@ private:
     } copy_control;
     u64 early_frames = 0, early_unsafe = 0;
     std::unique_ptr<ObjectMotion> object_motion;
-    bool motion_draw = false;
-    u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
     /// BB_V2_UNIVERSAL_CAMERA: the draw's vertex program may give the scene camera through its
     /// motion plan (PrepareRenderState); its depth target and viewport signs.
@@ -894,7 +886,6 @@ private:
         /// camera-relative (render/v2_motion_bind.cpp).
         bool camera_relative = false;
     } v2_motion;
-    std::vector<u64> v2_instance_hashes;
     /// `table_bytes`/`table_bytes_size`: the stage-A snapshot of a constant table (a Constants
     /// descriptor's root), read instead of the live guest memory that the constant engine has
     /// replaced by now (BB_V2_STAGEA_TABLES).
@@ -902,7 +893,7 @@ private:
                       const ShaderV2::DescriptorBinding& bine_resource, VAddr bine_address, u64 bine_size,
                       u32 bine_stride, bool bine_table, const u8* bine_tableBytes = nullptr,
                       u32 bine_tableBytesSize = 0);
-    /// The hashes of the draw's instance world matrices into v2_instance_hashes; false when the
+    /// The hashes of the draw's instance world matrices into W().v2_instance_hashes; false when the
     /// instance buffer is not readable there.
     bool HashV2Instances(const GcnV2::Plan::MotionPlan& bine_plan, u32 bine_instances, u32 bine_firstInstance);
     /// Whether any reader of the plan's camera/instance matrices is on this run (temporal
@@ -918,16 +909,12 @@ private:
     /// pass's packet (one phase per presented frame); every draw packet carries the phase it was
     /// packed with, so FSR and the scene's constant copies agree even when stage B runs later.
     u32 inf_jitter_phase = 0;
-    u32 packet_jitter_phase = 0; ///< stage B: the phase of the packet being recorded
     /// Stage A: advances only when a packet carries a dynamic-state register word. Stage B skips
     /// the rebuild while the packet's epoch and the draw's other inputs are unchanged.
     DynamicStateEpoch dyn_state_epoch_tracker;
-    u64 packet_dyn_state_epoch = 0; ///< stage B: the epoch of the packet being recorded
     /// Scene draws stage A viewport-shifted since the last display pass (this frame). FSR gets the
     /// offset only when this is nonzero in mode 1: without the shift the scene is not jittered.
     u32 inf_jitter_copies = 0;
-    u32 packet_jitter_copies = 0; ///< stage B: the same count, from the packet
-    u32 packet_jitter_scene = 0;  ///< stage B: the packet's draw is a scene draw (viewport shift)
     bool jitter_scene_draw = false; ///< stage A: this draw is the scene, its viewport is shifted
     /// BB_INF_TAA_JITTER=game: this scene draw's constants include the camera (read for its own
     /// projection jitter, not shifted).
@@ -935,7 +922,6 @@ private:
     /// BB_INF_TAA_JITTER=game: the current frame's game offset (render pixels), and stage B's
     /// copy from the packet.
     std::array<float, 2> inf_game_jitter{};
-    std::array<float, 2> packet_game_jitter{};
     u32 inf_game_jitter_frame = ~0u; ///< stage A: the frame inf_game_jitter was read for
     /// BB_INF_TAA_JITTER=game: the vertex stage and binding slot the camera constants were found
     /// at (`inf_camera_index == ~0u`: scan the scene draws again). Once learned, a frame reads
@@ -1248,15 +1234,10 @@ private:
     // stops first).
     static inline thread_local const Gcn::Regs* stage_regs = nullptr;
     static inline thread_local const Gcn::ComputeProgram* stage_cs = nullptr;
-    Gcn::Regs pipe_regs{};
-    /// pipe_regs' blocks written since its last CLEAR_STATE (Gcn::ResetRegs).
-    Gcn::RegTouched pipe_touched;
     bool pipe_synced = false;
     /// BB_FAST_DRAW_STATE: the inputs UpdateDynamicState last built the command buffer state
     /// from (stage B only; invalid while another path set the state).
     DynamicStateCache dyn_state_cache;
-    std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> pipe_cb_extent{};
-    Gcn::CbDbExtent pipe_db_extent{};
     /// Stage A: small read-only guest buffers copied into the constant ring for a packet.
     struct RingBinding {
         u32 index;  ///< buffer resource of the stage
@@ -1478,7 +1459,6 @@ private:
     /// (copied) waits for stage B, not for the GPU (the laptop: ~30 GPU waits a second, 35 % of
     /// the GPU command thread, frames of 30 and 60 ms alternating).
     PendingReads gpu_reads;
-    u64 stage_b_packet = 0; ///< the packet stage B runs (RunDrawPacket)
     /// Stage A: packets whose constants a resolve worker copies, by the bytes they read (a
     /// constant RAM dump over them waits for the workers first: WaitForPendingReads).
     PendingReads pending_resolve;
@@ -1574,27 +1554,60 @@ private:
         /// not the stage's legacy buffer indices, even on a stage that still has a buffer list.
         bool indexed_by_v2_desc = false;
     };
-    std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
-    u32 num_ring_stages = 0;
+    /// bbport pass pool (docs/PASS_POOL.ru.md): the state one draw-recording thread owns, the
+    /// packet it records and its own copy of the registers. Stage B uses main_worker; a pass
+    /// worker sets tls_worker to its own.
+    struct DrawWorker {
+        u32 packet_jitter_phase = 0; ///< the BB_INF_TAA_JITTER phase of the packet being recorded
+        u64 packet_dyn_state_epoch = 0; ///< the dynamic-state epoch of the packet being recorded
+        u32 packet_jitter_copies = 0; ///< the packet's count of viewport-shifted scene draws
+        u32 packet_jitter_scene = 0;  ///< the packet's draw is a scene draw (viewport shift)
+        std::array<float, 2> packet_game_jitter{}; ///< BB_INF_TAA_JITTER=game: the packet's offset
+        Gcn::Regs pipe_regs{};
+        /// pipe_regs' blocks written since its last CLEAR_STATE (Gcn::ResetRegs).
+        Gcn::RegTouched pipe_touched;
+        std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> pipe_cb_extent{};
+        Gcn::CbDbExtent pipe_db_extent{};
+        u64 stage_b_packet = 0; ///< the packet this thread runs (RunDrawPacket)
+        std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
+        u32 num_ring_stages = 0;
+        /// The vertex stream V#s of the packet being recorded (empty elsewhere).
+        std::span<const Gcn::Buffer> packet_vsharps;
+        /// The dispatch being reset wrote its paged bindings at known ranges only (the copy
+        /// shader's destination list), handed to BufferCache::ShadowGpuWrites.
+        bool paged_writes_known = false;
+        /// BB_VERTEX_IN_PLACE: the draw's vertex streams bound in place {base, stride, size}
+        /// (ResolveVertexBuffers), for what its indices read of them (DrawRecord).
+        std::vector<std::array<u64, 3>> in_place_streams;
+        bool motion_draw = false;
+        u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
+        std::vector<u64> v2_instance_hashes;
+    };
+    DrawWorker main_worker;
+    static inline thread_local DrawWorker* tls_worker = nullptr;
+    [[nodiscard]] DrawWorker& W() noexcept {
+        return tls_worker != nullptr ? *tls_worker : main_worker;
+    }
+    [[nodiscard]] const DrawWorker& W() const noexcept {
+        return tls_worker != nullptr ? *tls_worker : main_worker;
+    }
     /// The stage's ring entries, found once per bind instead of per descriptor: the v2 binder
     /// used to rescan every stage of the packet for each V# and each root.
     [[nodiscard]] const RingStage* FindRingStage(const Shader::Info& bine_stage) const {
-        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
-            if (ring_stages[bine_i].info == &bine_stage) {
-                return &ring_stages[bine_i];
+        for (u32 bine_i = 0; bine_i < W().num_ring_stages; ++bine_i) {
+            if (W().ring_stages[bine_i].info == &bine_stage) {
+                return &W().ring_stages[bine_i];
             }
         }
         return nullptr;
     }
-    /// bbport: the vertex stream V#s of the packet being recorded (stage B; empty elsewhere).
-    std::span<const Gcn::Buffer> packet_vsharps;
     const RingBinding* FindRingBinding(const Shader::Info& bine_stage, u32 bine_index) const {
-        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
-            if (ring_stages[bine_i].info == &bine_stage) {
-                for (u32 bine_j = 0; bine_j < ring_stages[bine_i].count; ++bine_j) {
-                    if (ring_stages[bine_i].bindings[bine_j].index == bine_index) {
+        for (u32 bine_i = 0; bine_i < W().num_ring_stages; ++bine_i) {
+            if (W().ring_stages[bine_i].info == &bine_stage) {
+                for (u32 bine_j = 0; bine_j < W().ring_stages[bine_i].count; ++bine_j) {
+                    if (W().ring_stages[bine_i].bindings[bine_j].index == bine_index) {
                         // Left to stage B by its resolve worker: bound as without a ring.
-                        const auto& bine_binding = ring_stages[bine_i].bindings[bine_j];
+                        const auto& bine_binding = W().ring_stages[bine_i].bindings[bine_j];
                         if (bine_binding.direct != nullptr) {
                             return &bine_binding;
                         }
@@ -1611,11 +1624,11 @@ private:
     /// the V# the module reads (the ring holds at least the clamped range from the address).
     /// BB_SUBM_CONSTS=1: stage A left this buffer in place (RingInPlaceDirect).
     bool IsInPlaceDirect(const Shader::Info& bine_stage, u32 bine_index) const {
-        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
-            if (ring_stages[bine_i].info == &bine_stage) {
-                for (u32 bine_j = 0; bine_j < ring_stages[bine_i].count; ++bine_j) {
-                    if (ring_stages[bine_i].bindings[bine_j].index == bine_index) {
-                        return ring_stages[bine_i].bindings[bine_j].offset == RingInPlaceDirect;
+        for (u32 bine_i = 0; bine_i < W().num_ring_stages; ++bine_i) {
+            if (W().ring_stages[bine_i].info == &bine_stage) {
+                for (u32 bine_j = 0; bine_j < W().ring_stages[bine_i].count; ++bine_j) {
+                    if (W().ring_stages[bine_i].bindings[bine_j].index == bine_index) {
+                        return W().ring_stages[bine_i].bindings[bine_j].offset == RingInPlaceDirect;
                     }
                 }
                 return false;
@@ -1625,12 +1638,12 @@ private:
     }
     const RingBinding* FindRingBinding(const Shader::Info& bine_stage, VAddr bine_address,
                                        u64 bine_minSize = 0) const {
-        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
-            if (ring_stages[bine_i].info != &bine_stage) {
+        for (u32 bine_i = 0; bine_i < W().num_ring_stages; ++bine_i) {
+            if (W().ring_stages[bine_i].info != &bine_stage) {
                 continue;
             }
-            for (u32 bine_j = 0; bine_j < ring_stages[bine_i].count; ++bine_j) {
-                const auto& bine_binding = ring_stages[bine_i].bindings[bine_j];
+            for (u32 bine_j = 0; bine_j < W().ring_stages[bine_i].count; ++bine_j) {
+                const auto& bine_binding = W().ring_stages[bine_i].bindings[bine_j];
                 // A root snapshot's address is its blob offset, not a guest address.
                 if (bine_binding.index >= V2RootRingBase &&
                     bine_binding.index < V2RootRingBase + Shader::NUM_USER_DATA_REGS) {
@@ -1660,8 +1673,8 @@ private:
         if (bine_root >= Shader::NUM_USER_DATA_REGS) {
             return {};
         }
-        for (u32 bine_i = 0; bine_i < num_ring_stages; ++bine_i) {
-            const RingStage& ring_stage = ring_stages[bine_i];
+        for (u32 bine_i = 0; bine_i < W().num_ring_stages; ++bine_i) {
+            const RingStage& ring_stage = W().ring_stages[bine_i];
             if (ring_stage.info != &bine_stage) {
                 continue;
             }

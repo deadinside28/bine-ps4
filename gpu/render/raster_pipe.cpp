@@ -1713,8 +1713,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     auto& dirty = liverpool->pipe_dirty;
     if (!pipe_synced) {
         // Stage B has not run yet: its register copy starts as this one.
-        pipe_regs = liverpool->regs;
-        pipe_touched.all = true;
+        W().pipe_regs = liverpool->regs;
+        W().pipe_touched.all = true;
         dirty.Clear();
         pipe_synced = true;
         pipeline_cache.ForgetSelection();
@@ -2122,7 +2122,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             entry.packet.store(packet, std::memory_order_release);
         }
     } tick_note{self, self.draw_pipe->RunningPacket()};
-    self.stage_b_packet = self.draw_pipe->RunningPacket();
+    self.W().stage_b_packet = self.draw_pipe->RunningPacket();
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         BB_SECTION(Task);
         self.buffer_cache.NewPacket();
@@ -2151,37 +2151,37 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         return;
     }
     const auto& packet = *reinterpret_cast<const DrawPacket*>(data);
-    self.packet_dyn_state_epoch = packet.dyn_state_epoch;
-    self.packet_jitter_phase = packet.jitter_phase;
-    self.packet_jitter_copies = packet.jitter_copies;
-    self.packet_jitter_scene = packet.jitter_scene;
-    self.packet_game_jitter = packet.game_jitter;
+    self.W().packet_dyn_state_epoch = packet.dyn_state_epoch;
+    self.W().packet_jitter_phase = packet.jitter_phase;
+    self.W().packet_jitter_copies = packet.jitter_copies;
+    self.W().packet_jitter_scene = packet.jitter_scene;
+    self.W().packet_game_jitter = packet.game_jitter;
     const u8* in = data + sizeof(DrawPacket);
     const auto* blocks = reinterpret_cast<const u16*>(in);
     in += AlignPacket(packet.num_blocks * sizeof(u16));
-    auto& regs = self.pipe_regs;
+    auto& regs = self.W().pipe_regs;
     if (packet.regs_reset) {
-        Gcn::ResetRegs(regs, self.pipe_touched);
+        Gcn::ResetRegs(regs, self.W().pipe_touched);
     }
     for (u32 i = 0; i < packet.num_blocks; ++i) {
         std::memcpy(regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords, in,
                     Gcn::RegDirty::BlockWords * sizeof(u32));
-        self.pipe_touched.marks.blocks.set(blocks[i]);
+        self.W().pipe_touched.marks.blocks.set(blocks[i]);
         in += Gcn::RegDirty::BlockWords * sizeof(u32);
     }
     ASSERT(packet.num_stages <= Shader::Info::MaxUdSnapshots);
     for (u32 i = 0; i < packet.num_stages; ++i) {
         const auto& stage = *reinterpret_cast<const PacketStage*>(in);
         in += sizeof(PacketStage);
-        self.ring_stages[i] = {stage.info, reinterpret_cast<const RingBinding*>(in),
+        self.W().ring_stages[i] = {stage.info, reinterpret_cast<const RingBinding*>(in),
                                stage.num_ring, nullptr, 0, stage.indexed_by_v2_desc != 0};
         in += stage.num_ring * sizeof(RingBinding);
         const auto* words = reinterpret_cast<const u32*>(in);
         Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.ud_size,
                                          stage.flat_size, stage.pgm_base};
         in += AlignPacket((stage.ud_size + stage.flat_size) * sizeof(u32));
-        self.ring_stages[i].roots = in;
-        self.ring_stages[i].root_size = stage.root_size;
+        self.W().ring_stages[i].roots = in;
+        self.W().ring_stages[i].root_size = stage.root_size;
         in += AlignPacket(stage.root_size);
     }
     Shader::Info::num_ud_snapshots = packet.num_stages;
@@ -2193,7 +2193,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             PassPool::NoteDraw(PassPool::TargetSignature(regs));
         }
     }
-    self.num_ring_stages = packet.num_stages;
+    self.W().num_ring_stages = packet.num_stages;
     const Gcn::ComputeProgram* cs = nullptr;
     if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {
         cs = reinterpret_cast<const Gcn::ComputeProgram*>(in);
@@ -2204,7 +2204,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         indirect = reinterpret_cast<const IndirectDraw*>(in);
         in += AlignPacket(sizeof(IndirectDraw));
     }
-    self.packet_vsharps = {reinterpret_cast<const Gcn::Buffer*>(in), packet.num_vsharps};
+    self.W().packet_vsharps = {reinterpret_cast<const Gcn::Buffer*>(in), packet.num_vsharps};
     in += AlignPacket(u32(packet.num_vsharps * sizeof(Gcn::Buffer)));
     if (packet.verify) {
         // The resource tables the GPU thread walked must read the same now: else a write
@@ -2265,8 +2265,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     ASSERT(static_cast<u32>(in - data) == size);
     stage_regs = &regs;
-    self.pipe_cb_extent = packet.cb_extent;
-    self.pipe_db_extent = packet.db_extent;
+    self.W().pipe_cb_extent = packet.cb_extent;
+    self.W().pipe_db_extent = packet.db_extent;
     if (packet.kind == PacketKind::Special) {
         // A draw FilterDraw handles (fast clear elimination, resolve, depth copy, skip).
         FrameCapture::Poll();
@@ -2290,8 +2290,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     Shader::Info::num_ud_snapshots = 0;
     ++Shader::Info::ud_snapshot_epoch;
-    self.num_ring_stages = 0;
-    self.packet_vsharps = {};
+    self.W().num_ring_stages = 0;
+    self.W().packet_vsharps = {};
     if (self.constant_ring) {
         self.constant_ring->Stamp(packet.ring_end);
     }

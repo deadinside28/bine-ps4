@@ -58,7 +58,7 @@ inline const Gcn::Regs& Rasterizer::Regs() const {
 }
 
 inline Gcn::CbDbExtent Rasterizer::CbExtent(u32 index) const {
-    return stage_regs ? pipe_cb_extent[index] : liverpool->last_cb_extent[index];
+    return stage_regs ? W().pipe_cb_extent[index] : liverpool->last_cb_extent[index];
 }
 
 inline const Gcn::ComputeProgram& Rasterizer::CsRegs() const {
@@ -66,7 +66,7 @@ inline const Gcn::ComputeProgram& Rasterizer::CsRegs() const {
 }
 
 inline Gcn::CbDbExtent Rasterizer::DbExtent() const {
-    return stage_regs ? pipe_db_extent : liverpool->last_db_extent;
+    return stage_regs ? W().pipe_db_extent : liverpool->last_db_extent;
 }
 
 /// Whether the formats are ones the hardware defines (magic_enum::enum_contains from a table:

@@ -309,7 +309,7 @@ void Rasterizer::NoteInPlaceVertexReads(const GraphicsPipeline* pipeline, bool i
         pages_frame = frame;
     }
     ++draws;
-    for (const auto& [base, stride, size] : in_place_streams) {
+    for (const auto& [base, stride, size] : W().in_place_streams) {
         bound += size;
         const u64 begin = std::min<u64>(u64(range.first) * stride, size);
         const u64 end = std::min<u64>(u64(range.first + range.count) * stride, size);
