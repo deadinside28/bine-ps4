@@ -22,7 +22,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <cstdio>
 #include <thread>
 #include <vector>
@@ -186,9 +188,40 @@ public:
     [[nodiscard]] bool ReachedPacket(u64 number) const noexcept {
         return consumed_packets.load(std::memory_order_acquire) >= number;
     }
+    /// Pass pool: stage B hands the packet it runs to a pass worker, which reads its bytes later.
+    /// The packet and everything after it stay unreleased and count as not run (consumed,
+    /// ReachedPacket, Drain) until Release(id). Stage B thread.
+    u64 Hold() {
+        std::scoped_lock lk{hold_mutex};
+        const u64 id = next_hold++;
+        holds.push_back({id, run_at.load(std::memory_order_relaxed),
+                         run_packets.load(std::memory_order_relaxed) + 1, false});
+        holding.store(true, std::memory_order_release);
+        return id;
+    }
+    /// The pass worker is done with the packets held by `id` (any thread, any order).
+    void Release(u64 id) {
+        {
+            std::scoped_lock lk{hold_mutex};
+            for (auto& hold : holds) {
+                if (hold.id == id) {
+                    hold.done = true;
+                    break;
+                }
+            }
+            while (!holds.empty() && holds.front().done) {
+                holds.pop_front();
+            }
+            if (holds.empty()) {
+                holding.store(false, std::memory_order_release);
+            }
+        }
+        PublishProgress();
+    }
+
     /// Stage B: the number of the packet it runs.
     [[nodiscard]] u64 RunningPacket() const noexcept {
-        return consumed_packets.load(std::memory_order_relaxed) + 1;
+        return run_packets.load(std::memory_order_relaxed) + 1;
     }
     /// Stage A: waits until stage B has run the packet `number` (Drain: all of them).
     void WaitForPacket(u64 number, u32 reason) {
@@ -247,6 +280,32 @@ private:
         return (size + 63) & ~63u;
     }
 
+    /// consumed and consumed_packets: stage B's progress, or the oldest held packet.
+    /// Monotonic: the consumer and a releasing worker may publish at once, and an older value
+    /// must never replace a newer one (a waiter would wait for a stage B that went to sleep).
+    void PublishProgress() {
+        const auto raise = [](std::atomic<u64>& value, u64 to) {
+            u64 seen = value.load(std::memory_order_relaxed);
+            while (seen < to &&
+                   !value.compare_exchange_weak(seen, to, std::memory_order_release,
+                                                std::memory_order_relaxed)) {
+            }
+        };
+        if (!holding.load(std::memory_order_acquire)) {
+            raise(consumed_packets, run_packets.load(std::memory_order_acquire));
+            raise(consumed, run_at.load(std::memory_order_acquire));
+            return;
+        }
+        std::scoped_lock lk{hold_mutex};
+        if (holds.empty()) {
+            raise(consumed_packets, run_packets.load(std::memory_order_acquire));
+            raise(consumed, run_at.load(std::memory_order_acquire));
+            return;
+        }
+        raise(consumed_packets, holds.front().packet - 1);
+        raise(consumed, holds.front().at);
+    }
+
     void WaitForSpace(u64 at, u64 size) {
         while (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
             __builtin_ia32_pause();
@@ -295,12 +354,13 @@ private:
             const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
             if (header->size == 0) {
                 at += Capacity - at % Capacity;
-                consumed.store(at, std::memory_order_release);
+                run_at.store(at, std::memory_order_release);
+                PublishProgress();
                 continue;
             }
             if (!resolvers.empty()) {
                 // Its resolve worker may still be completing it.
-                const auto& slot = slots[(consumed_packets.load(std::memory_order_relaxed) + 1) &
+                const auto& slot = slots[(run_packets.load(std::memory_order_relaxed) + 1) &
                                          SlotMask];
                 for (u32 spins = 0; slot.state.load(std::memory_order_acquire) != SlotDone;
                      ++spins) {
@@ -315,8 +375,9 @@ private:
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
             at += header->size;
-            consumed_packets.fetch_add(1, std::memory_order_release);
-            consumed.store(at, std::memory_order_release);
+            run_packets.fetch_add(1, std::memory_order_release);
+            run_at.store(at, std::memory_order_release);
+            PublishProgress();
         }
     }
 
@@ -391,6 +452,20 @@ private:
     alignas(64) std::atomic<u64> published{0};
     alignas(64) std::atomic<u64> consumed{0};
     std::atomic<u64> consumed_packets{0}; ///< packets stage B has run (NextPacket numbers)
+    // Stage B's own progress: the packets its handler ran and the position after them. consumed
+    // and consumed_packets follow them unless a pass worker holds an earlier packet (Hold).
+    std::atomic<u64> run_packets{0};
+    alignas(64) std::atomic<u64> run_at{0};
+    struct HoldEntry {
+        u64 id;
+        u64 at;     ///< ring position of the held packet
+        u64 packet; ///< its number
+        bool done;
+    };
+    std::mutex hold_mutex;
+    std::deque<HoldEntry> holds; ///< oldest first (hold_mutex)
+    std::atomic<bool> holding{false};
+    u64 next_hold = 1; ///< hold_mutex
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
     std::jthread thread;
