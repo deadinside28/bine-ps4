@@ -890,4 +890,16 @@ const Buffer* BufferCache::GetArena(u64 bine_firstBlock, u64 bine_lastBlock) {
     return bine_merged;
 }
 
+bool BufferCache::PoolConcurrent() {
+    static const bool on = [] {
+        const char* env = bb_env("BB_PASS_POOL");
+        return env != nullptr && std::strcmp(env, "worker") == 0;
+    }();
+    return on;
+}
+
+std::recursive_mutex& BufferCache::PoolMutex() {
+    return texture_cache.mutex;
+}
+
 } // namespace VideoCore
