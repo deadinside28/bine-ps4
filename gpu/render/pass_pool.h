@@ -23,11 +23,12 @@ namespace Vulkan::PassPool {
 /// buffer and the mask itself. Equal signatures mean the same pass.
 [[nodiscard]] u64 TargetSignature(const Gcn::Regs& regs);
 
-/// Stage B, in packet order: a draw with `signature`, a dispatch, an ordered task. A task is a
-/// hard boundary (fences, flips and DMA keep their order between passes).
+/// Stage B, in packet order: a draw with `signature`, a dispatch, an ordered task. A `boundary`
+/// task (a submission, a fence, new guest work, a flip) ends the pass; a GPU-ordered command
+/// (DMA, an occlusion event, a data write) is recorded inside it.
 void NoteDraw(u64 signature);
 void NoteDispatch();
-void NoteTask();
+void NoteTask(bool boundary);
 
 /// Stage B began a Vulkan render pass (Scheduler::BeginRendering with a new state).
 void NoteVulkanPass();
