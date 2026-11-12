@@ -477,7 +477,8 @@ void Scheduler::KickRecording(bool force) {
 }
 
 void Scheduler::MaybeSplit() {
-    if (workers.size() < 2 || current_segment + 1 >= MaxSegments || !IsRecordingDeferred() ||
+    // A pass worker's stream is one segment: it is never cut (SealStream ends it).
+    if (tls_stream != nullptr || workers.size() < 2 || current_segment + 1 >= MaxSegments || !IsRecordingDeferred() ||
         BbToggle::Disabled(BbToggle::ParallelRecording)) {
         return;
     }
@@ -520,7 +521,7 @@ void Scheduler::MaybeSplit() {
 void Scheduler::CutSegment() {
     // BB_PASS_MT: the cut that MaybeSplit would have made inside the pass, made here instead:
     // the pass is closed, so its command buffer is ended and handed over whole.
-    if (workers.size() < 2 || current_segment + 1 >= MaxSegments || !IsRecordingDeferred() ||
+    if (tls_stream != nullptr || workers.size() < 2 || current_segment + 1 >= MaxSegments || !IsRecordingDeferred() ||
         BbToggle::Disabled(BbToggle::ParallelRecording)) {
         return;
     }
@@ -549,6 +550,77 @@ void Scheduler::CutPendingSegmentBeforePass() {
     CutSegment();
 }
 
+bool Scheduler::ReservePassSegment(RecordStream& stream) {
+    // Room for the reserved segment and the main stream's next one.
+    if (tls_stream != nullptr || workers.size() < 2 || !async_submit || direct_mode ||
+        current_segment + 3 >= MaxSegments || !IsRecordingDeferred() ||
+        BbToggle::Disabled(BbToggle::ParallelRecording)) {
+        return false;
+    }
+    // The main stream's segment ends as at a pass cut: its render pass and command buffer close.
+    if (S().is_rendering) {
+        EndRendering();
+    }
+    CarrySuspend(false);
+    Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+    HandOver();
+    ++current_segment;
+    batch->segments[current_segment] = vk::CommandBuffer{};
+    {
+        std::scoped_lock lk{recorder_mutex};
+        batch->open[current_segment] = 1;
+    }
+    open_streams.fetch_add(1, std::memory_order_acq_rel);
+    stream.segment = current_segment;
+    stream.batch = batch;
+    stream.is_rendering = false;
+    stream.resume_rendering = false;
+    stream.pass_split_pending = false;
+    stream.render_state = {};
+    stream.segment_bytes = 0;
+    stream.dynamic_state.Invalidate();
+    ++stream.command_buffer_epoch;
+    ++stream.pass_epoch;
+    // The main stream goes on after the reserved segment.
+    ++current_segment;
+    batch->segments[current_segment] = vk::CommandBuffer{};
+    S().segment_bytes = 0;
+    S().pass_split_pending = false;
+    active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
+    S().dynamic_state.Invalidate();
+    InvalidateCommandDedup();
+    CarryResume(false);
+    return true;
+}
+
+void Scheduler::EnterStream(RecordStream& stream) {
+    if (!stream.record_chunk) {
+        stream.record_chunk = AcquireChunk();
+    }
+    tls_stream = &stream;
+}
+
+void Scheduler::SealStream() {
+    RecordStream& stream = *tls_stream;
+    if (stream.is_rendering) {
+        EndRendering();
+    }
+    // Its recording thread ends the segment's command buffer (the pool is that thread's).
+    Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+    HandOver();
+    {
+        std::scoped_lock lk{recorder_mutex};
+        stream.batch->open[stream.segment] = 0;
+    }
+    open_streams.fetch_sub(1, std::memory_order_acq_rel);
+    tls_stream = nullptr;
+    // Ordered tasks after the segment (a submission) may be ready now.
+    for (auto& worker : workers) {
+        worker->cv.notify_one();
+    }
+    recorder_idle_cv.notify_all();
+}
+
 void Scheduler::HandOver() {
     // Entered from inside Record*() on this thread: a fault handler recording mid-command.
     if (const char* inside = producer_scope_where;
@@ -570,7 +642,9 @@ void Scheduler::HandOver() {
         }
     }
     const bool commands = !S().full_chunks.empty() || !S().record_chunk->Empty();
-    const bool ordered = !ordered_full.empty() || !ordered_chunk->Empty();
+    // A pass worker's stream hands over commands only; ordered tasks stay on the main stream.
+    const bool ordered =
+        tls_stream == nullptr && (!ordered_full.empty() || !ordered_chunk->Empty());
     if (!commands && !ordered) {
         return;
     }
@@ -581,25 +655,27 @@ void Scheduler::HandOver() {
     // recorder_mutex) and swapped in below: record_chunk and ordered_chunk are never null, not
     // even for a fault handler recording on this thread meanwhile (issue #100).
     std::unique_ptr<RecordChunk> next_record = S().record_chunk->Empty() ? nullptr : AcquireChunk();
-    std::unique_ptr<RecordChunk> next_ordered = ordered_chunk->Empty() ? nullptr : AcquireChunk();
-    Worker& worker = *workers[current_segment % workers.size()];
+    std::unique_ptr<RecordChunk> next_ordered = !ordered || ordered_chunk->Empty() ? nullptr : AcquireChunk();
+    const u32 segment = HandSegment();
+    SubmissionBatch* const hand_batch = HandBatch();
+    Worker& worker = *workers[segment % workers.size()];
     bool wake = false;
     {
         std::scoped_lock lk{recorder_mutex};
         if (commands) {
             for (auto& chunk : S().full_chunks) {
-                chunk->segment = current_segment;
-                chunk->batch = batch;
+                chunk->segment = segment;
+                chunk->batch = hand_batch;
                 worker.queue.push_back(std::move(chunk));
-                ++batch->handed[current_segment];
+                ++hand_batch->handed[segment];
             }
             if (next_record) {
                 S().record_chunk.swap(next_record); // next_record: the chunk handed over
                 S().segment_bytes += next_record->Size();
-                next_record->segment = current_segment;
-                next_record->batch = batch;
+                next_record->segment = segment;
+                next_record->batch = hand_batch;
                 worker.queue.push_back(std::move(next_record));
-                ++batch->handed[current_segment];
+                ++hand_batch->handed[segment];
             }
             worker.queued.store(worker.queue.size(), std::memory_order_release);
             wake = worker.sleeping;
@@ -607,9 +683,9 @@ void Scheduler::HandOver() {
         if (ordered) {
             // They run after the commands handed over with them (recorded before or among them).
             const auto queue = [&](std::unique_ptr<RecordChunk> chunk) {
-                chunk->segment = current_segment;
-                chunk->batch = batch;
-                chunk->after = batch->handed[current_segment];
+                chunk->segment = segment;
+                chunk->batch = hand_batch;
+                chunk->after = hand_batch->handed[segment];
                 ordered_queue.push_back(std::move(chunk));
             };
             for (auto& chunk : ordered_full) {
@@ -638,7 +714,8 @@ void Scheduler::HandOver() {
 }
 
 bool Scheduler::RecordingIdle() const {
-    if (!ordered_queue.empty() || ordered_running) {
+    if (!ordered_queue.empty() || ordered_running ||
+        open_streams.load(std::memory_order_acquire) != 0) {
         return false;
     }
     for (const auto& worker : workers) {
@@ -655,7 +732,8 @@ bool Scheduler::OrderedReady() const {
     }
     const RecordChunk& next = *ordered_queue.front();
     for (u32 i = 0; i < next.segment; ++i) {
-        if (next.batch->recorded[i] != next.batch->handed[i]) {
+        // A segment a pass worker has not sealed may still grow.
+        if (next.batch->open[i] != 0 || next.batch->recorded[i] != next.batch->handed[i]) {
             return false;
         }
     }
@@ -666,6 +744,9 @@ void Scheduler::SyncRecording() {
     if (workers.empty()) {
         return;
     }
+    if (tls_stream != nullptr) {
+        SealStream(); // waiting for the recording threads includes this stream's segment
+    }
     KickRecording(true);
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
@@ -673,6 +754,9 @@ void Scheduler::SyncRecording() {
 }
 
 void Scheduler::EnterDirectMode() {
+    if (tls_stream != nullptr) {
+        SealStream(); // a pass worker's segment ends before the direct commands
+    }
     InvalidateCommandDedup();
     // With submissions going out from the recording threads, the commands recorded
     // here get a segment of their own, from this thread's pool, after the segments handed over:
@@ -995,6 +1079,9 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    if (tls_stream != nullptr) {
+        SealStream(); // the submission takes the pass worker's segment
+    }
     ProducerScope producer{*this, "SubmitExecution"};
     if (PassMt::Enabled()) {
         PassMt::FinishSubmission(); // the submission's last pass has no later boundary

@@ -694,6 +694,7 @@ private:
     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
     std::atomic<const char*> producer_where{nullptr}; ///< and where
     u64 chunk_epoch = 1;
+public:
     /// bbport pass pool (docs/PASS_POOL.ru.md): the state of one stream of recorded commands,
     /// the render pass and dynamic state it leaves open. The producer uses main_stream; a pass
     /// worker sets tls_stream to its own.
@@ -702,6 +703,10 @@ private:
         std::unique_ptr<RecordChunk> record_chunk;
         std::vector<std::unique_ptr<RecordChunk>> full_chunks;
         size_t segment_bytes = 0; ///< closures of the current segment handed over or retired
+        /// A pass worker's stream: the segment reserved for it and that segment's submission
+        /// (the main stream uses current_segment and batch).
+        u32 segment = 0;
+        SubmissionBatch* batch = nullptr;
         DynamicState dynamic_state;
         RenderState render_state;
         bool is_rendering = false;
@@ -722,6 +727,28 @@ private:
     [[nodiscard]] const RecordStream& S() const noexcept {
         return tls_stream != nullptr ? *tls_stream : main_stream;
     }
+
+    /// Pass pool: ends the main stream's segment and reserves the next one for `stream`; the main
+    /// stream goes on in the segment after it. False (nothing changes) without threaded
+    /// recording, asynchronous submission or a free segment. Producer thread.
+    bool ReservePassSegment(RecordStream& stream);
+    /// The calling thread records into `stream` (its reserved segment) until SealStream.
+    void EnterStream(RecordStream& stream);
+    /// Ends the stream's render pass and command buffer and hands its chunks over; the segment
+    /// may then be recorded and submitted. On the thread that entered it.
+    void SealStream();
+    [[nodiscard]] bool InStream() const noexcept {
+        return tls_stream != nullptr;
+    }
+
+private:
+    [[nodiscard]] u32 HandSegment() const noexcept {
+        return tls_stream != nullptr ? tls_stream->segment : current_segment;
+    }
+    [[nodiscard]] SubmissionBatch* HandBatch() const noexcept {
+        return tls_stream != nullptr ? tls_stream->batch : batch;
+    }
+    std::atomic<u32> open_streams{0}; ///< reserved segments not sealed yet
 };
 
 } // namespace Vulkan

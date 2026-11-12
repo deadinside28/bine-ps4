@@ -57,12 +57,36 @@ void Report() {
 
 } // namespace
 
+bool StreamEnabled() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_PASS_POOL");
+        return value != nullptr && std::strcmp(value, "stream") == 0;
+    }();
+    return on;
+}
+
 bool CensusEnabled() {
     static const bool on = [] {
         const char* value = bb_env("BB_PASS_POOL");
         return value != nullptr && std::strcmp(value, "census") == 0;
-    }();
+    }() || StreamEnabled();
     return on;
+}
+
+namespace {
+u64 stream_signature = 0;
+bool stream_open = false;
+} // namespace
+
+bool StartsPass(u64 signature) {
+    const bool starts = !stream_open || signature != stream_signature;
+    stream_signature = signature;
+    stream_open = true;
+    return starts;
+}
+
+void EndPass() {
+    stream_open = false;
 }
 
 u64 TargetSignature(const Gcn::Regs& regs) {

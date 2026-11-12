@@ -1586,6 +1586,8 @@ private:
         u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     };
     DrawWorker main_worker;
+    /// BB_PASS_POOL=stream: the segment stage B records the current pass into.
+    std::unique_ptr<Scheduler::RecordStream> pool_stream;
     static inline thread_local DrawWorker* tls_worker = nullptr;
     [[nodiscard]] DrawWorker& W() noexcept {
         return tls_worker != nullptr ? *tls_worker : main_worker;

@@ -4,6 +4,7 @@
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
 #include "cp/cp_tasks.h"
+#include "render/multi_draw.h"
 #include "render/pass_pool.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/raster_internal.h"
@@ -2127,6 +2128,13 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         BB_SECTION(Task);
         self.buffer_cache.NewPacket();
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
+        if (PassPool::StreamEnabled()) {
+            // Stream mode: every task ends the pass segment (its ordered copies stay in order).
+            PassPool::EndPass();
+            if (self.scheduler.InStream()) {
+                self.scheduler.SealStream();
+            }
+        }
         if (PassPool::CensusEnabled()) {
             // GPU-ordered commands stay inside a pass; submissions, fences and new guest work end it.
             PassPool::NoteTask(task.task != &BbCp::Tasks::DmaDataTask &&
@@ -2190,7 +2198,19 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {
             PassPool::NoteDispatch();
         } else {
-            PassPool::NoteDraw(PassPool::TargetSignature(regs));
+            const u64 signature = PassPool::TargetSignature(regs);
+            PassPool::NoteDraw(signature);
+            if (PassPool::StreamEnabled() && PassPool::StartsPass(signature)) {
+                if (self.scheduler.InStream()) {
+                    self.scheduler.SealStream();
+                }
+                if (!self.pool_stream) {
+                    self.pool_stream = std::make_unique<Scheduler::RecordStream>();
+                }
+                if (self.scheduler.ReservePassSegment(*self.pool_stream)) {
+                    self.scheduler.EnterStream(*self.pool_stream);
+                }
+            }
         }
     }
     self.W().num_ring_stages = packet.num_stages;
