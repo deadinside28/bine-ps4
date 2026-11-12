@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (294)
+## Tuning (295)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -313,6 +313,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
 | `BB_PASS_MT` | =0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
 | `BB_PASS_POOL_LOCK` | =0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet) |
+| `BB_PASS_POOL_TASKS` | =signals (default off, BB_PASS_POOL=worker): the end-of-command-buffer submission and the EOP/EOS label tasks run on the sequencer without waiting for the pass workers |
 | `BB_PASS_POOL_WORKERS` | =N (1-4, default 1): BB_PASS_POOL=worker threads, each running whole passes |
 | `BB_PASS_WORKERS` | =N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md) |
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |

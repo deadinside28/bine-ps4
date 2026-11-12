@@ -1004,6 +1004,15 @@ void Rasterizer::NewGuestWorkInOrder() {
     if (!may_copy) {
         return;
     }
+    // No copy exists before either kind was first switched on (a toggle file alone made this a
+    // task per guest submission, ~85 a frame in inFAMOUS, each one waited for by the pass pool).
+    // Once on, always: copies made before a switch-off are cleared too.
+    static bool ever_on = false;
+    ever_on = ever_on || VideoCore::BufferCache::HotVertexCopyOn() ||
+              VideoCore::BufferCache::VertexReadCopyOn();
+    if (!ever_on) {
+        return;
+    }
     RunInOrder(&ClearHotCopiesTask, nullptr, 0, BbToggle::PipelinedTasks, false);
 }
 
