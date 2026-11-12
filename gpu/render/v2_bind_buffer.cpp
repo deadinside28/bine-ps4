@@ -6,6 +6,7 @@
 // made one (buffer renaming) and the BufferCache range otherwise. This binder reproduces that
 // choice and reports the sub-alignment bytes through PushData::buf_offsets where the old stage
 // cannot collide with them.
+#include "gnm_lib/bbport_gnm_consts.h"
 #include "render/raster_internal.h"
 
 #include <algorithm>
@@ -204,6 +205,14 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // (renaming: the guest bytes may be the next draw's already). Fall back to the guest range
     // the way BindGuestBuffer does, with its cache flags.
     const u32 buffer_index = ring != nullptr ? ring->index : ~0u;
+    // BB_GNM_DIRECT_CONSTS=shadow: check the dry-run classification with the copy, as the old
+    // binder does (raster_bind_stage.cpp); without it the v2 path checked nothing.
+    if (ring != nullptr && (ring->shadow & BbGnmConsts::ShadowIdBit) != 0) {
+        BbGnmConsts::OnShadowBind(*memory, ring->shadow, scheduler.CurrentTick(),
+                                  [this](std::function<void()> check) {
+                                      SignalAfterGpu(std::move(check));
+                                  });
+    }
     // BB_SHADER_V2_BUFFER_LOG=<pgm hash|all>: which V# the module sees and whether the bind
     // comes from the ring.
     if (log_stage) {

@@ -24,6 +24,7 @@ std::atomic<std::uint64_t> g_inline_arena_direct{0};
 std::atomic<std::uint64_t> g_trapped_direct{0};
 std::atomic<std::uint64_t> g_warmup_copy{0};
 std::atomic<std::uint64_t> g_wrap_hazard_copy{0};
+std::atomic<std::uint64_t> g_subeop_recovered{0};
 std::atomic<std::uint64_t> g_sub_eop_copy{0};
 std::atomic<std::uint64_t> g_unaligned_copy{0};
 std::atomic<std::uint64_t> g_no_source_copy{0};
@@ -249,7 +250,22 @@ RejectReason EvaluateStageSlab(u64 slab_idx, u16 slice_lo, u16 slice_hi, u32 sub
     u8 flags = u8((st >> 56) & 0xFFu);
 
     if ((flags & kStageSubEop) != 0) {
-        return RejectReason::SubEopArena;
+        // BB_GNM_SUBEOP_RECOVER=1 (default off): a slab once seen wrapping faster than the GPU
+        // (often while a level loads) was copied for the rest of the session (inFAMOUS: about
+        // half of all constants). Long after the tick it was flagged at is done, it learns again
+        // from the start, under the same rules: a hot wrap copies and flags it again.
+        static const bool recover = bb_env_on("BB_GNM_SUBEOP_RECOVER") != 0;
+        static constexpr u32 RecoverTicks = 600; // submissions (~8 frames in inFAMOUS)
+        const u32 flagged_tick = u32(slab.wrap_gpu_tick.load(std::memory_order_acquire));
+        if (!recover || flagged_tick == 0 || submit_tick - flagged_tick < RecoverTicks ||
+            !is_tick_free(flagged_tick)) {
+            return RejectReason::SubEopArena;
+        }
+        slab.wrap_gpu_tick.store(0, std::memory_order_release);
+        slab.last_read_tick.store(0, std::memory_order_release);
+        slab.stage.store(0, std::memory_order_release);
+        Detail::g_subeop_recovered.fetch_add(1, std::memory_order_relaxed);
+        return RejectReason::Warmup;
     }
 
     if ((flags & kStageVisited) == 0) {

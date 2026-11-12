@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (295)
+## Tuning (296)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -203,6 +203,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_PRESSURE_IDLE_SECONDS` | =N (default 5): the same under memory pressure |
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
 | `BB_GNM_DIRECT_CONSTS` | =0: off; =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B), forced on discrete GPUs too; =uma (default): the same only where small reads are in place (integrated/UMA); =shadow keeps the ring copy and samples the decision |
+| `BB_GNM_SUBEOP_RECOVER` | =1 (default off): a constant slab flagged as wrapping faster than the GPU (copied for the rest of the session) learns again from the start ~600 submissions after the tick it was flagged at is done |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
 | `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |

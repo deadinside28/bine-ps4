@@ -236,6 +236,10 @@ void Report() {
         static_cast<unsigned long long>(s.hot_wraps_detected),
         static_cast<unsigned long long>(s.chunk_cache_hits),
         static_cast<unsigned long long>(s.chunk_cache_hits + s.chunk_cache_misses));
+    if (const u64 recovered = Detail::g_subeop_recovered.load(std::memory_order_relaxed)) {
+        std::printf("gnm consts: %llu sub-EOP slabs learned again (BB_GNM_SUBEOP_RECOVER)\n",
+                    (unsigned long long)recovered);
+    }
     if (GetMode() == Mode::Shadow) {
         std::printf(
             "gnm consts shadow: approved checked %llu, changed_before_bind %llu, "
