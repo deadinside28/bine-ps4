@@ -177,22 +177,22 @@ Scheduler::~Scheduler() {
 }
 
 MultiDrawState& Scheduler::GetMultiDrawState() {
-    if (!multi_draw_state) [[unlikely]] {
-        multi_draw_state = std::make_unique<MultiDrawState>();
+    if (!S().multi_draw_state) [[unlikely]] {
+        S().multi_draw_state = std::make_unique<MultiDrawState>();
     }
-    return *multi_draw_state;
+    return *S().multi_draw_state;
 }
 
 void Scheduler::BeginRendering(const RenderState& state) {
-    if (is_rendering && render_state == state) {
+    if (S().is_rendering && S().render_state == state) {
         return;
     }
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     // A cut of the command stream (MaybeSplit) closed this render pass: it goes on in the next
     // command buffer, its attachments not cleared again.
-    const bool resume = resume_rendering && !is_rendering && render_state == state;
-    if (!is_rendering && render_state == state && pass_end_caller) {
-        TracePassBreak(pass_end_caller);
+    const bool resume = S().resume_rendering && !S().is_rendering && S().render_state == state;
+    if (!S().is_rendering && S().render_state == state && S().pass_end_caller) {
+        TracePassBreak(S().pass_end_caller);
     }
     if (PassMt::Enabled()) {
         PassMt::NotePass();
@@ -200,7 +200,7 @@ void Scheduler::BeginRendering(const RenderState& state) {
     if (PassPool::CensusEnabled()) {
         PassPool::NoteVulkanPass();
     }
-    resume_rendering = false;
+    S().resume_rendering = false;
     EndRendering();
     // BB_PASS_MT: the previous pass closed; it is handed over whole and the new one starts in a
     // fresh segment (MaybeSplit deferred its cut here). Draws cut earlier, before their dynamic
@@ -209,8 +209,8 @@ void Scheduler::BeginRendering(const RenderState& state) {
     // that occlusion segment from spanning the new pass's vkCmdBeginRendering.
     CutPendingSegmentBeforePass();
     CarrySuspend(false);
-    is_rendering = true;
-    render_state = state;
+    S().is_rendering = true;
+    S().render_state = state;
 
     // Owned by the recorded closure (it may run later, on a recording thread).
     struct Pass {
@@ -259,7 +259,7 @@ void Scheduler::BeginRendering(const RenderState& state) {
     const bool pass_crumb = Breadcrumbs::Enabled() && !Breadcrumbs::DrawCrumbsEnabled();
     const u32 crumb_id =
         pass_crumb ? Breadcrumbs::Note(crumb_stream, {.name = "render pass"}) : 0u;
-    pass_crumb_id = crumb_id;
+    S().pass_crumb_id = crumb_id;
     const u32 stream = crumb_stream;
     if (workers.empty()) {
         if (crumb_id) {
@@ -279,18 +279,18 @@ void Scheduler::BeginRendering(const RenderState& state) {
 }
 
 void Scheduler::EndRendering() {
-    if (!is_rendering) {
+    if (!S().is_rendering) {
         return;
     }
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
     if (trace) {
-        pass_end_caller = __builtin_return_address(0);
+        S().pass_end_caller = __builtin_return_address(0);
     }
     CarrySuspend(true);
-    is_rendering = false;
-    const u32 crumb_id = pass_crumb_id;
-    pass_crumb_id = 0;
+    S().is_rendering = false;
+    const u32 crumb_id = S().pass_crumb_id;
+    S().pass_crumb_id = 0;
     const u32 stream = crumb_stream;
     Record([stream, crumb_id](vk::CommandBuffer cmdbuf) {
         cmdbuf.endRendering();
@@ -483,20 +483,20 @@ void Scheduler::MaybeSplit() {
     }
     // Cutting inside a render pass closes and reopens it: only after a longer stretch.
     const size_t bytes = segment_bytes + CurrentChunk().Size();
-    if (bytes < (is_rendering ? 2 * split_bytes : split_bytes)) {
+    if (bytes < (S().is_rendering ? 2 * split_bytes : split_bytes)) {
         return;
     }
     // BB_PASS_MT: never inside a pass; CutSegment() cuts at the next pass boundary instead.
-    if (is_rendering && PassMt::Enabled()) {
-        pass_split_pending = true;
+    if (S().is_rendering && PassMt::Enabled()) {
+        S().pass_split_pending = true;
         return;
     }
-    pass_split_pending = false; // this cut happens here instead
-    if (is_rendering) {
+    S().pass_split_pending = false; // this cut happens here instead
+    if (S().is_rendering) {
         CarrySuspend(true);
         Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
-        is_rendering = false;
-        resume_rendering = true;
+        S().is_rendering = false;
+        S().resume_rendering = true;
     } else {
         CarrySuspend(false);
     }
@@ -512,7 +512,7 @@ void Scheduler::MaybeSplit() {
     // The next command buffer starts without dynamic state: the next draw sets all of it.
     // Everything else (pipeline, vertex and index buffers, descriptors, push constants) every
     // draw and dispatch records itself.
-    dynamic_state.Invalidate();
+    S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
     CarryResume(false);
 }
@@ -535,17 +535,17 @@ void Scheduler::CutSegment() {
     batch->segments[current_segment] = vk::CommandBuffer{};
     segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
-    dynamic_state.Invalidate();
+    S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
     CarryResume(false);
     PassMt::NoteCut(bytes);
 }
 
 void Scheduler::CutPendingSegmentBeforePass() {
-    if (!pass_split_pending) {
+    if (!S().pass_split_pending) {
         return;
     }
-    pass_split_pending = false;
+    S().pass_split_pending = false;
     CutSegment();
 }
 
@@ -681,11 +681,11 @@ void Scheduler::EnterDirectMode() {
     static const bool own_segment = !bb_env_off("BB_DIRECT_SEGMENT");
     if (own_segment && async_submit && current_segment + 2 < MaxSegments &&
         !BbToggle::Disabled(BbToggle::ThreadedRecording)) {
-        if (is_rendering) {
+        if (S().is_rendering) {
             CarrySuspend(true);
             Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
-            is_rendering = false;
-            resume_rendering = true;
+            S().is_rendering = false;
+            S().resume_rendering = true;
         } else {
             CarrySuspend(false);
         }
@@ -697,7 +697,7 @@ void Scheduler::EnterDirectMode() {
             Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
             HandOver();
             ++current_segment;
-            pass_split_pending = false; // the segment ended here (BB_PASS_MT)
+            S().pass_split_pending = false; // the segment ended here (BB_PASS_MT)
         }
         if (!direct_pool) {
             direct_pool = std::make_unique<CommandPool>(instance, &work_semaphore);
@@ -707,7 +707,7 @@ void Scheduler::EnterDirectMode() {
         segment_bytes = 0;
         direct_mode = true;
         direct_segment = true;
-        dynamic_state.Invalidate();
+        S().dynamic_state.Invalidate();
         CarryResume(false);
         return;
     }
@@ -722,11 +722,11 @@ void Scheduler::EnterDirectMode() {
 }
 
 void Scheduler::LeaveDirectSegment() {
-    if (is_rendering) {
+    if (S().is_rendering) {
         CarrySuspend(true);
         current_cmdbuf.endRendering();
-        is_rendering = false;
-        resume_rendering = true;
+        S().is_rendering = false;
+        S().resume_rendering = true;
     } else {
         CarrySuspend(false);
     }
@@ -735,11 +735,11 @@ void Scheduler::LeaveDirectSegment() {
     direct_mode = false;
     direct_segment = false;
     ++current_segment;
-    pass_split_pending = false; // the direct segment ended the stream (BB_PASS_MT)
+    S().pass_split_pending = false; // the direct segment ended the stream (BB_PASS_MT)
     batch->segments[current_segment] = vk::CommandBuffer{};
     segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
-    dynamic_state.Invalidate();
+    S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
     CarryResume(false);
 }
@@ -924,11 +924,11 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     }
     current_segment = 0;
     segment_bytes = 0;
-    pass_split_pending = false; // a new submission: the old segment ended with the previous one
+    S().pass_split_pending = false; // a new submission: the old segment ended with the previous one
     active_worker.store(0, std::memory_order_relaxed);
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
-    dynamic_state.Invalidate();
+    S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
 
 }
@@ -1008,7 +1008,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (on_submit) {
         on_submit(info);
     }
-    pass_split_pending = false; // the submission ends this segment anyway (BB_PASS_MT)
+    S().pass_split_pending = false; // the submission ends this segment anyway (BB_PASS_MT)
     EndRendering();
     CarrySuspend(false);
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
@@ -1029,7 +1029,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     SyncRecording();
     // Guest memory copies into staging this submission reads (copy threads).
     WaitHostCopies();
-    resume_rendering = false;
+    S().resume_rendering = false;
     // The segments' command buffers in stream order (the recording threads are idle).
     std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
     u32 count = 0;
@@ -1067,7 +1067,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         BB_SECTION(SubmitCallback);
         on_submit(info);
     }
-    pass_split_pending = false; // the submission ends this segment anyway (BB_PASS_MT)
+    S().pass_split_pending = false; // the submission ends this segment anyway (BB_PASS_MT)
     EndRendering();
     CarrySuspend(false);
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
@@ -1084,7 +1084,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
             });
         }
     }
-    resume_rendering = false;
+    S().resume_rendering = false;
     // Every segment's command buffer is ended by its recording thread (the pool is its own);
     // MaybeSplit ended the earlier ones. A direct segment is this thread's.
     {
