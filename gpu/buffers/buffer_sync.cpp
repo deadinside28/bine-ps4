@@ -292,19 +292,58 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* bine_arena, u64 bine_
     // bbport: most texel buffers alias no image; remember misses until images change.
     const u64 bine_generation = texture_cache.RegistryGeneration();
     auto& bine_miss = image_miss_cache[((bine_deviceAddr >> 6) ^ bine_size * 0x9E3779B1u) % image_miss_cache.size()];
+    // BB_EXP_TEXEL_STATS=1 (diagnostics): why the miss memo does not answer, every 5 s.
+    static const bool texel_stats = bb_env_on("BB_EXP_TEXEL_STATS") != 0;
+    if (texel_stats) {
+        static std::atomic<u64> calls, other_key, other_generation, pending_hit, plain_hit;
+        static std::atomic<u64> last_print{0};
+        ++calls;
+        if (bine_miss.address != bine_deviceAddr || bine_miss.size != bine_size) {
+            ++other_key;
+        } else if (bine_miss.generation != bine_generation) {
+            ++other_generation;
+        } else if (bine_miss.pending) {
+            ++pending_hit;
+        } else {
+            ++plain_hit;
+        }
+        const u64 now = u64(std::chrono::steady_clock::now().time_since_epoch().count() / 1000000000);
+        if (now - last_print.load() >= 5) {
+            last_print = now;
+            std::printf("Texel buffer image checks (5 s): %llu, slot of another range %llu, images "
+                        "changed %llu, memo hits %llu (unwritten image %llu)\n",
+                        (unsigned long long)calls.exchange(0), (unsigned long long)other_key.exchange(0),
+                        (unsigned long long)other_generation.exchange(0),
+                        (unsigned long long)(plain_hit.exchange(0) + pending_hit.load()),
+                        (unsigned long long)pending_hit.exchange(0));
+        }
+    }
     if (bine_miss.address == bine_deviceAddr && bine_miss.size == bine_size && bine_miss.generation == bine_generation &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
-        return false;
+        if (!bine_miss.pending) {
+            return false;
+        }
+        // The image found last time, until the GPU writes it (then the walk below finds it).
+        const Image* bine_pending = texture_cache.TryGetImage(bine_miss.pending, bine_miss.pending_uid);
+        if (bine_pending && !bine_pending->SafeToDownload()) {
+            return false;
+        }
     }
     const ImageId bine_imageId = texture_cache.FindImageFromRange(bine_deviceAddr, bine_size);
     if (!bine_imageId) {
-        // Only where no image is there at all: an image not yet rendered to (or written over by
-        // the CPU) is found once the GPU draws into it, which changes no generation. Memoized,
-        // the buffer read stale memory until the next image came or went (#308: frozen motion
-        // blur after a lamp or a warp, gone on respawn).
-        if (!texture_cache.FindImageFromRange(bine_deviceAddr, bine_size, false)) {
+        // An image not yet rendered to (or written over by the CPU) is found once the GPU draws
+        // into it, which changes no generation: such an image is remembered by its id and asked
+        // whether it is written yet. Memoized as a plain miss, the buffer read stale memory until
+        // the next image came or went (#308: frozen motion blur after a lamp or a warp, gone on
+        // respawn).
+        const ImageId bine_unwritten = texture_cache.FindImageFromRange(bine_deviceAddr, bine_size, false);
+        if (!bine_unwritten) {
             bine_miss = {bine_deviceAddr, bine_size, bine_generation};
-        } else if (bb_env("BB_TILE_BACK_LOG")) {
+        } else {
+            bine_miss = {bine_deviceAddr, bine_size, bine_generation, bine_unwritten,
+                         texture_cache.TryGetImage(bine_unwritten, 0)->image_uid};
+        }
+        if (bine_unwritten && bb_env("BB_TILE_BACK_LOG")) {
             static std::atomic<u32> bine_printed{0};
             if (bine_printed.fetch_add(1) < 100) {
                 std::printf("Tile back: image at %#llx+%u not written by the GPU yet\n",

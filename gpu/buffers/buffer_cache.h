@@ -36,6 +36,7 @@ class DirtyTracker;
 #include "buffers/buffer.h"
 #include "buffers/fault_buffer.h"
 #include "buffers/range_set.h"
+#include "textures/types.h"
 #include "vulkan/timeline.h"
 
 
@@ -655,8 +656,14 @@ private:
         VAddr address = 0;
         u32 size = 0;
         u64 generation = ~0ULL;
+        /// An image is there but the GPU has not written it yet (#308): asked again in O(1)
+        /// until it has, instead of two region walks per binding (~6 % of stage B, inFAMOUS).
+        ImageId pending{};
+        u64 pending_uid = 0;
     };
-    std::array<ImageMiss, 256> image_miss_cache{};
+    /// 4096: inFAMOUS binds more texel buffers than 256 slots hold (~11 % of the checks fell on a
+    /// slot of another range and walked its pages again).
+    std::array<ImageMiss, 4096> image_miss_cache{};
     Vulkan::Runtime& runtime;
     Vulkan::StagingBufferPool& staging_pool;
     BbCp::CommandProcessor* liverpool;
