@@ -117,11 +117,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
         W().packet_vsharps.size() <= MaxVertexBufferCount && !FrameCapture::Active();
     const VertexLayoutMemo::Entry* bine_layout = nullptr;
     if (bine_layoutEligible) {
-        if (!vertex_layout_memo) {
-            vertex_layout_memo = std::make_unique<VertexLayoutMemo::Table>();
+        if (!W().vertex_layout_memo) {
+            W().vertex_layout_memo = std::make_unique<VertexLayoutMemo::Table>();
         }
         bine_layout =
-            vertex_layout_memo->Find(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+            W().vertex_layout_memo->Find(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
                                      bine_regs.vgt_instance_step_rate_1, W().packet_vsharps);
     }
     if (bine_ready) {
@@ -179,7 +179,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
             for (u32 bine_i = 0; bine_same && bine_i < bine_cached.num_range_indices; ++bine_i) {
                 bine_same = bine_cached.range_index[bine_i] == bine_full.range_index[bine_i];
             }
-            vertex_layout_memo->NoteVerify(bine_same, bine_cached, bine_full);
+            W().vertex_layout_memo->NoteVerify(bine_same, bine_cached, bine_full);
             if (!bine_same) {
                 bine_attributes = bine_fullAttributes;
                 bine_bindings = bine_fullBindings;
@@ -192,7 +192,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                                   bine_regs.vgt_instance_step_rate_0, bine_regs.vgt_instance_step_rate_1,
                                   W().packet_vsharps);
         if (bine_layoutEligible) {
-            vertex_layout_memo->Insert(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+            W().vertex_layout_memo->Insert(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
                                        bine_regs.vgt_instance_step_rate_1, W().packet_vsharps,
                                        bine_attributes, bine_bindings);
         }

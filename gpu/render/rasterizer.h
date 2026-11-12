@@ -379,13 +379,6 @@ private:
     bool FastPassBeginUsable(const GraphicsPipeline* bine_pipeline);
     void StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
     void RestoreTargetSnapshotDescs(DrawBindingContext& bine_ctx) const;
-    /// BB_FAST_PASS_TARGETS: the targets of the last draw and what identified them.
-    std::unique_ptr<PassTargetFastPath::Snap> pass_target_snap;
-    bool fast_pass_hit = false;
-    /// Bumped whenever the render-state memo below is replaced or invalidated.
-    u64 begin_memo_epoch = 0;
-    /// What BeginRendering resolved on the full path (referenced until the next call).
-    RenderState current_state;
     /// BB_DRAW_CENSUS=1: the bound draw's parts for render/draw_census.
     void NoteDrawCensus(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state,
                         bool bine_passBegins, bool bine_isIndexed, u32 bine_firstVertex, u32 bine_firstInstance,
@@ -464,10 +457,8 @@ private:
         u32 scene_size = 0;
         std::array<float, 2> target_scale{};
         UiPlacement ui_placement;
-    } begin_memo;
-    u64 begin_memo_hits = 0, begin_memo_misses = 0;
+    };
     /// BB_VERTEX_LAYOUT_MEMO: the cached dynamic vertex input layouts, allocated on first use.
-    std::unique_ptr<VertexLayoutMemo::Table> vertex_layout_memo;
     void Resolve();
     void DepthStencilCopy(bool bine_isDepth, bool bine_isStencil);
     void EliminateFastClear();
@@ -756,13 +747,6 @@ private:
     static constexpr u32 TextureSetSlots = 32768;
     static constexpr u32 TextureSetBuckets = TextureSetSlots / TextureSetWays;
     static_assert(TextureSetBuckets * TextureSetWays == TextureSetSlots);
-    std::array<TextureSet, TextureSetSlots> texture_sets{};
-    std::array<u8, TextureSetBuckets> texture_set_clock{};
-    u64 texture_set_hits = 0, texture_set_misses = 0;
-    std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
-    /// Sets resolved but not remembered: storage, bound twice and written (general layout),
-    /// a render target of the pass, bindings missing.
-    std::array<u64, 4> texture_set_unstored{};
     /// The images over the set's T#s changed when this does (RangeGeneration of each).
     u64 TextureSetGeneration(const TextureSet& bine_set) const;
     /// BB_FAST_TEXTURE_SET (default on): the set key is one hash over the raw T#s instead of a
@@ -893,7 +877,7 @@ private:
                       const ShaderV2::DescriptorBinding& bine_resource, VAddr bine_address, u64 bine_size,
                       u32 bine_stride, bool bine_table, const u8* bine_tableBytes = nullptr,
                       u32 bine_tableBytesSize = 0);
-    /// The hashes of the draw's instance world matrices into W().v2_instance_hashes; false when the
+    /// The hashes of the draw's instance world matrices into v2_instance_hashes; false when the
     /// instance buffer is not readable there.
     bool HashV2Instances(const GcnV2::Plan::MotionPlan& bine_plan, u32 bine_instances, u32 bine_firstInstance);
     /// Whether any reader of the plan's camera/instance matrices is on this run (temporal
@@ -1165,16 +1149,10 @@ private:
         VideoCore::TextureCache::ImageDesc found_desc;
         VideoCore::TextureCache::ImageDesc desc;
     };
-    std::array<ImageDescCacheEntry, 4096> image_desc_cache{};
-    u64 desc_use_counter = 0;
     /// Entries replacing pinned cache slots during one BindTextures call. A deque keeps the
     /// entries' addresses stable while it grows: image_binding_entries holds their pointers and
     /// a draw may pin more distinct T#s than the cache's two ways hold (a v2 module with many
     /// images used to fill the fixed vector and throw).
-    std::deque<ImageDescCacheEntry> image_desc_overflow;
-    boost::container::static_vector<VideoCore::TextureCache::ImageDesc, Shader::NUM_IMAGES * 2>
-        image_desc_storage;
-    u64 bind_epoch = 0;
     // bbport: render/depth target lookups memoized by their raw register bytes while image
     // registrations are unchanged (the descriptions depend only on those registers).
     struct TargetMemo {
@@ -1193,7 +1171,6 @@ private:
         u64 generation = ~0ULL;
         VideoCore::ImageId image_id{};
     };
-    std::array<LastTarget, Gcn::NUM_COLOR_BUFFERS + 1> last_targets{}; ///< CBs, then DB
     template <typename... Parts>
     VideoCore::ImageId FindTargetMemoized(VideoCore::TextureCache::ImageDesc& bine_desc,
                                           LastTarget& bine_last, auto&& bine_makeDesc,
@@ -1235,9 +1212,6 @@ private:
     static inline thread_local const Gcn::Regs* stage_regs = nullptr;
     static inline thread_local const Gcn::ComputeProgram* stage_cs = nullptr;
     bool pipe_synced = false;
-    /// BB_FAST_DRAW_STATE: the inputs UpdateDynamicState last built the command buffer state
-    /// from (stage B only; invalid while another path set the state).
-    DynamicStateCache dyn_state_cache;
     /// Stage A: small read-only guest buffers copied into the constant ring for a packet.
     struct RingBinding {
         u32 index;  ///< buffer resource of the stage
@@ -1539,7 +1513,6 @@ private:
     /// WRITE_DATA on stage B). Atomic: the two count from different threads; the report resets them.
     std::atomic<u64> constram_gpu_waits{0};
     std::atomic<u64> constram_gpu_wait_cycles{0};
-    u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
     bool PendingWriteOverlaps(VAddr bine_address, u64 bine_size);
     /// Stage B: the ring bindings of the stages of the packet being recorded, and the packet's
@@ -1582,6 +1555,35 @@ private:
         bool motion_draw = false;
         u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
         std::vector<u64> v2_instance_hashes;
+        // Memos of the binder and the render state (a cache each: a miss is always safe).
+        /// BB_FAST_PASS_TARGETS: the targets of the last draw and what identified them.
+        std::unique_ptr<PassTargetFastPath::Snap> pass_target_snap;
+        bool fast_pass_hit = false;
+        /// Bumped whenever the render-state memo is replaced or invalidated.
+        u64 begin_memo_epoch = 0;
+        /// What BeginRendering resolved on the full path (referenced until the next call).
+        RenderState current_state;
+        BeginMemo begin_memo;
+        u64 begin_memo_hits = 0, begin_memo_misses = 0;
+        std::unique_ptr<VertexLayoutMemo::Table> vertex_layout_memo;
+        std::array<TextureSet, TextureSetSlots> texture_sets{};
+        std::array<u8, TextureSetBuckets> texture_set_clock{};
+        u64 texture_set_hits = 0, texture_set_misses = 0;
+        std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
+        /// Sets resolved but not remembered: storage, bound twice and written (general layout),
+        /// a render target of the pass, bindings missing.
+        std::array<u64, 4> texture_set_unstored{};
+        std::array<ImageDescCacheEntry, 4096> image_desc_cache{};
+        u64 desc_use_counter = 0;
+        std::deque<ImageDescCacheEntry> image_desc_overflow;
+        boost::container::static_vector<VideoCore::TextureCache::ImageDesc, Shader::NUM_IMAGES * 2>
+            image_desc_storage;
+        u64 bind_epoch = 0;
+        std::array<LastTarget, Gcn::NUM_COLOR_BUFFERS + 1> last_targets{}; ///< CBs, then DB
+        /// BB_FAST_DRAW_STATE: the inputs UpdateDynamicState last built the command buffer state
+        /// from (invalid while another path set the state).
+        DynamicStateCache dyn_state_cache;
+        u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     };
     DrawWorker main_worker;
     static inline thread_local DrawWorker* tls_worker = nullptr;
