@@ -262,20 +262,16 @@ bool BufferCache::IsReadBindingReusable(const Buffer* buffer, VAddr address, u64
     if (!LayerMode() || buffer == shadow_buffer.get()) {
         return false;
     }
-    for (const auto& arena : arenas) {
-        if (&arena == buffer) {
-            return false;
-        }
+    if (buffer->is_arena) {
+        return false;
     }
     const u64 first = address >> block_shift;
     const u64 end = ((address + size - 1) >> block_shift) + 1;
     if (layer_volatile.Overlaps(first, end)) {
         return false;
     }
-    for (const auto& chunk : chunk_buffers) {
-        if (chunk.get() == buffer) {
-            return !LayerMirrored(address, size);
-        }
+    if (buffer->is_chunk_buffer) {
+        return !LayerMirrored(address, size);
     }
     return true;
 }
