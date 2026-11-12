@@ -48,7 +48,6 @@ class CommandProcessor;
 #include "render/dynamic_state_epoch.h"
 #include "render/pipeline_cache.h"
 #include "render/scheduler.h"
-#include "render/pass_runner.h"
 #include "render/v2_bind_tables.h"
 #include "render/shader_v2_real_verify.h"
 #include "textures/texture_cache.h"
@@ -75,6 +74,9 @@ struct RealBufferRange;
 /// BB_V2_INSTANCE_MOTION (default on): instanced draws find their object motion history by the
 /// hash of their world matrices (render/v2_motion_bind.cpp).
 bool V2InstanceMotionEnabled();
+
+class PassRunner;
+struct PassJob;
 
 class Rasterizer {
 public:
@@ -1595,12 +1597,10 @@ private:
     DrawWorker main_worker;
     /// BB_PASS_POOL=stream: the segment stage B records the current pass into.
     std::unique_ptr<Scheduler::RecordStream> pool_stream;
-    /// BB_PASS_POOL=worker: the pass worker, the pass it is handed packets of, and stage B's own
-    /// copy of the registers (only to cut the passes).
+    /// BB_PASS_POOL=worker: the pass worker and the pass it is handed packets of. Stage B keeps
+    /// main_worker's registers current with every packet (it cuts the passes by them).
     std::unique_ptr<PassRunner> pass_runner;
-    PassRunner::Pass* open_pass = nullptr;
-    Gcn::Regs seq_regs{};
-    Gcn::RegTouched seq_touched;
+    PassJob* open_pass = nullptr;
     static inline thread_local DrawWorker* tls_worker = nullptr;
     [[nodiscard]] DrawWorker& W() noexcept {
         return tls_worker != nullptr ? *tls_worker : main_worker;
