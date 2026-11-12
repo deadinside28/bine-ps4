@@ -40,6 +40,7 @@ class CommandProcessor;
 #include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
 #include "render/post_draw_thread.h"
+#include "render/scene_jitter_state.h"
 #include "render/vk_draw_prep.h"
 #include "render/v2_root_cache.h"
 #include "upscale/vk_temporal_upscaler.h"
@@ -933,43 +934,11 @@ private:
     std::unique_ptr<InfTaaFsr> inf_taa_fsr;
     /// bbport: FSR 1 over inFAMOUS's finished frame in the display pass (BB_INF_FSR1).
     std::unique_ptr<InfDisplayFsr1> inf_display_fsr1;
-    /// BB_INF_TAA_JITTER: the frame's camera-jitter phase. Stage A advances it after the display
-    /// pass's packet (one phase per presented frame); every draw packet carries the phase it was
-    /// packed with, so FSR and the scene's constant copies agree even when stage B runs later.
-    u32 inf_jitter_phase = 0;
     /// Stage A: advances only when a packet carries a dynamic-state register word. Stage B skips
     /// the rebuild while the packet's epoch and the draw's other inputs are unchanged.
     DynamicStateEpoch dyn_state_epoch_tracker;
-    /// Scene draws stage A viewport-shifted since the last display pass (this frame). FSR gets the
-    /// offset only when this is nonzero in mode 1: without the shift the scene is not jittered.
-    u32 inf_jitter_copies = 0;
-    bool jitter_scene_draw = false; ///< stage A: this draw is the scene, its viewport is shifted
-    /// BB_INF_TAA_JITTER=game: this scene draw's constants include the camera (read for its own
-    /// projection jitter, not shifted).
-    bool jitter_camera_draw = false;
-    /// BB_INF_TAA_JITTER=game: the current frame's game offset (render pixels), and stage B's
-    /// copy from the packet.
-    std::array<float, 2> inf_game_jitter{};
-    u32 inf_game_jitter_frame = ~0u; ///< stage A: the frame inf_game_jitter was read for
-    /// BB_INF_TAA_JITTER=game: the vertex stage and binding slot the camera constants were found
-    /// at (`inf_camera_index == ~0u`: scan the scene draws again). Once learned, a frame reads
-    /// exactly that binding, not every 240-byte vertex constant.
-    u64 inf_camera_stage = 0;
-    u32 inf_camera_index = ~0u;
-    u32 inf_scene_width = 0, inf_scene_height = 0; ///< the main G-buffer's extent
-    /// BB_PASS_DUMP=scene-color0,scene-depth: the last scene pass's targets, recorded on stage A.
-    /// The guest allocator gives different addresses from run to run, so a fixed dump address is
-    /// not the pass's image (the same address can name another view or allocation).
-    std::atomic<u64> inf_scene_color0{0};
-    std::atomic<u64> inf_scene_depth{0};
-    std::atomic<u32> inf_scene_record_width{0};
-    std::atomic<u32> inf_scene_record_height{0};
-    /// The same targets as image ids: one guest address can name several views (a cleared copy
-    /// and the pass's depth); the id is the image the draw bound.
-    std::atomic<u32> inf_scene_color0_id{0xFFFFFFFFu};
-    std::atomic<u32> inf_scene_depth_id{0xFFFFFFFFu};
-    std::atomic<u64> inf_scene_color0_uid{0};
-    std::atomic<u64> inf_scene_depth_uid{0};
+    /// The scene and camera state of the game's own TAA (render/scene_jitter_state.h).
+    SceneJitterState scene_jitter;
     std::unique_ptr<Vbao> vbao; // bbport: GT-VBAO in place of the game's SSAO (docs/vbao.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images

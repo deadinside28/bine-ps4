@@ -277,8 +277,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
                 // Without the draw pipe stage A is this thread: the frame's phase ends here.
                 if (display_pass && !DrawPipe::OnStageB()) {
-                    ++self->inf_jitter_phase;
-                    self->inf_jitter_copies = 0;
+                    ++self->scene_jitter.phase;
+                    self->scene_jitter.copies = 0;
                 }
             }
         }
@@ -514,11 +514,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // The phase its packet carried on stage A: the scene draws of this frame had the same,
         // and so did the camera copies (the count says whether any were actually shifted).
         const u32 jitter_phase =
-            DrawPipe::OnStageB() ? W().packet_jitter_phase : inf_jitter_phase;
+            DrawPipe::OnStageB() ? W().packet_jitter_phase : scene_jitter.phase;
         const u32 jitter_copies =
-            DrawPipe::OnStageB() ? W().packet_jitter_copies : inf_jitter_copies;
+            DrawPipe::OnStageB() ? W().packet_jitter_copies : scene_jitter.copies;
         const std::array<float, 2> game_jitter =
-            DrawPipe::OnStageB() ? W().packet_game_jitter : inf_game_jitter;
+            DrawPipe::OnStageB() ? W().packet_game_jitter : scene_jitter.game_offset;
         // BB_PASS_DUMP=scene-color0,scene-depth: at the display pass the game may already have
         // cleared or reused the scene targets (the native TAA resolve in modes 3/4 does not keep
         // the depth alive the way the FSR replacement does). The TAA resolve draw still has them.
@@ -528,7 +528,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
             if (log_jitter && frame != logged_frame) {
                 logged_frame = frame;
-                std::printf("Inf jitter: copies %u packet %u phase %u\n", inf_jitter_copies,
+                std::printf("Inf jitter: copies %u packet %u phase %u\n", scene_jitter.copies,
                             jitter_copies, jitter_phase);
             }
             DumpPassImages('t');

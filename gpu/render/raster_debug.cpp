@@ -144,13 +144,13 @@ void Rasterizer::DumpPassImages(char tag) {
     for (const PassDumpTarget& cached : targets) {
         PassDumpTarget target = cached;
         if (target.name == "scene-color0") {
-            target.address = inf_scene_color0.load(std::memory_order_relaxed);
-            target.width = inf_scene_record_width.load(std::memory_order_relaxed);
-            target.height = inf_scene_record_height.load(std::memory_order_relaxed);
+            target.address = scene_jitter.color0.load(std::memory_order_relaxed);
+            target.width = scene_jitter.record_width.load(std::memory_order_relaxed);
+            target.height = scene_jitter.record_height.load(std::memory_order_relaxed);
         } else if (target.name == "scene-depth") {
-            target.address = inf_scene_depth.load(std::memory_order_relaxed);
-            target.width = inf_scene_record_width.load(std::memory_order_relaxed);
-            target.height = inf_scene_record_height.load(std::memory_order_relaxed);
+            target.address = scene_jitter.depth.load(std::memory_order_relaxed);
+            target.width = scene_jitter.record_width.load(std::memory_order_relaxed);
+            target.height = scene_jitter.record_height.load(std::memory_order_relaxed);
         }
         const VAddr address = target.address;
         if (!address || (target.width && !target.height)) {
@@ -159,18 +159,18 @@ void Rasterizer::DumpPassImages(char tag) {
         VideoCore::Image* found = nullptr;
         // The image the pass itself bound, when the dump target is a scene name: this avoids
         // taking another view that shares the guest address.
-        const u32 bound_id = target.name == "scene-color0" ? inf_scene_color0_id.load(
+        const u32 bound_id = target.name == "scene-color0" ? scene_jitter.color0_id.load(
                                  std::memory_order_relaxed)
-                             : target.name == "scene-depth" ? inf_scene_depth_id.load(
+                             : target.name == "scene-depth" ? scene_jitter.depth_id.load(
                                  std::memory_order_relaxed)
                                                              : 0xFFFFFFFFu;
         if (bound_id != 0xFFFFFFFFu) {
             // The id is the pass's own image; the recorded address may name a different view of
             // the same allocation, which the address-only search would take first. The uid
             // rejects an id the cache reused after the scene's image was retired.
-            const u64 bound_uid = target.name == "scene-color0" ? inf_scene_color0_uid.load(
+            const u64 bound_uid = target.name == "scene-color0" ? scene_jitter.color0_uid.load(
                                       std::memory_order_relaxed)
-                                  : target.name == "scene-depth" ? inf_scene_depth_uid.load(
+                                  : target.name == "scene-depth" ? scene_jitter.depth_uid.load(
                                       std::memory_order_relaxed)
                                                                  : 0;
             found = texture_cache.TryGetImage(VideoCore::ImageId{bound_id}, bound_uid);

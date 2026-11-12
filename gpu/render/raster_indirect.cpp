@@ -473,8 +473,8 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // MVP that already contains the camera; the depth prepass and the G-buffer therefore land on
     // the same pixel grid. Stage A marked the scene draws; the packet carries the frame's phase.
     const bool stage_b = DrawPipe::OnStageB();
-    const u32 jitter_phase = stage_b ? W().packet_jitter_phase : inf_jitter_phase;
-    const bool scene_draw = stage_b ? W().packet_jitter_scene != 0 : jitter_scene_draw;
+    const u32 jitter_phase = stage_b ? W().packet_jitter_phase : scene_jitter.phase;
+    const bool scene_draw = stage_b ? W().packet_jitter_scene != 0 : scene_jitter.scene_draw;
 
     if (scene_draw && inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled()) {
         draw_jitter = inf_taa_fsr->JitterForPhase(jitter_phase);
