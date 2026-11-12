@@ -880,7 +880,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     u64 material_flat_hash = 0;
     u64 material_chunk_hash = 0;
     bool material_populate = false;
-    std::array<V2MaterialImage, Shader::AbiV2::BindlessMaxStageImages> material_images{};
+    // Only the first material_image_count are read: no zeroing per stage bind.
+    std::array<V2MaterialImage, Shader::AbiV2::BindlessMaxStageImages> material_images;
     u32 material_image_count = 0;
     if (BbToggle::V2MaterialMemo() && stage_summary.material_eligible &&
         stage.hw_stage == Shader::HwStage::Fragment && !pipeline.IsCompute() &&
