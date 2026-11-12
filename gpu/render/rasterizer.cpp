@@ -989,6 +989,10 @@ void Rasterizer::ProcessDeadImagesInOrder() {
         &started, sizeof(started), BbToggle::PipelinedTasks, false);
 }
 
+void Rasterizer::ClearHotCopiesTask(Rasterizer& self, const u8*) {
+    self.buffer_cache.ClearHotCopies();
+}
+
 void Rasterizer::NewGuestWorkInOrder() {
     FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     // The copies of the guest submission before it serve no draw of this one (the game may have
@@ -999,8 +1003,7 @@ void Rasterizer::NewGuestWorkInOrder() {
     if (!may_copy) {
         return;
     }
-    RunInOrder([](Rasterizer& self, const u8*) { self.buffer_cache.ClearHotCopies(); }, nullptr, 0,
-               BbToggle::PipelinedTasks, false);
+    RunInOrder(&ClearHotCopiesTask, nullptr, 0, BbToggle::PipelinedTasks, false);
 }
 
 void Rasterizer::OnSubmit(u64 started_stamp) {

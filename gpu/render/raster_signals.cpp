@@ -25,6 +25,8 @@ void Rasterizer::PublishSignals() {
     }
     // Fences of the packets before this one (stage B), or of all (stage A, drained).
     const u64 upto = draw_pipe ? (on_b ? draw_pipe->Consumed() : draw_pipe->Head()) : 0;
+    // Pass workers may push signals too (BB_PASS_POOL_LOCK=0).
+    std::unique_lock local_lk{local_signals_mutex};
     if (local_signals.empty()) {
         signals_published_upto.store(upto, std::memory_order_release);
         return;
@@ -54,6 +56,7 @@ void Rasterizer::SignalAfterGpu(std::function<void()> signal, VAddr label, u64 v
     FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     if (DrawPipe::OnStageB()) {
         // Kept here until the end of the guest submission or the next flush (in tick order).
+        std::scoped_lock local_lk{local_signals_mutex};
         local_signals.push_back({scheduler.CurrentTick(), std::move(signal), label, value});
         local_signal_count.store(u32(local_signals.size()), std::memory_order_release);
         return;
@@ -342,8 +345,7 @@ void Rasterizer::SubmitForSignals() {
         // Decided (and submitted) on the recording thread after this submission's draws and
         // fences: here they may not even be recorded yet.
         static constexpr u8 none = 0;
-        RunInOrder([](Rasterizer& self, const u8*) { self.SubmitForSignalsNow(); }, &none, 0,
-                   BbToggle::PipelinedTasks, false);
+        RunInOrder(&SubmitForSignalsTask, &none, 0, BbToggle::PipelinedTasks, false);
         return;
     }
     SubmitForSignalsNow();
