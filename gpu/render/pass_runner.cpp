@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/pass_runner.h"
 
+#include <cstring>
+
 #include "common/thread.h"
 #include "render/rasterizer.h"
 #include "render/vk_draw_pipe.h"
@@ -9,7 +11,8 @@
 namespace Vulkan {
 
 PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe& pipe_)
-    : rasterizer{rasterizer_}, scheduler{scheduler_}, pipe{pipe_} {
+    : rasterizer{rasterizer_}, scheduler{scheduler_}, pipe{pipe_},
+      worker{std::make_unique<Rasterizer::DrawWorker>()} {
     thread = std::jthread{[this](std::stop_token stop) { Run(stop); }};
 }
 
@@ -18,8 +21,8 @@ PassRunner::~PassRunner() {
     cv.notify_all();
 }
 
-PassRunner::Pass* PassRunner::Open() {
-    std::unique_ptr<Pass> pass;
+PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched) {
+    std::unique_ptr<PassJob> pass;
     {
         std::scoped_lock lk{mutex};
         if (!free_passes.empty()) {
@@ -28,7 +31,7 @@ PassRunner::Pass* PassRunner::Open() {
         }
     }
     if (!pass) {
-        pass = std::make_unique<Pass>();
+        pass = std::make_unique<PassJob>();
     }
     if (!scheduler.ReservePassSegment(pass->stream)) {
         std::scoped_lock lk{mutex};
@@ -39,7 +42,20 @@ PassRunner::Pass* PassRunner::Open() {
     pass->next = 0;
     pass->entered = false;
     pass->closed = false;
-    Pass* const raw = pass.release();
+    pass->snap_all = touched.all;
+    pass->snap_blocks.clear();
+    pass->snap_words.clear();
+    if (touched.all) {
+        pass->snap_words.assign(regs.reg_array.begin(), regs.reg_array.end());
+    } else {
+        touched.marks.ForEachBlock([&](size_t block) {
+            pass->snap_blocks.push_back(u16(block));
+            const u32* from = regs.reg_array.data() + block * Gcn::RegDirty::BlockWords;
+            pass->snap_words.insert(pass->snap_words.end(), from,
+                                    from + Gcn::RegDirty::BlockWords);
+        });
+    }
+    PassJob* const raw = pass.release();
     {
         std::scoped_lock lk{mutex};
         queue.push_back(raw);
@@ -48,7 +64,7 @@ PassRunner::Pass* PassRunner::Open() {
     return raw;
 }
 
-void PassRunner::Append(Pass* pass, const u8* data, u32 size, u64 number) {
+void PassRunner::Append(PassJob* pass, const u8* data, u32 size, u64 number) {
     {
         std::scoped_lock lk{mutex};
         pass->packets.push_back({data, size, number, pipe.Hold()});
@@ -56,7 +72,7 @@ void PassRunner::Append(Pass* pass, const u8* data, u32 size, u64 number) {
     cv.notify_one();
 }
 
-void PassRunner::Close(Pass* pass) {
+void PassRunner::Close(PassJob* pass) {
     {
         std::scoped_lock lk{mutex};
         pass->closed = true;
@@ -69,26 +85,45 @@ void PassRunner::WaitIdle() {
     idle_cv.wait(lk, [this] { return queue.empty(); });
 }
 
+void PassRunner::LoadRegisters(const PassJob& pass) {
+    auto& w = *worker;
+    if (pass.snap_all) {
+        std::memcpy(w.pipe_regs.reg_array.data(), pass.snap_words.data(),
+                    pass.snap_words.size() * sizeof(u32));
+        w.pipe_touched.all = true;
+        return;
+    }
+    Gcn::ResetRegs(w.pipe_regs, w.pipe_touched);
+    for (size_t i = 0; i < pass.snap_blocks.size(); ++i) {
+        std::memcpy(w.pipe_regs.reg_array.data() + pass.snap_blocks[i] * Gcn::RegDirty::BlockWords,
+                    pass.snap_words.data() + i * Gcn::RegDirty::BlockWords,
+                    Gcn::RegDirty::BlockWords * sizeof(u32));
+        w.pipe_touched.marks.blocks.set(pass.snap_blocks[i]);
+    }
+}
+
 void PassRunner::Run(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:PassWorker");
     DrawPipe::EnterPassWorker();
+    Rasterizer::tls_worker = worker.get();
     std::unique_lock lk{mutex};
     while (!stop.stop_requested()) {
         cv.wait(lk, stop, [this] {
             if (queue.empty()) {
                 return false;
             }
-            Pass& front = *queue.front();
+            PassJob& front = *queue.front();
             return front.next < front.packets.size() || front.closed;
         });
         if (stop.stop_requested()) {
             break;
         }
-        Pass& pass = *queue.front();
+        PassJob& pass = *queue.front();
         if (pass.next < pass.packets.size()) {
-            const Pass::Packet packet = pass.packets[pass.next++];
+            const PassJob::Packet packet = pass.packets[pass.next++];
             lk.unlock();
             if (!pass.entered) {
+                LoadRegisters(pass);
                 scheduler.EnterStream(pass.stream);
                 pass.entered = true;
             }

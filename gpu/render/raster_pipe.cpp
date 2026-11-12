@@ -6,6 +6,7 @@
 #include "cp/cp_tasks.h"
 #include "render/multi_draw.h"
 #include "render/pass_pool.h"
+#include "render/pass_runner.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
@@ -2119,7 +2120,10 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         PassPool::EndPass();
         return false;
     }
-    // Stage B's own copy of the registers, only to see where a pass begins.
+    // Stage B keeps main_worker's registers current with every packet: it cuts the passes by
+    // them and hands a pass its start state.
+    auto& seq_regs = main_worker.pipe_regs;
+    auto& seq_touched = main_worker.pipe_touched;
     const auto& packet = *reinterpret_cast<const DrawPacket*>(data);
     const u8* in = data + sizeof(DrawPacket);
     const auto* blocks = reinterpret_cast<const u16*>(in);
@@ -2154,7 +2158,7 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         if (open_pass != nullptr) {
             pass_runner->Close(open_pass);
         }
-        open_pass = pass_runner->Open();
+        open_pass = pass_runner->Open(seq_regs, seq_touched);
         if (open_pass == nullptr) {
             // No free segment in this submission: the packet runs here, after the worker.
             pass_runner->WaitIdle();

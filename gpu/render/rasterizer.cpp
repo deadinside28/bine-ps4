@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <filesystem>
+#include "render/pass_runner.h"
 #include "render/raster_internal.h"
 #include "render/bindless.h"
 #include "render/multi_draw.h"
