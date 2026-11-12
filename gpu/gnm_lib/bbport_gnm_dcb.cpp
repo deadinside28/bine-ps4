@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_gnm_build_census.h"
 
 #include <pthread.h>
 #include <unistd.h>
@@ -160,7 +161,10 @@ DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
 void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
-    TrackDcb(rdi, method);
+    const DcbState dcb_state = TrackDcb(rdi, method);
+    if (BbGnmBuildCensus::Enabled() && dcb_state.cmdptr != 0) {
+        BbGnmBuildCensus::ObserveDraw(reinterpret_cast<const u32*>(dcb_state.cmdptr));
+    }
     // BB_GAME_ASYNC: the draw packet is about to be written at cmdptr; prepare its user data on
     // this game thread while the SRT tables are hot (gnm_lib/bbport_game_async.cpp). Only the
     // direct draws Stage A looks up by packet address; indirect draws are resolved on stage B.
