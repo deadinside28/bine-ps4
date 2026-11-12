@@ -946,6 +946,8 @@ private:
     DynamicStateEpoch dyn_state_epoch_tracker;
     /// The scene and camera state of the game's own TAA (render/scene_jitter_state.h).
     SceneJitterState scene_jitter;
+    /// The game module that drives it (inFAMOUS: inf_taa_fsr); null: no game TAA.
+    SceneJitterSource* scene_jitter_source = nullptr;
     std::unique_ptr<Vbao> vbao; // bbport: GT-VBAO in place of the game's SSAO (docs/vbao.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images

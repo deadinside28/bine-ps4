@@ -15,6 +15,24 @@
 
 namespace Vulkan {
 
+/// What a game module tells the rasterizer about its TAA (inFAMOUS: InfTaaFsr): whether scene
+/// draws are viewport-shifted by the port, whether the game jitters its own projection, and the
+/// game's offset read from its camera constants. The core asks only this interface.
+class SceneJitterSource {
+public:
+    virtual ~SceneJitterSource() = default;
+    /// The port shifts the scene draws' viewport (the game's TAA or FSR gets the offset).
+    [[nodiscard]] virtual bool SceneJitterEnabled() const noexcept = 0;
+    /// The game jitters its own projection; the port only reads the offset from its camera.
+    [[nodiscard]] virtual bool GameJitterMode() const noexcept = 0;
+    /// One camera constant buffer (the frame's first candidate): `false` when it is not the
+    /// camera; `out` the frame's offset in render pixels.
+    virtual bool ObserveCameraMatrix(const void* matrix, u32 width, u32 height, u32 frame,
+                                     std::array<float, 2>& out) = 0;
+    /// The next frame's offset when its camera is not observed.
+    virtual std::array<float, 2> AdvanceGameJitter(u32 frame) = 0;
+};
+
 struct SceneJitterState {
     /// The frame's camera-jitter phase. Stage A advances it after the display pass's packet (one
     /// phase per presented frame); every draw packet carries the phase it was packed with, so FSR

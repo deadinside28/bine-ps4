@@ -12,7 +12,7 @@ namespace Vulkan {
 void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
     scene_jitter.scene_draw = false;
     scene_jitter.camera_draw = false;
-    if (!pipeline || !inf_taa_fsr || upscaler->Accumulating() || upscaler->RasterScaling()) {
+    if (!pipeline || !scene_jitter_source || upscaler->Accumulating() || upscaler->RasterScaling()) {
         return;
     }
     const auto& regs = Regs();
@@ -77,8 +77,8 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
             }
         }
     }
-    const bool shift_scene = inf_taa_fsr->SceneJitterEnabled();
-    const bool game_jitter = inf_taa_fsr->GameJitterMode();
+    const bool shift_scene = scene_jitter_source->SceneJitterEnabled();
+    const bool game_jitter = scene_jitter_source->GameJitterMode();
     if (!shift_scene && !game_jitter) {
         return;
     }
@@ -160,7 +160,7 @@ void Rasterizer::ProbeSceneCamera(const Shader::Info& stage, u32 index, bool is_
     std::array<u8, 240> camera{};
     memory->CopySparseMemory(address, camera.data(), camera.size());
     std::array<float, 2> game_jitter{};
-    if (inf_taa_fsr->ObserveCameraMatrix(camera.data(), scene_jitter.scene_width,
+    if (scene_jitter_source->ObserveCameraMatrix(camera.data(), scene_jitter.scene_width,
                                          scene_jitter.scene_height, scene_jitter.phase,
                                          game_jitter)) {
         scene_jitter.game_frame = scene_jitter.phase;
@@ -177,13 +177,13 @@ void Rasterizer::EndSceneJitterFrame() {
     // BB_INF_TAA_JITTER=game: the game's next frame uses its other projection phase. Advance
     // the sign here even if that frame's camera constant buffer is not seen; a camera read
     // before the next display pass re-learns the exact value.
-    if (inf_taa_fsr && inf_taa_fsr->GameJitterMode()) {
+    if (scene_jitter_source && scene_jitter_source->GameJitterMode()) {
         if (scene_jitter.game_frame != finished_phase) {
             // The learned camera binding was not seen this frame (a cut, another scene pass):
             // scan the scene draws for it again next frame.
             scene_jitter.camera_index = ~0u;
         }
-        scene_jitter.game_offset = inf_taa_fsr->AdvanceGameJitter(scene_jitter.phase);
+        scene_jitter.game_offset = scene_jitter_source->AdvanceGameJitter(scene_jitter.phase);
     }
 }
 
