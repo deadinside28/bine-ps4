@@ -35,6 +35,7 @@ struct PassJob {
     size_t next = 0;             ///< worker only
     bool entered = false;        ///< worker only: it recorded into the stream
     bool closed = false;         ///< guarded by PassRunner::mutex
+    u32 lane = 0;                ///< the worker thread that runs it
     // The registers at the pass's start: the blocks written since the last CLEAR_STATE (all of
     // them before the first one).
     bool snap_all = false;
@@ -60,20 +61,31 @@ public:
     void WaitIdle();
 
 private:
-    void Run(std::stop_token stop);
-    void LoadRegisters(const PassJob& pass);
+    struct Lane;
+    void Run(std::stop_token stop, Lane& lane);
+    void LoadRegisters(Lane& lane, const PassJob& pass);
+    [[nodiscard]] bool LanesIdle() const;
 
     Rasterizer& rasterizer;
     Scheduler& scheduler;
     DrawPipe& pipe;
     std::mutex mutex;
-    std::condition_variable_any cv;      ///< new packets or passes for the worker
     std::condition_variable_any idle_cv; ///< a pass finished
-    std::deque<PassJob*> queue;          ///< passes not finished, oldest first (mutex)
     std::vector<std::unique_ptr<PassJob>> free_passes; ///< mutex
-    /// The worker's own packet state, registers and memos (Rasterizer::tls_worker on its thread).
-    std::unique_ptr<Rasterizer::DrawWorker> worker;
-    std::jthread thread;
+    /// One worker thread: its passes (oldest first, mutex), its own packet state, registers and
+    /// memos (Rasterizer::tls_worker on its thread).
+    struct Lane {
+        std::condition_variable_any cv; ///< new packets or passes
+        std::deque<PassJob*> queue;
+        std::unique_ptr<Rasterizer::DrawWorker> worker;
+        std::jthread thread;
+    };
+    std::vector<std::unique_ptr<Lane>> lanes;
+    u32 next_lane = 0; ///< sequencer
+    /// BB_PASS_POOL_LOCK (default on): the draw path's shared owners (caches, barrier tracking)
+    /// are not thread-safe yet; the workers run their packets one at a time.
+    std::mutex owners_mutex;
+    bool owners_lock = true;
 };
 
 } // namespace Vulkan
