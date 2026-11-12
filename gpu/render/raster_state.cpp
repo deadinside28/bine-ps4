@@ -100,7 +100,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
     // directly): the cache cannot describe the command buffer any more.
     if (mode == Toggles::FastDrawStateMode::Off || ShaderV2::Verify() || ShaderV2::Verify2()) {
         UpdateDynamicState(pipeline, is_indexed, ctx);
-        dyn_state_cache.valid = false;
+        W().dyn_state_cache.valid = false;
         return;
     }
     // The packet's epoch changes only when its dirty register blocks touch viewports, scissors,
@@ -108,7 +108,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
     // new pass, a cut, a copy shader...) and the inputs not carried by the registers must also
     // agree: the feedback loop, the upscaler's target scale and the draw's sub-pixel jitter.
     const bool base_same = DrawPipe::OnStageB() &&
-                           dyn_state_cache.SameBase(W().packet_dyn_state_epoch, is_indexed,
+                           W().dyn_state_cache.SameBase(W().packet_dyn_state_epoch, is_indexed,
                                                     ctx.attachment_feedback_loop, draw_jitter,
                                                     target_scale,
                                                     !scheduler.GetDynamicState().AnyDirty());
@@ -117,7 +117,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         // BB_FAST_DRAW_STATE=pipeline: the keying before the colour write masks replaced the
         // pipeline pointer (every pipeline switch rebuilds the state). The same binary serves
         // both arms of an A/B; =0 remains the reference that rebuilds at every draw.
-        const bool same = base_same && dyn_state_cache.pipeline == pipeline;
+        const bool same = base_same && W().dyn_state_cache.pipeline == pipeline;
         if (same) {
             BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -125,7 +125,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         UpdateDynamicState(pipeline, is_indexed, ctx);
         BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
         if (DrawPipe::OnStageB()) {
-            dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
+            W().dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
                                .write_masks = pipeline->GetGraphicsKey().write_masks,
                                .pipeline = pipeline,
                                .indexed = is_indexed,
@@ -135,14 +135,14 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
                                .valid = true};
         } else {
             // This thread set the command buffer's state; stage B's cache no longer describes it.
-            dyn_state_cache.valid = false;
+            W().dyn_state_cache.valid = false;
         }
         return;
     }
     // UpdateDynamicState reads one field from the pipeline: the colour write masks. Bloodborne
     // switches pipeline for 62% of draws with the same masks; those draws need no rebuild.
     const auto& write_masks = pipeline->GetGraphicsKey().write_masks;
-    if (base_same && write_masks == dyn_state_cache.write_masks) {
+    if (base_same && write_masks == W().dyn_state_cache.write_masks) {
         if (!verify) {
             BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -170,7 +170,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         // The setters changed something the cache said would not: record it as an unskipped draw.
         CommitDynamicState();
         BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
-        dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
+        W().dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
                            .write_masks = write_masks,
                            .indexed = is_indexed,
                            .feedback_loop = ctx.attachment_feedback_loop,
@@ -190,14 +190,14 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         }
         scheduler.GetDynamicState().SetColorWriteMasks(write_masks);
         CommitDynamicState();
-        dyn_state_cache.write_masks = write_masks;
+        W().dyn_state_cache.write_masks = write_masks;
         BbStats::fast_draw_state_mask_only.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     UpdateDynamicState(pipeline, is_indexed, ctx);
     BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
     if (DrawPipe::OnStageB()) {
-        dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
+        W().dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
                            .write_masks = write_masks,
                            .indexed = is_indexed,
                            .feedback_loop = ctx.attachment_feedback_loop,
@@ -206,7 +206,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
                            .valid = true};
     } else {
         // This thread set the command buffer's state; stage B's cache no longer describes it.
-        dyn_state_cache.valid = false;
+        W().dyn_state_cache.valid = false;
     }
 }
 

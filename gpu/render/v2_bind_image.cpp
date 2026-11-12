@@ -526,8 +526,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // advances the pin epoch. Left at epoch 0, the cache's default pinned looks pinned: every
     // collision lands in the overflow and the 65th throws (inFAMOUS' load). The old path uses
     // its pins only inside one BindTextures call, so a fresh epoch per v2 bind is safe.
-    image_desc_overflow.clear();
-    ++bind_epoch;
+    W().image_desc_overflow.clear();
+    ++W().bind_epoch;
 
     // Everything this stage can append, reserved once before the two resize() calls: the flat
     // record, at most one table per user-data register and one write per plan descriptor. A
@@ -1541,7 +1541,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     if (const auto proxy =
                             scene_targets->SampleProxy(image, *resolved_view_info)) {
                         image.usage.texture = 1u;
-                        ++proxy_samples;
+                        ++W().proxy_samples;
                         used_proxy = true;
                         return std::pair<vk::ImageView, vk::ImageLayout>{proxy->view,
                                                                          proxy->layout};
