@@ -413,6 +413,7 @@ static bool EarlyRetire() {
 }
 
 void Rasterizer::NoteFrameEndTask(u64 frame) {
+    FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     if (early_retired != 0 && frame == early_retired && work_after_early > 0) {
         ++early_unsafe;
     }

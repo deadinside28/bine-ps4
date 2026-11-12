@@ -622,6 +622,33 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         }
     }
     work.waiting_at = nullptr;
+    // BB_POST_THREAD: only register packets and direct draws overtake the draws queued for
+    // packing; anything else runs after them (it may read or change their state).
+    if (rasterizer && op != Op::DrawIndex2 && op != Op::DrawIndexOffset2 &&
+        op != Op::DrawIndexAuto && op != Op::SetContextReg && op != Op::SetShReg &&
+        op != Op::SetConfigReg && op != Op::SetUconfigReg && op != Op::IndexType &&
+        op != Op::NumInstances && op != Op::IndexBase && op != Op::IndexBufferSize &&
+        op != Op::ContextControl) {
+        // BB_POST_THREAD_OPS=1 (diagnostics): which packets made stage A wait, every 5 s.
+        static const bool op_stats = bb_env_on("BB_POST_THREAD_OPS") != 0;
+        if (op_stats && rasterizer->PostQueued()) {
+            static std::array<u64, 256> waits{};
+            static auto last = std::chrono::steady_clock::now();
+            ++waits[u32(op) & 0xFF];
+            if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
+                last = std::chrono::steady_clock::now();
+                std::printf("Post thread waits by packet (5 s):");
+                for (u32 i = 0; i < waits.size(); ++i) {
+                    if (waits[i] != 0) {
+                        std::printf(" 0x%02x:%llu", i, (unsigned long long)waits[i]);
+                    }
+                }
+                std::printf("\n");
+                waits.fill(0);
+            }
+        }
+        rasterizer->FlushPostThread();
+    }
     const auto wait = [&] {
         work.waiting_at = packet;
         return Step::Wait;
@@ -1383,6 +1410,7 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
                 // stage A snapshots the v2 SRT roots again instead of resolving them live. Before
                 // the wait, so the lazily recorded packets (which noted their reads) are consumed
                 // before the dump overwrites them.
+                rasterizer->FlushPostThread(); // queued draws snapshot the tables first
                 rasterizer->NoteConstRamDump();
                 rasterizer->WaitForPendingReads(address, bytes);
             }

@@ -9,6 +9,7 @@
 #include "render/pass_runner.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/raster_internal.h"
+#include "render/post_draw_thread.h"
 #include "render/subm_consts_shadow.h"
 #include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_game_async.h"
@@ -164,7 +165,9 @@ bool Rasterizer::UseDrawPipe() const {
 }
 
 bool Rasterizer::OnStageA() const {
-    return std::this_thread::get_id() == liverpool->GetGpuCommandProcessorThread();
+    // BB_POST_THREAD: the post thread runs stage A's packing of a draw (and nothing else).
+    return std::this_thread::get_id() == liverpool->GetGpuCommandProcessorThread() ||
+           PostDrawThread::OnPostThread();
 }
 
 namespace {
@@ -176,6 +179,7 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
     if (!draw_pipe || !OnStageA()) {
         return;
     }
+    FlushPost();
     static const bool stats = bb_env("BB_FRAME_STATS") != nullptr;
     if (!stats) {
         draw_pipe->Drain(reason);
@@ -1692,6 +1696,22 @@ void Rasterizer::CollectRingBindings(
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
                           bool is_indexed, u32 index_offset, const Gcn::ComputeProgram* cs,
                           const IndirectDraw* indirect) {
+    if (post_thread) {
+        // Stage A packs this one itself: the post thread's records go first, and its register
+        // file follows these blocks as if it had applied them.
+        FlushPost();
+        SyncPostRegs(liverpool->pipe_dirty);
+    }
+    PostDrawOn(liverpool->regs, liverpool->pipe_dirty, liverpool->last_cb_extent,
+               liverpool->last_db_extent, pipeline, used_prepared, is_indexed, index_offset, cs,
+               indirect);
+}
+
+void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
+                            const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& cb_extent,
+                            const Gcn::CbDbExtent& db_extent, const Pipeline* pipeline,
+                            const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
+                            const Gcn::ComputeProgram* cs, const IndirectDraw* indirect) {
     BB_SECTION(APostDraw);
     // The packet build touches the rasterizer's PostDraw scratch (post_draw_rings): the command
     // processor's own thread is the only writer.
@@ -1710,18 +1730,18 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     // The last draw of a frame: its packet leaves with the frame's phase, the next frame's
     // packets with the next one (FSR's dispatch of this frame carries the same phase).
     const bool display_pass =
-        graphics && liverpool->regs.color_buffers[0] &&
-        FrameCapture::IsDisplayBuffer(liverpool->regs.color_buffers[0].Address());
-    auto& dirty = liverpool->pipe_dirty;
+        graphics && regs.color_buffers[0] &&
+        FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address());
     if (!pipe_synced) {
-        // Stage B has not run yet: its register copy starts as this one.
-        W().pipe_regs = liverpool->regs;
+        // Stage B has not run yet: its register copy starts as this one (stage A only: the post
+        // thread takes no draw before this).
+        W().pipe_regs = regs;
         W().pipe_touched.all = true;
         dirty.Clear();
         pipe_synced = true;
         pipeline_cache.ForgetSelection();
     }
-    const u64 dyn_epoch = dyn_state_epoch_tracker.Next(liverpool->regs, dirty);
+    const u64 dyn_epoch = dyn_state_epoch_tracker.Next(regs, dirty);
     std::array<u16, Gcn::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
     dirty.ForEachBlock([&](size_t block) { blocks[num_blocks++] = static_cast<u16>(block); });
@@ -1874,7 +1894,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             }
             ++num_stages;
             size += sizeof(PacketStage) +
-                    AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
+                    AlignPacket(u32(stage->UserData().size() + stage->FlatUserData().size()) *
                                 sizeof(u32)) +
                     u32(ring.size() * sizeof(RingBinding)) +
                     AlignPacket(v2_root_size[num_stages - 1]);
@@ -1950,7 +1970,6 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             }
         }
         if (is_indexed) {
-            const auto& regs = liverpool->regs;
             const u32 index_size =
                 regs.index_buffer_type.index_type == Gcn::IndexType::Index16 ? 2 : 4;
             const VAddr index_address =
@@ -1984,8 +2003,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     packet.num_blocks = static_cast<u16>(num_blocks);
     packet.num_stages = num_stages;
     packet.verify = verify;
-    packet.cb_extent = liverpool->last_cb_extent;
-    packet.db_extent = liverpool->last_db_extent;
+    packet.cb_extent = cb_extent;
+    packet.db_extent = db_extent;
     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
     packet.num_vsharps = static_cast<u32>(vsharps.size());
     packet.dyn_state_epoch = dyn_epoch;
@@ -2000,7 +2019,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     out += AlignPacket(num_blocks * sizeof(u16));
     for (u32 i = 0; i < num_blocks; ++i) {
         std::memcpy(out,
-                    liverpool->regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords,
+                    regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords,
                     Gcn::RegDirty::BlockWords * sizeof(u32));
         out += Gcn::RegDirty::BlockWords * sizeof(u32);
     }
@@ -2013,21 +2032,22 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         auto& header = *reinterpret_cast<PacketStage*>(out);
         const u32 root_begin = v2_root_begin[stage_index - 1];
         const u32 root_size = v2_root_size[stage_index - 1];
+        // Through the accessors: on the post thread the stage's user data is the record's.
+        const auto user_data = stage->UserData();
+        const auto flat_ud = stage->FlatUserData();
         header = {stage,
-                  stage->pgm_base,
-                  static_cast<u32>(stage->user_data.size()),
-                  static_cast<u32>(stage->flattened_ud_buf.size()),
+                  stage->ProgramBase(),
+                  static_cast<u32>(user_data.size()),
+                  static_cast<u32>(flat_ud.size()),
                   static_cast<u32>(ring.size()),
                   root_size,
                   v2_desc_indexed_stages[stage_index - 1] ? 1u : 0u};
         out += sizeof(PacketStage);
         std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
-        std::memcpy(out, stage->user_data.data(), stage->user_data.size_bytes());
-        std::memcpy(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
-                    stage->flattened_ud_buf.size() * sizeof(u32));
-        out += AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
-                           sizeof(u32));
+        std::memcpy(out, user_data.data(), user_data.size_bytes());
+        std::memcpy(out + user_data.size_bytes(), flat_ud.data(), flat_ud.size_bytes());
+        out += AlignPacket(u32(user_data.size() + flat_ud.size()) * sizeof(u32));
         if (root_size != 0) {
             std::memcpy(out, v2_root_blob.data() + root_begin, root_size);
             out += AlignPacket(root_size);
@@ -2044,11 +2064,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     std::memcpy(out, vsharps.data(), vsharps.size() * sizeof(Gcn::Buffer));
     out += AlignPacket(u32(vsharps.size() * sizeof(Gcn::Buffer)));
     if (verify) {
-        std::memcpy(out, &liverpool->regs, sizeof(Gcn::Regs));
+        std::memcpy(out, &regs, sizeof(Gcn::Regs));
         out += sizeof(Gcn::Regs);
     }
-    pipeline_cache.NoteRegsSent(dirty);
-    dirty.Clear();
+    if (!PostDrawThread::OnPostThread()) {
+        // The post thread's records were noted and cleared by stage A when it queued them.
+        pipeline_cache.NoteRegsSent(dirty);
+        dirty.Clear();
+    }
     draw_pipe->Commit(static_cast<u32>(out - start), resolve);
     PrintPipeStats();
     if (display_pass) {
@@ -2073,6 +2096,7 @@ void Rasterizer::RetireSubmission() {
     if (!draw_pipe || !OnStageA()) {
         return;
     }
+    FlushPost();
     while (!pipe_keepalive.empty() && draw_pipe->Reached(pipe_keepalive.front().first)) {
         pipe_keepalive.pop_front();
     }
@@ -2083,6 +2107,7 @@ void Rasterizer::RetireSubmission() {
 
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 toggle,
                             bool reads_guest_memory) {
+    FlushPost(); // in order after the draws stage A queued for packing
     if (!UseDrawPipe() || BbToggle::Disabled(toggle)) {
         DrainDrawPipe(DrawPipe::ReasonRasterizer);
         task(*this, static_cast<const u8*>(data));

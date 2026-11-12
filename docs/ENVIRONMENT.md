@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (293)
+## Tuning (294)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -324,6 +324,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PM4_RECOVER` | =0: a command buffer the game rewrote while read stops decoding, as before |
 | `BB_PM4_REPAIR` | =0: corrupt submitted command buffers decoded as they are |
 | `BB_PM4_WAIT_US` | =N (default 20000): command processor wait timeout in microseconds |
+| `BB_POST_THREAD` | =1 (default off): stage A hands the packing of a direct draw (constants into the ring, pending reads, the draw pipe packet) to its own thread bb:PostDraw; every other command processor packet waits for that queue to run dry |
 | `BB_PRELOAD_BACKGROUND` | =0: cached pipelines loaded before the game starts instead of in the background |
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers) |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
@@ -417,7 +418,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (345)
+## Diagnostics (346)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -637,6 +638,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PM4_SELFTEST` | =1: tests of command processor packets Bloodborne never sends |
 | `BB_PM4_SELFTEST_STEPS` | =mask: the self test steps to run |
 | `BB_POOL_WATCH` | =1: watch of the game's pool corruption (#32) |
+| `BB_POST_THREAD_OPS` | =1 (with BB_POST_THREAD): every 5 s, the command processor packets that made stage A wait for the post thread, by opcode |
 | `BB_PRESENT_DUMP_COUNT` | =N: BB_PRESENT_DUMP_TRIGGER saves N consecutive frames |
 | `BB_PRESENT_DUMP_TRIGGER` | =file: creating it saves the presented frame with the UI |
 | `BB_PRESET_FILE` | =file: 'preset [output [upscaler [aspect]]]' read about once a second (scripted tests) |

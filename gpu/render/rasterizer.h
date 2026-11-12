@@ -39,6 +39,7 @@ class CommandProcessor;
 #include "render/pass_target_fastpath.h"
 #include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
+#include "render/post_draw_thread.h"
 #include "render/vk_draw_prep.h"
 #include "render/v2_root_cache.h"
 #include "upscale/vk_temporal_upscaler.h"
@@ -226,6 +227,9 @@ public:
     }
     /// Stage A: no draws waiting for the recording thread.
     [[nodiscard]] bool DrawPipeIdle() const {
+        if (post_thread && !post_thread->Idle()) {
+            return false; // draws still queued for packing (BB_POST_THREAD)
+        }
         return !draw_pipe || draw_pipe->Idle();
     }
     /// Stage A, end of a submission: its prepared draws stay alive until the recording thread
@@ -364,6 +368,16 @@ public:
     /// The frame-end task (CommandProcessor::SignalDecodedFrames) of guest frame `frame`, in order
     /// with the draws.
     void NoteFrameEndTask(u64 bine_frame);
+
+    /// BB_POST_THREAD: stage A waits for the draws it queued for packing (before a command
+    /// processor packet other than registers and direct draws).
+    void FlushPostThread() {
+        FlushPost();
+    }
+    /// BB_POST_THREAD: draws still queued for packing.
+    [[nodiscard]] bool PostQueued() const {
+        return post_thread && !post_thread->Idle();
+    }
 
 private:
     struct DrawBindingContext;
@@ -576,6 +590,25 @@ private:
     void PostDraw(const Pipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared, bool bine_isIndexed,
                   u32 bine_indexOffset, const Gcn::ComputeProgram* bine_cs = nullptr,
                   const IndirectDraw* bine_indirect = nullptr);
+    /// PostDraw on the register file and draw extents it is given (stage A's own, or the post
+    /// thread's copy). On the post thread `dirty` is the record's copy and stays as it is.
+    void PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
+                    const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& cb_extent,
+                    const Gcn::CbDbExtent& db_extent, const Pipeline* pipeline,
+                    const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
+                    const Gcn::ComputeProgram* cs, const IndirectDraw* indirect);
+    /// BB_POST_THREAD (render/raster_post_thread.cpp): whether a direct draw may go to the post
+    /// thread, the record of one, running a record, and stage A's wait for the queue to run dry
+    /// (before anything else it does on PostDraw's state).
+    bool PostThreadTakes() const;
+    void EnqueuePostDraw(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
+                         bool is_indexed, u32 index_offset);
+    static void RunPostRecord(void* context, const u8* record, u32 size);
+    void FlushPost();
+    void StartPostThread();
+    /// Stage A, queue empty: the blocks `dirty` marks (all of them after CLEAR_STATE) into
+    /// post_regs, as the post thread would have applied them.
+    void SyncPostRegs(const Gcn::RegDirty& dirty);
     /// Everything of a direct dispatch after the pipeline selection (GPU thread or stage B).
     void DispatchRecord(const ComputePipeline* bine_pipeline);
     /// BB_SHADER_V2=verify: runs the dispatch with the old pipeline on the same inputs (the
@@ -1220,6 +1253,10 @@ private:
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
     static inline thread_local const Gcn::Regs* stage_regs = nullptr;
+    /// The post thread's draw extents (CbExtent/DbExtent there; stage B reads its worker's).
+    static inline thread_local const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>*
+        post_cb_extent = nullptr;
+    static inline thread_local const Gcn::CbDbExtent* post_db_extent = nullptr;
     static inline thread_local const Gcn::ComputeProgram* stage_cs = nullptr;
     bool pipe_synced = false;
     /// Stage A: small read-only guest buffers copied into the constant ring for a packet.
@@ -1765,6 +1802,13 @@ private:
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;
+    /// BB_POST_THREAD: the post thread (render/raster_post_thread.cpp). After draw_pipe, so it
+    /// stops (runs its last records into the pipe) before the pipe goes.
+    std::unique_ptr<PostDrawThread> post_thread;
+    /// The post thread's register file: liverpool->regs as of the last draw handed to it (stage A
+    /// keeps it current itself while the queue is empty).
+    std::unique_ptr<Gcn::Regs> post_regs;
+    bool post_regs_valid = false;
 
     /// Labels written once the GPU has run the work (SignalAfterGpu). Last: its thread stops before the scheduler goes.
     struct GpuSignal {
