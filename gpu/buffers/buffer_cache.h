@@ -687,6 +687,9 @@ private:
     /// LayerDomainAdd's domains: start -> end (bytes), under layer_domains_mutex.
     std::map<VAddr, VAddr> layer_domains;
     std::mutex layer_domains_mutex;
+    /// LayerPromote / LayerMergeAcross: deciding and making a mirror is one step (pass workers
+    /// and the sequencer at once). Recursive: a merge promotes.
+    std::recursive_mutex layer_promote_mutex;
     /// The domain holding blocks [first, end) whole: its blocks [lo, hi) (edges rounded in).
     std::optional<std::pair<u64, u64>> LayerDomainOf(u64 bine_first, u64 bine_end);
     /// BB_LAYER_DOMAINS: mirrors over [first, end), all of it valid in VRAM, merged into one.

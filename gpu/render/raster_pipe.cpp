@@ -6,6 +6,7 @@
 #include "cp/cp_tasks.h"
 #include <dlfcn.h>
 #include <chrono>
+#include <cstring>
 #include <x86intrin.h>
 #include "render/multi_draw.h"
 #include "render/pass_pool.h"
@@ -2031,6 +2032,28 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         return false;
     }
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
+        // BB_PASS_POOL_TASKS=signals (T2.1, default off): the end-of-command-buffer submission
+        // and the end-of-pipe/end-of-shader labels run here without waiting for the workers.
+        // What they record goes into this thread's stream, after the passes' reserved segments
+        // (in GPU order behind them); their signals take the current submission's tick, which
+        // goes out only once its open segments are recorded (SubmitAsync, OrderedReady); while
+        // a game occlusion query is open no pass is with a worker (above). They free nothing.
+        static const bool signal_tasks = [] {
+            const char* env = bb_env("BB_PASS_POOL_TASKS");
+            return env && std::strcmp(env, "signals") == 0;
+        }();
+        if (signal_tasks) {
+            const auto task = reinterpret_cast<const TaskPacket*>(data)->task;
+            if (task == &SubmitForSignalsTask || task == &BbCp::Tasks::EventWriteEosTask ||
+                task == &BbCp::Tasks::EventWriteEopTask) {
+                if (open_pass != nullptr) {
+                    pass_runner->Close(open_pass);
+                    open_pass = nullptr;
+                    PassPool::EndPass();
+                }
+                return false;
+            }
+        }
         // A task runs here, in order: after every packet handed over so far.
         if (open_pass != nullptr) {
             pass_runner->Close(open_pass);
@@ -2078,6 +2101,11 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     if (starts) {
         if (open_pass != nullptr) {
             pass_runner->Close(open_pass);
+        }
+        // A task run here may have left the scheduler in direct mode, where no segment can be
+        // reserved: every draw up to the next kick would run here after all the workers.
+        if (!scheduler.IsRecordingDeferred()) {
+            scheduler.KickRecording();
         }
         open_pass = pass_runner->Open(seq_regs, seq_touched);
         if (open_pass == nullptr) {

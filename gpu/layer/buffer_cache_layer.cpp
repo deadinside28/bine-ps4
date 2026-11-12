@@ -67,6 +67,9 @@ bool BlockStampsOn() {
 
 
 void BufferCache::LayerPromote(const std::vector<u64>& blocks) {
+    // Pass workers bind (LayerMergeAcross) while the sequencer maintains: one at a time, or both
+    // made a mirror of the same blocks ("Layer check: mirror ... overlaps mirror").
+    std::scoped_lock promote_lk{layer_promote_mutex};
     BbStats::Timer timer{BbStats::t_layer[1]};
     // A budget of copies a frame (BB_PROMOTE_MB_PER_FRAME; 0: none; default 32 on cards with a budget
     // up to 4 GB, 256 above): after a load or a walk into a new area the GPU of the GTX 1050 laptop
@@ -340,6 +343,7 @@ u64 BufferCache::LayerPromoteOne(u64 first, u64 end, bool domains_on) {
 }
 
 bool BufferCache::LayerMergeAcross(u64 first, u64 end) {
+    std::scoped_lock promote_lk{layer_promote_mutex}; // see LayerPromote
     static const bool domains_on = !bb_env_off("BB_LAYER_DOMAINS");
     if (!domains_on || !Layer().AllValid(first, end)) {
         return false;
