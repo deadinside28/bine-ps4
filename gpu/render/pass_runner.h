@@ -16,15 +16,20 @@
 #include "gcn/regs.h"
 #include "render/multi_draw.h"
 #include "render/rasterizer.h"
+#include "render/runtime.h"
 #include "render/scheduler.h"
 
 namespace Vulkan {
 
 class DrawPipe;
 
+/// A memory barrier between everything recorded before it in the stream and everything after.
+void RecordFullBarrier(Scheduler& scheduler);
+
 /// One pass handed to the worker.
 struct PassJob {
     Scheduler::RecordStream stream;
+    Runtime::BarrierStream barriers; ///< accesses and transitions since the pass's first barrier
     struct Packet {
         const u8* data;
         u32 size;

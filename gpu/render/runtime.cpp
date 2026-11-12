@@ -104,10 +104,10 @@ void Runtime::TickFrame() {
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* buffer, u64 offset, u64 size,
                                bool check_read) {
-    if (global_write) {
+    if (B().global_write) {
         return true; // a paged write may have touched it (AccessGlobal)
     }
-    if (!check_read && !bool(pending_writes)) {
+    if (!check_read && !bool(B().pending_writes)) {
         return false;
     }
     if (size == 0) {
@@ -115,8 +115,8 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* buffer, u64 offset, u64 
     }
     const u64 id = reinterpret_cast<u64>(buffer);
     const u64 last = offset + size - 1;
-    return accesses.Overlaps(id, offset, last, AccessTracker::Kind::Write) ||
-           (check_read && accesses.Overlaps(id, offset, last, AccessTracker::Kind::Read));
+    return B().accesses.Overlaps(id, offset, last, AccessTracker::Kind::Write) ||
+           (check_read && B().accesses.Overlaps(id, offset, last, AccessTracker::Kind::Read));
 }
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
@@ -125,8 +125,8 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size
     u64 first = offset;
     u64 last = offset + size - 1;
     if (access & WriteAccesses) {
-        accesses.Insert(id, first, last, AccessTracker::Kind::Write);
-        unknown_write = true;
+        B().accesses.Insert(id, first, last, AccessTracker::Kind::Write);
+        B().unknown_write = true;
     }
     if (access & ReadAccesses) {
         // Reads as they are: at 4 KiB granularity (to join neighbouring ring allocations) a write
@@ -137,20 +137,20 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size
             first &= ~u64{0xFFF};
             last |= 0xFFF;
         }
-        accesses.Insert(id, first, last, AccessTracker::Kind::Read);
+        B().accesses.Insert(id, first, last, AccessTracker::Kind::Read);
     }
-    pending_stages |= stage;
-    pending_writes |= access & WriteAccesses;
+    B().pending_stages |= stage;
+    B().pending_writes |= access & WriteAccesses;
 }
 
 void Runtime::AccessGuestBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
                                 vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
                                 VAddr guest) {
-    const bool unknown = unknown_write;
+    const bool unknown = B().unknown_write;
     AccessBuffer(buffer, offset, size, stage, access);
     if (access & WriteAccesses) {
-        unknown_write = unknown;
-        guest_writes.Insert(0, guest, guest + size - 1, AccessTracker::Kind::Write);
+        B().unknown_write = unknown;
+        B().guest_writes.Insert(0, guest, guest + size - 1, AccessTracker::Kind::Write);
     }
 }
 
@@ -159,23 +159,23 @@ bool Runtime::PagedReadNeedsBarrier(VAddr address, u64 size) const {
     if (!precise) {
         return HasPendingWrites();
     }
-    return global_write || unknown_write ||
+    return B().global_write || B().unknown_write ||
            (size != 0 &&
-            guest_writes.Overlaps(0, address, address + size - 1, AccessTracker::Kind::Write));
+            B().guest_writes.Overlaps(0, address, address + size - 1, AccessTracker::Kind::Write));
 }
 
 void Runtime::AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
-    pending_stages |= stage;
+    B().pending_stages |= stage;
     if (access & AccessBit::eShaderWrite) {
-        pending_writes |= AccessBit::eShaderWrite;
-        global_write = true;
+        B().pending_writes |= AccessBit::eShaderWrite;
+        B().global_write = true;
     }
 }
 
 void Runtime::FlushBarriers() {
     BeforeImageAccess();
-    const bool memory = bool(pending_stages);
-    if (!memory && image_barriers.empty()) {
+    const bool memory = bool(B().pending_stages);
+    if (!memory && B().image_barriers.empty()) {
         return;
     }
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
@@ -186,19 +186,19 @@ void Runtime::FlushBarriers() {
         static std::atomic<u64> with_memory{0}, images_only{0};
         if ((memory ? with_memory : images_only).fetch_add(1) % 20000 == 0) {
             std::printf("FlushBarriers in a pass: %llu with memory (writes %#llx from stages %#llx), %llu images only\n",
-                        (unsigned long long)with_memory.load(), (unsigned long long)u64(pending_writes),
-                        (unsigned long long)u64(pending_stages), (unsigned long long)images_only.load());
+                        (unsigned long long)with_memory.load(), (unsigned long long)u64(B().pending_writes),
+                        (unsigned long long)u64(B().pending_stages), (unsigned long long)images_only.load());
         }
     }
     scheduler.Record([barrier = vk::MemoryBarrier2{
-                          .srcStageMask = pending_stages,
-                          .srcAccessMask = pending_writes,
+                          .srcStageMask = B().pending_stages,
+                          .srcAccessMask = B().pending_writes,
                           .dstStageMask = Stage::eAllCommands,
                           .dstAccessMask = AccessBit::eMemoryRead | AccessBit::eMemoryWrite,
                       },
                       memory,
                       images = scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
-                          image_barriers.data(), image_barriers.size()))](vk::CommandBuffer cmdbuf) {
+                          B().image_barriers.data(), B().image_barriers.size()))](vk::CommandBuffer cmdbuf) {
         cmdbuf.pipelineBarrier2({
             .memoryBarrierCount = memory ? 1u : 0u,
             .pMemoryBarriers = &barrier,
@@ -206,13 +206,13 @@ void Runtime::FlushBarriers() {
             .pImageMemoryBarriers = images.data(),
         });
     });
-    pending_stages = {};
-    pending_writes = {};
-    image_barriers.clear();
-    accesses.Clear();
-    guest_writes.Clear();
-    global_write = false;
-    unknown_write = false;
+    B().pending_stages = {};
+    B().pending_writes = {};
+    B().image_barriers.clear();
+    B().accesses.Clear();
+    B().guest_writes.Clear();
+    B().global_write = false;
+    B().unknown_write = false;
 }
 
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
@@ -223,9 +223,9 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
     if (scene_targets) {
         scene_targets->NativeAccess(*image, dst_access, caller);
     }
-    const size_t before = image_barriers.size();
-    image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, range);
-    return image_barriers.size() != before;
+    const size_t before = B().image_barriers.size();
+    image->GetBarriers(B().image_barriers, dst_layout, dst_access, dst_stage, range);
+    return B().image_barriers.size() != before;
 }
 
 Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,
@@ -678,7 +678,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         constexpr auto Stages = Stage::eColorAttachmentOutput;
         constexpr auto Accesses = AccessBit::eColorAttachmentRead | AccessBit::eColorAttachmentWrite;
         constexpr auto TargetLayout = Layout::eColorAttachmentOptimal;
-        image_barriers.push_back({
+        B().image_barriers.push_back({
             .srcStageMask = Stage::eAllCommands,
             .srcAccessMask = AccessBit::eMemoryRead | AccessBit::eMemoryWrite,
             .dstStageMask = Stages,
