@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "buffers/buffer.h"
+
+#include <boost/container/small_vector.hpp>
 #include "shim/bb_env.h"
 
 #include <algorithm>
@@ -416,23 +418,51 @@ void StreamBuffer::Advance() {
     cursor = pending_offset + pending_size;
 }
 
+namespace {
+// The space each thread mapped and has not committed yet, by buffer: pass workers map at once,
+// and a thread may map two buffers before it commits either.
+struct MappedRange {
+    const StreamBuffer* buffer;
+    u64 offset;
+    u64 size;
+};
+thread_local boost::container::small_vector<MappedRange, 4> mapped_ranges;
+} // namespace
+
 std::pair<u8*, u64> StreamBuffer::Map(u64 size, u64 alignment, bool allow_wait) {
-    if (!Prepare(size, alignment, allow_wait)) {
-        return {nullptr, 0};
+    // The space is taken (the cursor moves) under the lock; the caller writes it and commits
+    // without holding anything (a lock held until Commit deadlocked against the image cache).
+    u64 offset = 0;
+    {
+        std::scoped_lock lock{mutex};
+        if (!Prepare(size, alignment, allow_wait)) {
+            return {nullptr, 0};
+        }
+        offset = pending_offset;
+        size = pending_size;
+        Advance();
     }
-    return {mapped_data.empty() ? nullptr : mapped_data.data() + pending_offset, pending_offset};
+    mapped_ranges.push_back({this, offset, size});
+    return {mapped_data.empty() ? nullptr : mapped_data.data() + offset, offset};
 }
 
 void StreamBuffer::Commit() {
-    if (mem_type == MemoryType::HostCached) {
-        Invalidate(pending_offset, pending_size);
-    } else {
-        Flush(pending_offset, pending_size);
+    for (auto it = mapped_ranges.rbegin(); it != mapped_ranges.rend(); ++it) {
+        if (it->buffer != this) {
+            continue;
+        }
+        if (mem_type == MemoryType::HostCached) {
+            Invalidate(it->offset, it->size);
+        } else {
+            Flush(it->offset, it->size);
+        }
+        mapped_ranges.erase(std::next(it).base());
+        return;
     }
-    Advance();
 }
 
 std::optional<u64> StreamBuffer::Reserve(u64 size, u64 alignment, bool allow_wait) {
+    std::scoped_lock lock{mutex};
     if (!Prepare(size, alignment, allow_wait)) {
         return std::nullopt;
     }

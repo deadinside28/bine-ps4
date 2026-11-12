@@ -1109,9 +1109,9 @@ private:
         void NoteSampledView(VideoCore::ImageId bine_imageId, vk::ImageView bine_view,
                              vk::ImageLayout bine_layout, const VideoCore::Image* bine_image) {
             sampled_views.push_back(
-                {bine_imageId, bine_view, bine_layout, bine_image != nullptr ? bine_image->binding.is_target : 0u,
-                 bine_image != nullptr ? bine_image->binding.is_bound : 0u,
-                 bine_image != nullptr ? bine_image->binding.force_general : 0u});
+                {bine_imageId, bine_view, bine_layout, bine_image != nullptr ? bine_image->BindingState().is_target : 0u,
+                 bine_image != nullptr ? bine_image->BindingState().is_bound : 0u,
+                 bine_image != nullptr ? bine_image->BindingState().force_general : 0u});
         }
         /// A digest of the prepared descriptors and push constants (BB_DRAW_SPLIT=verify).
         [[nodiscard]] u64 Digest() const;

@@ -82,7 +82,7 @@ bool Rasterizer::TransitSampled(VideoCore::Image& bine_image,
     // loop): the whole image in the general or feedback loop layout. Depth images are never
     // storage, and a feedback loop makes no sense for them.
     if ((bine_binding.force_general || bine_binding.is_target) && !bine_image.info.props.is_depth) {
-        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && bine_image.binding.is_target) {
+        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && bine_image.BindingState().is_target) {
             return runtime.Transit(&bine_image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                                    vk::PipelineStageFlagBits2::eAllGraphics,
                                    vk::AccessFlagBits2::eShaderRead);
@@ -303,14 +303,14 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 bine_image = &texture_cache.GetImage(bine_imageId);
             }
             bine_debugNative(*bine_image);
-            if (bine_image->binding.is_bound) {
-                const bool bine_wasGeneral = bine_image->binding.force_general != 0;
-                bine_image->binding.force_general |= bine_imageDesc.is_written;
-                if (!bine_wasGeneral && bine_image->binding.force_general) {
+            if (bine_image->BindingState().is_bound) {
+                const bool bine_wasGeneral = bine_image->BindingState().force_general != 0;
+                bine_image->BindingState().force_general |= bine_imageDesc.is_written;
+                if (!bine_wasGeneral && bine_image->BindingState().force_general) {
                     VideoCore::BumpImageStateEpoch();
                 }
             }
-            bine_image->binding.is_bound = 1u;
+            bine_image->BindingState().is_bound = 1u;
         };
         for (u32 bine_i = 0; bine_i < bine_numBindings; bine_i++) {
             // bbport: a plain binding (no mip override) of the same T# resolves to the same image
@@ -373,8 +373,8 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
             }
         } else {
             if (auto& bine_oldImage = texture_cache.GetImage(image_id);
-                bine_oldImage.binding.needs_rebind) {
-                bine_oldImage.binding = {};
+                bine_oldImage.BindingState().needs_rebind) {
+                bine_oldImage.BindingState() = {};
                 auto& bine_rebindDesc = W().image_desc_storage.emplace_back(bine_desc);
                 desc_ptr = &bine_rebindDesc;
                 image_id = texture_cache.FindImage(bine_rebindDesc);
@@ -387,7 +387,7 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
             auto& bine_image = texture_cache.GetImage(image_id);
             auto& bine_imageView = texture_cache.FindTexture(
                 image_id, bine_desc, bine_memoEntry ? &bine_memoEntry->view_memo : nullptr, !bine_onHelper);
-            const auto bine_binding = bine_image.binding;
+            const auto bine_binding = bine_image.BindingState();
 
             // BB_PROMPT_TRACE=1: a 32x32 texture holding a key guide icon's bytes, and the image
             // the cache found for it (once per address).
@@ -943,8 +943,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
         const bool bine_proxiesOn = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
-        if (bine_image.backing != bine_entry.backing || bine_image.binding.needs_rebind ||
-            bine_image.binding.is_target || !texture_cache.IsUpToDate(bine_entry.id) ||
+        if (bine_image.backing != bine_entry.backing || bine_image.BindingState().needs_rebind ||
+            bine_image.BindingState().is_target || !texture_cache.IsUpToDate(bine_entry.id) ||
             ((bine_image.prompt_icon || bine_image.prompt_atlas) && prompts->Active()) ||
             (bine_entry.proxy ? !bine_proxiesOn ||
                                !scene_targets->ProxyCurrent(bine_image, bine_entry.range.base.level,
@@ -971,7 +971,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
         }
         texture_cache.MarkFound(bine_entry.id);
         auto& bine_image = texture_cache.GetImage(bine_entry.id);
-        bine_image.binding.is_bound = 1u;
+        bine_image.BindingState().is_bound = 1u;
         bine_boundImages.emplace_back(bine_entry.id);
         bine_image.usage.texture = 1u;
         if (bine_entry.proxy) {

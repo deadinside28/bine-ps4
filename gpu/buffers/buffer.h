@@ -8,6 +8,7 @@
 #include <array>
 #include <cstring>
 #include <span>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <string_view>
@@ -152,6 +153,7 @@ struct StreamBuffer : public Buffer {
     /// `tick`, extending its section hold so a future lap waits for `tick`.
     [[nodiscard]] bool Touch(u64 bine_offset, u64 bine_size, u64 bine_expectedLap,
                              u64 bine_tick) noexcept {
+        std::scoped_lock bine_lock{mutex};
         if (bine_expectedLap != lap || bine_size == 0 || bine_offset + bine_size > cursor) {
             return false;
         }
@@ -197,6 +199,8 @@ private:
     u64 pending_size = 0; ///< the mapped space
     u64 last_tick = 0;
     u64 lap = 1;
+    /// Map..Commit, Reserve and Touch (pass workers allocate concurrently).
+    std::recursive_mutex mutex;
 };
 
 } // namespace VideoCore

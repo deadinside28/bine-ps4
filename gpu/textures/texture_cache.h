@@ -48,6 +48,10 @@ class Scheduler;
 class Runtime;
 } // namespace Vulkan
 
+namespace Vulkan {
+class PassRunner;
+}
+
 namespace VideoCore {
 
 class BufferCache;
@@ -300,6 +304,7 @@ public:
     }
 
 private:
+    friend class Vulkan::PassRunner; // diagnostics: the owners of the cache locks (BB_EXP_DUMP_WORKERS_AT)
     using ImageIds = boost::container::small_vector<ImageId, 16>;
 
     bool IsUpToDate(const Image& bine_image) const {
@@ -387,7 +392,7 @@ private:
     Common::SlotVector<Image> slot_images;
     Common::SlotVector<ImageView> slot_image_views;
     ImageRegistry registry;
-    std::mutex mutex;
+    std::recursive_mutex mutex; ///< recursive: pass workers take it on the draw path's entry points too
     std::atomic<u64> registry_generation{0};
     RangeGenerations range_generations;
     /// The images over this one's memory changed: both generations move.

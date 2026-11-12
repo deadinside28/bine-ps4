@@ -169,7 +169,7 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
             desc, W().last_targets[bine_cb], [&] { std::construct_at(&desc, bine_colBuf, bine_hint); }, bine_tag,
             bine_colBuf, bine_hint));
         auto& bine_image = texture_cache.GetImage(image_id);
-        bine_image.binding.is_target = 1u;
+        bine_image.BindingState().is_target = 1u;
     }
 
     if ((bine_regs.depth_control.depth_enable && bine_regs.depth_buffer.DepthValid()) ||
@@ -190,7 +190,7 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
             },
             bine_tag, bine_regs.depth_buffer, bine_regs.depth_view, bine_regs.depth_control, bine_htileAddress, bine_hint));
         auto& bine_image = texture_cache.GetImage(image_id);
-        bine_image.binding.is_target = 1u;
+        bine_image.BindingState().is_target = 1u;
     } else {
         bine_dbDesc.first = {};
     }
@@ -332,7 +332,7 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             bine_boundImages.emplace_back(bine_imageId);
             if (bine_imageId) {
                 texture_cache.MarkFound(bine_imageId);
-                texture_cache.GetImage(bine_imageId).binding.is_target = 1u;
+                texture_cache.GetImage(bine_imageId).BindingState().is_target = 1u;
             }
         }
     }
@@ -344,7 +344,7 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
         bine_boundImages.emplace_back(bine_dbDesc.first);
         if (bine_dbDesc.first) {
             texture_cache.MarkFound(bine_dbDesc.first);
-            texture_cache.GetImage(bine_dbDesc.first).binding.is_target = 1u;
+            texture_cache.GetImage(bine_dbDesc.first).BindingState().is_target = 1u;
         }
     } else {
         bine_dbDesc.first = {};
@@ -423,14 +423,14 @@ bool Rasterizer::FastPassBeginUsable(const GraphicsPipeline* bine_pipeline) {
         const auto bine_id = W().pass_target_snap->cb_ids[bine_cb];
         if (bine_id) {
             const auto& bine_image = texture_cache.GetImage(bine_id);
-            if (bine_image.binding.is_bound || bine_image.binding.needs_rebind) {
+            if (bine_image.BindingState().is_bound || bine_image.BindingState().needs_rebind) {
                 return false;
             }
         }
     }
     if (W().pass_target_snap->db_id) {
         const auto& bine_image = texture_cache.GetImage(W().pass_target_snap->db_id);
-        if (bine_image.binding.is_bound || bine_image.binding.needs_rebind) {
+        if (bine_image.BindingState().is_bound || bine_image.BindingState().needs_rebind) {
             return false;
         }
     }
@@ -601,7 +601,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
                     if (bine_normalUsable && bine_id) {
                         const auto& bine_image = texture_cache.GetImage(bine_id);
                         bine_normalUsable =
-                            !bine_image.binding.is_bound && !bine_image.binding.needs_rebind;
+                            !bine_image.BindingState().is_bound && !bine_image.BindingState().needs_rebind;
                     }
                 }
                 ++bine_fastChecked;
@@ -645,7 +645,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
             for (const auto bine_id : bine_signature.ids) {
                 if (bine_usable && bine_id) {
                     const auto& bine_image = texture_cache.GetImage(bine_id);
-                    bine_usable = !bine_image.binding.is_bound && !bine_image.binding.needs_rebind;
+                    bine_usable = !bine_image.BindingState().is_bound && !bine_image.BindingState().needs_rebind;
                 }
             }
             if (bine_usable) {
@@ -726,8 +726,8 @@ bool Rasterizer::ReducedPass(const GraphicsPipeline* bine_pipeline, const DrawBi
         const auto& bine_image = texture_cache.GetImage(id);
         const auto& bine_range = desc.view_info.range;
         // Mip levels of eligible chains have their own proxies (SceneTargets::Get).
-        if (!scene_targets->Eligible(bine_image) || bine_image.binding.is_bound ||
-            bine_image.binding.needs_rebind || bine_range.base.layer ||
+        if (!scene_targets->Eligible(bine_image) || bine_image.BindingState().is_bound ||
+            bine_image.BindingState().needs_rebind || bine_range.base.layer ||
             !bine_sameSize(bine_image, bine_range.base.level)) {
             bine_reduced = false;
         }
@@ -735,7 +735,7 @@ bool Rasterizer::ReducedPass(const GraphicsPipeline* bine_pipeline, const DrawBi
             bine_why += fmt::format(" [{} {}x{} eligible {} bound {} rebind {} level {} layer {}]",
                                vk::to_string(bine_image.info.pixel_format), bine_image.info.size.width,
                                bine_image.info.size.height, scene_targets->Eligible(bine_image),
-                               u32(bine_image.binding.is_bound), u32(bine_image.binding.needs_rebind),
+                               u32(bine_image.BindingState().is_bound), u32(bine_image.BindingState().needs_rebind),
                                bine_range.base.level, bine_range.base.layer);
         }
     }
@@ -776,7 +776,7 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             continue;
         }
         auto* bine_image = &texture_cache.GetImage(image_id);
-        if (bine_image->binding.needs_rebind) {
+        if (bine_image->BindingState().needs_rebind) {
             W().last_targets[bine_cb].generation = ~0ULL; // FindImage may rewrite the description
             image_id = bine_boundImages.emplace_back(texture_cache.FindImage(desc));
             bine_image = &texture_cache.GetImage(image_id);
@@ -805,9 +805,9 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eColorAttachmentRead;
         if (bine_reduced) {
             // The proxy is drawn; the native image is resolved when something reads it.
-        } else if (bine_image->binding.is_bound) {
+        } else if (bine_image->BindingState().is_bound) {
             // Also sampled by this draw: a feedback loop.
-            ASSERT_MSG(!bine_image->binding.force_general,
+            ASSERT_MSG(!bine_image->BindingState().force_general,
                        "Having image both as storage and render target is unsupported");
             runtime.FlushBarriers();
             bine_needsBarrier |= runtime.Transit(
@@ -884,7 +884,7 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
         texture_cache.IsMetaCleared(bine_htileAddress, bine_slice);
     const bool bine_isStencilClear = bine_regs.depth_render_control.stencil_clear_enable;
     texture_cache.TouchMeta(bine_htileAddress, bine_slice, false);
-    ASSERT(bine_desc.view_info.range.extent.levels == 1 && !bine_image.binding.needs_rebind);
+    ASSERT(bine_desc.view_info.range.extent.levels == 1 && !bine_image.BindingState().needs_rebind);
 
     // Read-only depth layouts unless it is also written as storage; stencil writes can be on
     // while depth writes are off.

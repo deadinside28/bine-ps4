@@ -1102,7 +1102,7 @@ bool InfTaaFsr::RedirectColor(VideoCore::ImageId image, const VideoCore::ImageVi
     }
     // A draw that also samples this colour would read and write the same host image: leave it on
     // the game's render-size target instead (the game has no such UI pass; a menu/blur might).
-    if (texture_cache.GetImage(image).binding.is_bound) {
+    if (texture_cache.GetImage(image).BindingState().is_bound) {
         return false;
     }
     // A pass may have sampled the FSR output (a UI blur or the display pass); bring it back to

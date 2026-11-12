@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <array>
 #include <span>
 #include <vector>
@@ -26,6 +27,8 @@ struct RenderState;
 
 class ObjectMotion {
 public:
+    /// Pass workers record draws at once: the history and the motion targets are guarded.
+    std::recursive_mutex mutex;
     ObjectMotion(const Instance& instance, Scheduler& scheduler);
     ~ObjectMotion();
 
@@ -41,12 +44,14 @@ public:
     u32 PrepareInstancedDraw(const DrawInfo& draw, std::span<const u64> hashes, bool static_world);
     /// Small skeletons: whether the bone palette changed (Motion::History::Moving).
     bool Moving(const Motion::History::GateKey& key, u64 palette, Motion::Anchor anchor = {}) {
+        std::scoped_lock lock{mutex};
         return history.Moving(key, palette, anchor);
     }
     /// Index range and topology hash of an indexed draw, reused across frames.
     template <class Scan>
     Motion::IndexRangeCache::Result IndexRange(const Motion::IndexRangeCache::Key& key,
                                                Scan&& scan) {
+        std::scoped_lock lock{mutex};
         return index_ranges.Get(key, frame, scan);
     }
 
@@ -57,7 +62,11 @@ public:
     void OnFrameStart();
     /// BB_MOTION_TRACE=<file> (diagnostics): the frame after the file appears prints its motion draws.
     [[nodiscard]] bool Tracing() const noexcept { return tracing; }
-    void InvalidateHistory() { history.NextFrame(); history.NextFrame(); }
+    void InvalidateHistory() {
+        std::scoped_lock lock{mutex};
+        history.NextFrame();
+        history.NextFrame();
+    }
 
     /// The motion image for the compose pass (layout General after this call) and whether it
     /// holds this frame's vectors at `width` x `height`.

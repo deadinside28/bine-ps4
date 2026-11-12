@@ -3,6 +3,13 @@
 #include "render/pass_runner.h"
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <execinfo.h>
+#include <filesystem>
+#include <sys/syscall.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <cstring>
 
 #include "common/thread.h"
@@ -34,11 +41,54 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
     for (u32 i = 0; i < count; ++i) {
         auto lane = std::make_unique<Lane>();
         lane->worker = std::make_unique<Rasterizer::DrawWorker>();
+        lane->index = i + 1;
         lanes.push_back(std::move(lane));
     }
     for (auto& lane : lanes) {
         Lane* const raw = lane.get();
         raw->thread = std::jthread{[this, raw](std::stop_token stop) { Run(stop, *raw); }};
+    }
+    // BB_EXP_DUMP_WORKERS_AT=seconds (diagnostics): then the stacks of stage B and the workers.
+    if (const int at = int(bb_env_int("BB_EXP_DUMP_WORKERS_AT", 0)); at > 0) {
+        static const int signal_number = SIGRTMIN + 9;
+        struct sigaction action{};
+        action.sa_handler = [](int) {
+            void* frames[32];
+            const int depth = ::backtrace(frames, 32);
+            char name[16]{};
+            ::pthread_getname_np(::pthread_self(), name, sizeof(name));
+            ::write(1, "== stack of ", 12);
+            ::write(1, name, std::strlen(name));
+            ::write(1, "\n", 1);
+            ::backtrace_symbols_fd(frames, depth, 1);
+        };
+        ::sigaction(signal_number, &action, nullptr);
+        auto& texture_cache = rasterizer.texture_cache;
+        std::thread([at, &texture_cache] {
+            std::this_thread::sleep_for(std::chrono::seconds(at));
+            const int owner_mutex = texture_cache.mutex.native_handle()->__data.__owner;
+            std::printf("Pass pool dump: texture cache mutex owner %d\n", owner_mutex);
+            for (const int tid : {owner_mutex}) {
+                if (tid != 0) {
+                    ::syscall(SYS_tgkill, ::getpid(), tid, signal_number);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            }
+            // Every bb:* thread of the process.
+            for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
+                char comm[32]{};
+                if (FILE* f = std::fopen((entry.path() / "comm").c_str(), "r")) {
+                    std::fgets(comm, sizeof(comm), f);
+                    std::fclose(f);
+                }
+                if (std::strncmp(comm, "bb:", 3) != 0) {
+                    continue;
+                }
+                ::syscall(SYS_tgkill, ::getpid(), std::stoi(entry.path().filename().string()),
+                          signal_number);
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }).detach();
     }
 }
 
@@ -196,6 +246,7 @@ void PassRunner::LoadRegisters(Lane& lane, const PassJob& pass) {
 void PassRunner::Run(std::stop_token stop, Lane& lane) {
     Common::SetCurrentThreadName("bb:PassWorker");
     DrawPipe::EnterPassWorker();
+    VideoCore::Image::binding_lane = lane.index;
     // BB_EXP_SHARED_WORKER (experiment): every lane on the first lane's state.
     static const bool shared_worker = bb_env("BB_EXP_SHARED_WORKER") != nullptr;
     Rasterizer::tls_worker = shared_worker ? lanes[0]->worker.get() : lane.worker.get();

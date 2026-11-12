@@ -145,6 +145,12 @@ ImageId TextureCache::InsertImage(const ImageInfo& bine_info) {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& bine_desc, bool bine_exactFmt) {
+    // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
+    // holds the cache lock (one lock: two locks taken in either order deadlocked).
+    std::unique_lock draw_lock{mutex, std::defer_lock};
+    if (Image::binding_lane != 0) {
+        draw_lock.lock();
+    }
     const ImageInfo& bine_info = bine_desc.info;
     ASSERT(bine_info.guest_address != 0);
     std::scoped_lock bine_lock{mutex};
@@ -428,11 +434,11 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
     // The cached image may be a subresource of the requested one.
     if (const s32 bine_mip = bine_old.MipOf(bine_info); bine_mip >= 0) {
         if (const s32 bine_slice = bine_old.SliceOf(bine_info, bine_mip); bine_slice >= 0) {
-            if (bine_cached.binding.is_target) {
+            if (bine_cached.BindingState().is_target) {
                 // A part of it bound as a render target: rebound to the larger image.
-                bine_cached.binding.needs_rebind = 1;
+                bine_cached.BindingState().needs_rebind = 1;
                 if (bine_mergedId) {
-                    GetImage(bine_mergedId).binding.is_target = 1;
+                    GetImage(bine_mergedId).BindingState().is_target = 1;
                 }
                 FreeImage(bine_cacheId);
                 return {bine_mergedId, -1, -1};
@@ -473,8 +479,8 @@ ImageId TextureCache::ExpandImage(const ImageInfo& bine_info, ImageId bine_image
     RefreshImage(bine_image);
     runtime.CopyImage(&bine_source, &bine_image);
     bine_image.suppress_replacement = false;
-    if (bine_source.binding.is_bound || bine_source.binding.is_target) {
-        bine_source.binding.needs_rebind = 1;
+    if (bine_source.BindingState().is_bound || bine_source.BindingState().is_target) {
+        bine_source.BindingState().needs_rebind = 1;
     }
     FreeImage(bine_imageId);
     TrackImage(bine_newId);
@@ -482,6 +488,12 @@ ImageId TextureCache::ExpandImage(const ImageInfo& bine_info, ImageId bine_image
 }
 
 ImageId TextureCache::FindImageLayer(VAddr bine_address, size_t bine_size, u32& bine_layer) {
+    // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
+    // holds the cache lock (one lock: two locks taken in either order deadlocked).
+    std::unique_lock draw_lock{mutex, std::defer_lock};
+    if (Image::binding_lane != 0) {
+        draw_lock.lock();
+    }
     ImageId bine_found{};
     ForEachImageInRegion(bine_address, bine_size, [&](ImageId bine_id, Image& bine_image) {
         const auto& bine_info = bine_image.info;
@@ -501,6 +513,12 @@ ImageId TextureCache::FindImageLayer(VAddr bine_address, size_t bine_size, u32& 
 }
 
 ImageId TextureCache::FindImageFromRange(VAddr bine_address, size_t bine_size, bool bine_ensureValid) {
+    // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
+    // holds the cache lock (one lock: two locks taken in either order deadlocked).
+    std::unique_lock draw_lock{mutex, std::defer_lock};
+    if (Image::binding_lane != 0) {
+        draw_lock.lock();
+    }
     ImageIds bine_candidates;
     ForEachImageInRegion(bine_address, bine_size, [&](ImageId bine_id, Image& bine_image) {
         if (bine_image.info.skip_levels != 0) {
@@ -533,6 +551,12 @@ void TextureCache::QueueDownload(ImageId bine_imageId) {
 
 ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine_desc, ViewMemo* bine_memo,
                                      bool bine_refresh) {
+    // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
+    // holds the cache lock (one lock: two locks taken in either order deadlocked).
+    std::unique_lock draw_lock{mutex, std::defer_lock};
+    if (Image::binding_lane != 0) {
+        draw_lock.lock();
+    }
     Image& bine_image = slot_images[bine_imageId];
     WatchImage(bine_image, bine_refresh ? "texture (refresh)" : "texture (no refresh)");
     if (bine_desc.type == BindingType::Storage) {
@@ -609,6 +633,12 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
 }
 
 ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc& bine_desc) {
+    // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
+    // holds the cache lock (one lock: two locks taken in either order deadlocked).
+    std::unique_lock draw_lock{mutex, std::defer_lock};
+    if (Image::binding_lane != 0) {
+        draw_lock.lock();
+    }
     Image& bine_image = slot_images[bine_imageId];
     BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
     WatchImage(bine_image, "render target");
@@ -635,6 +665,12 @@ ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc&
 }
 
 ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& bine_desc) {
+    // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
+    // holds the cache lock (one lock: two locks taken in either order deadlocked).
+    std::unique_lock draw_lock{mutex, std::defer_lock};
+    if (Image::binding_lane != 0) {
+        draw_lock.lock();
+    }
     Image& bine_image = slot_images[bine_imageId];
     BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
     WatchImage(bine_image, "depth target");

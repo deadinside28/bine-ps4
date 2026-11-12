@@ -87,6 +87,7 @@ private:
     /// One worker thread: its passes (oldest first, mutex), its own packet state, registers and
     /// memos (Rasterizer::tls_worker on its thread).
     struct Lane {
+        u32 index = 0; ///< 1.. (0 is stage B): the image binding marks it uses
         std::condition_variable_any cv; ///< new packets or passes
         std::deque<PassJob*> queue;
         std::unique_ptr<Rasterizer::DrawWorker> worker;
