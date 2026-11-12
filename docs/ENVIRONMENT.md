@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (292)
+## Tuning (293)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -407,6 +407,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VK_SEGMENT_KB` | =N (default 256): recording segment size in KiB |
 | `BB_VMA_BLOCK_MB` | =N (default 64): VMA block size |
 | `BB_VMA_DEDICATED_MB` | =N (default 4): images from this size get dedicated memory |
+| `BB_VO_LABEL_DRAIN` | =0: a display-buffer wait whose label is free already does not drain the draw pipe first (default 1: once a frame the recording side catches up) |
 | `BB_VRAM_FLOOR_IDLE_SECONDS` | =N (default 30): mirror floor idle time before textures make room |
 | `BB_VRAM_IDLE_SECONDS` | =N (default 60): VRAM copies unused this long are given back |
 | `BB_VRAM_LIMIT_MB` | =N: the driver's VRAM budget taken as at most N MiB |

@@ -365,6 +365,7 @@ BB_ENV(BB_VRAM_FLOOR_IDLE_SECONDS, TUNING, "=N (default 30): mirror floor idle t
 BB_ENV(BB_VRAM_IDLE_SECONDS, TUNING, "=N (default 60): VRAM copies unused this long are given back")
 BB_ENV(BB_VRAM_LIMIT_MB, TUNING, "=N: the driver's VRAM budget taken as at most N MiB")
 BB_ENV(BB_VRAM_PRESSURE_IDLE_SECONDS, TUNING, "=N (default 10): under pressure, VRAM groups unused this long go")
+BB_ENV(BB_VO_LABEL_DRAIN, TUNING, "=0: a display-buffer wait whose label is free already does not drain the draw pipe first (default 1: once a frame the recording side catches up)")
 BB_ENV(BB_VRAM_PROMOTE_PERCENT, TUNING, "=N (default 90): no new VRAM copies past this share of the budget")
 BB_ENV(BB_VSHARP_SNAPSHOT, TUNING, "=1: (default off) the draw's V#s resolved by the pipeline selection are reused by the constant ring's copies and the vertex-stream notes, not read again")
 BB_ENV(BB_VULKANINFO, TUNING, "path of vulkaninfo for the launcher")

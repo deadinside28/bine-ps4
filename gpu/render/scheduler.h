@@ -182,6 +182,9 @@ public:
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         ProducerScope bine_producer{*this, "CommandBuffer"};
+        if (tls_stream != nullptr) {
+            ReportInStream("CommandBuffer");
+        }
         if (!workers.empty() && !direct_mode) {
             EnterDirectMode();
             direct_recordings.fetch_add(1, std::memory_order_relaxed);
@@ -539,10 +542,10 @@ private:
         return *S().record_chunk;
     }
     RecordChunk& OrderedChunk() {
-        if (!ordered_chunk) [[unlikely]] {
-            ordered_chunk = AcquireChunk();
+        if (!S().ordered_chunk) [[unlikely]] {
+            S().ordered_chunk = AcquireChunk();
         }
-        return *ordered_chunk;
+        return *S().ordered_chunk;
     }
 
     /// Waits for the recording threads, then records on this thread into the current segment's
@@ -577,6 +580,9 @@ private:
     template <typename Func>
     void RecordOrdered(Func&& bine_func) {
         ProducerScope bine_producer{*this, "RecordOrdered"};
+        if (tls_stream != nullptr) {
+            ReportInStream("RecordOrdered");
+        }
         if (OrderedInline()) {
             bine_func();
             return;
@@ -589,8 +595,8 @@ private:
         auto bine_command = [bine_func = std::forward<Func>(bine_func)](vk::CommandBuffer) mutable { bine_func(); };
         if (!OrderedChunk().Push(std::move(bine_command))) {
             auto bine_full = AcquireChunk();
-            ordered_chunk.swap(bine_full);
-            ordered_full.push_back(std::move(bine_full));
+            S().ordered_chunk.swap(bine_full);
+            S().ordered_full.push_back(std::move(bine_full));
             const bool bine_pushed = OrderedChunk().Push(std::move(bine_command));
             ASSERT(bine_pushed);
         }
@@ -601,6 +607,7 @@ private:
     /// Whether the oldest ordered chunk may run: the commands handed over before it are
     /// recorded (with recorder_mutex held).
     [[nodiscard]] bool OrderedReady() const;
+    [[nodiscard]] std::deque<std::unique_ptr<RecordChunk>>::const_iterator NextOrdered() const;
 
     void RecorderThread(std::stop_token bine_stoken, u32 bine_index);
 
@@ -652,8 +659,7 @@ private:
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
-    std::unique_ptr<RecordChunk> ordered_chunk;
-    std::vector<std::unique_ptr<RecordChunk>> ordered_full;
+    u64 next_batch_seq = 1; ///< recorder_mutex
     std::mutex recorder_mutex;
     std::condition_variable_any recorder_idle_cv;
     std::deque<std::unique_ptr<RecordChunk>> ordered_queue; ///< guarded by recorder_mutex
@@ -703,6 +709,9 @@ public:
         std::unique_ptr<RecordChunk> record_chunk;
         std::vector<std::unique_ptr<RecordChunk>> full_chunks;
         size_t segment_bytes = 0; ///< closures of the current segment handed over or retired
+        /// Ordered tasks recorded in this stream, run after its commands handed over before them.
+        std::unique_ptr<RecordChunk> ordered_chunk;
+        std::vector<std::unique_ptr<RecordChunk>> ordered_full;
         /// A pass worker's stream: the segment reserved for it and that segment's submission
         /// (the main stream uses current_segment and batch).
         u32 segment = 0;
@@ -737,6 +746,8 @@ public:
     /// Ends the stream's render pass and command buffer and hands its chunks over; the segment
     /// may then be recorded and submitted. On the thread that entered it.
     void SealStream();
+    /// Diagnostics: a pass worker reached `what` (once per kind, with the call stack).
+    static void ReportInStream(const char* what);
     [[nodiscard]] bool InStream() const noexcept {
         return tls_stream != nullptr;
     }

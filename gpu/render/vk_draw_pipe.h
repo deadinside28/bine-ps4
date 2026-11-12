@@ -60,6 +60,10 @@ public:
         wake.notify_one();
     }
 
+    /// Called on stage B before it sleeps waiting for packets (the pass pool closes its open pass).
+    void SetIdleHandler(void (*handler)(void*)) noexcept {
+        idle_handler = handler;
+    }
     /// True on the draw recording thread (and on a pass worker running its packets).
     [[nodiscard]] static bool OnStageB() noexcept {
         return on_stage_b;
@@ -350,6 +354,11 @@ private:
                     }
                     __builtin_ia32_pause();
                     if (!(spins & 255) && std::chrono::steady_clock::now() >= spin_until) {
+                        // About to sleep: whatever stage B keeps open for more packets (a pass
+                        // handed to a pass worker) ends here, before anyone waits for it.
+                        if (idle_handler != nullptr) {
+                            idle_handler(context);
+                        }
                         const u32 seen = wake.load(std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&
@@ -455,6 +464,8 @@ private:
     std::vector<std::jthread> resolvers;
 
     static inline thread_local bool on_stage_b = false;
+    /// Stage B, before it sleeps for want of packets (SetIdleHandler).
+    void (*idle_handler)(void*) = nullptr;
     static inline thread_local u64 worker_packet = 0; ///< a pass worker's packet (SetWorkerPacket)
     Handler handler;
     void* context;

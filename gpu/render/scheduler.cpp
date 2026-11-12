@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <execinfo.h>
+#include <set>
+#include <tuple>
 #include <string>
 #include <unordered_map>
 
@@ -127,7 +129,7 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     // BB_VK_RECORD_THREAD=0 records on the calling thread.
     if (threaded_recording && !bb_env_off("BB_VK_RECORD_THREAD")) {
         S().record_chunk = AcquireChunk();
-        ordered_chunk = AcquireChunk();
+        S().ordered_chunk = AcquireChunk();
         // A segment of ~256 KiB of closures is ~240 draws: a frame of ~700 draws gives each
         // recording thread one or two segments, and the render passes a cut reopens stay few.
         // On inFAMOUS's ~12,000-draw bridge, 64 KiB made ~73 vkQueueSubmit ioctls a frame;
@@ -648,21 +650,21 @@ void Scheduler::HandOver() {
         ReportProducer("REENTERED recording", u32(gettid()), inside, "HandOver");
     }
     ProducerScope producer{*this, "HandOver"};
-    if (!S().record_chunk || !ordered_chunk) {
+    if (!S().record_chunk || !S().ordered_chunk) {
         // Left behind by another HandOver interrupted between handing a chunk over and
         // taking a new one (see ProducerScope). Recover instead of dereferencing null.
         ReportProducer("HandOver without a current chunk", producer_tid.load(), "?", "HandOver");
         if (!S().record_chunk) {
             S().record_chunk = AcquireChunk();
         }
-        if (!ordered_chunk) {
-            ordered_chunk = AcquireChunk();
+        if (!S().ordered_chunk) {
+            S().ordered_chunk = AcquireChunk();
         }
     }
     const bool commands = !S().full_chunks.empty() || !S().record_chunk->Empty();
     // A pass worker's stream hands over commands only; ordered tasks stay on the main stream.
     const bool ordered =
-        tls_stream == nullptr && (!ordered_full.empty() || !ordered_chunk->Empty());
+        !S().ordered_full.empty() || !S().ordered_chunk->Empty();
     if (!commands && !ordered) {
         return;
     }
@@ -673,7 +675,7 @@ void Scheduler::HandOver() {
     // recorder_mutex) and swapped in below: record_chunk and ordered_chunk are never null, not
     // even for a fault handler recording on this thread meanwhile (issue #100).
     std::unique_ptr<RecordChunk> next_record = S().record_chunk->Empty() ? nullptr : AcquireChunk();
-    std::unique_ptr<RecordChunk> next_ordered = !ordered || ordered_chunk->Empty() ? nullptr : AcquireChunk();
+    std::unique_ptr<RecordChunk> next_ordered = !ordered || S().ordered_chunk->Empty() ? nullptr : AcquireChunk();
     const u32 segment = HandSegment();
     SubmissionBatch* const hand_batch = HandBatch();
     Worker& worker = *workers[segment % workers.size()];
@@ -706,11 +708,11 @@ void Scheduler::HandOver() {
                 chunk->after = hand_batch->handed[segment];
                 ordered_queue.push_back(std::move(chunk));
             };
-            for (auto& chunk : ordered_full) {
+            for (auto& chunk : S().ordered_full) {
                 queue(std::move(chunk));
             }
             if (next_ordered) {
-                ordered_chunk.swap(next_ordered); // next_ordered: the chunk handed over
+                S().ordered_chunk.swap(next_ordered); // next_ordered: the chunk handed over
                 queue(std::move(next_ordered));
             }
             ordered_queued.store(ordered_queue.size(), std::memory_order_release);
@@ -724,7 +726,7 @@ void Scheduler::HandOver() {
         }
     }
     S().full_chunks.clear();
-    ordered_full.clear();
+    S().ordered_full.clear();
     // A busy thread picks the new chunks up by itself: waking it is a syscall per draw.
     if (wake) {
         worker.cv.notify_one();
@@ -744,11 +746,25 @@ bool Scheduler::RecordingIdle() const {
     return true;
 }
 
+std::deque<std::unique_ptr<RecordChunk>>::const_iterator Scheduler::NextOrdered() const {
+    // Oldest first by the stream's order (submission, segment, position in it), not by when it
+    // was handed over: a pass worker hands its tasks over while later segments' are queued.
+    auto best = ordered_queue.begin();
+    for (auto it = ordered_queue.begin(); it != ordered_queue.end(); ++it) {
+        const RecordChunk& a = **it;
+        const RecordChunk& b = **best;
+        if (std::tuple{a.batch->seq, a.segment, a.after} < std::tuple{b.batch->seq, b.segment, b.after}) {
+            best = it;
+        }
+    }
+    return best;
+}
+
 bool Scheduler::OrderedReady() const {
     if (ordered_queue.empty() || ordered_running) {
         return false;
     }
-    const RecordChunk& next = *ordered_queue.front();
+    const RecordChunk& next = **NextOrdered();
     for (u32 i = 0; i < next.segment; ++i) {
         // A segment a pass worker has not sealed may still grow.
         if (next.batch->open[i] != 0 || next.batch->recorded[i] != next.batch->handed[i]) {
@@ -895,8 +911,9 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             if (OrderedReady()) {
                 // Every chunk whose commands are recorded, in order.
                 do {
-                    ordered.push_back(std::move(ordered_queue.front()));
-                    ordered_queue.pop_front();
+                    const auto next = NextOrdered();
+                    ordered.push_back(std::move(const_cast<std::unique_ptr<RecordChunk>&>(*next)));
+                    ordered_queue.erase(next);
                 } while (OrderedReady());
                 ordered_running = true;
                 ordered_queued.store(ordered_queue.size(), std::memory_order_release);
@@ -997,6 +1014,7 @@ SubmissionBatch* Scheduler::AcquireBatch() {
         free_batches.pop_back();
     }
     next->Reset();
+    next->seq = next_batch_seq++;
     return next;
 }
 
@@ -1276,6 +1294,24 @@ void Scheduler::PriorityOpsThread(std::stop_token stop) {
         }
         op.callback();
     }
+}
+
+} // namespace Vulkan
+
+namespace Vulkan {
+
+void Scheduler::ReportInStream(const char* what) {
+    static std::mutex mutex;
+    static std::set<std::string> seen;
+    std::scoped_lock lk{mutex};
+    if (seen.size() >= 16 || !seen.insert(what).second) {
+        return;
+    }
+    std::printf("Pass pool: %s from inside a pass\n", what);
+    void* frames[24];
+    const int depth = ::backtrace(frames, 24);
+    std::fflush(stdout);
+    ::backtrace_symbols_fd(frames, depth, 1);
 }
 
 } // namespace Vulkan
