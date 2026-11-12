@@ -1114,7 +1114,10 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         // The recording thread catches up here once a frame, whether the buffer is free already
         // or not: decoding frames ahead of it (no drain when the label was free) was followed by
         // GPU hangs in another game (indirect draws with garbage arguments).
-        if (rasterizer) {
+        // BB_VO_LABEL_DRAIN=0: no catch-up when the buffer is free already (the recording side
+        // keeps working on the frame while this thread decodes the next one).
+        static const bool drain_free = !bb_env_off("BB_VO_LABEL_DRAIN");
+        if (rasterizer && (drain_free || !wait.Test(regs.reg_array.data()))) {
             rasterizer->DrainDrawPipe(u32(Op::WaitRegMem));
         }
         if (stats) {

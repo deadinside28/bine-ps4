@@ -591,6 +591,8 @@ private:
     /// BB_PASS_POOL=worker, stage B: hands a draw or dispatch packet to the pass worker (true) or
     /// lets it run here (a task, after the worker is idle; no free segment).
     bool RoutePacket(const u8* bine_packet, u32 bine_size);
+    /// BB_PASS_POOL=worker: stage B is about to sleep for want of packets: the open pass ends.
+    static void OnPipeIdle(void* bine_rasterizer);
     struct RingBinding;
     /// Stage A ring entries: one per guest buffer of the old walker (`NUM_BUFFERS`) or, for a
     /// pure-v2 stage with no old buffer list, one per plan V# (also capped by the plan's

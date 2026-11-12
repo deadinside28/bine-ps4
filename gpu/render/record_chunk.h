@@ -25,6 +25,7 @@ struct SubmissionBatch {
     /// Pass pool: the segment is reserved for a pass worker that has not sealed it yet (its
     /// handed count is not final). Guarded by the scheduler's recorder_mutex.
     std::array<u8, MaxSegments> open{};
+    u64 seq = 0; ///< the submissions' order (ordered tasks run oldest first)
     void Reset() {
         segments.fill({});
         handed.fill(0);

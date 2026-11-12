@@ -2109,6 +2109,7 @@ std::array<u64, TaskKinds> task_cycles{}, task_counts{};
 bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     if (!pass_runner) {
         pass_runner = std::make_unique<PassRunner>(*this, scheduler, *draw_pipe);
+        draw_pipe->SetIdleHandler(&Rasterizer::OnPipeIdle);
     }
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         // A task runs here, in order: after every packet handed over so far.
@@ -2167,6 +2168,15 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     }
     pass_runner->Append(open_pass, data, size, draw_pipe->RunningPacket());
     return true;
+}
+
+void Rasterizer::OnPipeIdle(void* context) {
+    auto& self = *static_cast<Rasterizer*>(context);
+    if (self.open_pass != nullptr) {
+        self.pass_runner->Close(self.open_pass);
+        self.open_pass = nullptr;
+        PassPool::EndPass();
+    }
 }
 
 void Rasterizer::RunPassPacket(void* context, const u8* data, u32 size) {
