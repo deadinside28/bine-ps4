@@ -485,8 +485,20 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
         BumpImageStateEpoch();
         return;
     }
-    auto& whole = backing->state;
-    auto& parts = backing->subresource_states;
+    const State target_state{dst_layout, dst_stage, dst_mask};
+    LayoutState* layouts = backing;
+    if (tls_shadows != nullptr) {
+        // A pass worker: the first use in its pass assumes the image arrives as asked (the
+        // stitcher transitions it before the pass); later ones are tracked from the shadow.
+        bool created = false;
+        layouts = &Shadow(target_state, created);
+        if (created) {
+            BumpImageStateEpoch();
+            return;
+        }
+    }
+    auto& whole = layouts->state;
+    auto& parts = layouts->subresource_states;
     const bool partial = range && (range->base != SubresourceBase{} ||
                                    range->extent != info.resources);
     const State target{dst_layout, dst_stage, dst_mask};
@@ -506,7 +518,7 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     };
 
     if (!partial && parts.empty()) {
-        backing->settled = false;
+        layouts->settled = false;
         const bool changed = NeedsBarrier(whole, dst_layout, dst_mask) || !(whole == target);
         if (NeedsBarrier(whole, dst_layout, dst_mask)) {
             barrier(whole, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS);
@@ -567,8 +579,8 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
         parts.assign(info.resources.levels * num_layers, whole);
     }
     const SubresourceRange walk = partial ? *range : SubresourceRange{{}, info.resources};
-    if (backing->settled && backing->settled_state == target &&
-        (backing->settled_uniform || backing->settled_range == walk) &&
+    if (layouts->settled && layouts->settled_state == target &&
+        (layouts->settled_uniform || layouts->settled_range == walk) &&
         !NeedsBarrier(target, dst_layout, dst_mask)) {
         if (!(whole == target)) {
             whole = target;
@@ -579,7 +591,7 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     // After the walk every part is in `target` when the rest was in it already.
     const bool uniform_after =
         walk == SubresourceRange{{}, info.resources} || (fresh && whole == target) ||
-        (backing->settled && backing->settled_uniform && backing->settled_state == target);
+        (layouts->settled && layouts->settled_uniform && layouts->settled_state == target);
     const u32 first_level = walk.base.level;
     const u32 end_level = first_level + walk.extent.levels;
     const u32 first_layer = walk.base.layer;
@@ -603,15 +615,37 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     if (!partial) {
         parts.clear(); // all in one state: whole-image transitions again
     }
-    backing->settled = partial;
-    backing->settled_range = walk;
-    backing->settled_state = target;
-    backing->settled_uniform = partial && uniform_after;
+    layouts->settled = partial;
+    layouts->settled_range = walk;
+    layouts->settled_state = target;
+    layouts->settled_uniform = partial && uniform_after;
     const bool whole_changed = !(whole == target);
     whole = target;
     if (whole_changed || out.size() != barriers_before) {
         BumpImageStateEpoch();
     }
+}
+
+Image::LayoutState& Image::Shadow(const State& need, bool& created) {
+    auto& shadows = *tls_shadows;
+    const auto [it, inserted] = shadows.index.try_emplace(backing, u32(shadows.entries.size()));
+    created = inserted;
+    if (inserted) {
+        LayoutState state;
+        state.state = need;
+        shadows.entries.push_back({this, backing, std::move(state), need});
+    }
+    return shadows.entries[it->second].state;
+}
+
+const Image::LayoutState& Image::Layouts() const {
+    if (tls_shadows == nullptr || backing == nullptr) {
+        return *backing;
+    }
+    // Read before any transition in the pass: it is assumed to arrive in the whole state the
+    // image has now (the stitcher makes it so).
+    bool created = false;
+    return const_cast<Image*>(this)->Shadow(backing->state, created);
 }
 
 } // namespace VideoCore

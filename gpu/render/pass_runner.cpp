@@ -60,7 +60,7 @@ PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched)
     if (!pass) {
         pass = std::make_unique<PassJob>();
     }
-    if (!scheduler.ReservePassSegment(pass->stream)) {
+    if (!scheduler.ReservePassSegment(pass->stream, &pass->prologue)) {
         std::scoped_lock lk{mutex};
         free_passes.push_back(std::move(pass));
         return nullptr;
@@ -70,6 +70,12 @@ PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched)
     pass->entered = false;
     pass->closed = false;
     pass->lane = next_lane++ % u32(lanes.size());
+    pass->shadows.Clear();
+    {
+        std::scoped_lock lk{stitch_mutex};
+        pass->sealed = false;
+        order.push_back(pass.get());
+    }
     pass->snap_all = touched.all;
     pass->snap_blocks.clear();
     pass->snap_words.clear();
@@ -116,6 +122,55 @@ bool PassRunner::LanesIdle() const {
 void PassRunner::WaitIdle() {
     std::unique_lock lk{mutex};
     idle_cv.wait(lk, [this] { return LanesIdle(); });
+}
+
+void PassRunner::Finished(PassJob& pass) {
+    std::scoped_lock lk{stitch_mutex};
+    pass.sealed = true;
+    while (!order.empty() && order.front()->sealed) {
+        PassJob* const front = order.front();
+        order.pop_front();
+        Stitch(*front);
+        std::scoped_lock free_lk{mutex};
+        free_passes.emplace_back(front);
+    }
+}
+
+void PassRunner::Stitch(PassJob& pass) {
+    // In the segments' order, on whichever worker sealed the last pass before it: the images go
+    // from the state the passes before left them in to what this pass assumed at its first use of
+    // each, and then take the states it left them in.
+    VideoCore::Image::Barriers images;
+    for (auto& entry : pass.shadows.entries) {
+        if (entry.image->backing != entry.backing) {
+            continue; // the image moved to another backing meanwhile
+        }
+        entry.image->GetBarriers(images, entry.need.layout, entry.need.access_mask,
+                                 entry.need.pl_stage);
+        static_cast<VideoCore::Image::LayoutState&>(
+            *const_cast<VideoCore::Image::BackingImage*>(entry.backing)) = entry.state;
+    }
+    if (!pass.shadows.entries.empty()) {
+        VideoCore::BumpImageStateEpoch();
+    }
+    scheduler.EnterStream(pass.prologue);
+    std::vector<vk::ImageMemoryBarrier2> list(images.begin(), images.end());
+    scheduler.Record([list = std::move(list)](vk::CommandBuffer cmdbuf) {
+        // Everything before (other passes recorded later on other workers) is done first.
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmdbuf.pipelineBarrier2({
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &barrier,
+            .imageMemoryBarrierCount = u32(list.size()),
+            .pImageMemoryBarriers = list.data(),
+        });
+    });
+    scheduler.SealStream();
 }
 
 void PassRunner::LoadRegisters(Lane& lane, const PassJob& pass) {
@@ -165,9 +220,8 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                     scheduler.EnterStream(pass.stream);
                     pass.barriers = {};
                     Runtime::tls_barriers = &pass.barriers;
-                    // The pass starts after everything before it in the queue: earlier passes may
-                    // have been recorded later on other workers, with their own barrier state.
-                    RecordFullBarrier(scheduler);
+                    // Its prologue (the stitcher) brings the images in and puts a barrier first.
+                    VideoCore::Image::tls_shadows = &pass.shadows;
                     pass.entered = true;
                 }
                 DrawPipe::SetWorkerPacket(packet.number);
@@ -186,6 +240,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 owners.lock();
             }
             Runtime::tls_barriers = nullptr;
+            VideoCore::Image::tls_shadows = nullptr;
             if (scheduler.InStream()) {
                 scheduler.SealStream();
             } else if (!pass.entered) {
@@ -194,10 +249,10 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 scheduler.EnterStream(pass.stream);
                 scheduler.SealStream();
             }
+            Finished(pass);
         }
         lk.lock();
         lane.queue.pop_front();
-        free_passes.emplace_back(&pass);
         idle_cv.notify_all();
     }
 }

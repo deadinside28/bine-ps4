@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include <boost/container/small_vector.hpp>
@@ -144,7 +145,7 @@ struct Image {
     }
     /// The layout of the image the bindings sample: the replacement keeps its own state.
     vk::ImageLayout GetStateLayout() const {
-        return replacement ? replacement->state_layout : backing->state.layout;
+        return replacement ? replacement->state_layout : Layouts().state.layout;
     }
     /// BB_TEX_STATE_FAST: the whole image (no subresource parts) already has this layout, access
     /// and stage, so a transition request would change nothing at all. Compared exactly: other
@@ -156,8 +157,12 @@ struct Image {
             return replacement->state_layout == bine_layout && replacement->state_access == bine_access &&
                    replacement->state_stage == bine_stage;
         }
-        return backing && backing->subresource_states.empty() && backing->state.layout == bine_layout &&
-               backing->state.access_mask == bine_access && backing->state.pl_stage == bine_stage;
+        if (!backing) {
+            return false;
+        }
+        const LayoutState& layouts = Layouts();
+        return layouts.subresource_states.empty() && layouts.state.layout == bine_layout &&
+               layouts.state.access_mask == bine_access && layouts.state.pl_stage == bine_stage;
     }
     vk::Format GetViewFormat() const {
         return replacement ? replacement->format : info.pixel_format;
@@ -254,8 +259,8 @@ struct Image {
 
         bool operator==(const State&) const = default;
     };
-    struct BackingImage {
-        HostImage image;
+    /// The layout and access state of an image's backing (GetBarriers).
+    struct LayoutState {
         State state;
         /// Per level and layer once parts of it were transitioned on their own.
         std::vector<State> subresource_states;
@@ -269,12 +274,39 @@ struct Image {
         /// range in that state needs no walk either (a cube array sampled a few faces at a time by
         /// ~230 draws a frame, 48 parts walked each).
         bool settled_uniform = false;
+    };
+    struct BackingImage : LayoutState {
+        HostImage image;
         boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
         boost::container::small_vector<ImageViewId, 4> image_view_ids;
         u32 last_view = 0; ///< index of the view FindView returned last
         u32 num_samples;
     };
     std::deque<BackingImage> backing_images;
+    /// bbport pass pool (docs/PASS_POOL.ru.md): the layout states a pass worker's pass sees. An
+    /// image's first use in the pass assumes it arrives in `need` (the stitcher transitions it
+    /// there before the pass, in the segments' order) and is tracked from there; the pass's last
+    /// states become the image's own once the pass is stitched.
+    struct LayoutShadows {
+        struct Entry {
+            Image* image;
+            const BackingImage* backing;
+            LayoutState state;
+            State need;
+        };
+        std::vector<Entry> entries;
+        std::unordered_map<const BackingImage*, u32> index;
+        void Clear() {
+            entries.clear();
+            index.clear();
+        }
+    };
+    static inline thread_local LayoutShadows* tls_shadows = nullptr;
+    /// The pass's shadow of this image's backing (`created`: made now, assuming `need`).
+    LayoutState& Shadow(const State& need, bool& created);
+    /// The layout state this thread sees: its pass's shadow (made from the backing's whole state
+    /// on first use) or the backing's own.
+    [[nodiscard]] const LayoutState& Layouts() const;
     boost::container::static_vector<u64, 16> mip_hashes{};
     /// The texture upload budget (TextureCache::RefreshImage): its levels below this one are not
     /// uploaded yet, its sampled views start at it (min LOD). 0: all uploaded.
