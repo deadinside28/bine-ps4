@@ -317,7 +317,7 @@ public:
         ++chunk_epoch;
     }
     [[nodiscard]] const void* LastRecordedCommand() const noexcept {
-        return record_chunk ? record_chunk->LastCommand() : nullptr;
+        return S().record_chunk ? S().record_chunk->LastCommand() : nullptr;
     }
     void* TryAllocateCurrentChunk(size_t bine_bytes, size_t bine_align) {
         ProducerScope bine_producer{*this, "TryAllocateCurrentChunk"};
@@ -339,7 +339,7 @@ public:
     /// Bytes recorded into the current chunk (BB_DRAW_SPLIT=verify: did preparation record?).
     /// Producer thread only.
     [[nodiscard]] size_t CurrentRecordBytes() const noexcept {
-        return record_chunk ? record_chunk->Size() : 0;
+        return S().record_chunk ? S().record_chunk->Size() : 0;
     }
 
     /// Makes room for `bytes` of RecordData() plus the command that uses them in the current
@@ -522,10 +522,10 @@ private:
         ProducerScope bine_producer{*this, "RetireChunk"};
         ++chunk_epoch;
         auto bine_full = AcquireChunk();
-        record_chunk.swap(bine_full);
+        S().record_chunk.swap(bine_full);
         if (bine_full) {
-            segment_bytes += bine_full->Size();
-            full_chunks.push_back(std::move(bine_full));
+            S().segment_bytes += bine_full->Size();
+            S().full_chunks.push_back(std::move(bine_full));
         }
     }
 
@@ -533,10 +533,10 @@ private:
     /// records on this thread while one is replaced still finds one; a null one (a build without
     /// that, issue #100: a read of RecordChunk::Capacity at address 0x20000) is replaced here.
     RecordChunk& CurrentChunk() {
-        if (!record_chunk) [[unlikely]] {
-            record_chunk = AcquireChunk();
+        if (!S().record_chunk) [[unlikely]] {
+            S().record_chunk = AcquireChunk();
         }
-        return *record_chunk;
+        return *S().record_chunk;
     }
     RecordChunk& OrderedChunk() {
         if (!ordered_chunk) [[unlikely]] {
@@ -651,10 +651,7 @@ private:
     std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
-    size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
-    std::unique_ptr<RecordChunk> record_chunk;
-    std::vector<std::unique_ptr<RecordChunk>> full_chunks;
     std::unique_ptr<RecordChunk> ordered_chunk;
     std::vector<std::unique_ptr<RecordChunk>> ordered_full;
     std::mutex recorder_mutex;
@@ -701,6 +698,10 @@ private:
     /// the render pass and dynamic state it leaves open. The producer uses main_stream; a pass
     /// worker sets tls_stream to its own.
     struct RecordStream {
+        /// The chunk commands go into now, and the full ones not handed over yet.
+        std::unique_ptr<RecordChunk> record_chunk;
+        std::vector<std::unique_ptr<RecordChunk>> full_chunks;
+        size_t segment_bytes = 0; ///< closures of the current segment handed over or retired
         DynamicState dynamic_state;
         RenderState render_state;
         bool is_rendering = false;

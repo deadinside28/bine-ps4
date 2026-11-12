@@ -125,7 +125,7 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
         instance, threaded_recording ? "draws: game and presenter" : "presentation");
     // BB_VK_RECORD_THREAD=0 records on the calling thread.
     if (threaded_recording && !bb_env_off("BB_VK_RECORD_THREAD")) {
-        record_chunk = AcquireChunk();
+        S().record_chunk = AcquireChunk();
         ordered_chunk = AcquireChunk();
         // A segment of ~256 KiB of closures is ~240 draws: a frame of ~700 draws gives each
         // recording thread one or two segments, and the render passes a cut reopens stay few.
@@ -470,7 +470,7 @@ void Scheduler::KickRecording(bool force) {
         MaybeSplit();
     }
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
-    if (!force && full_chunks.empty() && CurrentChunk().Size() < 32 * 1024) {
+    if (!force && S().full_chunks.empty() && CurrentChunk().Size() < 32 * 1024) {
         return;
     }
     HandOver();
@@ -482,7 +482,7 @@ void Scheduler::MaybeSplit() {
         return;
     }
     // Cutting inside a render pass closes and reopens it: only after a longer stretch.
-    const size_t bytes = segment_bytes + CurrentChunk().Size();
+    const size_t bytes = S().segment_bytes + CurrentChunk().Size();
     if (bytes < (S().is_rendering ? 2 * split_bytes : split_bytes)) {
         return;
     }
@@ -507,7 +507,7 @@ void Scheduler::MaybeSplit() {
     HandOver();
     ++current_segment;
     batch->segments[current_segment] = vk::CommandBuffer{};
-    segment_bytes = 0;
+    S().segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     // The next command buffer starts without dynamic state: the next draw sets all of it.
     // Everything else (pipeline, vertex and index buffers, descriptors, push constants) every
@@ -524,7 +524,7 @@ void Scheduler::CutSegment() {
         BbToggle::Disabled(BbToggle::ParallelRecording)) {
         return;
     }
-    const size_t bytes = segment_bytes + CurrentChunk().Size();
+    const size_t bytes = S().segment_bytes + CurrentChunk().Size();
     CarrySuspend(false);
     if (async_submit) {
         // Its recording thread ends the segment's command buffer (the pool is that thread's).
@@ -533,7 +533,7 @@ void Scheduler::CutSegment() {
     HandOver();
     ++current_segment;
     batch->segments[current_segment] = vk::CommandBuffer{};
-    segment_bytes = 0;
+    S().segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
@@ -558,18 +558,18 @@ void Scheduler::HandOver() {
         ReportProducer("REENTERED recording", u32(gettid()), inside, "HandOver");
     }
     ProducerScope producer{*this, "HandOver"};
-    if (!record_chunk || !ordered_chunk) {
+    if (!S().record_chunk || !ordered_chunk) {
         // Left behind by another HandOver interrupted between handing a chunk over and
         // taking a new one (see ProducerScope). Recover instead of dereferencing null.
         ReportProducer("HandOver without a current chunk", producer_tid.load(), "?", "HandOver");
-        if (!record_chunk) {
-            record_chunk = AcquireChunk();
+        if (!S().record_chunk) {
+            S().record_chunk = AcquireChunk();
         }
         if (!ordered_chunk) {
             ordered_chunk = AcquireChunk();
         }
     }
-    const bool commands = !full_chunks.empty() || !record_chunk->Empty();
+    const bool commands = !S().full_chunks.empty() || !S().record_chunk->Empty();
     const bool ordered = !ordered_full.empty() || !ordered_chunk->Empty();
     if (!commands && !ordered) {
         return;
@@ -580,22 +580,22 @@ void Scheduler::HandOver() {
     // The chunks that take the current ones' places, taken first (AcquireChunk locks
     // recorder_mutex) and swapped in below: record_chunk and ordered_chunk are never null, not
     // even for a fault handler recording on this thread meanwhile (issue #100).
-    std::unique_ptr<RecordChunk> next_record = record_chunk->Empty() ? nullptr : AcquireChunk();
+    std::unique_ptr<RecordChunk> next_record = S().record_chunk->Empty() ? nullptr : AcquireChunk();
     std::unique_ptr<RecordChunk> next_ordered = ordered_chunk->Empty() ? nullptr : AcquireChunk();
     Worker& worker = *workers[current_segment % workers.size()];
     bool wake = false;
     {
         std::scoped_lock lk{recorder_mutex};
         if (commands) {
-            for (auto& chunk : full_chunks) {
+            for (auto& chunk : S().full_chunks) {
                 chunk->segment = current_segment;
                 chunk->batch = batch;
                 worker.queue.push_back(std::move(chunk));
                 ++batch->handed[current_segment];
             }
             if (next_record) {
-                record_chunk.swap(next_record); // next_record: the chunk handed over
-                segment_bytes += next_record->Size();
+                S().record_chunk.swap(next_record); // next_record: the chunk handed over
+                S().segment_bytes += next_record->Size();
                 next_record->segment = current_segment;
                 next_record->batch = batch;
                 worker.queue.push_back(std::move(next_record));
@@ -629,7 +629,7 @@ void Scheduler::HandOver() {
             }
         }
     }
-    full_chunks.clear();
+    S().full_chunks.clear();
     ordered_full.clear();
     // A busy thread picks the new chunks up by itself: waking it is a syscall per draw.
     if (wake) {
@@ -691,7 +691,7 @@ void Scheduler::EnterDirectMode() {
         }
         // A segment nothing was handed to yet is not begun: it becomes the direct one.
         const bool untouched =
-            batch->handed[current_segment] == 0 && full_chunks.empty() && CurrentChunk().Empty();
+            batch->handed[current_segment] == 0 && S().full_chunks.empty() && CurrentChunk().Empty();
         if (!untouched) {
             // Its recording thread ends the segment's command buffer (the pool is that thread's).
             Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
@@ -704,7 +704,7 @@ void Scheduler::EnterDirectMode() {
         }
         current_cmdbuf = BeginCommandBuffer(*direct_pool);
         batch->segments[current_segment] = current_cmdbuf;
-        segment_bytes = 0;
+        S().segment_bytes = 0;
         direct_mode = true;
         direct_segment = true;
         S().dynamic_state.Invalidate();
@@ -737,7 +737,7 @@ void Scheduler::LeaveDirectSegment() {
     ++current_segment;
     S().pass_split_pending = false; // the direct segment ended the stream (BB_PASS_MT)
     batch->segments[current_segment] = vk::CommandBuffer{};
-    segment_bytes = 0;
+    S().segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
@@ -923,7 +923,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
         batch->segments[0] = current_cmdbuf;
     }
     current_segment = 0;
-    segment_bytes = 0;
+    S().segment_bytes = 0;
     S().pass_split_pending = false; // a new submission: the old segment ended with the previous one
     active_worker.store(0, std::memory_order_relaxed);
 
