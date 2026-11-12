@@ -168,10 +168,20 @@ public:
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr bine_deviceAddr, u32 bine_size,
                                                              bool bine_isWritten,
                                                              bool bine_isTexelBuffer = false) {
+        // BB_PASS_POOL=worker: pass workers and the sequencer find buffers at once, and the
+        // layer's range sets and maps are not thread-safe (a double free in RangeSet::Add):
+        // one lock, the texture cache's, which the two caches already take in nested calls.
+        std::unique_lock<std::recursive_mutex> bine_lk{PoolMutex(), std::defer_lock};
+        if (PoolConcurrent()) {
+            bine_lk.lock();
+        }
         const auto bine_result = ObtainBufferImpl(bine_deviceAddr, bine_size, bine_isWritten, bine_isTexelBuffer);
         NoteBoundBufferRead(bine_result.first, bine_deviceAddr, bine_size);
         return bine_result;
     }
+    /// Whether pass workers may run (BB_PASS_POOL=worker), and the lock they share.
+    static bool PoolConcurrent();
+    std::recursive_mutex& PoolMutex();
     /// Replays ObtainBuffer's in-place read note when a caller reuses a memoized buffer binding.
     void NoteBoundBufferRead(const Buffer* bine_buffer, VAddr bine_deviceAddr, u32 bine_size) const {
         if (in_place_read_hook && bine_buffer != &stream_buffer) {

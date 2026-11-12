@@ -305,6 +305,7 @@ public:
 
 private:
     friend class Vulkan::PassRunner; // diagnostics: the owners of the cache locks (BB_EXP_DUMP_WORKERS_AT)
+    friend class BufferCache;        // ObtainBuffer under the same lock while pass workers run
     using ImageIds = boost::container::small_vector<ImageId, 16>;
 
     bool IsUpToDate(const Image& bine_image) const {
