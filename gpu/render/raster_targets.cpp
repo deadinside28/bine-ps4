@@ -1062,19 +1062,19 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* bine_pipeline
     if (std::popcount(bine_key.mrt_mask) >= 5 && bine_dbDesc.first) {
         if (bine_cbDescs[0].first) {
             const auto& bine_color = texture_cache.GetImage(bine_cbDescs[0].first);
-            inf_scene_color0_id.store(bine_cbDescs[0].first.index, std::memory_order_relaxed);
-            inf_scene_color0_uid.store(bine_color.image_uid, std::memory_order_relaxed);
-            inf_scene_color0.store(bine_color.info.guest_address, std::memory_order_relaxed);
-            inf_scene_record_width.store(bine_color.info.size.width, std::memory_order_relaxed);
-            inf_scene_record_height.store(bine_color.info.size.height, std::memory_order_relaxed);
+            scene_jitter.color0_id.store(bine_cbDescs[0].first.index, std::memory_order_relaxed);
+            scene_jitter.color0_uid.store(bine_color.image_uid, std::memory_order_relaxed);
+            scene_jitter.color0.store(bine_color.info.guest_address, std::memory_order_relaxed);
+            scene_jitter.record_width.store(bine_color.info.size.width, std::memory_order_relaxed);
+            scene_jitter.record_height.store(bine_color.info.size.height, std::memory_order_relaxed);
         }
         const auto& bine_depth = texture_cache.GetImage(bine_dbDesc.first);
-        inf_scene_depth_id.store(bine_dbDesc.first.index, std::memory_order_relaxed);
-        inf_scene_depth_uid.store(bine_depth.image_uid, std::memory_order_relaxed);
-        inf_scene_depth.store(bine_depth.info.guest_address, std::memory_order_relaxed);
+        scene_jitter.depth_id.store(bine_dbDesc.first.index, std::memory_order_relaxed);
+        scene_jitter.depth_uid.store(bine_depth.image_uid, std::memory_order_relaxed);
+        scene_jitter.depth.store(bine_depth.info.guest_address, std::memory_order_relaxed);
         if (!bine_cbDescs[0].first) {
-            inf_scene_record_width.store(bine_depth.info.size.width, std::memory_order_relaxed);
-            inf_scene_record_height.store(bine_depth.info.size.height, std::memory_order_relaxed);
+            scene_jitter.record_width.store(bine_depth.info.size.width, std::memory_order_relaxed);
+            scene_jitter.record_height.store(bine_depth.info.size.height, std::memory_order_relaxed);
         }
     }
     // bbport: the main G-buffer starts a frame for the inFAMOUS TAA replacement: it ends the

@@ -875,8 +875,8 @@ bool Rasterizer::CopyRingMemoized(
 }
 
 void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
-    jitter_scene_draw = false;
-    jitter_camera_draw = false;
+    scene_jitter.scene_draw = false;
+    scene_jitter.camera_draw = false;
     if (!pipeline || !inf_taa_fsr || upscaler->Accumulating() || upscaler->RasterScaling()) {
         return;
     }
@@ -927,27 +927,27 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
     if (std::popcount(key.mrt_mask) >= 5 && regs.depth_buffer.DepthValid()) {
         if (const auto extent = CbExtent(0); extent.Valid() &&
             u64(extent.width) * 9 == u64(extent.height) * 16 &&
-            u64(extent.width) * extent.height >= u64(inf_scene_width) * inf_scene_height) {
-            inf_scene_width = extent.width;
-            inf_scene_height = extent.height;
+            u64(extent.width) * extent.height >= u64(scene_jitter.scene_width) * scene_jitter.scene_height) {
+            scene_jitter.scene_width = extent.width;
+            scene_jitter.scene_height = extent.height;
             // BB_PASS_DUMP=scene-color0,scene-depth: the image this pass draws into. Recorded
             // here, before the jitter-enabled check, so the jitter-0 reference dumps its own
             // run's addresses too: the guest allocator gives different ones from launch to launch.
             if (regs.color_buffers[0] &&
                 !FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
-                inf_scene_color0.store(regs.color_buffers[0].Address(), std::memory_order_relaxed);
-                inf_scene_depth.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
-                inf_scene_record_width.store(extent.width, std::memory_order_relaxed);
-                inf_scene_record_height.store(extent.height, std::memory_order_relaxed);
+                scene_jitter.color0.store(regs.color_buffers[0].Address(), std::memory_order_relaxed);
+                scene_jitter.depth.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
+                scene_jitter.record_width.store(extent.width, std::memory_order_relaxed);
+                scene_jitter.record_height.store(extent.height, std::memory_order_relaxed);
             }
         }
     }
-    const bool scene_jitter = inf_taa_fsr->SceneJitterEnabled();
+    const bool shift_scene = inf_taa_fsr->SceneJitterEnabled();
     const bool game_jitter = inf_taa_fsr->GameJitterMode();
-    if (!scene_jitter && !game_jitter) {
+    if (!shift_scene && !game_jitter) {
         return;
     }
-    if (!inf_scene_width || !inf_scene_height) {
+    if (!scene_jitter.scene_width || !scene_jitter.scene_height) {
         return;
     }
     u32 width = 0, height = 0;
@@ -962,7 +962,7 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
         width = DbExtent().width;
         height = DbExtent().height;
     }
-    if (width != inf_scene_width || height != inf_scene_height) {
+    if (width != scene_jitter.scene_width || height != scene_jitter.scene_height) {
         return;
     }
     // The final copy to the display buffer is not scene geometry: shifting it would move the
@@ -986,21 +986,21 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
     // BB_INF_TAA_JITTER=game: the scene drew with the game's own projection jitter; its camera
     // constant buffer (read in CollectRingBindings) carries the frame's offset for FSR.
     if (game_jitter) {
-        jitter_camera_draw = true;
+        scene_jitter.camera_draw = true;
     }
-    if (!scene_jitter) {
+    if (!shift_scene) {
         return;
     }
-    jitter_scene_draw = true;
+    scene_jitter.scene_draw = true;
     // BB_PASS_DUMP=scene-color0,scene-depth: the image the scene pass actually draws into. The
     // colour target is absent in the depth prepass, so only the G-buffer pass records it.
     if (colors && regs.color_buffers[0]) {
-        inf_scene_color0.store(regs.color_buffers[0].Address(), std::memory_order_relaxed);
+        scene_jitter.color0.store(regs.color_buffers[0].Address(), std::memory_order_relaxed);
     }
-    inf_scene_depth.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
-    inf_scene_record_width.store(width, std::memory_order_relaxed);
-    inf_scene_record_height.store(height, std::memory_order_relaxed);
-    ++inf_jitter_copies;
+    scene_jitter.depth.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
+    scene_jitter.record_width.store(width, std::memory_order_relaxed);
+    scene_jitter.record_height.store(height, std::memory_order_relaxed);
+    ++scene_jitter.copies;
 }
 
 void Rasterizer::CollectRingBindings(
@@ -1023,9 +1023,9 @@ void Rasterizer::CollectRingBindings(
     // scene stage takes the v2 fast path below: the jitter flag is set for all of them, but a
     // probe there would only walk their buffers to reject every binding.
     const bool need_camera_probe =
-        jitter_camera_draw && stage.sw_stage == Shader::SwStage::Vertex &&
-        inf_game_jitter_frame != inf_jitter_phase &&
-        (inf_camera_index == ~0u || stage.pgm_hash == inf_camera_stage);
+        scene_jitter.camera_draw && stage.sw_stage == Shader::SwStage::Vertex &&
+        scene_jitter.game_frame != scene_jitter.phase &&
+        (scene_jitter.camera_index == ~0u || stage.pgm_hash == scene_jitter.camera_stage);
     // BB_V2_SYNC_LIVE_ROOTS (default on, =0 restores the snapshots): without the draw pipeline
     // stage B runs in this call, so no constant-RAM dump can replace (or read over) the tables
     // between this stage's collection and the bind. A CPU-only root is then resolved from live
@@ -1419,23 +1419,23 @@ void Rasterizer::CollectRingBindings(
     // BB_V2_PLAN_RING (the walk that found it).
     const auto probe_camera = [&](u32 index, bool is_written, VAddr address, u64 size) {
         const bool camera_probe =
-            jitter_camera_draw && !is_written &&
+            scene_jitter.camera_draw && !is_written &&
             stage.sw_stage == Shader::SwStage::Vertex &&
-            inf_game_jitter_frame != inf_jitter_phase &&
-            (inf_camera_index == ~0u ||
-             (stage.pgm_hash == inf_camera_stage && index == inf_camera_index));
+            scene_jitter.game_frame != scene_jitter.phase &&
+            (scene_jitter.camera_index == ~0u ||
+             (stage.pgm_hash == scene_jitter.camera_stage && index == scene_jitter.camera_index));
         if (!camera_probe || size != 240) {
             return;
         }
         std::array<u8, 240> camera{};
         memory->CopySparseMemory(address, camera.data(), camera.size());
         std::array<float, 2> game_jitter{};
-        if (inf_taa_fsr->ObserveCameraMatrix(camera.data(), inf_scene_width, inf_scene_height,
-                                             inf_jitter_phase, game_jitter)) {
-            inf_game_jitter_frame = inf_jitter_phase;
-            inf_game_jitter = game_jitter;
-            inf_camera_stage = stage.pgm_hash;
-            inf_camera_index = index;
+        if (inf_taa_fsr->ObserveCameraMatrix(camera.data(), scene_jitter.scene_width, scene_jitter.scene_height,
+                                             scene_jitter.phase, game_jitter)) {
+            scene_jitter.game_frame = scene_jitter.phase;
+            scene_jitter.game_offset = game_jitter;
+            scene_jitter.camera_stage = stage.pgm_hash;
+            scene_jitter.camera_index = index;
         }
     };
     // BB_V2_REFUSE_FS_MOTION: a fragment stage compiled purely through v2 has no old
@@ -2011,10 +2011,10 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
     packet.num_vsharps = static_cast<u32>(vsharps.size());
     packet.dyn_state_epoch = dyn_epoch;
-    packet.jitter_phase = inf_jitter_phase;
-    packet.jitter_copies = inf_jitter_copies;
-    packet.jitter_scene = jitter_scene_draw ? 1u : 0u;
-    packet.game_jitter = inf_game_jitter;
+    packet.jitter_phase = scene_jitter.phase;
+    packet.jitter_copies = scene_jitter.copies;
+    packet.jitter_scene = scene_jitter.scene_draw ? 1u : 0u;
+    packet.game_jitter = scene_jitter.game_offset;
     packet.worker = ~0u;
     packet.worker_ring_end = 0;
     out += sizeof(DrawPacket);
@@ -2078,19 +2078,19 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     draw_pipe->Commit(static_cast<u32>(out - start), resolve);
     PrintPipeStats();
     if (display_pass) {
-        const u32 finished_phase = inf_jitter_phase;
-        ++inf_jitter_phase;
-        inf_jitter_copies = 0;
+        const u32 finished_phase = scene_jitter.phase;
+        ++scene_jitter.phase;
+        scene_jitter.copies = 0;
         // BB_INF_TAA_JITTER=game: the game's next frame uses its other projection phase. Advance
         // the sign here even if that frame's camera constant buffer is not seen; a camera read
         // before the next display pass re-learns the exact value.
         if (inf_taa_fsr && inf_taa_fsr->GameJitterMode()) {
-            if (inf_game_jitter_frame != finished_phase) {
+            if (scene_jitter.game_frame != finished_phase) {
                 // The learned camera binding was not seen this frame (a cut, another scene pass):
                 // scan the scene draws for it again next frame.
-                inf_camera_index = ~0u;
+                scene_jitter.camera_index = ~0u;
             }
-            inf_game_jitter = inf_taa_fsr->AdvanceGameJitter(inf_jitter_phase);
+            scene_jitter.game_offset = inf_taa_fsr->AdvanceGameJitter(scene_jitter.phase);
         }
     }
 }
