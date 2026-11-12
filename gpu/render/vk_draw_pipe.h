@@ -60,9 +60,20 @@ public:
         wake.notify_one();
     }
 
-    /// True on the draw recording thread.
+    /// True on the draw recording thread (and on a pass worker running its packets).
     [[nodiscard]] static bool OnStageB() noexcept {
         return on_stage_b;
+    }
+    /// A pass worker runs packets stage B handed it: it marks itself as stage B and names the
+    /// packet it runs (RunningPacket), 0 when done.
+    static void EnterPassWorker() noexcept {
+        on_stage_b = true;
+    }
+    static void SetWorkerPacket(u64 number) noexcept {
+        worker_packet = number;
+    }
+    [[nodiscard]] static bool InPassWorker() noexcept {
+        return worker_packet != 0;
     }
 
     /// Stage A: space for a packet of `size` bytes (8-byte aligned), valid until Commit().
@@ -221,7 +232,7 @@ public:
 
     /// Stage B: the number of the packet it runs.
     [[nodiscard]] u64 RunningPacket() const noexcept {
-        return run_packets.load(std::memory_order_relaxed) + 1;
+        return worker_packet != 0 ? worker_packet : run_packets.load(std::memory_order_relaxed) + 1;
     }
     /// Stage A: waits until stage B has run the packet `number` (Drain: all of them).
     void WaitForPacket(u64 number, u32 reason) {
@@ -444,6 +455,7 @@ private:
     std::vector<std::jthread> resolvers;
 
     static inline thread_local bool on_stage_b = false;
+    static inline thread_local u64 worker_packet = 0; ///< a pass worker's packet (SetWorkerPacket)
     Handler handler;
     void* context;
     std::unique_ptr<u8[]> ring;

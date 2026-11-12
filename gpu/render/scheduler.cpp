@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <execinfo.h>
 #include <string>
 #include <unordered_map>
 
@@ -1080,6 +1081,14 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (tls_stream != nullptr) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+            std::printf("Pass pool: a submission from inside a pass (its segment is sealed early)\n");
+            void* frames[24];
+            const int depth = ::backtrace(frames, 24);
+            std::fflush(stdout);
+            ::backtrace_symbols_fd(frames, depth, 1);
+        }
         SealStream(); // the submission takes the pass worker's segment
     }
     ProducerScope producer{*this, "SubmitExecution"};
