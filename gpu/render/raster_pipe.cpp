@@ -3,6 +3,7 @@
 // bbport render: Rasterizer, the two-stage draw pipeline: stage A (GPU command thread) packs each draw
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
+#include "cp/cp_tasks.h"
 #include "render/pass_pool.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/raster_internal.h"
@@ -2125,10 +2126,13 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         BB_SECTION(Task);
         self.buffer_cache.NewPacket();
-        if (PassPool::CensusEnabled()) {
-            PassPool::NoteTask();
-        }
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
+        if (PassPool::CensusEnabled()) {
+            // GPU-ordered commands stay inside a pass; submissions, fences and new guest work end it.
+            PassPool::NoteTask(task.task != &BbCp::Tasks::DmaDataTask &&
+                               task.task != &BbCp::Tasks::ZpassDoneTask &&
+                               task.task != &BbCp::Tasks::WriteDataTask);
+        }
         if (BbSections::Enabled()) {
             const u64 t0 = __rdtsc();
             task.task(self, data + sizeof(TaskPacket));

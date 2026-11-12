@@ -20,6 +20,9 @@ struct Counters {
     u64 draws = 0;
     u64 dispatch_runs = 0; ///< runs of dispatches between draws
     u64 tasks = 0;
+    u64 boundary_tasks = 0;
+    u64 segments = 0;        ///< passes cut by targets and by boundary tasks only
+    bool segment_open = false;
     u64 vulkan_passes = 0;
     u64 last_signature = 0;
     bool open = false;      ///< a draw pass is open (the next draw with the same signature joins it)
@@ -34,17 +37,22 @@ void Report() {
         return;
     }
     std::printf("Pass pool: %.0f passes/s (%.2f draws a pass), %.0f dispatch runs/s, %.0f tasks/s; "
-                "%.0f Vulkan passes/s (%.2f a register pass)\n",
+                "%.0f Vulkan passes/s (%.2f a register pass); %.0f segments/s (%.2f draws a segment, %.0f boundary tasks/s)\n",
                 double(counters.passes) / seconds,
                 counters.passes ? double(counters.draws) / double(counters.passes) : 0.0,
                 double(counters.dispatch_runs) / seconds, double(counters.tasks) / seconds,
                 double(counters.vulkan_passes) / seconds,
-                counters.passes ? double(counters.vulkan_passes) / double(counters.passes) : 0.0);
+                counters.passes ? double(counters.vulkan_passes) / double(counters.passes) : 0.0,
+                double(counters.segments) / seconds,
+                counters.segments ? double(counters.draws) / double(counters.segments) : 0.0,
+                double(counters.boundary_tasks) / seconds);
     const u64 signature = counters.last_signature;
     const bool open = counters.open;
+    const bool segment_open = counters.segment_open;
     counters = Counters{};
     counters.last_signature = signature;
     counters.open = open;
+    counters.segment_open = segment_open;
 }
 
 } // namespace
@@ -79,9 +87,13 @@ u64 TargetSignature(const Gcn::Regs& regs) {
 void NoteDraw(u64 signature) {
     if (!counters.open || signature != counters.last_signature) {
         ++counters.passes;
-        counters.last_signature = signature;
-        counters.open = true;
     }
+    if (!counters.segment_open || signature != counters.last_signature) {
+        ++counters.segments;
+        counters.segment_open = true;
+    }
+    counters.last_signature = signature;
+    counters.open = true;
     counters.in_dispatch = false;
     ++counters.draws;
     Report();
@@ -96,9 +108,13 @@ void NoteDispatch() {
     // it inside the pass, as stage B does now.
 }
 
-void NoteTask() {
+void NoteTask(bool boundary) {
     ++counters.tasks;
     counters.open = false;
+    if (boundary) {
+        ++counters.boundary_tasks;
+        counters.segment_open = false;
+    }
     counters.in_dispatch = false;
 }
 
