@@ -1118,7 +1118,6 @@ private:
         /// The descriptor writes point into the info arrays, and the sizes agree.
         [[nodiscard]] bool Validate() const;
     };
-    DrawBindingContext draw_bindings;
     /// BB_SHADER_V2=verify (shader_v2_verify.h): the scratch targets, host copies and the
     /// per-program comparison. Null unless the mode is on.
     std::unique_ptr<ShaderV2::Verifier> v2_verify;
@@ -1594,6 +1593,9 @@ private:
         /// BB_FAST_DRAW_STATE: the inputs UpdateDynamicState last built the command buffer state
         /// from (invalid while another path set the state).
         DynamicStateCache dyn_state_cache;
+        /// The draw's binding context: target descriptions stay in it between draws of the same
+        /// targets (LastTarget), so it is the drawing thread's own.
+        DrawBindingContext draw_bindings;
         u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     };
     DrawWorker main_worker;

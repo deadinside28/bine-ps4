@@ -99,6 +99,8 @@ private:
     /// Passes in the segments' order not stitched yet (stitch_mutex).
     std::mutex stitch_mutex;
     std::deque<PassJob*> order;
+    std::condition_variable_any stitched_cv; ///< a pass was stitched (stitch_mutex)
+    bool ordered = false; ///< BB_PASS_POOL_ORDERED
     std::mutex owners_mutex;
     bool owners_lock = true;
 };

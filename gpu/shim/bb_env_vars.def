@@ -295,6 +295,7 @@ BB_ENV(BB_PASS_MT, TUNING, "=0: off (default 1): cut recording segments at rende
 BB_ENV(BB_PASS_POOL, DEBUG, "=census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s; =stream: also record each such pass into a command segment reserved for it, as a pass worker will (no parallel work yet); =worker: hand each pass to the pass worker thread (tasks wait for it)")
 BB_ENV(BB_PASS_POOL_WORKERS, TUNING, "=N (1-4, default 1): BB_PASS_POOL=worker threads, each running whole passes")
 BB_ENV(BB_PASS_POOL_LOCK, TUNING, "=0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet)")
+BB_ENV(BB_PASS_POOL_ORDERED, DEBUG, "=1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order)")
 BB_ENV(BB_PASS_WORKERS, TUNING, "=N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md)")
 BB_ENV(BB_PENDING_DEDUP, TUNING, "=1: repeated pending notes of one packet by the single writer are raised once")
 BB_ENV(BB_PENDING_SUMMARY, TUNING, "=0: pending checks without the summary level")
