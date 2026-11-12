@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: the pass pool (docs/PASS_POOL.ru.md), first slice: where the draw stream splits into
+// passes. A pass is a run of draws with the same render targets, cut by the targets' registers
+// alone, so the cut is the same on every thread that replays the packets. BB_PASS_POOL=census
+// counts these passes against the render passes stage B really begins.
+#pragma once
+
+#include <cstdint>
+
+#include "common/types.h"
+
+namespace Gcn {
+union Regs;
+}
+
+namespace Vulkan::PassPool {
+
+/// BB_PASS_POOL=census (read once): count the register-cut passes.
+[[nodiscard]] bool CensusEnabled();
+
+/// The render targets a draw writes: the colour buffers its target mask enables, the depth
+/// buffer and the mask itself. Equal signatures mean the same pass.
+[[nodiscard]] u64 TargetSignature(const Gcn::Regs& regs);
+
+/// Stage B, in packet order: a draw with `signature`, a dispatch, an ordered task. A task is a
+/// hard boundary (fences, flips and DMA keep their order between passes).
+void NoteDraw(u64 signature);
+void NoteDispatch();
+void NoteTask();
+
+/// Stage B began a Vulkan render pass (Scheduler::BeginRendering with a new state).
+void NoteVulkanPass();
+
+} // namespace Vulkan::PassPool

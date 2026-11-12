@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/pass_pool.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <xxhash.h>
+
+#include "gcn/regs.h"
+#include "shim/bb_env.h"
+
+namespace Vulkan::PassPool {
+
+namespace {
+
+// Stage B only: no atomics.
+struct Counters {
+    u64 passes = 0;        ///< register-cut passes (a new signature, or the first draw after a task)
+    u64 draws = 0;
+    u64 dispatch_runs = 0; ///< runs of dispatches between draws
+    u64 tasks = 0;
+    u64 vulkan_passes = 0;
+    u64 last_signature = 0;
+    bool open = false;      ///< a draw pass is open (the next draw with the same signature joins it)
+    bool in_dispatch = false;
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+} counters;
+
+void Report() {
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - counters.window).count();
+    if (seconds < 10.0) {
+        return;
+    }
+    std::printf("Pass pool: %.0f passes/s (%.2f draws a pass), %.0f dispatch runs/s, %.0f tasks/s; "
+                "%.0f Vulkan passes/s (%.2f a register pass)\n",
+                double(counters.passes) / seconds,
+                counters.passes ? double(counters.draws) / double(counters.passes) : 0.0,
+                double(counters.dispatch_runs) / seconds, double(counters.tasks) / seconds,
+                double(counters.vulkan_passes) / seconds,
+                counters.passes ? double(counters.vulkan_passes) / double(counters.passes) : 0.0);
+    const u64 signature = counters.last_signature;
+    const bool open = counters.open;
+    counters = Counters{};
+    counters.last_signature = signature;
+    counters.open = open;
+}
+
+} // namespace
+
+bool CensusEnabled() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_PASS_POOL");
+        return value != nullptr && std::strcmp(value, "census") == 0;
+    }();
+    return on;
+}
+
+u64 TargetSignature(const Gcn::Regs& regs) {
+    constexpr size_t Capacity = sizeof(u32) + sizeof(regs.depth_buffer) +
+                                Gcn::NUM_COLOR_BUFFERS * sizeof(regs.color_buffers[0]);
+    u8 bytes[Capacity];
+    size_t size = 0;
+    const auto put = [&](const void* data, size_t length) {
+        std::memcpy(bytes + size, data, length);
+        size += length;
+    };
+    put(&regs.color_target_mask.raw, sizeof(u32));
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        if (regs.color_target_mask.GetMask(cb) != 0) {
+            put(&regs.color_buffers[cb], sizeof(regs.color_buffers[cb]));
+        }
+    }
+    put(&regs.depth_buffer, sizeof(regs.depth_buffer));
+    return XXH3_64bits(bytes, size);
+}
+
+void NoteDraw(u64 signature) {
+    if (!counters.open || signature != counters.last_signature) {
+        ++counters.passes;
+        counters.last_signature = signature;
+        counters.open = true;
+    }
+    counters.in_dispatch = false;
+    ++counters.draws;
+    Report();
+}
+
+void NoteDispatch() {
+    if (!counters.in_dispatch) {
+        ++counters.dispatch_runs;
+        counters.in_dispatch = true;
+    }
+    // A dispatch between draws of the same targets does not end their pass: the pool records
+    // it inside the pass, as stage B does now.
+}
+
+void NoteTask() {
+    ++counters.tasks;
+    counters.open = false;
+    counters.in_dispatch = false;
+}
+
+void NoteVulkanPass() {
+    ++counters.vulkan_passes;
+}
+
+} // namespace Vulkan::PassPool

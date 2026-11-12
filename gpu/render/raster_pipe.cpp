@@ -3,6 +3,7 @@
 // bbport render: Rasterizer, the two-stage draw pipeline: stage A (GPU command thread) packs each draw
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
+#include "render/pass_pool.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/raster_internal.h"
 #include "render/subm_consts_shadow.h"
@@ -2124,6 +2125,9 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         BB_SECTION(Task);
         self.buffer_cache.NewPacket();
+        if (PassPool::CensusEnabled()) {
+            PassPool::NoteTask();
+        }
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
         if (BbSections::Enabled()) {
             const u64 t0 = __rdtsc();
@@ -2178,6 +2182,13 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     Shader::Info::num_ud_snapshots = packet.num_stages;
     ++Shader::Info::ud_snapshot_epoch;
+    if (PassPool::CensusEnabled()) {
+        if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {
+            PassPool::NoteDispatch();
+        } else {
+            PassPool::NoteDraw(PassPool::TargetSignature(regs));
+        }
+    }
     self.num_ring_stages = packet.num_stages;
     const Gcn::ComputeProgram* cs = nullptr;
     if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {

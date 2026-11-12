@@ -4,6 +4,7 @@
 #include "shim/bb_env.h"
 #include "render/multi_draw.h"
 #include "render/pass_mt.h"
+#include "render/pass_pool.h"
 #include "render/scheduler.h"
 #include "render/vk_low_latency.h"
 
@@ -195,6 +196,9 @@ void Scheduler::BeginRendering(const RenderState& state) {
     }
     if (PassMt::Enabled()) {
         PassMt::NotePass();
+    }
+    if (PassPool::CensusEnabled()) {
+        PassPool::NoteVulkanPass();
     }
     resume_rendering = false;
     EndRendering();
