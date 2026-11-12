@@ -16,6 +16,7 @@ extern std::atomic<std::uint64_t> g_inline_arena_direct;
 extern std::atomic<std::uint64_t> g_trapped_direct;
 extern std::atomic<std::uint64_t> g_warmup_copy;
 extern std::atomic<std::uint64_t> g_wrap_hazard_copy;
+extern std::atomic<std::uint64_t> g_subeop_recovered;
 extern std::atomic<std::uint64_t> g_sub_eop_copy;
 extern std::atomic<std::uint64_t> g_unaligned_copy;
 extern std::atomic<std::uint64_t> g_no_source_copy;
