@@ -621,7 +621,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PASS_DUMP_AT` | =hex address: BB_PASS_DUMP's images also before the first draw into that target |
 | `BB_PASS_DUMP_STEP` | =N (default 8): BB_PASS_DUMP every Nth row |
 | `BB_PASS_DUMP_TRIGGER` | =file: creating it starts BB_PASS_DUMP |
-| `BB_PASS_POOL` | =census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s |
+| `BB_PASS_POOL` | =census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s; =stream: also record each such pass into a command segment reserved for it, as a pass worker will (no parallel work yet) |
 | `BB_PENDING_STATS` | set: pending notes and granules a second, by level |
 | `BB_PICK_DEBUG` | =1: the frame picker logs each distinct draw state of a pick capture |
 | `BB_PIN_CLEAR_LOG` | set: large releases of GPU-pinned memory that were cleared |

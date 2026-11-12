@@ -18,6 +18,16 @@ namespace Vulkan::PassPool {
 
 /// BB_PASS_POOL=census (read once): count the register-cut passes.
 [[nodiscard]] bool CensusEnabled();
+/// BB_PASS_POOL=stream (read once, implies the census): stage B records every register-cut pass
+/// into a segment reserved for it (Scheduler::ReservePassSegment), as a pass worker will; it
+/// checks the slot ordering without any parallel work.
+[[nodiscard]] bool StreamEnabled();
+
+/// Stage B, stream mode: whether a draw with `signature` starts a new pass (the first draw after
+/// a task, or other targets). Updates the last signature.
+[[nodiscard]] bool StartsPass(u64 signature);
+/// A task ended the open pass.
+void EndPass();
 
 /// The render targets a draw writes: the colour buffers its target mask enables, the depth
 /// buffer and the mask itself. Equal signatures mean the same pass.

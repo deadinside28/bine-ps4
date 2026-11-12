@@ -22,10 +22,14 @@ struct SubmissionBatch {
     static constexpr u32 MaxSegments = 64;
     std::array<vk::CommandBuffer, MaxSegments> segments{}; ///< null until begun
     std::array<u32, MaxSegments> handed{}, recorded{};
+    /// Pass pool: the segment is reserved for a pass worker that has not sealed it yet (its
+    /// handed count is not final). Guarded by the scheduler's recorder_mutex.
+    std::array<u8, MaxSegments> open{};
     void Reset() {
         segments.fill({});
         handed.fill(0);
         recorded.fill(0);
+        open.fill(0);
     }
 };
 
