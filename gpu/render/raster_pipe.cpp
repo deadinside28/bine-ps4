@@ -4,6 +4,9 @@
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
 #include "cp/cp_tasks.h"
+#include <dlfcn.h>
+#include <chrono>
+#include <x86intrin.h>
 #include "render/multi_draw.h"
 #include "render/pass_pool.h"
 #include "render/pass_runner.h"
@@ -2131,6 +2134,44 @@ std::array<void*, TaskKinds> task_kinds{};
 std::array<u64, TaskKinds> task_cycles{}, task_counts{};
 } // namespace
 
+namespace {
+/// BB_EXP_SEQ_STATS=1 (diagnostics): the sequencer's waits for every worker, by cause (a task by
+/// its function, the display pass, no free segment), every 5 s.
+struct SeqWaits {
+    std::unordered_map<const void*, std::pair<u64, u64>> by_cause; ///< count, cycles
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+void SeqWait(PassRunner& runner, const void* cause) {
+    static const bool on = bb_env_on("BB_EXP_SEQ_STATS") != 0;
+    if (!on) {
+        runner.WaitIdle();
+        return;
+    }
+    static SeqWaits waits;
+    const u64 start = __rdtsc();
+    runner.WaitIdle();
+    auto& entry = waits.by_cause[cause];
+    ++entry.first;
+    entry.second += __rdtsc() - start;
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - waits.last).count();
+    if (seconds >= 5.0) {
+        std::printf("Sequencer waits (per second):");
+        for (const auto& [key, value] : waits.by_cause) {
+            Dl_info info{};
+            dladdr(key, &info);
+            std::printf(" [+0x%llx %.0f/s %.1f ms/s]",
+                        (unsigned long long)(reinterpret_cast<u64>(key) -
+                                             reinterpret_cast<u64>(info.dli_fbase)),
+                        double(value.first) / seconds, double(value.second) / 3.4e6 / seconds);
+        }
+        std::printf("\n");
+        waits.by_cause.clear();
+        waits.last = now;
+    }
+}
+} // namespace
+
 bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     if (!pass_runner) {
         pass_runner = std::make_unique<PassRunner>(*this, scheduler, *draw_pipe);
@@ -2142,7 +2183,8 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
             pass_runner->Close(open_pass);
             open_pass = nullptr;
         }
-        pass_runner->WaitIdle();
+        SeqWait(*pass_runner, reinterpret_cast<const void*>(
+                                  reinterpret_cast<const TaskPacket*>(data)->task));
         PassPool::EndPass();
         return false;
     }
@@ -2173,7 +2215,7 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
             pass_runner->Close(open_pass);
             open_pass = nullptr;
         }
-        pass_runner->WaitIdle();
+        SeqWait(*pass_runner, reinterpret_cast<const void*>(1)); // the display pass
         PassPool::EndPass();
         return false;
     }
@@ -2187,7 +2229,7 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         open_pass = pass_runner->Open(seq_regs, seq_touched);
         if (open_pass == nullptr) {
             // No free segment in this submission: the packet runs here, after the worker.
-            pass_runner->WaitIdle();
+            SeqWait(*pass_runner, reinterpret_cast<const void*>(2));
             return false;
         }
     }
