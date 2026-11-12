@@ -731,7 +731,7 @@ public:
     /// Pass pool: ends the main stream's segment and reserves the next one for `stream`; the main
     /// stream goes on in the segment after it. False (nothing changes) without threaded
     /// recording, asynchronous submission or a free segment. Producer thread.
-    bool ReservePassSegment(RecordStream& stream);
+    bool ReservePassSegment(RecordStream& stream, RecordStream* prologue = nullptr);
     /// The calling thread records into `stream` (its reserved segment) until SealStream.
     void EnterStream(RecordStream& stream);
     /// Ends the stream's render pass and command buffer and hands its chunks over; the segment

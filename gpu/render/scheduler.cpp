@@ -551,10 +551,10 @@ void Scheduler::CutPendingSegmentBeforePass() {
     CutSegment();
 }
 
-bool Scheduler::ReservePassSegment(RecordStream& stream) {
-    // Room for the reserved segment and the main stream's next one.
+bool Scheduler::ReservePassSegment(RecordStream& stream, RecordStream* prologue) {
+    // Room for the reserved segments and the main stream's next one.
     if (tls_stream != nullptr || workers.size() < 2 || !async_submit || direct_mode ||
-        current_segment + 3 >= MaxSegments || !IsRecordingDeferred() ||
+        current_segment + 4 >= MaxSegments || !IsRecordingDeferred() ||
         BbToggle::Disabled(BbToggle::ParallelRecording)) {
         return false;
     }
@@ -565,23 +565,29 @@ bool Scheduler::ReservePassSegment(RecordStream& stream) {
     CarrySuspend(false);
     Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
     HandOver();
-    ++current_segment;
-    batch->segments[current_segment] = vk::CommandBuffer{};
-    {
-        std::scoped_lock lk{recorder_mutex};
-        batch->open[current_segment] = 1;
+    const auto reserve = [this](RecordStream& reserved) {
+        ++current_segment;
+        batch->segments[current_segment] = vk::CommandBuffer{};
+        {
+            std::scoped_lock lk{recorder_mutex};
+            batch->open[current_segment] = 1;
+        }
+        open_streams.fetch_add(1, std::memory_order_acq_rel);
+        reserved.segment = current_segment;
+        reserved.batch = batch;
+        reserved.is_rendering = false;
+        reserved.resume_rendering = false;
+        reserved.pass_split_pending = false;
+        reserved.render_state = {};
+        reserved.segment_bytes = 0;
+        reserved.dynamic_state.Invalidate();
+        ++reserved.command_buffer_epoch;
+        ++reserved.pass_epoch;
+    };
+    if (prologue != nullptr) {
+        reserve(*prologue);
     }
-    open_streams.fetch_add(1, std::memory_order_acq_rel);
-    stream.segment = current_segment;
-    stream.batch = batch;
-    stream.is_rendering = false;
-    stream.resume_rendering = false;
-    stream.pass_split_pending = false;
-    stream.render_state = {};
-    stream.segment_bytes = 0;
-    stream.dynamic_state.Invalidate();
-    ++stream.command_buffer_epoch;
-    ++stream.pass_epoch;
+    reserve(stream);
     // The main stream goes on after the reserved segment.
     ++current_segment;
     batch->segments[current_segment] = vk::CommandBuffer{};

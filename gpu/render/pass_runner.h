@@ -18,6 +18,7 @@
 #include "render/rasterizer.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "textures/image.h"
 
 namespace Vulkan {
 
@@ -28,7 +29,10 @@ void RecordFullBarrier(Scheduler& scheduler);
 
 /// One pass handed to the worker.
 struct PassJob {
+    Scheduler::RecordStream prologue; ///< the stitcher's transitions and barrier before the pass
     Scheduler::RecordStream stream;
+    VideoCore::Image::LayoutShadows shadows; ///< the image layouts the pass saw
+    bool sealed = false; ///< its body is sealed (stitch_mutex)
     Runtime::BarrierStream barriers; ///< accesses and transitions since the pass's first barrier
     struct Packet {
         const u8* data;
@@ -69,6 +73,9 @@ private:
     struct Lane;
     void Run(std::stop_token stop, Lane& lane);
     void LoadRegisters(Lane& lane, const PassJob& pass);
+    /// The pass's body is sealed: it and every sealed pass after it in order are stitched.
+    void Finished(PassJob& pass);
+    void Stitch(PassJob& pass);
     [[nodiscard]] bool LanesIdle() const;
 
     Rasterizer& rasterizer;
@@ -89,6 +96,9 @@ private:
     u32 next_lane = 0; ///< sequencer
     /// BB_PASS_POOL_LOCK (default on): the draw path's shared owners (caches, barrier tracking)
     /// are not thread-safe yet; the workers run their packets one at a time.
+    /// Passes in the segments' order not stitched yet (stitch_mutex).
+    std::mutex stitch_mutex;
+    std::deque<PassJob*> order;
     std::mutex owners_mutex;
     bool owners_lock = true;
 };
