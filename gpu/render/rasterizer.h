@@ -652,6 +652,13 @@ private:
     /// jitter phase: every vertex shader's clip position is translated in screen space, including
     /// ones that build it from a per-instance MVP and never read the camera constant buffer.
     void UpdateJitterPass(const GraphicsPipeline* bine_pipeline);
+    /// render/scene_jitter.cpp (BB_INF_TAA_JITTER=game): whether this stage's constants are
+    /// read for the scene camera, the read of one constant binding, and the frame's end (the
+    /// next jitter phase) after the display pass's packet.
+    bool SceneCameraWanted(const Shader::Info& stage) const;
+    void ProbeSceneCamera(const Shader::Info& stage, u32 index, bool is_written, VAddr address,
+                          u64 size);
+    void EndSceneJitterFrame();
     /// Stage A (BB_COPY_SKIP_SAME): the copy shader call being posted, handed to bb:CopyFilter.
     void PostCopyFilterJob(const Shader::Info& bine_cs, u32 bine_groups);
     /// BB_RING_DEDUP: CollectRingBindings' copy of guest bytes, reusing the ring's earlier copy

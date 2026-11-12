@@ -138,4 +138,53 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
     ++scene_jitter.copies;
 }
 
+bool Rasterizer::SceneCameraWanted(const Shader::Info& stage) const {
+    // BB_INF_TAA_JITTER=game: only one stage per frame can carry the scene camera the probe
+    // looks for (a vertex stage, while this frame's phase has not been read yet, and either the
+    // first camera candidate of the frame or the stage the probe already found).
+    return scene_jitter.camera_draw && stage.sw_stage == Shader::SwStage::Vertex &&
+           scene_jitter.game_frame != scene_jitter.phase &&
+           (scene_jitter.camera_index == ~0u || stage.pgm_hash == scene_jitter.camera_stage);
+}
+
+void Rasterizer::ProbeSceneCamera(const Shader::Info& stage, u32 index, bool is_written,
+                                  VAddr address, u64 size) {
+    const bool camera_probe =
+        scene_jitter.camera_draw && !is_written && stage.sw_stage == Shader::SwStage::Vertex &&
+        scene_jitter.game_frame != scene_jitter.phase &&
+        (scene_jitter.camera_index == ~0u ||
+         (stage.pgm_hash == scene_jitter.camera_stage && index == scene_jitter.camera_index));
+    if (!camera_probe || size != 240) {
+        return;
+    }
+    std::array<u8, 240> camera{};
+    memory->CopySparseMemory(address, camera.data(), camera.size());
+    std::array<float, 2> game_jitter{};
+    if (inf_taa_fsr->ObserveCameraMatrix(camera.data(), scene_jitter.scene_width,
+                                         scene_jitter.scene_height, scene_jitter.phase,
+                                         game_jitter)) {
+        scene_jitter.game_frame = scene_jitter.phase;
+        scene_jitter.game_offset = game_jitter;
+        scene_jitter.camera_stage = stage.pgm_hash;
+        scene_jitter.camera_index = index;
+    }
+}
+
+void Rasterizer::EndSceneJitterFrame() {
+    const u32 finished_phase = scene_jitter.phase;
+    ++scene_jitter.phase;
+    scene_jitter.copies = 0;
+    // BB_INF_TAA_JITTER=game: the game's next frame uses its other projection phase. Advance
+    // the sign here even if that frame's camera constant buffer is not seen; a camera read
+    // before the next display pass re-learns the exact value.
+    if (inf_taa_fsr && inf_taa_fsr->GameJitterMode()) {
+        if (scene_jitter.game_frame != finished_phase) {
+            // The learned camera binding was not seen this frame (a cut, another scene pass):
+            // scan the scene draws for it again next frame.
+            scene_jitter.camera_index = ~0u;
+        }
+        scene_jitter.game_offset = inf_taa_fsr->AdvanceGameJitter(scene_jitter.phase);
+    }
+}
+
 } // namespace Vulkan
