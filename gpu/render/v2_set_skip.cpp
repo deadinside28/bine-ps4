@@ -1047,14 +1047,14 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
                 info = use.info;
                 if (use.valid) {
                     auto& image = texture_cache.GetImage(use.id);
-                    image.binding.is_bound = 1u;
+                    image.BindingState().is_bound = 1u;
                     texture_cache.MarkFound(use.id);
                     ctx.bound_images.emplace_back(use.id);
                     const bool depth = image.info.props.is_depth;
                     bool barrier = false;
-                    if ((image.binding.force_general || image.binding.is_target) && !depth) {
+                    if ((image.BindingState().force_general || image.BindingState().is_target) && !depth) {
                         if (instance.IsAttachmentFeedbackLoopLayoutSupported() &&
-                            image.binding.is_target) {
+                            image.BindingState().is_target) {
                             barrier = runtime.Transit(
                                 &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                                 vk::PipelineStageFlagBits2::eAllGraphics,

@@ -417,7 +417,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (342)
+## Diagnostics (345)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -491,6 +491,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_EXP_COPY_SRC_SNAPSHOT` | set (experiment): copy shader sources snapshotted as with the old memory model |
 | `BB_EXP_CPU_READS_GPU_WAIT` | set (experiment): CPU-side reads also wait for the GPU, as before |
 | `BB_EXP_DMA_UNTRACKED` | set (experiment): stages reading memory through pointers count as unlisted reads |
+| `BB_EXP_DUMP_WORKERS_AT` | =seconds (diagnostics): then the call stacks of every bb:* thread and of the image cache lock's owner (pass pool deadlocks) |
 | `BB_EXP_EXTRA_BREAKS` | =N (experiment): the render pass ended before every Nth draw, to measure breaks |
 | `BB_EXP_FINISH_BEFORE_TARGET` | =hex address (experiment): the GPU finishes everything before a draw into that target |
 | `BB_EXP_FINISH_FRAMES` | set (experiment): the GPU finishes each frame before the next |
@@ -500,6 +501,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_EXP_NO_MEMORY_HOOKS` | set (experiment): no guest hooks for GPU allocations and copies |
 | `BB_EXP_NO_STREAM` | set (experiment): nothing goes through the stream buffer |
 | `BB_EXP_PAGED_IN_PLACE` | =1 (experiment): paged buffers bound in place |
+| `BB_EXP_RESET_MEMOS` | =bits (diagnostics): a pass worker clears these memos at each pass (1 texture sets, 2 image descriptions, 4 begin memo, 8 last targets, 16 dynamic state, 32 vertex layouts, 64 pass targets) |
+| `BB_EXP_SHARED_WORKER` | =1 (diagnostics): every pass worker uses the first one's draw state |
 | `BB_EXP_TRANSIT_TARGET` | =hex address (experiment): that target goes through TransferSrcOptimal |
 | `BB_FAULT_WAIT` | =1: a fatal fault or GPU-library assertion keeps the process alive for a debugger (tools/debug_attach.sh, docs/DEBUGGING.md) |
 | `BB_FENCE_DELAY_TEST` | =1 (test): every 200th fence comes 80 ms late |

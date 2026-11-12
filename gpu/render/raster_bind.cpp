@@ -140,7 +140,7 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& bine_stage,
             bine_image->prompt_icon =
                 u8(BbPrompts::IconOf(reinterpret_cast<const void*>(bine_image->info.guest_address), 1024));
         }
-        if (bine_image->binding.needs_rebind || !texture_cache.IsUpToDate(bine_imageId) ||
+        if (bine_image->BindingState().needs_rebind || !texture_cache.IsUpToDate(bine_imageId) ||
             scene_targets->Tracks(bine_image->image_uid) || ((bine_image->prompt_icon || bine_image->prompt_atlas) && prompts->Active()) ||
             (upscaler->Enabled() && upscaler->RedirectsSampled(bine_imageId))) {
             return false;

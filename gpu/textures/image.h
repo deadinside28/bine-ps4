@@ -210,7 +210,19 @@ struct Image {
         u32 is_bound : 1;
         u32 force_general : 1;
         u32 needs_rebind : 1;
-    } binding{};
+    };
+    /// The draw being recorded marks its images here; each drawing thread (stage B, the pass
+    /// workers: binding_lane) has its own marks, so two passes recorded at once do not see each
+    /// other's draw as theirs.
+    static constexpr u32 BindingLanes = 8;
+    std::array<Binding, BindingLanes> bindings{};
+    static inline thread_local u32 binding_lane = 0;
+    [[nodiscard]] Binding& BindingState() noexcept {
+        return bindings[binding_lane];
+    }
+    [[nodiscard]] const Binding& BindingState() const noexcept {
+        return bindings[binding_lane];
+    }
     struct {
         u32 texture : 1;
         u32 storage : 1;

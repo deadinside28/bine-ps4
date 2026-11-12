@@ -402,6 +402,10 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
 Image::~Image() = default;
 
 ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_samples) {
+    // Pass workers look views up and create them on the same images at once: the view lists
+    // grow under this lock.
+    static std::recursive_mutex view_mutex;
+    std::scoped_lock view_lock{view_mutex};
     if (ensure_guest_samples && !replacement &&
         (backing->num_samples > 1) != (info.num_samples > 1)) {
         runtime->SetBackingSamples(this, info.num_samples);

@@ -595,7 +595,7 @@ void Rasterizer::ResetBindings(bool bine_isCompute, DrawBindingContext& bine_ctx
         }
     }
     for (auto& bine_imageId : bine_ctx.bound_images) {
-        texture_cache.GetImage(bine_imageId).binding = {};
+        texture_cache.GetImage(bine_imageId).BindingState() = {};
     }
     for (const auto [buffer, offset, size, is_written, guest] : bine_ctx.bound_buffers) {
         const auto bine_dstStage = bine_isCompute ? vk::PipelineStageFlagBits2::eComputeShader

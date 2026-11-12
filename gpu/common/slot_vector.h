@@ -99,7 +99,11 @@ public:
     using iterator = Iterator<T, SlotVector>;
     using const_iterator = Iterator<const T, const SlotVector>;
 
-    SlotVector() = default;
+    // The block table is read by GetImage on other threads (pass workers) while a new block may
+    // be added: reserved up front so it never moves.
+    SlotVector() {
+        blocks.reserve(4096);
+    }
     SlotVector(const SlotVector&) = delete;
     SlotVector& operator=(const SlotVector&) = delete;
 

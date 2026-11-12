@@ -279,6 +279,7 @@ ObjectMotion::~ObjectMotion() {
 }
 
 void ObjectMotion::OnFrameStart() {
+    std::scoped_lock lock{mutex};
     if (!enabled) {
         return;
     }
@@ -336,6 +337,7 @@ void ObjectMotion::OnFrameStart() {
 }
 
 u32 ObjectMotion::PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor) {
+    std::scoped_lock lock{mutex};
     if (!enabled || BbToggle::Disabled(1u << 29) || params_used >= ParamsPerFrame) {
         return 0;
     }
@@ -366,6 +368,7 @@ u32 ObjectMotion::PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor) {
 
 u32 ObjectMotion::PrepareInstancedDraw(const DrawInfo& draw, std::span<const u64> hashes,
                                        bool static_world) {
+    std::scoped_lock lock{mutex};
     // Checked before the history sees the draw: a draw it stored positions for must have its
     // table, or the next frame would load positions nobody wrote.
     if (!enabled || BbToggle::Disabled(1u << 29) || params_used >= ParamsPerFrame ||
@@ -464,6 +467,7 @@ ObjectMotion::Target& ObjectMotion::GetTarget(u32 width, u32 height) {
 }
 
 void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
+    std::scoped_lock lock{mutex};
     constexpr u32 slot = Shader::MotionVectors::Output;
     Target& target = GetTarget(width, height);
     auto& attachment = state.color_attachments[slot];
@@ -497,6 +501,7 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
 }
 
 vk::ImageView ObjectMotion::PrepareRead(u32 width, u32 height, bool& valid) {
+    std::scoped_lock lock{mutex};
     // The image of this size; otherwise any image (the pass binds one, its vectors unused).
     Target* target = const_cast<Target*>(Find(width, height));
     if (!target) {

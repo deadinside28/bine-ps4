@@ -214,7 +214,7 @@ bool Rasterizer::VerifyV2Dispatch(const ComputePipeline& pipeline, DrawBindingCo
     // (a paged entry would drop write shadows the GPU never wrote).
     const auto forget_old_bindings = [&] {
         for (const VideoCore::ImageId id : old_ctx.bound_images) {
-            texture_cache.GetImage(id).binding = {};
+            texture_cache.GetImage(id).BindingState() = {};
         }
         old_ctx.bound_images.clear();
         old_ctx.bound_buffers.clear();

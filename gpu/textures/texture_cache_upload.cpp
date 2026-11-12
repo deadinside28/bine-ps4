@@ -341,6 +341,12 @@ void TextureCache::UploadImageLevels(Image& image, u32 first_level,
 }
 
 void TextureCache::RefreshImage(Image& image, bool partial_ok) {
+    // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
+    // holds the cache lock (one lock: two locks taken in either order deadlocked).
+    std::unique_lock draw_lock{mutex, std::defer_lock};
+    if (Image::binding_lane != 0) {
+        draw_lock.lock();
+    }
     WatchImage(image, "refresh entered");
     // The rest of a partial upload (the guest's copy unchanged since).
     if (False(image.flags & ImageFlagBits::Dirty) && image.resident_level != 0) {
