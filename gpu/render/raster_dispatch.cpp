@@ -679,9 +679,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (skip_barriers) {
         ctx.bound_buffers.clear(); // no write marks: the draws after it wait for nothing
     }
-    paged_writes_known = writes_known;
+    W().paged_writes_known = writes_known;
     ResetBindings(true, ctx);
-    paged_writes_known = false;
+    W().paged_writes_known = false;
     // BB_SHADER_V2=verify2: the old dispatch is recorded (or skipped after a failed rebind):
     // copy its result and compare it with the v2 one.
     if (verify2_now && !verify2_skip_draw) {

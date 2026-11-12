@@ -89,7 +89,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     auto& bine_v = bine_ctx.vertex_binds;
     auto& bine_needsBarrier = bine_ctx.needs_barrier;
     bine_v.num_buffers = 0;
-    in_place_streams.clear();
+    W().in_place_streams.clear();
     bine_v.host_buffers.clear();
     bine_v.host_offsets.clear();
     bine_v.host_sizes.clear();
@@ -112,9 +112,9 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     const auto bine_layoutMode = VertexLayoutMemo::GetMode();
     const bool bine_layoutEligible =
         bine_ready == nullptr && bine_layoutMode != VertexLayoutMemo::Mode::Off &&
-        instance.IsVertexInputDynamicState() && bine_fetch && !packet_vsharps.empty() &&
-        packet_vsharps.size() == bine_fetch->attributes.size() &&
-        packet_vsharps.size() <= MaxVertexBufferCount && !FrameCapture::Active();
+        instance.IsVertexInputDynamicState() && bine_fetch && !W().packet_vsharps.empty() &&
+        W().packet_vsharps.size() == bine_fetch->attributes.size() &&
+        W().packet_vsharps.size() <= MaxVertexBufferCount && !FrameCapture::Active();
     const VertexLayoutMemo::Entry* bine_layout = nullptr;
     if (bine_layoutEligible) {
         if (!vertex_layout_memo) {
@@ -122,16 +122,16 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
         }
         bine_layout =
             vertex_layout_memo->Find(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
-                                     bine_regs.vgt_instance_step_rate_1, packet_vsharps);
+                                     bine_regs.vgt_instance_step_rate_1, W().packet_vsharps);
     }
     if (bine_ready) {
         bine_attributes.assign(bine_ready->attributes, bine_ready->attributes + bine_ready->count);
         bine_bindings.assign(bine_ready->bindings, bine_ready->bindings + bine_ready->count);
         bine_guestBuffers.assign(bine_ready->buffers, bine_ready->buffers + bine_ready->count);
-        if (BbCeStats::Enabled() && packet_vsharps.size() == bine_ready->count) {
+        if (BbCeStats::Enabled() && W().packet_vsharps.size() == bine_ready->count) {
             static u64 bine_compared = 0, bine_differed = 0;
             ++bine_compared;
-            bine_differed += std::memcmp(bine_ready->buffers, packet_vsharps.data(),
+            bine_differed += std::memcmp(bine_ready->buffers, W().packet_vsharps.data(),
                                     bine_ready->count * sizeof(Gcn::Buffer)) != 0;
             if ((bine_compared & 0xFFFF) == 0) {
                 std::printf("CE stats: prepared V#s differed from the packet's in %llu of %llu "
@@ -142,7 +142,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     } else if (bine_layout != nullptr) {
         bine_attributes.assign(bine_layout->attributes.begin(), bine_layout->attributes.end());
         bine_bindings.assign(bine_layout->bindings.begin(), bine_layout->bindings.end());
-        bine_guestBuffers.assign(packet_vsharps.begin(), packet_vsharps.end());
+        bine_guestBuffers.assign(W().packet_vsharps.begin(), W().packet_vsharps.end());
         if (bine_layoutMode == VertexLayoutMemo::Mode::Verify) {
             VertexInputs<vk::VertexInputAttributeDescription2EXT> bine_fullAttributes;
             VertexInputs<vk::VertexInputBindingDescription2EXT> bine_fullBindings;
@@ -150,7 +150,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
             VertexInputs<Gcn::Buffer> bine_fullBuffers;
             bine_pipeline->GetVertexInputs(bine_fullAttributes, bine_fullBindings, bine_fullDivisors,
                                       bine_fullBuffers, bine_regs.vgt_instance_step_rate_0,
-                                      bine_regs.vgt_instance_step_rate_1, packet_vsharps);
+                                      bine_regs.vgt_instance_step_rate_1, W().packet_vsharps);
             VertexLayoutMemo::Entry bine_cached;
             VertexLayoutMemo::Entry bine_full;
             VertexLayoutMemo::BuildEntry(bine_cached, bine_attributes, bine_bindings, bine_guestBuffers);
@@ -190,21 +190,21 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     } else {
         bine_pipeline->GetVertexInputs(bine_attributes, bine_bindings, bine_divisors, bine_guestBuffers,
                                   bine_regs.vgt_instance_step_rate_0, bine_regs.vgt_instance_step_rate_1,
-                                  packet_vsharps);
+                                  W().packet_vsharps);
         if (bine_layoutEligible) {
             vertex_layout_memo->Insert(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
-                                       bine_regs.vgt_instance_step_rate_1, packet_vsharps,
+                                       bine_regs.vgt_instance_step_rate_1, W().packet_vsharps,
                                        bine_attributes, bine_bindings);
         }
-        if (BbCeStats::Enabled() && !packet_vsharps.empty()) {
+        if (BbCeStats::Enabled() && !W().packet_vsharps.empty()) {
             // What reading the V# tables here would have given instead (the old path).
             static u64 bine_compared = 0, bine_differed = 0;
             const auto& bine_fetch = bine_pipeline->GetFetchShader();
             const auto& bine_vs = bine_pipeline->GetStage(Shader::SwStage::Vertex);
-            for (u32 bine_i = 0; bine_fetch && bine_i < bine_fetch->attributes.size() && bine_i < packet_vsharps.size(); ++bine_i) {
+            for (u32 bine_i = 0; bine_fetch && bine_i < bine_fetch->attributes.size() && bine_i < W().packet_vsharps.size(); ++bine_i) {
                 ++bine_compared;
                 const auto bine_now = bine_fetch->attributes[bine_i].GetSharp(bine_vs);
-                bine_differed += std::memcmp(&bine_now, &packet_vsharps[bine_i], sizeof(bine_now)) != 0;
+                bine_differed += std::memcmp(&bine_now, &W().packet_vsharps[bine_i], sizeof(bine_now)) != 0;
             }
             if ((bine_compared & 0xFFFF) == 0) {
                 std::printf("CE stats: V#s read on the recording thread differed from the "
@@ -218,10 +218,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
         // If there are no bindings, there is nothing further to do.
         return;
     }
-    if (motion_draw && !bine_guestBuffers.empty()) {
+    if (W().motion_draw && !bine_guestBuffers.empty()) {
         // Include every stream: identical position buffers can be paired with different
         // skinning/instance data. Index topology and base offsets are matched separately.
-        motion_geometry = bine_ready ? bine_ready->buffers_hash
+        W().motion_geometry = bine_ready ? bine_ready->buffers_hash
                                 : bine_layout != nullptr
                                     ? bine_layout->buffers_hash
                                     : XXH3_64bits(bine_guestBuffers.data(),
@@ -328,7 +328,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                 if (VertexInPlaceDiag()) {
                     for (const auto& bine_b : bine_guestBuffers) {
                         if (bine_b.base_address >= bine_range.begin && bine_b.base_address < bine_range.end) {
-                            in_place_streams.push_back({bine_b.base_address, bine_b.GetStride(), bine_b.GetSize()});
+                            W().in_place_streams.push_back({bine_b.base_address, bine_b.GetStride(), bine_b.GetSize()});
                         }
                     }
                 }
@@ -607,7 +607,7 @@ void Rasterizer::ResetBindings(bool bine_isCompute, DrawBindingContext& bine_ctx
             // of unknown range there makes every VRAM copy of GPU writes stale; the copy shader
             // with its destinations known renews those itself (ShadowGpuWrites).
             runtime.AccessGlobal(bine_dstStage, vk::AccessFlagBits2::eShaderRead | bine_writeFlag);
-            if (is_written && !paged_writes_known) {
+            if (is_written && !W().paged_writes_known) {
                 buffer_cache.DropWriteShadows();
             }
             continue;
@@ -1010,7 +1010,7 @@ void Rasterizer::BindBuffers(const Shader::Info& bine_stage, const PreparedStage
             bine_pushData.AddOffset(bine_slot, 0);
             bine_bufferInfos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
                                       copy_control.size);
-        } else if (const RingBinding* bine_ring = num_ring_stages ? FindRingBinding(bine_stage, bine_index) : nullptr) {
+        } else if (const RingBinding* bine_ring = W().num_ring_stages ? FindRingBinding(bine_stage, bine_index) : nullptr) {
             // Copied into the constant ring by the GPU command thread (read-only), or
             // BB_GNM_DIRECT_CONSTS: the guest range itself, resolved by stage A.
             const u64 bine_offset = bine_ring->direct != nullptr ? bine_ring->direct_offset : bine_ring->offset;
@@ -1081,7 +1081,7 @@ void Rasterizer::BindBuffers(const Shader::Info& bine_stage, const PreparedStage
         } else {
             const auto bine_vsharp = bine_prepared ? bine_prepared->buffer_sharps[bine_index] : bine_desc.GetSharp(bine_stage);
             // BB_SUBM_CONSTS=1: stage A checked this small constant and noted its read.
-            const bool bine_direct = num_ring_stages && IsInPlaceDirect(bine_stage, bine_index);
+            const bool bine_direct = W().num_ring_stages && IsInPlaceDirect(bine_stage, bine_index);
             buffer_cache.in_place_direct = bine_direct;
             BindGuestBuffer(bine_desc, bine_vsharp, bine_stage, bine_slot, bine_pushData, bine_alignment, bine_ctx);
             buffer_cache.in_place_direct = false;

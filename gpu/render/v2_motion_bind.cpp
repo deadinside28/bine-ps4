@@ -217,11 +217,11 @@ bool Rasterizer::HashV2Instances(const GcnV2::Plan::MotionPlan& plan, u32 instan
     }
     const auto* data = reinterpret_cast<const u8*>(address);
     const bool quantize = V2Motion::InstanceQuantizeEnabled();
-    v2_instance_hashes.resize(instances);
+    W().v2_instance_hashes.resize(instances);
     for (u32 i = 0; i < instances; ++i) {
         const void* matrix =
             data + plan.instance_offset + (u64(first_instance) + i) * stride;
-        v2_instance_hashes[i] = V2Motion::HashInstanceMatrix(matrix, bytes, quantize);
+        W().v2_instance_hashes[i] = V2Motion::HashInstanceMatrix(matrix, bytes, quantize);
     }
     return true;
 }

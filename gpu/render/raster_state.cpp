@@ -108,7 +108,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
     // new pass, a cut, a copy shader...) and the inputs not carried by the registers must also
     // agree: the feedback loop, the upscaler's target scale and the draw's sub-pixel jitter.
     const bool base_same = DrawPipe::OnStageB() &&
-                           dyn_state_cache.SameBase(packet_dyn_state_epoch, is_indexed,
+                           dyn_state_cache.SameBase(W().packet_dyn_state_epoch, is_indexed,
                                                     ctx.attachment_feedback_loop, draw_jitter,
                                                     target_scale,
                                                     !scheduler.GetDynamicState().AnyDirty());
@@ -125,7 +125,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         UpdateDynamicState(pipeline, is_indexed, ctx);
         BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
         if (DrawPipe::OnStageB()) {
-            dyn_state_cache = {.epoch = packet_dyn_state_epoch,
+            dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
                                .write_masks = pipeline->GetGraphicsKey().write_masks,
                                .pipeline = pipeline,
                                .indexed = is_indexed,
@@ -170,7 +170,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         // The setters changed something the cache said would not: record it as an unskipped draw.
         CommitDynamicState();
         BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
-        dyn_state_cache = {.epoch = packet_dyn_state_epoch,
+        dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
                            .write_masks = write_masks,
                            .indexed = is_indexed,
                            .feedback_loop = ctx.attachment_feedback_loop,
@@ -197,7 +197,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
     UpdateDynamicState(pipeline, is_indexed, ctx);
     BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
     if (DrawPipe::OnStageB()) {
-        dyn_state_cache = {.epoch = packet_dyn_state_epoch,
+        dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
                            .write_masks = write_masks,
                            .indexed = is_indexed,
                            .feedback_loop = ctx.attachment_feedback_loop,

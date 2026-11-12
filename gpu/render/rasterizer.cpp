@@ -122,7 +122,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         buffer_cache.in_place_read_hook = [](void* context, VAddr address, u64 size) {
             auto& self = *static_cast<Rasterizer*>(context);
             if (DrawPipe::OnStageB()) {
-                self.gpu_reads.Note(address, size, self.stage_b_packet);
+                self.gpu_reads.Note(address, size, self.W().stage_b_packet);
             }
         };
         // BB_RESOLVE_WORKERS=n (stage 2, docs/pipeline_4stage.ru.md): threads that check and copy
@@ -358,8 +358,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // bbport: the key guide icons for the device in use (a change: uploaded before this draw).
     prompts->Update();
     ctx.bind_prepared = used_prepared;
-    motion_draw = pipeline->GetGraphicsKey().motion_vectors;
-    motion_geometry = 0;
+    W().motion_draw = pipeline->GetGraphicsKey().motion_vectors;
+    W().motion_geometry = 0;
 
     // BB_EXP_FINISH_BEFORE_TARGET=addr (experiment, the flicker): the GPU runs everything before
     // a draw into that color target before the draw is recorded.
@@ -500,11 +500,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // The phase its packet carried on stage A: the scene draws of this frame had the same,
         // and so did the camera copies (the count says whether any were actually shifted).
         const u32 jitter_phase =
-            DrawPipe::OnStageB() ? packet_jitter_phase : inf_jitter_phase;
+            DrawPipe::OnStageB() ? W().packet_jitter_phase : inf_jitter_phase;
         const u32 jitter_copies =
-            DrawPipe::OnStageB() ? packet_jitter_copies : inf_jitter_copies;
+            DrawPipe::OnStageB() ? W().packet_jitter_copies : inf_jitter_copies;
         const std::array<float, 2> game_jitter =
-            DrawPipe::OnStageB() ? packet_game_jitter : inf_game_jitter;
+            DrawPipe::OnStageB() ? W().packet_game_jitter : inf_game_jitter;
         // BB_PASS_DUMP=scene-color0,scene-depth: at the display pass the game may already have
         // cleared or reused the scene targets (the native TAA resolve in modes 3/4 does not keep
         // the depth alive the way the FSR replacement does). The TAA resolve draw still has them.
@@ -610,7 +610,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (is_indexed) {
         EmitIndexBuffer(ctx);
     }
-    if (VertexInPlaceDiag() && !in_place_streams.empty()) {
+    if (VertexInPlaceDiag() && !W().in_place_streams.empty()) {
         NoteInPlaceVertexReads(pipeline, is_indexed, index_offset);
     }
 
@@ -620,7 +620,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
 
     ScaleToTarget(pipeline, ctx);
-    if (motion_draw && motion_geometry) {
+    if (W().motion_draw && W().motion_geometry) {
         PrepareMotion(pipeline, ctx, is_indexed, index_offset);
     }
     // BB_TRACE_SHADER with BB_GPU_PROFILE: a mark before the traced vertex shader's draws too.
