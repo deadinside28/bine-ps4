@@ -2108,6 +2108,20 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
             scheduler.KickRecording();
         }
         open_pass = pass_runner->Open(seq_regs, seq_touched);
+        static const bool flush_on_full = [] {
+            const char* env = bb_env("BB_PASS_POOL_TASKS");
+            return env && std::strcmp(env, "signals") == 0 && !bb_env_on("BB_EXP_NO_FLUSH_FULL");
+        }();
+        if (open_pass == nullptr && flush_on_full && scheduler.IsRecordingDeferred()) {
+            // T2.5 (with BB_PASS_POOL_TASKS=signals): the submission's segments are used up. It
+            // goes out once they are recorded (SubmitAsync waits for its open segments) and the
+            // pass starts the next one, instead of this thread waiting for every worker.
+            Flush();
+            if (!scheduler.IsRecordingDeferred()) {
+                scheduler.KickRecording();
+            }
+            open_pass = pass_runner->Open(seq_regs, seq_touched);
+        }
         if (open_pass == nullptr) {
             // No free segment in this submission: the packet runs here, after the worker.
             SeqWait(*pass_runner, reinterpret_cast<const void*>(2));

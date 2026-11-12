@@ -301,6 +301,7 @@ BB_ENV(BB_PASS_POOL_LOCK, TUNING, "=0: the pass workers run their packets concur
 BB_ENV(BB_PASS_POOL_ORDERED, DEBUG, "=1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order)")
 BB_ENV(BB_EXP_DUMP_WORKERS_AT, DEBUG, "=seconds (diagnostics): then the call stacks of every bb:* thread and of the image cache lock's owner (pass pool deadlocks)")
 BB_ENV(BB_EXP_SEQ_STATS, DEBUG, "=1 (BB_PASS_POOL=worker): every 5 s, the sequencer's waits for every worker by cause (task function, display pass +0x1, no free segment +0x2, upscaler or open occlusion query +0x3)")
+BB_ENV(BB_EXP_NO_FLUSH_FULL, DEBUG, "=1 (with BB_PASS_POOL_TASKS=signals): a pass with no segment left waits for the workers instead of an asynchronous submission (A/B)")
 BB_ENV(BB_EXP_PUSH_REPEAT, DEBUG, "=1: every 5 s, how many of a draw's pushed descriptors equal what the same binding of the same pipeline layout held at the previous push")
 BB_ENV(BB_EXP_TEXEL_STATS, DEBUG, "=1: every 5 s, why the texel buffer image check is not answered by its miss memo (slot taken by another range, images changed)")
 BB_ENV(BB_EXP_RESET_MEMOS, DEBUG, "=bits (diagnostics): a pass worker clears these memos at each pass (1 texture sets, 2 image descriptions, 4 begin memo, 8 last targets, 16 dynamic state, 32 vertex layouts, 64 pass targets)")
