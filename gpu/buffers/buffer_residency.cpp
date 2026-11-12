@@ -833,6 +833,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::GuestChunkSource(VAddr
         }
         buffer = std::make_unique<Buffer>(instance, chunk->size, chunk->memory,
                                           fmt::format("bbport guest memory {:#x}", chunk->phys));
+        buffer->is_chunk_buffer = true;
         chunk_buffer_owner[chunk->index % chunk_buffers.size()] = chunk->index;
     }
     return std::pair<const Buffer*, u64>{buffer.get(), phys - chunk->phys};
@@ -859,6 +860,7 @@ const Buffer* BufferCache::GuestSourceBuffer(const BbLayer::MemorySource* source
         }
         buffer = std::make_unique<Buffer>(instance, chunk->size, chunk->memory,
                                           fmt::format("bbport guest memory {:#x}", chunk->phys));
+        buffer->is_chunk_buffer = true;
         chunk_buffer_owner[chunk->index % chunk_buffers.size()] = chunk->index;
     }
     return buffer.get();

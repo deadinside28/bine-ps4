@@ -349,12 +349,8 @@ public:
         if (bine_buffer == &stream_buffer) {
             return "stream copy";
         }
-        for (const auto& bine_chunk : chunk_buffers) {
-            if (bine_chunk.get() == bine_buffer) {
-                return "game memory";
-            }
-        }
-        return "other (VRAM)";
+        return bine_buffer != nullptr && bine_buffer->is_chunk_buffer ? "game memory"
+                                                                       : "other (VRAM)";
     }
     /// Whether any part of the range is.
     [[nodiscard]] bool IsAnyInPlace(VAddr bine_addr, u64 bine_size) const {

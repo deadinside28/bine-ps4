@@ -379,6 +379,9 @@ void BufferCache::Maintain() {
     if (const auto retired = BbGuestMemory::RetiredChunks(); !retired.empty()) {
         std::vector<std::unique_ptr<Buffer>> buffers;
         for (const std::uint32_t index : retired) {
+            if (auto& retiring = chunk_buffers[index % chunk_buffers.size()]) {
+                retiring->is_chunk_buffer = false;
+            }
             buffers.push_back(std::move(chunk_buffers[index % chunk_buffers.size()]));
         }
         scheduler.DeferOperation(

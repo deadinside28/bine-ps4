@@ -121,6 +121,11 @@ struct Buffer {
     VAddr cpu_addr = 0;
     size_t size_bytes = 0;
     MemoryType mem_type{MemoryType::DeviceLocal};
+    /// BufferCache's own kinds, set where it makes them: an address-space arena, a guest memory
+    /// chunk's buffer (cleared when the chunk retires). IsReadBindingReusable asks these instead
+    /// of scanning its 4096 chunk slots per binding (34 % of a pass worker in inFAMOUS).
+    bool is_arena = false;
+    bool is_chunk_buffer = false;
     /// Bytes the allocation holds when more than size_bytes (a pooled mirror, BufferCache::LayerNewMirror).
     u64 alloc_bytes = 0;
     BufferAllocation buffer;

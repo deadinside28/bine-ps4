@@ -839,9 +839,12 @@ const Buffer* BufferCache::GetArena(u64 bine_firstBlock, u64 bine_lastBlock) {
     const Buffer* bine_last = address_space[bine_lastPage];
     if (bine_first == bine_last) {
         if (!bine_first) {
-            bine_first = &arenas.emplace_back(instance, bine_firstPage << ARENA_PAGE_BITS,
-                                         (bine_lastPage - bine_firstPage + 1) << ARENA_PAGE_BITS,
-                                         MemoryType::Sparse);
+            Buffer& bine_created =
+                arenas.emplace_back(instance, bine_firstPage << ARENA_PAGE_BITS,
+                                    (bine_lastPage - bine_firstPage + 1) << ARENA_PAGE_BITS,
+                                    MemoryType::Sparse);
+            bine_created.is_arena = true;
+            bine_first = &bine_created;
             address_space[bine_firstPage] = bine_first;
             address_space[bine_lastPage] = bine_first;
             if (bb_env("BB_BDA_LOG")) {
@@ -862,8 +865,10 @@ const Buffer* BufferCache::GetArena(u64 bine_firstBlock, u64 bine_lastBlock) {
     const u64 bine_lastSize = bine_last ? bine_last->size_bytes : ARENA_PAGE_SIZE;
     const u64 bine_baseBlock = bine_base >> block_shift;
     const u64 bine_endBlock = (bine_base + bine_firstSize + bine_lastSize) >> block_shift;
-    const Buffer* bine_merged =
-        &arenas.emplace_back(instance, bine_base, bine_firstSize + bine_lastSize, MemoryType::Sparse);
+    Buffer& bine_mergedArena =
+        arenas.emplace_back(instance, bine_base, bine_firstSize + bine_lastSize, MemoryType::Sparse);
+    bine_mergedArena.is_arena = true;
+    const Buffer* bine_merged = &bine_mergedArena;
     auto* bine_binds = BindsForArena(bine_merged);
     resident_ranges.ForEachInRange(bine_baseBlock, bine_endBlock, [&](const Backing& bine_backing) {
         const u64 bine_start = std::max(bine_baseBlock, bine_backing.start);
