@@ -10,6 +10,7 @@
 #include "bbport_gnm_hooks.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "gnm_lib/bbport_gnm_build_census.h"
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "platform/errors.h"
@@ -177,6 +178,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
     if (BbGnmLib::Enabled()) {
         BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndex, cmdbuf, index_addr);
     }
+    if (BbGnmBuildCensus::Enabled()) {
+        BbGnmBuildCensus::ObserveDraw(cmdbuf);
+    }
     // DRAW_INDEX_2: max size, base, count, initiator. Never predicated.
     u32* at = Emit(cmdbuf, Op::DrawIndex2, false, false, index_count, u32(index_addr),
                    u32(index_addr >> 32), index_count, 0u);
@@ -190,6 +194,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32
     }
     if (BbGnmLib::Enabled()) {
         BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndexAuto, cmdbuf);
+    }
+    if (BbGnmBuildCensus::Enabled()) {
+        BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndexAuto, false, false, index_count, 2u); // auto index
     EmitPadding(at, 3);
@@ -257,6 +264,9 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, 
     }
     if (BbGnmLib::Enabled()) {
         BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndexOffset, cmdbuf);
+    }
+    if (BbGnmBuildCensus::Enabled()) {
+        BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndexOffset2, false, Predicated(flags), index_count,
                    index_offset, index_count, 0u);

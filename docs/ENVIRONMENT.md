@@ -418,7 +418,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (348)
+## Diagnostics (349)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -535,6 +535,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
 | `BB_GARLIC_VRAM_RANGE` | =begin:end: VRAM copies only for guest addresses in that range |
 | `BB_GC_TRIGGER_MB` | =N: the texture collector starts at N MiB (tests) |
+| `BB_GNM_BUILD_CENSUS` | =1: at each libGnm draw import (sceGnmDrawIndex*), on the game's thread: how much of a draw's pipeline state the command buffer has set by then (run lengths, CLEAR_STATE, VS/PS/CB0/DB set in the run), every 5 s |
 | `BB_GNM_CENSUS` | =1: calls per Gnm function, printed |
 | `BB_GNM_CENSUS_FILE` | =path: every Gnm function's total calls written there |
 | `BB_GNM_CENSUS_RANGE` | =first:last: census only for those table indices (bisecting) |

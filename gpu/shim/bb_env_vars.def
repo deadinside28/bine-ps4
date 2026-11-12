@@ -504,6 +504,7 @@ BB_ENV(BB_GAME_PROFILES_DIR, SETTING, "the folder of knowledge profiles (default
 BB_ENV(BB_GARLIC_VRAM_RANGE, DEBUG, "=begin:end: VRAM copies only for guest addresses in that range")
 BB_ENV(BB_GC_TRIGGER_MB, DEBUG, "=N: the texture collector starts at N MiB (tests)")
 BB_ENV(BB_GNM_CENSUS, DEBUG, "=1: calls per Gnm function, printed")
+BB_ENV(BB_GNM_BUILD_CENSUS, DEBUG, "=1: at each libGnm draw import (sceGnmDrawIndex*), on the game's thread: how much of a draw's pipeline state the command buffer has set by then (run lengths, CLEAR_STATE, VS/PS/CB0/DB set in the run), every 5 s")
 BB_ENV(BB_GNM_LIB, DEBUG, "=0: disable the libGnm replacement layer (default on): match the signature base in the loaded image and install the implementations; with BB_GNM_FAST_HOOKS only the constant producers are hooked and the rest is covered at near-zero cost")
 BB_ENV(BB_GNM_FAST_HOOKS, DEBUG, "=0: with BB_GNM_LIB, the libGnm observers use the full register-snapshot trampoline and keep a registry entry for every constant-buffer slice (default 1: the cheap entry trampoline, constant-buffer slices only in the recent cache)")
 BB_ENV(BB_GNM_LIB_MODE, DEBUG, "=replace: run every replaceable libGnm implementation instead of the game's function (default: observe)")
