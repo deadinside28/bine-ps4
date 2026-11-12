@@ -102,6 +102,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
     inf_taa_fsr = std::make_unique<InfTaaFsr>(instance, scheduler, texture_cache, runtime);
+    scene_jitter_source = inf_taa_fsr.get();
     inf_display_fsr1 =
         std::make_unique<InfDisplayFsr1>(instance, scheduler, texture_cache, runtime);
     upscaler->display_override = [this](VAddr address, TemporalUpscaler::Display& display) {

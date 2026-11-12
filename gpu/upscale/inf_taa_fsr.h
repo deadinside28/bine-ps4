@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "render/scene_jitter_state.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -46,7 +47,7 @@ class Instance;
 class Runtime;
 class Scheduler;
 
-class InfTaaFsr {
+class InfTaaFsr final : public SceneJitterSource {
 public:
     InfTaaFsr(const Instance& instance, Scheduler& scheduler,
               VideoCore::TextureCache& texture_cache, Runtime& runtime);
@@ -110,20 +111,20 @@ public:
     [[nodiscard]] bool JitterEnabled() const noexcept {
         return enabled && !failed && (jitter_mode == 1 || jitter_mode == 2 || jitter_mode == 5);
     }
-    [[nodiscard]] bool SceneJitterEnabled() const noexcept {
+    [[nodiscard]] bool SceneJitterEnabled() const noexcept override {
         // Mode 1 is the FSR replacement: without FSR there is no jitter feedback, so the scene
         // must not move. Modes 3/4 are the constant viewport tests with the game's own TAA.
         return !failed && ((enabled && jitter_mode == 1) || jitter_mode == 3 || jitter_mode == 4);
     }
     /// BB_INF_TAA_JITTER=game: the game's own jitter is in its camera matrix; the port does not
     /// shift the scene, it only tells FSR where the game's projection put the frame.
-    [[nodiscard]] bool GameJitterMode() const noexcept {
+    [[nodiscard]] bool GameJitterMode() const noexcept override {
         return enabled && !failed && jitter_mode == 5;
     }
     /// BB_INF_TAA_JITTER=game: the game alternates its two projection phases every frame. A new
     /// frame's sign is advanced here even when its camera constant buffer is not seen, so a
     /// missed observation does not leave FSR a frame behind. Returns the frame's offset (pixels).
-    std::array<float, 2> AdvanceGameJitter(u32 frame);
+    std::array<float, 2> AdvanceGameJitter(u32 frame) override;
     /// The offset of `phase` (the frame's packet phase) in render pixels; modes 3 and 4 return
     /// their constant test shift, the Halton phases start at zero.
     [[nodiscard]] std::array<float, 2> JitterForPhase(u32 phase) const;
@@ -133,7 +134,7 @@ public:
     /// pair's midpoint in render pixels (x right, y down). Zero until both phases were seen.
     /// `false`: the buffer is not a combined view-projection (a per-object matrix of that size).
     bool ObserveCameraMatrix(const void* matrix, u32 width, u32 height, u32 frame,
-                             std::array<float, 2>& out);
+                             std::array<float, 2>& out) override;
     /// Whether this fragment program is the game's TAA resolve (the frame's scene is still valid
     /// at that draw; the debug pass dump uses it instead of the display pass).
     [[nodiscard]] bool IsTaaResolve(u64 ps_hash) const noexcept;
