@@ -503,7 +503,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_EXP_NO_STREAM` | set (experiment): nothing goes through the stream buffer |
 | `BB_EXP_PAGED_IN_PLACE` | =1 (experiment): paged buffers bound in place |
 | `BB_EXP_RESET_MEMOS` | =bits (diagnostics): a pass worker clears these memos at each pass (1 texture sets, 2 image descriptions, 4 begin memo, 8 last targets, 16 dynamic state, 32 vertex layouts, 64 pass targets) |
-| `BB_EXP_SEQ_STATS` | =1 (BB_PASS_POOL=worker): every 5 s, the sequencer's waits for every worker by cause (task function, display pass +0x1, no free segment +0x2) |
+| `BB_EXP_SEQ_STATS` | =1 (BB_PASS_POOL=worker): every 5 s, the sequencer's waits for every worker by cause (task function, display pass +0x1, no free segment +0x2, upscaler or open occlusion query +0x3) |
 | `BB_EXP_SHARED_WORKER` | =1 (diagnostics): every pass worker uses the first one's draw state |
 | `BB_EXP_TEXEL_STATS` | =1: every 5 s, why the texel buffer image check is not answered by its miss memo (slot taken by another range, images changed) |
 | `BB_EXP_TRANSIT_TARGET` | =hex address (experiment): that target goes through TransferSrcOptimal |

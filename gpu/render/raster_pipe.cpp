@@ -2018,13 +2018,16 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     // frame draw by draw on one thread and waits for the GPU when it makes its images: on a pass
     // worker that wait never ends (the worker's open segment holds the submission back). While
     // it works on the frame (accumulating, or a scaled preset), the draws stay here, in order.
-    if (upscaler->FollowsFrame()) {
+    // The game's occlusion queries count in segments recorded in one stream, in order
+    // (vk_occlusion.h): a pass worker's segment would be counted by none. While one is open the
+    // draws stay here.
+    if (upscaler->FollowsFrame() || (occlusion && occlusion->QueryOpen())) {
         if (open_pass != nullptr) {
             pass_runner->Close(open_pass);
             open_pass = nullptr;
             PassPool::EndPass();
         }
-        pass_runner->WaitIdle();
+        SeqWait(*pass_runner, reinterpret_cast<const void*>(3)); // in-order draws (+0x3)
         return false;
     }
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {

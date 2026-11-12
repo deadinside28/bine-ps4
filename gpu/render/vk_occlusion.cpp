@@ -293,6 +293,11 @@ void OcclusionQueries::Resume(bool inside_render_pass) {
     }
 }
 
+bool OcclusionQueries::QueryOpen() {
+    std::scoped_lock lk{mutex};
+    return started && Counting();
+}
+
 bool OcclusionQueries::Counting() const {
     return !intervals || !open.empty();
 }
