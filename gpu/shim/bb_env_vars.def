@@ -398,6 +398,7 @@ BB_ENV(BB_COMPILE_TRACE, DEBUG, "=1: every shader and pipeline compiled during t
 BB_ENV(BB_CONSTRAM_WAIT_LOG, DEBUG, "set: constant RAM dumps that waited for the GPU, sampled")
 BB_ENV(BB_COPY_SHADER_TRACE, DEBUG, "set: the copy shader's buffers every 2 s")
 BB_ENV(BB_DCB_STATS, DEBUG, "=1: structure of the graphics command buffers")
+BB_ENV(BB_DCB_THREADS, DEBUG, "=1 (with BB_GNM_LIB): which guest threads write draw command buffers (setVsharpInUserData calls per thread and distinct DrawCommandBuffer objects), printed every ~5 s")
 BB_ENV(BB_DEBUG_MOTION, DEBUG, "=1: motion vectors blended over the picture")
 BB_ENV(BB_DISPATCH_LOG, DEBUG, "=1: the shape of each kind of compute dispatch, once")
 BB_ENV(BB_DISPATCH_START_LOG, DEBUG, "set: dispatches with a nonzero thread group start")
