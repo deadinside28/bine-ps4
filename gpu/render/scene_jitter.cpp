@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bine: which draw is the game's scene and which carries its camera, for a game's own TAA
+// (BB_INF_TAA_JITTER, BB_PASS_DUMP=scene-*). Stage A asks it for every draw it packs; the state
+// lives in Rasterizer::scene_jitter (render/scene_jitter_state.h). (3b.1: out of raster_pipe.)
+
+#include "render/raster_internal.h"
+#include "shim/bb_env.h"
+
+namespace Vulkan {
+
+void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
+    scene_jitter.scene_draw = false;
+    scene_jitter.camera_draw = false;
+    if (!pipeline || !inf_taa_fsr || upscaler->Accumulating() || upscaler->RasterScaling()) {
+        return;
+    }
+    const auto& regs = Regs();
+    // Full-screen draws (UI, post) have clip disabled; their camera constant (if any) must not
+    // shift the screen-space vertices.
+    if (regs.IsClipDisabled()) {
+        return;
+    }
+    const auto& key = pipeline->GetGraphicsKey();
+    const u32 colors = std::bit_width(key.mrt_mask);
+    // BB_INF_JITTER_LOG_TARGETS=1 (diagnostics): the scene pass's MRT and depth addresses and
+    // view extents. BB_PASS_DUMP needs the address and (below, with @WxH) the extent: one guest
+    // address can name several views of one allocation, and the largest is not always the pass's.
+    static const bool log_targets = bb_env_on("BB_INF_JITTER_LOG_TARGETS");
+    if (log_targets && std::popcount(key.mrt_mask) >= 5 && regs.depth_buffer.DepthValid()) {
+        struct SeenTargets {
+            VAddr color0;
+            VAddr depth;
+        };
+        static std::array<SeenTargets, 16> seen{};
+        static u32 seen_count = 0;
+        const VAddr color0 = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+        const VAddr depth = regs.depth_buffer.DepthAddress();
+        bool known = false;
+        for (u32 i = 0; i < seen_count; ++i) {
+            known |= seen[i].color0 == color0 && seen[i].depth == depth;
+        }
+        if (!known && seen_count < seen.size()) {
+            seen[seen_count++] = {color0, depth};
+            std::printf("Inf scene targets: depth %#llx", (unsigned long long)depth);
+            for (u32 cb = 0; cb < colors; ++cb) {
+                const auto& color = regs.color_buffers[cb];
+                if (!color) {
+                    continue;
+                }
+                const auto extent = CbExtent(cb);
+                std::printf(" c%u %#llx %ux%u", cb, (unsigned long long)color.Address(),
+                            extent.width, extent.height);
+            }
+            std::printf("\n");
+        }
+    }
+    // The main G-buffer fixes the scene's size here, on stage A: the TAA resolve's size is known
+    // only on stage B and reading it from this thread would race with the recording threads.
+    // A 16:9 pass with 5+ colour targets and a depth is the scene; a smaller side view or a
+    // square shadow pass does not replace it.
+    if (std::popcount(key.mrt_mask) >= 5 && regs.depth_buffer.DepthValid()) {
+        if (const auto extent = CbExtent(0); extent.Valid() &&
+            u64(extent.width) * 9 == u64(extent.height) * 16 &&
+            u64(extent.width) * extent.height >= u64(scene_jitter.scene_width) * scene_jitter.scene_height) {
+            scene_jitter.scene_width = extent.width;
+            scene_jitter.scene_height = extent.height;
+            // BB_PASS_DUMP=scene-color0,scene-depth: the image this pass draws into. Recorded
+            // here, before the jitter-enabled check, so the jitter-0 reference dumps its own
+            // run's addresses too: the guest allocator gives different ones from launch to launch.
+            if (regs.color_buffers[0] &&
+                !FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+                scene_jitter.color0.store(regs.color_buffers[0].Address(), std::memory_order_relaxed);
+                scene_jitter.depth.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
+                scene_jitter.record_width.store(extent.width, std::memory_order_relaxed);
+                scene_jitter.record_height.store(extent.height, std::memory_order_relaxed);
+            }
+        }
+    }
+    const bool shift_scene = inf_taa_fsr->SceneJitterEnabled();
+    const bool game_jitter = inf_taa_fsr->GameJitterMode();
+    if (!shift_scene && !game_jitter) {
+        return;
+    }
+    if (!scene_jitter.scene_width || !scene_jitter.scene_height) {
+        return;
+    }
+    u32 width = 0, height = 0;
+    if (colors && regs.color_control.mode != Gcn::ColorControl::OperationMode::Disable &&
+        regs.color_buffers[0]) {
+        if (const auto extent = CbExtent(0); extent.Valid()) {
+            width = extent.width;
+            height = extent.height;
+        }
+    }
+    if ((!width || !height) && DbExtent().Valid()) {
+        width = DbExtent().width;
+        height = DbExtent().height;
+    }
+    if (width != scene_jitter.scene_width || height != scene_jitter.scene_height) {
+        return;
+    }
+    // The final copy to the display buffer is not scene geometry: shifting it would move the
+    // whole presented frame a second time.
+    if (regs.color_buffers[0] &&
+        FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+        return;
+    }
+    for (u32 cb = 0; cb < colors; ++cb) {
+        const auto& color = regs.color_buffers[cb];
+        if (!color) {
+            continue;
+        }
+        // The game's velocity pass (the TAA input) writes RG16F: its current camera matrix is
+        // the unjittered one the upscaler needs (jitter cancellation is off).
+        if (color.GetDataFmt() == Gcn::DataFormat::Format16_16 &&
+            color.GetNumberFmt() == Gcn::NumberFormat::Float) {
+            return;
+        }
+    }
+    // BB_INF_TAA_JITTER=game: the scene drew with the game's own projection jitter; its camera
+    // constant buffer (read in CollectRingBindings) carries the frame's offset for FSR.
+    if (game_jitter) {
+        scene_jitter.camera_draw = true;
+    }
+    if (!shift_scene) {
+        return;
+    }
+    scene_jitter.scene_draw = true;
+    // BB_PASS_DUMP=scene-color0,scene-depth: the image the scene pass actually draws into. The
+    // colour target is absent in the depth prepass, so only the G-buffer pass records it.
+    if (colors && regs.color_buffers[0]) {
+        scene_jitter.color0.store(regs.color_buffers[0].Address(), std::memory_order_relaxed);
+    }
+    scene_jitter.depth.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
+    scene_jitter.record_width.store(width, std::memory_order_relaxed);
+    scene_jitter.record_height.store(height, std::memory_order_relaxed);
+    ++scene_jitter.copies;
+}
+
+} // namespace Vulkan
