@@ -66,10 +66,12 @@ public:
     [[nodiscard]] bool Enabled() const noexcept {
         return enabled;
     }
-    /// Works on this frame draw by draw (accumulating, or a scaled preset): OnDraw follows the
-    /// frame in order and may wait for the GPU, so the pass pool keeps the draws in order.
+    /// Accumulates this frame: OnDraw follows the frame draw by draw and makes its images
+    /// (EnsureResources waits for the GPU), so the pass pool keeps the draws in order. A scaled
+    /// session without it (inFAMOUS on the Deck: the resolution patch, FSR off) only composes
+    /// the UI, whose images are made without a wait (EnsureUiResources).
     [[nodiscard]] bool FollowsFrame() const {
-        return enabled && (Active() || Scaled());
+        return enabled && Active();
     }
     /// A temporal upscaler accumulates this frame (Active), for passes whose noise it resolves
     /// (VBAO).
