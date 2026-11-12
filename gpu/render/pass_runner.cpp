@@ -12,6 +12,19 @@
 
 namespace Vulkan {
 
+void RecordFullBarrier(Scheduler& scheduler) {
+    scheduler.EndRendering();
+    scheduler.Record([](vk::CommandBuffer cmdbuf) {
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    });
+}
+
 PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe& pipe_)
     : rasterizer{rasterizer_}, scheduler{scheduler_}, pipe{pipe_} {
     // BB_PASS_POOL_WORKERS=N (1-4, default 1): worker threads, each running whole passes.
@@ -150,6 +163,11 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 if (!pass.entered) {
                     LoadRegisters(lane, pass);
                     scheduler.EnterStream(pass.stream);
+                    pass.barriers = {};
+                    Runtime::tls_barriers = &pass.barriers;
+                    // The pass starts after everything before it in the queue: earlier passes may
+                    // have been recorded later on other workers, with their own barrier state.
+                    RecordFullBarrier(scheduler);
                     pass.entered = true;
                 }
                 DrawPipe::SetWorkerPacket(packet.number);
@@ -167,6 +185,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
             if (owners_lock) {
                 owners.lock();
             }
+            Runtime::tls_barriers = nullptr;
             if (scheduler.InStream()) {
                 scheduler.SealStream();
             } else if (!pass.entered) {

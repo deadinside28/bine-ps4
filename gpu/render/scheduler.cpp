@@ -591,6 +591,17 @@ bool Scheduler::ReservePassSegment(RecordStream& stream) {
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
     CarryResume(false);
+    // What follows the reserved segment may have been recorded before it (the pass worker is
+    // behind): a barrier between them.
+    Record([](vk::CommandBuffer cmdbuf) {
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    });
     return true;
 }
 

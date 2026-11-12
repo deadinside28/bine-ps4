@@ -117,7 +117,7 @@ public:
     /// Whether any buffer write (tracked or through the page table) waits for a barrier: a read
     /// of unknown range (a paged binding) needs one then, and only then.
     bool HasPendingWrites() const {
-        return global_write || bool(pending_writes);
+        return B().global_write || bool(B().pending_writes);
     }
     /// AccessBuffer for a binding of the game's memory at `guest`: its write is also known by the
     /// game's address (PagedReadNeedsBarrier).
@@ -162,13 +162,27 @@ private:
     Scheduler& scheduler;
     std::unique_ptr<VideoCore::ImageBlitter> blitter;
     StagingBufferPool staging_pool;
-    AccessTracker accesses;
-    VideoCore::Image::Barriers image_barriers;
-    vk::PipelineStageFlags2 pending_stages{};  ///< of accesses since the last barrier
-    vk::AccessFlags2 pending_writes{};         ///< their write accesses
-    bool global_write = false;                 ///< AccessGlobal wrote since the last barrier
-    bool unknown_write = false;                ///< a buffer write not known by the game's address
-    AccessTracker guest_writes;                ///< binding writes by the game's address
+public:
+    /// bbport pass pool (docs/PASS_POOL.ru.md): the accesses and transitions since one command
+    /// stream's last barrier. Stage B uses main_barriers; a pass worker sets tls_barriers to its
+    /// own (its pass starts after a barrier).
+    struct BarrierStream {
+        AccessTracker accesses;
+        VideoCore::Image::Barriers image_barriers;
+        vk::PipelineStageFlags2 pending_stages{};  ///< of accesses since the last barrier
+        vk::AccessFlags2 pending_writes{};         ///< their write accesses
+        bool global_write = false;                 ///< AccessGlobal wrote since the last barrier
+        bool unknown_write = false;                ///< a buffer write not known by the game's address
+        AccessTracker guest_writes;                ///< binding writes by the game's address
+    };
+    BarrierStream main_barriers;
+    static inline thread_local BarrierStream* tls_barriers = nullptr;
+    [[nodiscard]] BarrierStream& B() noexcept {
+        return tls_barriers != nullptr ? *tls_barriers : main_barriers;
+    }
+    [[nodiscard]] const BarrierStream& B() const noexcept {
+        return tls_barriers != nullptr ? *tls_barriers : main_barriers;
+    }
 };
 
 } // namespace Vulkan
