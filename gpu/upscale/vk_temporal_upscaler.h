@@ -66,6 +66,11 @@ public:
     [[nodiscard]] bool Enabled() const noexcept {
         return enabled;
     }
+    /// Works on this frame draw by draw (accumulating, or a scaled preset): OnDraw follows the
+    /// frame in order and may wait for the GPU, so the pass pool keeps the draws in order.
+    [[nodiscard]] bool FollowsFrame() const {
+        return enabled && (Active() || Scaled());
+    }
     /// A temporal upscaler accumulates this frame (Active), for passes whose noise it resolves
     /// (VBAO).
     [[nodiscard]] bool Accumulating() const {

@@ -2177,6 +2177,19 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         pass_runner = std::make_unique<PassRunner>(*this, scheduler, *draw_pipe);
         draw_pipe->SetIdleHandler(&Rasterizer::OnPipeIdle);
     }
+    // The temporal upscaler (Bloodborne's FSR/DLSS/TAA, TemporalUpscaler::OnDraw) follows the
+    // frame draw by draw on one thread and waits for the GPU when it makes its images: on a pass
+    // worker that wait never ends (the worker's open segment holds the submission back). While
+    // it works on the frame (accumulating, or a scaled preset), the draws stay here, in order.
+    if (upscaler->FollowsFrame()) {
+        if (open_pass != nullptr) {
+            pass_runner->Close(open_pass);
+            open_pass = nullptr;
+            PassPool::EndPass();
+        }
+        pass_runner->WaitIdle();
+        return false;
+    }
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         // A task runs here, in order: after every packet handed over so far.
         if (open_pass != nullptr) {
