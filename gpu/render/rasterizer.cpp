@@ -235,7 +235,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
-    auto& ctx = draw_bindings;
+    auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
     if (PassMt::Enabled()) {

@@ -339,7 +339,7 @@ void Rasterizer::PostCopyFilterJob(const Shader::Info& cs, u32 groups) {
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
-    auto& ctx = draw_bindings;
+    auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DispatchRecord);
     FlushForIdleGpu();
@@ -726,7 +726,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 
 void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr address,
                                         u32 size) {
-    auto& ctx = draw_bindings;
+    auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     ++work_after_early;
     buffer_cache.NewPacket();

@@ -30,6 +30,7 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
     // BB_PASS_POOL_WORKERS=N (1-4, default 1): worker threads, each running whole passes.
     const u32 count = u32(std::clamp<long long>(bb_env_int("BB_PASS_POOL_WORKERS", 1), 1, 4));
     owners_lock = !bb_env_off("BB_PASS_POOL_LOCK");
+    ordered = bb_env_on("BB_PASS_POOL_ORDERED");
     for (u32 i = 0; i < count; ++i) {
         auto lane = std::make_unique<Lane>();
         lane->worker = std::make_unique<Rasterizer::DrawWorker>();
@@ -131,6 +132,7 @@ void PassRunner::Finished(PassJob& pass) {
         PassJob* const front = order.front();
         order.pop_front();
         Stitch(*front);
+        stitched_cv.notify_all();
         std::scoped_lock free_lk{mutex};
         free_passes.emplace_back(front);
     }
@@ -174,7 +176,8 @@ void PassRunner::Stitch(PassJob& pass) {
 }
 
 void PassRunner::LoadRegisters(Lane& lane, const PassJob& pass) {
-    auto& w = *lane.worker;
+    auto& w = *Rasterizer::tls_worker;
+    (void)lane;
     if (pass.snap_all) {
         std::memcpy(w.pipe_regs.reg_array.data(), pass.snap_words.data(),
                     pass.snap_words.size() * sizeof(u32));
@@ -193,7 +196,9 @@ void PassRunner::LoadRegisters(Lane& lane, const PassJob& pass) {
 void PassRunner::Run(std::stop_token stop, Lane& lane) {
     Common::SetCurrentThreadName("bb:PassWorker");
     DrawPipe::EnterPassWorker();
-    Rasterizer::tls_worker = lane.worker.get();
+    // BB_EXP_SHARED_WORKER (experiment): every lane on the first lane's state.
+    static const bool shared_worker = bb_env("BB_EXP_SHARED_WORKER") != nullptr;
+    Rasterizer::tls_worker = shared_worker ? lanes[0]->worker.get() : lane.worker.get();
     std::unique_lock lk{mutex};
     while (!stop.stop_requested()) {
         lane.cv.wait(lk, stop, [&lane] {
@@ -210,6 +215,11 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
         if (pass.next < pass.packets.size()) {
             const PassJob::Packet packet = pass.packets[pass.next++];
             lk.unlock();
+            if (ordered && !pass.entered) {
+                // BB_PASS_POOL_ORDERED: a pass starts once every pass before it is stitched.
+                std::unique_lock stitch{stitch_mutex};
+                stitched_cv.wait(stitch, [&] { return order.empty() || order.front() == &pass; });
+            }
             {
                 std::unique_lock owners{owners_mutex, std::defer_lock};
                 if (owners_lock) {
@@ -217,6 +227,16 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 }
                 if (!pass.entered) {
                     LoadRegisters(lane, pass);
+                    if (static const u32 reset = u32(bb_env_int("BB_EXP_RESET_MEMOS", 0)); reset != 0) {
+                        auto& w = *Rasterizer::tls_worker;
+                        if (reset & 1) { w.texture_sets.fill({}); w.texture_set_clock.fill(0); }
+                        if (reset & 2) { w.image_desc_cache.fill({}); }
+                        if (reset & 4) { w.begin_memo.valid = false; ++w.begin_memo_epoch; w.fast_pass_hit = false; }
+                        if (reset & 8) { w.last_targets.fill({}); }
+                        if (reset & 16) { w.dyn_state_cache.valid = false; }
+                        if (reset & 32) { w.vertex_layout_memo.reset(); }
+                        if (reset & 64) { w.pass_target_snap.reset(); }
+                    }
                     scheduler.EnterStream(pass.stream);
                     pass.barriers = {};
                     Runtime::tls_barriers = &pass.barriers;

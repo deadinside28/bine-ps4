@@ -262,7 +262,7 @@ void NoteResStats(const Pipeline* bine_pipeline) {
 
 Rasterizer::DrawBindingContext& Rasterizer::PrepareContext(u32 bine_worker) {
     if (bine_worker == 0) {
-        return draw_bindings;
+        return W().draw_bindings;
     }
     // A worker slot is taken by one preparation thread; the sentinel (~0u) never is.
     ASSERT(bine_worker < MaxPrepareWorkers);

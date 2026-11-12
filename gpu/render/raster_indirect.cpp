@@ -109,7 +109,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
                                     const IndirectDraw& indirect) {
-    auto& ctx = draw_bindings;
+    auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     ++work_after_early;
     ++work_total;
