@@ -458,7 +458,9 @@ bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext
                 const PreparedStage* bine_prepared = FindPreparedStage(*bine_stage, bine_ctx);
                 if (bine_setSkip && !bine_pipelineIsCompute &&
                     V2StageReusable(bine_ctx, *bine_pipeline, *bine_stage, bine_stageIndex)) {
-                    bine_stage->PushUd(bine_binding, bine_pushData);
+                    if (bine_stage->V2PacksUserData()) {
+                        bine_stage->PushUd(bine_binding, bine_pushData);
+                    }
                     {
                         BB_SECTION(V2Bind);
                         V2ReplayStage(bine_ctx, *bine_stage, bine_stageIndex, bine_setWriteIndex, bine_usesDma,

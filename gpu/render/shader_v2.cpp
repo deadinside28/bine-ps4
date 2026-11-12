@@ -337,7 +337,7 @@ void Bootstrap() {
 }
 
 bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
-                  std::string& reason) {
+                  GcnV2::Spirv::Stage stage, std::string& reason) {
     // The draw-time binder rebuilds a sharp from the flattened user data and binds a Vulkan
     // sampled image, sampler or storage buffer (a read V#: the module addresses it from the
     // sharp's base address). A written V# needs the old path's write tracking, a formatted V#
@@ -347,7 +347,13 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
         reason = "plan_dynamic";
         return false;
     }
-    if (plan.shared_uses != 0 || plan.gds_uses != 0) {
+    // The tessellation stages' LDS accesses are the patch the emitter maps onto the stage
+    // interface (LS stores become outputs, HS/DS reads the arrayed patch), not Workgroup
+    // memory: nothing is bound for them. Without this every LsHs pipeline was refused.
+    const bool tess_lds = stage == GcnV2::Spirv::Stage::Local ||
+                          stage == GcnV2::Spirv::Stage::Hull ||
+                          stage == GcnV2::Spirv::Stage::Domain;
+    if ((plan.shared_uses != 0 && !tess_lds) || plan.gds_uses != 0) {
         reason = "plan_shared";
         return false;
     }
@@ -374,6 +380,9 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
                 return false;
             }
             continue;
+        }
+        if (resource.kind == ResourceKind::Shared && tess_lds) {
+            continue; // the patch interface, nothing to bind (see above)
         }
         if (resource.kind != ResourceKind::Image && resource.kind != ResourceKind::Sampler &&
             !(resource.kind == ResourceKind::Buffer && buffer_binder)) {
@@ -429,7 +438,14 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
             reason = "plan_buffer_offset";
             return false;
         }
-        if (resource.kind == ResourceKind::Buffer &&
+        // A hull program's tess-factor V# is store-only, and the emitter turns those stores
+        // into the tessellation level outputs (it refuses any other hull buffer store), so
+        // nothing is written to guest memory.
+        const bool hull_factors =
+            stage == GcnV2::Spirv::Stage::Hull &&
+            (resource.usage & (GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageRead |
+                               GcnV2::Plan::UsageAtomic)) == 0;
+        if (resource.kind == ResourceKind::Buffer && !hull_factors &&
             (resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
                                GcnV2::Plan::UsageWrite)) != 0) {
             // A V# the shader writes needs the old path's write tracking and barrier bookkeeping;
@@ -856,7 +872,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     // keys on the software stage: a vertex slot (the plain vertex, local or export program)
     // counts down from the top, the hull, domain, geometry and fragment slots count up from 0.
     const bool vertex_push = vertex_class && info.sw_stage == Shader::SwStage::Vertex;
-    const bool packed_user_data = vertex_class || fragment_class;
+    // The domain program runs on the hardware VS stage but is not the vertex slot: like the
+    // hull and geometry stages it reads its record through Set 0 (the binder pushes no slots
+    // for it, PacksUserData), so its slots never overlap the fragment stage's.
+    const bool packed_user_data = vertex_push || fragment_class;
     const u32 stage_slot = GcnV2::Spirv::BindingSlot(stage);
     const bool bindless = bindless_override.value_or(BindlessWanted(info));
     // BUFFER_*_FORMAT_* takes its dfmt/nfmt from the V# the draw binds, and the module lowers
@@ -928,7 +947,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
         }
     }
-    if (!BindablePlan(translation.plan, buffer_offsets, result.reason)) {
+    if (!BindablePlan(translation.plan, buffer_offsets, stage, result.reason)) {
         Note(false, result.reason);
         return result;
     }

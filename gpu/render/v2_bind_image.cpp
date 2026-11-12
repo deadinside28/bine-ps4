@@ -539,7 +539,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // The SGPR entry values the module reads are packed into PushData::ud_regs with the same
     // slot order its generator used (Info::ud_mask), so the push constant is one uniform load
     // per register instead of a storage-buffer read per invocation.
-    stage.PushUd(binding, push_data);
+    if (stage.V2PacksUserData()) {
+        stage.PushUd(binding, push_data);
+    }
     // A module that never reads a SGPR outside its packed slots declares no flat record: it
     // gets no copy, no descriptor write and (table) an empty flat entry.
     if (flat_bound) {
