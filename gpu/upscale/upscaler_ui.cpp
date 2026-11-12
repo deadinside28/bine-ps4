@@ -60,18 +60,36 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
     if (!new_color && !new_depth) {
         return;
     }
-    scheduler.Finish();
+    // No GPU wait: this may run on a pass worker, whose own open segment keeps the submission
+    // back (Bloodborne's pass pool hung here). The old images and views go once the GPU is past
+    // the work recorded so far.
+    struct Old {
+        std::vector<MirrorView> views;
+        vk::UniqueImageView view, storage_view, depth_view;
+        VideoCore::HostImage image, depth_image;
+    };
+    auto old = std::make_shared<Old>();
+    if (new_color) {
+        old->views = std::move(ui_views);
+        old->view = std::move(ui_view);
+        old->storage_view = std::move(ui_storage_view);
+        old->image = std::move(ui_image);
+    }
+    if (new_depth) {
+        old->depth_view = std::move(ui_depth_view);
+        old->depth_image = std::move(ui_depth_image);
+    }
+    scheduler.DeferOperation([old = std::move(old)] {
+        for (const auto& entry : old->views) {
+            Bindless::ReleaseExternalView(*entry.view);
+        }
+    });
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     ui_width = w;
     ui_height = h;
     if (new_color) {
-        for (const auto& entry : ui_views) {
-            Bindless::ReleaseExternalView(*entry.view);
-        }
         ui_views.clear();
-        ui_view.reset();
-        ui_storage_view.reset();
         ui_image = VideoCore::HostImage(device, allocator);
         ui_image.Create(vk::ImageCreateInfo{
             .flags = vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage,
@@ -88,7 +106,6 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
         ui_format = color;
     }
     if (new_depth) {
-        ui_depth_view.reset();
         ui_depth_image = VideoCore::HostImage(device, allocator);
         ui_depth_image.Create(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
