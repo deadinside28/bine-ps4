@@ -300,6 +300,7 @@ BB_ENV(BB_PASS_POOL_LOCK, TUNING, "=0: the pass workers run their packets concur
 BB_ENV(BB_PASS_POOL_ORDERED, DEBUG, "=1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order)")
 BB_ENV(BB_EXP_DUMP_WORKERS_AT, DEBUG, "=seconds (diagnostics): then the call stacks of every bb:* thread and of the image cache lock's owner (pass pool deadlocks)")
 BB_ENV(BB_EXP_SEQ_STATS, DEBUG, "=1 (BB_PASS_POOL=worker): every 5 s, the sequencer's waits for every worker by cause (task function, display pass +0x1, no free segment +0x2)")
+BB_ENV(BB_EXP_TEXEL_STATS, DEBUG, "=1: every 5 s, why the texel buffer image check is not answered by its miss memo (slot taken by another range, images changed)")
 BB_ENV(BB_EXP_RESET_MEMOS, DEBUG, "=bits (diagnostics): a pass worker clears these memos at each pass (1 texture sets, 2 image descriptions, 4 begin memo, 8 last targets, 16 dynamic state, 32 vertex layouts, 64 pass targets)")
 BB_ENV(BB_EXP_SHARED_WORKER, DEBUG, "=1 (diagnostics): every pass worker uses the first one's draw state")
 BB_ENV(BB_PASS_WORKERS, TUNING, "=N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md)")
