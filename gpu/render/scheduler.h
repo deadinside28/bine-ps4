@@ -156,7 +156,7 @@ public:
     [[gnu::noinline]] void EndRendering();
     /// BB_PASS_BREAK_TRACE: names the caller of the code that just ended the pass instead.
     void SetPassEndCaller(void* bine_caller) noexcept {
-        pass_end_caller = bine_caller;
+        S().pass_end_caller = bine_caller;
     }
     /// BB_PASS_BREAK_TRACE=1 (diagnostics): who ended a render pass that began again with the same
     /// state (a break: its attachments stored and loaded again), every 5 s.
@@ -169,11 +169,11 @@ public:
 
     /// The last render pass begun (open or not).
     const RenderState& GetRenderState() const {
-        return render_state;
+        return S().render_state;
     }
 
     DynamicState& GetDynamicState() {
-        return dynamic_state;
+        return S().dynamic_state;
     }
 
     /// Returns the current command buffer for recording on the calling thread. With threaded
@@ -299,21 +299,21 @@ public:
         return instance;
     }
     [[nodiscard]] u64 CommandBufferEpoch() const noexcept {
-        return command_buffer_epoch;
+        return S().command_buffer_epoch;
     }
     [[nodiscard]] u64 PassEpoch() const noexcept {
-        return pass_epoch;
+        return S().pass_epoch;
     }
     [[nodiscard]] u64 ChunkEpoch() const noexcept {
         return chunk_epoch;
     }
     void InvalidatePassDedup() noexcept {
-        ++pass_epoch;
+        ++S().pass_epoch;
         ++chunk_epoch;
     }
     void InvalidateCommandDedup() noexcept {
-        ++command_buffer_epoch;
-        ++pass_epoch;
+        ++S().command_buffer_epoch;
+        ++S().pass_epoch;
         ++chunk_epoch;
     }
     [[nodiscard]] const void* LastRecordedCommand() const noexcept {
@@ -388,7 +388,7 @@ public:
         ~CarriedScope() = default;
     };
     void SetCarriedScope(CarriedScope* bine_scope) {
-        carried_scope = bine_scope;
+        S().carried_scope = bine_scope;
     }
     /// Waits until every recorded command is in the command buffer.
     void SyncRecording();
@@ -422,20 +422,20 @@ public:
     /// Whether a render pass with exactly this state is open.
     /// A render pass instance is open in the command stream.
     [[nodiscard]] bool IsRendering() const noexcept {
-        return is_rendering;
+        return S().is_rendering;
     }
 
     [[nodiscard]] bool IsRenderingWith(const RenderState& bine_state) const {
-        return is_rendering && render_state == bine_state;
+        return S().is_rendering && S().render_state == bine_state;
     }
 
     /// Whether BeginRendering(state) would start a new render pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& bine_state) const {
-        return !(is_rendering && render_state == bine_state);
+        return !(S().is_rendering && S().render_state == bine_state);
     }
 
     /// BB_PASS_MT: a cut was deferred to the next pass boundary.
-    [[nodiscard]] bool PendingPassCut() const noexcept { return pass_split_pending; }
+    [[nodiscard]] bool PendingPassCut() const noexcept { return S().pass_split_pending; }
 
     /// BB_PASS_MT: makes the deferred cut now. The caller must have closed the pass first: the
     /// draw path cuts before the new pass's dynamic state is recorded (BeginRendering alone is
@@ -615,7 +615,6 @@ private:
     u32 crumb_stream = 0; ///< GPU breadcrumbs (vk_breadcrumbs.h)
     Semaphore work_semaphore;
     CommandPool command_pool;
-    DynamicState dynamic_state;
     SubmitFunc on_submit{};
     bool renders_frames = false;
     vk::CommandBuffer current_cmdbuf;
@@ -632,8 +631,6 @@ private:
     std::mutex priority_ops_mutex;
     std::condition_variable_any priority_ops_cv;
     std::jthread priority_ops_thread;
-    RenderState render_state;
-    bool is_rendering = false;
     /// BB_V2_PASS_IMAGE_FAST: bumps when a pass opens or closes (RenderPassSerial).
     std::atomic<u64> render_pass_serial{0};
     // Threaded recording. Commands go into chunks of the current segment; segments are
@@ -656,9 +653,6 @@ private:
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
-    bool pass_split_pending = false;   ///< BB_PASS_MT: a cut waits for the current pass to end
-    bool resume_rendering = false;     ///< a cut closed the render pass with render_state
-    void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;
     std::unique_ptr<RecordChunk> ordered_chunk;
@@ -673,15 +667,14 @@ private:
     /// Direct_mode in a segment of its own (direct_pool), the recording threads going on
     /// with the segments before it.
     bool direct_segment = false;
-    CarriedScope* carried_scope = nullptr;
     void CarrySuspend(bool bine_insideRenderPass) {
-        if (carried_scope) {
-            carried_scope->Suspend(bine_insideRenderPass);
+        if (S().carried_scope) {
+            S().carried_scope->Suspend(bine_insideRenderPass);
         }
     }
     void CarryResume(bool bine_insideRenderPass) {
-        if (carried_scope) {
-            carried_scope->Resume(bine_insideRenderPass);
+        if (S().carried_scope) {
+            S().carried_scope->Resume(bine_insideRenderPass);
         }
     }
     std::unique_ptr<CommandPool> direct_pool; ///< used by the producer thread only
@@ -703,11 +696,31 @@ private:
     u64 host_copy_big_seq = 0;       ///< last note too large for the table (counts as everywhere)
     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
     std::atomic<const char*> producer_where{nullptr}; ///< and where
-    u64 command_buffer_epoch = 1;
-    u64 pass_epoch = 1;
     u64 chunk_epoch = 1;
-    u32 pass_crumb_id = 0;
-    std::unique_ptr<MultiDrawState> multi_draw_state;
+    /// bbport pass pool (docs/PASS_POOL.ru.md): the state of one stream of recorded commands,
+    /// the render pass and dynamic state it leaves open. The producer uses main_stream; a pass
+    /// worker sets tls_stream to its own.
+    struct RecordStream {
+        DynamicState dynamic_state;
+        RenderState render_state;
+        bool is_rendering = false;
+        bool pass_split_pending = false;   ///< BB_PASS_MT: a cut waits for the current pass to end
+        bool resume_rendering = false;     ///< a cut closed the render pass with render_state
+        void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
+        CarriedScope* carried_scope = nullptr;
+        u64 command_buffer_epoch = 1;
+        u64 pass_epoch = 1;
+        u32 pass_crumb_id = 0;
+        std::unique_ptr<MultiDrawState> multi_draw_state;
+    };
+    RecordStream main_stream;
+    static inline thread_local RecordStream* tls_stream = nullptr;
+    [[nodiscard]] RecordStream& S() noexcept {
+        return tls_stream != nullptr ? *tls_stream : main_stream;
+    }
+    [[nodiscard]] const RecordStream& S() const noexcept {
+        return tls_stream != nullptr ? *tls_stream : main_stream;
+    }
 };
 
 } // namespace Vulkan
