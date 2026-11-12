@@ -65,11 +65,19 @@ bool StreamEnabled() {
     return on;
 }
 
+bool WorkerEnabled() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_PASS_POOL");
+        return value != nullptr && std::strcmp(value, "worker") == 0;
+    }();
+    return on;
+}
+
 bool CensusEnabled() {
     static const bool on = [] {
         const char* value = bb_env("BB_PASS_POOL");
         return value != nullptr && std::strcmp(value, "census") == 0;
-    }() || StreamEnabled();
+    }() || StreamEnabled() || WorkerEnabled();
     return on;
 }
 

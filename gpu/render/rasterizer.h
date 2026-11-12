@@ -48,6 +48,7 @@ class CommandProcessor;
 #include "render/dynamic_state_epoch.h"
 #include "render/pipeline_cache.h"
 #include "render/scheduler.h"
+#include "render/pass_runner.h"
 #include "render/v2_bind_tables.h"
 #include "render/shader_v2_real_verify.h"
 #include "textures/texture_cache.h"
@@ -583,6 +584,11 @@ private:
     /// The compute registers of the dispatch being recorded.
     const Gcn::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* bine_rasterizer, const u8* bine_packet, u32 bine_size);
+    /// Pass pool: a pass worker runs a packet stage B handed it (RunDrawPacket without routing).
+    static void RunPassPacket(void* bine_rasterizer, const u8* bine_packet, u32 bine_size);
+    /// BB_PASS_POOL=worker, stage B: hands a draw or dispatch packet to the pass worker (true) or
+    /// lets it run here (a task, after the worker is idle; no free segment).
+    bool RoutePacket(const u8* bine_packet, u32 bine_size);
     struct RingBinding;
     /// Stage A ring entries: one per guest buffer of the old walker (`NUM_BUFFERS`) or, for a
     /// pure-v2 stage with no old buffer list, one per plan V# (also capped by the plan's
@@ -808,6 +814,7 @@ private:
 
 private:
     friend class VideoCore::BufferCache;
+    friend class PassRunner;
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -1588,6 +1595,12 @@ private:
     DrawWorker main_worker;
     /// BB_PASS_POOL=stream: the segment stage B records the current pass into.
     std::unique_ptr<Scheduler::RecordStream> pool_stream;
+    /// BB_PASS_POOL=worker: the pass worker, the pass it is handed packets of, and stage B's own
+    /// copy of the registers (only to cut the passes).
+    std::unique_ptr<PassRunner> pass_runner;
+    PassRunner::Pass* open_pass = nullptr;
+    Gcn::Regs seq_regs{};
+    Gcn::RegTouched seq_touched;
     static inline thread_local DrawWorker* tls_worker = nullptr;
     [[nodiscard]] DrawWorker& W() noexcept {
         return tls_worker != nullptr ? *tls_worker : main_worker;

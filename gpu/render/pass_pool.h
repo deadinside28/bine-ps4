@@ -22,6 +22,9 @@ namespace Vulkan::PassPool {
 /// into a segment reserved for it (Scheduler::ReservePassSegment), as a pass worker will; it
 /// checks the slot ordering without any parallel work.
 [[nodiscard]] bool StreamEnabled();
+/// BB_PASS_POOL=worker (read once, implies the census): stage B hands every register-cut pass to
+/// the pass worker thread, which records it into its reserved segment; tasks wait for it.
+[[nodiscard]] bool WorkerEnabled();
 
 /// Stage B, stream mode: whether a draw with `signature` starts a new pass (the first draw after
 /// a task, or other targets). Updates the last signature.

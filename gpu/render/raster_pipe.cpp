@@ -2105,7 +2105,75 @@ std::array<void*, TaskKinds> task_kinds{};
 std::array<u64, TaskKinds> task_cycles{}, task_counts{};
 } // namespace
 
+bool Rasterizer::RoutePacket(const u8* data, u32 size) {
+    if (!pass_runner) {
+        pass_runner = std::make_unique<PassRunner>(*this, scheduler, *draw_pipe);
+    }
+    if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
+        // A task runs here, in order: after every packet handed over so far.
+        if (open_pass != nullptr) {
+            pass_runner->Close(open_pass);
+            open_pass = nullptr;
+        }
+        pass_runner->WaitIdle();
+        PassPool::EndPass();
+        return false;
+    }
+    // Stage B's own copy of the registers, only to see where a pass begins.
+    const auto& packet = *reinterpret_cast<const DrawPacket*>(data);
+    const u8* in = data + sizeof(DrawPacket);
+    const auto* blocks = reinterpret_cast<const u16*>(in);
+    in += AlignPacket(packet.num_blocks * sizeof(u16));
+    if (packet.regs_reset) {
+        Gcn::ResetRegs(seq_regs, seq_touched);
+    }
+    for (u32 i = 0; i < packet.num_blocks; ++i) {
+        std::memcpy(seq_regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords, in,
+                    Gcn::RegDirty::BlockWords * sizeof(u32));
+        seq_touched.marks.blocks.set(blocks[i]);
+        in += Gcn::RegDirty::BlockWords * sizeof(u32);
+    }
+    const bool dispatch =
+        packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch;
+    // The display pass is the frame boundary (upscaler, frame generation, the jitter phase): it
+    // runs here, in order, after the worker.
+    if (!dispatch && seq_regs.color_buffers[0] &&
+        FrameCapture::IsDisplayBuffer(seq_regs.color_buffers[0].Address())) {
+        if (open_pass != nullptr) {
+            pass_runner->Close(open_pass);
+            open_pass = nullptr;
+        }
+        pass_runner->WaitIdle();
+        PassPool::EndPass();
+        return false;
+    }
+    const bool starts =
+        (!dispatch && PassPool::StartsPass(PassPool::TargetSignature(seq_regs))) ||
+        open_pass == nullptr;
+    if (starts) {
+        if (open_pass != nullptr) {
+            pass_runner->Close(open_pass);
+        }
+        open_pass = pass_runner->Open();
+        if (open_pass == nullptr) {
+            // No free segment in this submission: the packet runs here, after the worker.
+            pass_runner->WaitIdle();
+            return false;
+        }
+    }
+    pass_runner->Append(open_pass, data, size, draw_pipe->RunningPacket());
+    return true;
+}
+
+void Rasterizer::RunPassPacket(void* context, const u8* data, u32 size) {
+    RunDrawPacket(context, data, size);
+}
+
 void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
+    if (PassPool::WorkerEnabled() && !DrawPipe::InPassWorker() &&
+        static_cast<Rasterizer*>(context)->RoutePacket(data, size)) {
+        return;
+    }
     BB_SECTION(Packet);
     auto& self = *static_cast<Rasterizer*>(context);
     // The tick the packet ended in (a constant RAM dump over what it reads in place must wait

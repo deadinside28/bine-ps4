@@ -414,7 +414,9 @@ void Rasterizer::FlushForIdleGpu() {
     // more often, and a submission costs the recording thread ~65 us).
     static const u32 every =
         u32(bb_env_int("BB_IDLE_FLUSH_DRAWS", instance.IsIntegrated() ? 64 : 0));
-    if (every == 0 || !DrawPipe::OnStageB() || ++recorded_since_flush < every) {
+    // Not on a pass worker: a submission from inside a pass would run beside stage B.
+    if (every == 0 || !DrawPipe::OnStageB() || DrawPipe::InPassWorker() ||
+        ++recorded_since_flush < every) {
         return;
     }
     recorded_since_flush = 0;

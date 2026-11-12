@@ -1152,8 +1152,13 @@ bool InfTaaFsr::RedirectDepth(VideoCore::ImageId image, TemporalUpscaler::Target
         return false;
     }
     if (!ui_depth || ui_depth_format != depth.info.pixel_format) {
-        // A format change replaces an image earlier recorded commands may read: wait for them.
-        scheduler.Finish();
+        // A format change replaces an image earlier recorded commands may read: it is released
+        // once the GPU is past them (no submission here: this may run on a pass worker).
+        if (ui_depth) {
+            auto old = std::make_shared<std::pair<VideoCore::HostImage, vk::UniqueImageView>>(
+                std::move(ui_depth), std::move(ui_depth_view));
+            scheduler.DeferOperation([old = std::move(old)] {});
+        }
         ui_depth_view.reset();
         const auto allocator = instance.GetAllocator();
         const auto device = instance.GetDevice();
