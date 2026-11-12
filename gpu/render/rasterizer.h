@@ -1827,6 +1827,7 @@ private:
     /// (PublishSignals: at the end of each guest submission and at every flush), one lock per
     /// batch instead of per fence (~450 fences a frame).
     std::vector<GpuSignal> local_signals;
+    std::mutex local_signals_mutex;
     std::atomic<u32> local_signal_count{0};
     void PublishSignals();
     /// Draw pipe position up to which the recording thread's signals are handed over: fences
@@ -1838,6 +1839,12 @@ private:
     /// on Windows (libc++ asks for the thread's id).
     bool gpu_signal_started = false;
     void SubmitForSignalsNow();
+    /// The task SubmitForSignals queues (a named function: the pass pool tells it apart).
+    static void SubmitForSignalsTask(Rasterizer& self, const u8*) {
+        self.SubmitForSignalsNow();
+    }
+    /// The task NewGuestWorkInOrder queues (BB_HOT_VERTEX_COPY, or live toggles).
+    static void ClearHotCopiesTask(Rasterizer& self, const u8*);
     /// The recording thread, before each draw or dispatch: the work recorded so far goes to an idle
     /// GPU without waiting for the end of the guest submission (raster_signals.cpp).
     void FlushForIdleGpu();

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <deque>
+#include <mutex>
 #include <span>
 
 #include <boost/container/static_vector.hpp>
@@ -41,6 +42,7 @@ private:
     vk::DescriptorPool pool;
     std::deque<std::pair<vk::DescriptorPool, u64>> full_pools; ///< with the tick they were in use
     tsl::robin_map<u64, Sets> free_sets;                      ///< by layout
+    std::mutex mutex; ///< pass workers commit sets at once (BB_PASS_POOL_LOCK=0)
 };
 
 } // namespace Vulkan

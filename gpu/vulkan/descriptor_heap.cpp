@@ -59,6 +59,7 @@ bool DescriptorHeap::AllocateBatch(vk::DescriptorSetLayout layout, Sets& sets) {
 }
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
+    std::scoped_lock lk{mutex};
     const u64 key = std::bit_cast<u64>(set_layout);
     auto it = free_sets.try_emplace(key).first;
     if (!it->second.empty()) {
