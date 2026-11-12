@@ -81,7 +81,15 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     // 5 FPS), and asking this very thread for one waited forever.
     pipeline_cache.SetProgramWriteSync(
         [this](VAddr address, u64 size) { SyncProgramWrites(address, size); });
-    pipeline_cache.SetProgramMemorySync([this](VAddr, u64) {
+    pipeline_cache.SetProgramMemorySync([this](VAddr address, u64 size) {
+        // Only a GPU write still queued over the range can bring the program (the copies into
+        // memory were synced just before, SyncProgramWrites). Without one the drain and the GPU
+        // wait change nothing: inFAMOUS draws with two all-zero programs every frame, and each
+        // retry cost the PC a full pipeline drain (22 % of stage A).
+        FlushPost();
+        if (!PendingWriteOverlaps(address, size)) {
+            return;
+        }
         DrainDrawPipe(); // a copy into place may still be a packet for the recording thread
         Finish();
     });
@@ -119,6 +127,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+        StartPostThread();
         buffer_cache.in_place_read_context = this;
         buffer_cache.in_place_read_hook = [](void* context, VAddr address, u64 size) {
             auto& self = *static_cast<Rasterizer*>(context);
@@ -225,6 +234,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
     if (pipelined && FilterDrawPasses()) {
+        if (PostThreadTakes()) {
+            EnqueuePostDraw(pipeline, used_prepared, is_indexed, index_offset);
+            return;
+        }
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;
     }
@@ -939,6 +952,7 @@ void Rasterizer::CutPendingPassBefore(const RenderState& state) {
 
 
 [[gnu::noinline]] u64 Rasterizer::Flush() {
+    FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     BB_SECTION(Flush);
     BbTimeline::Note(BbTimeline::FlushCaller, 0,
                      u64(__builtin_return_address(0)) - FlushAnchorOffset());
@@ -976,6 +990,7 @@ void Rasterizer::ProcessDeadImagesInOrder() {
 }
 
 void Rasterizer::NewGuestWorkInOrder() {
+    FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     // The copies of the guest submission before it serve no draw of this one (the game may have
     // written the data again in between).
     // (Live toggles: always, so copies made before a switch-off never serve after a switch-on.)
@@ -989,6 +1004,7 @@ void Rasterizer::NewGuestWorkInOrder() {
 }
 
 void Rasterizer::OnSubmit(u64 started_stamp) {
+    FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     BB_SECTION(SubmitOn);
     DrainDrawPipe();
     if (fault_process_pending) {

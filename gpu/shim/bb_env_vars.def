@@ -294,6 +294,8 @@ BB_ENV(BB_PAGED_READ_RANGES, TUNING, "=0: a paged read waits for a barrier after
 BB_ENV(BB_PASS_MT, TUNING, "=0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md)")
 BB_ENV(BB_PASS_POOL, DEBUG, "=census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s; =stream: also record each such pass into a command segment reserved for it, as a pass worker will (no parallel work yet); =worker: hand each pass to the pass worker thread (tasks wait for it)")
 BB_ENV(BB_PASS_POOL_WORKERS, TUNING, "=N (1-4, default 1): BB_PASS_POOL=worker threads, each running whole passes")
+BB_ENV(BB_POST_THREAD, TUNING, "=1 (default off): stage A hands the packing of a direct draw (constants into the ring, pending reads, the draw pipe packet) to its own thread bb:PostDraw; every other command processor packet waits for that queue to run dry")
+BB_ENV(BB_POST_THREAD_OPS, DEBUG, "=1 (with BB_POST_THREAD): every 5 s, the command processor packets that made stage A wait for the post thread, by opcode")
 BB_ENV(BB_PASS_POOL_LOCK, TUNING, "=0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet)")
 BB_ENV(BB_PASS_POOL_ORDERED, DEBUG, "=1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order)")
 BB_ENV(BB_EXP_DUMP_WORKERS_AT, DEBUG, "=seconds (diagnostics): then the call stacks of every bb:* thread and of the image cache lock's owner (pass pool deadlocks)")

@@ -51,6 +51,7 @@ void Rasterizer::PublishSignals() {
 }
 
 void Rasterizer::SignalAfterGpu(std::function<void()> signal, VAddr label, u64 value) {
+    FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     if (DrawPipe::OnStageB()) {
         // Kept here until the end of the guest submission or the next flush (in tick order).
         local_signals.push_back({scheduler.CurrentTick(), std::move(signal), label, value});
@@ -99,6 +100,7 @@ bool Rasterizer::SignalsPublished(u64 position) const {
 }
 
 bool Rasterizer::HasUnsubmittedSignals() {
+    FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     if (local_signal_count.load(std::memory_order_acquire) != 0) {
         return true; // for the current tick, held by the recording thread
     }
@@ -335,6 +337,7 @@ bool Rasterizer::PipeSignals() const {
 }
 
 void Rasterizer::SubmitForSignals() {
+    FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     if (PipeSignals()) {
         // Decided (and submitted) on the recording thread after this submission's draws and
         // fences: here they may not even be recorded yet.

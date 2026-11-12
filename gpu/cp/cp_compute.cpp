@@ -238,6 +238,10 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     if (census && !retry) {
         work.waiting_at = nullptr;
     }
+    // BB_POST_THREAD: compute packets run after the graphics draws queued for packing.
+    if (rasterizer) {
+        rasterizer->FlushPostThread();
+    }
     // The graphics queue's draws go on being recorded while compute packets are decoded (a game
     // with compute queues interleaves them every frame); only the rest waits for them.
     if (rasterizer && !Pipelined(op, body)) {

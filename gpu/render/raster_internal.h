@@ -58,6 +58,9 @@ inline const Gcn::Regs& Rasterizer::Regs() const {
 }
 
 inline Gcn::CbDbExtent Rasterizer::CbExtent(u32 index) const {
+    if (post_cb_extent != nullptr) {
+        return (*post_cb_extent)[index];
+    }
     return stage_regs ? W().pipe_cb_extent[index] : liverpool->last_cb_extent[index];
 }
 
@@ -66,6 +69,9 @@ inline const Gcn::ComputeProgram& Rasterizer::CsRegs() const {
 }
 
 inline Gcn::CbDbExtent Rasterizer::DbExtent() const {
+    if (post_db_extent != nullptr) {
+        return *post_db_extent;
+    }
     return stage_regs ? W().pipe_db_extent : liverpool->last_db_extent;
 }
 
