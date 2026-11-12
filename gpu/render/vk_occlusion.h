@@ -72,6 +72,11 @@ public:
     void Suspend(bool inside_render_pass) override;
     void Resume(bool inside_render_pass) override;
 
+    /// One of the game's queries is open: the samples of the draws recorded now are counted. Its
+    /// segments are recorded in the order they are reached, in one command stream, so the pass
+    /// pool keeps such draws on its sequencer.
+    [[nodiscard]] bool QueryOpen();
+
 private:
     static constexpr u32 NumSlots = 4096;
     static constexpr u32 ResetBatch = 512;
