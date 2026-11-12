@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gnm_lib/bbport_gnm_dcb.h"
+
+#include <pthread.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include "gnm_lib/bbport_gnm_consts.h"
 
 #include "gcn/regs_targets.h"
@@ -450,7 +459,78 @@ void __attribute__((sysv_abi)) ObserveSetDepthRenderTargetFast(u64, const Core::
 void ObserveSetVsharp(u32 tag, const Core::GuestRegisterSnapshot& r) {
     ObserveSetVsharpCore(tag, r.rdi, r.rdx, r.rcx);
 }
+// BB_DCB_THREADS (diagnostics): which guest threads write draw command buffers. Every
+// setVsharpInUserData call is counted per thread (name, calls, distinct DrawCommandBuffer
+// objects); a table is printed every ~5 s.
+void CensusDcbThread(u64 dcb) {
+    static const bool on = ::getenv("BB_DCB_THREADS") != nullptr;
+    if (!on) {
+        return;
+    }
+    struct Slot {
+        std::atomic<u64> tid{0};
+        std::atomic<u64> calls{0};
+        std::array<std::atomic<u64>, 8> dcbs{};
+        char name[16]{};
+    };
+    static std::array<Slot, 32> slots;
+    static thread_local Slot* mine = nullptr;
+    if (mine == nullptr) {
+        const u64 tid = u64(::gettid());
+        for (auto& slot : slots) {
+            u64 expected = 0;
+            if (slot.tid.compare_exchange_strong(expected, tid)) {
+                ::pthread_getname_np(::pthread_self(), slot.name, sizeof(slot.name));
+                mine = &slot;
+                break;
+            }
+        }
+        if (mine == nullptr) {
+            return;
+        }
+    }
+    mine->calls.fetch_add(1, std::memory_order_relaxed);
+    for (auto& d : mine->dcbs) {
+        u64 seen = d.load(std::memory_order_relaxed);
+        if (seen == dcb) {
+            break;
+        }
+        if (seen == 0) {
+            d.compare_exchange_strong(seen, dcb);
+            break;
+        }
+    }
+    static std::atomic<u64> total{0};
+    static std::atomic<s64> last_print{0};
+    if ((total.fetch_add(1, std::memory_order_relaxed) & 0xFFFF) != 0) {
+        return;
+    }
+    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    s64 previous = last_print.load();
+    if (now - previous < 5 || !last_print.compare_exchange_strong(previous, now)) {
+        return;
+    }
+    std::printf("DCB threads:");
+    for (auto& slot : slots) {
+        if (slot.tid.load() == 0) {
+            continue;
+        }
+        u32 distinct = 0;
+        for (auto& d : slot.dcbs) {
+            distinct += d.load() != 0 ? 1u : 0u;
+        }
+        std::printf(" [%s tid %llu: %llu calls, %u dcb%s]", slot.name,
+                    (unsigned long long)slot.tid.load(),
+                    (unsigned long long)slot.calls.exchange(0), distinct,
+                    distinct == 8 ? "+" : "");
+    }
+    std::printf("\n");
+}
+
 void __attribute__((sysv_abi)) ObserveSetVsharpFast(u64 tag, const Core::FastEntryArgs* a) {
+    CensusDcbThread(a->rdi);
     ObserveSetVsharpCore(tag, a->rdi, a->rdx, a->rcx);
 }
 

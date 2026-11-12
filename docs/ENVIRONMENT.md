@@ -414,7 +414,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (339)
+## Diagnostics (340)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -451,6 +451,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_COPY_WHERE` | =1: the copy shader's sources and destinations per frame, VRAM or in place (log lines) |
 | `BB_CP_CENSUS` | =1: every 5 s, the compute queues' submissions, dispatches, WAIT_REG_MEM, semaphore waits/signals and releases per frame and per virtual queue |
 | `BB_DCB_STATS` | =1: structure of the graphics command buffers |
+| `BB_DCB_THREADS` | =1 (with BB_GNM_LIB): which guest threads write draw command buffers (setVsharpInUserData calls per thread and distinct DrawCommandBuffer objects), printed every ~5 s |
 | `BB_DEBUG_KEEP` | tools/debug_attach.sh --keep sets it: gdb detaches instead of killing the process |
 | `BB_DEBUG_MOTION` | =1: motion vectors blended over the picture |
 | `BB_DEBUG_OUT` | tools/debug_attach.sh sets it: the report file its gdb script writes |
