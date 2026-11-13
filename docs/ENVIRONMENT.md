@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (296)
+## Tuning (302)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -261,6 +261,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_JOB_SLOT_FIX` | =0: without the render job slot leak fix |
 | `BB_KEEP_DECOMPRESS_DRAWS` | =1: the game's depth decompress passes are drawn |
 | `BB_KERNEL_CLAMP` | =0: without the effect kernel clamp fix |
+| `BB_KICK_BYTES` | =bytes (default 131072 on integrated GPUs, 32768 otherwise): recorded commands handed to the Vulkan recording threads at once outside a forced kick; each hand-over to a sleeping thread is a futex wake |
 | `BB_KIT_RESTORE` | =0: the online kit's code changes are not restored |
 | `BB_LAYER_CPU_MARK_SECONDS` | =N (default 5, 0: until handed out): CPU marks of layer blocks expire after N seconds |
 | `BB_LAYER_DOMAINS` | =0: mirrors not per game allocation |
@@ -313,9 +314,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
 | `BB_PASS_MT` | =0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
-| `BB_PASS_POOL_LOCK` | =0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet) |
+| `BB_PASS_POOL_LOCK` | =0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet); =calls: the lock only around each call into the shared caches (BufferCache::PoolLock, the texture cache's lock), the workers record in parallel (experimental: without plan 2's conflict handling the frame may be wrong) |
 | `BB_PASS_POOL_TASKS` | =signals (default off, BB_PASS_POOL=worker): the end-of-command-buffer submission and the EOP/EOS label tasks run on the sequencer without waiting for the pass workers |
 | `BB_PASS_POOL_WORKERS` | =N (1-4, default 1): BB_PASS_POOL=worker threads, each running whole passes |
+| `BB_PASS_PRELUDE` | =1 (default off): buffer fills and buffer-only dispatches inside an open render pass run in a prelude before it instead of ending it |
 | `BB_PASS_WORKERS` | =N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md) |
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
@@ -326,6 +328,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PM4_RECOVER` | =0: a command buffer the game rewrote while read stops decoding, as before |
 | `BB_PM4_REPAIR` | =0: corrupt submitted command buffers decoded as they are |
 | `BB_PM4_WAIT_US` | =N (default 20000): command processor wait timeout in microseconds |
+| `BB_POOL_PASS_TASKS` | =0 (default on with BB_PASS_POOL=worker): EOP/EOS labels, WRITE_DATA in place and DMA_DATA go into the open pass and its worker records them in stream order (signals queued at the stitch, in pass order) instead of the sequencer waiting for every worker; off: as before (render/pass_tasks.h) |
 | `BB_POST_THREAD` | =1 (default off): stage A hands the packing of a direct draw (constants into the ring, pending reads, the draw pipe packet) to its own thread bb:PostDraw; every other command processor packet waits for that queue to run dry |
 | `BB_PRELOAD_BACKGROUND` | =0: cached pipelines loaded before the game starts instead of in the background |
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers) |
@@ -358,6 +361,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SMALL_READS_IN_PLACE` | =1 / 0: small read-only buffers read in place instead of copied per draw (default: on integrated GPUs) |
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
 | `BB_SPEC_MATCH` | =0: shader specializations always built and compared |
+| `BB_STAGE_MEMO` | =census/verify/1 (default off): stage A replays a v2 stage's constant bindings and pending reads when the same program has the same user data and nothing changed the checks since (same tick, generations, no GPU write noted); census counts, verify compares with the full path |
 | `BB_STAGE_PRIORITY` | =0 (default) / 1 / 2: draw stage thread priority off / above normal / highest |
 | `BB_STAGING_KEEP_MB` | =N (default 512): upload staging kept when idle |
 | `BB_STAGING_VRAM_IDLE_MS` | =N (default 3000): VRAM staging given back after this long unused |
@@ -374,11 +378,13 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_TILE_BIND_VRAM` | =0: tiled data read in place over the bus instead of from a VRAM copy |
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
+| `BB_V2_DEFER_LANE_SELECT` | =1 (default off): in a divergent block with no EXEC write and no cross-lane read, one lane select per written VGPR at the block end instead of one per write |
 | `BB_V2_EXTENDED_IMAGES` | =0: keep 1D/1DArray/3D/Cube and integer images on the old shader backend |
 | `BB_V2_FLAT_RESOLVER` | =0 (default 1, with BB_RESOLVE_WORKERS): disable building a v2 stage's flat user-data record on a resolve worker; stage A copies it into the constant ring instead |
 | `BB_V2_IMAGE_MODS` | =0 (default 1): refuse v2 programs whose image samples carry coarse derivatives (_CD) or a LOD clamp (_CL); the default lowers them, exactly as the v1 frontend does (Grad for _CD, the clamp VGPR consumed without a MinLod operand) |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
+| `BB_V2_LANE_REGIONS` | =1 (with BB_V2_DEFER_LANE_SELECT=1, default off): a stretch's vector-only instructions run inside a structured if on the lane's EXEC bit; its register merges become OpPhi instead of selects |
 | `BB_V2_MATERIAL_MEMO` | =0 (default 1): disable the v2 fragment stage's material bundle cache: the bindless image and sampler indices of a whole stage are reused while its SRT table pointers and their ChunkEpoch or stage A's snapshot, the draw state and the texture cache generations are unchanged |
 | `BB_V2_MULTISTAGE` | =0 (default on, with BB_SHADER_V2=on): the LsHs (local+hull+domain) and EsGs (export+geometry) configurations are translated as a whole v2 pipeline, all stages or none; a motion-vector draw or a mod injection keeps the old modules |
 | `BB_V2_PASS_IMAGE_FAST` | =0 (default 1, with BB_V2_TEX_SET_MEMO / BB_V2_MATERIAL_MEMO): disable the O(1) hit of a v2 image set or material bundle already validated in the open render pass: while the render-pass serial and the image-state epoch are unchanged, a repeated bind skips the per-image layout, target, upload and range-generation checks (a layout transition, upload progress, a target/redirect flag or a CPU write into the image bumps the epoch) |
@@ -420,7 +426,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (351)
+## Diagnostics (368)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -431,6 +437,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_AUDIO_STATS` | set: audio port statistics |
 | `BB_AUDIO_TRACE` | =1: Ajm instance configurations and jobs that fail |
 | `BB_AVPLAYER_TRACE` | =1: the game's movie player calls with results and times |
+| `BB_BARRIER_LOG_AFTER` | =cs hash: the first barrier flush after each dispatch of that program prints its image barriers (12 times) |
 | `BB_BARRIER_STATS` | =1: images whose subresource states cost the most |
 | `BB_BARRIER_WHY` | =hash: the buffer bindings that make that shader's draws and dispatches wait for a barrier |
 | `BB_BDA_LOG` | set: GPU addresses of buffer sources, to place a GPUVM fault |
@@ -490,6 +497,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_EXPERIMENT_CYCLE` | =bits,bits,...:seconds: the experiment bits step through the list, over and over (test builds) |
 | `BB_EXP_BARRIER_ALL` | set (experiment): a full memory barrier before every draw and dispatch |
 | `BB_EXP_BARRIER_TARGET` | =hex address (experiment): a full barrier before each draw into that target |
+| `BB_EXP_CALLS_PHASES` | bitmask (diagnostic, with BB_PASS_POOL_LOCK=calls): the pool's cache lock around phases of a worker: 1 draw state, 2 BindResources, 4 BeginRendering + inputs, 8 the rest of a draw, 16 the whole packet, 32 a dispatch, 64 the pass closing, 128 only its seal, 256 only its stitch (2026-11-13: 16+64 gives right frames, 128 nearly) |
 | `BB_EXP_CONSTRAM_FINISH` | =1 (experiment): every constant RAM dump waits for all earlier GPU work |
 | `BB_EXP_COPY_SRC_SNAPSHOT` | set (experiment): copy shader sources snapshotted as with the old memory model |
 | `BB_EXP_CPU_READS_GPU_WAIT` | set (experiment): CPU-side reads also wait for the GPU, as before |
@@ -501,16 +509,28 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_EXP_FLIP_FINISH` | set (experiment): the flip is signalled once the GPU has run the frame |
 | `BB_EXP_FLIP_LAG` | set (experiment): at most one frame in flight |
 | `BB_EXP_NOTED_GPU_WAIT` | set (experiment): constant RAM waits cover every read noted on stage A, as before |
+| `BB_EXP_NO_CACHES_LOCK` | =1 (A/B): the sequencer's submission does not take the pass pool's owners lock around the buffer cache (render/pass_pool_caches_lock.h) |
 | `BB_EXP_NO_FLUSH_FULL` | =1 (with BB_PASS_POOL_TASKS=signals): a pass with no segment left waits for the workers instead of an asynchronous submission (A/B) |
 | `BB_EXP_NO_MEMORY_HOOKS` | set (experiment): no guest hooks for GPU allocations and copies |
 | `BB_EXP_NO_STREAM` | set (experiment): nothing goes through the stream buffer |
 | `BB_EXP_PAGED_IN_PLACE` | =1 (experiment): paged buffers bound in place |
+| `BB_EXP_PASS_CONTENT` | =1 (BB_PASS_POOL=worker, default off): private image content per pass, validated and published atomically at stitch. Initial ordered reference mode; bypassing signal/DMA tasks and the temporal ordered lane are disabled until GPU body replay is implemented. =2: observe mode, workers not forced into order (BB_PASS_POOL_ORDERED decides), conflicts counted and published anyway without replay (frame may be wrong), log Pass content ... conflicts |
+| `BB_EXP_PASS_DEPS` | =1 (BB_PASS_POOL=worker, 3.0e): a pass worker waits for the earlier passes it depends on (their render targets it looks up, compute passes before it) instead of recording over caches they have not changed yet (render/pass_deps.h) |
+| `BB_EXP_PASS_JOURNAL` | =1 (BB_PASS_POOL=worker, default off): observe image reads/uploads and image/buffer writes in recording and pass order; report stale uploads, unpublished uploads, future metadata and aliases. Does not defer/drop commands or fix conflicts (render/pass_journal.h) |
+| `BB_EXP_POOL_BEFORE_SCENE` | =1 (BB_PASS_POOL=worker, T2-BB.1): while the temporal upscaler follows the frame, the passes before the frame's first draw into the scene colour still go to the pool (shadows, G-buffer, lighting); =1 with BB_EXP_POOL_BEFORE_SCENE_STATS=1 prints the split every 10 s |
+| `BB_EXP_POOL_BEFORE_SCENE_STATS` | =1: BB_EXP_POOL_BEFORE_SCENE's packets to the pool / in order, every 10 s |
+| `BB_EXP_POOL_DMA_TASK` | =1 (with BB_PASS_POOL_TASKS=signals, T2.3): a DMA_DATA task runs on stage B without waiting for the pass workers, under their owners lock |
+| `BB_EXP_POOL_ORDERED_LANE` | =1 (BB_PASS_POOL=worker, 2+ workers, T2-BB.1): while the temporal upscaler follows the frame, its in-order draws go to the first pool lane (after 120 frames with the same scene colour) instead of waiting for every worker on stage B |
 | `BB_EXP_PUSH_REPEAT` | =1: every 5 s, how many of a draw's pushed descriptors equal what the same binding of the same pipeline layout held at the previous push |
 | `BB_EXP_RESET_MEMOS` | =bits (diagnostics): a pass worker clears these memos at each pass (1 texture sets, 2 image descriptions, 4 begin memo, 8 last targets, 16 dynamic state, 32 vertex layouts, 64 pass targets) |
 | `BB_EXP_SEQ_STATS` | =1 (BB_PASS_POOL=worker): every 5 s, the sequencer's waits for every worker by cause (task function, display pass +0x1, no free segment +0x2, upscaler or open occlusion query +0x3) |
+| `BB_EXP_SETTLED` | =1: every 5 s, the share of draws whose stage B path recorded no barrier, image transition, slow render pass begin or upload (a short recording path's reach) |
 | `BB_EXP_SHARED_WORKER` | =1 (diagnostics): every pass worker uses the first one's draw state |
+| `BB_EXP_STAGE_SIG` | =1: every 5 s, stage A ring bindings per stage and how often a stage's whole user data (and the buffer binding generation) equals the same program's previous draw |
+| `BB_EXP_SUBMIT_NO_WAIT` | =1 (default off, with BB_PASS_POOL=worker): the end of a guest submission and a submission for want of segments go out without waiting for the pass workers (mirror moves wait for a submission with no pass open). Broke Bloodborne frames on 2026-11-13 (stretched vertices, missing character; one GPU hang): cause open |
 | `BB_EXP_TEXEL_STATS` | =1: every 5 s, why the texel buffer image check is not answered by its miss memo (slot taken by another range, images changed) |
 | `BB_EXP_TRANSIT_TARGET` | =hex address (experiment): that target goes through TransferSrcOptimal |
+| `BB_EXP_TRUST_CONSTS` | =1 (experiment, UNSAFE): with BB_GNM_DIRECT_CONSTS a small read-only constant buffer is bound where it is with no per-binding check and no pending-read note; measures what that work costs stage A |
 | `BB_FAULT_WAIT` | =1: a fatal fault or GPU-library assertion keeps the process alive for a debugger (tools/debug_attach.sh, docs/DEBUGGING.md) |
 | `BB_FENCE_DELAY_TEST` | =1 (test): every 200th fence comes 80 ms late |
 | `BB_FFX_FG_DEBUG` | =1: AMD's frame generation draws its tear lines and reset marks |
@@ -557,7 +577,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_WRITES_TRACE` | =1: recent Gnm builders overlapping a bad submitted buffer |
 | `BB_GPU_LOG` | =trace / debug / info / warning / error: GPU layer log level |
 | `BB_GPU_PROFILE_DRAWS` | =1: the GPU profiler times every draw |
-| `BB_GPU_PROFILE_SPLIT` | =1: the GPU profiler separates GPU work from the gaps between submissions and lists the 10 heaviest work labels |
+| `BB_GPU_PROFILE_SPLIT` | =1: the GPU profiler separates GPU work from submission gaps, lists the 10 heaviest labels, and gives commands after a dispatch their own label until the next mark |
 | `BB_GPU_PROFILE_TOP` | =N: the GPU profiler prints the N heaviest labels (default 30) |
 | `BB_GPU_WRITE_WATCH` | =hex address: GPU writes noted over the 64 KiB page holding it |
 | `BB_GUEST_HOOK_TRAPS` | =1: guest hooks stay int3 traps instead of native detours |
@@ -637,6 +657,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PASS_DUMP_TRIGGER` | =file: creating it starts BB_PASS_DUMP |
 | `BB_PASS_POOL` | =census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s; =stream: also record each such pass into a command segment reserved for it, as a pass worker will (no parallel work yet); =worker: hand each pass to the pass worker thread (tasks wait for it) |
 | `BB_PASS_POOL_ORDERED` | =1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order) |
+| `BB_PASS_PRELUDE_STATS` | =1: every 5 s, why dispatches inside an open render pass were not moved into its prelude |
 | `BB_PENDING_STATS` | set: pending notes and granules a second, by level |
 | `BB_PICK_DEBUG` | =1: the frame picker logs each distinct draw state of a pick capture |
 | `BB_PIN_CLEAR_LOG` | set: large releases of GPU-pinned memory that were cleared |
@@ -713,6 +734,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SHADER_V2_VERIFY_DISPATCH_BYTES` | =N (with BB_SHADER_V2=verify, default 16777216): the most written-buffer bytes one dispatch may snapshot for the compute comparison |
 | `BB_SHADER_V2_VERIFY_DUMP` | =1 (with BB_SHADER_V2=verify/verify2): print the first differing texels of each program's first draw (old and v2 bytes) |
 | `BB_SHADER_V2_VERIFY_FRAMES` | =N (with BB_SHADER_V2=verify, default 1): print the per-program summary every N frames |
+| `BB_SKIP_CS` | =hash,...: dispatches of these compute programs left out (measuring what they cost the GPU) |
 | `BB_SKIP_PS` | =hash,...: draws with these pixel shaders left out |
 | `BB_SLOW_BIND_LOG` | =microseconds: image memory binds slower than this |
 | `BB_SPEC_CONST` | =1: color-export state passed as Vulkan specialization constants (one module per program; new cache version) |
@@ -750,6 +772,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_BINDLESS` | =1 (with BB_SHADER_V2=on and BB_V2_BINDLESS_ALLOW): sampled images and samplers of an allowed v2 fragment program come from the set-1 descriptor arrays with the per-draw index in the push block |
 | `BB_V2_BINDLESS_ALLOW` | =hash,... / all (with BB_V2_BINDLESS=1): the fragment programs whose plain 2D sampled images and samplers may use the set-1 arrays |
 | `BB_V2_COST` | =1: the recording thread's own time in the v2 draw's prepare, binder, plan resources (buffers, tables, images), flat record and the push/descriptor writes, without BB_SECTIONS' per-section atomics (printed every 5 s) |
+| `BB_V2_DEFER_STATS` | =1: count divergent blocks by whether lane selects can be deferred, an EXEC write prevents it, or a cross-lane operation needs the current values |
 | `BB_V2_FLAT_STATS` | =1: how each v2 stage's flat user-data record reached stage B (the stage-A constant-ring copy, or the stream fallback) and why the ring copy was missing (printed every 5 s) |
 | `BB_V2_MATERIAL_TRACE` | =1 (with BB_V2_COST=1): count the distinct material identities among the material memo's misses, the entries found but invalidated, and the distinct bindless release epochs, to tell a varied scene or a wiped cache from a key that still changes per draw |
 | `BB_V2_MOTION_LOG` | =1: print the v2 motion plan's camera layout, slots and the extracted projection of the first draws that have one, and the instance/bone/procedural flags |

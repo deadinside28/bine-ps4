@@ -298,6 +298,11 @@ bool OcclusionQueries::QueryOpen() {
     return started && Counting();
 }
 
+bool OcclusionQueries::HasPendingResults() {
+    std::scoped_lock lk{mutex};
+    return !pending.empty();
+}
+
 bool OcclusionQueries::Counting() const {
     return !intervals || !open.empty();
 }

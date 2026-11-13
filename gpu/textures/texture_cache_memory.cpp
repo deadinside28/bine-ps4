@@ -94,7 +94,7 @@ void TextureCache::ProcessDownloadImages() {
 
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
-    if (False(image.flags & ImageFlagBits::GpuModified)) {
+    if (False(image.Content().flags & ImageFlagBits::GpuModified)) {
         return;
     }
     // A replacement is sampled only: the guest's image was not what the GPU wrote, and its host
@@ -210,13 +210,13 @@ bool TextureCache::KeepsGpuData(const Image& image, bool compare) {
     // mean the GPU's data is still the newest. Freed unsaved, a render target lost its contents
     // whenever the game wrote next to it. Without `compare` such an image counts as holding
     // GPU data (kept, not hashed on every pass). The flag stays: its pages are not watched.
-    if (False(image.flags & ImageFlagBits::GpuModified) ||
-        (image.flags & ImageFlagBits::Dirty) != ImageFlagBits::MaybeCpuDirty) {
+    if (False(image.Content().flags & ImageFlagBits::GpuModified) ||
+        (image.Content().flags & ImageFlagBits::Dirty) != ImageFlagBits::MaybeCpuDirty) {
         return false;
     }
     return !compare ||
            XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
-                       image.info.guest_size) == image.maybe_dirty_hash;
+                       image.info.guest_size) == image.Content().maybe_dirty_hash;
 }
 
 void TextureCache::NoteVramShort() {

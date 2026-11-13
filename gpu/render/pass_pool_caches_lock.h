@@ -7,7 +7,10 @@
 // and a thread that already holds it (a worker submitting from inside a pass) does not take it again.
 #pragma once
 
+#include <atomic>
 #include <mutex>
+
+#include "common/types.h"
 
 namespace Vulkan::PassPoolCaches {
 
@@ -15,6 +18,17 @@ namespace Vulkan::PassPoolCaches {
 void Install(std::mutex* owners);
 /// A worker took (true) or let go of (false) the owners lock on this thread.
 void NoteHeld(bool held);
+
+/// Passes opened and not stitched yet (any thread may ask). While some are, a change of where a
+/// block of guest memory lives (a VRAM mirror made or dropped at a submission: QueuePromotions,
+/// QueueCopyBacks) waits for a submission without them: a worker recording now could resolve
+/// the block the new way for a segment the GPU runs before the copy that makes it so.
+void NoteOpened();
+void NoteStitched();
+[[nodiscard]] bool PassesOpen();
+/// A submission left its mirror moves for a later one (statistics: TakeMovesDeferred).
+void NoteMovesDeferred();
+u64 TakeMovesDeferred();
 
 /// Holds the owners lock for its scope unless there is none or this thread holds it already.
 class Scope {

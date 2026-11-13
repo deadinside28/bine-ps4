@@ -640,12 +640,14 @@ std::array<u64, 5> copy_gaps{}; // copy shader calls by work since the previous 
 }
 
 void BufferCache::NoteCopyGap(u64 gap) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     ++copy_gaps[gap == 0 ? 0 : gap == 1 ? 1 : gap <= 4 ? 2 : gap <= 16 ? 3 : 4];
 }
 
 void BufferCache::NoteCopyWhere(const std::vector<std::pair<unsigned long long, unsigned long long>>& src,
                                 const std::vector<std::pair<unsigned long long, unsigned long long>>& dst,
                                 u32 groups) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     static const bool on = bb_env_on("BB_COPY_WHERE");
     if (!on) {
         return;
@@ -710,6 +712,7 @@ void BufferCache::NoteCopyWhere(const std::vector<std::pair<unsigned long long, 
 }
 
 void BufferCache::NoteVertexInPlace(VAddr address, u64 size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     static const bool on = bb_env("BB_VERTEX_IN_PLACE") &&
                            std::strtoull(bb_env("BB_VERTEX_IN_PLACE"), nullptr, 0) != 0;
     if (!on || size == 0) {

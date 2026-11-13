@@ -187,6 +187,11 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
 }
 
 void Rasterizer::ProcessDownloadImages() {
+    // Write-backs wait for the GPU: never on a pass worker (a label goes into a pass only when
+    // none are queued, PassTasks::RunsInPass; one queued meanwhile goes with the next label).
+    if (DrawPipe::InPassWorker()) {
+        return;
+    }
     DrainDrawPipe();
     texture_cache.ProcessDownloadImages();
 }

@@ -363,9 +363,9 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
             std::printf("Image copy: %#llx (%ux%u fmt %u flags %#x) -> %#llx (%ux%u fmt %u flags "
                         "%#x), %u bytes\n",
                         (unsigned long long)src.info.guest_address, src.info.size.width,
-                        src.info.size.height, u32(src.info.pixel_format), u32(src.flags),
+                        src.info.size.height, u32(src.info.pixel_format), u32(src.Content().flags),
                         (unsigned long long)dst.info.guest_address, dst.info.size.width,
-                        dst.info.size.height, u32(dst.info.pixel_format), u32(dst.flags),
+                        dst.info.size.height, u32(dst.info.pixel_format), u32(dst.Content().flags),
                         u32(buf0.GetSize()));
         }
     }

@@ -67,6 +67,11 @@ const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& bine_stag
 }
 
 bool Rasterizer::BindHelperWanted() {
+    // The helper has no pass-local content context. Keep all image decisions on the pass
+    // worker until forwarding that context (and its ownership) is supported.
+    if (VideoCore::ImageContent::Enabled()) {
+        return false;
+    }
     // A spinning helper pays off only with cores to spare (the recording thread spins too).
     const char* bine_env = bb_env("BB_TEXTURE_HELPER");
     if (bine_env && bine_env[0]) {
@@ -137,11 +142,11 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& bine_stage,
         }
         // A key guide icon the GPU copied in (never uploaded, so never recognised there).
         if (bine_image->MaybePromptIcon() && prompts->Active()) {
-            bine_image->prompt_icon =
+            bine_image->Content().prompt_icon =
                 u8(BbPrompts::IconOf(reinterpret_cast<const void*>(bine_image->info.guest_address), 1024));
         }
         if (bine_image->BindingState().needs_rebind || !texture_cache.IsUpToDate(bine_imageId) ||
-            scene_targets->Tracks(bine_image->image_uid) || ((bine_image->prompt_icon || bine_image->prompt_atlas) && prompts->Active()) ||
+            scene_targets->Tracks(bine_image->image_uid) || ((bine_image->Content().prompt_icon || bine_image->Content().prompt_atlas) && prompts->Active()) ||
             (upscaler->Enabled() && upscaler->RedirectsSampled(bine_imageId))) {
             return false;
         }

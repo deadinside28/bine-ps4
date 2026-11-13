@@ -343,6 +343,12 @@ void Rasterizer::PostCopyFilterJob(const Shader::Info& cs, u32 groups) {
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+    // BB_EXP_CALLS_PHASES bit 32 (diagnostic): a worker's whole dispatch under the cache lock.
+    static const bool dispatch_locked = (bb_env_int("BB_EXP_CALLS_PHASES", 0) & 32) != 0;
+    std::unique_lock<std::recursive_mutex> dispatch_lock;
+    if (dispatch_locked && DrawPipe::InPassWorker()) {
+        dispatch_lock = buffer_cache.PoolLock();
+    }
     auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DispatchRecord);
@@ -860,6 +866,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     vk::Buffer args = buffer->Handle();
     u64 args_offset = base;
     if (IndirectGuard::Enabled()) {
+        // One guard and its ring for all threads: pass workers dispatch at once.
+        const auto pool_lock = buffer_cache.PoolLock();
         if (!indirect_guard) {
             indirect_guard = std::make_unique<IndirectGuard>(instance, scheduler);
         }

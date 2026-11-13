@@ -177,10 +177,10 @@ vk::ImageView ButtonPrompts::View(u32 bine_icon, const VideoCore::ImageViewInfo&
 
 vk::ImageView ButtonPrompts::AtlasView(Runtime& bine_runtime, VideoCore::Image& bine_image,
                                        const VideoCore::ImageViewInfo& bine_info) {
-    if (!active || bine_image.prompt_atlas == 0 || bine_info.type != Gcn::ImageType::Color2D) {
+    if (!active || bine_image.Content().prompt_atlas == 0 || bine_info.type != Gcn::ImageType::Color2D) {
         return {};
     }
-    const auto bine_cells = BbPrompts::AtlasCells(bine_image.prompt_atlas);
+    const auto bine_cells = BbPrompts::AtlasCells(bine_image.Content().prompt_atlas);
     const auto bine_isDrawn = [&](const BbPrompts::AtlasCell& bine_cell) {
         return bine_cell.icon <= drawn.size() && drawn[bine_cell.icon - 1] && bine_cell.icon <= layers;
     };
@@ -246,8 +246,8 @@ vk::ImageView ButtonPrompts::AtlasView(Runtime& bine_runtime, VideoCore::Image& 
         bine_atlas.source_view = std::move(created);
         bine_atlas.upload = ~0u; // decoded again from this image
     }
-    if (bine_atlas.upload != bine_image.prompt_upload || bine_atlas.generation != generation) {
-        bine_atlas.upload = bine_image.prompt_upload;
+    if (bine_atlas.upload != bine_image.Content().prompt_upload || bine_atlas.generation != generation) {
+        bine_atlas.upload = bine_image.Content().prompt_upload;
         bine_atlas.generation = generation;
         constexpr u32 bine_small = BbPrompts::GameIconSize;
         std::vector<vk::BufferImageCopy> bine_copies;

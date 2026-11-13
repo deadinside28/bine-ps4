@@ -15,6 +15,7 @@
 
 #include "common/thread.h"
 #include "render/pass_deps.h"
+#include "render/pass_journal.h"
 #include "render/pass_pool_caches_lock.h"
 #include "render/rasterizer.h"
 #include "render/vk_draw_pipe.h"
@@ -40,10 +41,31 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
     // BB_PASS_POOL_WORKERS=N (1-4, default 1): worker threads, each running whole passes.
     const u32 count = u32(std::clamp<long long>(bb_env_int("BB_PASS_POOL_WORKERS", 1), 1, 4));
     owners_lock = !bb_env_off("BB_PASS_POOL_LOCK");
+    // BB_PASS_POOL_LOCK=calls: the owners lock only for each call into the shared caches
+    // (PassPoolCaches::CallScope), not for a worker's whole packet: the workers run in parallel.
+    if (const char* lock = bb_env("BB_PASS_POOL_LOCK"); lock && std::strcmp(lock, "calls") == 0) {
+        lock_per_call = true;
+    }
     ordered = bb_env_on("BB_PASS_POOL_ORDERED");
     ordered_lane = bb_env_on("BB_EXP_POOL_ORDERED_LANE") && count > 1;
+    content_transactions = VideoCore::ImageContent::Enabled();
+    if (content_transactions) {
+        // The image-state transaction is real; speculative GPU body replay is the next step.
+        // Until that is wired, use the same publication protocol in a strict reference order;
+        // =2 (observe) leaves the order to BB_PASS_POOL_ORDERED and counts the conflicts.
+        content_observe = VideoCore::ImageContent::Observe();
+        ordered = ordered || !content_observe;
+        ordered_lane = false;
+        owners_lock = true; // per packet, or per call with BB_PASS_POOL_LOCK=calls
+        std::printf("Pass content: private image state, %s\n",
+                    content_observe ? (ordered ? "observe, ordered" : "observe, unordered (frame may be wrong)")
+                                    : "ordered reference mode");
+    }
     VideoCore::Image::backing_state_locking = true;
     PassPoolCaches::Install(owners_lock ? &owners_mutex : nullptr);
+    if (owners_lock) {
+        std::printf("Pass pool: owners lock %s\n", lock_per_call ? "per call into the shared caches" : "per packet");
+    }
     for (u32 i = 0; i < count; ++i) {
         auto lane = std::make_unique<Lane>();
         lane->worker = std::make_unique<Rasterizer::DrawWorker>();
@@ -136,7 +158,15 @@ PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched,
         pass->lane = next_lane++ % count;
     }
     pass->shadows.Clear();
+    pass->content.Clear();
+    pass->tick = scheduler.CurrentTick(); // the submission its reserved segment is in
+    pass->signals.clear();
+    pass->held.clear();
     pass->order = ++opened;
+    PassPoolCaches::NoteOpened();
+    if (PassJournal::Enabled()) {
+        PassJournal::Open(pass->order);
+    }
     if (PassDeps::Enabled()) {
         // Its render targets: a later pass looking them up waits until this one is recorded.
         std::array<PassDeps::Range, Gcn::NUM_COLOR_BUFFERS + 1> targets;
@@ -208,6 +238,9 @@ bool PassRunner::LanesIdle() const {
 void PassRunner::WaitIdle() {
     std::unique_lock lk{mutex};
     idle_cv.wait(lk, [this] { return LanesIdle(); });
+    if (PassJournal::Enabled()) {
+        PassJournal::Clear();
+    }
 }
 
 void PassRunner::Finished(PassJob& pass) {
@@ -224,6 +257,38 @@ void PassRunner::Finished(PassJob& pass) {
 }
 
 void PassRunner::Stitch(PassJob& pass) {
+    if (content_transactions) {
+        // Do not publish a subset on failure. Keeping the prologue open also prevents an
+        // unvalidated body from reaching the GPU; the retry/replay path must close it later.
+        const bool committed = pass.content.Commit();
+        if (!committed && content_observe) {
+            // No replay yet: count what an ordered recording would have decided differently.
+            const auto c = pass.content.Classify();
+            ++content_conflicts.passes;
+            content_conflicts.cells += c.cells;
+            content_conflicts.uploads += c.uploads;
+            content_conflicts.over_writes += c.over_writes;
+            content_conflicts.dirty_skipped += c.dirty_skipped;
+            pass.content.ForceCommit();
+        } else {
+            ASSERT_MSG(committed, "ordered image content transaction conflicted");
+        }
+        content_cells += pass.content.Size();
+        if ((++content_passes & 16383) == 0) {
+            std::printf("Pass content: committed %llu passes, %llu image states (%s); conflicts: "
+                        "%llu passes, %llu images, %llu uploads, %llu over GPU writes, "
+                        "%llu Dirty skipped\n",
+                        (unsigned long long)content_passes, (unsigned long long)content_cells,
+                        content_observe ? "observe" : "ordered reference",
+                        (unsigned long long)content_conflicts.passes,
+                        (unsigned long long)content_conflicts.cells,
+                        (unsigned long long)content_conflicts.uploads,
+                        (unsigned long long)content_conflicts.over_writes,
+                        (unsigned long long)content_conflicts.dirty_skipped);
+        }
+        pass.content.Clear();
+        VideoCore::BumpImageStateEpoch();
+    }
     // In the segments' order, on whichever worker sealed the last pass before it: the images go
     // from the state the passes before left them in to what this pass assumed at its first use of
     // each, and then take the states it left them in.
@@ -259,7 +324,19 @@ void PassRunner::Stitch(PassJob& pass) {
             .pImageMemoryBarriers = list.data(),
         });
     });
+    // Plan 2 inventory: validate recording order without changing commands or cache state.
+    if (PassJournal::Enabled()) {
+        PassJournal::Stitch(pass.order);
+    }
     scheduler.SealStream();
+    // Its labels and fences, in pass order (the passes before it are stitched), for the
+    // submission its segment is in; then stage A may see the packets that made them as run.
+    PassPoolCaches::NoteStitched();
+    rasterizer.QueuePassSignals(pass.tick, pass.signals);
+    for (const u64 hold : pass.held) {
+        pipe.Release(hold);
+    }
+    pass.held.clear();
 }
 
 void PassRunner::LoadRegisters(Lane& lane, const PassJob& pass) {
@@ -305,6 +382,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
         if (pass.next < pass.packets.size()) {
             const PassJob::Packet packet = pass.packets[pass.next++];
             lk.unlock();
+            bool made_signals = false;
             if (ordered && !pass.entered) {
                 // BB_PASS_POOL_ORDERED: a pass starts once every pass before it is stitched.
                 std::unique_lock stitch{stitch_mutex};
@@ -312,13 +390,19 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
             }
             {
                 std::unique_lock owners{owners_mutex, std::defer_lock};
-                if (owners_lock) {
+                if (owners_lock && !lock_per_call) { // calls: CallScope in the caches instead
                     owners.lock();
                     PassPoolCaches::NoteHeld(true);
                 }
                 if (!pass.entered) {
                     if (PassDeps::Enabled()) {
                         PassDeps::Enter(pass.order); // after the earlier passes writing buffers
+                    }
+                    if (PassJournal::Enabled()) {
+                        PassJournal::Enter(pass.order);
+                    }
+                    if (content_transactions) {
+                        VideoCore::ImageContent::current = &pass.content;
                     }
                     LoadRegisters(lane, pass);
                     if (static const u32 reset = u32(bb_env_int("BB_EXP_RESET_MEMOS", 0)); reset != 0) {
@@ -336,14 +420,23 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                     Runtime::tls_barriers = &pass.barriers;
                     // Its prologue (the stitcher) brings the images in and puts a barrier first.
                     VideoCore::Image::tls_shadows = &pass.shadows;
+                    PassTasks::tls_signals = &pass.signals;
                     pass.entered = true;
                 }
+                const std::size_t signals_before = pass.signals.size();
                 DrawPipe::SetWorkerPacket(packet.number);
                 Rasterizer::RunPassPacket(&rasterizer, packet.data, packet.size);
                 DrawPipe::SetWorkerPacket(0);
                 PassPoolCaches::NoteHeld(false);
+                // A packet that made signals stays unreleased until they are queued at the stitch:
+                // stage A must not see it run while they are not visible (SignalsPublished).
+                made_signals = pass.signals.size() != signals_before;
             }
-            pipe.Release(packet.hold);
+            if (made_signals) {
+                pass.held.push_back(packet.hold); // worker only until sealed, then the stitcher
+            } else {
+                pipe.Release(packet.hold);
+            }
             lk.lock();
             continue;
         }
@@ -355,8 +448,17 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 owners.lock();
                 PassPoolCaches::NoteHeld(true);
             }
+            // BB_EXP_CALLS_PHASES bit 64 (diagnostic): the closing (seal, stitch) under the cache lock too.
+            // Bit 128: only the seal; bit 256: only Finished (the stitch).
+            static const u32 close_bits = u32(bb_env_int("BB_EXP_CALLS_PHASES", 0));
+            std::unique_lock<std::recursive_mutex> close_lock;
+            if ((close_bits & (64 | 128)) != 0) {
+                close_lock = rasterizer.GetBufferCache().PoolLock();
+            }
             Runtime::tls_barriers = nullptr;
             VideoCore::Image::tls_shadows = nullptr;
+            VideoCore::ImageContent::current = nullptr;
+            PassTasks::tls_signals = nullptr;
             if (scheduler.InStream()) {
                 scheduler.SealStream();
             } else if (!pass.entered) {
@@ -365,11 +467,21 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 scheduler.EnterStream(pass.stream);
                 scheduler.SealStream();
             }
+            // Finished may recycle the job immediately; the sequencer can reuse it before
+            // this lane has popped its old queue entry.
+            const u64 finished_order = pass.order;
+            if ((close_bits & 64) == 0) {
+                close_lock = {};
+                if ((close_bits & 256) != 0) {
+                    close_lock = rasterizer.GetBufferCache().PoolLock();
+                }
+            }
             Finished(pass);
             if (PassDeps::Enabled()) {
-                PassDeps::Done(pass.order);
+                PassDeps::Done(finished_order);
                 PassDeps::Leave();
             }
+            PassJournal::Leave();
             PassPoolCaches::NoteHeld(false);
         }
         lk.lock();

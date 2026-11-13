@@ -256,6 +256,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
+    // BB_EXP_CALLS_PHASES (diagnostic, BB_PASS_POOL_LOCK=calls): the pool's cache lock around phases
+    // of a worker's draw (1 state, 2 BindResources, 4 BeginRendering + inputs, 8 the rest).
+    static const u32 phase_locks = u32(bb_env_int("BB_EXP_CALLS_PHASES", 0));
+    std::unique_lock<std::recursive_mutex> phase_lock;
+    const auto phase = [&](u32 bit) {
+        phase_lock = {};
+        if ((phase_locks & bit) != 0 && DrawPipe::InPassWorker()) {
+            phase_lock = buffer_cache.PoolLock();
+        }
+    };
+    phase(1);
     std::optional<SettledCensus::Draw> settled_census;
     if (SettledCensus::Enabled()) {
         settled_census.emplace();
@@ -486,6 +497,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!DrawPipe::OnStageB()) {
         UpdateJitterPass(pipeline);
     }
+    phase(2);
     const bool bound = BindResources(pipeline, ctx);
     if (split_verify && scheduler.CurrentRecordBytes() != prepared_before) {
         split_prepare_records.fetch_add(1, std::memory_order_relaxed);
@@ -567,6 +579,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     ++work_total;
+    phase(4);
     const auto& state = BeginRendering(pipeline, ctx);
     CutPendingPassBefore(state);
 
@@ -597,6 +610,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             ResolveIndexBuffer(index_offset, ctx);
         }
     }
+    phase(8);
     read_draw = {};
     ctx.emit_index_offset = ~0ull;
     u32 draw_first_index = 0;
@@ -1042,4 +1056,11 @@ void Rasterizer::OnSubmit(u64 started_stamp) {
     runtime.TickFrame();
 }
 
+} // namespace Vulkan
+
+namespace Vulkan {
+// Per-call context of a draw or dispatch: the pass workers record at once (rasterizer.h).
+thread_local Rasterizer::UiTraceDraw Rasterizer::ui_trace_draw{};
+thread_local Rasterizer::ReadDraw Rasterizer::read_draw{};
+thread_local Rasterizer::CopyControlOverride Rasterizer::copy_control{};
 } // namespace Vulkan

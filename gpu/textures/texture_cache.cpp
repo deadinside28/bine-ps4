@@ -3,6 +3,7 @@
 // The texture cache: construction, lookup, overlap resolution, bindings and samplers.
 #include "textures/texture_cache.h"
 #include "render/pass_deps.h"
+#include "render/pass_journal.h"
 #include "gnm_lib/bbport_gnm_census.h"
 #include "shim/bb_env.h"
 #include "textures/image_spares.h"
@@ -74,8 +75,8 @@ std::string TextureCache::DescribeImagesIn(VAddr bine_addr, u64 bine_size) {
                                bine_image.info.guest_address, bine_image.info.guest_size,
                                bine_image.info.size.width, bine_image.info.size.height,
                                u32(bine_image.info.pixel_format), u32(bine_image.info.tile_mode),
-                               bine_image.usage.render_target ? " RT" : "",
-                               True(bine_image.flags & ImageFlagBits::GpuModified) ? " gpu" : "");
+                               bine_image.Content().usage.render_target ? " RT" : "",
+                               True(bine_image.Content().flags & ImageFlagBits::GpuModified) ? " gpu" : "");
         }
     });
     if (bine_count > 3) {
@@ -171,7 +172,7 @@ ImageId TextureCache::FindImage(ImageDesc& bine_desc, bool bine_exactFmt) {
             return false;
         }
         const Image& bine_image = slot_images[bine_found.image_id];
-        return True(bine_image.flags & ImageFlagBits::Registered) &&
+        return True(bine_image.cache_flags & ImageFlagBits::Registered) &&
                bine_image.guest_info.guest_address == bine_info.guest_address &&
                bine_image.guest_info.guest_size == bine_info.guest_size && bine_image.guest_info.size == bine_info.size &&
                bine_image.guest_info.pixel_format == bine_info.pixel_format;
@@ -348,8 +349,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& bine_requested, Bindi
         RefreshImage(bine_cached);
         bine_cached.suppress_replacement = false;
     }
-    bine_image.usage = bine_cached.usage;
-    bine_image.flags &= ~ImageFlagBits::Dirty;
+    bine_image.Content().usage = bine_cached.Content().usage;
+    bine_image.Content().flags &= ~ImageFlagBits::Dirty;
     // A depth buffer made from another image is not cleared on first use.
     bine_image.info.meta_info.htile_clear_mask = 0;
     runtime.CopyColorAndDepth(&bine_cached, &bine_image);
@@ -572,15 +573,21 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
     const Vulkan::PassDeps::NoWait no_deps_inside; // a nested lookup holds the cache lock
     Image& bine_image = slot_images[bine_imageId];
     WatchImage(bine_image, bine_refresh ? "texture (refresh)" : "texture (no refresh)");
+    Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::ImageRead,
+        bine_image.info.guest_address, bine_image.info.guest_size,
+        reinterpret_cast<std::uintptr_t>(bine_image.backing));
     if (bine_desc.type == BindingType::Storage) {
         // Before the upload: a replacement must not be installed for an image the shader writes.
-        bine_image.usage.storage = 1;
+        bine_image.Content().usage.storage = 1;
         if (bine_image.HasReplacement()) {
             DropTextureReplacement(bine_image, "bound as a storage image");
             UpdateImage(bine_imageId); // the guest copy again, before the view is made
         }
-        bine_image.flags |= ImageFlagBits::GpuModified;
-        bine_image.gpu_write_tick = CurrentTick();
+        bine_image.Content().flags |= ImageFlagBits::GpuModified;
+        Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::ImageWrite,
+            bine_image.info.guest_address, bine_image.info.guest_size,
+            reinterpret_cast<std::uintptr_t>(bine_image.backing));
+        bine_image.Content().gpu_write_tick = CurrentTick();
         if (readback_linear_images && (!bine_image.info.props.is_tiled || bine_image.info.size.width <= 8) &&
             bine_image.info.guest_address != 0) {
             QueueDownload(bine_imageId);
@@ -591,7 +598,7 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
                              bine_desc.view_info.range.base.level == 0 &&
                              bine_desc.view_info.range.extent.levels >= bine_image.info.resources.levels;
     if (static const bool bine_trace = bb_env("BB_PARTIAL_TRACE") != nullptr;
-        bine_trace && bine_refresh && True(bine_image.flags & ImageFlagBits::Dirty) &&
+        bine_trace && bine_refresh && True(bine_image.Content().flags & ImageFlagBits::Dirty) &&
         bine_image.info.resources.levels >= 2 && bine_image.info.guest_size >= (512u << 10)) {
         static std::atomic<u32> bine_n{0};
         if (bine_n.fetch_add(1) < 40) {
@@ -600,8 +607,8 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
                         bine_image.info.size.width, bine_image.info.size.height,
                         bine_image.info.resources.levels, bine_image.info.guest_size, u32(bine_desc.type),
                         int(bine_desc.view_info.is_storage), bine_desc.view_info.range.base.level,
-                        bine_desc.view_info.range.extent.levels, u32(bine_image.usage.render_target),
-                        u32(bine_image.usage.storage));
+                        bine_desc.view_info.range.extent.levels, u32(bine_image.Content().usage.render_target),
+                        u32(bine_image.Content().usage.storage));
         }
     }
     if (bine_refresh) {
@@ -624,12 +631,12 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
     }
     // Levels not uploaded yet are not sampled: the view starts at the first one there (its min
     // LOD), and no memo keeps it past the rest's upload.
-    if (bine_image.resident_level != 0 && bine_wholeChain) {
+    if (bine_image.Content().resident_level != 0 && bine_wholeChain) {
         ImageViewInfo bine_partial = bine_desc.view_info;
-        bine_partial.min_lod = std::max<u32>(bine_partial.min_lod, u32(bine_image.resident_level) * 256);
+        bine_partial.min_lod = std::max<u32>(bine_partial.min_lod, u32(bine_image.Content().resident_level) * 256);
         return bine_image.FindView(bine_partial);
     }
-    if (!bine_memo || BbToggle::Disabled(BbToggle::TextureViewMemo) || bine_image.resident_level != 0) {
+    if (!bine_memo || BbToggle::Disabled(BbToggle::TextureViewMemo) || bine_image.Content().resident_level != 0) {
         return bine_image.FindView(bine_desc.view_info);
     }
     if (bine_memo->image_id == bine_imageId && bine_memo->backing == bine_image.backing && bine_memo->view_id) {
@@ -656,15 +663,21 @@ ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc&
     Image& bine_image = slot_images[bine_imageId];
     BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
     WatchImage(bine_image, "render target");
+    Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::ImageRead,
+        bine_image.info.guest_address, bine_image.info.guest_size,
+        reinterpret_cast<std::uintptr_t>(bine_image.backing));
     if (bine_image.HasReplacement()) {
         DropTextureReplacement(bine_image, "bound as a render target");
     }
-    bine_image.flags |= ImageFlagBits::GpuModified;
-    bine_image.gpu_write_tick = CurrentTick();
+    bine_image.Content().flags |= ImageFlagBits::GpuModified;
+    Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::ImageWrite,
+        bine_image.info.guest_address, bine_image.info.guest_size,
+        reinterpret_cast<std::uintptr_t>(bine_image.backing));
+    bine_image.Content().gpu_write_tick = CurrentTick();
     if (readback_linear_images && (!bine_image.info.props.is_tiled || bine_image.info.size.width <= 8)) {
         QueueDownload(bine_imageId);
     }
-    bine_image.usage.render_target = 1;
+    bine_image.Content().usage.render_target = 1;
     UpdateImage(bine_imageId);
     // Its metadata surfaces.
     if (const VAddr bine_cmask = bine_desc.info.meta_info.cmask_addr) {
@@ -689,12 +702,18 @@ ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& 
     Image& bine_image = slot_images[bine_imageId];
     BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
     WatchImage(bine_image, "depth target");
+    Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::ImageRead,
+        bine_image.info.guest_address, bine_image.info.guest_size,
+        reinterpret_cast<std::uintptr_t>(bine_image.backing));
     if (bine_image.HasReplacement()) {
         DropTextureReplacement(bine_image, "bound as a depth target");
     }
-    bine_image.flags |= ImageFlagBits::GpuModified;
-    bine_image.gpu_write_tick = CurrentTick();
-    bine_image.usage.depth_target = 1;
+    bine_image.Content().flags |= ImageFlagBits::GpuModified;
+    Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::ImageWrite,
+        bine_image.info.guest_address, bine_image.info.guest_size,
+        reinterpret_cast<std::uintptr_t>(bine_image.backing));
+    bine_image.Content().gpu_write_tick = CurrentTick();
+    bine_image.Content().usage.depth_target = 1;
     UpdateImage(bine_imageId);
     if (const VAddr bine_htile = bine_desc.info.meta_info.htile_addr) {
         surface_metas.emplace(bine_htile, MetaInfo{.type = MetaType::HTile,
@@ -730,7 +749,7 @@ ImageId TextureCache::GetAssociatedDepth(Image& bine_image) {
     }
     if (slot_images.is_allocated(bine_image.depth_id)) {
         const Image& bine_depth = slot_images[bine_image.depth_id];
-        if (bine_depth.image_uid == bine_image.depth_uid && True(bine_depth.flags & ImageFlagBits::Registered)) {
+        if (bine_depth.image_uid == bine_image.depth_uid && True(bine_depth.cache_flags & ImageFlagBits::Registered)) {
             return bine_image.depth_id;
         }
     }

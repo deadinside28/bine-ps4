@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include "buffers/gpu_write_epoch.h"
+#include "render/pass_journal.h"
 #include "memory/chunk_epoch.h"
 #include "shim/bb_env.h"
 #include <array>
@@ -193,6 +194,7 @@ void BufferCache::ProcessPendingAssets() {
 }
 
 void BufferCache::NoteLateCommandWrite(VAddr addr, const void* data, u64 size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (size == 0) {
         return;
     }
@@ -290,6 +292,7 @@ void BufferCache::NoteLargeGpuWrite(VAddr addr, u64 size) {
 }
 
 void BufferCache::NotePreciseUpload(VAddr addr, u64 size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (size == 0) {
         return;
     }
@@ -393,6 +396,7 @@ bool BufferCache::HotVertexCopyOn() {
 }
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::HotVertexCopy(VAddr addr, u64 size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     constexpr u64 MaxCopy = 8_MB, Piece = 1_MB;
     // A GPU write there not done yet: the CPU would copy what was there before it.
     if (!HotVertexCopyOn() || size > MaxCopy || size == 0 || stream_buffer.mapped_data.empty() ||
@@ -435,6 +439,7 @@ bool BufferCache::VertexReadCopyOn() {
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::HotVertexCopySpan(VAddr addr, u64 size,
                                                                              u64 lo, u64 hi) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     constexpr u64 MaxCopy = 4_MB, Piece = 1_MB;
     const u64 n = hi - lo;
     const u64 capacity = stream_buffer.SizeBytes();
@@ -480,6 +485,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::HotVertexCopySpan(VAdd
 }
 
 void BufferCache::DropShadows(VAddr addr, u64 size, std::source_location caller) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     std::erase_if(shadows, [&](const Shadow& shadow) {
         return addr < shadow.addr + shadow.size && shadow.addr < addr + size;
     });
@@ -507,6 +513,7 @@ void BufferCache::DropShadows(VAddr addr, u64 size, std::source_location caller)
 }
 
 void BufferCache::DropWriteShadows() {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     static const bool trace = bb_env_on("BB_WRITE_SHADOW_TRACE");
     static u64 clears = 0;
     if (trace && !write_shadows.empty() && clears++ % 500 == 0) {
@@ -518,6 +525,7 @@ void BufferCache::DropWriteShadows() {
 
 void BufferCache::ShadowGpuWrites(
     std::span<const std::pair<unsigned long long, unsigned long long>> ranges) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     // Off by default: RX 7800 XT imitating NVIDIA, 148 copy shader dispatches a frame, 534
     // bindings/frame served from the copies: 120 -> 110 FPS (copies 0.22 ms, GPU idle +0.4 ms),
     // the G-buffer pass no faster (2026-10-28). BB_WRITE_SHADOWS=1 or experiment bit 512: on.
@@ -628,6 +636,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::GpuWriteShadow(VAddr a
 }
 
 bool BufferCache::UpdateGpuWritten(VAddr addr, std::span<const u8> data) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     const u64 size = data.size();
     if (size == 0 || ((addr | size) & 3) != 0 ||
         IsAnyInPlace(addr, size) || !memory_tracker->IsRegionGpuModified(addr, size)) {
@@ -644,6 +653,7 @@ bool BufferCache::UpdateGpuWritten(VAddr addr, std::span<const u8> data) {
 }
 
 void BufferCache::NoteGpuWrite(VAddr addr, u64 size) {
+    Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::BufferWrite, addr, size);
     const u64 census = BbGnmCensus::BeginAccounting();
     if (size == 0) {
         BbGnmCensus::EndAccounting(census, addr, size);

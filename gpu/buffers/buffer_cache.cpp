@@ -26,6 +26,7 @@
 #include "cp/command_processor.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "render/vk_draw_pipe.h"
 #include "buffers/buffer_cache_budget.h"
 #include "gnm_lib/bbport_hot_consts.h"
 #include "memory/dirty_tracker.h"
@@ -636,6 +637,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteMirror(VAddr bine_deviceAddr,
                                                                            u32 bine_size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (!LayerMode() || bine_size == 0) {
         return std::nullopt;
     }
@@ -655,6 +657,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteMirror(VAd
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAddr bine_deviceAddr,
                                                                            u32 bine_size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (bine_size == 0) {
         return std::nullopt;
     }
@@ -685,6 +688,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr bine_deviceAddr, u32 bine_size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     // bbport: texture data is read by the GPU from the game's memory itself:
     // through the arena where it is bound in place, else (BB_CHUNK_TEXTURES) from its guest
     // memory chunk.
@@ -757,6 +761,7 @@ bool BufferCache::IsRegionCpuModified(VAddr bine_addr, size_t bine_size) {
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr bine_addr, size_t bine_size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (memory_tracker->IsRegionGpuModified(bine_addr, bine_size)) {
         return true;
     }
@@ -785,6 +790,7 @@ bool BufferCache::IsRegionGpuModified(VAddr bine_addr, size_t bine_size) {
 }
 
 u32 BufferCache::GpuModifiedWhy(VAddr bine_addr, size_t bine_size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (memory_tracker->IsRegionGpuModified(bine_addr, bine_size)) {
         return 1;
     }
@@ -807,10 +813,12 @@ u32 BufferCache::GpuModifiedWhy(VAddr bine_addr, size_t bine_size) {
 }
 
 void BufferCache::ProcessFaultBuffer() {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     fault_manager->ProcessFaultBuffer();
 }
 
 void BufferCache::SynchronizeDmaBuffers() {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     for (const auto& bine_range : resident_ranges) {
         const u64 bine_page = bine_range.start >> (ARENA_PAGE_BITS - block_shift);
         const VAddr bine_deviceAddr = bine_range.start << block_shift;
@@ -898,8 +906,21 @@ bool BufferCache::PoolConcurrent() {
     return on;
 }
 
-std::recursive_mutex& BufferCache::PoolMutex() {
+std::recursive_mutex& BufferCache::PoolMutex() const {
     return texture_cache.mutex;
 }
 
+} // namespace VideoCore
+
+namespace VideoCore {
+std::unique_lock<std::recursive_mutex> BufferCache::PoolLock() const {
+    if (!PoolConcurrent() || !Vulkan::DrawPipe::OnStageB()) {
+        return {};
+    }
+    return std::unique_lock<std::recursive_mutex>{PoolMutex()};
+}
+} // namespace VideoCore
+
+namespace VideoCore {
+thread_local std::array<BufferCache::PagedRanges, 2> BufferCache::paged_ranges{};
 } // namespace VideoCore

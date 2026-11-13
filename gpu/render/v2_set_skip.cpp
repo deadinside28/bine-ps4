@@ -357,7 +357,7 @@ bool ImageReusable(VideoCore::TextureCache& cache, const ImageMemo& use) {
         return false;
     }
     const auto& image = cache.GetImage(use.id);
-    return image.backing == use.backing && image.resident_level == 0 &&
+    return image.backing == use.backing && image.Content().resident_level == 0 &&
            cache.IsUpToDate(use.id);
 }
 
@@ -875,12 +875,12 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
                 auto& image = texture_cache.GetImage(use.id);
                 const bool prompts_active = prompts->Active();
                 if (image.MaybePromptIcon() && prompts_active) {
-                    image.prompt_icon = u8(BbPrompts::IconOf(
+                    image.Content().prompt_icon = u8(BbPrompts::IconOf(
                         reinterpret_cast<const void*>(image.info.guest_address), 1024));
                 }
                 const bool reusable = V2BindImage::StageImageReusable(
                     V2SetSkip::ImageReusable(texture_cache, use), false, prompts_active,
-                    image.prompt_atlas, image.prompt_icon,
+                    image.Content().prompt_atlas, image.Content().prompt_icon,
                     upscaler->Enabled() && upscaler->RedirectsSampled(use.id),
                     inf_taa_fsr->Enabled() && inf_taa_fsr->RedirectsSampled(use.id));
                 if (!reusable) {
@@ -1076,7 +1076,7 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
                         scene_targets->sampled_access = false;
                     }
                     ctx.needs_barrier |= barrier;
-                    image.usage.texture |= 1u;
+                    image.Content().usage.texture |= 1u;
                     info.imageLayout = image.backing->state.layout;
                 }
             }

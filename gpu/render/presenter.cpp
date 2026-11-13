@@ -176,7 +176,7 @@ VideoCore::Image& Presenter::RegisterVideoOutSurface(
     auto bine_desc = VideoCore::TextureCache::ImageDesc{bine_attribute, bine_cpuAddress};
     const auto bine_imageId = texture_cache.FindImage(bine_desc);
     auto& bine_image = texture_cache.GetImage(bine_imageId);
-    bine_image.usage.vo_surface = 1u;
+    bine_image.Content().usage.vo_surface = 1u;
     return bine_image;
 }
 

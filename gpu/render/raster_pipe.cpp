@@ -355,7 +355,7 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
                                 (unsigned long long)address, (unsigned long long)size,
                                 (unsigned long long)image.info.guest_address,
                                 (unsigned long long)image.info.guest_size, image.info.size.width,
-                                image.info.size.height, u32(image.info.pixel_format), u32(image.flags));
+                                image.info.size.height, u32(image.info.pixel_format), u32(image.Content().flags));
                 }
             });
         }
@@ -2101,7 +2101,8 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     const bool follows = upscaler->FollowsFrame() && !PoolBeforeScene(task);
     // BB_EXP_POOL_ORDERED_LANE: the in-order draws go to the pool's first lane instead of waiting
     // for every worker here (the upscaler follows them there; the display pass stays here, below).
-    const bool ordered = follows && !occlusion_open && !task && OrderedLaneReady();
+    const bool ordered = follows && !occlusion_open && !task && OrderedLaneReady() &&
+                         !VideoCore::ImageContent::Enabled();
     if (static const bool stats = bb_env_on("BB_EXP_POOL_BEFORE_SCENE_STATS") != 0;
         stats && (occlusion_open || follows)) {
         // Why a packet stays here: an open occlusion query, a task, the lane not ready yet.
@@ -2116,9 +2117,52 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
             last = now;
         }
     }
+    // Stream-order tasks a worker records inside the pass (labels, WRITE_DATA, DMA_DATA:
+    // PassTasks): appended to the open pass like a draw, nothing waits here. Not while a game
+    // occlusion query is open, nor in the scene the upscaler follows while its draws run here.
+    if (task) {
+        const auto task_fn = reinterpret_cast<const TaskPacket*>(data)->task;
+        // The end of a guest submission runs here at once: its submission goes out only once
+        // the open segments in it are recorded (SubmitAsync), and the mirror moves its callback
+        // makes wait while passes are open (PassPoolCaches::PassesOpen).
+        // BB_EXP_SUBMIT_NO_WAIT=1 (experimental, off): 2026-11-13 Bloodborne PC with it: broken
+        // frames (stretched vertices, missing character) and one GPU hang in the copy shader; with
+        // the wait the frames are right. Cause not found yet.
+        static const bool no_wait = bb_env_on("BB_EXP_SUBMIT_NO_WAIT") != 0;
+        if (task_fn == &SubmitForSignalsTask && no_wait && PassTasks::Enabled() && !occlusion_open) {
+            if (open_pass != nullptr) {
+                pass_runner->Close(open_pass);
+                open_pass = nullptr;
+                PassPool::EndPass();
+            }
+            PassTasks::CountSubmission();
+            return false;
+        }
+        using Outcome = PassTasks::Outcome;
+        Outcome outcome = occlusion_open                        ? Outcome::Occlusion
+                          : follows && open_pass == nullptr     ? Outcome::Scene
+                          : !PassTasks::RunsInPass(*this, task_fn, data + sizeof(TaskPacket))
+                              ? Outcome::NotEligible
+                              : Outcome::InPass;
+        if (outcome == Outcome::InPass && open_pass == nullptr) {
+            if (!scheduler.IsRecordingDeferred()) {
+                scheduler.KickRecording();
+            }
+            open_pass = pass_runner->Open(seq_regs, seq_touched, false);
+            open_pass_ordered = false;
+            if (open_pass == nullptr) {
+                outcome = Outcome::NoSegment; // no free segment: the waits below
+            }
+        }
+        PassTasks::Count(reinterpret_cast<const void*>(task_fn), outcome);
+        if (outcome == Outcome::InPass) {
+            pass_runner->Append(open_pass, data, size, draw_pipe->RunningPacket());
+            return true;
+        }
+    }
     // With the in-order lane, a task goes on to the task handling below: it waits for every worker
     // there, except the signal tasks (BB_PASS_POOL_TASKS=signals), which need not wait in the scene.
-    const bool lane_tasks = OrderedLaneReady();
+    const bool lane_tasks = OrderedLaneReady() && !VideoCore::ImageContent::Enabled();
     if ((occlusion_open || (follows && !(task && lane_tasks))) && !ordered) {
         if (open_pass != nullptr) {
             pass_runner->Close(open_pass);
@@ -2142,7 +2186,7 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
             const char* env = bb_env("BB_PASS_POOL_TASKS");
             return env && std::strcmp(env, "signals") == 0;
         }();
-        if (signal_tasks) {
+        if (signal_tasks && !VideoCore::ImageContent::Enabled()) {
             const auto task = reinterpret_cast<const TaskPacket*>(data)->task;
             if (task == &SubmitForSignalsTask || task == &BbCp::Tasks::EventWriteEosTask ||
                 task == &BbCp::Tasks::EventWriteEopTask) {
@@ -2208,7 +2252,14 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         open_pass_ordered = ordered;
         static const bool flush_on_full = [] {
             const char* env = bb_env("BB_PASS_POOL_TASKS");
-            return env && std::strcmp(env, "signals") == 0 && !bb_env_on("BB_EXP_NO_FLUSH_FULL");
+            // Submit callbacks also publish buffer promotions; the content reference mode
+            // must finish earlier passes before those callbacks, just like ordinary tasks.
+            // With PassTasks the submission's mirror moves wait while passes are open, as at the
+            // end of a guest submission: the content mode needs no wait for the workers here.
+            const bool no_wait = bb_env_on("BB_EXP_SUBMIT_NO_WAIT") != 0; // see SubmitForSignals above
+            return ((env && std::strcmp(env, "signals") == 0) || no_wait) &&
+                   !bb_env_on("BB_EXP_NO_FLUSH_FULL") &&
+                   (no_wait || !VideoCore::ImageContent::Enabled());
         }();
         if (open_pass == nullptr && flush_on_full && scheduler.IsRecordingDeferred()) {
             // T2.5 (with BB_PASS_POOL_TASKS=signals): the submission's segments are used up. It
@@ -2244,6 +2295,12 @@ void Rasterizer::OnPipeIdle(void* context) {
 }
 
 void Rasterizer::RunPassPacket(void* context, const u8* data, u32 size) {
+    // BB_EXP_CALLS_PHASES bit 16 (diagnostic): the whole packet under the pool's cache lock.
+    static const bool whole = (bb_env_int("BB_EXP_CALLS_PHASES", 0) & 16) != 0;
+    std::unique_lock<std::recursive_mutex> lock;
+    if (whole) {
+        lock = static_cast<Rasterizer*>(context)->buffer_cache.PoolLock();
+    }
     RunDrawPacket(context, data, size);
 }
 
@@ -2273,13 +2330,16 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         BB_SECTION(Task);
         // T2.3: a task RoutePacket let run past the workers holds their owners lock meanwhile.
+        // A pass worker runs a task inside its pass (PassTasks) under the owners lock it holds
+        // for the packet already, in its own stream: none of the sequencer's handling.
+        const bool in_pass = DrawPipe::InPassWorker();
         std::optional<PassPoolCaches::Scope> owners;
-        if (std::exchange(self.task_under_owners, false)) {
+        if (!in_pass && std::exchange(self.task_under_owners, false)) {
             owners.emplace();
         }
         self.buffer_cache.NewPacket();
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
-        if (PassPool::StreamEnabled()) {
+        if (PassPool::StreamEnabled() && !in_pass) {
             // Stream mode: every task ends the pass segment (its ordered copies stay in order).
             PassPool::EndPass();
             if (self.scheduler.InStream()) {

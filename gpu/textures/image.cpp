@@ -323,7 +323,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         return; // a placeholder (a stencil image's address)
     }
     image_uid = next_uid.Next();
-    mip_hashes.resize(info.resources.levels);
+    ASSERT(info.resources.levels <= Content().mip_hashes.size());
 
     vk::ImageCreateFlags create_flags =
         vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage;

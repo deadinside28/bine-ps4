@@ -53,6 +53,7 @@ class CommandProcessor;
 #include "render/v2_bind_tables.h"
 #include "render/shader_v2_real_verify.h"
 #include "textures/texture_cache.h"
+#include "render/pass_tasks.h"
 
 
 namespace Core {
@@ -272,6 +273,14 @@ public:
     /// it. Registered for WAIT_REG_MEM like the CPU-written ones. False (the caller signals it
     /// from the CPU): not in GPU-visible guest memory, no VK_AMD_buffer_marker, BB_GPU_LABELS=0.
     bool WriteLabelOnGpu(VAddr bine_address, u64 bine_value, u32 bine_numBytes);
+    /// Pass pool (sequencer, PassTasks::RunsInPass): labels may be written inside a pass by its
+    /// worker now: no image write-backs queued, no occlusion results to write before a label,
+    /// no BB_FREE_CHECK. Creates the timestamp writer here, not on a worker.
+    bool LabelsMayRunInPass();
+    /// Pass pool (sequencer): a WRITE_DATA there would be written by the GPU (WriteDataOnGpu).
+    bool WriteDataGoesOnGpu(VAddr bine_address, u32 bine_size);
+    /// Pass pool (the stitcher, in pass order): queues the signals a pass made for its tick.
+    void QueuePassSignals(u64 bine_tick, std::vector<PassTasks::Signal>& bine_signals);
     /// bbport: a ZPASS_DONE event (the game's occlusion query) at `address` for `pairs` depth
     /// blocks, in stream order (vk_occlusion.h). False when it is left to the caller (the old
     /// memory model).
@@ -883,27 +892,34 @@ private:
     // frame-end task seen in order, the frame retired early and the guest work recorded after.
     u64 frame_end_task = 0, early_retired = 0, work_after_early = 0;
     /// BB_COPY_WHERE: draws and dispatches recorded, and the count at the last copy shader call.
-    u64 work_total = 0, last_copy_work = 0;
+    std::atomic<u64> work_total{0}; ///< pass workers count too
+    u64 last_copy_work = 0;
     /// BB_UI_DRAWS_PS: the direct draw's index offset and whether it is indexed (for the trace).
-    struct {
+    /// Per thread (rasterizer.cpp): pass workers record draws at once.
+    struct UiTraceDraw {
         u32 index_offset = 0;
         bool is_indexed = false;
         u32 redirect = 0; ///< BeginRenderingFull: 1 color, 2 depth redirected, 4 stencil attached
-    } ui_trace_draw;
+    };
+    static thread_local UiTraceDraw ui_trace_draw;
     void NoteInPlaceVertexReads(const GraphicsPipeline* bine_pipeline, bool bine_isIndexed, u32 bine_indexOffset);
     /// BB_VERTEX_READ_COPY: the direct draw whose vertex buffers are being resolved (null pipeline:
     /// an indirect draw, its counts unknown), and the span of its vertex range its streams read.
-    struct {
+    /// Per thread (rasterizer.cpp): pass workers resolve draws at once.
+    struct ReadDraw {
         const GraphicsPipeline* pipeline = nullptr;
         u32 index_offset = 0;
         bool is_indexed = false;
-    } read_draw;
+    };
+    static thread_local ReadDraw read_draw;
     /// BB_COPY_SKIP_SAME: the copy shader's filtered control list, bound as its buffer 0 by the
     /// next BindBuffers (DispatchRecord sets and clears it).
     struct CopyControlOverride {
         const VideoCore::StreamBuffer* buffer = nullptr;
         u64 offset = 0, size = 0;
-    } copy_control;
+    };
+    /// Per thread (rasterizer.cpp): pass workers record dispatches at once.
+    static thread_local CopyControlOverride copy_control;
     u64 early_frames = 0, early_unsafe = 0;
     std::unique_ptr<ObjectMotion> object_motion;
     bool gbuffer_draw = false;
@@ -1229,7 +1245,7 @@ private:
     BindHelper bind_helper{BindHelperWanted()};
     /// Draws whose textures the helper bound completely, partly or not at all (BB_FRAME_STATS).
     u64 helper_full = 0, helper_partial = 0, helper_serial = 0;
-    bool fault_process_pending{};
+    std::atomic<bool> fault_process_pending{false}; ///< set by pass workers too
 
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).

@@ -322,6 +322,7 @@ void BufferCache::LayerVerifyPaged(VAddr address, u64 size, bool is_written) {
 
 std::pair<const Buffer*, u64> BufferCache::LayerPagedRecord(VAddr address, u64 size,
                                                             bool is_written) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (maintained_epoch != packet_epoch) {
         Maintain();
     }

@@ -33,6 +33,10 @@ struct PassJob {
     Scheduler::RecordStream prologue; ///< the stitcher's transitions and barrier before the pass
     Scheduler::RecordStream stream;
     VideoCore::Image::LayoutShadows shadows; ///< the image layouts the pass saw
+    VideoCore::ImageContent::Transaction content; ///< private content until ordered publication
+    u64 tick = 0; ///< the submission its segment is in (its signals wait for it)
+    std::vector<PassTasks::Signal> signals; ///< made by its worker, queued at its stitch
+    std::vector<u64> held; ///< DrawPipe holds of the packets that made them, released at the stitch
     bool sealed = false; ///< its body is sealed (stitch_mutex)
     Runtime::BarrierStream barriers; ///< accesses and transitions since the pass's first barrier
     struct Packet {
@@ -108,8 +112,13 @@ private:
     std::deque<PassJob*> order;
     std::condition_variable_any stitched_cv; ///< a pass was stitched (stitch_mutex)
     bool ordered = false; ///< BB_PASS_POOL_ORDERED
+    bool content_transactions = false; ///< BB_EXP_PASS_CONTENT, ordered reference mode initially
+    u64 content_passes = 0, content_cells = 0; ///< stitch_mutex, experimental publication counts
+    bool content_observe = false; ///< BB_EXP_PASS_CONTENT=2
+    struct { u64 passes = 0, cells = 0, uploads = 0, over_writes = 0, dirty_skipped = 0; } content_conflicts; ///< stitch_mutex
     std::mutex owners_mutex;
     bool owners_lock = true;
+    bool lock_per_call = false; ///< BB_PASS_POOL_LOCK=calls
 };
 
 } // namespace Vulkan

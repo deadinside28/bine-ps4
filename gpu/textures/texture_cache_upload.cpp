@@ -4,6 +4,7 @@
 #include <cstring>
 #include "shim/bb_env.h"
 #include "textures/texture_cache.h"
+#include "render/pass_journal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -165,7 +166,7 @@ void TracePromptCandidate(const Image& image) {
                 vk::to_string(image.info.pixel_format).c_str(), int(image.info.props.is_block),
                 image.info.guest_size, u32(image.info.tile_mode),
                 (unsigned long long)XXH3_64bits(bytes, std::min<u32>(image.info.guest_size, 1024)),
-                u32(image.prompt_icon));
+                u32(image.Content().prompt_icon));
 }
 
 /// BB_IMAGE_SYNC_LOG: the images refreshed most per 5 s (any reason), with their flags.
@@ -186,17 +187,17 @@ void NoteRefresh(const Image& image) {
             std::printf("Image sync: big refresh %#llx %ux%u fmt %u tile %u flags %#x frame %llu\n",
                         (unsigned long long)image.info.guest_address, image.info.size.width,
                         image.info.size.height, u32(image.info.pixel_format),
-                        u32(image.info.tile_mode), u32(image.flags),
+                        u32(image.info.tile_mode), u32(image.Content().flags),
                         (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed));
         }
     }
-    if (True(image.flags & ImageFlagBits::GpuDirty)) {
+    if (True(image.Content().flags & ImageFlagBits::GpuDirty)) {
         static std::atomic<u32> printed{0};
         if (printed.fetch_add(1) < 100) {
             std::printf("Image sync: refresh of %#llx (%ux%u) from memory the GPU wrote, flags "
                         "%#x\n",
                         (unsigned long long)image.info.guest_address, image.info.size.width,
-                        image.info.size.height, u32(image.flags));
+                        image.info.size.height, u32(image.Content().flags));
         }
     }
     struct Refreshes {
@@ -210,7 +211,7 @@ void NoteRefresh(const Image& image) {
     auto& r = refreshes[image.info.guest_address];
     r = {r.count + 1, r.bytes + image.info.guest_size, image.info.size.width,
          image.info.size.height, u32(image.info.pixel_format), u32(image.info.tile_mode),
-         r.flags | u32(image.flags)};
+         r.flags | u32(image.Content().flags)};
     const auto now = std::chrono::steady_clock::now();
     if (now - window_start < std::chrono::seconds(5)) {
         return;
@@ -235,8 +236,8 @@ u32 TextureCache::PartialUploadStart(const Image& image) {
     const u32 levels = info.resources.levels;
     // Sampled color textures with levels to leave out, the view clamp there to keep them unseen.
     if (UploadBudgetBytes() == 0 || !instance.IsImageViewMinLodSupported() || levels < 2 ||
-        levels > 15 || info.num_samples > 1 || info.props.is_depth || image.usage.render_target ||
-        image.usage.depth_target || image.usage.storage || info.guest_size < (64u << 10)) {
+        levels > 15 || info.num_samples > 1 || info.props.is_depth || image.Content().usage.render_target ||
+        image.Content().usage.depth_target || image.Content().usage.storage || info.guest_size < (64u << 10)) {
         return 0;
     }
     upload_budget.Roll();
@@ -270,7 +271,7 @@ u32 TextureCache::PartialUploadStart(const Image& image) {
 
 void TextureCache::UploadRemainingLevels(Image& image, bool partial_ok) {
     const ImageInfo& info = image.info;
-    const u32 to = std::min<u32>(image.resident_level, info.resources.levels);
+    const u32 to = std::min<u32>(image.Content().resident_level, info.resources.levels);
     u32 from = 0;
     if (partial_ok) {
         upload_budget.Roll();
@@ -296,7 +297,7 @@ void TextureCache::UploadRemainingLevels(Image& image, bool partial_ok) {
     }
     WatchImage(image, "refresh: more levels of a partial upload");
     UploadImageLevels(image, from, copies);
-    image.resident_level = u8(from);
+    image.Content().resident_level = u8(from);
     BumpImageStateEpoch();
     NoteImagesChanged(image); // bindings find the view of the levels there now
     if (from == 0) {
@@ -336,6 +337,9 @@ void TextureCache::UploadImageLevels(Image& image, u32 first_level,
         copy.bufferOffset += linear_offset;
         copy.bufferOffset -= skipped;
     }
+    Vulkan::PassJournal::Note(Vulkan::PassJournal::Kind::ImageUpload,
+        image.info.guest_address, image.info.guest_size,
+        reinterpret_cast<std::uintptr_t>(image.backing));
     runtime.UploadImage(&image, linear, copies);
     ReportPartialUploads();
 }
@@ -349,18 +353,18 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     }
     WatchImage(image, "refresh entered");
     // The rest of a partial upload (the guest's copy unchanged since).
-    if (False(image.flags & ImageFlagBits::Dirty) && image.resident_level != 0) {
+    if (False(image.Content().flags & ImageFlagBits::Dirty) && image.Content().resident_level != 0) {
         UploadRemainingLevels(image, partial_ok);
         return;
     }
-    if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
+    if (False(image.Content().flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
     }
     // A replaced image is sampled from its host image: the guest's copy is not uploaded again
     // (the game may still write it, but that write is not what the sampler sees).
     if (image.replacement) {
-        image.flags &= ~ImageFlagBits::Dirty;
-        image.resident_level = 0;
+        image.Content().flags &= ~ImageFlagBits::Dirty;
+        image.Content().resident_level = 0;
         BumpImageStateEpoch();
         return;
     }
@@ -368,18 +372,18 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     const ImageInfo& info = image.info;
 
     // Maybe written (a page under it was, not it): compared by its first 8x8 texels.
-    if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
-        False(image.flags & ImageFlagBits::CpuDirty)) {
+    if (True(image.Content().flags & ImageFlagBits::MaybeCpuDirty) &&
+        False(image.Content().flags & ImageFlagBits::CpuDirty)) {
         const u32 w = std::min(info.size.width, 8u);
         const u32 h = std::min(info.size.height, 8u);
         const u32 bytes = (info.props.is_block ? (w + 3) / 4 : w) *
                           (info.props.is_block ? (h + 3) / 4 : h) * (info.num_bits / 8);
         const u64 hash = XXH3_64bits(std::bit_cast<const u8*>(info.guest_address), bytes);
-        if (image.hash == hash) {
-            image.flags &= ~ImageFlagBits::MaybeCpuDirty;
+        if (image.Content().hash == hash) {
+            image.Content().flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
         }
-        image.hash = hash;
+        image.Content().hash = hash;
     }
 
     const u32 layers = info.resources.layers;
@@ -388,17 +392,17 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     // its own for the device in use.
     if (info.size.width == 32 && info.size.height == 32 && levels == 1 && layers == 1 &&
         info.props.is_block && info.guest_size >= 1024) {
-        image.prompt_icon =
+        image.Content().prompt_icon =
             u8(BbPrompts::IconOf(std::bit_cast<const u8*>(info.guest_address), 1024));
         BumpImageStateEpoch();
     }
     // The HUD's atlases with key guide icons packed in: the port may sample a copy with its own.
     if (levels == 1 && layers == 1 && info.props.is_block) {
         static std::atomic<u32> uploads{0};
-        image.prompt_atlas = u8(BbPrompts::AtlasOf(std::bit_cast<const u8*>(info.guest_address),
+        image.Content().prompt_atlas = u8(BbPrompts::AtlasOf(std::bit_cast<const u8*>(info.guest_address),
                                                    info.guest_size, info.size.width,
                                                    info.size.height));
-        image.prompt_upload = image.prompt_atlas ? ++uploads : 0;
+        image.Content().prompt_upload = image.Content().prompt_atlas ? ++uploads : 0;
         BumpImageStateEpoch();
     }
     TracePromptCandidate(image);
@@ -409,33 +413,33 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     // GpuDirty): else the first refresh after the GPU wrote it (a CPU write elsewhere in its
     // page) found no hash and uploaded unchanged memory over the GPU's data. The character
     // creator's exposure (1x1, written by a compute shader) went to 0: no character (#178).
-    const bool gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
-    const bool gpu_written = gpu_modified && False(image.flags & ImageFlagBits::GpuDirty);
+    const bool gpu_modified = True(image.Content().flags & ImageFlagBits::GpuModified);
+    const bool gpu_written = gpu_modified && False(image.Content().flags & ImageFlagBits::GpuDirty);
     // Past the frame's upload budget a sampled texture starts with its small levels.
     const u32 first = !gpu_modified && partial_ok ? PartialUploadStart(image) : 0u;
-    const bool was_partial = image.resident_level != 0;
+    const bool was_partial = image.Content().resident_level != 0;
     boost::container::small_vector<vk::BufferImageCopy, 14> copies;
     for (u32 level = first; level < levels; ++level) {
         const auto& layout = info.mips_layout[level];
         if (gpu_modified) {
             const u64 hash = XXH3_64bits(
                 std::bit_cast<const u8*>(info.guest_address) + layout.offset, layout.size);
-            if (gpu_written && image.mip_hashes[level] == hash) {
+            if (gpu_written && image.Content().mip_hashes[level] == hash) {
                 continue;
             }
-            image.mip_hashes[level] = hash;
+            image.Content().mip_hashes[level] = hash;
         }
         copies.push_back(LevelCopy(image, level));
     }
     WatchImage(image, copies.empty() ? "refresh: nothing to copy" : "refresh: uploading");
     if (copies.empty()) {
-        image.flags &= ~ImageFlagBits::Dirty;
-        image.resident_level = 0;
+        image.Content().flags &= ~ImageFlagBits::Dirty;
+        image.Content().resident_level = 0;
         BumpImageStateEpoch();
         return;
     }
     UploadImageLevels(image, first, copies);
-    image.resident_level = u8(first);
+    image.Content().resident_level = u8(first);
     BumpImageStateEpoch();
     if (first == 0) {
         MaybeTextureReplacement(image); // hash/dump/replace the now complete guest image

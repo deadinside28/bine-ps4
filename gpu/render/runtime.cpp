@@ -86,8 +86,8 @@ u32 BufferImageCopySize(const vk::BufferImageCopy& copy, vk::Format format) {
 
 /// The written image now holds what the source holds (or new GPU data) and no stale upload.
 void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
-    dst->flags |= modified;
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->Content().flags |= modified;
+    dst->Content().flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
 } // namespace
@@ -504,7 +504,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
         AccessBuffer(src, copy.bufferOffset, BufferImageCopySize(copy, format), Stage::eCopy,
                      AccessBit::eTransferRead);
     }
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->Content().flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
 void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
@@ -592,7 +592,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     }
     PrepareTransfer(src, dst, Stage::eCopy);
     CopyImageRegions(src, dst, regions);
-    MarkCopied(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
+    MarkCopied(dst, src->Content().flags & VideoCore::ImageFlagBits::GpuModified);
 }
 
 void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* dst,
@@ -629,7 +629,7 @@ void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* ds
     });
     AccessBuffer(buffer, offset, size, Stage::eCopy,
                  AccessBit::eTransferWrite | AccessBit::eTransferRead);
-    MarkCopied(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
+    MarkCopied(dst, src->Content().flags & VideoCore::ImageFlagBits::GpuModified);
 }
 
 void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice) {
@@ -651,7 +651,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     SetBackingSamples(src, src->info.num_samples);
     PrepareTransfer(src, dst, Stage::eCopy);
     CopyImageRegions(src, dst, {&region, 1});
-    MarkCopied(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
+    MarkCopied(dst, src->Content().flags & VideoCore::ImageFlagBits::GpuModified);
 }
 
 void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {

@@ -141,11 +141,13 @@ public:
 
     /// bbport: a new draw or dispatch is being recorded: the per-binding housekeeping of
     /// EnsureResident (unmaps, demotions, assets, late writes) runs once for it, not per binding.
-    void NewPacket() noexcept {
+    void NewPacket() {
+        const auto pool_lock = PoolLock();
         ++packet_epoch;
     }
     /// bbport: GPU writes of the bindings resolved now stay in the game's memory (no VRAM copy).
-    bool force_writes_in_place = false;
+    /// Per thread: set around one thread's bindings (pass workers resolve bindings at once).
+    inline static thread_local bool force_writes_in_place = false;
     /// BB_SUBM_CONSTS=1: the binding resolved now is a small read-only constant stage A already
     /// checked (not GPU-written, not mirrored) and noted as read: it is looked up where the game's
     /// memory is (LayerInPlace), without the bind memo whose key (a sliding ring address) misses.
@@ -154,7 +156,8 @@ public:
     inline static thread_local bool in_place_direct = false;
     /// bbport: with force_writes_in_place, the bytes the bindings now resolved really write (the copy
     /// shader's control list, CopyShaderDestinations: address, size); null: all of each binding.
-    const std::vector<std::pair<unsigned long long, unsigned long long>>* precise_writes = nullptr;
+    inline static thread_local const std::vector<std::pair<unsigned long long, unsigned long long>>*
+        precise_writes = nullptr;
     /// The game's copy shader (its control list, CopyShaderRanges): for a paged binding at one of
     /// these bases only the blocks of its ranges get page table entries (and imports), not the
     /// GiB it binds. Set around its binding, like precise_writes.
@@ -162,7 +165,7 @@ public:
         u64 base = 0;
         const std::vector<std::pair<unsigned long long, unsigned long long>>* ranges = nullptr;
     };
-    std::array<PagedRanges, 2> paged_ranges{};
+    static thread_local std::array<PagedRanges, 2> paged_ranges; // buffer_cache.cpp
 
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr bine_deviceAddr, u32 bine_size,
@@ -181,16 +184,25 @@ public:
     }
     /// Whether pass workers may run (BB_PASS_POOL=worker), and the lock they share.
     static bool PoolConcurrent();
-    std::recursive_mutex& PoolMutex();
+    std::recursive_mutex& PoolMutex() const;
+    /// The pool's cache lock for one call into this cache from any thread (BB_PASS_POOL=worker):
+    /// the pass workers and the sequencer use it at once (BB_PASS_POOL_LOCK=calls). The texture
+    /// cache's, so the two caches never take two locks in either order.
+    /// On stage B threads only (the sequencer, pass workers): stage A, guest faults and copy threads
+    /// keep this cache's own locking as before (a fault handler holds the tracker's region locks).
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> PoolLock() const;
     /// Replays ObtainBuffer's in-place read note when a caller reuses a memoized buffer binding.
     void NoteBoundBufferRead(const Buffer* bine_buffer, VAddr bine_deviceAddr, u32 bine_size) const {
         if (in_place_read_hook && bine_buffer != &stream_buffer) {
+            // The hook's table has one writer at a time (stage B): workers take turns.
+            const auto pool_lock = PoolLock();
             in_place_read_hook(in_place_read_context, bine_deviceAddr, bine_size);
         }
     }
     /// Runs per-packet residency housekeeping and layer trap handling before checking an external
     /// binding memo (v2 buffer memo / V2SetSkip), matching ObtainBufferImpl's own entry order.
     void PrepareBindingLookups() {
+        const auto pool_lock = PoolLock();
         if (maintained_epoch != packet_epoch) {
             Maintain();
         }
@@ -457,6 +469,7 @@ public:
                                                                    u64 bine_hi);
     static bool VertexReadCopyOn();
     void ClearHotCopies() {
+        const auto pool_lock = PoolLock();
         hot_copies.clear();
     }
 private:

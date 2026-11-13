@@ -220,6 +220,10 @@ public:
     u64 FreeDeadImages(VAddr bine_addr, size_t bine_size, u64* bine_gpuMadeBytes = nullptr);
     /// Writes back the images queued for it (BB_READBACK_LINEAR).
     void ProcessDownloadImages();
+    /// Write-backs are queued (ProcessDownloadImages would wait for the GPU).
+    [[nodiscard]] bool DownloadsQueued() const noexcept {
+        return downloads_queued.load(std::memory_order_acquire);
+    }
 
     // Surface metadata (CMASK, FMASK, HTILE) of bound targets.
 
@@ -283,10 +287,10 @@ public:
         registry.ForEachPage(bine_addr, bine_size, [&](const ImageRegistry::Ids& bine_ids) {
             for (const ImageId bine_id : bine_ids) {
                 Image& bine_image = slot_images[bine_id];
-                if (True(bine_image.flags & ImageFlagBits::Picked) || !bine_image.Overlaps(bine_addr, bine_size)) {
+                if (True(bine_image.cache_flags & ImageFlagBits::Picked) || !bine_image.Overlaps(bine_addr, bine_size)) {
                     continue;
                 }
-                bine_image.flags |= ImageFlagBits::Picked;
+                bine_image.cache_flags |= ImageFlagBits::Picked;
                 bine_seen.push_back(bine_id);
                 if constexpr (std::is_same_v<Result, bool>) {
                     if (bine_func(bine_id, bine_image)) {
@@ -299,7 +303,7 @@ public:
             return false;
         });
         for (const ImageId bine_id : bine_seen) {
-            slot_images[bine_id].flags &= ~ImageFlagBits::Picked;
+            slot_images[bine_id].cache_flags &= ~ImageFlagBits::Picked;
         }
     }
 
@@ -311,12 +315,13 @@ private:
     bool IsUpToDate(const Image& bine_image) const {
         // The flags are read atomically: a racing invalidation races the same way with the
         // locked path.
-        const u32 bine_flags =
-            __atomic_load_n(reinterpret_cast<const u32*>(&bine_image.flags), __ATOMIC_ACQUIRE);
-        constexpr u32 bine_dirty = u32(ImageFlagBits::Dirty);
-        constexpr u32 bine_registered = u32(ImageFlagBits::Registered);
-        return (bine_flags & (bine_dirty | bine_registered)) == bine_registered &&
-               bine_image.resident_level == 0 &&
+        const u32 bine_flags = __atomic_load_n(
+            reinterpret_cast<const u32*>(&bine_image.Content().flags), __ATOMIC_ACQUIRE);
+        const u32 bine_cached = __atomic_load_n(
+            reinterpret_cast<const u32*>(&bine_image.cache_flags), __ATOMIC_ACQUIRE);
+        return (bine_flags & u32(ImageFlagBits::Dirty)) == 0 &&
+               (bine_cached & u32(ImageFlagBits::Registered)) != 0 &&
+               bine_image.Content().resident_level == 0 &&
                bine_image.track_addr == bine_image.guest_begin && bine_image.track_addr_end == bine_image.guest_end &&
                bine_image.lru_touched_tick == gc_tick;
     }

@@ -76,6 +76,8 @@ public:
     /// segments are recorded in the order they are reached, in one command stream, so the pass
     /// pool keeps such draws on its sequencer.
     [[nodiscard]] bool QueryOpen();
+    /// Results of ended queries still to be written before the next label (WriteBeforeLabel).
+    [[nodiscard]] bool HasPendingResults();
 
 private:
     static constexpr u32 NumSlots = 4096;
