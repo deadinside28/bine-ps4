@@ -84,13 +84,16 @@ let
     done
     # Mesa's anti-lag layer (VK_AMD_anti_lag: AMD Anti-Lag 2 on any Mesa driver). The game finds
     # it through BB_BUNDLED_VK_LAYER_PATH and switches it on itself (vulkan/platform.cpp).
+    # Mesa 26.3 no longer ships it: skipped then.
     mkdir -p $out/share/vulkan/implicit_layer.d
-    cp ${mesaVulkan}/lib/libVkLayer_MESA_anti_lag.so $out/lib/
-    chmod u+w $out/lib/libVkLayer_MESA_anti_lag.so
-    remove-references-to -t ${mesaVulkan} $out/lib/libVkLayer_MESA_anti_lag.so
-    jq ".layer.library_path = \"$out/lib/libVkLayer_MESA_anti_lag.so\"" \
-      ${mesaVulkan}/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json \
-      > $out/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json
+    if [ -e ${mesaVulkan}/lib/libVkLayer_MESA_anti_lag.so ]; then
+      cp ${mesaVulkan}/lib/libVkLayer_MESA_anti_lag.so $out/lib/
+      chmod u+w $out/lib/libVkLayer_MESA_anti_lag.so
+      remove-references-to -t ${mesaVulkan} $out/lib/libVkLayer_MESA_anti_lag.so
+      jq ".layer.library_path = \"$out/lib/libVkLayer_MESA_anti_lag.so\"" \
+        ${mesaVulkan}/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json \
+        > $out/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json
+    fi
   '';
   icds = lib.concatMapStringsSep ":" (name: "${vulkanDrivers}/share/vulkan/icd.d/${name}")
     [ "radeon_icd.x86_64.json" "intel_icd.x86_64.json" ];
