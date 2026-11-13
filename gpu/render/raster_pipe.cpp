@@ -22,6 +22,7 @@
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
 #include "render/v2_flat_stats.h"
+#include "render/stage_sig_census.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
 
@@ -882,6 +883,21 @@ void Rasterizer::CollectRingBindings(
     bool v2_stage, bool v2_flat, bool v2_needs_buffers,
     const Pipeline::V2StageSummary* v2_summary, bool* v2_desc_indexed) {
     BB_SECTION(ARing);
+    // BB_EXP_STAGE_SIG: noted on every return, with the bindings this stage added.
+    struct StageSigNote {
+        const Shader::Info& stage;
+        const boost::container::static_vector<RingBinding, MaxRingBindings>& out;
+        const size_t begin;
+        const u64 generation;
+        ~StageSigNote() {
+            StageSigCensus::Note(stage.pgm_hash, stage.FlatUserData(), generation,
+                                 u32(out.size() - begin));
+        }
+    };
+    std::optional<StageSigNote> stage_sig;
+    if (StageSigCensus::Enabled()) {
+        stage_sig.emplace(stage, out, out.size(), buffer_cache.BindingGeneration());
+    }
     static const bool v2_stagea_skip = !bb_env_off("BB_V2_STAGEA_SKIP");
     static const bool v2_plan_ring_env = !bb_env_off("BB_V2_PLAN_RING");
     if (v2_desc_indexed != nullptr) {
