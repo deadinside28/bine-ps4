@@ -20,6 +20,7 @@
 #include "common/incremental_id.h"
 #include "common/types.h"
 #include "textures/image_info.h"
+#include "textures/image_content.h"
 #include "textures/image_view.h"
 #include "textures/texture_replace.h"
 #include "vulkan/vk_common.h"
@@ -45,18 +46,6 @@ inline std::atomic<u64> image_state_epoch{0};
 inline void BumpImageStateEpoch() noexcept {
     image_state_epoch.fetch_add(1, std::memory_order_relaxed);
 }
-
-enum ImageFlagBits : u32 {
-    Empty = 0,
-    GpuModified = 1 << 3, ///< the GPU wrote it as an image
-    Registered = 1 << 6,  ///< in the cache's page table
-    Picked = 1 << 7,      ///< seen in the current region walk
-    MaybeCpuDirty = 1 << 0, ///< a page under it was written; its hash tells whether it was
-    CpuDirty = 1 << 1,      ///< the guest wrote it
-    GpuDirty = 1 << 2,      ///< the GPU wrote its memory as a buffer (reupload from there)
-    Dirty = MaybeCpuDirty | CpuDirty | GpuDirty,
-};
-DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
 /// A Vulkan image with its memory (VMA).
 class HostImage {
@@ -182,7 +171,7 @@ struct Image {
     }
     /// Written by the GPU and not changed since by anything else.
     bool SafeToDownload() const {
-        return True(flags & GpuModified) && False(flags & Dirty);
+        return True(Content().flags & GpuModified) && False(Content().flags & Dirty);
     }
     void AssociateDepth(ImageId bine_id, u64 bine_uid) {
         depth_id = bine_id;
@@ -205,7 +194,9 @@ struct Image {
                      std::optional<SubresourceRange> bine_range = {});
 
     // Read by every binding of the image: together, ahead of the large ImageInfo.
-    ImageFlagBits flags = ImageFlagBits::Dirty;
+    ImageFlagBits cache_flags = ImageFlagBits::Empty; // Registered/Picked only
+    ImageContentState& Content() { return content.Access(); }
+    const ImageContentState& Content() const { return content.Access(); }
     struct Binding {
         u32 is_target : 1;
         u32 is_bound : 1;
@@ -224,21 +215,15 @@ struct Image {
     [[nodiscard]] const Binding& BindingState() const noexcept {
         return bindings[binding_lane];
     }
-    struct {
-        u32 texture : 1;
-        u32 storage : 1;
-        u32 render_target : 1;
-        u32 depth_target : 1;
-        u32 vo_surface : 1;
-    } usage{};
+    // Keep the binding marks and the hot content flags in the same first cache line. The mip
+    // hashes are cold, after the upload progress/usage fields in ImageContentState.
+    ImageContent::Cell content;
+
     bool scene_proxy = false; ///< SceneTargets holds a reduced-size proxy of it
-    u8 prompt_icon = 0;       ///< one of the game's key guide icons (BbPrompts::IconOf + 1)
-    u8 prompt_atlas = 0;      ///< one of the HUD's icon atlases (BbPrompts::AtlasOf + 1)
-    u32 prompt_upload = 0;    ///< the upload that gave it its bytes (ButtonPrompts::Atlas)
     /// Its memory may hold one of the key guide icons (32x32, one level, block-compressed): the
     /// bytes are checked at each bind until they are one (a copy the GPU made is never uploaded).
     bool MaybePromptIcon() const {
-        return prompt_icon == 0 && info.size.width == 32 && info.size.height == 32 &&
+        return Content().prompt_icon == 0 && info.size.width == 32 && info.size.height == 32 &&
                info.resources.levels == 1 && info.resources.layers == 1 && info.props.is_block &&
                info.guest_size >= 1024;
     }
@@ -250,7 +235,6 @@ struct Image {
     BackingImage* backing{};
     mutable u64 lru_touched_tick = ~0ull; ///< the GC tick of the last LRU touch
     u64 tick_accessed_last{};
-    u64 gpu_write_tick{}; ///< the scheduler tick of the last binding the GPU may write
     ImageId depth_id{};
     u64 depth_uid{};
     u64 image_uid{};
@@ -325,15 +309,7 @@ struct Image {
     /// The layout state this thread sees: its pass's shadow (made from the backing's whole state
     /// on first use) or the backing's own.
     [[nodiscard]] const LayoutState& Layouts() const;
-    boost::container::static_vector<u64, 16> mip_hashes{};
-    /// The texture upload budget (TextureCache::RefreshImage): its levels below this one are not
-    /// uploaded yet, its sampled views start at it (min LOD). 0: all uploaded.
-    u8 resident_level = 0;
     u64 lru_id{};
-    u64 hash{};
-    /// A GPU-written image's guest bytes when it became MaybeCpuDirty (its pages given up): the
-    /// collector compares them before it writes the GPU's data back (TextureCache::KeepsGpuData).
-    u64 maybe_dirty_hash{};
     /// The host replacement of this image, once a mod file matched its key (GetImage, views and
     /// barriers then use it).
     std::unique_ptr<Replacement> replacement;

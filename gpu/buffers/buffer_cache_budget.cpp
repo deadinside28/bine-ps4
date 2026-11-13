@@ -253,6 +253,7 @@ void BufferCache::NoteBindingWriteTick(VAddr address, u64 size) {
 }
 
 bool BufferCache::IsReadBindingReusable(const Buffer* buffer, VAddr address, u64 size) const {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (!buffer || size == 0) {
         return false;
     }

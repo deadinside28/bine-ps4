@@ -45,7 +45,7 @@ const char* ReplacementRejection(const Image& image) {
     if (info.num_samples != 1) {
         return "a multisampled image";
     }
-    if (image.usage.render_target || image.usage.depth_target || image.usage.storage) {
+    if (image.Content().usage.render_target || image.Content().usage.depth_target || image.Content().usage.storage) {
         return "bound as a target or storage image";
     }
     return "";
@@ -147,8 +147,8 @@ void TextureCache::ApplyTextureReplacement(Image& image, const TextureReplace::K
     // stays in `backing` for the day the replacement has to be given up).
     image.replacement = std::move(replacement);
     UploadReplacementLevels(image, *texture);
-    image.flags &= ~ImageFlagBits::Dirty;
-    image.resident_level = 0;
+    image.Content().flags &= ~ImageFlagBits::Dirty;
+    image.Content().resident_level = 0;
     BumpImageStateEpoch();
     NoteImagesChanged(image);
     std::printf("Texture replace: %s for guest %#lx %ux%u %s: %s %ux%u, %u level%s (%.1f MiB)\n",
@@ -249,7 +249,7 @@ void TextureCache::DropTextureReplacement(Image& image, const char* why) {
     });
     // The guest's memory was never touched; its host copy may have missed writes while the mod
     // was sampled, so it is uploaded again before the image is used as a view or a copy source.
-    image.flags |= ImageFlagBits::CpuDirty;
+    image.Content().flags |= ImageFlagBits::CpuDirty;
     NoteImagesChanged(image);
     std::printf("Texture replace: %s dropped (%s); the guest texture is used again\n", stem.c_str(),
                 why);

@@ -53,10 +53,12 @@
 #include "core/signals.h"
 #include <vk_mem_alloc.h>
 #include "buffers/buffer_cache_internal.h"
+#include "render/pass_pool_caches_lock.h"
 
 namespace VideoCore {
 
 bool BufferCache::IsInPlace(VAddr bine_addr, u64 bine_size) const {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (bine_size == 0) {
         return false;
     }
@@ -397,10 +399,10 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* bine_arena, u64 bine_
                         bine_image.info.size.height, u32(bine_image.info.pixel_format),
                         u32(bine_image.info.tile_mode), (unsigned long long)bine_image.info.guest_size,
                         (unsigned long long)bine_deviceAddr, bine_size,
-                        bine_image.gpu_write_tick ? (long long)(scheduler.CurrentTick() -
-                                                           bine_image.gpu_write_tick)
+                        bine_image.Content().gpu_write_tick ? (long long)(scheduler.CurrentTick() -
+                                                           bine_image.Content().gpu_write_tick)
                                              : -1ll,
-                        u32(bine_image.flags));
+                        u32(bine_image.Content().flags));
         }
     }
     auto& bine_tileManager = texture_cache.GetTileManager();
@@ -435,9 +437,17 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* bine_arena, u64 bine_
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info) {
     // The submission going out has the tick before the current one.
     const u64 bine_submitted = scheduler.CurrentTick() - 1;
+    // Pass pool: mirrors are made or dropped only at a submission with no pass open
+    // (PassPoolCaches::PassesOpen); the rest wait for one (an optimisation and lazy copy-backs).
+    const bool bine_moves = !Vulkan::PassPoolCaches::PassesOpen();
+    if (!bine_moves) {
+        Vulkan::PassPoolCaches::NoteMovesDeferred();
+    }
     if (pending_binds.empty()) {
-        QueueCopyBacks(bine_submitted);
-        QueuePromotions(bine_submitted);
+        if (bine_moves) {
+            QueueCopyBacks(bine_submitted);
+            QueuePromotions(bine_submitted);
+        }
         return;
     }
 
@@ -499,8 +509,10 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info) {
         }
         ASSERT_MSG(bine_submitResult != vk::Result::eErrorDeviceLost, "Device lost during submit");
     });
-    QueueCopyBacks(bine_submitted); // bound with the next submission
-    QueuePromotions(bine_submitted);
+    if (bine_moves) {
+        QueueCopyBacks(bine_submitted); // bound with the next submission
+        QueuePromotions(bine_submitted);
+    }
 }
 
 void BufferCache::ReportArenaBinds() {

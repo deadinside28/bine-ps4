@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <atomic>
+#include <cstdio>
+#include <vector>
 
 #include "bbport_copy.h"
 #include "bbport_free_check.h"
@@ -212,7 +215,17 @@ void DmaDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // frees objects whose labels an earlier fence still writes. Recorded as a GPU fill or copy it
     // lands after the submission goes out, after those: no wait.
     if (dma.DstIsMemory() && rasterizer.DmaMayWriteOnCpu(dma.DstAddress(), dma.Bytes())) {
-        rasterizer.WaitHostCopiesFor(dma.DstAddress(), dma.Bytes());
+        if (Vulkan::DrawPipe::InPassWorker()) {
+            // In a pass only on the GPU path (PassTasks::RunsInPass); the GPU let go of the range
+            // since. The host copies may wait in the sequencer's stream: no wait on a worker.
+            static std::atomic<u32> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+                std::printf("Pass tasks: DMA_DATA %#llx+%u went to the CPU on a worker (no host "
+                            "copy wait)\n", (unsigned long long)dma.DstAddress(), dma.Bytes());
+            }
+        } else {
+            rasterizer.WaitHostCopiesFor(dma.DstAddress(), dma.Bytes());
+        }
     }
     if (dma.Src() == DmaData::Immediate && dma.Dst() == DmaData::Gds) {
         rasterizer.FillBuffer(dma.DstLow(), dma.Bytes(), dma.FillValue(), true);
@@ -295,6 +308,21 @@ void WriteDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // store now lands before the GPU has run the work before it, which may still read the old
     // value (the game orders such writes after its own fences, taken as met in stream order).
     if (rasterizer.WriteDataOnGpu(address, values, bytes)) {
+        return;
+    }
+    if (Vulkan::DrawPipe::InPassWorker()) {
+        // In a pass only when in place (PassTasks::RunsInPass); no longer so (unmapped since):
+        // the CPU stores it once the GPU has run the work before it, never waiting here.
+        static std::atomic<u32> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+            std::printf("Pass tasks: WRITE_DATA %#llx+%u not in place on a worker: stored after "
+                        "the GPU\n", (unsigned long long)address, bytes);
+        }
+        std::vector<u32> copy(values, values + bytes / sizeof(u32));
+        rasterizer.SignalAfterGpu([address, copy = std::move(copy)] {
+            std::memcpy(reinterpret_cast<void*>(address), copy.data(), copy.size() * sizeof(u32));
+            BbMem::ChunkEpoch::Bump(address, copy.size() * sizeof(u32));
+        });
         return;
     }
     // Copies deferred to the recording thread that read the range precede the write; so do the

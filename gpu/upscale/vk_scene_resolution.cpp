@@ -647,8 +647,8 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
             cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &read});
         });
         to.state.ProxyWrite();
-        dst.flags |= VideoCore::ImageFlagBits::GpuModified;
-        dst.flags &= ~VideoCore::ImageFlagBits::Dirty;
+        dst.Content().flags |= VideoCore::ImageFlagBits::GpuModified;
+        dst.Content().flags &= ~VideoCore::ImageFlagBits::Dirty;
         if (debug) {
             std::printf("Scene proxy copy: depth %ux%u into R32F\n", src.info.size.width,
                         src.info.size.height);
@@ -672,8 +672,8 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
                       vk::ImageLayout::eTransferDstOptimal, region);
     });
     to.state.ProxyWrite(); // the native destination resolves on its first native access
-    dst.flags |= VideoCore::ImageFlagBits::GpuModified;
-    dst.flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst.Content().flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst.Content().flags &= ~VideoCore::ImageFlagBits::Dirty;
     if (debug) {
         std::printf("Scene proxy copy: %s %ux%u\n", vk::to_string(src.info.pixel_format).c_str(),
                     src.info.size.width, src.info.size.height);

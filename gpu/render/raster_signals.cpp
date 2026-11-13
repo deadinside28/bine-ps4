@@ -53,6 +53,12 @@ void Rasterizer::PublishSignals() {
 }
 
 void Rasterizer::SignalAfterGpu(std::function<void()> signal, VAddr label, u64 value) {
+    if (PassTasks::tls_signals != nullptr) {
+        // A pass worker: kept with the pass and queued at its stitch, in pass order (workers
+        // record passes out of order; a later pass's label must not go before an earlier one's).
+        PassTasks::tls_signals->push_back({std::move(signal), label, value});
+        return;
+    }
     FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     if (DrawPipe::OnStageB()) {
         // Kept here until the end of the guest submission or the next flush (in tick order).
@@ -80,6 +86,69 @@ void Rasterizer::SignalAfterGpu(std::function<void()> signal, VAddr label, u64 v
     if (was_empty) {
         gpu_signals_cv.notify_one();
     }
+}
+
+void Rasterizer::QueuePassSignals(u64 tick, std::vector<PassTasks::Signal>& signals) {
+    if (signals.empty()) {
+        return;
+    }
+    // Straight into the queue the signal thread waits on (PendingSignalValue sees them): the end of
+    // its guest submission may have run on the sequencer already. The recording thread's held
+    // signals go first: they are older than any open pass (the sequencer queues signals only
+    // after waiting for the workers). No request to the GPU command thread: one drained the draw
+    // pipe each time (stage A waited 44 %). The next end of a guest submission submits the work
+    // they wait for (HasUnsubmittedSignals); GpuSignalLoop asks after 50 ms otherwise.
+    bool was_empty;
+    {
+        std::scoped_lock local_lk{local_signals_mutex};
+        std::scoped_lock lk{gpu_signals_mutex};
+        if (!gpu_signal_started) {
+            gpu_signal_thread =
+                std::jthread([this](std::stop_token token) { GpuSignalLoop(token); });
+            gpu_signal_started = true;
+        }
+        was_empty = gpu_signals.empty();
+        for (auto& pending : local_signals) {
+            gpu_signals.push_back(std::move(pending));
+        }
+        local_signals.clear();
+        local_signal_count.store(0, std::memory_order_release);
+        for (auto& pending : signals) {
+            gpu_signals.push_back({tick, std::move(pending.signal), pending.label, pending.value});
+        }
+    }
+    signals.clear();
+    if (was_empty) {
+        gpu_signals_cv.notify_one();
+    }
+}
+
+bool Rasterizer::LabelsMayRunInPass() {
+    if (BbFreeCheck::Enabled() || texture_cache.DownloadsQueued() ||
+        (occlusion && occlusion->HasPendingResults())) {
+        return false;
+    }
+    if (!timestamps) {
+        timestamps = std::make_unique<GpuTimestamps>(instance, scheduler, buffer_cache);
+    }
+    return true;
+}
+
+namespace {
+bool CommandWritesOnGpu() {
+    static const bool enabled = [] {
+        const char* env = bb_env("BB_GPU_COMMAND_WRITES");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+} // namespace
+
+bool Rasterizer::WriteDataGoesOnGpu(VAddr address, u32 size) {
+    // In place in the game's memory (the layer's memory module): CommandWriteTarget finds it
+    // there (a mirror over it is demoted or written too, on the worker).
+    return CommandWritesOnGpu() && size != 0 && (address | size) % 4 == 0 &&
+           VideoCore::BufferCache::LayerActive() && buffer_cache.LayerInPlace(address, size).has_value();
 }
 
 void Rasterizer::RequestSignalFlush() {
@@ -147,11 +216,7 @@ bool Rasterizer::WriteGuestMemory(VAddr address, const void* data, u32 size) {
 }
 
 bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
-    static const bool enabled = [] {
-        const char* env = bb_env("BB_GPU_COMMAND_WRITES");
-        return !env || env[0] != '0';
-    }();
-    if (!enabled || size == 0 || (address | size) % 4 != 0) {
+    if (!CommandWritesOnGpu() || size == 0 || (address | size) % 4 != 0) {
         return false;
     }
     // bbport BB_LAYER_MEMORY: a range whole in a mirror is written there too (asked first: the

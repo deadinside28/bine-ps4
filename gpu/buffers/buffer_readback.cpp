@@ -494,6 +494,7 @@ void BufferCache::DownloadMemory(const Buffer* bine_arena, VAddr bine_deviceAddr
 }
 
 void BufferCache::DropTwins(VAddr bine_addr, u64 bine_size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (TwinsEnabled()) {
         std::scoped_lock bine_lk{twins_mutex};
         EraseTwins(bine_addr, bine_addr + bine_size);

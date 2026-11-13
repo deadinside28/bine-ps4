@@ -165,6 +165,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     vk::Buffer checked_args = buffer->Handle();
     u64 checked_offset = base;
     if (IndirectGuard::Enabled()) {
+        // One guard and its ring for all threads: pass workers draw at once.
+        const auto pool_lock = buffer_cache.PoolLock();
         if (!indirect_guard) {
             indirect_guard = std::make_unique<IndirectGuard>(instance, scheduler);
         }

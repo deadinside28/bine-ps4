@@ -816,6 +816,7 @@ void BufferCache::ProcessDemotions() {
 }
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::GuestChunkSource(VAddr address, u64 size) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     u64 phys = 0;
     uintptr_t mapping_end = 0;
     const BbGuestMemory::Chunk* chunk = nullptr;
@@ -840,6 +841,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::GuestChunkSource(VAddr
 }
 
 const Buffer* BufferCache::GuestSourceBuffer(const BbLayer::MemorySource* source) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     // Only chunks registered by BbGuestMemory are guest sources (AddGuestSource); its chunk
     // buffer is the wrapper the GPU binds. The caller's offset is source-relative and the source
     // covers exactly the chunk (source->base == chunk->phys), so it is the buffer's offset too.
@@ -868,6 +870,7 @@ const Buffer* BufferCache::GuestSourceBuffer(const BbLayer::MemorySource* source
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlace(VAddr address, u64 size,
                                                                       bool clamp_huge) {
+    const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     // Where a range is in place changes only when the game unmaps memory (counted when queued,
     // UnmapInPlace); each answer took a walk of its mappings (~2% of the draw recording thread).
     // Only ranges found in place: a mapping made later at a range not mapped before counts.

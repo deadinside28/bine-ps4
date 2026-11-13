@@ -842,7 +842,7 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             bine_attachment.image_view = bine_target.view;
             bine_attachment.image_layout = bine_target.layout;
         }
-        bine_image->usage.render_target = 1u;
+        bine_image->Content().usage.render_target = 1u;
         if (bine_cb == 0 && inf_taa_fsr->Enabled() &&
             inf_taa_fsr->RedirectColor(image_id, desc.view_info, bine_redirect.target)) {
             bine_redirect.color = true;
@@ -933,7 +933,7 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
         bine_attachment.image_view = bine_target.view;
         bine_attachment.image_layout = bine_target.layout;
     }
-    bine_image.usage.depth_target = true;
+    bine_image.Content().usage.depth_target = true;
     // A pass without a colour attachment (a Scaleform mask: colour writes off) writes the stencil
     // the next draws into the colour target still bound test: its depth goes where theirs does,
     // into the UI's only with the UI's colour target. Redirected under another target (the HUD's

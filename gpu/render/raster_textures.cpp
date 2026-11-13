@@ -418,7 +418,7 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                                 bine_desc.info.guest_size >= 1024 ?
                                 BbPrompts::IconOf(reinterpret_cast<const void*>(bine_address), 1024) : 0,
                                 (unsigned long long)bine_image.info.guest_address, bine_image.info.size.width,
-                                bine_image.info.size.height, bine_image.info.resources.levels, u32(bine_image.prompt_icon),
+                                bine_image.info.size.height, bine_image.info.resources.levels, u32(bine_image.Content().prompt_icon),
                                 (unsigned long long)SteadyNowMs());
                 }
             }
@@ -510,12 +510,12 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
             // (vk_button_prompts.h). Not remembered in the texture set: the device may change.
             // A copy the GPU made (DMA) is recognised here, by its bytes in memory.
             if (bine_image.MaybePromptIcon() && prompts->Active()) {
-                bine_image.prompt_icon =
+                bine_image.Content().prompt_icon =
                     u8(BbPrompts::IconOf(reinterpret_cast<const void*>(bine_image.info.guest_address), 1024));
             }
-            if (bine_image.prompt_atlas && !bine_isStorage && prompts->Active()) {
+            if (bine_image.Content().prompt_atlas && !bine_isStorage && prompts->Active()) {
                 if (const vk::ImageView bine_atlas = prompts->AtlasView(runtime, bine_image, bine_desc.view_info)) {
-                    bine_image.usage.texture = 1u;
+                    bine_image.Content().usage.texture = 1u;
                     bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_atlas, vk::ImageLayout::eShaderReadOnlyOptimal);
                     if (Verify2RecordViews()) {
                         bine_ctx.NoteSampledView(image_id, bine_atlas, vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -525,9 +525,9 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                     continue;
                 }
             }
-            if (bine_image.prompt_icon && !bine_isStorage && prompts->Active()) {
-                if (const vk::ImageView bine_icon = prompts->View(bine_image.prompt_icon, bine_desc.view_info)) {
-                    bine_image.usage.texture = 1u;
+            if (bine_image.Content().prompt_icon && !bine_isStorage && prompts->Active()) {
+                if (const vk::ImageView bine_icon = prompts->View(bine_image.Content().prompt_icon, bine_desc.view_info)) {
+                    bine_image.Content().usage.texture = 1u;
                     bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_icon, vk::ImageLayout::eShaderReadOnlyOptimal);
                     if (Verify2RecordViews()) {
                         bine_ctx.NoteSampledView(image_id, bine_icon, vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -545,7 +545,7 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id)) &&
                 !(inf_taa_fsr->Enabled() && inf_taa_fsr->RedirectsSampled(image_id))) {
                 if (const auto bine_proxy = scene_targets->SampleProxy(bine_image, bine_desc.view_info)) {
-                    bine_image.usage.texture = 1u;
+                    bine_image.Content().usage.texture = 1u;
                     bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_proxy->view, bine_proxy->layout);
                     if (Verify2RecordViews()) {
                         bine_ctx.NoteSampledView(image_id, bine_proxy->view, bine_proxy->layout, &bine_image);
@@ -559,8 +559,8 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 }
             }
             bine_barrier |= TransitSampled(bine_image, bine_desc, bine_binding, bine_isStorage);
-            bine_image.usage.storage |= bine_isStorage;
-            bine_image.usage.texture |= !bine_isStorage;
+            bine_image.Content().usage.storage |= bine_isStorage;
+            bine_image.Content().usage.texture |= !bine_isStorage;
             if (FrameCapture::Active()) {
                 FrameCapture::Sampled(bine_image.info, bine_isStorage);
                 const auto& bine_range = bine_desc.view_info.range;
@@ -937,7 +937,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
         auto& bine_image = texture_cache.GetImage(bine_entry.id);
         // A key guide icon the GPU copied in, recognised by its bytes (then not from the set).
         if (bine_image.MaybePromptIcon() && prompts->Active()) {
-            bine_image.prompt_icon =
+            bine_image.Content().prompt_icon =
                 u8(BbPrompts::IconOf(reinterpret_cast<const void*>(bine_image.info.guest_address), 1024));
         }
         // Proxy entries need a current proxy; native entries of a proxied image go through
@@ -945,7 +945,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
         const bool bine_proxiesOn = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
         if (bine_image.backing != bine_entry.backing || bine_image.BindingState().needs_rebind ||
             bine_image.BindingState().is_target || !texture_cache.IsUpToDate(bine_entry.id) ||
-            ((bine_image.prompt_icon || bine_image.prompt_atlas) && prompts->Active()) ||
+            ((bine_image.Content().prompt_icon || bine_image.Content().prompt_atlas) && prompts->Active()) ||
             (bine_entry.proxy ? !bine_proxiesOn ||
                                !scene_targets->ProxyCurrent(bine_image, bine_entry.range.base.level,
                                                             bine_entry.range.extent.levels)
@@ -973,7 +973,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
         auto& bine_image = texture_cache.GetImage(bine_entry.id);
         bine_image.BindingState().is_bound = 1u;
         bine_boundImages.emplace_back(bine_entry.id);
-        bine_image.usage.texture = 1u;
+        bine_image.Content().usage.texture = 1u;
         if (bine_entry.proxy) {
             const vk::ImageLayout bine_layout =
                 scene_targets->PrepareSample(bine_image, bine_entry.range.base.level);

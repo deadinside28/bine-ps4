@@ -21,8 +21,8 @@ namespace VideoCore {
 void TextureCache::RegisterImage(ImageId image_id) {
     BbStats::images_registered.fetch_add(1, std::memory_order_relaxed);
     Image& image = slot_images[image_id];
-    ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "image registered twice");
-    image.flags |= ImageFlagBits::Registered;
+    ASSERT_MSG(False(image.cache_flags & ImageFlagBits::Registered), "image registered twice");
+    image.cache_flags |= ImageFlagBits::Registered;
     NoteImagesChanged(image);
     const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
     total_used_memory += bytes;
@@ -36,8 +36,8 @@ void TextureCache::RegisterImage(ImageId image_id) {
 
 void TextureCache::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
-    ASSERT_MSG(True(image.flags & ImageFlagBits::Registered), "image not registered");
-    image.flags &= ~ImageFlagBits::Registered;
+    ASSERT_MSG(True(image.cache_flags & ImageFlagBits::Registered), "image not registered");
+    image.cache_flags &= ~ImageFlagBits::Registered;
     NoteImagesChanged(image);
     lru_cache.Free(image.lru_id);
     const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
@@ -61,7 +61,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
 
 void TextureCache::TrackImage(ImageId image_id) {
     Image& image = slot_images[image_id];
-    if (False(image.flags & ImageFlagBits::Registered)) {
+    if (False(image.cache_flags & ImageFlagBits::Registered)) {
         return;
     }
     const VAddr begin = image.info.guest_address;
@@ -69,6 +69,7 @@ void TextureCache::TrackImage(ImageId image_id) {
     if (image.track_addr == begin && image.track_addr_end == end) {
         return;
     }
+    if (ImageContent::Enabled()) { image.content.CpuWatchRearmed(); }
     if (!image.IsTracked()) {
         image.track_addr = begin;
         image.track_addr_end = end;
@@ -86,7 +87,7 @@ void TextureCache::TrackImage(ImageId image_id) {
 void TextureCache::TrackImageHead(ImageId image_id) {
     Image& image = slot_images[image_id];
     const VAddr begin = image.info.guest_address;
-    if (False(image.flags & ImageFlagBits::Registered) || image.track_addr == begin) {
+    if (False(image.cache_flags & ImageFlagBits::Registered) || image.track_addr == begin) {
         return;
     }
     ASSERT(image.track_addr != 0 && begin < image.track_addr);
@@ -98,7 +99,7 @@ void TextureCache::TrackImageHead(ImageId image_id) {
 void TextureCache::TrackImageTail(ImageId image_id) {
     Image& image = slot_images[image_id];
     const VAddr end = image.info.guest_address + image.info.guest_size;
-    if (False(image.flags & ImageFlagBits::Registered) || image.track_addr_end == end) {
+    if (False(image.cache_flags & ImageFlagBits::Registered) || image.track_addr_end == end) {
         return;
     }
     ASSERT(image.track_addr_end != 0 && image.track_addr_end < end);
@@ -152,20 +153,30 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
+    std::unique_lock<std::recursive_mutex> content_lock;
+    if (ImageContent::Enabled()) { content_lock = ImageContent::Lock(); }
     // BB_V2_PASS_IMAGE_FAST: the image's guest bytes may now differ from what a bind validated.
     BumpImageStateEpoch();
-    if (image.hash == 0) {
-        image.hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
+    if (image.Content().hash == 0) {
+        image.Content().hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
                                  image.info.guest_size);
     }
     // GPU-written: its bytes as they are now, before writes into them go unseen. The collector
     // writes the GPU's data back only if they stayed so.
-    if (True(image.flags & ImageFlagBits::GpuModified) &&
-        False(image.flags & ImageFlagBits::MaybeCpuDirty)) {
-        image.maybe_dirty_hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
-                                             image.info.guest_size);
+    const auto baseline = [&] {
+        return XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
+                          image.info.guest_size);
+    };
+    if (ImageContent::Enabled()) {
+        // Published flags may not yet include the current pass's first GPU write. Capture
+        // independently of them, once per page-watch interval (not once per callback).
+        image.Content().maybe_dirty_hash = image.content.CaptureCpuBaseline(baseline);
+    } else if (True(image.Content().flags & ImageFlagBits::GpuModified) &&
+        False(image.Content().flags & ImageFlagBits::MaybeCpuDirty)) {
+        image.Content().maybe_dirty_hash = baseline();
     }
-    image.flags |= ImageFlagBits::MaybeCpuDirty;
+    image.Content().flags |= ImageFlagBits::MaybeCpuDirty;
+    image.content.CpuChanged(ImageFlagBits::MaybeCpuDirty);
     UntrackImage(image_id);
 }
 
@@ -180,7 +191,7 @@ void TextureCache::TouchImage(const Image& image) {
 void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(!image.IsTracked(), "image still watched");
-    ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "image still registered");
+    ASSERT_MSG(False(image.cache_flags & ImageFlagBits::Registered), "image still registered");
     const auto& meta = image.info.meta_info;
     for (const VAddr address : {meta.cmask_addr, meta.fmask_addr, meta.htile_addr}) {
         if (address) {
@@ -218,6 +229,8 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     // BB_V2_PASS_IMAGE_FAST: some image's sampled bytes may change (dirty/untracked below).
     BumpImageStateEpoch();
     std::scoped_lock lock{mutex};
+    std::unique_lock<std::recursive_mutex> content_lock;
+    if (ImageContent::Enabled()) { content_lock = ImageContent::Lock(); }
     const VAddr pages_begin = BbMem::PageStart(addr);
     const VAddr pages_end = BbMem::NextPage(addr + size - 1);
     ForEachImageInRegion(pages_begin, pages_end - pages_begin, [&](ImageId image_id, Image& image) {
@@ -225,7 +238,8 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         const VAddr end = begin + image.info.guest_size;
         if (image.Overlaps(addr, size)) {
             // The write is into the image: dirty, and its pages free for the guest.
-            image.flags |= ImageFlagBits::CpuDirty;
+            image.Content().flags |= ImageFlagBits::CpuDirty;
+            image.content.CpuChanged(ImageFlagBits::CpuDirty);
             BbMem::FaultSites::NoteImage(begin, image.info.guest_size, image.info.size.width,
                                          image.info.size.height, u32(image.info.pixel_format),
                                          u32(image.info.tile_mode));
@@ -256,13 +270,15 @@ void TextureCache::WatchImage(const Image& image, const char* what) {
         std::printf("Image watch %#llx: frame %llu %s, flags %#x, %ux%u fmt %u, image %p\n",
                     (unsigned long long)watched,
                     (unsigned long long)BbStats::frame_number.load(std::memory_order_relaxed), what,
-                    u32(image.flags), image.info.size.width, image.info.size.height,
+                    u32(image.Content().flags), image.info.size.width, image.info.size.height,
                     u32(image.info.pixel_format), static_cast<const void*>(&image));
     }
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     std::scoped_lock lock{mutex};
+    std::unique_lock<std::recursive_mutex> content_lock;
+    if (ImageContent::Enabled()) { content_lock = ImageContent::Lock(); }
     // Only fully overwritten images starting at `address` can be refreshed wholesale.
     // A partial overwrite must preserve the image's other GPU-only texels.
     ForEachImageInRegion(address, 1, [&](ImageId, Image& image) {
@@ -274,7 +290,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
                             "flags %#x%s\n",
                             (unsigned long long)address, (unsigned long long)max_size,
                             (unsigned long long)image.info.guest_address, image.info.size.width,
-                            image.info.size.height, u32(image.info.pixel_format), u32(image.flags),
+                            image.info.size.height, u32(image.info.pixel_format), u32(image.Content().flags),
                             image.info.guest_address == address ? "" : " (not at its start: kept)");
             }
         }
@@ -282,7 +298,8 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
             return;
         }
         WatchImage(image, "GPU write (marked for refresh)");
-        image.flags |= ImageFlagBits::GpuDirty; // uploaded again from memory on next use
+        image.Content().flags |= ImageFlagBits::GpuDirty; // uploaded again from memory on next use
+        image.content.CpuChanged(ImageFlagBits::GpuDirty); // outside a pass: later than open ones
     });
 }
 
@@ -304,7 +321,7 @@ u64 TextureCache::FreeDeadImages(VAddr addr, size_t size, u64* gpu_made_bytes) {
             image.info.guest_address + image.info.guest_size <= addr + size) {
             gone.push_back(id);
             bytes += image.info.guest_size;
-            if (gpu_made_bytes && True(image.flags & ImageFlagBits::GpuModified)) {
+            if (gpu_made_bytes && True(image.Content().flags & ImageFlagBits::GpuModified)) {
                 *gpu_made_bytes += image.info.guest_size;
             }
         }

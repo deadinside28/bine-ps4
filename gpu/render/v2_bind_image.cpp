@@ -947,9 +947,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     // The bundle only holds while the exact state the full bind would leave is
                     // still there: no upload owed, no target/storage feedback, no prompt or
                     // upscaler replacement view, and the sampled layout untouched since.
-                    if (image.resident_level != 0 || image.scene_proxy ||
+                    if (image.Content().resident_level != 0 || image.scene_proxy ||
                         image.BindingState().force_general || image.BindingState().is_target ||
-                        image.MaybePromptIcon() || image.prompt_atlas || image.prompt_icon ||
+                        image.MaybePromptIcon() || image.Content().prompt_atlas || image.Content().prompt_icon ||
                         upscaler->RedirectsSampled(image_id) ||
                         inf_taa_fsr->RedirectsSampled(image_id) ||
                         !image.WholeInState(expected, vk::AccessFlagBits2::eShaderRead,
@@ -974,7 +974,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         texture_cache.MarkFound(entry->images[k].raw_id);
                         auto& image = texture_cache.GetImage(entry->images[k].image_id);
                         image.BindingState().is_bound = 1u;
-                        image.usage.texture = 1u;
+                        image.Content().usage.texture = 1u;
                         ctx.bound_images.emplace_back(entry->images[k].image_id);
                     }
                     if (pass_image_fast && VideoCore::ImageStateEpoch() == image_epoch &&
@@ -1094,9 +1094,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     }
                     auto& img =
                         (e.raw_id == e.image_id) ? raw_img : texture_cache.GetImage(e.image_id);
-                    if (img.backing != e.backing || img.resident_level != 0 || img.scene_proxy ||
+                    if (img.backing != e.backing || img.Content().resident_level != 0 || img.scene_proxy ||
                         img.BindingState().force_general || img.BindingState().is_target ||
-                        img.MaybePromptIcon() || img.prompt_atlas || img.prompt_icon ||
+                        img.MaybePromptIcon() || img.Content().prompt_atlas || img.Content().prompt_icon ||
                         upscaler->RedirectsSampled(e.image_id) ||
                         inf_taa_fsr->RedirectsSampled(e.image_id) ||
                         !img.WholeInState(e.expected_layout, vk::AccessFlagBits2::eShaderRead,
@@ -1115,7 +1115,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         texture_cache.MarkFound(e.raw_id);
                         auto& img = texture_cache.GetImage(e.image_id);
                         img.BindingState().is_bound = 1u;
-                        img.usage.texture = 1u;
+                        img.Content().usage.texture = 1u;
                         ctx.bound_images.emplace_back(e.image_id);
                     }
                     // A later hit in this same pass and image-state epoch can replay the set.
@@ -1396,7 +1396,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 from_memo = false;
             } else {
                 auto& img = raw_image_id == image_id ? raw_img : texture_cache.GetImage(image_id);
-                if (img.resident_level != 0 || !image_memo.view.view_id ||
+                if (img.Content().resident_level != 0 || !image_memo.view.view_id ||
                     image_memo.view.image_id != image_id ||
                     image_memo.view.backing != img.backing ||
                     !texture_cache.IsUpToDate(image_id)) {
@@ -1515,24 +1515,24 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         }
         const bool prompts_active = prompts->Active();
         if (image.MaybePromptIcon() && prompts_active) {
-            image.prompt_icon = u8(
+            image.Content().prompt_icon = u8(
                 BbPrompts::IconOf(reinterpret_cast<const void*>(image.info.guest_address), 1024));
         }
         bool used_proxy = false;
         const auto choice = V2BindImage::ResolveImageSlot<vk::ImageView, vk::ImageLayout>(
-            storage, prompts_active, image.prompt_atlas, image.prompt_icon,
+            storage, prompts_active, image.Content().prompt_atlas, image.Content().prompt_icon,
             vk::ImageLayout::eShaderReadOnlyOptimal,
             [&] {
                 const vk::ImageView atlas = prompts->AtlasView(runtime, image, *resolved_view_info);
                 if (atlas) {
-                    image.usage.texture = 1u;
+                    image.Content().usage.texture = 1u;
                 }
                 return atlas;
             },
             [&] {
-                const vk::ImageView icon = prompts->View(image.prompt_icon, *resolved_view_info);
+                const vk::ImageView icon = prompts->View(image.Content().prompt_icon, *resolved_view_info);
                 if (icon) {
-                    image.usage.texture = 1u;
+                    image.Content().usage.texture = 1u;
                 }
                 return icon;
             },
@@ -1543,7 +1543,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     scene_targets->Reduced()) {
                     if (const auto proxy =
                             scene_targets->SampleProxy(image, *resolved_view_info)) {
-                        image.usage.texture = 1u;
+                        image.Content().usage.texture = 1u;
                         ++W().proxy_samples;
                         used_proxy = true;
                         return std::pair<vk::ImageView, vk::ImageLayout>{proxy->view,
@@ -1583,9 +1583,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 } else {
                     ctx.needs_barrier |= TransitSampled(image, *desc, image.BindingState(), storage);
                 }
-                image.usage.texture |= !storage;
-                image.usage.storage |= storage;
-                if (!reuse_view && desc_stable && !storage && image.resident_level == 0 &&
+                image.Content().usage.texture |= !storage;
+                image.Content().usage.storage |= storage;
+                if (!reuse_view && desc_stable && !storage && image.Content().resident_level == 0 &&
                     view_memo.view_id) {
                     const u64 generation = texture_cache.RangeGeneration(desc->info.guest_address,
                                                                          desc->info.guest_size);
@@ -1631,7 +1631,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             image_memo.valid && image_memo.flags == image_flags && SameKey(image_memo.sharp, sharp_key);
         if (V2SetSkip::SkipEnabled()) {
             const bool trackable =
-                !choice.overridden && memo_matches_sharp && image.resident_level == 0;
+                !choice.overridden && memo_matches_sharp && image.Content().resident_level == 0;
             if (trackable && raw_image_id == image_id) {
                 V2SetSkip::NoteImageUse(stage_index, image_id, image.backing,
                                         image_memo.guest_address, image_memo.guest_size,
@@ -1650,9 +1650,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             // Only the exact bind a hit would leave is cacheable: the same conditions the set
             // memo uses, plus the resource really being a set-1 index.
             if (storage || !resource.bindless || choice.overridden || used_proxy ||
-                image.resident_level != 0 || image.scene_proxy ||
+                image.Content().resident_level != 0 || image.scene_proxy ||
                 image.BindingState().force_general || image.BindingState().is_target ||
-                image.MaybePromptIcon() || image.prompt_atlas || image.prompt_icon ||
+                image.MaybePromptIcon() || image.Content().prompt_atlas || image.Content().prompt_icon ||
                 choice.layout != expected_layout ||
                 material_image_count >= material_images.size()) {
                 material_populate = false;
@@ -1667,9 +1667,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         }
         if (can_populate_set) {
             if (!storage && !choice.overridden && !used_proxy && memo_matches_sharp &&
-                image.resident_level == 0 && !image.scene_proxy && !image.BindingState().force_general &&
-                !image.BindingState().is_target && !image.MaybePromptIcon() && !image.prompt_atlas &&
-                !image.prompt_icon && choice.layout == expected_layout &&
+                image.Content().resident_level == 0 && !image.scene_proxy && !image.BindingState().force_general &&
+                !image.BindingState().is_target && !image.MaybePromptIcon() && !image.Content().prompt_atlas &&
+                !image.Content().prompt_icon && choice.layout == expected_layout &&
                 set_valid_images < MaxTexSetImages) {
                 tex_scratch->set_image_entries[set_valid_images++] = V2TexSetImageEntry{
                     .raw_id = raw_image_id,

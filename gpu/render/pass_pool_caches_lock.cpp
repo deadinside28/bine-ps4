@@ -11,6 +11,8 @@ namespace Vulkan::PassPoolCaches {
 namespace {
 std::atomic<std::mutex*> owners_lock{nullptr};
 thread_local bool held = false;
+std::atomic<u64> open_passes{0};
+std::atomic<u64> moves_deferred{0};
 } // namespace
 
 void Install(std::mutex* owners) {
@@ -24,6 +26,26 @@ void Install(std::mutex* owners) {
 
 void NoteHeld(bool now_held) {
     held = now_held;
+}
+
+void NoteOpened() {
+    open_passes.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void NoteStitched() {
+    open_passes.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool PassesOpen() {
+    return open_passes.load(std::memory_order_acquire) != 0;
+}
+
+void NoteMovesDeferred() {
+    moves_deferred.fetch_add(1, std::memory_order_relaxed);
+}
+
+u64 TakeMovesDeferred() {
+    return moves_deferred.exchange(0, std::memory_order_relaxed);
 }
 
 Scope::Scope() {
