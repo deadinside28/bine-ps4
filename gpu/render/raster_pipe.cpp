@@ -22,6 +22,8 @@
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
 #include "render/v2_flat_stats.h"
+#include "buffers/gpu_write_epoch.h"
+#include "render/stage_memo.h"
 #include "render/stage_sig_census.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
@@ -202,16 +204,21 @@ bool Rasterizer::IsGpuSideThread() const {
 }
 
 void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
+    tls_gpu_write_noted = true;
     if (!draw_pipe || !size) {
         return;
     }
     // Numbered by packet (a position, the packet's start, counted as reached once the packet
     // before it had run, while this one was not recorded yet), in hashed granules: a lookup per
     // constant binding instead of a scan of the writes (a list scan was ~5% of this thread).
+    BbGpuWriteEpoch::Bump();
     pending_write_table.Note(address, size, draw_pipe->NextPacket());
 }
 
 void Rasterizer::NotePendingRead(VAddr address, u64 size) {
+    if (tls_read_notes != nullptr) {
+        tls_read_notes->emplace_back(address, size);
+    }
     if (draw_pipe && size && OnStageA()) {
         // BB_PENDING_STATS=1 (diagnostics): notes and granules a second, by level.
         static const bool stats = bb_env("BB_PENDING_STATS") != nullptr;
@@ -911,6 +918,16 @@ void Rasterizer::CollectRingBindings(
     // scene stage takes the v2 fast path below: the jitter flag is set for all of them, but a
     // probe there would only walk their buffers to reject every binding.
     const bool need_camera_probe = SceneCameraWanted(stage);
+    // BB_STAGE_MEMO: the same program with the same user data since nothing changed the checks'
+    // answers gets its previous bindings and notes again (render/stage_memo.h).
+    std::optional<StageMemoRun> stage_memo;
+    if (StageMemo::GetMode() != StageMemo::Mode::Off && v2_stage && cs == nullptr &&
+        !need_camera_probe && !ShaderV2::Verify() && !ShaderV2::Verify2() && !RingTraceOn()) {
+        stage_memo.emplace(*this, stage, v2_descriptors.data(), out, v2_roots, v2_desc_indexed);
+        if (stage_memo->Replayed()) {
+            return;
+        }
+    }
     // BB_V2_SYNC_LIVE_ROOTS (default on, =0 restores the snapshots): without the draw pipeline
     // stage B runs in this call, so no constant-RAM dump can replace (or read over) the tables
     // between this stage's collection and the bind. A CPU-only root is then resolved from live
