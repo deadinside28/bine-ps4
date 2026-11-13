@@ -32,6 +32,7 @@
 #include "shader/info.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
+#include "shader/v2/ir/dump.h"
 #include "shader/v2/pipeline.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/slice.h"
@@ -1010,6 +1011,23 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         result.reason = "invalid";
         std::printf("V2 on: program %016llx: invalid module: %s\n",
                     static_cast<unsigned long long>(info.pgm_hash), validation.c_str());
+        // BB_SHADER_V2_SPIRV_DUMP=<dir>: the rejected module too, for spirv-val/spirv-dis.
+        if (const char* dir = bb_env("BB_SHADER_V2_SPIRV_DUMP")) {
+            char path[512];
+            std::snprintf(path, sizeof(path), "%s/invalid_%016llx.spv", dir,
+                          static_cast<unsigned long long>(info.pgm_hash));
+            if (FILE* file = std::fopen(path, "wb")) {
+                std::fwrite(translation.spirv.data(), sizeof(u32), translation.spirv.size(), file);
+                std::fclose(file);
+            }
+            std::snprintf(path, sizeof(path), "%s/invalid_%016llx.ir", dir,
+                          static_cast<unsigned long long>(info.pgm_hash));
+            if (FILE* file = std::fopen(path, "w")) {
+                const std::string text = GcnV2::Ir::Dump(translation.ir);
+                std::fwrite(text.data(), 1, text.size(), file);
+                std::fclose(file);
+            }
+        }
         Note(false, result.reason);
         return result;
     }

@@ -907,7 +907,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     // BB_SHADER_V2_SPIRV_DUMP=<dir>: the compute binder makes its module itself, so the draw
     // path's dump in pipeline_compile.cpp does not see it; write the same name here.
     static const char* spirv_dump_dir = bb_env("BB_SHADER_V2_SPIRV_DUMP");
-    if (reason.empty() && spirv_dump_dir != nullptr && !translation.spirv.empty()) {
+    if ((reason.empty() || reason == "invalid") && spirv_dump_dir != nullptr && !translation.spirv.empty()) {
         const std::string path =
             fmt::format("{}/v2_{:016x}_{}.spv", spirv_dump_dir,
                         u64(info->pgm_hash), u32(Shader::SwStage::Compute));
