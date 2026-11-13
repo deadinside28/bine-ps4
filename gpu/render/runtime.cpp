@@ -182,6 +182,21 @@ void Runtime::FlushBarriers() {
     if (SettledCensus::Enabled()) {
         SettledCensus::OnFlush();
     }
+    if (tls_log_next_flush) [[unlikely]] {
+        tls_log_next_flush = false;
+        static u32 told = 0;
+        if (told++ < 12) {
+            std::printf("Barrier after dispatch: memory %d, %zu image barriers\n", int(memory),
+                        B().image_barriers.size());
+            for (const auto& b : B().image_barriers) {
+                std::printf("  image %p aspect %#x levels %u+%u layers %u+%u %s -> %s\n",
+                            static_cast<void*>(VkImage(b.image)), u32(b.subresourceRange.aspectMask),
+                            b.subresourceRange.baseMipLevel, b.subresourceRange.levelCount,
+                            b.subresourceRange.baseArrayLayer, b.subresourceRange.layerCount,
+                            vk::to_string(b.oldLayout).c_str(), vk::to_string(b.newLayout).c_str());
+            }
+        }
+    }
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
     const bool was_rendering = scheduler.IsRendering();
     scheduler.EndRendering();

@@ -177,6 +177,9 @@ public:
     };
     BarrierStream main_barriers;
     static inline thread_local BarrierStream* tls_barriers = nullptr;
+    /// BB_BARRIER_LOG_AFTER=<cs hash> (diagnostics): set after that dispatch; the next flush prints
+    /// its image barriers and clears it.
+    static inline thread_local bool tls_log_next_flush = false;
     [[nodiscard]] BarrierStream& B() noexcept {
         return tls_barriers != nullptr ? *tls_barriers : main_barriers;
     }
