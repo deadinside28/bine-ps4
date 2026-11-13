@@ -275,7 +275,7 @@ void Scheduler::BeginRendering(const RenderState& state) {
                 return;
             }
             for (auto& command : prelude->commands) {
-                command(cmdbuf);
+                command(vk::CommandBuffer{cmdbuf});
             }
             const vk::MemoryBarrier2 barrier{
                 .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -312,6 +312,15 @@ void Scheduler::BeginRendering(const RenderState& state) {
 void Scheduler::EndRendering() {
     if (!S().is_rendering) {
         return;
+    }
+    if (S().prelude_capture) [[unlikely]] {
+        // A command moved before the pass must not end it: its endRendering would land in the
+        // prelude. Reported; the capture stops (what it already took stays before the pass).
+        static std::atomic<u32> told{0};
+        if (told.fetch_add(1) < 4) {
+            std::printf("Pass prelude: EndRendering while capturing (%p)\n", __builtin_return_address(0));
+        }
+        S().prelude_capture = false;
     }
     S().prelude.reset();
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);

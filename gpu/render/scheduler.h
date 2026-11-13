@@ -234,10 +234,30 @@ public:
     /// updates) recorded while it is open run before it instead of ending it; the caller has made
     /// sure they touch nothing the pass used so far. One barrier follows them.
     struct PassPrelude {
-        std::vector<std::function<void(vk::CommandBuffer)>> commands;
+        std::vector<Common::UniqueFunction<void, vk::CommandBuffer>> commands;
     };
     [[nodiscard]] static bool PassPreludeEnabled();
     /// Records `func` into the open pass's prelude; false (nothing recorded) when there is none.
+    /// The open pass's prelude takes commands now (and RecordBeforePass would succeed).
+    [[nodiscard]] bool PreludeOpen() noexcept {
+        return S().prelude && S().is_rendering;
+    }
+    /// While alive, Record() on this thread's stream goes into the open pass's prelude (a whole
+    /// dispatch moved before the pass). The caller has checked PreludeOpen().
+    class PreludeCapture {
+    public:
+        explicit PreludeCapture(Scheduler& bine_scheduler) noexcept : scheduler{bine_scheduler} {
+            scheduler.S().prelude_capture = true;
+        }
+        ~PreludeCapture() noexcept {
+            scheduler.S().prelude_capture = false;
+        }
+        PreludeCapture(const PreludeCapture&) = delete;
+        PreludeCapture& operator=(const PreludeCapture&) = delete;
+
+    private:
+        Scheduler& scheduler;
+    };
     template <typename Func>
     bool RecordBeforePass(Func&& bine_func) {
         auto& bine_s = S();
@@ -253,6 +273,10 @@ public:
     template <typename Func>
     void Record(Func&& bine_func) {
         ProducerScope bine_producer{*this, "Record"};
+        if (S().prelude_capture && S().prelude) [[unlikely]] {
+            S().prelude->commands.emplace_back(std::forward<Func>(bine_func));
+            return;
+        }
         if (workers.empty() || direct_mode) {
             bine_func(current_cmdbuf);
             return;
@@ -748,6 +772,7 @@ public:
         /// BB_PASS_PRELUDE: the open render pass's prelude (recorded just before its begin), while
         /// commands may still be added to it; null once the pass ended or its chunk was handed over.
         std::shared_ptr<PassPrelude> prelude;
+        bool prelude_capture = false; ///< PreludeCapture: Record() goes into `prelude`
     };
     RecordStream main_stream;
     static inline thread_local RecordStream* tls_stream = nullptr;

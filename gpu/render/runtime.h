@@ -161,12 +161,38 @@ private:
     /// range (the pass's draws included), and no earlier prelude command of this pass wrote it.
     /// True notes the range as written by the prelude.
     bool TakePreludeWrite(const VideoCore::Buffer* dst, u64 offset, u64 size);
+public:
+    /// A buffer range a command moved into the prelude reads or writes.
+    struct PreludeRange {
+        const VideoCore::Buffer* buffer;
+        u64 offset;
+        u64 size;
+        bool write;
+    };
+    /// BB_PASS_PRELUDE: whether a whole command touching only these buffer ranges (a dispatch with
+    /// no image and no paged binding) may run before the open pass: no write overlaps anything
+    /// accessed since the last barrier or by the prelude, no read overlaps a write since the
+    /// last barrier or by the prelude. True notes the ranges.
+    bool TakePreludeRanges(std::span<const PreludeRange> ranges);
+    /// The same for a dispatch whose accesses are known by the game's address (the copy shader:
+    /// its precise destinations and its source pages, (address, size)) plus its bound buffers.
+    using GuestRanges = std::span<const std::pair<unsigned long long, unsigned long long>>;
+    bool TakePreludeGuest(GuestRanges writes, GuestRanges reads,
+                          std::span<const PreludeRange> buffers);
+private:
     struct PreludeWrite {
         const VideoCore::Buffer* buffer;
         u64 offset;
         u64 size;
     };
+    /// Overlaps a range the prelude wrote (or, with `reads`, also one it read).
+    bool PreludeOverlaps(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool reads) const;
+    /// The open pass changed: the prelude ranges are another pass's.
+    bool PreludePassCurrent();
     std::vector<PreludeWrite> prelude_writes;
+    std::vector<PreludeWrite> prelude_reads;
+    std::vector<std::pair<u64, u64>> prelude_guest_writes; ///< (address, size)
+    std::vector<std::pair<u64, u64>> prelude_guest_reads;
     u64 prelude_pass_serial = ~0ull;
 
     void (*image_access_hook)(void*) = nullptr;
@@ -188,6 +214,7 @@ public:
         bool global_read = false; ///< AccessGlobal read (no range) since the last barrier
         bool unknown_write = false;                ///< a buffer write not known by the game's address
         AccessTracker guest_writes;                ///< binding writes by the game's address
+        AccessTracker guest_reads; ///< binding reads by the game's address (BB_PASS_PRELUDE)
     };
     BarrierStream main_barriers;
     static inline thread_local BarrierStream* tls_barriers = nullptr;

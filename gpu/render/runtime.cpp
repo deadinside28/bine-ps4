@@ -149,6 +149,9 @@ void Runtime::AccessGuestBuffer(const VideoCore::Buffer* buffer, u64 offset, u64
                                 VAddr guest) {
     const bool unknown = B().unknown_write;
     AccessBuffer(buffer, offset, size, stage, access);
+    if ((access & ReadAccesses) && size != 0) {
+        B().guest_reads.Insert(0, guest, guest + size - 1, AccessTracker::Kind::Read);
+    }
     if (access & WriteAccesses) {
         B().unknown_write = unknown;
         B().guest_writes.Insert(0, guest, guest + size - 1, AccessTracker::Kind::Write);
@@ -233,6 +236,7 @@ void Runtime::FlushBarriers() {
     B().image_barriers.clear();
     B().accesses.Clear();
     B().guest_writes.Clear();
+    B().guest_reads.Clear();
     B().global_write = false;
     B().global_read = false;
     B().unknown_write = false;
@@ -337,25 +341,81 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     }
 }
 
-bool Runtime::TakePreludeWrite(const VideoCore::Buffer* dst, u64 offset, u64 size) {
-    if (!Scheduler::PassPreludeEnabled() || !scheduler.IsRendering() || tls_barriers != nullptr) {
+bool Runtime::PreludePassCurrent() {
+    if (!Scheduler::PassPreludeEnabled() || !scheduler.PreludeOpen() || tls_barriers != nullptr) {
         return false;
     }
     if (const u64 serial = scheduler.RenderPassSerial(); serial != prelude_pass_serial) {
         prelude_pass_serial = serial;
         prelude_writes.clear();
+        prelude_reads.clear();
+        prelude_guest_writes.clear();
+        prelude_guest_reads.clear();
     }
-    // A paged binding read some range of the game's memory: it may be this one.
-    if (B().global_read || IsBufferAccessed(dst, offset, size, true)) {
+    return true;
+}
+
+bool Runtime::PreludeOverlaps(const VideoCore::Buffer* buffer, u64 offset, u64 size,
+                              bool reads) const {
+    const auto overlaps = [&](const std::vector<PreludeWrite>& ranges) {
+        return std::ranges::any_of(ranges, [&](const PreludeWrite& range) {
+            return range.buffer == buffer && offset < range.offset + range.size &&
+                   range.offset < offset + size;
+        });
+    };
+    return overlaps(prelude_writes) || (reads && overlaps(prelude_reads));
+}
+
+bool Runtime::TakePreludeWrite(const VideoCore::Buffer* dst, u64 offset, u64 size) {
+    if (!PreludePassCurrent()) {
         return false;
     }
-    for (const auto& write : prelude_writes) {
-        if (write.buffer == dst && offset < write.offset + write.size &&
-            write.offset < offset + size) {
+    // A paged binding read some range of the game's memory: it may be this one.
+    if (B().global_read || IsBufferAccessed(dst, offset, size, true) ||
+        PreludeOverlaps(dst, offset, size, true)) {
+        return false;
+    }
+    // The same memory bound through another buffer (by the game's address).
+    if (const VAddr guest = dst->CpuAddr(); guest != 0 && size != 0) {
+        const u64 address = guest + offset;
+        const auto in = [&](const std::vector<std::pair<u64, u64>>& list) {
+            return std::ranges::any_of(list, [&](const auto& range) {
+                return address < range.first + range.second && range.first < address + size;
+            });
+        };
+        if (B().guest_writes.Overlaps(0, address, address + size - 1, AccessTracker::Kind::Write) ||
+            B().guest_reads.Overlaps(0, address, address + size - 1, AccessTracker::Kind::Read) ||
+            in(prelude_guest_writes) || in(prelude_guest_reads)) {
+            return false;
+        }
+        prelude_guest_writes.emplace_back(address, size);
+    }
+    prelude_writes.push_back({dst, offset, size});
+    return true;
+}
+
+bool Runtime::TakePreludeRanges(std::span<const PreludeRange> ranges) {
+    if (!PreludePassCurrent() || B().global_write) {
+        return false;
+    }
+    for (const auto& range : ranges) {
+        if (range.buffer == nullptr) {
+            return false; // a paged binding: its range is not known
+        }
+        const bool clash =
+            range.write ? B().global_read ||
+                              IsBufferAccessed(range.buffer, range.offset, range.size, true) ||
+                              PreludeOverlaps(range.buffer, range.offset, range.size, true)
+                        : IsBufferAccessed(range.buffer, range.offset, range.size, false) ||
+                              PreludeOverlaps(range.buffer, range.offset, range.size, false);
+        if (clash) {
             return false;
         }
     }
-    prelude_writes.push_back({dst, offset, size});
+    for (const auto& range : ranges) {
+        (range.write ? prelude_writes : prelude_reads)
+            .push_back({range.buffer, range.offset, range.size});
+    }
     return true;
 }
 
@@ -754,6 +814,64 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         target->state.pl_stage = Stages;
     }
     backing = target;
+}
+
+} // namespace Vulkan
+
+namespace Vulkan {
+
+bool Runtime::TakePreludeGuest(GuestRanges writes, GuestRanges reads,
+                               std::span<const PreludeRange> buffers) {
+    // Paged accesses of unknown range, or a write not known by the game's address, since the
+    // last barrier: any of them may be one of these ranges.
+    if (!PreludePassCurrent() || B().global_write || B().global_read || B().unknown_write) {
+        return false;
+    }
+    const auto in = [](const std::vector<std::pair<u64, u64>>& list, u64 address, u64 size) {
+        return std::ranges::any_of(list, [&](const auto& range) {
+            return address < range.first + range.second && range.first < address + size;
+        });
+    };
+    for (const auto& [address, size] : writes) {
+        if (size == 0) {
+            continue;
+        }
+        const u64 last = address + size - 1;
+        if (B().guest_writes.Overlaps(0, address, last, AccessTracker::Kind::Write) ||
+            B().guest_reads.Overlaps(0, address, last, AccessTracker::Kind::Read) ||
+            in(prelude_guest_writes, address, size) || in(prelude_guest_reads, address, size)) {
+            return false;
+        }
+    }
+    for (const auto& [address, size] : reads) {
+        if (size != 0 &&
+            (B().guest_writes.Overlaps(0, address, address + size - 1, AccessTracker::Kind::Write) ||
+             in(prelude_guest_writes, address, size))) {
+            return false;
+        }
+    }
+    for (const auto& range : buffers) {
+        if (range.buffer != nullptr &&
+            (range.write ? IsBufferAccessed(range.buffer, range.offset, range.size, true) ||
+                               PreludeOverlaps(range.buffer, range.offset, range.size, true)
+                         : IsBufferAccessed(range.buffer, range.offset, range.size, false) ||
+                               PreludeOverlaps(range.buffer, range.offset, range.size, false))) {
+            return false;
+        }
+    }
+    for (const auto& [address, size] : writes) {
+        prelude_guest_writes.emplace_back(address, size);
+    }
+    for (const auto& [address, size] : reads) {
+        prelude_guest_reads.emplace_back(address, size);
+    }
+    for (const auto& range : buffers) {
+        if (range.buffer != nullptr) {
+            (range.write ? prelude_writes : prelude_reads)
+                .push_back({range.buffer, range.offset, range.size});
+        }
+    }
+    return true;
 }
 
 } // namespace Vulkan
