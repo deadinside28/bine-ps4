@@ -75,13 +75,18 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 // 32: the image specialization's number conversion and a runtime sample offset change the code.
 constexpr u32 ShaderV2ModuleVersion = 32u;
 
-/// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version.
+/// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
+[[nodiscard]] u64 ShaderV2TranslatorHash();
+
+/// The key of a v2 module: the stage hash (program, stage, draw state) plus the module version
+/// and the translator's source hash (a build with another translator never loads these modules).
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
 /// exact module it was built from.
 [[nodiscard]] inline u64 ShaderV2ModuleKey(u64 stage_hash) {
     // Code generation switches that change the emitted module (BB_V2_DEFER_LANE_SELECT).
     static const u64 codegen = bb_env_on("BB_V2_DEFER_LANE_SELECT") ? 0x300000000ull : 0;
-    return HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen);
+    return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
+                       ShaderV2TranslatorHash());
 }
 
 /// A v2 module read from or written to the cache. `key` is ShaderV2ModuleKey's value.

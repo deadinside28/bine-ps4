@@ -5,6 +5,8 @@
 // pipeline cache's entries and WarmUp's other stages).
 
 #include <array>
+
+#include "bbgpu/v2_translator_hash.h"
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -28,6 +30,10 @@
 namespace Vulkan {
 
 namespace PipelineStore {
+
+u64 ShaderV2TranslatorHash() {
+    return BB_V2_TRANSLATOR_HASH;
+}
 
 std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                                         const std::vector<u32>& spirv,
