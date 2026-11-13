@@ -195,7 +195,12 @@ void Scheduler::BeginRendering(const RenderState& state) {
     // command buffer, its attachments not cleared again.
     const bool resume = S().resume_rendering && !S().is_rendering && S().render_state == state;
     if (!S().is_rendering && S().render_state == state && S().pass_end_caller) {
-        TracePassBreak(S().pass_end_caller);
+        // Approximate bytes stored and loaded again: 4 per colour texel, 5 per depth/stencil.
+        const u64 texels = u64(state.width) * state.height * std::max<u16>(state.num_layers, 1);
+        const u64 bytes = 2 * texels *
+                          (4ull * state.num_color_attachments +
+                           (state.depth_stencil_attachment.image_view ? 5ull : 0ull));
+        TracePassBreak(S().pass_end_caller, bytes);
     }
     if (PassMt::Enabled()) {
         PassMt::NotePass();
@@ -259,6 +264,29 @@ void Scheduler::BeginRendering(const RenderState& state) {
         .pDepthAttachment = ds.has_depth ? &pass.depth : nullptr,
         .pStencilAttachment = ds.has_stencil ? &pass.stencil : nullptr,
     };
+    // BB_PASS_PRELUDE: a slot before vkCmdBeginRendering for what the pass cannot hold (deferred
+    // recording on the main stream only: its chunks wait until the pass ends, KickRecording).
+    if (PassPreludeEnabled() && !workers.empty() && !direct_mode && tls_stream == nullptr &&
+        !BbToggle::Disabled(BbToggle::ThreadedRecording)) {
+        auto prelude = std::make_shared<PassPrelude>();
+        S().prelude = prelude;
+        Record([prelude = std::move(prelude)](vk::CommandBuffer cmdbuf) {
+            if (prelude->commands.empty()) {
+                return;
+            }
+            for (auto& command : prelude->commands) {
+                command(cmdbuf);
+            }
+            const vk::MemoryBarrier2 barrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+        });
+    }
     const bool pass_crumb = Breadcrumbs::Enabled() && !Breadcrumbs::DrawCrumbsEnabled();
     const u32 crumb_id =
         pass_crumb ? Breadcrumbs::Note(crumb_stream, {.name = "render pass"}) : 0u;
@@ -285,6 +313,7 @@ void Scheduler::EndRendering() {
     if (!S().is_rendering) {
         return;
     }
+    S().prelude.reset();
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
     if (trace) {
@@ -305,13 +334,15 @@ void Scheduler::EndRendering() {
     InvalidatePassDedup();
 }
 
-void Scheduler::TracePassBreak(void* caller) {
+void Scheduler::TracePassBreak(void* caller, u64 bytes) {
     static std::mutex mutex;
     static std::unordered_map<void*, u64> callers;
+    static std::unordered_map<void*, u64> caller_bytes;
     static u64 breaks = 0;
     static auto last = std::chrono::steady_clock::now();
     std::scoped_lock lk{mutex};
     ++callers[caller];
+    caller_bytes[caller] += bytes;
     ++breaks;
     const auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::seconds(5)) {
@@ -328,13 +359,15 @@ void Scheduler::TracePassBreak(void* caller) {
     for (size_t i = 0; i < std::min<size_t>(top.size(), 10); ++i) {
         Dl_info info{};
         dladdr(top[i].second, &info);
-        std::printf("Render pass break caller: %llu x %s+0x%lx\n",
+        std::printf("Render pass break caller: %llu x (~%.0f MB stored+loaded) %s+0x%lx\n",
                     static_cast<unsigned long long>(top[i].first),
+                    double(caller_bytes[top[i].second]) / 1e6,
                     info.dli_fname ? info.dli_fname : "?",
                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(top[i].second) -
                                                reinterpret_cast<uintptr_t>(info.dli_fbase)));
     }
     callers.clear();
+    caller_bytes.clear();
     breaks = 0;
     last = now;
 }
@@ -462,6 +495,10 @@ void Scheduler::WaitHostCopies() {
 void Scheduler::KickRecording(bool force) {
     ProducerScope producer{*this, "KickRecording"};
     if (workers.empty()) {
+        return;
+    }
+    // BB_PASS_PRELUDE: the chunks holding an open pass's prelude wait until the pass ends.
+    if (!force && S().prelude) {
         return;
     }
     // Callers kick where nobody holds the raw command buffer: deferral resumes.
@@ -655,6 +692,8 @@ void Scheduler::HandOver() {
         ReportProducer("REENTERED recording", u32(gettid()), inside, "HandOver");
     }
     ProducerScope producer{*this, "HandOver"};
+    // BB_PASS_PRELUDE: the open pass's prelude goes with its chunk; nothing more is added to it.
+    S().prelude.reset();
     if (!S().record_chunk || !S().ordered_chunk) {
         // Left behind by another HandOver interrupted between handing a chunk over and
         // taking a new one (see ProducerScope). Recover instead of dereferencing null.
@@ -1317,6 +1356,15 @@ void Scheduler::ReportInStream(const char* what) {
     const int depth = ::backtrace(frames, 24);
     std::fflush(stdout);
     ::backtrace_symbols_fd(frames, depth, 1);
+}
+
+} // namespace Vulkan
+
+namespace Vulkan {
+
+bool Scheduler::PassPreludeEnabled() {
+    static const bool on = bb_env_on("BB_PASS_PRELUDE") != 0;
+    return on;
 }
 
 } // namespace Vulkan
