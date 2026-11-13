@@ -232,14 +232,30 @@ bool CommandProcessor::IsGpuIdle() const {
 
 void CommandProcessor::RunCommands() {
     while (num_commands) {
+        Common::UniqueFunction<void> command;
+        {
+            // Light commands (SendLightCommand) only queue ordered work: no drain.
+            std::scoped_lock lock{submit_mutex};
+            if (!light_commands.empty()) {
+                command = std::move(light_commands.front());
+                light_commands.pop_front();
+                --num_commands;
+            }
+        }
+        if (command) {
+            command();
+            continue;
+        }
         // Commands touch the caches and record into the scheduler: the draw recording thread
         // must be idle, for each one (one arriving between two checks ran beside it before).
         if (rasterizer) {
             rasterizer->DrainDrawPipe(DrawPipe::ReasonCommands);
         }
-        Common::UniqueFunction<void> command;
         {
             std::scoped_lock lock{submit_mutex};
+            if (commands.empty()) {
+                continue;
+            }
             command = std::move(commands.front());
             commands.pop_front();
             --num_commands;

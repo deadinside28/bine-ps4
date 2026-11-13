@@ -30,6 +30,7 @@ void RecordFullBarrier(Scheduler& scheduler);
 /// One pass handed to the worker.
 struct PassJob {
     u64 order = 0; ///< the sequencer's count of passes opened (PassDeps)
+    u64 epoch = 0; ///< the guest submission it belongs to (BB_EXP_SUBMIT_NO_WAIT)
     Scheduler::RecordStream prologue; ///< the stitcher's transitions and barrier before the pass
     Scheduler::RecordStream stream;
     VideoCore::Image::LayoutShadows shadows; ///< the image layouts the pass saw
@@ -74,6 +75,12 @@ public:
     void Append(PassJob* pass, const u8* data, u32 size, u64 number);
     /// Sequencer: no more packets for the pass.
     void Close(PassJob* pass);
+    /// Sequencer, BB_EXP_SUBMIT_NO_WAIT: a guest submission ended without waiting for the workers.
+    /// A pass of a later one starts recording once every pass of the earlier ones is stitched
+    /// (the wait moves from the sequencer to the workers, before their segments are entered).
+    void NextSubmission() {
+        ++submission_epoch;
+    }
     /// Sequencer: waits until every pass handed over is run and sealed.
     void WaitIdle();
 
@@ -104,6 +111,8 @@ private:
     std::vector<std::unique_ptr<Lane>> lanes;
     u32 next_lane = 0; ///< sequencer
     u64 opened = 0; ///< passes opened (PassJob::order)
+    u64 submission_epoch = 0; ///< sequencer only (NextSubmission)
+    bool epoch_order = false;  ///< BB_EXP_SUBMIT_NO_WAIT
     bool ordered_lane = false; ///< BB_EXP_POOL_ORDERED_LANE: the first lane takes only in-order passes
     /// BB_PASS_POOL_LOCK (default on): the draw path's shared owners (caches, barrier tracking)
     /// are not thread-safe yet; the workers run their packets one at a time.
