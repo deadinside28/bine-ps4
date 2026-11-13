@@ -2135,6 +2135,7 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
                 open_pass = nullptr;
                 PassPool::EndPass();
             }
+            pass_runner->NextSubmission(); // the next ones record after this one's passes
             PassTasks::CountSubmission();
             return false;
         }

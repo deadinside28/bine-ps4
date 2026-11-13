@@ -108,6 +108,16 @@ public:
         }
     }
 
+    /// Like SendCommand, for work that only queues an ordered task into the draw pipe (it needs no
+    /// idle recording thread): run without draining the draw pipe first. With pass workers a drain
+    /// waits for every open pass (~3.5 ms; 50 a second for the signal thread's flush requests).
+    void SendLightCommand(auto&& func) {
+        std::scoped_lock lock{submit_mutex};
+        light_commands.emplace_back(std::move(func));
+        ++num_commands;
+        submit_cv.notify_one();
+    }
+
     /// The compute program of the queue being decoded.
     ComputeProgram& GetCsRegs() {
         return queues[current_queue < 0 ? 0 : current_queue].cs_state;
@@ -345,6 +355,7 @@ private:
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::deque<Common::UniqueFunction<void>> commands;
+    std::deque<Common::UniqueFunction<void>> light_commands; ///< SendLightCommand (submit_mutex)
     std::atomic<u32> num_commands{0};
     std::atomic<u32> num_submits{0};
     std::atomic<bool> submit_done{false};

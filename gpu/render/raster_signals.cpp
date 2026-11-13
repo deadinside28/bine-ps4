@@ -546,13 +546,12 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
             if (result == vk::Result::eTimeout && !scheduler.IsSubmitted(tick) &&
                 std::chrono::steady_clock::now() - asked_at >= std::chrono::milliseconds(50)) {
                 asked_at = std::chrono::steady_clock::now();
-                liverpool->SendCommand([this] {
-                    if (PipeSignals()) {
-                        RequestSignalFlush();
-                    } else {
-                        Flush();
-                    }
-                });
+                if (PipeSignals()) {
+                    // An ordered task: the draw pipe need not be drained for it.
+                    liverpool->SendLightCommand([this] { RequestSignalFlush(); });
+                } else {
+                    liverpool->SendCommand([this] { Flush(); });
+                }
             }
             if (result == vk::Result::eErrorDeviceLost) {
                 Breadcrumbs::ReportDeviceLost("waiting for the GPU");

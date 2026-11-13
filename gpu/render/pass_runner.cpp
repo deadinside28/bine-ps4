@@ -46,6 +46,7 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
     if (const char* lock = bb_env("BB_PASS_POOL_LOCK"); lock && std::strcmp(lock, "calls") == 0) {
         lock_per_call = true;
     }
+    epoch_order = bb_env_on("BB_EXP_SUBMIT_NO_WAIT") != 0;
     ordered = bb_env_on("BB_PASS_POOL_ORDERED");
     ordered_lane = bb_env_on("BB_EXP_POOL_ORDERED_LANE") && count > 1;
     content_transactions = VideoCore::ImageContent::Enabled();
@@ -163,6 +164,7 @@ PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched,
     pass->signals.clear();
     pass->held.clear();
     pass->order = ++opened;
+    pass->epoch = submission_epoch;
     PassPoolCaches::NoteOpened();
     if (PassJournal::Enabled()) {
         PassJournal::Open(pass->order);
@@ -383,10 +385,16 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
             const PassJob::Packet packet = pass.packets[pass.next++];
             lk.unlock();
             bool made_signals = false;
-            if (ordered && !pass.entered) {
+            if ((ordered || epoch_order) && !pass.entered) {
                 // BB_PASS_POOL_ORDERED: a pass starts once every pass before it is stitched.
+                // BB_EXP_SUBMIT_NO_WAIT: once every pass of the earlier guest submissions is (their
+                // order was the sequencer's wait at the end of each; recording across it out of
+                // order broke Bloodborne's frames). An earlier pass on this lane is ahead in its queue.
                 std::unique_lock stitch{stitch_mutex};
-                stitched_cv.wait(stitch, [&] { return order.empty() || order.front() == &pass; });
+                stitched_cv.wait(stitch, [&] {
+                    return order.empty() || order.front() == &pass ||
+                           (!ordered && order.front()->epoch >= pass.epoch);
+                });
             }
             {
                 std::unique_lock owners{owners_mutex, std::defer_lock};
