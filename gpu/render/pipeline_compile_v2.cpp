@@ -106,6 +106,13 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
             std::fwrite(generated.spirv.data(), sizeof(u32), generated.spirv.size(), file);
             std::fclose(file);
         }
+        // The GCN program beside it (llvm-mc --disassemble -arch=amdgcn -mcpu=bonaire).
+        const std::string gcn_path = fmt::format("{}/v2_{:016x}_{}.gcn", spirv_dump_dir,
+                                                 u64(info.pgm_hash), u32(info.sw_stage));
+        if (FILE* file = std::fopen(gcn_path.c_str(), "wb")) {
+            std::fwrite(code.data(), sizeof(u32), code.size(), file);
+            std::fclose(file);
+        }
     }
     const vk::Device device = instance.GetDevice();
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);

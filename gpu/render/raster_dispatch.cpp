@@ -6,6 +6,8 @@
 
 // The copy shader's history hashes ~5000 copies of ~250 bytes a frame: inlined, not a DLL call each.
 #define XXH_INLINE_ALL
+#include <algorithm>
+#include <vector>
 #include <xxhash.h>
 #include <mutex>
 #include "shim/bb_env.h"
@@ -356,6 +358,21 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const auto& cs_program = CsRegs();
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    // BB_SKIP_CS=hash[,hash...] (diagnostics): dispatches of these programs are left out.
+    static const std::vector<u64> skipped_cs = [] {
+        std::vector<u64> hashes;
+        if (const char* env = bb_env("BB_SKIP_CS")) {
+            for (const char* at = env; *at;) {
+                char* end = nullptr;
+                hashes.push_back(std::strtoull(at, &end, 16));
+                at = *end ? end + 1 : end;
+            }
+        }
+        return hashes;
+    }();
+    if (!skipped_cs.empty() && std::ranges::find(skipped_cs, cs.pgm_hash) != skipped_cs.end()) {
+        return;
+    }
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
         if (auto* profiler = GpuProfiler::Get()) {
@@ -671,6 +688,23 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
             cmdbuf.dispatch(dim_x, dim_y, dim_z);
         });
+    }
+    static const u64 log_barriers_after = [] {
+        const char* env = bb_env("BB_BARRIER_LOG_AFTER");
+        return env ? std::strtoull(env, nullptr, 16) : 0ull;
+    }();
+    if (log_barriers_after != 0 && cs.pgm_hash == log_barriers_after) [[unlikely]] {
+        Runtime::tls_log_next_flush = true;
+    }
+    // BB_GPU_PROFILE_SPLIT=1: what is recorded after a dispatch until the next mark gets its own
+    // label instead of the dispatch's (a one-group dispatch measured ~1 ms on the Steam Deck).
+    if (auto* profiler = GpuProfiler::Get()) {
+        static const bool split = bb_env_on("BB_GPU_PROFILE_SPLIT") != 0;
+        if (split) {
+            profiler->Mark(cs.pgm_hash ^ 0xAF7Eull, [&] {
+                return fmt::format("after dispatch cs {:016x}", cs.pgm_hash);
+            });
+        }
     }
     if (ShaderReplace::VerifyFor(cs.pgm_hash)) {
         ShaderReplace::ReportIfDue(cs.pgm_hash);

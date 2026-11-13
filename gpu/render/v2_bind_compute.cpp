@@ -915,6 +915,14 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             std::fwrite(translation.spirv.data(), sizeof(u32), translation.spirv.size(), file);
             std::fclose(file);
         }
+        // The GCN program beside it (llvm-mc --disassemble -arch=amdgcn -mcpu=bonaire).
+        const std::string gcn_path =
+            fmt::format("{}/v2_{:016x}_{}.gcn", spirv_dump_dir, u64(info->pgm_hash),
+                        u32(Shader::SwStage::Compute));
+        if (FILE* file = std::fopen(gcn_path.c_str(), "wb")) {
+            std::fwrite(code.data(), sizeof(u32), code.size(), file);
+            std::fclose(file);
+        }
     }
     if (reason.empty()) {
         entry.module = CompileSPV(translation.spirv, device);
