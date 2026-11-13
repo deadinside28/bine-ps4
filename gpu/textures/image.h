@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <mutex>
 #include <vector>
 
 #include <boost/container/small_vector.hpp>
@@ -314,6 +315,11 @@ struct Image {
         }
     };
     static inline thread_local LayoutShadows* tls_shadows = nullptr;
+    /// Pass pool with workers: the backings' own layout states are written by the sequencer's
+    /// barriers and by the stitcher on a worker (Stitch) at the same time. Both take this lock
+    /// (short, nothing waits under it); off without workers.
+    static inline std::recursive_mutex backing_state_mutex;
+    static inline bool backing_state_locking = false;
     /// The pass's shadow of this image's backing (`created`: made now, assuming `need`).
     LayoutState& Shadow(const State& need, bool& created);
     /// The layout state this thread sees: its pass's shadow (made from the backing's whole state
