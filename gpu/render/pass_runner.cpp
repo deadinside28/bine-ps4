@@ -38,6 +38,7 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
     const u32 count = u32(std::clamp<long long>(bb_env_int("BB_PASS_POOL_WORKERS", 1), 1, 4));
     owners_lock = !bb_env_off("BB_PASS_POOL_LOCK");
     ordered = bb_env_on("BB_PASS_POOL_ORDERED");
+    VideoCore::Image::backing_state_locking = true;
     for (u32 i = 0; i < count; ++i) {
         auto lane = std::make_unique<Lane>();
         lane->worker = std::make_unique<Rasterizer::DrawWorker>();
@@ -193,6 +194,7 @@ void PassRunner::Stitch(PassJob& pass) {
     // from the state the passes before left them in to what this pass assumed at its first use of
     // each, and then take the states it left them in.
     VideoCore::Image::Barriers images;
+    std::unique_lock backing_lock{VideoCore::Image::backing_state_mutex};
     for (auto& entry : pass.shadows.entries) {
         if (entry.image->backing != entry.backing) {
             continue; // the image moved to another backing meanwhile
@@ -205,6 +207,7 @@ void PassRunner::Stitch(PassJob& pass) {
     if (!pass.shadows.entries.empty()) {
         VideoCore::BumpImageStateEpoch();
     }
+    backing_lock.unlock();
     scheduler.EnterStream(pass.prologue);
     std::vector<vk::ImageMemoryBarrier2> list(images.begin(), images.end());
     scheduler.Record([list = std::move(list)](vk::CommandBuffer cmdbuf) {

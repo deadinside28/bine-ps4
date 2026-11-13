@@ -491,6 +491,10 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     }
     const State target_state{dst_layout, dst_stage, dst_mask};
     LayoutState* layouts = backing;
+    std::unique_lock<std::recursive_mutex> backing_lock;
+    if (tls_shadows == nullptr && backing_state_locking) {
+        backing_lock = std::unique_lock{backing_state_mutex};
+    }
     if (tls_shadows != nullptr) {
         // A pass worker: the first use in its pass assumes the image arrives as asked (the
         // stitcher transitions it before the pass); later ones are tracked from the shadow.
