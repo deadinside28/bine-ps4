@@ -12,6 +12,7 @@
 #include <string>
 #include <filesystem>
 #include "render/settled_census.h"
+#include "render/pass_pool_caches_lock.h"
 #include "render/pass_runner.h"
 #include "render/raster_internal.h"
 #include "render/bindless.h"
@@ -164,6 +165,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
+        // With pass workers this may run on the sequencer while they use the same buffer lists.
+        const PassPoolCaches::Scope caches;
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
@@ -930,7 +933,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
                                  const DrawBindingContext& ctx) {
     // Single-target passes: the upscaler looks for the scene's and the UI's (UiComposition).
-    if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
+    if (upscaler->Enabled() && InOrder() &&
+        std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                          ctx.cb_descs[0].first, ctx.db_desc.first,

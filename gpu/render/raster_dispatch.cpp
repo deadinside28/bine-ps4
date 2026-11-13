@@ -384,7 +384,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             });
         }
     };
-    if (upscaler->Enabled()) {
+    if (upscaler->Enabled() && InOrder()) { // in order (raster_targets.cpp)
         upscaler->OnDispatch(cs.pgm_hash);
     }
     // Experiment bit 4096 (measurement only, wrong images): the game's copy shader not run at all,

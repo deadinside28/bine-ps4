@@ -84,6 +84,11 @@ public:
 
     /// A draw into a full-size RGBA16F target with the scene depth: the scene color.
     void OnSceneColor(VideoCore::ImageId color);
+    /// The scene color's guest address (0 before the first frame found it): the pass pool keeps
+    /// the draws from the first one into it on, where this upscaler follows the frame, in order.
+    [[nodiscard]] VAddr SceneColorAddress() const {
+        return scene_color_address.load(std::memory_order_relaxed);
+    }
 
     /// A blended (transparent) draw into the scene color that is not a full-screen pass: the
     /// first one of a frame snapshots the opaque scene for the reactive mask.
@@ -262,6 +267,7 @@ private:
     std::atomic<bool> dispatch_failed{false};
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
+    std::atomic<VAddr> scene_color_address{0}; ///< its guest address (SceneColorAddress)
     bool done_this_frame = false;
     u32 preset_file_frames = 0; ///< BB_PRESET_FILE polling
     u32 applied_output = 0; ///< BbSettings::PackSize
