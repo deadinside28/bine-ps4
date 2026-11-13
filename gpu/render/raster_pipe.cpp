@@ -2152,6 +2152,10 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     BB_SECTION(Packet);
     auto& self = *static_cast<Rasterizer*>(context);
+    std::unique_lock<std::mutex> owners;
+    if (PassPool::WorkerEnabled() && !DrawPipe::InPassWorker() && self.pass_runner) {
+        owners = self.pass_runner->LockOwners();
+    }
     // The tick the packet ended in (a constant RAM dump over what it reads in place must wait
     // for that tick: WaitForPendingReads).
     struct TickNote {

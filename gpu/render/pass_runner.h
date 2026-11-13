@@ -68,6 +68,13 @@ public:
     void Close(PassJob* pass);
     /// Sequencer: waits until every pass handed over is run and sealed.
     void WaitIdle();
+    /// Sequencer: a packet it runs itself while workers may still run passes (a signal task,
+    /// BB_PASS_POOL_TASKS=signals, or a draw with no segment left) takes the workers' owners
+    /// lock (the caches), or without it (BB_PASS_POOL_LOCK=0) the stitcher's: Stitch writes the
+    /// images' layout states the packet's barriers read and write.
+    [[nodiscard]] std::unique_lock<std::mutex> LockOwners() {
+        return std::unique_lock{owners_lock ? owners_mutex : stitch_mutex};
+    }
 
 private:
     struct Lane;
