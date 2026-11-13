@@ -11,6 +11,7 @@
 
 #include "common/hash.h"
 #include "common/types.h"
+#include "games/game_profile.h"
 #include "render/pipeline.h"
 
 namespace Shader {
@@ -83,9 +84,11 @@ constexpr u32 ShaderV2ModuleVersion = 32u;
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
 /// exact module it was built from.
 [[nodiscard]] inline u64 ShaderV2ModuleKey(u64 stage_hash) {
-    // Code generation switches that change the emitted module (BB_V2_DEFER_LANE_SELECT).
-    static const u64 codegen = (bb_env_on("BB_V2_DEFER_LANE_SELECT") ? 0x300000000ull : 0) ^
-                               (bb_env_on("BB_V2_LANE_REGIONS") ? 0x400000000ull : 0);
+    // Code generation switches that change the emitted module (the variables, else the game
+    // profile: Game::V2DeferLaneSelect, Game::V2LaneRegions). Asked each time: the profile is
+    // chosen at start, a cached answer from before it would name modules wrongly.
+    const u64 codegen = (Game::V2DeferLaneSelect() ? 0x300000000ull : 0) ^
+                        (Game::V2LaneRegions() ? 0x400000000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }

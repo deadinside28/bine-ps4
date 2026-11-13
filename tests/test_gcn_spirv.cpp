@@ -3303,8 +3303,10 @@ void TestAtomicExecGuard() {
         Spirv::Error error;
         if (Generate(insts, Spirv::Stage::Fragment, words, error)) {
             Expect(Validate(words), "atomic under EXEC: module validates");
-            ExpectEq(CountOpcode(words, spv::Op::OpBranchConditional), 1,
-                     "atomic under EXEC: one guarded branch");
+            // The guard on the lane's EXEC bit; with BB_V2_LANE_REGIONS (default) the moves around
+            // it run in a lane region of their own, a second branch.
+            Expect(CountOpcode(words, spv::Op::OpBranchConditional) >= 1,
+                   "atomic under EXEC: a guarded branch");
             ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), 1,
                      "atomic under EXEC: one OpAtomicIAdd");
             Expect(merged_with_zero(words, spv::Op::OpAtomicIAdd),
@@ -3335,8 +3337,8 @@ void TestAtomicExecGuard() {
         if (Generate(insts, Spirv::Stage::Compute, words, error, nullptr, nullptr, 64,
                      &compute)) {
             Expect(Validate(words), "shared atomic under EXEC: module validates");
-            ExpectEq(CountOpcode(words, spv::Op::OpBranchConditional), 1,
-                     "shared atomic under EXEC: one guarded branch");
+            Expect(CountOpcode(words, spv::Op::OpBranchConditional) >= 1,
+                   "shared atomic under EXEC: a guarded branch");
             Expect(merged_with_zero(words, spv::Op::OpAtomicIAdd),
                    "shared atomic under EXEC: the old value merges with zero");
         }

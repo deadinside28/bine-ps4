@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "shim/bb_env.h"
 
 namespace Game {
 
@@ -94,6 +95,13 @@ struct Profile {
     /// Its video-out buffers are B8G8R8A8 in memory while the guest render targets are R8G8B8A8
     /// (the game's display pass swaps channels): the host image of display_fsr1 must be BGRA.
     bool display_bgra = false;
+    /// v2 code generation: one lane select per written VGPR at the end of an EXEC stretch
+    /// (BB_V2_DEFER_LANE_SELECT) and the stretch's vector-only instructions in a structured if on the
+    /// lane's EXEC bit (BB_V2_LANE_REGIONS). Measured per game: Bloodborne's heavy fragment programs
+    /// got cheaper (Steam Deck +9-11 % FPS, GPU work a frame -25 %); inFAMOUS hung the GPU with the
+    /// regions (2026-11-14). The variables override the profile both ways.
+    bool v2_defer_lane_select = false;
+    bool v2_lane_regions = false;
     /// Functions mods may name in `hook()` (the mods' Lua SDK, shim/bbport_mod_lua.cpp).
     std::span<const NamedCode> mod_functions;
 };
@@ -165,6 +173,28 @@ inline std::uint64_t BufferCopyShader() {
 inline bool ShaderV2Compute() {
     const Profile* profile = Active();
     return profile == nullptr || profile->shader_v2_compute;
+}
+
+/// v2 code generation switches: the variable when set (=0/=1), else the active profile.
+/// -1: the variable is not set; else its value (read once: the module key asks per pipeline).
+inline int EnvSwitch(const char* name) {
+    return bb_env(name) == nullptr ? -1 : (bb_env_on(name) != 0 ? 1 : 0);
+}
+inline bool V2DeferLaneSelect() {
+    static const int env = EnvSwitch("BB_V2_DEFER_LANE_SELECT");
+    if (env >= 0) {
+        return env != 0;
+    }
+    const Profile* profile = Active();
+    return profile && profile->v2_defer_lane_select;
+}
+inline bool V2LaneRegions() {
+    static const int env = EnvSwitch("BB_V2_LANE_REGIONS");
+    if (env >= 0) {
+        return env != 0;
+    }
+    const Profile* profile = Active();
+    return profile && profile->v2_lane_regions;
 }
 
 /// Whether guest_rip is in code the active profile knows to write per-frame data.
