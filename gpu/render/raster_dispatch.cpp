@@ -7,6 +7,8 @@
 // The copy shader's history hashes ~5000 copies of ~250 bytes a frame: inlined, not a DLL call each.
 #define XXH_INLINE_ALL
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <vector>
 #include <xxhash.h>
 #include <mutex>
@@ -572,7 +574,61 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // around it, to see what they cost.
     const bool skip_barriers = BbToggle::Experiment(128) && Game::BufferCopyShader() != 0 &&
                                cs.pgm_hash == Game::BufferCopyShader();
-    if (ctx.needs_barrier && !skip_barriers) {
+    // BB_PASS_PRELUDE: a dispatch binding only buffers (no image, no paged binding) that nothing
+    // since the last barrier touched runs before the open render pass instead of ending it. Its
+    // commands go into the pass's prelude; the prelude's barrier stands for its accesses.
+    bool prelude = false;
+    if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() && !copy_shader &&
+        !writes_known && !verify2_now && !skip_barriers && kept_groups == 0 &&
+        ctx.bound_images.empty() && ctx.image_infos.empty() && !ctx.bound_buffers.empty()) {
+        boost::container::static_vector<Runtime::PreludeRange,
+                                        Shader::NUM_BUFFERS * Shader::MaxStageTypes>
+            ranges;
+        for (const auto& bound : ctx.bound_buffers) {
+            ranges.push_back({bound.buffer, bound.offset, bound.size, bound.is_written});
+        }
+        prelude = runtime.TakePreludeRanges(ranges);
+    }
+    // The game's copy shader: its accesses by the game's address (the precise destinations and
+    // the source pages its control list names); its whole paged bindings are not checked.
+    if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() && copy_shader &&
+        writes_known && !copy_ranges[0].empty() && !verify2_now && !skip_barriers &&
+        ctx.bound_images.empty() && ctx.image_infos.empty()) {
+        boost::container::static_vector<Runtime::PreludeRange,
+                                        Shader::NUM_BUFFERS * Shader::MaxStageTypes>
+            buffers;
+        for (const auto& bound : ctx.bound_buffers) {
+            buffers.push_back({bound.buffer, bound.offset, bound.size, bound.is_written});
+        }
+        prelude = runtime.TakePreludeGuest(copy_writes, copy_ranges[0], buffers);
+    }
+    // BB_PASS_PRELUDE_STATS=1: why dispatches inside a pass were not moved, every 5 s.
+    static const bool prelude_stats = bb_env_on("BB_PASS_PRELUDE_STATS") != 0;
+    if (prelude_stats && scheduler.PreludeOpen()) {
+        static std::array<u64, 8> why{};
+        static auto last = std::chrono::steady_clock::now();
+        const u32 reason = prelude                       ? 0
+                           : copy_shader || writes_known ? 1
+                           : !ctx.bound_images.empty() || !ctx.image_infos.empty() ? 2
+                           : ctx.bound_buffers.empty()                              ? 3
+                           : std::ranges::any_of(ctx.bound_buffers,
+                                                 [](const auto& b) { return !b.buffer; })
+                               ? 4
+                           : verify2_now || skip_barriers || kept_groups != 0 ? 5
+                                                                              : 6;
+        ++why[reason];
+        if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
+            last = std::chrono::steady_clock::now();
+            std::printf("Pass prelude dispatches (5 s): moved %llu; kept: copy shader %llu, images "
+                        "%llu, no buffer %llu, paged %llu, verify/filter %llu, range clash %llu\n",
+                        (unsigned long long)why[0], (unsigned long long)why[1],
+                        (unsigned long long)why[2], (unsigned long long)why[3],
+                        (unsigned long long)why[4], (unsigned long long)why[5],
+                        (unsigned long long)why[6]);
+            why = {};
+        }
+    }
+    if (ctx.needs_barrier && !skip_barriers && !prelude) {
         runtime.FlushBarriers();
     }
 
@@ -609,8 +665,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     buffer_cache.precise_writes = nullptr;
     buffer_cache.paged_ranges = {};
 
-    scheduler.EndRendering();
-    mark();
+    if (!prelude) {
+        scheduler.EndRendering();
+        mark();
+    }
     // BB_DISPATCH_LOG=1 (diagnostics): the shape of each kind of real compute dispatch, once: the
     // buffers (size, formatted, written), the groups, and what the image clear detector thinks.
     {
@@ -659,6 +717,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
         }
     }
+    // BB_PASS_PRELUDE: from here to the dispatch itself, recorded into the pass's prelude.
+    std::optional<Scheduler::PreludeCapture> prelude_capture;
+    if (prelude) {
+        prelude_capture.emplace(scheduler);
+    }
     // BB_DRAW_SPLIT=verify: the record phase (descriptor writes and push constants) only reads
     // the prepared context.
     if (!verify2_skip_draw) {
@@ -689,6 +752,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             cmdbuf.dispatch(dim_x, dim_y, dim_z);
         });
     }
+    prelude_capture.reset();
     static const u64 log_barriers_after = [] {
         const char* env = bb_env("BB_BARRIER_LOG_AFTER");
         return env ? std::strtoull(env, nullptr, 16) : 0ull;
@@ -710,7 +774,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         ShaderReplace::ReportIfDue(cs.pgm_hash);
     }
 
-    if (skip_barriers) {
+    if (skip_barriers || prelude) {
         ctx.bound_buffers.clear(); // no write marks: the draws after it wait for nothing
     }
     W().paged_writes_known = writes_known;

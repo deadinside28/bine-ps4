@@ -724,6 +724,8 @@ BB_ENV(BB_SHADER_STATS_KEEP, DEBUG, "=1: bb-probe --shader-stats keeps its tempo
 BB_ENV(BB_SHADER_STATS_LABEL, INTERNAL, "the cache name put in each shader statistics row (bb-probe --shader-stats)")
 BB_ENV(BB_GPU_PROFILE_SPLIT, DEBUG, "=1 (with BB_GPU_PROFILE): commands recorded after a dispatch until the next mark get an \"after dispatch\" label of their own")
 BB_ENV(BB_BARRIER_LOG_AFTER, DEBUG, "=cs hash: the first barrier flush after each dispatch of that program prints its image barriers (12 times)")
+BB_ENV(BB_PASS_PRELUDE, TUNING, "=1 (default off): buffer fills and buffer-only dispatches inside an open render pass run in a prelude before it instead of ending it")
+BB_ENV(BB_PASS_PRELUDE_STATS, DEBUG, "=1: every 5 s, why dispatches inside an open render pass were not moved into its prelude")
 BB_ENV(BB_SKIP_CS, DEBUG, "=hash,...: dispatches of these compute programs left out (measuring what they cost the GPU)")
 BB_ENV(BB_SKIP_PS, DEBUG, "=hash,...: draws with these pixel shaders left out")
 BB_ENV(BB_SLOW_BIND_LOG, DEBUG, "=microseconds: image memory binds slower than this")
