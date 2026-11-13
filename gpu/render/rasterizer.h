@@ -625,6 +625,9 @@ private:
     /// BB_PASS_POOL=worker, stage B: hands a draw or dispatch packet to the pass worker (true) or
     /// lets it run here (a task, after the worker is idle; no free segment).
     bool RoutePacket(const u8* bine_packet, u32 bine_size);
+    /// BB_EXP_POOL_BEFORE_SCENE=1: while the upscaler follows the frame, whether this packet (its
+    /// registers applied) still goes to the pass pool: the frame has not reached the scene colour.
+    bool PoolBeforeScene(bool task);
     /// BB_PASS_POOL=worker: stage B is about to sleep for want of packets: the open pass ends.
     static void OnPipeIdle(void* bine_rasterizer);
     struct RingBinding;
@@ -1627,7 +1630,25 @@ private:
     /// main_worker's registers current with every packet (it cuts the passes by them).
     std::unique_ptr<PassRunner> pass_runner;
     PassJob* open_pass = nullptr;
+    /// BB_EXP_POOL_BEFORE_SCENE: this frame reached the scene colour (the upscaler follows the frame
+    /// from there; the passes before it go to the pool).
+    bool scene_phase = false;
+    /// BB_EXP_POOL_ORDERED_LANE: the open pass is on the in-order lane; the frames the scene colour
+    /// stayed the same (the upscaler makes no images then: nothing on a worker waits for the GPU).
+    bool open_pass_ordered = false;
+    /// T2.3 (BB_EXP_POOL_DMA_TASK): the task RoutePacket just let run without waiting for the workers.
+    bool task_under_owners = false;
+    VAddr steady_scene = 0;
+    u32 steady_frames = 0;
+    [[nodiscard]] bool OrderedLaneReady() const;
     static inline thread_local DrawWorker* tls_worker = nullptr;
+    /// BB_EXP_POOL_ORDERED_LANE: this pass worker runs the frame's in-order passes.
+    static inline thread_local bool tls_in_order = false;
+    /// Whether this thread follows the frame in order (stage B, or the pool's in-order lane): the
+    /// temporal upscaler's per-draw hooks run only there.
+    [[nodiscard]] bool InOrder() noexcept {
+        return tls_in_order || &W() == &main_worker;
+    }
     [[nodiscard]] DrawWorker& W() noexcept {
         return tls_worker != nullptr ? *tls_worker : main_worker;
     }

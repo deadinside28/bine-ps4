@@ -3,6 +3,7 @@
 #include "render/pass_runner.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <execinfo.h>
@@ -13,6 +14,8 @@
 #include <cstring>
 
 #include "common/thread.h"
+#include "render/pass_deps.h"
+#include "render/pass_pool_caches_lock.h"
 #include "render/rasterizer.h"
 #include "render/vk_draw_pipe.h"
 #include "shim/bb_env.h"
@@ -38,7 +41,9 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
     const u32 count = u32(std::clamp<long long>(bb_env_int("BB_PASS_POOL_WORKERS", 1), 1, 4));
     owners_lock = !bb_env_off("BB_PASS_POOL_LOCK");
     ordered = bb_env_on("BB_PASS_POOL_ORDERED");
+    ordered_lane = bb_env_on("BB_EXP_POOL_ORDERED_LANE") && count > 1;
     VideoCore::Image::backing_state_locking = true;
+    PassPoolCaches::Install(owners_lock ? &owners_mutex : nullptr);
     for (u32 i = 0; i < count; ++i) {
         auto lane = std::make_unique<Lane>();
         lane->worker = std::make_unique<Rasterizer::DrawWorker>();
@@ -94,13 +99,14 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
 }
 
 PassRunner::~PassRunner() {
+    PassPoolCaches::Install(nullptr);
     for (auto& lane : lanes) {
         lane->thread.request_stop();
         lane->cv.notify_all();
     }
 }
 
-PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched) {
+PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched, bool ordered) {
     std::unique_ptr<PassJob> pass;
     {
         std::scoped_lock lk{mutex};
@@ -121,8 +127,33 @@ PassJob* PassRunner::Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched)
     pass->next = 0;
     pass->entered = false;
     pass->closed = false;
-    pass->lane = next_lane++ % u32(lanes.size());
+    const u32 count = u32(lanes.size());
+    if (ordered || count == 1) {
+        pass->lane = 0;
+    } else if (ordered_lane) {
+        pass->lane = 1 + next_lane++ % (count - 1); // the first lane is kept for in-order passes
+    } else {
+        pass->lane = next_lane++ % count;
+    }
     pass->shadows.Clear();
+    pass->order = ++opened;
+    if (PassDeps::Enabled()) {
+        // Its render targets: a later pass looking them up waits until this one is recorded.
+        std::array<PassDeps::Range, Gcn::NUM_COLOR_BUFFERS + 1> targets;
+        u32 count = 0;
+        for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+            if (const auto& buffer = regs.color_buffers[cb]; buffer) {
+                const VAddr start = buffer.Address();
+                targets[count++] = {start, start + u64(buffer.GetColorSliceSize()) * buffer.NumSlices()};
+            }
+        }
+        if (regs.depth_buffer.z_info.format != Gcn::DepthBuffer::ZFormat::Invalid) {
+            const VAddr start = regs.depth_buffer.DepthAddress();
+            targets[count++] = {start, start + u64(regs.depth_buffer.GetDepthSliceSize()) *
+                                                   regs.depth_view.NumSlices()};
+        }
+        PassDeps::Open(pass->order, {targets.data(), count});
+    }
     {
         std::scoped_lock lk{stitch_mutex};
         pass->sealed = false;
@@ -163,6 +194,9 @@ void PassRunner::Close(PassJob* pass) {
     {
         std::scoped_lock lk{mutex};
         pass->closed = true;
+    }
+    if (PassDeps::Enabled()) {
+        PassDeps::Closed(pass->order);
     }
     lanes[pass->lane]->cv.notify_one();
 }
@@ -253,6 +287,8 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
     // BB_EXP_SHARED_WORKER (experiment): every lane on the first lane's state.
     static const bool shared_worker = bb_env("BB_EXP_SHARED_WORKER") != nullptr;
     Rasterizer::tls_worker = shared_worker ? lanes[0]->worker.get() : lane.worker.get();
+    // The first lane follows the frame in order (the upscaler's hooks run there).
+    Rasterizer::tls_in_order = ordered_lane && &lane == lanes[0].get();
     std::unique_lock lk{mutex};
     while (!stop.stop_requested()) {
         lane.cv.wait(lk, stop, [&lane] {
@@ -278,8 +314,12 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 std::unique_lock owners{owners_mutex, std::defer_lock};
                 if (owners_lock) {
                     owners.lock();
+                    PassPoolCaches::NoteHeld(true);
                 }
                 if (!pass.entered) {
+                    if (PassDeps::Enabled()) {
+                        PassDeps::Enter(pass.order); // after the earlier passes writing buffers
+                    }
                     LoadRegisters(lane, pass);
                     if (static const u32 reset = u32(bb_env_int("BB_EXP_RESET_MEMOS", 0)); reset != 0) {
                         auto& w = *Rasterizer::tls_worker;
@@ -301,6 +341,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 DrawPipe::SetWorkerPacket(packet.number);
                 Rasterizer::RunPassPacket(&rasterizer, packet.data, packet.size);
                 DrawPipe::SetWorkerPacket(0);
+                PassPoolCaches::NoteHeld(false);
             }
             pipe.Release(packet.hold);
             lk.lock();
@@ -312,6 +353,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
             std::unique_lock owners{owners_mutex, std::defer_lock};
             if (owners_lock) {
                 owners.lock();
+                PassPoolCaches::NoteHeld(true);
             }
             Runtime::tls_barriers = nullptr;
             VideoCore::Image::tls_shadows = nullptr;
@@ -324,6 +366,11 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 scheduler.SealStream();
             }
             Finished(pass);
+            if (PassDeps::Enabled()) {
+                PassDeps::Done(pass.order);
+                PassDeps::Leave();
+            }
+            PassPoolCaches::NoteHeld(false);
         }
         lk.lock();
         lane.queue.pop_front();

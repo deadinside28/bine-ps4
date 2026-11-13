@@ -232,11 +232,15 @@ void Rasterizer::ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBin
             universal_y_sign = bine_vp.yscale < 0.0f ? -1.0f : 1.0f;
         }
     }
-    if (upscaler->Enabled() && bine_cbDescs[0].first) {
+    // The upscaler follows the frame in order: not from a pass worker (BB_EXP_POOL_BEFORE_SCENE
+    // hands it the passes before the scene colour, where it has nothing to do).
+    const bool bine_in_order = InOrder();
+    if (upscaler->Enabled() && bine_in_order && bine_cbDescs[0].first) {
         upscaler->OnColorTarget(bine_cbDescs[0].first);
     }
     // bbport: scene color: a full-size RGBA16F target drawn with the scene depth.
-    if (upscaler->Enabled() && bine_dbDesc.first && bine_dbDesc.first == camera_motion->Depth() &&
+    if (upscaler->Enabled() && bine_in_order && bine_dbDesc.first &&
+        bine_dbDesc.first == camera_motion->Depth() &&
         bine_cbDescs[0].first && std::popcount(bine_key.mrt_mask) <= 2) {
         const auto& bine_color = texture_cache.GetImage(bine_cbDescs[0].first);
         const auto& bine_depth = texture_cache.GetImage(bine_dbDesc.first);

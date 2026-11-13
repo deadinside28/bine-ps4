@@ -29,6 +29,7 @@ void RecordFullBarrier(Scheduler& scheduler);
 
 /// One pass handed to the worker.
 struct PassJob {
+    u64 order = 0; ///< the sequencer's count of passes opened (PassDeps)
     Scheduler::RecordStream prologue; ///< the stitcher's transitions and barrier before the pass
     Scheduler::RecordStream stream;
     VideoCore::Image::LayoutShadows shadows; ///< the image layouts the pass saw
@@ -60,7 +61,10 @@ public:
     /// Sequencer: a new pass starting with the registers `regs` (`touched` since the last
     /// CLEAR_STATE). Reserves its command segment; null (nothing changed) when no segment is free,
     /// and the packets then run on the sequencer.
-    PassJob* Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched);
+    /// `ordered` (BB_EXP_POOL_ORDERED_LANE): the pass goes to the first lane, which runs the frame's
+    /// in-order passes one after another (the upscaler follows them there); the others take the
+    /// rest round-robin.
+    PassJob* Open(const Gcn::Regs& regs, const Gcn::RegTouched& touched, bool ordered = false);
     /// Sequencer, inside the packet's handler: a packet of the open pass, `number` its DrawPipe
     /// packet number. The ring holds its bytes (and counts it as not run) until the worker ran it.
     void Append(PassJob* pass, const u8* data, u32 size, u64 number);
@@ -95,6 +99,8 @@ private:
     };
     std::vector<std::unique_ptr<Lane>> lanes;
     u32 next_lane = 0; ///< sequencer
+    u64 opened = 0; ///< passes opened (PassJob::order)
+    bool ordered_lane = false; ///< BB_EXP_POOL_ORDERED_LANE: the first lane takes only in-order passes
     /// BB_PASS_POOL_LOCK (default on): the draw path's shared owners (caches, barrier tracking)
     /// are not thread-safe yet; the workers run their packets one at a time.
     /// Passes in the segments' order not stitched yet (stitch_mutex).

@@ -163,6 +163,8 @@ bool TemporalUpscaler::ReactiveOn() const {
 
 void TemporalUpscaler::OnSceneColor(VideoCore::ImageId color) {
     scene_color = color;
+    scene_color_address.store(texture_cache.GetImage(color).info.guest_address,
+                              std::memory_order_relaxed);
 }
 
 namespace {

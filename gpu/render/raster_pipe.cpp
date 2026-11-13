@@ -6,10 +6,13 @@
 #include "cp/cp_tasks.h"
 #include <dlfcn.h>
 #include <chrono>
+#include <optional>
 #include <cstring>
 #include <x86intrin.h>
 #include "render/multi_draw.h"
 #include "render/pass_pool.h"
+#include "render/pass_deps.h"
+#include "render/pass_pool_caches_lock.h"
 #include "render/pass_runner.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/raster_internal.h"
@@ -2074,13 +2077,58 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     // The game's occlusion queries count in segments recorded in one stream, in order
     // (vk_occlusion.h): a pass worker's segment would be counted by none. While one is open the
     // draws stay here.
-    if (upscaler->FollowsFrame() || (occlusion && occlusion->QueryOpen())) {
+    // Stage B keeps main_worker's registers current with every packet: it cuts the passes by
+    // them and hands a pass its start state.
+    auto& seq_regs = main_worker.pipe_regs;
+    auto& seq_touched = main_worker.pipe_touched;
+    const bool task = *reinterpret_cast<const PacketKind*>(data) == PacketKind::Task;
+    if (!task) {
+        const auto& packet = *reinterpret_cast<const DrawPacket*>(data);
+        const u8* in = data + sizeof(DrawPacket);
+        const auto* blocks = reinterpret_cast<const u16*>(in);
+        in += AlignPacket(packet.num_blocks * sizeof(u16));
+        if (packet.regs_reset) {
+            Gcn::ResetRegs(seq_regs, seq_touched);
+        }
+        for (u32 i = 0; i < packet.num_blocks; ++i) {
+            std::memcpy(seq_regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords, in,
+                        Gcn::RegDirty::BlockWords * sizeof(u32));
+            seq_touched.marks.blocks.set(blocks[i]);
+            in += Gcn::RegDirty::BlockWords * sizeof(u32);
+        }
+    }
+    const bool occlusion_open = occlusion && occlusion->QueryOpen();
+    const bool follows = upscaler->FollowsFrame() && !PoolBeforeScene(task);
+    // BB_EXP_POOL_ORDERED_LANE: the in-order draws go to the pool's first lane instead of waiting
+    // for every worker here (the upscaler follows them there; the display pass stays here, below).
+    const bool ordered = follows && !occlusion_open && !task && OrderedLaneReady();
+    if (static const bool stats = bb_env_on("BB_EXP_POOL_BEFORE_SCENE_STATS") != 0;
+        stats && (occlusion_open || follows)) {
+        // Why a packet stays here: an open occlusion query, a task, the lane not ready yet.
+        static u64 counts[4]{};
+        static auto last = std::chrono::steady_clock::now();
+        ++counts[ordered ? 3 : occlusion_open ? 0 : task ? 1 : 2];
+        if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(10)) {
+            std::printf("In-order packets: %llu occlusion, %llu tasks, %llu lane not ready, %llu to the lane\n",
+                        (unsigned long long)counts[0], (unsigned long long)counts[1],
+                        (unsigned long long)counts[2], (unsigned long long)counts[3]);
+            counts[0] = counts[1] = counts[2] = counts[3] = 0;
+            last = now;
+        }
+    }
+    // With the in-order lane, a task goes on to the task handling below: it waits for every worker
+    // there, except the signal tasks (BB_PASS_POOL_TASKS=signals), which need not wait in the scene.
+    const bool lane_tasks = OrderedLaneReady();
+    if ((occlusion_open || (follows && !(task && lane_tasks))) && !ordered) {
         if (open_pass != nullptr) {
             pass_runner->Close(open_pass);
             open_pass = nullptr;
             PassPool::EndPass();
         }
-        SeqWait(*pass_runner, reinterpret_cast<const void*>(3)); // in-order draws (+0x3)
+        // In-order draws (+0x3); a task by its function.
+        SeqWait(*pass_runner, task ? reinterpret_cast<const void*>(
+                                         reinterpret_cast<const TaskPacket*>(data)->task)
+                                   : reinterpret_cast<const void*>(3));
         return false;
     }
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
@@ -2105,6 +2153,19 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
                 }
                 return false;
             }
+            // BB_EXP_POOL_DMA_TASK=1 (T2.3): a DMA_DATA is a GPU fill or copy recorded after the
+            // segments of the passes before it (the CPU only waits for the copy threads): it runs here
+            // without waiting for the workers, under the pool's owners lock (RunDrawPacket).
+            static const bool dma_task = bb_env_on("BB_EXP_POOL_DMA_TASK") != 0;
+            if (dma_task && task == &BbCp::Tasks::DmaDataTask) {
+                if (open_pass != nullptr) {
+                    pass_runner->Close(open_pass);
+                    open_pass = nullptr;
+                    PassPool::EndPass();
+                }
+                task_under_owners = true;
+                return false;
+            }
         }
         // A task runs here, in order: after every packet handed over so far.
         if (open_pass != nullptr) {
@@ -2116,23 +2177,7 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         PassPool::EndPass();
         return false;
     }
-    // Stage B keeps main_worker's registers current with every packet: it cuts the passes by
-    // them and hands a pass its start state.
-    auto& seq_regs = main_worker.pipe_regs;
-    auto& seq_touched = main_worker.pipe_touched;
     const auto& packet = *reinterpret_cast<const DrawPacket*>(data);
-    const u8* in = data + sizeof(DrawPacket);
-    const auto* blocks = reinterpret_cast<const u16*>(in);
-    in += AlignPacket(packet.num_blocks * sizeof(u16));
-    if (packet.regs_reset) {
-        Gcn::ResetRegs(seq_regs, seq_touched);
-    }
-    for (u32 i = 0; i < packet.num_blocks; ++i) {
-        std::memcpy(seq_regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords, in,
-                    Gcn::RegDirty::BlockWords * sizeof(u32));
-        seq_touched.marks.blocks.set(blocks[i]);
-        in += Gcn::RegDirty::BlockWords * sizeof(u32);
-    }
     const bool dispatch =
         packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch;
     // The display pass is the frame boundary (upscaler, frame generation, the jitter phase): it
@@ -2149,7 +2194,7 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
     }
     const bool starts =
         (!dispatch && PassPool::StartsPass(PassPool::TargetSignature(seq_regs))) ||
-        open_pass == nullptr;
+        open_pass == nullptr || open_pass_ordered != ordered;
     if (starts) {
         if (open_pass != nullptr) {
             pass_runner->Close(open_pass);
@@ -2159,7 +2204,8 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         if (!scheduler.IsRecordingDeferred()) {
             scheduler.KickRecording();
         }
-        open_pass = pass_runner->Open(seq_regs, seq_touched);
+        open_pass = pass_runner->Open(seq_regs, seq_touched, ordered);
+        open_pass_ordered = ordered;
         static const bool flush_on_full = [] {
             const char* env = bb_env("BB_PASS_POOL_TASKS");
             return env && std::strcmp(env, "signals") == 0 && !bb_env_on("BB_EXP_NO_FLUSH_FULL");
@@ -2172,13 +2218,17 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
             if (!scheduler.IsRecordingDeferred()) {
                 scheduler.KickRecording();
             }
-            open_pass = pass_runner->Open(seq_regs, seq_touched);
+            open_pass = pass_runner->Open(seq_regs, seq_touched, ordered);
+            open_pass_ordered = ordered;
         }
         if (open_pass == nullptr) {
             // No free segment in this submission: the packet runs here, after the worker.
             SeqWait(*pass_runner, reinterpret_cast<const void*>(2));
             return false;
         }
+    }
+    if (dispatch && PassDeps::Enabled()) {
+        PassDeps::WritesBuffers(open_pass->order); // a compute pass: later passes wait for it
     }
     pass_runner->Append(open_pass, data, size, draw_pipe->RunningPacket());
     return true;
@@ -2222,6 +2272,11 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     self.W().stage_b_packet = self.draw_pipe->RunningPacket();
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         BB_SECTION(Task);
+        // T2.3: a task RoutePacket let run past the workers holds their owners lock meanwhile.
+        std::optional<PassPoolCaches::Scope> owners;
+        if (std::exchange(self.task_under_owners, false)) {
+            owners.emplace();
+        }
         self.buffer_cache.NewPacket();
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
         if (PassPool::StreamEnabled()) {
@@ -2690,3 +2745,60 @@ void CheckDump(VAddr address, u64 size, const std::function<bool(u64)>& tick_don
     }
 }
 } // namespace Vulkan::InPlaceReads
+
+namespace Vulkan {
+
+bool Rasterizer::PoolBeforeScene(bool task) {
+    // The upscaler's per-draw work (scene colour, transparents, the reactive mask, the upscale,
+    // the UI) starts at the frame's first draw into the scene colour; shadows, the G-buffer and
+    // the lighting before it do not need the frame in order. The display pass ends the frame.
+    static const bool on = bb_env_on("BB_EXP_POOL_BEFORE_SCENE") != 0;
+    const VAddr scene = upscaler->SceneColorAddress();
+    const auto& regs = main_worker.pipe_regs;
+    if (!task && regs.color_buffers[0]) {
+        const VAddr color = regs.color_buffers[0].Address();
+        if (FrameCapture::IsDisplayBuffer(color)) {
+            if (scene_phase) {
+                // The frame ends: OrderedLaneReady counts the frames with the same scene colour.
+                steady_frames = scene == steady_scene ? steady_frames + 1 : 0;
+                steady_scene = scene;
+            }
+            scene_phase = false; // the next packet starts the next frame
+            return false;
+        }
+        if (color == scene) {
+            scene_phase = true;
+        }
+    }
+    if (!on) {
+        return false;
+    }
+    const bool pooled = scene != 0 && !scene_phase;
+    static const bool stats = bb_env_on("BB_EXP_POOL_BEFORE_SCENE_STATS") != 0;
+    if (stats) {
+        static u64 counts[2]{};
+        static auto last = std::chrono::steady_clock::now();
+        ++counts[pooled ? 1 : 0];
+        if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(10)) {
+            std::printf("Pool before scene: %llu packets to the pool, %llu in order\n",
+                        (unsigned long long)counts[1], (unsigned long long)counts[0]);
+            counts[0] = counts[1] = 0;
+            last = now;
+        }
+    }
+    return pooled;
+}
+
+} // namespace Vulkan
+
+namespace Vulkan {
+
+bool Rasterizer::OrderedLaneReady() const {
+    // The upscaler waits for the GPU only when it makes or remakes its images (first frames, a
+    // preset or resolution change); a pass worker must never wait (its open segment holds the
+    // submission back). Two seconds with the same scene colour: its images exist.
+    static const bool on = bb_env_on("BB_EXP_POOL_ORDERED_LANE") != 0;
+    return on && steady_frames >= 120;
+}
+
+} // namespace Vulkan

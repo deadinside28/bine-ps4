@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The texture cache: construction, lookup, overlap resolution, bindings and samplers.
 #include "textures/texture_cache.h"
+#include "render/pass_deps.h"
 #include "gnm_lib/bbport_gnm_census.h"
 #include "shim/bb_env.h"
 #include "textures/image_spares.h"
@@ -145,12 +146,18 @@ ImageId TextureCache::InsertImage(const ImageInfo& bine_info) {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& bine_desc, bool bine_exactFmt) {
+    // BB_EXP_PASS_DEPS: an earlier pass drawing into these bytes is recorded first (before the lock).
+    if (Image::binding_lane != 0 && Vulkan::PassDeps::Enabled()) {
+        Vulkan::PassDeps::WaitForWriters(bine_desc.info.guest_address,
+                                         std::max<u64>(bine_desc.info.guest_size, 1));
+    }
     // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
     // holds the cache lock (one lock: two locks taken in either order deadlocked).
     std::unique_lock draw_lock{mutex, std::defer_lock};
     if (Image::binding_lane != 0) {
         draw_lock.lock();
     }
+    const Vulkan::PassDeps::NoWait no_deps_inside; // a nested lookup holds the cache lock
     const ImageInfo& bine_info = bine_desc.info;
     ASSERT(bine_info.guest_address != 0);
     std::scoped_lock bine_lock{mutex};
@@ -494,6 +501,7 @@ ImageId TextureCache::FindImageLayer(VAddr bine_address, size_t bine_size, u32& 
     if (Image::binding_lane != 0) {
         draw_lock.lock();
     }
+    const Vulkan::PassDeps::NoWait no_deps_inside; // a nested lookup holds the cache lock
     ImageId bine_found{};
     ForEachImageInRegion(bine_address, bine_size, [&](ImageId bine_id, Image& bine_image) {
         const auto& bine_info = bine_image.info;
@@ -513,12 +521,16 @@ ImageId TextureCache::FindImageLayer(VAddr bine_address, size_t bine_size, u32& 
 }
 
 ImageId TextureCache::FindImageFromRange(VAddr bine_address, size_t bine_size, bool bine_ensureValid) {
+    if (Image::binding_lane != 0 && Vulkan::PassDeps::Enabled()) {
+        Vulkan::PassDeps::WaitForWriters(bine_address, std::max<u64>(bine_size, 1));
+    }
     // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
     // holds the cache lock (one lock: two locks taken in either order deadlocked).
     std::unique_lock draw_lock{mutex, std::defer_lock};
     if (Image::binding_lane != 0) {
         draw_lock.lock();
     }
+    const Vulkan::PassDeps::NoWait no_deps_inside; // a nested lookup holds the cache lock
     ImageIds bine_candidates;
     ForEachImageInRegion(bine_address, bine_size, [&](ImageId bine_id, Image& bine_image) {
         if (bine_image.info.skip_levels != 0) {
@@ -557,6 +569,7 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
     if (Image::binding_lane != 0) {
         draw_lock.lock();
     }
+    const Vulkan::PassDeps::NoWait no_deps_inside; // a nested lookup holds the cache lock
     Image& bine_image = slot_images[bine_imageId];
     WatchImage(bine_image, bine_refresh ? "texture (refresh)" : "texture (no refresh)");
     if (bine_desc.type == BindingType::Storage) {
@@ -639,6 +652,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc&
     if (Image::binding_lane != 0) {
         draw_lock.lock();
     }
+    const Vulkan::PassDeps::NoWait no_deps_inside; // a nested lookup holds the cache lock
     Image& bine_image = slot_images[bine_imageId];
     BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
     WatchImage(bine_image, "render target");
@@ -671,6 +685,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& 
     if (Image::binding_lane != 0) {
         draw_lock.lock();
     }
+    const Vulkan::PassDeps::NoWait no_deps_inside; // a nested lookup holds the cache lock
     Image& bine_image = slot_images[bine_imageId];
     BbGnmCensus::NoteGpuTarget(bine_image.info.guest_address, bine_image.info.guest_size);
     WatchImage(bine_image, "depth target");
