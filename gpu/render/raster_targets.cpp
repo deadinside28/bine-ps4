@@ -5,6 +5,7 @@
 
 #include <bit>
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "render/settled_census.h"
 #include "render/raster_internal.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"
@@ -1039,6 +1040,9 @@ void Rasterizer::ApplyTargetRedirect(RenderState& bine_state, const TargetRedire
 
 RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* bine_pipeline,
                                               DrawBindingContext& bine_ctx) {
+    if (SettledCensus::Enabled()) {
+        SettledCensus::OnFullBegin();
+    }
     auto& bine_cbDescs = bine_ctx.cb_descs;
     auto& bine_dbDesc = bine_ctx.db_desc;
     auto& bine_pushData = bine_ctx.push_data;
