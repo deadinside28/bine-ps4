@@ -699,6 +699,35 @@ DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 c
     return out;
 }
 
+DirectSlice ResolveChunkOnly(u64 address, u32 size, u64 storage_alignment, u64 cache_generation) {
+    DirectSlice out{};
+    out.reject = RejectReason::Unconfirmed;
+    if (size == 0 || size > kMaxConstBytes || address == 0 || address >= kAddrLimit ||
+        size > kAddrLimit - address) {
+        return out;
+    }
+    EnsureTables();
+    if (!g_slabs) {
+        return out;
+    }
+    const u64 c0 = address >> kChunkShift;
+    const u64 c1 = (address + size - 1u) >> kChunkShift;
+    const BbLayer::MemorySource* src0 = nullptr;
+    u64 chunk_off0 = 0;
+    if (c1 != c0 || !LookupChunkSource(c0, cache_generation, src0, chunk_off0)) {
+        return out;
+    }
+    const u64 direct_offset = chunk_off0 + (address & kChunkMask);
+    if (storage_alignment > 1 && (direct_offset & (storage_alignment - 1ull)) != 0) {
+        return out;
+    }
+    out.source = src0;
+    out.offset = direct_offset;
+    out.ring_id = MakeRingId(src0);
+    out.reject = RejectReason::None;
+    return out;
+}
+
 void NoteStageARead(u64 address, u64 size, u64 packet) {
     EnsureTables();
     if (!g_pkt_chunks || size == 0 || packet == 0 || address >= kAddrLimit) {
