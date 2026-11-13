@@ -473,7 +473,12 @@ void Scheduler::KickRecording(bool force) {
         MaybeSplit();
     }
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
-    if (!force && S().full_chunks.empty() && CurrentChunk().Size() < 32 * 1024) {
+    // BB_KICK_BYTES: a sleeping recorder is woken per batch, a futex call each. Default 128 KiB on
+    // integrated GPUs (Steam Deck inFAMOUS: 8.85 -> 9.1 FPS), 32 KiB on discrete ones (PC: 128 KiB
+    // was 2 % slower: the GPU waits for the first batch).
+    static const u64 kick_bytes = u64(std::max<long long>(
+        bb_env_int("BB_KICK_BYTES", instance.IsIntegrated() ? 128 * 1024 : 32 * 1024), 4096));
+    if (!force && S().full_chunks.empty() && CurrentChunk().Size() < kick_bytes) {
         return;
     }
     HandOver();
