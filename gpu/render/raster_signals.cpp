@@ -396,12 +396,16 @@ bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
     return true;
 }
 
-bool Rasterizer::PipeSignals() const {
+bool Rasterizer::PipeSignalsEnabled() const {
     static const bool enabled = [] {
         const char* env = bb_env("BB_PIPE_SIGNALS");
         return !env || env[0] != '0';
     }();
-    return enabled && UseDrawPipe() && OnStageA();
+    return enabled && UseDrawPipe();
+}
+
+bool Rasterizer::PipeSignals() const {
+    return PipeSignalsEnabled() && OnStageA();
 }
 
 void Rasterizer::SubmitForSignals() {
@@ -546,7 +550,9 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
             if (result == vk::Result::eTimeout && !scheduler.IsSubmitted(tick) &&
                 std::chrono::steady_clock::now() - asked_at >= std::chrono::milliseconds(50)) {
                 asked_at = std::chrono::steady_clock::now();
-                if (PipeSignals()) {
+                // The signal thread (never stage A): PipeSignals() was always false here, and
+                // every request drained the draw pipe (~55/s with the pass pool).
+                if (PipeSignalsEnabled()) {
                     // An ordered task: the draw pipe need not be drained for it.
                     liverpool->SendLightCommand([this] { RequestSignalFlush(); });
                 } else {

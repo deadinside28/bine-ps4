@@ -312,6 +312,9 @@ public:
     /// handed to the draw recording thread as ordered tasks instead of that thread being drained
     /// first (the GPU command thread waited for it ~15 times a frame and the GPU ran dry meanwhile).
     bool PipeSignals() const;
+    /// BB_PIPE_SIGNALS with the draw pipe, asked from any thread (the signal thread): stage A then
+    /// queues the flush as an ordered task (SendLightCommand) instead of draining the pipe for it.
+    bool PipeSignalsEnabled() const;
     /// Stage A: the fences the recording thread ran up to `position` are in the signal queue (or
     /// written): a fence it ran but holds still (PublishSignals) is not visible there yet.
     bool SignalsPublished(u64 bine_position) const;
