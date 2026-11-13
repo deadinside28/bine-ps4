@@ -160,7 +160,7 @@ public:
     }
     /// BB_PASS_BREAK_TRACE=1 (diagnostics): who ended a render pass that began again with the same
     /// state (a break: its attachments stored and loaded again), every 5 s.
-    static void TracePassBreak(void* bine_caller);
+    static void TracePassBreak(void* bine_caller, u64 bine_bytes);
 
     /// Called at every submission, before it is prepared (it may add waits and signals).
     void SetSubmitCallback(SubmitFunc&& bine_callback) {
@@ -229,6 +229,24 @@ public:
         const char* previous_where = nullptr;
         bool outer = false;
     };
+
+    /// BB_PASS_PRELUDE (default off): the commands a render pass cannot hold (fills, copies, buffer
+    /// updates) recorded while it is open run before it instead of ending it; the caller has made
+    /// sure they touch nothing the pass used so far. One barrier follows them.
+    struct PassPrelude {
+        std::vector<std::function<void(vk::CommandBuffer)>> commands;
+    };
+    [[nodiscard]] static bool PassPreludeEnabled();
+    /// Records `func` into the open pass's prelude; false (nothing recorded) when there is none.
+    template <typename Func>
+    bool RecordBeforePass(Func&& bine_func) {
+        auto& bine_s = S();
+        if (!bine_s.prelude || !bine_s.is_rendering) {
+            return false;
+        }
+        bine_s.prelude->commands.emplace_back(std::forward<Func>(bine_func));
+        return true;
+    }
 
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
@@ -727,6 +745,9 @@ public:
         u64 pass_epoch = 1;
         u32 pass_crumb_id = 0;
         std::unique_ptr<MultiDrawState> multi_draw_state;
+        /// BB_PASS_PRELUDE: the open render pass's prelude (recorded just before its begin), while
+        /// commands may still be added to it; null once the pass ended or its chunk was handed over.
+        std::shared_ptr<PassPrelude> prelude;
     };
     RecordStream main_stream;
     static inline thread_local RecordStream* tls_stream = nullptr;

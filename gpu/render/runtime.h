@@ -156,6 +156,19 @@ private:
     void PrepareTransfer(VideoCore::Image* src, VideoCore::Image* dst,
                          vk::PipelineStageFlags2 stage, bool extra_flush = false);
 
+    /// BB_PASS_PRELUDE: whether a transfer write of [offset, offset + size) of `dst` may run before
+    /// the open render pass instead of ending it: nothing since the last barrier read or wrote the
+    /// range (the pass's draws included), and no earlier prelude command of this pass wrote it.
+    /// True notes the range as written by the prelude.
+    bool TakePreludeWrite(const VideoCore::Buffer* dst, u64 offset, u64 size);
+    struct PreludeWrite {
+        const VideoCore::Buffer* buffer;
+        u64 offset;
+        u64 size;
+    };
+    std::vector<PreludeWrite> prelude_writes;
+    u64 prelude_pass_serial = ~0ull;
+
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;
     const Instance& instance;
@@ -172,6 +185,7 @@ public:
         vk::PipelineStageFlags2 pending_stages{};  ///< of accesses since the last barrier
         vk::AccessFlags2 pending_writes{};         ///< their write accesses
         bool global_write = false;                 ///< AccessGlobal wrote since the last barrier
+        bool global_read = false; ///< AccessGlobal read (no range) since the last barrier
         bool unknown_write = false;                ///< a buffer write not known by the game's address
         AccessTracker guest_writes;                ///< binding writes by the game's address
     };

@@ -167,6 +167,9 @@ bool Runtime::PagedReadNeedsBarrier(VAddr address, u64 size) const {
 
 void Runtime::AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
     B().pending_stages |= stage;
+    if (access & AccessBit::eShaderRead) {
+        B().global_read = true;
+    }
     if (access & AccessBit::eShaderWrite) {
         B().pending_writes |= AccessBit::eShaderWrite;
         B().global_write = true;
@@ -231,6 +234,7 @@ void Runtime::FlushBarriers() {
     B().accesses.Clear();
     B().guest_writes.Clear();
     B().global_write = false;
+    B().global_read = false;
     B().unknown_write = false;
 }
 
@@ -333,7 +337,37 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     }
 }
 
+bool Runtime::TakePreludeWrite(const VideoCore::Buffer* dst, u64 offset, u64 size) {
+    if (!Scheduler::PassPreludeEnabled() || !scheduler.IsRendering() || tls_barriers != nullptr) {
+        return false;
+    }
+    if (const u64 serial = scheduler.RenderPassSerial(); serial != prelude_pass_serial) {
+        prelude_pass_serial = serial;
+        prelude_writes.clear();
+    }
+    // A paged binding read some range of the game's memory: it may be this one.
+    if (B().global_read || IsBufferAccessed(dst, offset, size, true)) {
+        return false;
+    }
+    for (const auto& write : prelude_writes) {
+        if (write.buffer == dst && offset < write.offset + write.size &&
+            write.offset < offset + size) {
+            return false;
+        }
+    }
+    prelude_writes.push_back({dst, offset, size});
+    return true;
+}
+
 void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
+    // BB_PASS_PRELUDE: before the open pass, which then goes on (its later draws see the fill
+    // through the prelude's barrier; nothing it recorded so far touched the range).
+    if (TakePreludeWrite(dst, offset, size) &&
+        scheduler.RecordBeforePass([dst = dst->Handle(), offset, size, value](vk::CommandBuffer cmdbuf) {
+            cmdbuf.fillBuffer(dst, offset, size, value);
+        })) {
+        return;
+    }
     scheduler.EndRendering();
     if (IsBufferAccessed(dst, offset, size, true)) {
         FlushBarriers();
