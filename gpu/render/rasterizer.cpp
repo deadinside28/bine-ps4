@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <filesystem>
+#include "render/settled_census.h"
 #include "render/pass_runner.h"
 #include "render/raster_internal.h"
 #include "render/bindless.h"
@@ -252,6 +253,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
+    std::optional<SettledCensus::Draw> settled_census;
+    if (SettledCensus::Enabled()) {
+        settled_census.emplace();
+    }
     if (PassMt::Enabled()) {
         PassMt::NoteDraw();
         // Before this draw's first BindResources: a generation move during it must reject the

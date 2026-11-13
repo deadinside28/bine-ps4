@@ -11,6 +11,7 @@
 
 #include "bbport_toggles.h"
 #include "render/gcn_to_vk.h"
+#include "render/settled_census.h"
 #include "render/vk_gpu_profiler.h"
 #include "textures/blitter.h"
 #include "upscale/vk_scene_resolution.h"
@@ -178,6 +179,9 @@ void Runtime::FlushBarriers() {
     if (!memory && B().image_barriers.empty()) {
         return;
     }
+    if (SettledCensus::Enabled()) {
+        SettledCensus::OnFlush();
+    }
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
     const bool was_rendering = scheduler.IsRendering();
     scheduler.EndRendering();
@@ -225,7 +229,11 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
     }
     const size_t before = B().image_barriers.size();
     image->GetBarriers(B().image_barriers, dst_layout, dst_access, dst_stage, range);
-    return B().image_barriers.size() != before;
+    const bool transitioned = B().image_barriers.size() != before;
+    if (transitioned && SettledCensus::Enabled()) {
+        SettledCensus::OnTransit();
+    }
+    return transitioned;
 }
 
 Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,
