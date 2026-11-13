@@ -1270,6 +1270,13 @@ private:
     /// packet's ordinary-memory blob: the CPU-side descriptor resolution reads the live guest
     /// table instead (a dump over it waits for this packet, WaitForPendingReads).
     static constexpr VAddr RingRootRingOnly = ~VAddr{0};
+    /// BB_STAGE_MEMO (render/stage_memo.h): one CollectRingBindings call's lookup, replay or
+    /// capture of the stage's bindings and pending-read notes.
+    class StageMemoRun;
+    /// While a StageMemoRun captures (stage A): the pending reads noted, and whether a GPU write
+    /// was noted (a stage that notes one is not replayed).
+    static inline thread_local std::vector<std::pair<VAddr, u64>>* tls_read_notes = nullptr;
+    static inline thread_local bool tls_gpu_write_noted = false;
     /// The flat user-data record of a v2 stage: stage A copies it into the ring, stage B binds
     /// it without a stream copy. Not a buffer resource of the stage.
     static constexpr u32 FlatRingIndex = ~0u;

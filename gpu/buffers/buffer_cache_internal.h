@@ -15,6 +15,8 @@
 #include <map>
 #include <mutex>
 #include <vector>
+
+#include "buffers/gpu_write_epoch.h"
 #include "bbport_toggles.h"
 #include "common/types.h"
 #include "core/emulator_settings.h"
@@ -67,6 +69,7 @@ struct GpuWriteTicks {
         last_address = address;
         last_size = size;
         last_tick = tick;
+        BbGpuWriteEpoch::Bump();
         auto& table = size <= FineLimit ? fine : coarse;
         for (u64 page = address >> table.shift; page <= (address + size - 1) >> table.shift;
              ++page) {

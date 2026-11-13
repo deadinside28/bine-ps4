@@ -7,6 +7,7 @@
 
 
 #include <chrono>
+#include "buffers/gpu_write_epoch.h"
 #include "memory/chunk_epoch.h"
 #include "shim/bb_env.h"
 #include <array>
@@ -674,6 +675,7 @@ void BufferCache::NoteGpuWrite(VAddr addr, u64 size) {
         BbGnmCensus::EndAccounting(census, addr, size);
         return;
     }
+    BbGpuWriteEpoch::Bump();
     gpu_written_bytes.Add({addr, addr + size});
     // Blocks the GPU already writes in place move to VRAM once they are all known data.
     for (u64 block = addr >> block_shift; block <= (addr + size - 1) >> block_shift; ++block) {

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "bbport_toggles.h"
+#include "buffers/gpu_write_epoch.h"
 #include "core/emulator_settings.h"
 #include "memory/chunk_epoch.h"
 #include "memory/page_lock.h"
@@ -317,6 +318,7 @@ public:
         if (!is_written) {
             return;
         }
+        BbGpuWriteEpoch::Bump();
         ForEachRegion<false>(address, size, [](Region& r, u64 offset, u64 bytes) {
             r.Change<Side::Gpu, true>(r.Base() + offset, bytes);
             r.lock.unlock();
