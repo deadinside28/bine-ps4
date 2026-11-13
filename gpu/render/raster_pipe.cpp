@@ -1225,6 +1225,25 @@ void Rasterizer::CollectRingBindings(
             size <= VideoCore::BufferCache::STREAM_THRESHOLD &&
             sharp_size <= VideoCore::BufferCache::STREAM_THRESHOLD && !is_formatted &&
             !constants_in_place) {
+            // BB_EXP_TRUST_CONSTS (experiment, unsafe): bound where it is with no check and no
+            // pending-read note; what the per-binding work costs stage A (plan Ф0).
+            static const bool trust_consts = bb_env_on("BB_EXP_TRUST_CONSTS") != 0;
+            if (trust_consts && gnm_direct) {
+                const auto slice = BbGnmConsts::ResolveChunkOnly(
+                    address, u32(size), alignment,
+                    BbGnmConsts::MakeChunkCacheGeneration(
+                        buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
+                        BbLayer::GpuMemory::Get().SourceVersion()));
+                if (slice.reject == BbGnmConsts::RejectReason::None) {
+                    if (const VideoCore::Buffer* buffer =
+                            buffer_cache.GuestSourceBuffer(slice.source);
+                        buffer != nullptr && slice.offset + size <= buffer->SizeBytes()) {
+                        out.push_back({index, static_cast<u32>(size), RingDirect, address, 0, 0,
+                                       0, buffer, slice.offset});
+                        return;
+                    }
+                }
+            }
             // BB_GNM_DIRECT_CONSTS: a range already copied into the ring this tick (the memo's
             // ChunkEpoch stamp says the bytes did not change) is bound there: ~2 ns, no
             // TryResolveDirect per binding. The direct binding only helps the first bind. With

@@ -106,6 +106,12 @@ DirectSlice TryResolveDirect(std::uint64_t address, std::uint32_t size,
                              std::uint64_t current_submit_tick,
                              const std::function<bool(std::uint64_t)>& is_tick_free);
 
+/// BB_EXP_TRUST_CONSTS (experiment, unsafe): the chunk resolution of TryResolveDirect alone, with no
+/// readiness proof (the game may rewrite the bytes before the GPU reads them). Measures what the
+/// per-binding checks cost stage A.
+DirectSlice ResolveChunkOnly(std::uint64_t address, std::uint32_t size,
+                             std::uint64_t storage_alignment, std::uint64_t cache_generation);
+
 /// Collision-free 64-KiB chunk packet tracking (avoids hashed PendingReads false ConstRam waits).
 void NoteStageARead(std::uint64_t address, std::uint64_t size, std::uint64_t packet);
 void NoteStageBRead(std::uint64_t address, std::uint64_t size, std::uint64_t packet,
