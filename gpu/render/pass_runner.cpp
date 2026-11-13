@@ -48,6 +48,15 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
     }
     epoch_order = bb_env_on("BB_EXP_SUBMIT_NO_WAIT") != 0;
     ordered = bb_env_on("BB_PASS_POOL_ORDERED");
+    // Several workers recording out of pass order inside a guest submission that went out
+    // without waiting for them broke Bloodborne's frames (2026-11-13 PC, interleaved series: a
+    // static mesh lost from the load on in 2-3 runs of 6; with the passes started in order 6 of 6
+    // right, same FPS: the per-packet owners lock runs the workers one at a time anyway). Until
+    // the workers run in parallel (BB_PASS_POOL_LOCK=calls), they start their passes in order.
+    if (epoch_order && count > 1 && !ordered) {
+        ordered = true;
+        std::printf("Pass pool: submissions without waiting, %u workers: passes start in order\n", count);
+    }
     ordered_lane = bb_env_on("BB_EXP_POOL_ORDERED_LANE") && count > 1;
     content_transactions = VideoCore::ImageContent::Enabled();
     if (content_transactions) {

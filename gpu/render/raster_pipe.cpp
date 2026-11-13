@@ -2125,9 +2125,9 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         // The end of a guest submission runs here at once: its submission goes out only once
         // the open segments in it are recorded (SubmitAsync), and the mirror moves its callback
         // makes wait while passes are open (PassPoolCaches::PassesOpen).
-        // BB_EXP_SUBMIT_NO_WAIT=1 (experimental, off): 2026-11-13 Bloodborne PC with it: broken
-        // frames (stretched vertices, missing character) and one GPU hang in the copy shader; with
-        // the wait the frames are right. Cause not found yet.
+        // BB_EXP_SUBMIT_NO_WAIT=1 (experimental, off): with several workers recording out of pass
+        // order the frames broke (stretched vertices, a lost mesh; once a GPU hang in the copy
+        // shader): they start their passes in order then (PassRunner).
         static const bool no_wait = bb_env_on("BB_EXP_SUBMIT_NO_WAIT") != 0;
         if (task_fn == &SubmitForSignalsTask && no_wait && PassTasks::Enabled() && !occlusion_open) {
             if (open_pass != nullptr) {
