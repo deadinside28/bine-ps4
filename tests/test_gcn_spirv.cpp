@@ -328,6 +328,44 @@ void TestLoop() {
     Expect(Validate(words), "loop: module validates");
 }
 
+void TestLoopMultipleBreaks() {
+    // A rotated GCN loop header (the shape of Bloodborne's 42f2a521): 4: if SCC1 -> 12 (body)
+    // else 8 (guard); 8: if SCC0 -> 32 (break) else 12 (body); the body has two more breaks to
+    // the same exit and branches back to 4. Every path leaves through 32, so the header's
+    // post-dominator is the loop merge; the old structurer emitted 12 from the header's taken
+    // arm and again from the guard and the whole program fell back to the state machine. Three
+    // break edges must still end in one structural loop merge.
+    GcnInst set = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(set, 0, OperandField::LiteralConst, 0);
+    Dst(set, 0, OperandField::ScalarGPR, 0);
+    GcnInst header = Branch("S_CBRANCH_SCC1", 1); // 4 -> 12, else 8
+    GcnInst guard = Branch("S_CBRANCH_SCC0", 5);  // 8 -> 32, else 12
+    GcnInst body = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(body, 0, OperandField::LiteralConst, 1);
+    Dst(body, 0, OperandField::VectorGPR, 0);
+    GcnInst take_break = Branch("S_CBRANCH_SCC0", 3); // 16 -> 32, else 20
+    GcnInst body2 = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(body2, 0, OperandField::LiteralConst, 2);
+    Dst(body2, 0, OperandField::VectorGPR, 1);
+    GcnInst take_break2 = Branch("S_CBRANCH_SCC0", 1); // 24 -> 32, else 28
+    GcnInst back = Branch("S_BRANCH", -7);               // 28 -> 4
+    GcnInst after = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(after, 0, OperandField::LiteralConst, 3);
+    Dst(after, 0, OperandField::VectorGPR, 2);
+    GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{set,        header, guard,       body, take_break,
+                                     body2,      take_break2, back,  after, end};
+
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error)) {
+        return;
+    }
+    Expect(CountOpcode(words, spv::Op::OpSwitch) == 0,
+           "loop with several breaks: no state-machine switch");
+    Expect(Validate(words), "loop with several breaks: module validates");
+}
+
 void TestStateMachine() {
     // An irreducible SCC with two entries (0 -> 8 and 16 -> 4). s0 is defined in block 4 and
     // crosses the SCC join through a phi at 8; the state machine must keep it in a Function
@@ -4328,6 +4366,7 @@ int main() {
     TestMultiWordScalarLoad();
     TestSelectionWithPhi();
     TestLoop();
+    TestLoopMultipleBreaks();
     TestStateMachine();
     TestSharedMerge();
     TestSharedMergeWithLoop();
