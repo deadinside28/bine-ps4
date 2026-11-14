@@ -595,6 +595,12 @@ private:
     /// earlier packet's copy when the words are unchanged). render/v2_flat_ring.cpp.
     void CollectV2FlatRecord(const Shader::Info& bine_stage, u64 bine_alignment,
                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
+    /// Stage A (BB_V2_VSHARP_INPLACE): a read-only, unformatted v2 V# the GPU reads where the
+    /// game's memory is: a RingDirect entry (no ring copy, no readiness proof). False: the
+    /// caller binds it the old way. render/v2_vsharp_inplace.cpp.
+    bool CollectVsharpInPlace(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_sharpSize,
+                              bool bine_isWritten, bool bine_isFormatted,
+                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
     /// Stage A: decides whether the draw being packed writes the scene's camera space: the main
     /// G-buffer's extent, not screen-space (clip disabled), not its RG16F velocity pass and not
     /// the TAA replacement's UI/output target. Such a draw's viewport is shifted by the packet's

@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (302)
+## Tuning (303)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -400,6 +400,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
 | `BB_V2_UNIVERSAL_CAMERA` | =1 (default) / 0 / verify: the scene camera comes from the v2 vertex program's motion plan (the matrix its POS0 is built from) in a game without Bloodborne's 864-byte constants; =verify reads both in Bloodborne's G-buffer draws and prints the reprojection error of a frustum between them (Camera verify:), =0 keeps only the constants |
 | `BB_V2_UPSCALE_HINTS` | =0 (default on, with BB_SHADER_V2=on): the temporal upscaler tells sky, full-screen passes and translucent draws by the v2 programs' roles, not by draw size alone |
+| `BB_V2_VSHARP_INPLACE` | =0 (default off): =1 binds a read-only, unformatted v2 V# where the game's memory is (a RingDirect entry: no constant-ring copy, no ObtainBuffer on stage B, no per-binding BB_GNM_DIRECT_CONSTS proof; only a VRAM copy of the range and our own queued GPU writes keep it copied); =verify also hashes each such range when the draw is recorded and again once the GPU ran its tick (a lower bound: a read whose packet lands in a later tick can be checked early and counts as verified, reads registered after the check are counted as late), prints the ranges that changed before the GPU read them and returns those to the normal bind/copy path |
 | `BB_VBAO_BLUR` | =N (default 2, 0: raw): VBAO denoise taps per side |
 | `BB_VBAO_BLUR_DEPTH` | =f (default 0.05): relative depth difference that stops the VBAO blur |
 | `BB_VBAO_BLUR_NORMAL` | =f (default 8, 0 ignores normals): how sharply the VBAO blur stops at normal changes |
