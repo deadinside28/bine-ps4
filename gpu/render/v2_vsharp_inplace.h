@@ -23,6 +23,7 @@
 #include <functional>
 
 #include "common/types.h"
+#include "render/v2_vsharp_verify_diag.h"
 
 namespace Core {
 class MemoryManager;
@@ -81,7 +82,8 @@ void NoteRefusal(Refusal refusal);
 /// on. A lower bound, not a proof: a read whose packet lands in a later tick than `tick` can be
 /// hashed before the GPU reads it and then counts as verified.
 void NoteRead(Core::MemoryManager& memory, VAddr address, u64 size, u64 tick,
-              const std::function<void(std::function<void()>)>& signal_after_gpu);
+              const std::function<void(std::function<void()>)>& signal_after_gpu,
+              const Diag::BindMeta& meta = {});
 
 /// The bindings' outcome so far (its own 5 s window; `force` prints the final line at exit).
 void Report(bool force = false);

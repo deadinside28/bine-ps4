@@ -43,6 +43,7 @@ struct Read {
     VAddr address = 0;
     u64 size = 0;
     u64 hash = 0;
+    u32 diag_id = 0;
 };
 
 std::mutex batch_mutex;
@@ -209,13 +210,15 @@ bool Resolve(VideoCore::BufferCache& cache, VAddr address, u64 size, bool pendin
 }
 
 void NoteRead(Core::MemoryManager& memory, VAddr address, u64 size, u64 tick,
-              const std::function<void(std::function<void()>)>& signal_after_gpu) {
+              const std::function<void(std::function<void()>)>& signal_after_gpu,
+              const Diag::BindMeta& meta) {
     NoteVisible();
     const u64 bytes = std::min<u64>(size, VerifyBytes);
     if (size > VerifyBytes) {
         verify_large.fetch_add(1, std::memory_order_relaxed);
     }
-    Read read{address, bytes, HashBytes(memory, address, bytes)};
+    const u32 diag_id = Diag::CaptureSnapshot(memory, address, bytes, tick, meta);
+    Read read{address, bytes, HashBytes(memory, address, bytes), diag_id};
     std::shared_ptr<Batch> current;
     bool fresh = false;
     {
@@ -244,7 +247,7 @@ void NoteRead(Core::MemoryManager& memory, VAddr address, u64 size, u64 tick,
     // read is a contract violation; whatever it wrote after the read still differs here (the
     // check cannot tell the two apart, so it is conservative).
     Core::MemoryManager* memory_ptr = &memory;
-    signal_after_gpu([current, memory_ptr] {
+    signal_after_gpu([current, memory_ptr, tick] {
         std::vector<Read> reads;
         {
             std::scoped_lock lk{current->mutex};
@@ -257,6 +260,7 @@ void NoteRead(Core::MemoryManager& memory, VAddr address, u64 size, u64 tick,
                 continue;
             }
             verify_changed.fetch_add(1, std::memory_order_relaxed);
+            Diag::OnChanged(*memory_ptr, read.address, read.size, tick, read.diag_id);
             NoteUnstable(read.address, read.size);
             static std::atomic<u32> told{0};
             if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -317,6 +321,7 @@ void Report(bool force) {
         }
     }
     std::printf("\n");
+    Diag::ReportSummary(force);
 }
 
 } // namespace Vulkan::VsharpInPlace
@@ -325,7 +330,8 @@ namespace Vulkan {
 
 bool Rasterizer::CollectVsharpInPlace(u32 index, VAddr address, u64 size, u64 sharp_size,
                                       bool is_written, bool is_formatted,
-                                      boost::container::static_vector<RingBinding, MaxRingBindings>& out) {
+                                      boost::container::static_vector<RingBinding, MaxRingBindings>& out,
+                                      const Shader::Info* stage, const Gcn::Buffer* sharp) {
     using namespace VsharpInPlace;
     // Enabled() is the only caller's gate; counting refusals stays even for a written/formatted V#.
     if (out.size() >= out.capacity()) {
@@ -361,8 +367,19 @@ bool Rasterizer::CollectVsharpInPlace(u32 index, VAddr address, u64 size, u64 sh
     // GPU read.
     NotePendingRead(address, size);
     if (Verify()) {
+        Diag::BindMeta meta{};
+        if (stage != nullptr) {
+            meta.pgm_hash = stage->pgm_hash;
+            meta.sw_stage = u32(stage->sw_stage);
+        }
+        meta.desc_index = index;
+        meta.sharp_size = sharp_size;
+        if (sharp != nullptr) {
+            meta.stride = u32(sharp->stride);
+            meta.num_records = sharp->num_records;
+        }
         NoteRead(*memory, address, size, scheduler.CurrentTick(),
-                 [this](std::function<void()> check) { SignalAfterGpu(std::move(check)); });
+                 [this](std::function<void()> check) { SignalAfterGpu(std::move(check)); }, meta);
     }
     return true;
 }
