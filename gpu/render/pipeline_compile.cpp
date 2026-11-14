@@ -204,13 +204,19 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         select_regs && !indirect && !ShaderV2::OldSelectionForced();
     sel.draw_indirect_params = params;
     const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
-    if (fast && RegsState::Mode() != 2) {
+    // BB_PIPELINE_DRAW_MEMO=2: the memo's result is checked against the full selection below.
+    const bool check = RegsState::Mode() == 2 || DrawMemoMode() == 2;
+    if (fast && !check) {
         return fast;
     }
     sel.draw_indirect_params = params;
     if (!RefreshGraphicsKey(sel)) {
         if (fast) {
             ++remembered_mismatches;
+            if (check && remembered_mismatches < 16) {
+                std::printf("Pipeline selection check: remembered %p, full selection failed\n",
+                            (const void*)fast);
+            }
         }
         return nullptr;
     }
@@ -224,6 +230,12 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             RememberSelection(found->second.get());
         }
         return found->second.get();
+    }
+    if (fast && check && remembered_mismatches++ < 16) {
+        // The memo's state named a pipeline; the full selection names a key no pipeline was made
+        // for (the memo's key missed something that is in the pipeline key).
+        std::printf("Pipeline selection check: remembered %p, full selection has no pipeline for "
+                    "the key\n", (const void*)fast);
     }
     const bool skippable = AsyncSkippable(sel, indirect);
     if (const auto pending = pending_graphics.find(sel.graphics_key);
