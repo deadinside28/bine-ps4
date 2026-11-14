@@ -25,6 +25,7 @@
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
 #include "render/v2_flat_stats.h"
+#include "render/v2_vsharp_inplace.h"
 #include "buffers/gpu_write_epoch.h"
 #include "render/stage_memo.h"
 #include "render/stage_sig_census.h"
@@ -1371,6 +1372,7 @@ void Rasterizer::CollectRingBindings(
         // v1 buffer list to index). A plan buffer slot outside NUM_BUFFERS is only accepted on a
         // host whose storage alignment needs no PushData::buf_offsets (BindablePlan), and the
         // descriptor count stays below the reserved root range by construction.
+        const bool vsharp_inplace = VsharpInPlace::Enabled();
         ASSERT_MSG(v2_descriptors.size() <= V2RootRingBase,
                    "v2 plan has %zu descriptors, past the root index range", v2_descriptors.size());
         const auto flat = stage.FlatUserData();
@@ -1417,13 +1419,23 @@ void Rasterizer::CollectRingBindings(
                 (resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
                                    GcnV2::Plan::UsageAtomic)) != 0;
             probe_camera(desc_index, is_written, address, size);
+            const bool is_formatted = (resource.usage & GcnV2::Plan::UsageFormatted) != 0;
+            // BB_V2_VSHARP_INPLACE: a read-only, unformatted V# whose bytes the GPU reads where
+            // they are: no ring copy and no per-binding readiness proof (the console contract:
+            // the game does not write what the GPU has not read yet). Only what is ours stays
+            // checked per binding — a VRAM copy of the range and our own queued GPU writes.
+            // A written or formatted V# is refused here and counted by its reason.
+            if (vsharp_inplace &&
+                CollectVsharpInPlace(desc_index, address, size, sharp_size, is_written,
+                                     is_formatted, out)) {
+                continue;
+            }
             // The V# counts as written when the plan writes, stores or atomically updates it.
             // Its bytes are the next work's: note the range instead of copying stale words.
             if (is_written) {
                 NotePendingGpuWrite(address, size);
                 continue;
             }
-            const bool is_formatted = (resource.usage & GcnV2::Plan::UsageFormatted) != 0;
             collect_buffer(desc_index, address, size, sharp_size, false, is_formatted);
         }
     }
@@ -2624,6 +2636,8 @@ void Rasterizer::PrintPipeStats() {
     if (seconds < 5.0) {
         return;
     }
+    // BB_V2_VSHARP_INPLACE: how the v2 V# bindings are placed, with the window's other stats.
+    VsharpInPlace::Report();
     const u64 tsc = __rdtsc();
     const double cycles = double(tsc - last_tsc);
     const u64 busy = draw_pipe->busy_cycles.load(std::memory_order_relaxed);

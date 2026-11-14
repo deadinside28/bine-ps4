@@ -928,9 +928,16 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlaceUncached(V
     }
     const auto* chunk = static_cast<const BbGuestMemory::Chunk*>(span->source->owner);
     auto& buffer = chunk_buffers[chunk->index % chunk_buffers.size()];
-    if (!buffer) {
+    if (!buffer || chunk_buffer_owner[chunk->index % chunk_buffers.size()] != chunk->index) {
+        // A live buffer of another chunk (indexes repeat modulo the slot count) names other
+        // memory: leave the range to the ordinary path instead (as GuestChunkSource does).
+        if (buffer) {
+            return std::nullopt;
+        }
         buffer = std::make_unique<Buffer>(instance, chunk->size, chunk->memory,
                                           fmt::format("bbport guest memory {:#x}", chunk->phys));
+        buffer->is_chunk_buffer = true;
+        chunk_buffer_owner[chunk->index % chunk_buffers.size()] = chunk->index;
     }
     return std::pair<const Buffer*, u64>{buffer.get(), span->offset};
 }
