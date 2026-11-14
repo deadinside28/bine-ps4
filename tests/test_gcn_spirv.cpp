@@ -44,6 +44,7 @@
 #include "shader/v2/inject.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
+#include "shader/v2/pipeline.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/upscale_hints.h"
 #include "shader/v2/spirv/spirv.h"
@@ -4853,6 +4854,205 @@ void TestMultistageSet0Bindings() {
            "multistage: a ninth buffer of a tessellation stage is refused");
 }
 
+void TestTableWritableAndFormattedModule() {
+    // (a) TableCompatible capability flags and dynamic Buffer refusal.
+    {
+        Plan::Plan plan;
+        Plan::Resource r{};
+        r.slot = 0;
+        r.kind = Plan::ResourceKind::Buffer;
+        r.usage = Plan::UsageLoad | Plan::UsageStore;
+        plan.resources.push_back(r);
+        Expect(!Spirv::TableCompatible(plan, false, false),
+               "table compat: writable buffer refused by default");
+        Expect(Spirv::TableCompatible(plan, true, false),
+               "table compat: allow_writable accepts store buffer");
+        plan.dynamic.push_back(Plan::DynamicUse{Plan::ResourceKind::Buffer,
+                                                Plan::DynamicReason::None, 1});
+        Expect(!Spirv::TableCompatible(plan, true, false),
+               "table compat: dynamic Buffer refuses allow_writable");
+    }
+    {
+        Plan::Plan plan;
+        Plan::Resource r{};
+        r.slot = 0;
+        r.kind = Plan::ResourceKind::Buffer;
+        r.usage = Plan::UsageLoad | Plan::UsageAtomic;
+        plan.resources.push_back(r);
+        Expect(!Spirv::TableCompatible(plan, false, false),
+               "table compat: atomic buffer refused by default");
+        Expect(Spirv::TableCompatible(plan, true, false),
+               "table compat: allow_writable accepts atomic buffer");
+    }
+    {
+        Plan::Plan plan;
+        Plan::Resource r{};
+        r.slot = 0;
+        r.kind = Plan::ResourceKind::Buffer;
+        r.usage = Plan::UsageLoad | Plan::UsageFormatted;
+        plan.resources.push_back(r);
+        Expect(!Spirv::TableCompatible(plan, false, false),
+               "table compat: formatted buffer refused by default");
+        Expect(Spirv::TableCompatible(plan, false, true),
+               "table compat: allow_formatted accepts formatted buffer");
+    }
+
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+
+    // (b) V2Table BUFFER_STORE_DWORD, BUFFER_STORE_BYTE, BUFFER_STORE_SHORT.
+    for (const auto& [name, size] : {std::pair{"BUFFER_STORE_DWORD", 4u},
+                                     std::pair{"BUFFER_STORE_BYTE", 1u},
+                                     std::pair{"BUFFER_STORE_SHORT", 2u}}) {
+        const GcnInst store = MakeBufferStore(name, size);
+        const std::vector<GcnInst> insts{store, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/false),
+               std::string(name) + " table: plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        const std::string what = std::string(name) + " table: ";
+        Expect(ok, what + "SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), what + "module validates");
+            Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+                   what + "declares PhysicalStorageBufferAddresses");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::TableSet,
+                                        Shader::AbiV2::TableBinding),
+                   what + "binds V2Table");
+            Expect(!HasDescriptorBinding(words, 0, 0), what + "no set-0 StorageBuffer");
+            Expect(CountOpcode(words, spv::Op::OpSelectionMerge) >= 1,
+                   what + "has bounds guard selection merge");
+            if (size == 1 || size == 2) {
+                Expect(HasCapability(words, size == 1 ? spv::Capability::StorageBuffer8BitAccess
+                                                      : spv::Capability::StorageBuffer16BitAccess),
+                       what + "declares 8/16-bit storage capability");
+            }
+        }
+    }
+
+    // (c) V2Table BUFFER_ATOMIC_ADD with GLC=1.
+    {
+        GcnInst add = Make("BUFFER_ATOMIC_ADD", Encoding::MUBUF, InstCategory::VectorMemory);
+        add.control.mubuf.count = 1;
+        add.control.mubuf.size = 4;
+        add.control.mubuf.glc = 1;
+        Src(add, 0, OperandField::VectorGPR, 0);
+        Src(add, 1, OperandField::VectorGPR, 4);
+        Src(add, 2, OperandField::ScalarGPR, 4);
+        Src(add, 3, OperandField::ScalarGPR, 8);
+        GcnInst use = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(use, 0, OperandField::VectorGPR, 4);
+        Dst(use, 0, OperandField::VectorGPR, 5);
+        const std::vector<GcnInst> insts{add, use, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/false),
+               "table atomic: plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        Expect(ok, "table atomic add: SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), "table atomic add: module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), 1,
+                     "table atomic add: one OpAtomicIAdd");
+            Expect(CountOpcode(words, spv::Op::OpPhi) >= 1,
+                   "table atomic add: OpPhi merges OOB zero");
+            Expect(!HasDescriptorBinding(words, 0, 0), "table atomic add: no set-0 StorageBuffer");
+        }
+    }
+
+    // (d) V2Table formatted load & store (16_16_16_16 unorm and 8_8 unorm).
+    for (const auto& [dfmt, nfmt, label] :
+         {std::tuple{u16(12), u16(0), "16_16_16_16 unorm"},
+          std::tuple{u16(3), u16(0), "8_8 unorm"}}) {
+        GcnInst load = MakeFormatAccess("BUFFER_LOAD_FORMAT_XYZW", 4);
+        Dst(load, 0, OperandField::VectorGPR, 4);
+        const GcnInst store = MakeFormatAccess("BUFFER_STORE_FORMAT_XYZW", 4);
+        const std::vector<GcnInst> insts{load, store, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        Plan::Plan plan = Plan::BuildPlan(ir);
+        const Gcn::Buffer sharp = FormatSharp(dfmt, nfmt);
+        const Plan::BufferFormatFetcher fetch =
+            [&sharp](const Plan::Resource&, Gcn::Buffer& out) {
+                out = sharp;
+                return true;
+            };
+        std::string fmt_err;
+        Expect(Plan::ResolveBufferFormats(plan, fetch, &fmt_err),
+               std::string("table formatted ") + label + ": format resolves");
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/true),
+               std::string("table formatted ") + label + ": plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        const std::string what = std::string("table formatted ") + label + ": ";
+        Expect(ok, what + "SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), what + "module validates");
+            Expect(!HasDescriptorBinding(words, 0, 0), what + "no set-0 StorageBuffer");
+        }
+    }
+
+    // (e) Straight-line vs loop-header store in GcnV2::Translate: fallback to set-0 on loop store.
+    {
+        const std::array<u32, 3> straight{0xE0701000u, 0x80010100u, 0xBF810000u};
+        const GcnV2::Translation out = GcnV2::Translate(
+            straight, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr,
+            nullptr, nullptr, 0xF0u, false, true, nullptr, nullptr, false, /*table=*/true,
+            /*table_draw_id=*/false, nullptr, 0, /*table_writable=*/true, false);
+        Expect(out.ok, "translate straight table store: succeeds");
+        Expect(out.table, "translate straight table store: keeps V2Table");
+        if (out.ok) {
+            Expect(Validate(out.spirv), "translate straight table store: validates");
+        }
+    }
+    {
+        const std::array<u32, 5> loop_store{0xBF060000u, 0xE0701000u, 0x80010100u, 0xBF85FFFDu,
+                                            0xBF810000u};
+        const GcnV2::Translation out = GcnV2::Translate(
+            loop_store, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr,
+            nullptr, nullptr, 0xF0u, false, true, nullptr, nullptr, false, /*table=*/true,
+            /*table_draw_id=*/false, nullptr, 0, /*table_writable=*/true, false);
+        Expect(out.ok, "translate loop table store: fallback succeeds");
+        Expect(!out.table, "translate loop table store: falls back off V2Table");
+        if (out.ok) {
+            Expect(Validate(out.spirv), "translate loop table store: fallback validates");
+            Expect(HasDescriptorBinding(out.spirv, 0, 0),
+                   "translate loop table store: keeps set-0 StorageBuffer");
+        }
+    }
+}
+
 int main() {
     TestMultiWordScalarLoad();
     TestProgramNameSource();
@@ -4914,6 +5114,7 @@ int main() {
     TestDomainStage();
     TestHullStage();
     TestMultistageSet0Bindings();
+    TestTableWritableAndFormattedModule();
     TestVertexStageInputs();
     TestStageInfoCompleteness();
     TestVertexMotion();

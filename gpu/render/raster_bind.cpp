@@ -16,6 +16,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
 #include "render/v2_set_skip.h"
+#include "render/v2_vsharp_inplace.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/inject.h"
 #include "upscale/motion_history.h"
@@ -435,6 +436,24 @@ bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext
             }
             const u32 bine_stageIndex = u32(bine_stage->sw_stage);
             if ((bine_pipeline->V2Stages() & (1u << bine_stageIndex)) != 0) {
+                if (ShaderV2::VsharpWritableOn() &&
+                    bine_stage->sw_stage == Shader::SwStage::TessellationControl) {
+                    const u32 written_guest_buffers = static_cast<u32>(std::ranges::count_if(
+                        bine_stage->buffers, [](const auto& desc) {
+                            return !desc.IsSpecial() && desc.is_written;
+                        }));
+                    const u32 plan_written_buffers = static_cast<u32>(std::ranges::count_if(
+                        bine_pipeline->V2Descriptors(bine_stageIndex), [](const auto& desc) {
+                            return desc.kind == ShaderV2::DescriptorKind::StorageBuffer &&
+                                   (desc.usage & (GcnV2::Plan::UsageWrite |
+                                                  GcnV2::Plan::UsageStore |
+                                                  GcnV2::Plan::UsageAtomic)) != 0;
+                        }));
+                    for (u32 elided = plan_written_buffers; elided < written_guest_buffers;
+                         ++elided) {
+                        VsharpInPlace::NoteTcsFactorElided();
+                    }
+                }
                 // One call into the v2 binder: the Plan descriptors (sampled images, samplers,
                 // constant tables), the stage's packed user-data slots and its flattened record.
                 // The user-data slots start where the old backend's do: a vertex stage from the

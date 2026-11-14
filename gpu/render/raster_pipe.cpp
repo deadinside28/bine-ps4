@@ -1404,6 +1404,8 @@ void Rasterizer::CollectRingBindings(
         // host whose storage alignment needs no PushData::buf_offsets (BindablePlan), and the
         // descriptor count stays below the reserved root range by construction.
         const bool vsharp_inplace = VsharpInPlace::Enabled();
+        const bool vsharp_writable = ShaderV2::VsharpWritableOn();
+        const bool vsharp_fmt_null = ShaderV2::VsharpFmtNullOn();
         ASSERT_MSG(v2_descriptors.size() <= V2RootRingBase,
                    "v2 plan has %zu descriptors, past the root index range", v2_descriptors.size());
         const auto flat = stage.FlatUserData();
@@ -1413,6 +1415,10 @@ void Rasterizer::CollectRingBindings(
             if (resource.kind != ShaderV2::DescriptorKind::StorageBuffer) {
                 continue;
             }
+            const bool is_written =
+                (resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                                   GcnV2::Plan::UsageAtomic)) != 0;
+            const bool is_formatted = (resource.usage & GcnV2::Plan::UsageFormatted) != 0;
             std::array<u32, 8> dwords{};
             bool readable = true;
             if (resource.table_mask != 0) {
@@ -1431,35 +1437,47 @@ void Rasterizer::CollectRingBindings(
                     }
                 }
             }
-            if (!readable) {
+            VAddr address = 0;
+            u64 sharp_size = 0;
+            u64 size = 0;
+            if (readable) {
+                Gcn::Buffer sharp{};
+                std::memcpy(&sharp, dwords.data(),
+                            std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
+                address = VAddr(u64(sharp.base_address) & BbContributors::OrbisVAddrMask());
+                sharp_size = sharp.GetSize();
+                if (address != 0 && sharp_size != 0) {
+                    size = V2MappedPages(address, sharp_size)
+                               ? sharp_size
+                               : memory->ClampRangeSize(address, sharp_size);
+                }
+            }
+            if (!readable || address == 0 || sharp_size == 0 || size == 0) {
+                if (vsharp_fmt_null) {
+                    // Null / zero-size V#: hand Stage B the shared 64-byte zeroed NullVsharpBuffer
+                    // with size=0 so V2Table stays complete without per-draw stream copies.
+                    out.push_back({desc_index, 0, RingDirect, 0, 0, 0, 0,
+                                   buffer_cache.NullVsharpBuffer(), 0});
+                }
                 continue;
             }
-            Gcn::Buffer sharp{};
-            std::memcpy(&sharp, dwords.data(),
-                        std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
-            const VAddr address =
-                VAddr(u64(sharp.base_address) & BbContributors::OrbisVAddrMask());
-            const u64 sharp_size = sharp.GetSize();
-            if (address == 0 || sharp_size == 0) {
-                continue;
-            }
-            const u64 size = V2MappedPages(address, sharp_size)
-                                 ? sharp_size
-                                 : memory->ClampRangeSize(address, sharp_size);
-            const bool is_written =
-                (resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
-                                   GcnV2::Plan::UsageAtomic)) != 0;
             probe_camera(desc_index, is_written, address, size);
-            const bool is_formatted = (resource.usage & GcnV2::Plan::UsageFormatted) != 0;
             // BB_V2_VSHARP_INPLACE: a read-only, unformatted V# whose bytes the GPU reads where
             // they are: no ring copy and no per-binding readiness proof (the console contract:
             // the game does not write what the GPU has not read yet). Only what is ours stays
             // checked per binding — a VRAM copy of the range and our own queued GPU writes.
-            // A written or formatted V# is refused here and counted by its reason.
-            if (vsharp_inplace &&
+            // Written/formatted V#s are enabled separately via BB_V2_VSHARP_WRITABLE /
+            // BB_V2_VSHARP_FMT_NULL.
+            const bool try_inplace =
+                is_written ? vsharp_writable : is_formatted ? vsharp_fmt_null : vsharp_inplace;
+            if (try_inplace &&
                 CollectVsharpInPlace(desc_index, address, size, sharp_size, is_written,
                                      is_formatted, out, &stage, &sharp)) {
                 continue;
+            }
+            if (!try_inplace && vsharp_inplace) {
+                VsharpInPlace::NoteRefusal(is_written ? VsharpInPlace::Refusal::Written
+                                                      : VsharpInPlace::Refusal::Formatted);
             }
             // The V# counts as written when the plan writes, stores or atomically updates it.
             // Its bytes are the next work's: note the range instead of copying stale words.

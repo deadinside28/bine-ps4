@@ -13,6 +13,7 @@
 #include "common/types.h"
 #include "games/game_profile.h"
 #include "render/pipeline.h"
+#include "render/shader_v2.h"
 
 namespace Shader {
 struct Info;
@@ -80,7 +81,10 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 // 35: the set-1 image arrays cover every sampled class (1-D/3-D/cube/integer, BB_V2_BINDLESS_ALL)
 //     and a descriptor record carries its array kind.
 // 36: BB_V2_JITTER_SHADER adds per-pass BDA scene-jitter shift after object motion in vertex modules.
-constexpr u32 ShaderV2ModuleVersion = 36u;
+// 37: 36 plus BB_V2_VSHARP_WRITABLE/BB_V2_VSHARP_FMT_NULL: writable and atomic v2 V# buffers bind
+//     in place (BB_V2_TABLE range-guarded stores/atomics; a store the guard cannot wrap falls
+//     back to set-0), formatted V# skips the texel stream copy, and null/zero-size V# reads zeros.
+constexpr u32 ShaderV2ModuleVersion = 37u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -94,7 +98,9 @@ constexpr u32 ShaderV2ModuleVersion = 36u;
     // profile: Game::V2DeferLaneSelect, Game::V2LaneRegions). Asked each time: the profile is
     // chosen at start, a cached answer from before it would name modules wrongly.
     const u64 codegen = (Game::V2DeferLaneSelect() ? 0x300000000ull : 0) ^
-                        (Game::V2LaneRegions() ? 0x400000000ull : 0);
+                        (Game::V2LaneRegions() ? 0x400000000ull : 0) ^
+                        (ShaderV2::VsharpWritableOn() ? 0x500000000ull : 0) ^
+                        (ShaderV2::VsharpFmtNullOn() ? 0x600000000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }

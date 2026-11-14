@@ -129,6 +129,14 @@ enum class BindlessMiss : u8 {
 /// descriptor-bound module.
 [[nodiscard]] bool TableWanted();
 
+/// BB_V2_VSHARP_WRITABLE=1: writable/atomic V# buffers go through the v2 binding/in-place path
+/// (and store-only TCS hull-factor V# descriptors are elided).
+[[nodiscard]] bool VsharpWritableOn();
+
+/// BB_V2_VSHARP_FMT_NULL=1: formatted V#s (SPIR-V decoded) and null/zero-size V#s bind without
+/// per-draw stream copies.
+[[nodiscard]] bool VsharpFmtNullOn();
+
 /// The v2 module key half of TableWanted: a row-reading module and a descriptor-bound one must
 /// never share a cache entry. `draw_id` also separates the two row-addressing modes.
 [[nodiscard]] u64 TableStageState(u64 stage_state, bool table, bool draw_id = false);
