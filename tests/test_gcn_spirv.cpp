@@ -193,6 +193,53 @@ u32 CountOpcode(std::span<const u32> words, spv::Op opcode) {
     return count;
 }
 
+/// Storage-buffer variables the module declares: the user-data record plus one per bound V#.
+u32 CountStorageBufferVariables(std::span<const u32> words) {
+    u32 count = 0;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        if ((words[at] & 0xffffu) == u32(spv::Op::OpVariable) && length >= 4 &&
+            words[at + 3] == u32(spv::StorageClass::StorageBuffer)) {
+            ++count;
+        }
+        at += length;
+    }
+    return count;
+}
+
+/// OpStore instructions that store the zero constant: the value a zero-format load produced,
+/// written on to an untyped buffer store so the module must keep it.
+u32 CountZeroStores(std::span<const u32> words) {
+    std::vector<u32> zeros;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        if ((words[at] & 0xffffu) == u32(spv::Op::OpConstant) && length >= 4 &&
+            words[at + 3] == 0) {
+            zeros.push_back(words[at + 2]);
+        }
+        at += length;
+    }
+    u32 count = 0;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        if ((words[at] & 0xffffu) == u32(spv::Op::OpStore) && length >= 3 &&
+            std::ranges::find(zeros, words[at + 2]) != zeros.end()) {
+            ++count;
+        }
+        at += length;
+    }
+    return count;
+}
+
 /// The file operand of the module's OpSource, resolved through the OpString ids of the debug
 /// section (the same scan the shader-mod layer does to name a module).
 std::string SourceFileName(std::span<const u32> words) {
@@ -1244,15 +1291,20 @@ void TestTypedBufferFormats() {
     }
 }
 
-GcnInst MakeFormatAccess(std::string_view name, u32 count) {
+GcnInst MakeBufferAccessAt(std::string_view name, u32 count, u32 vaddr, u32 vdata, u32 srsrc,
+                           u32 soffset) {
     GcnInst inst = Make(name, Encoding::MUBUF, InstCategory::VectorMemory);
     inst.control.mubuf.count = count;
     inst.control.mubuf.offset = 0;
-    Src(inst, 0, OperandField::VectorGPR, 0);   // vaddr
-    Src(inst, 1, OperandField::VectorGPR, 4);   // vdata
-    Src(inst, 2, OperandField::ScalarGPR, 4);   // V#
-    Src(inst, 3, OperandField::ScalarGPR, 8);   // soffset
+    Src(inst, 0, OperandField::VectorGPR, vaddr);
+    Src(inst, 1, OperandField::VectorGPR, vdata);
+    Src(inst, 2, OperandField::ScalarGPR, srsrc);
+    Src(inst, 3, OperandField::ScalarGPR, soffset);
     return inst;
+}
+
+GcnInst MakeFormatAccess(std::string_view name, u32 count) {
+    return MakeBufferAccessAt(name, count, 0, 4, 4, 8);
 }
 
 Gcn::Buffer FormatSharp(u16 dfmt, u16 nfmt) {
@@ -1324,6 +1376,101 @@ void TestFormattedBufferFormats() {
         }
         Expect(Validate(words), std::string("formatted buffer ") + test.what + " validates");
     }
+}
+
+void TestNullBufferFormat() {
+    // A V# with dfmt 0 is the old frontend's null-sharp case: a typed load reads zeros and a
+    // typed store is dropped. It is draw state like any other format, not a refusal.
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{MakeFormatAccess("BUFFER_LOAD_FORMAT_XYZW", 4),
+                                     MakeFormatAccess("BUFFER_STORE_FORMAT_XYZW", 4), end};
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+        return;
+    }
+    const Gcn::Buffer zero = FormatSharp(0, 0);
+    const Plan::BufferFormat zero_format = Plan::FormatOfSharp(zero);
+    Expect(zero_format.valid && zero_format.data_format == Gcn::DataFormat::FormatInvalid &&
+               Plan::FormatSupported(zero_format),
+           "dfmt=0 is the supported zero format");
+
+    // GetSharp() gives its Null() for a sharp whose type bits are not a buffer; the old
+    // AccessFormat then took the V# format, which is dfmt 0.
+    Gcn::Buffer not_a_buffer = zero;
+    not_a_buffer.type = 1;
+    Expect(Plan::FormatOfSharp(not_a_buffer).data_format == Gcn::DataFormat::FormatInvalid,
+           "a non-buffer sharp is the zero format");
+    // The compute key and the translator read the same raw dwords: both name one format for the
+    // old path's Null() and for a sharp that is not a buffer.
+    Expect(Plan::FormatOfSharp(Gcn::Buffer::Null()) == zero_format,
+           "Null() is keyed and translated as the same zero format");
+    Expect(Plan::FormatOfSharp(not_a_buffer) == zero_format,
+           "a non-buffer sharp is keyed as the zero format");
+
+    Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::BufferFormatFetcher fetch = [&zero](const Plan::Resource&, Gcn::Buffer& out) {
+        out = zero;
+        return true;
+    };
+    std::string format_error;
+    Expect(Plan::ResolveBufferFormats(plan, fetch, &format_error),
+           "dfmt=0 resolves for the plan: " + format_error);
+    bool zero_plan = false;
+    for (const Plan::Resource& resource : plan.resources) {
+        zero_plan |= resource.kind == Plan::ResourceKind::Buffer &&
+                     (resource.usage & Plan::UsageFormatted) != 0 &&
+                     resource.format.data_format == Gcn::DataFormat::FormatInvalid;
+    }
+    Expect(zero_plan, "dfmt=0 reaches the plan as the zero format");
+    std::vector<u32> words;
+    Spirv::Error error;
+    Expect(Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error),
+           "dfmt=0 formatted access is supported");
+    Expect(Validate(words), "dfmt=0 formatted access validates");
+    // The zero format never touches the V#: the module declares the user-data record and no
+    // buffer descriptor at all (with a real format the same program declares one).
+    ExpectEq(CountStorageBufferVariables(words), 1, "dfmt=0: no V# descriptor");
+
+    Plan::Plan control = Plan::BuildPlan(ir);
+    const Gcn::Buffer real = FormatSharp(14, 7); // 32_32_32_32 float
+    const Plan::BufferFormatFetcher real_fetch = [&real](const Plan::Resource&, Gcn::Buffer& out) {
+        out = real;
+        return true;
+    };
+    Expect(Plan::ResolveBufferFormats(control, real_fetch, &format_error),
+           "control format resolves for the plan: " + format_error);
+    Expect(Spirv::Generate(ir, cfg, dominators, tree, control, Spirv::Stage::Fragment, words,
+                           &error),
+           "control formatted access is supported");
+    ExpectEq(CountStorageBufferVariables(words), 2, "control: the V# descriptor is declared");
+
+    // The loaded words are zeros: feed them to an untyped buffer store and find the stored
+    // constants in the module. The store's V# is s8:11 (the formatted load's is s4:7).
+    const std::vector<GcnInst> live{MakeFormatAccess("BUFFER_LOAD_FORMAT_XYZW", 4),
+                                    MakeBufferAccessAt("BUFFER_STORE_DWORDX4", 4, 0, 4, 8, 12),
+                                    end};
+    Cfg::Program live_cfg;
+    Cfg::Dominators live_dominators;
+    Cfg::Tree live_tree;
+    Ir::Program live_ir;
+    if (!BuildPipeline(live, live_cfg, live_dominators, live_tree, live_ir)) {
+        return;
+    }
+    Plan::Plan live_plan = Plan::BuildPlan(live_ir);
+    const Plan::BufferFormatFetcher live_fetch = [&zero](const Plan::Resource&, Gcn::Buffer& out) {
+        out = zero;
+        return true;
+    };
+    Expect(Plan::ResolveBufferFormats(live_plan, live_fetch, &format_error),
+           "dfmt=0 live plan resolves: " + format_error);
+    Expect(Spirv::Generate(live_ir, live_cfg, live_dominators, live_tree, live_plan,
+                           Spirv::Stage::Fragment, words, &error),
+           "dfmt=0 live module is generated");
+    Expect(Validate(words), "dfmt=0 live module validates");
+    ExpectEq(CountZeroStores(words), 4, "dfmt=0: the loaded words reach a store as zeros");
 }
 
 void TestSharpDstSelect() {
@@ -4446,6 +4593,7 @@ int main() {
     TestInterpQualifierModes();
     TestTypedBufferFormats();
     TestFormattedBufferFormats();
+    TestNullBufferFormat();
     TestSharpDstSelect();
     TestSharedMemory();
     TestSharedSubDwordStoreRefusal();
