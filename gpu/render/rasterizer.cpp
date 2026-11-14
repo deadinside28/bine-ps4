@@ -342,6 +342,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             return;
         }
     }
+    if (display_pass && !camera_motion->Enabled()) {
+        NoteFrameStart();
+    }
     // BB_SKIP_PS=hash[,hash...] (diagnostics): draws with these pixel shaders are left out.
     static const std::vector<u64> skipped_ps = [] {
         std::vector<u64> hashes;
