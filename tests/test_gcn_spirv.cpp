@@ -22,6 +22,7 @@
 
 #include "gcn/regs_raster.h"
 #include "gcn/sharps.h"
+#include "games/game_profile.h"
 #include "render/shader_v2.h"
 #include "render/shader_v2_shadow.h"
 // RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
@@ -3600,6 +3601,145 @@ void TestAtomicExecGuard() {
     }
 }
 
+/// Whether any lane region of the IR contains `op`. Regions are the IR range between
+/// LaneRegionBegin and LaneRegionEnd of one block.
+bool LaneRegionContains(const Ir::Program& ir, Ir::Op op) {
+    for (const Ir::Block& block : ir.blocks) {
+        bool open = false;
+        for (const Ir::Inst& inst : block.insts) {
+            if (inst.op == Ir::Op::LaneRegionBegin) {
+                open = true;
+            } else if (inst.op == Ir::Op::LaneRegionEnd) {
+                open = false;
+            } else if (open && inst.op == op) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+u32 CountLaneRegions(const Ir::Program& ir) {
+    u32 count = 0;
+    for (const Ir::Block& block : ir.blocks) {
+        count += u32(std::ranges::count_if(
+            block.insts, [](const Ir::Inst& inst) { return inst.op == Ir::Op::LaneRegionBegin; }));
+    }
+    return count;
+}
+
+/// Whether `cfg_block` is a back edge's target (its own dominator of a predecessor), the same
+/// test the IR emitter uses to keep a lane region out of a loop header.
+bool IsLoopHeaderBlock(const Cfg::Program& cfg, const Cfg::Dominators& dominators, u32 block) {
+    if (block >= cfg.blocks.size()) {
+        return false;
+    }
+    for (const u32 pred : cfg.blocks[block].pred) {
+        if (pred < dominators.reachable.size() && dominators.reachable[pred] != 0 &&
+            dominators.Dominates(block, pred)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TestLaneRegionImplicitCarry() {
+    // V2 (the VOP2 encoding) writes the carry of V_SUB_I32 into VCC without a destination slot:
+    // the decoder keeps it in dst[1] but dst_count stays 1, and the translator reproduces the
+    // carry with a subgroup ballot. A ballot inside the region's per-lane branch runs in
+    // non-uniform control flow (undefined in Vulkan), so the carry stays out of the region.
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    GcnInst save = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(save, 0, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+    Dst(save, 0, OperandField::ScalarGPR, 0);
+    GcnInst move = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(move, 0, OperandField::LiteralConst, 1);
+    Dst(move, 0, OperandField::VectorGPR, 0);
+    GcnInst sub = Make("V_SUB_I32", Encoding::VOP2, InstCategory::VectorALU);
+    Src(sub, 0, OperandField::VectorGPR, 0);
+    Src(sub, 1, OperandField::VectorGPR, 1);
+    Dst(sub, 0, OperandField::VectorGPR, 2);
+    // The implicit carry: dst[1] is a VCC destination the encoding does not name.
+    sub.dst[1].field = OperandField::VccLo;
+    sub.dst[1].type = ScalarType::Uint64;
+    sub.dst[1].code = u32(OperandField::VccLo);
+    GcnInst use = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(use, 0, OperandField::VectorGPR, 2);
+    Dst(use, 0, OperandField::VectorGPR, 3);
+    const std::vector<GcnInst> insts{save, move, sub, use, end};
+
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+        return;
+    }
+    Expect(!LaneRegionContains(ir, Ir::Op::Ballot),
+           "implicit VCC carry: its ballot stays outside the lane region");
+    Expect(!LaneRegionContains(ir, Ir::Op::ReadLane),
+           "implicit VCC carry: no cross-lane read in a region");
+    if (Game::V2DeferLaneSelect() && Game::V2LaneRegions()) {
+        Expect(CountLaneRegions(ir) != 0, "implicit VCC carry: the moves still form regions");
+    }
+
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error)) {
+        return;
+    }
+    Expect(Validate(words), "implicit VCC carry: module validates");
+}
+
+void TestLaneRegionLoopHeader() {
+    // The loop header keeps OpLoopMerge; a region started there would move the header's
+    // terminator into the region's merge block and leave the back edge without a loop header
+    // (spirv-val: "back-edges can only be formed between a block and a loop header"). The
+    // header's stretch keeps the deferred selects instead.
+    GcnInst save = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(save, 0, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+    Dst(save, 0, OperandField::ScalarGPR, 0);
+    GcnInst header = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(header, 0, OperandField::LiteralConst, 1);
+    Dst(header, 0, OperandField::VectorGPR, 0);
+    GcnInst branch = Branch("S_CBRANCH_SCC1", 1); // 8 -> 16, else 12
+    GcnInst back = Branch("S_BRANCH", -3);        // 12 -> 4 (the header)
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{save, header, branch, back, end};
+
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+        return;
+    }
+    u32 header_block = Ir::NoBlock;
+    for (u32 b = 0; b < cfg.blocks.size(); ++b) {
+        if (IsLoopHeaderBlock(cfg, dominators, b)) {
+            header_block = b;
+            break;
+        }
+    }
+    Expect(header_block != Ir::NoBlock, "loop header region: the test program has a loop");
+    const u32 ir_header = header_block < ir.block_of_cfg.size() ? ir.block_of_cfg[header_block]
+                                                                : Ir::NoBlock;
+    if (ir_header != Ir::NoBlock) {
+        ExpectEq(std::ranges::count_if(ir.blocks[ir_header].insts,
+                                       [](const Ir::Inst& inst) {
+                                           return inst.op == Ir::Op::LaneRegionBegin;
+                                       }),
+                 0, "loop header region: no region starts in the loop header");
+    }
+
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error)) {
+        return;
+    }
+    Expect(Validate(words), "loop header region: module validates");
+}
+
 void TestSharedAtomics() {
     // DS atomics are LDS-only: Workgroup scope, the workgroup array from LDS_SIZE. The _RTN
     // form returns the old value (and a later move uses it), the plain form has none.
@@ -4617,6 +4757,8 @@ int main() {
     TestComputeStorageImageAtomic();
     TestBufferAtomics();
     TestAtomicExecGuard();
+    TestLaneRegionImplicitCarry();
+    TestLaneRegionLoopHeader();
     TestSharedAtomics();
     TestDataShareCounter();
     TestFpClass();
