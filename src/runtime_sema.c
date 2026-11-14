@@ -11,12 +11,16 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
-#define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
+/* The kernel error range: 0x8002 in the high half, the BSD error number in the low one
+ * (EINVAL 22, EBUSY 16, ETIMEDOUT 60, ...). sceKernel* calls return these as int32_t. */
+#define SCE_KERNEL_ERROR(n) ((int32_t)(UINT32_C(0x80020000) | (uint32_t)(n)))
+#define ERR(n) SCE_KERNEL_ERROR(n)
 typedef struct Waiter {
-    int32_t need, result;
-    int done;
     pthread_cond_t event;
     struct Waiter *next;
+    int32_t need;   /* tokens this waiter asked for */
+    int32_t result; /* 0, or the error it woke up with */
+    int done;       /* woken: the semaphore no longer owns it */
 } Waiter;
 typedef struct Sema {
     uint32_t id, attr;

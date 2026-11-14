@@ -134,8 +134,10 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
     pthread_mutex_lock(&registry_lock);
     if (!*handle) { pthread_mutex_unlock(&registry_lock); return 0; }
     Rwlock *r=find_locked(*handle);
-    if (!r) { pthread_mutex_unlock(&registry_lock); return error(EINVAL); }
-    if (r->inflight || r->holders) { pthread_mutex_unlock(&registry_lock); return error(EBUSY); }
+    if (!r || r->inflight || r->holders) {
+        const int busy = r ? EBUSY : EINVAL;
+        pthread_mutex_unlock(&registry_lock); return error(busy);
+    }
     int e=pthread_rwlock_destroy(&r->native);
     if (!e) {
         Rwlock **link=&registry;

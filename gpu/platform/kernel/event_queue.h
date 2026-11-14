@@ -23,24 +23,31 @@ namespace BbKernel {
 
 using EqueueHandle = s64;
 
-/// struct kevent as PS4 games see it.
+/// struct kevent as PS4 games see it. The filter numbers are the console's kqueue ABI: the file,
+/// process and signal filters are FreeBSD's own numbers (EVFILT_READ..EVFILT_LIO in
+/// <sys/event.h>, see kqueue(2)); the console added the display, graphics-core, polling and
+/// high-resolution-timer ones after them. Listed by subsystem here, the values are the ABI.
 struct Event {
     enum Filter : s16 {
         None = 0,
+        // The display path.
+        VideoOut = -13,
+        GraphicsCore = -14,
+        Polling = -12,
+        HrTimer = -15,
+        // User events and signals.
+        User = -11,
+        Signal = -6,
+        Proc = -5,
+        // Files, sockets and asynchronous I/O.
+        Vnode = -4,
         Read = -1,
         Write = -2,
         Aio = -3,
-        Vnode = -4,
-        Proc = -5,
-        Signal = -6,
-        Timer = -7,
         Fs = -9,
         Lio = -10,
-        User = -11,
-        Polling = -12,
-        VideoOut = -13,
-        GraphicsCore = -14,
-        HrTimer = -15,
+        // Interval timers.
+        Timer = -7,
     };
     enum Flags : u16 {
         Add = 0x1,

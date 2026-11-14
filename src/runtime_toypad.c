@@ -312,9 +312,9 @@ static void handle_request(const uint8_t *request) {
     uint8_t value[8];
     ++commands;
     switch (command) {
-    case 0xB0: { /* wake: the pad's banner, "(c) LEGO 2014" */
-        static const uint8_t banner[] = {0x55, 0x0e, 0x01, 0x28, 0x63, 0x29, 0x20, 0x4c, 0x45,
-                                         0x47, 0x4f, 0x20, 0x32, 0x30, 0x31, 0x34, 0x46};
+    case 0xB0: { /* wake: the pad's banner, "(c) LEGO 2014F" behind the report header */
+        static const uint8_t banner[] = {0x55, 0x0e, 0x01, '(','c',')',' ','L','E','G','O',' ','2',
+                                         '0','1','4','F'};
         memcpy(reply, banner, sizeof(banner));
         break;
     }
@@ -324,7 +324,8 @@ static void handle_request(const uint8_t *request) {
         uint32_t seed;
         memcpy(&seed, value, 4);
         rng_seed(seed);
-        uint8_t answer[8] = {value[4], value[5], value[6], value[7], 0, 0, 0, 0};
+        uint8_t answer[8] = {0};
+        answer[0] = value[4]; answer[1] = value[5]; answer[2] = value[6]; answer[3] = value[7];
         tea_encrypt(answer);
         reply[1] = 0x09; reply[2] = sequence;
         memcpy(reply + 3, answer, 8);
@@ -345,7 +346,8 @@ static void handle_request(const uint8_t *request) {
         awake = 1;
         break;
     }
-    case 0xC0: case 0xC1: case 0xC2: case 0xC3: case 0xC4: case 0xC6: case 0xC7: case 0xC8:
+    /* The light commands, in any order (they share one reply shape). */
+    case 0xC8: case 0xC7: case 0xC6: case 0xC4: case 0xC3: case 0xC2: case 0xC1: case 0xC0:
         /* lights: their colours kept for the menu (the game lights the zone it wants a figure on) */
         set_lights(command, request + 4);
         reply[1] = 0x01; reply[2] = sequence;
@@ -447,8 +449,9 @@ static void settle_locked(void) {
 }
 
 static ABI int32_t submit_transfer(UsbTransfer *t) {
-    trace(t && t->endpoint == ENDPOINT_OUT ? "submit OUT" : "submit IN", t ? (long)t->endpoint : 0,
-          t && t->buffer && t->endpoint == ENDPOINT_OUT ? (long)t->buffer[2] : -1);
+    const int out = t && t->endpoint == ENDPOINT_OUT;
+    trace(out ? "submit OUT" : "submit IN", t ? (long)t->endpoint : 0,
+          out && t->buffer ? (long)t->buffer[2] : -1);
     if (!t || t->handle != &handle) return USBD_ERROR_NO_DEVICE;
     pthread_mutex_lock(&lock);
     if (t->endpoint == ENDPOINT_OUT) {

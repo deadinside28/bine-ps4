@@ -75,7 +75,9 @@ static inline int imu_tilt_correct(float q[4], const float accel[3], float alpha
         if (fabsf(u[0])>0.9f) { axis[0]=0.0f; axis[1]=1.0f; }
         const float d=axis[0]*u[0]+axis[1]*u[1]+axis[2]*u[2];
         for (int i=0;i<3;++i) axis[i]-=d*u[i];
-        const float an=sqrtf(axis[0]*axis[0]+axis[1]*axis[1]+axis[2]*axis[2]);
+        float axis_sq=0.0f;
+        for (int i=0;i<3;++i) axis_sq+=axis[i]*axis[i];
+        const float an=sqrtf(axis_sq);
         if (an<1e-6f) return 0;
         const float sn=sinf(half)/an;
         const float cc[4]={-axis[0]*sn,-axis[1]*sn,-axis[2]*sn,cosf(half)};

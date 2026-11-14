@@ -236,18 +236,21 @@ void Report(const Hooks& hooks) {
     std::snprintf(detail, sizeof(detail), "%llu of 4 predicated draws skipped, 2 expected",
                   (unsigned long long)state.skips);
     check("SET_PREDICATION zpass and bool32", state.skips == 2, detail);
-    std::snprintf(detail, sizeof(detail), "write %#x, label %#x", Read<u32>(s + CmpWrite),
-                  Read<u32>(s + CmpLabel));
+    const u32 written = Read<u32>(s + CmpWrite);
+    const u32 labelled = Read<u32>(s + CmpLabel);
+    std::snprintf(detail, sizeof(detail), "write %#x, label %#x", written, labelled);
     check("compute queue: WRITE_DATA, RELEASE_MEM",
-          Read<u32>(s + CmpWrite) == CmpWriteValue && Read<u32>(s + CmpLabel) == CmpLabelValue,
-          detail);
+          written == CmpWriteValue && labelled == CmpLabelValue, detail);
+    const u64 sem = Read<u64>(s + CmpSem);
+    const u32 after_sem = Read<u32>(s + CmpAfterSem);
     std::snprintf(detail, sizeof(detail), "semaphore %llu, write after it %#x",
-                  (unsigned long long)Read<u64>(s + CmpSem), Read<u32>(s + CmpAfterSem));
+                  (unsigned long long)sem, after_sem);
     check("compute queue: waits for a graphics semaphore",
-          Read<u64>(s + CmpSem) == 0 && Read<u32>(s + CmpAfterSem) == CmpSemValue, detail);
-    std::snprintf(detail, sizeof(detail), "write after it %#x", Read<u32>(s + CmpAfterGate));
-    check("compute queue: WAIT_REG_MEM on a graphics write",
-          Read<u32>(s + CmpAfterGate) == CmpGateAfterValue, detail);
+          sem == 0 && after_sem == CmpSemValue, detail);
+    const u32 after_gate = Read<u32>(s + CmpAfterGate);
+    std::snprintf(detail, sizeof(detail), "gate write %#x", after_gate);
+    check("compute queue: WAIT_REG_MEM against a graphics write", after_gate == CmpGateAfterValue,
+          detail);
     std::printf("PM4 self-test: %s, %d failure(s)\n", failures ? "FAILED" : "all passed", failures);
 }
 
@@ -314,7 +317,7 @@ Injection Next(u32 num_dwords, const Hooks& hooks) {
         s.before.Zpass(base + OccEmpty);
         s.before.Zpass(base + OccEmpty + 8);
         break;
-    case 3:
+    case 3: {
         s.after.CopyData(CopyData::SrcImmediate, CopyData::DstMemory, false, 0x12345678u,
                          base + CopyImm32);
         s.after.CopyData(CopyData::SrcImmediate, CopyData::DstMemory, true,
@@ -323,11 +326,13 @@ Injection Next(u32 num_dwords, const Hooks& hooks) {
                          base + CopyMem);
         s.after.CopyData(CopyData::SrcClock, CopyData::DstMemory, true, 0,
                          base + CopyClock);
-        s.after.WriteData(base + CondFalse, 0);
-        s.after.CondExec(base + CondFalse, 5);
+        const u32 false_label = base + CondFalse;
+        const u32 true_label = base + CondTrue;
+        s.after.WriteData(false_label, 0);
+        s.after.CondExec(false_label, 5);
         s.after.WriteData(base + CondSkipped, 0xbad);
-        s.after.WriteData(base + CondTrue, 1);
-        s.after.CondExec(base + CondTrue, 5);
+        s.after.WriteData(true_label, 1);
+        s.after.CondExec(true_label, 5);
         s.after.WriteData(base + CondRun, 0x600d);
         s.clock_cpu1 = GpuClock64();
         s.after.EopLabel(base + ClockEop1, 0, DataSel::GpuClock64);
@@ -350,6 +355,7 @@ Injection Next(u32 num_dwords, const Hooks& hooks) {
                                  {ring, c.words.size()});
         }
         break;
+    }
     case 4:
         s.skips_before = hooks.predicated_skips();
         s.after.SetPredication(SetPredication::ZPass, base + OccEmpty, true);

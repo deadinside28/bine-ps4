@@ -43,6 +43,7 @@
 #include "bbport_guest_code_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_toggles.h"
+#include "common/time_points.h"
 #include "common/types.h"
 
 namespace BbMenuPointer {
@@ -124,9 +125,7 @@ Addr VirtualFunction(Addr object, std::size_t slot_offset) {
 }
 
 std::int64_t NowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return BbTime::MonotonicMs();
 }
 
 /// A Scaleform value the game fills in (released when it goes out of scope).

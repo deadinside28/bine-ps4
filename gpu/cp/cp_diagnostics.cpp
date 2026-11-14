@@ -22,6 +22,7 @@
 #include "bbport_write_log.h"
 #include "bbport_free_check.h"
 #include "bbport_gnm_hooks.h"
+#include "common/time_points.h"
 #include "core/emulator_settings.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_pm4.h"
@@ -532,8 +533,7 @@ void ReportBadPacket(uintptr_t base, std::size_t dwords, const u32* at, u64 seq,
     if (copy && depth == 0 &&
         base == reinterpret_cast<uintptr_t>(copy->data.data())) {
         const size_t bad = size_t(at - copy->data.data());
-        const double ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - copy->submitted).count();
+        const double ms = BbTime::MillisecondsSince(copy->submitted);
         std::fprintf(stderr, "  submission source %p, snapshot age %.3f ms; ",
                      static_cast<const void*>(copy->guest_dcb), ms);
         if (copy->bad_dcb_at_submit == ~size_t(0)) {
@@ -618,9 +618,7 @@ void CheckSubmittedCopy(const SubmittedCopy& copy, u64 seq) {
     if (n > 16 && n % 100 != 0) {
         return;
     }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                                copy.submitted)
-                          .count();
+    const double ms = BbTime::MillisecondsSince(copy.submitted);
     const s64 at = dcb_change != -1 ? dcb_change : ccb_change;
     std::printf("Command buffers: the guest changed submission %llu's %s at %p +%#llx (%s) "
                 "%.3f ms after submitting it, before it was decoded; %llu of %llu so far "

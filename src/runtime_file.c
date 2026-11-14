@@ -540,8 +540,9 @@ static int menu_layout_file(const char *guest,int host) {
 /* The host file a guest path opens (mods and case included), for the GPU side reading the game's
  * own files (gpu/: button prompt icons). 0 or a host errno. */
 int runtime_file_host_path(const char *guest,char *out,size_t size) {
-    const int e=translate(guest,out,size);
-    if (e) return e;
+    /* No save/mod commit bookkeeping on this path: the GPU side only reads. */
+    const int translated=translate(guest,out,size);
+    if (translated!=0) return translated;
     if (access(out,F_OK)!=0 && !fix_case(out)) return ENOENT;
     archive_override(guest,out,size);
     return runtime_remote_fetch(out);

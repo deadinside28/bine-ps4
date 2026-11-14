@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "common/logging/log.h"
+#include "common/time_points.h"
 #include "core/libraries/libs.h"
 #include "platform/avplayer/avplayer.h"
 #include "platform/avplayer/player.h"
@@ -34,7 +35,7 @@ void Trace(const char* format, ...) {
         return;
     }
     static const auto start = std::chrono::steady_clock::now();
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const double ms = BbTime::MillisecondsSince(start);
     char text[256];
     va_list args;
     va_start(args, format);

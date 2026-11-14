@@ -371,13 +371,13 @@ void CommandProcessor::ReportStall(const char* why) {
         if (q != GfxQueueId && asc_queues.is_allocated(Common::SlotId{q - 1})) {
             const auto& ring = asc_queues[Common::SlotId{q - 1}];
             u32 read = 0;
-            const bool readable = Diagnostics::ReadGuest(ring.read_addr, &read, sizeof(read));
+            const bool readable = Diagnostics::ReadGuest(ring.rptr, &read, sizeof(read));
             out += fmt::format("  compute queue {} (pipe {}): ring {:#x}, {} dwords, read pointer "
                                "{}{}, {} submissions queued\n",
-                               q, ring.pipe_id, ring.map_addr, ring.ring_size_dw,
+                               q, ring.pipe, ring.ring_base, ring.ring_dwords,
                                readable ? fmt::format("{}", read) : std::string("?"),
-                               ring.tmp_dwords ? fmt::format(" ({} dwords of a split packet)",
-                                                             ring.tmp_dwords)
+                               ring.split_dwords ? fmt::format(" ({} dwords of a split packet)",
+                                                             ring.split_dwords)
                                                : std::string{},
                                queue.works.size());
         } else if (!queue.works.empty()) {

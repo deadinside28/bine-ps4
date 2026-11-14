@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "common/assert.h"
+#include "common/time_points.h"
 #include "common/types.h"
 #include "cp_pm4.h"
 
@@ -435,10 +436,8 @@ inline constexpr u32 PatchedFlip = 0x68750776u;
 /// label it should have written gives up (WaitRegMemGraphics).
 inline std::atomic<long long> g_bad_eop_at_ms{0};
 inline void ReportBadEop(const char* what, u32 select) {
-    g_bad_eop_at_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch())
-                              .count() + 1,
-                          std::memory_order_relaxed);
+    // A stamp the wait in WaitRegMemGraphics gives up against (+1: 0 keeps meaning "never").
+    g_bad_eop_at_ms.store(BbTime::MonotonicMs() + 1, std::memory_order_relaxed);
     static std::atomic<u32> reported{0};
     if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
         std::fprintf(stderr, "Bad PM4: end-of-pipe %s select %u skipped (corrupt packet)\n", what,
