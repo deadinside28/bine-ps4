@@ -58,6 +58,7 @@ extern char** environ;
 #include "render/scheduler.h"
 #include "render/shader_capture.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 #include "render/v2_float_modes.h"
 #include "render/vk_draw_prep.h"
 #include "shader/info.h"
@@ -189,8 +190,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         // The workers apply the same v2 pair gate to the modules they can see, so their key
         // carries v2_stages when the pipeline it names was built that way.
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
-            used_prepared = prepared;
-            return pipeline;
+            if (!pipeline->UsesReady()) {
+                used_prepared = prepared;
+                return pipeline;
+            }
         }
     }
     // BB_GAME_ASYNC: the caller holds the slot of this packet (ScopedDraw around this call), so

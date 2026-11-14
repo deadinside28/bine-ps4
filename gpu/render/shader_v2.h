@@ -32,6 +32,7 @@ struct VsOutputControl;
 } // namespace Gcn
 
 namespace GcnV2::Spirv {
+struct ReadyInfo;
 struct FloatModes;
 struct FragmentStageInfo;
 struct GeometryInfo;
@@ -241,6 +242,8 @@ struct Generated {
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) and a flat
     /// varying (fragment).
     bool table_draw_id = false;
+    u16 ready_root_mask = 0;
+    std::array<u32, 16> ready_root_bytes{};
     /// The module declares the flat user-data record (Translation::uses_flat_ud): only then do
     /// stage A copy it and stage B bind it.
     bool uses_flat_ud = false;
@@ -353,7 +356,8 @@ void NoteRefusal(std::string reason);
                                  u32 subgroup_size = 0,
                                  const GcnV2::Spirv::TessellationInfo* tess = nullptr,
                                  const GcnV2::Spirv::GeometryInfo* geometry = nullptr,
-                                 bool multistage = false);
+                                 bool multistage = false,
+                                 const GcnV2::Spirv::ReadyInfo* ready = nullptr);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,
 /// and two v2 programs (or one program with different vertex state) never share a pipeline.

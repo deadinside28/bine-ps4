@@ -21,6 +21,8 @@
 #include "render/shader_v2.h"
 #include "render/v2_set_skip.h"
 #include "render/v2_table.h"
+#include "render/v2_ready.h"
+#include "render/v2_ready_cpu.h"
 #include "render/v2_series.h"
 #include "render/pass_mt.h"
 #include "gnm_lib/bbport_game_async.h"
@@ -55,6 +57,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (V2Table::Requested()) {
         V2Table::Initialize(instance, buffer_cache, scheduler);
     }
+    V2Ready::Initialize(instance, scheduler, runtime, buffer_cache);
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     // A program (or fetch shader) that does not look like one yet: the game may have copied it
@@ -178,6 +181,7 @@ bool Rasterizer::InfDisplayOverride(VAddr address, TemporalUpscaler::Display& di
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared,
                       u64 guest_draw_addr, u64 submit_stamp) {
     BB_SECTION(ADraw);
+    V2Ready::CpuScope ready_cpu{V2Ready::CpuA, ShaderV2::ReadyWanted(), false};
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
 
     // bbport: with the draw pipeline this thread only selects the pipeline and hands the draw
@@ -207,6 +211,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     const GraphicsPipeline* pipeline =
         pipeline_cache.GetGraphicsPipeline({}, prepared, false);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
+    ready_cpu.keep = pipeline && pipeline->UsesReady() && pipelined;
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);
         draw_prep->Count(used_prepared != nullptr,
@@ -237,6 +242,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
+    V2Ready::CpuScope ready_cpu{V2Ready::CpuB, pipeline && pipeline->UsesReady()};
     auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);

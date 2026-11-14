@@ -85,7 +85,7 @@ public:
     }
 
     [[nodiscard]] vk::PipelineLayout GetLayout() const noexcept {
-        return *pipeline_layout;
+        return ready_layout ? ready_layout : *pipeline_layout;
     }
 
     /// The stages present (the compute slot, or the graphics ones), null where absent.
@@ -200,6 +200,9 @@ public:
     [[nodiscard]] bool UsesTable() const noexcept {
         return uses_table;
     }
+    [[nodiscard]] bool UsesReady() const noexcept {
+        return (v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+    }
     /// BB_V2_TABLE_DRAW_ID: a table pipeline whose modules add gl_DrawID to the pushed row, so
     /// consecutive draws with consecutive rows share one push constant and can merge.
     [[nodiscard]] bool UsesTableDrawId() const noexcept {
@@ -278,6 +281,7 @@ protected:
     u32 v2_offsets_exclusive_stages = 0; ///< v2 stages whose buf_offsets slots no old stage shares
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
+    vk::PipelineLayout ready_layout{}; ///< owned by V2Ready for the whole session
     bool table_draw_id = false; ///< the row is the pushed base plus gl_DrawID
     bool can_rebase_first_vertex = false; ///< BB_VERTEX_REBASE: the shift cannot alter v0
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)

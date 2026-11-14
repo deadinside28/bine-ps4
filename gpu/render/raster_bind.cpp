@@ -13,6 +13,7 @@
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
 #include "render/v2_table.h"
+#include "render/v2_ready.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
 #include "render/v2_set_skip.h"
@@ -270,6 +271,11 @@ void NoteResStats(const Pipeline* bine_pipeline) {
 bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
     BB_SECTION(BindResources);
     BB_V2_COST_SCOPE(Prepare);
+    if (bine_pipeline->UsesReady()) {
+        bine_ctx.push_data = MakeUserData(Regs());
+        PrepareReadyResources(*bine_pipeline, bine_ctx);
+        return true;
+    }
     // BB_V2_BINDLESS: the slot acquisitions below retire at the tick of the submission that will
     // carry this draw. Set-skip replays a stage's descriptor writes, which never name the set-1
     // arrays: a bindless stage takes the full binder instead.
@@ -645,6 +651,11 @@ std::atomic<u64> Rasterizer::split_prepare_records{0};
 void Rasterizer::RecordDrawBindings(const Pipeline& bine_pipeline, DrawBindingContext& bine_ctx) {
     BB_SECTION(PipelineBind);
     V2Cost::Draw();
+    if (bine_pipeline.UsesReady()) {
+        RecordReadyBindings(bine_pipeline, bine_ctx);
+        return;
+    }
+    if (ShaderV2::ReadyWanted() && !bine_pipeline.IsCompute()) V2Ready::NoteReadyDraw(false);
     // The record phase: the prepared push constants and descriptor writes go to the command
     // stream here. (Dynamic state, the vertex/index binds and the barrier flush are recorded by
     // BeginDraw, EmitVertexBuffers/EmitIndexBuffer and the draw's flush, from the same context.)

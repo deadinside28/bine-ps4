@@ -539,7 +539,7 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
         !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr;
     pipeline_ci.pColorBlendState = &blend_info;
     pipeline_ci.pDynamicState = &dynamic_info;
-    pipeline_ci.layout = *pipeline_layout;
+    pipeline_ci.layout = GetLayout();
     std::shared_lock cache_lock{DriverPcache::CacheMutex()};
     pipeline = Pipelines::Check(device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci),
                                 preloading, "graphics");
@@ -676,7 +676,7 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
         !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr;
     pick_ci.pColorBlendState = &pick_blend_info;
     pick_ci.pDynamicState = &dynamic_info;
-    pick_ci.layout = *pipeline_layout;
+    pick_ci.layout = GetLayout();
     std::shared_lock cache_lock{DriverPcache::CacheMutex()};
     auto [result, created] = device.createGraphicsPipelineUnique(driver_cache, pick_ci);
     if (result != vk::Result::eSuccess) {

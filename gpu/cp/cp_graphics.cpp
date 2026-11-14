@@ -1411,6 +1411,7 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
                 // before the dump overwrites them.
                 rasterizer->FlushPostThread(); // queued draws snapshot the tables first
                 rasterizer->NoteConstRamDump();
+                rasterizer->NoteReadyCeDump(address, bytes);
                 rasterizer->WaitForPendingReads(address, bytes);
             }
             WatchCommandWrite("DumpConstRam", address, bytes, from);

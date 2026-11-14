@@ -105,8 +105,8 @@ void Runtime::TickFrame() {
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* buffer, u64 offset, u64 size,
                                bool check_read) {
-    if (B().global_write) {
-        return true; // a paged write may have touched it (AccessGlobal)
+    if (B().global_write || (check_read && B().global_read)) {
+        return true; // a paged access has no range with which to exclude this RAW/WAR hazard
     }
     if (!check_read && !bool(B().pending_writes)) {
         return false;
