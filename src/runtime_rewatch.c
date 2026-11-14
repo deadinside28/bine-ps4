@@ -214,10 +214,18 @@ static void watch_stop(void) {
     memset(watch_rip,0,sizeof watch_rip); memset(watch_count,0,sizeof watch_count);
 }
 static pthread_mutex_t watch_mutex=PTHREAD_MUTEX_INITIALIZER;
+/* BB_RE_WATCH_WRITE=1: only stores. A read/write watch fires on every read of the range, which
+ * buries the writer's samples under the readers' (a constant block is read every frame). Off:
+ * reads and writes, as before. */
+static int watch_bp_type(void) {
+    static int type=-1;
+    if (type<0) { const char *e=bb_env("BB_RE_WATCH_WRITE"); type=e && e[0]=='1' ? HW_BREAKPOINT_W : HW_BREAKPOINT_RW; }
+    return type;
+}
 static void watch_open(pid_t tid) {
     struct perf_event_attr a; memset(&a,0,sizeof a);
     a.type=PERF_TYPE_BREAKPOINT; a.size=sizeof a;
-    a.bp_type=HW_BREAKPOINT_RW; a.bp_addr=watch_address; a.bp_len=HW_BREAKPOINT_LEN_4;
+    a.bp_type=watch_bp_type(); a.bp_addr=watch_address; a.bp_len=HW_BREAKPOINT_LEN_4;
     a.sample_period=1; a.exclude_kernel=1; a.exclude_hv=1;
     a.sample_type=PERF_SAMPLE_IP|PERF_SAMPLE_REGS_USER|PERF_SAMPLE_STACK_USER;
     a.sample_regs_user=(1ull<<3)|(1ull<<4)|(1ull<<5)|(1ull<<6)|(1ull<<7);
@@ -239,7 +247,7 @@ static void watch_start(uint64_t address) {
     watch_address=address;
     struct perf_event_attr a; memset(&a,0,sizeof a);
     a.type=PERF_TYPE_BREAKPOINT; a.size=sizeof a;
-    a.bp_type=HW_BREAKPOINT_RW; a.bp_addr=address; a.bp_len=HW_BREAKPOINT_LEN_4;
+    a.bp_type=watch_bp_type(); a.bp_addr=address; a.bp_len=HW_BREAKPOINT_LEN_4;
     a.sample_period=1; a.exclude_kernel=1; a.exclude_hv=1;
     a.sample_type=PERF_SAMPLE_IP|PERF_SAMPLE_REGS_USER|PERF_SAMPLE_STACK_USER;
     a.sample_regs_user=(1ull<<3)|(1ull<<4)|(1ull<<5)|(1ull<<6)|(1ull<<7); /* dx si di bp sp */
@@ -256,7 +264,7 @@ static void watch_start(uint64_t address) {
         else close(fd);
     }
     if (dir) closedir(dir);
-    printf("RE watch: %#llx on %d of %d threads\n",(unsigned long long)address,watch_ring_count,threads);
+    printf("RE watch: %#llx on %d of %d threads (%s)\n",(unsigned long long)address,watch_ring_count,threads,watch_bp_type()==HW_BREAKPOINT_W?"writes only":"reads and writes");
 }
 static void watch_drain(int force) {
     for (int r=0;r<watch_ring_count;++r) {
