@@ -16,8 +16,10 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_image.h"
 #include "render/v2_bind_tables.h"
+#include "render/v2_vsharp_inplace.h"
 #include "shader/backend/bindings.h"
 #include "shader/resource.h"
+#include "shader/v2/plan/plan.h"
 #include "shim/bb_env.h"
 #include "textures/image.h"
 #include "textures/texture_cache.h"
@@ -321,6 +323,11 @@ bool PlanReusable(const Pipeline& pipeline, u32 stage_index) {
     for (const auto& resource : pipeline.V2Descriptors(stage_index)) {
         switch (resource.kind) {
         case ShaderV2::DescriptorKind::StorageBuffer:
+            if ((resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                                   GcnV2::Plan::UsageAtomic | GcnV2::Plan::UsageFormatted)) != 0) {
+                return false;
+            }
+            break;
         case ShaderV2::DescriptorKind::SampledImage:
         case ShaderV2::DescriptorKind::Sampler:
             break;
@@ -1111,6 +1118,11 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
                 }
                 ctx.buffer_infos.push_back(use.info);
             } else {
+                if (VsharpInPlace::Enabled() || ShaderV2::VsharpWritableOn() ||
+                    ShaderV2::VsharpFmtNullOn()) {
+                    VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null,
+                                                    ShaderV2::VsharpFmtNullOn());
+                }
                 ctx.buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
             }
             ctx.set_writes[write_index++] = vk::WriteDescriptorSet{

@@ -445,7 +445,7 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
             stage == GcnV2::Spirv::Stage::Hull &&
             (resource.usage & (GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageRead |
                                GcnV2::Plan::UsageAtomic)) == 0;
-        if (resource.kind == ResourceKind::Buffer && !hull_factors &&
+        if (resource.kind == ResourceKind::Buffer && !hull_factors && !VsharpWritableOn() &&
             (resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
                                GcnV2::Plan::UsageWrite)) != 0) {
             // A V# the shader writes needs the old path's write tracking and barrier bookkeeping;
@@ -764,6 +764,16 @@ bool TableWanted() {
     return V2Table::Requested() && V2Table::Available();
 }
 
+bool VsharpWritableOn() {
+    static const bool enabled = bb_env_on("BB_V2_VSHARP_WRITABLE") != 0;
+    return enabled;
+}
+
+bool VsharpFmtNullOn() {
+    static const bool enabled = bb_env_on("BB_V2_VSHARP_FMT_NULL") != 0;
+    return enabled;
+}
+
 u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
     if (!table) {
         return stage_state;
@@ -879,6 +889,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                         buffer.sharp_fetch.offsets[i] != FlatIndex(source)) {
                         continue;
                     }
+                    if (VsharpFmtNullOn()) {
+                        const std::span<const u32> flat = info.FlatUserData();
+                        return !flat.empty() && buffer.sharp_fetch.Fetch(flat.data(), &sharp);
+                    }
                     sharp = buffer.GetSharp(info);
                     return sharp.Valid();
                 }
@@ -893,7 +907,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
             std::memcpy(&sharp, dwords.data(),
                         std::min(sizeof(sharp), size_t(descriptor.dwords) * sizeof(u32)));
-            return sharp.Valid();
+            return VsharpFmtNullOn() || sharp.Valid();
         };
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr,
@@ -901,7 +915,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                          vertex_info, fragment_class ? fragment_info : nullptr,
                          packed_user_data ? info.ud_mask.mask : 0u, vertex_push,
                          buffer_offsets, float_modes, injection, bindless, table,
-                         table_draw_id, tess, info.pgm_hash);
+                         table_draw_id, tess, info.pgm_hash, VsharpWritableOn(),
+                         VsharpFmtNullOn());
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
@@ -959,6 +974,14 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         if (resource.kind != ResourceKind::Buffer && resource.kind != ResourceKind::Image &&
             resource.kind != ResourceKind::Sampler) {
             continue; // refused by BindablePlan
+        }
+        // Hull factor stores lower directly to gl_TessLevelOuter/Inner with no BufferVar or
+        // V2Table access, so the store-only buffer needs no Vulkan StorageBuffer descriptor.
+        if (VsharpWritableOn() && !translation.table && resource.kind == ResourceKind::Buffer &&
+            stage == GcnV2::Spirv::Stage::Hull &&
+            (resource.usage & (GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageRead |
+                               GcnV2::Plan::UsageAtomic)) == 0) {
+            continue;
         }
         DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot);
         if (descriptor.kind == DescriptorKind::Sampler && fragment_class) {

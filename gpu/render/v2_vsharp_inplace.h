@@ -64,6 +64,16 @@ enum class Refusal : std::uint8_t {
 };
 void NoteRefusal(Refusal refusal);
 
+enum class ClassKind : std::uint8_t {
+    Writable = 0,
+    Formatted = 1,
+    Null = 2,
+};
+/// Per-class outcome: `in_place` = bound in guest memory (or zeroed without copy for Null);
+/// `vram_mirror` = served from VRAM mirror or detiled image copy without stream copy.
+void NoteClassOutcome(ClassKind kind, bool in_place, bool vram_mirror = false);
+void NoteTcsFactorElided();
+
 /// Stage A: [address, address + size) is whole in one imported guest chunk the GPU may read, and
 /// nothing of ours (a VRAM copy, a queued write) is newer. Fills `buffer`/`offset` (chunk
 /// relative) when true; counts the refusal otherwise. `alignment` is what the descriptor's offset

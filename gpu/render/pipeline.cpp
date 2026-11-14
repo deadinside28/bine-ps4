@@ -264,7 +264,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 stage_descriptors, [](const auto& descriptor) {
                     return descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer;
                 });
-            if (!needs_buffers) {
+            if (!needs_buffers && !ShaderV2::VsharpWritableOn()) {
                 needs_buffers = std::ranges::any_of(st->buffers, [](const auto& desc) {
                     return !desc.IsSpecial() && desc.is_written;
                 });

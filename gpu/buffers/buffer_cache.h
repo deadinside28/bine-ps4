@@ -363,6 +363,18 @@ public:
     /// the part in place (the descriptor range is clamped to the buffer).
     std::optional<std::pair<const Buffer*, u64>> LayerInPlace(VAddr bine_address, u64 bine_size,
                                                               bool bine_clampHuge = false);
+    /// 64-byte zeroed host-visible buffer with device address for null/zero-size V# table entries.
+    [[nodiscard]] const Buffer* NullVsharpBuffer();
+    /// Synchronizes HTile or tiled VRAM image aliases before reading a formatted V# in place.
+    bool SyncFormattedInPlace(const Buffer* buffer, u64 offset, VAddr address, u32 size,
+                              std::pair<const Buffer*, u64>* vram_copy);
+    /// Bookkeeping for a writable V# bound directly in place via RingDirect (drops shadows,
+    /// marks write tick & free-check without promoting to VRAM).
+    void OnWritableInPlaceBind(VAddr address, u64 size);
+    /// Binds a writable V# on Stage B with force_writes_in_place=true (demoting any VRAM mirror
+    /// back to the guest chunk and keeping future frames in place).
+    [[nodiscard]] std::pair<const Buffer*, u64> BindWritableInPlace(VAddr address, u64 size,
+                                                                    bool is_texel);
     std::optional<std::pair<const Buffer*, u64>> LayerInPlaceUncached(VAddr bine_address, u64 bine_size,
                                                                       bool bine_clampHuge);
     /// BB_TRACE_SHADER: what a binding got: the game's memory (a chunk buffer), a copy in the
@@ -757,6 +769,8 @@ private:
     std::unique_ptr<Buffer> layer_trash; ///< where paged accesses out of range go
     /// What read-only paged bindings read where nothing is mapped (memory never written: zeros).
     std::unique_ptr<Buffer> layer_zeros;
+    std::unique_ptr<Buffer> null_vsharp_buffer;
+    std::once_flag null_vsharp_once;
     /// Blocks with bytes nobody announced (an edge shared with other data, padding between
     /// images) in a mirror only so that the rest of a reading binding's range can be there:
     /// refreshed from the game's memory for every binding over them. Paged bindings and the

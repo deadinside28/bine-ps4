@@ -12,10 +12,12 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <vector>
 
 #include "buffers/buffer_cache.h"
 #include "render/raster_internal.h"
+#include "render/shader_v2.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan::VsharpInPlace {
@@ -38,6 +40,14 @@ u32 UnstableStart(u64 page) {
 }
 
 std::array<std::atomic<u64>, std::size_t(Refusal::Count)> counts{};
+
+struct ClassCounters {
+    std::atomic<u64> in_place{0};
+    std::atomic<u64> vram_mirror{0};
+    std::atomic<u64> copied{0};
+};
+std::array<ClassCounters, 3> class_counts{};
+std::atomic<u64> tcs_elided_count{0};
 
 struct Read {
     VAddr address = 0;
@@ -134,6 +144,26 @@ void NoteRefusal(Refusal refusal) {
     if (at < counts.size()) {
         counts[at].fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void NoteClassOutcome(ClassKind kind, bool in_place, bool vram_mirror) {
+    NoteVisible();
+    const std::size_t idx = std::size_t(kind);
+    if (idx >= class_counts.size()) {
+        return;
+    }
+    if (in_place) {
+        class_counts[idx].in_place.fetch_add(1, std::memory_order_relaxed);
+    } else if (vram_mirror) {
+        class_counts[idx].vram_mirror.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        class_counts[idx].copied.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NoteTcsFactorElided() {
+    NoteVisible();
+    tcs_elided_count.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool IsFallback(VAddr address, u64 size) {
@@ -272,7 +302,8 @@ void NoteRead(Core::MemoryManager& memory, VAddr address, u64 size, u64 tick,
 }
 
 void Report(bool force) {
-    if (!Enabled()) {
+    const bool show_classes = ShaderV2::VsharpWritableOn() || ShaderV2::VsharpFmtNullOn();
+    if (!Enabled() && !show_classes) {
         return;
     }
     // PrintPipeStats calls this wherever its packet counter and 5-second gate pass, which can be
@@ -292,33 +323,85 @@ void Report(bool force) {
     for (std::size_t i = 1; i < counts.size(); ++i) {
         considered += counts[i].load(std::memory_order_relaxed);
     }
-    if (considered == 0) {
+    u64 class_total = tcs_elided_count.load(std::memory_order_relaxed);
+    for (const auto& c : class_counts) {
+        class_total += c.in_place.load(std::memory_order_relaxed) +
+                       c.vram_mirror.load(std::memory_order_relaxed) +
+                       c.copied.load(std::memory_order_relaxed);
+    }
+    if (considered == 0 && class_total == 0) {
         return;
     }
-    std::printf("\n  V# in place: %llu of %llu V# bindings (%.1f%%)",
-                (unsigned long long)bound, (unsigned long long)considered,
-                considered != 0 ? 100.0 * double(bound) / double(considered) : 0.0);
-    static constexpr const char* names[] = {
-        "",          "mirror", "pending write", "gpu modified", "no source",
-        "not whole", "unaligned", "written",   "formatted", "verify fallback",
-    };
-    for (std::size_t i = 1; i < counts.size() && i < sizeof(names) / sizeof(names[0]); ++i) {
-        if (const u64 n = counts[i].load(std::memory_order_relaxed); n != 0) {
-            std::printf(", %s %llu", names[i], (unsigned long long)n);
+    if (considered != 0) {
+        std::printf("\n  V# in place: %llu of %llu V# bindings (%.1f%%)",
+                    (unsigned long long)bound, (unsigned long long)considered,
+                    100.0 * double(bound) / double(considered));
+        static constexpr const char* names[] = {
+            "",          "mirror", "pending write", "gpu modified", "no source",
+            "not whole", "unaligned", "written",   "formatted", "verify fallback",
+        };
+        for (std::size_t i = 1; i < counts.size() && i < sizeof(names) / sizeof(names[0]); ++i) {
+            if (const u64 n = counts[i].load(std::memory_order_relaxed); n != 0) {
+                std::printf(", %s %llu", names[i], (unsigned long long)n);
+            }
         }
+        if (Verify()) {
+            std::printf("; verify: %llu reads hashed at bind and at EOP, %llu changed, %llu late "
+                        "(not checked), %llu over %u bytes left partly unhashed",
+                        (unsigned long long)verified_reads.load(std::memory_order_relaxed),
+                        (unsigned long long)verify_changed.load(std::memory_order_relaxed),
+                        (unsigned long long)verify_late.load(std::memory_order_relaxed),
+                        (unsigned long long)verify_large.load(std::memory_order_relaxed),
+                        unsigned(VerifyBytes));
+            if (const u64 dropped = verify_dropped.load(std::memory_order_relaxed); dropped != 0) {
+                std::printf(", %llu unstable pages dropped (table full)",
+                            (unsigned long long)dropped);
+            }
+        }
+        std::printf("\n");
+    } else {
+        std::printf("\n");
     }
-    if (Verify()) {
-        std::printf("; verify: %llu reads hashed at bind and at EOP, %llu changed, %llu late "
-                    "(not checked), %llu over %u bytes left partly unhashed",
-                    (unsigned long long)verified_reads.load(std::memory_order_relaxed),
-                    (unsigned long long)verify_changed.load(std::memory_order_relaxed),
-                    (unsigned long long)verify_late.load(std::memory_order_relaxed),
-                    (unsigned long long)verify_large.load(std::memory_order_relaxed),
-                    unsigned(VerifyBytes));
-        if (const u64 dropped = verify_dropped.load(std::memory_order_relaxed); dropped != 0) {
-            std::printf(", %llu unstable pages dropped (table full)",
-                        (unsigned long long)dropped);
+    if (class_total != 0) {
+        const auto load_class = [&](ClassKind kind) {
+            const auto& c = class_counts[std::size_t(kind)];
+            const u64 ip = c.in_place.load(std::memory_order_relaxed);
+            const u64 vr = c.vram_mirror.load(std::memory_order_relaxed);
+            const u64 cp = c.copied.load(std::memory_order_relaxed);
+            return std::tuple<u64, u64, u64, u64>{ip, vr, cp, ip + vr + cp};
+        };
+        const auto [w_ip, w_vr, w_cp, w_tot] = load_class(ClassKind::Writable);
+        const auto [f_ip, f_vr, f_cp, f_tot] = load_class(ClassKind::Formatted);
+        const auto [n_ip, n_vr, n_cp, n_tot] = load_class(ClassKind::Null);
+        const u64 tcs_el = tcs_elided_count.load(std::memory_order_relaxed);
+        std::printf("  V# in place classes:");
+        if (w_tot != 0 || tcs_el != 0) {
+            const double pct = w_tot != 0 ? 100.0 * double(w_ip) / double(w_tot) : 0.0;
+            std::printf(" writable %llu/%llu (%.1f%%) in place", (unsigned long long)w_ip,
+                        (unsigned long long)w_tot, pct);
+            if (w_vr != 0 || w_cp != 0) {
+                std::printf(" [%llu mirror, %llu copy]", (unsigned long long)w_vr,
+                            (unsigned long long)w_cp);
+            }
+            if (tcs_el != 0) {
+                std::printf(" (+%llu TCS factor V# elided)", (unsigned long long)tcs_el);
+            }
+            std::printf(";");
         }
+        if (f_tot != 0) {
+            const double gp = 100.0 * double(f_ip) / double(f_tot);
+            const double np = 100.0 * double(f_ip + f_vr) / double(f_tot);
+            std::printf(" formatted %llu/%llu (%.1f%%) guest in place, %llu VRAM mirror/image "
+                        "(%.1f%% no-copy), %llu copied;",
+                        (unsigned long long)f_ip, (unsigned long long)f_tot, gp,
+                        (unsigned long long)f_vr, np, (unsigned long long)f_cp);
+        }
+        if (n_tot != 0) {
+            const double np = 100.0 * double(n_ip) / double(n_tot);
+            std::printf(" null %llu/%llu (%.1f%%) zeroed in place;",
+                        (unsigned long long)n_ip, (unsigned long long)n_tot, np);
+        }
+        std::printf("\n");
     }
     std::printf("\n");
     Diag::ReportSummary(force);
@@ -338,12 +421,19 @@ bool Rasterizer::CollectVsharpInPlace(u32 index, VAddr address, u64 size, u64 sh
         return false;
     }
     if (is_written) {
-        NoteRefusal(Refusal::Written);
-        return false;
-    }
-    if (is_formatted) {
-        NoteRefusal(Refusal::Formatted);
-        return false;
+        if (!ShaderV2::VsharpWritableOn()) {
+            if (Enabled()) {
+                NoteRefusal(Refusal::Written);
+            }
+            return false;
+        }
+    } else if (is_formatted) {
+        if (!ShaderV2::VsharpFmtNullOn()) {
+            if (Enabled()) {
+                NoteRefusal(Refusal::Formatted);
+            }
+            return false;
+        }
     }
     // Stage A clamped the V# to what the guest maps: a copy of the clamp would stop the shader's
     // reads there too, and the in-place range must be the whole V# (its size is the table entry's
@@ -355,7 +445,10 @@ bool Rasterizer::CollectVsharpInPlace(u32 index, VAddr address, u64 size, u64 sh
     BB_SECTION(ARingInPlace);
     const VideoCore::Buffer* buffer = nullptr;
     u64 offset = 0;
-    if (!VsharpInPlace::Resolve(buffer_cache, address, size, PendingWriteOverlaps(address, size),
+    // Two draws writing/atomically updating the same in-place guest buffer are ordered on the
+    // GPU by Stage B barriers (IsBufferAccessed); do not refuse written V# on pending_write.
+    if (!VsharpInPlace::Resolve(buffer_cache, address, size,
+                                is_written ? false : PendingWriteOverlaps(address, size),
                                 instance.StorageMinAlignment(), &buffer, &offset)) {
         return false;
     }
@@ -366,7 +459,9 @@ bool Rasterizer::CollectVsharpInPlace(u32 index, VAddr address, u64 size, u64 sh
     // BB_V2_VSHARP_INPLACE=verify checks; the console's contract says there are none before the
     // GPU read.
     NotePendingRead(address, size);
-    if (Verify()) {
+    if (is_written) {
+        NotePendingGpuWrite(address, size);
+    } else if (Verify()) {
         Diag::BindMeta meta{};
         if (stage != nullptr) {
             meta.pgm_hash = stage->pgm_hash;
