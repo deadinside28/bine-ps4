@@ -63,6 +63,10 @@ ExportMapFromRuntimeInfo(const Shader::RuntimeInfo& runtime_info);
 /// every one). Mutually exclusive with the mod injection: both write the push block at 128.
 [[nodiscard]] bool BindlessWanted(const Shader::Info& info);
 
+/// BB_V2_BINDLESS_ALL (default 1): a bindless fragment stage may put every sampled image kind
+/// (1-D/3-D/cube/integer) in its own set-1 array. Module content: part of the stage hash.
+[[nodiscard]] bool BindlessAll();
+
 /// BB_V2_BINDLESS census: why a v2 fragment stage does not read the set-1 arrays. `None` means
 /// it does. The pipeline adds the plan reasons its descriptors show (no images, storage image,
 /// limits); `FragmentNotV2` covers a draw whose fragment stage kept the old module (or has no
@@ -79,6 +83,20 @@ enum class BindlessRefusal : u8 {
     ImageLimit,   ///< more images than the 24 indices in the push block
     SamplerLimit, ///< more samplers than the 8 indices in the push block
     Other,        ///< mixed SPIR-V image types or another refusal the plan does not expose
+    Count
+};
+
+/// BB_V2_BINDLESS census: why one sampled image of a bindless fragment stage stayed on its
+/// set-0 descriptor (the draw is counted once, by the first such image). `None` means it is in
+/// a set-1 array. The classes follow BB_V2_BINDLESS_ALL: with the flag on only a storage image
+/// or a form the generator cannot type stays out.
+enum class BindlessMiss : u8 {
+    None = 0,
+    Storage,
+    Cube,
+    Dim,     ///< 1-D or 3-D view
+    Integer, ///< UInt/SInt texels
+    Other,
     Count
 };
 
@@ -163,6 +181,13 @@ struct DescriptorBinding {
     /// binder resolves it as usual, acquires a slot and puts the index into the push block
     /// instead of writing a descriptor binding.
     bool bindless = false;
+    /// The set-1 array of a bindless sampled image (Shader::AbiV2::BindlessImageKind); the
+    /// binder acquires the slot from the same array the module declares. The module's class can
+    /// differ from the plan's usage bits (dimension, sampled type), so the generator's answer
+    /// travels with the descriptor instead of being recomputed at bind time.
+    u8 bindless_kind = 0;
+    /// BindlessMiss of a sampled image this draw binds through set 0.
+    u8 bindless_miss = 0;
     /// BB_LAYER_MEMORY: the plan Buffer is paged on this dispatch. The binder binds the slot's
     /// 32-byte PagedRecord instead of the V# range and the module follows the BDA page table.
     bool paged = false;

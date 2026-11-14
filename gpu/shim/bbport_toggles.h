@@ -247,6 +247,9 @@ inline std::atomic<std::uint64_t> v2_table_draws{0}, v2_table_full_draws{0};
 /// BB_V2_BINDLESS census: the first refusal reason of a v2 draw whose pipeline does not read
 /// set 1, indexed by Vulkan::ShaderV2::BindlessRefusal. Frame stats prints the window's counts.
 inline std::array<std::atomic<std::uint64_t>, 16> v2_bindless_refusals{};
+/// BB_V2_BINDLESS census, image level: draws of a bindless fragment stage with at least one
+/// sampled image on its set-0 descriptor, by Vulkan::ShaderV2::BindlessMiss (minus None).
+inline std::array<std::atomic<std::uint64_t>, 6> v2_bindless_image_misses{};
 /// Image copy/clear shaders taken as HLE although their data buffers are followed by a flattened
 /// user-data buffer: calls, bytes copied/cleared, and candidates left alone (BB_HLE_FLATBUF=0).
 inline std::atomic<std::uint64_t> hle_flatbuf_copy{0}, hle_flatbuf_clear{0}, hle_flatbuf_bytes{0},

@@ -1601,7 +1601,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                        upscaler->RedirectSampled(image_id, *resolved_view_info, v, l);
             });
         if (note_display_lut && readable) {
-            // Only the LUT's set-0 T# is a 1-D array; the frame it reads is a 2-D image.
+            // The LUT's T# is a 1-D array (a set-1 element with BB_V2_BINDLESS_ALL, its own
+            // set-0 slot otherwise); the frame it reads is a 2-D image.
             ::Gcn::Image lut{};
             std::memcpy(&lut, dwords.data(), sizeof(lut));
             if (lut.Valid() && lut.GetType() == ::Gcn::ImageType::Color1DArray) {
@@ -1667,9 +1668,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             if (keep_image_infos) {
                 image_infos.emplace_back(VK_NULL_HANDLE, choice.view, choice.layout);
             }
-            const auto kind = Shader::AbiV2::BindlessKind(
-                (resource.usage & u32(GcnV2::Plan::UsageArray)) != 0,
-                (resource.usage & u32(GcnV2::Plan::UsageCompare)) != 0);
+            // The generator stored the set-1 class with the descriptor: the module's image type
+            // (dimension, arrayed, depth, sampled type) is module state, not the plan's usage.
+            const auto kind = Shader::AbiV2::BindlessImageKind(resource.bindless_kind);
             const VideoCore::ImageViewId bound_view_id =
                 reuse_view ? image_memo.view.view_id : view_memo.view_id;
             const bool external_view = choice.overridden || used_proxy;

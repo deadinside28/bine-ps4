@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (303)
+## Tuning (304)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -378,6 +378,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_TILE_BIND_VRAM` | =0: tiled data read in place over the bus instead of from a VRAM copy |
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
+| `BB_V2_BINDLESS_ALL` | =0 (default 1, with BB_V2_BINDLESS=1): 1-D/3-D/cube and integer sampled images get their own set-1 arrays too, instead of a per-draw set-0 descriptor next to the stage's bindless images; =0 restores the step-1 forms (plain 2-D float, 2-D array, depth compare) |
 | `BB_V2_DEFER_LANE_SELECT` | =0 (default 1 for every game; a game profile may turn it off): in a divergent block with no EXEC write and no cross-lane read, one lane select per written VGPR at the block end instead of one per write |
 | `BB_V2_EXTENDED_IMAGES` | =0: keep 1D/1DArray/3D/Cube and integer images on the old shader backend |
 | `BB_V2_FLAT_RESOLVER` | =0 (default 1, with BB_RESOLVE_WORKERS): disable building a v2 stage's flat user-data record on a resolve worker; stage A copies it into the constant ring instead |

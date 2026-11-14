@@ -29,7 +29,7 @@ u32 FragmentFlags(const GcnV2::Spirv::FragmentStageInfo& in) {
         in.front_face,        in.ancillary,        in.sample_coverage, in.en_pos_x,
         in.en_pos_y,          in.en_pos_z,         in.en_pos_w,       in.en_front_face,
         in.en_ancillary,      in.en_sample_coverage, in.front_face_all_bits,
-        in.dual_source_blending,
+        in.dual_source_blending, in.bindless_all,
     };
     u32 packed = 0;
     for (size_t i = 0; i < std::size(flags); ++i) {
@@ -46,7 +46,7 @@ void UnpackFragmentFlags(u32 packed, GcnV2::Spirv::FragmentStageInfo& out) {
         &out.front_face,        &out.ancillary,        &out.sample_coverage, &out.en_pos_x,
         &out.en_pos_y,          &out.en_pos_z,         &out.en_pos_w,       &out.en_front_face,
         &out.en_ancillary,      &out.en_sample_coverage, &out.front_face_all_bits,
-        &out.dual_source_blending,
+        &out.dual_source_blending, &out.bindless_all,
     };
     for (size_t i = 0; i < std::size(fields); ++i) {
         *fields[i] = (packed & (1u << i)) != 0;
