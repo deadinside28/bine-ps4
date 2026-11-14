@@ -489,11 +489,12 @@ void Scheduler::WaitHostCopies() {
             s.host_copy_sources_done = std::max(s.host_copy_sources_done, seen);
         }
     } forget{*this, sources_seen};
-    if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+    const u64 copies = host_copies_issued.load(std::memory_order_acquire);
+    if (host_copies_done.load(std::memory_order_acquire) < copies) {
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
-        while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+        while (host_copies_done.load(std::memory_order_acquire) < copies) {
             std::this_thread::yield();
         }
     }
@@ -510,13 +511,19 @@ void Scheduler::KickRecording(bool force) {
     if (!force && S().prelude) {
         return;
     }
-    // Callers kick where nobody holds the raw command buffer: deferral resumes.
-    if (direct_segment) {
-        LeaveDirectSegment();
-    }
-    direct_mode = false;
-    if (!force) {
-        MaybeSplit();
+    // The direct segment and its flag belong to the sequencer: a pass stream's Record() and
+    // KickRecording() (the end of its draw) must not end that command buffer or clear the flag
+    // from another thread. The lane flag too, not only tls_stream: a submission seals the stream
+    // first.
+    if (tls_stream == nullptr && !tls_pass_worker) {
+        // Callers kick where nobody holds the raw command buffer: deferral resumes.
+        if (direct_segment) {
+            LeaveDirectSegment();
+        }
+        direct_mode = false;
+        if (!force) {
+            MaybeSplit();
+        }
     }
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
     // BB_KICK_BYTES: a sleeping recorder is woken per batch, a futex call each. Default 128 KiB on
@@ -722,7 +729,7 @@ void Scheduler::HandOver() {
         return;
     }
     if (commands) {
-        ++chunk_epoch;
+        BumpChunkEpoch();
     }
     // The chunks that take the current ones' places, taken first (AcquireChunk locks
     // recorder_mutex) and swapped in below: record_chunk and ordered_chunk are never null, not
@@ -1034,6 +1041,13 @@ void Scheduler::Wait(u64 tick) {
 }
 
 void Scheduler::PopPendingOperations() {
+    // A pass pool worker records packets while another worker holds Image&/Buffer& from the
+    // caches: deferred operations (dead images, buffers) erase those entries, so they run on the
+    // sequencer (stage B), as before the pool, whatever path of the packet asks. The flag, not
+    // tls_stream: a submission from inside a pass seals the stream before it gets here.
+    if (tls_pass_worker) {
+        return;
+    }
     if (num_pending_ops.load(std::memory_order_acquire) == 0) {
         return; // every draw comes here
     }
@@ -1361,6 +1375,28 @@ void Scheduler::ReportInStream(const char* what) {
         return;
     }
     std::printf("Pass pool: %s from inside a pass\n", what);
+    void* frames[24];
+    const int depth = ::backtrace(frames, 24);
+    std::fflush(stdout);
+    ::backtrace_symbols_fd(frames, depth, 1);
+}
+
+void Scheduler::ReportDirectRecording(const char* what) {
+    // BB_EXP_POOL_OWNERS=1 (diagnostics): with pass workers a closing pass used to record through
+    // the sequencer's direct path (direct_mode is shared, not per thread). Once per kind, with the
+    // stack; a CommandBuffer() call is reported even without direct_mode (it returns the
+    // sequencer's buffer).
+    static const bool enabled = bb_env_on("BB_EXP_POOL_OWNERS") != 0;
+    if (!enabled) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::set<std::string> seen;
+    std::scoped_lock lk{mutex};
+    if (seen.size() >= 8 || !seen.insert(what).second) {
+        return;
+    }
+    std::printf("Pass pool: %s from inside a pass while the sequencer records directly\n", what);
     void* frames[24];
     const int depth = ::backtrace(frames, 24);
     std::fflush(stdout);

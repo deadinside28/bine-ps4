@@ -834,7 +834,7 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
         const auto bine_clearValue =
             bine_isClear ? GcnToVk::ColorBufferClearValue(bine_colBuf) : vk::ClearValue{};
         bine_attachment.image_view = *bine_view.image_view;
-        bine_attachment.image_layout = bine_image->backing->state.layout;
+        bine_attachment.image_layout = bine_image->GetStateLayout();
         bine_attachment.clear_value = bine_clearValue.color.uint32;
         bine_attachment.is_clear = bine_isClear;
         if (bine_reduced) {
@@ -914,7 +914,7 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
     bine_state.num_layers = std::min<u32>(bine_state.num_layers, bine_view.info.range.extent.layers);
 
     bine_attachment.image_view = *bine_view.image_view;
-    bine_attachment.image_layout = bine_image.backing->state.layout;
+    bine_attachment.image_layout = bine_image.GetStateLayout();
     bine_attachment.clear_value = {};
     bine_attachment.is_clear = 0;
     if (bine_regs.depth_buffer.DepthValid()) {
@@ -1017,7 +1017,7 @@ void Rasterizer::ApplyTargetRedirect(RenderState& bine_state, const TargetRedire
             auto& bine_depthImage = texture_cache.GetImage(bine_dbDesc.first);
             bine_state.depth_stencil_attachment.image_view =
                 *texture_cache.FindDepthTarget(bine_dbDesc.first, bine_dbDesc.second).image_view;
-            bine_state.depth_stencil_attachment.image_layout = bine_depthImage.backing->state.layout;
+            bine_state.depth_stencil_attachment.image_layout = bine_depthImage.GetStateLayout();
         }
         return;
     }

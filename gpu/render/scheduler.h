@@ -182,8 +182,13 @@ public:
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         ProducerScope bine_producer{*this, "CommandBuffer"};
-        if (tls_stream != nullptr) {
+        if (tls_stream != nullptr || tls_pass_worker) {
+            // A stream (a pass worker's, or the main thread's in stream mode) has no direct
+            // command buffer: entering direct mode here would seal its segment in the middle of
+            // the pass (and a worker's buffer is the sequencer's).
             ReportInStream("CommandBuffer");
+            ReportDirectRecording("CommandBuffer");
+            return current_cmdbuf;
         }
         if (!workers.empty() && !direct_mode) {
             EnterDirectMode();
@@ -277,11 +282,19 @@ public:
             S().prelude->commands.emplace_back(std::forward<Func>(bine_func));
             return;
         }
-        if (workers.empty() || direct_mode) {
+        // direct_mode is the sequencer's: a pass worker's commands always go to its own
+        // stream's chunks (thread-local tls_stream), never into the sequencer's direct command
+        // buffer, which may be recording at the same time.
+        if ((tls_stream != nullptr || tls_pass_worker) && direct_mode) {
+            // A stream normally avoids this branch; after SealStream (a submission from inside a
+            // pass) the worker has no stream of its own left to defer to.
+            ReportDirectRecording(tls_stream != nullptr ? "Record" : "Record after SealStream");
+        }
+        if (tls_stream == nullptr && (workers.empty() || direct_mode)) {
             bine_func(current_cmdbuf);
             return;
         }
-        if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
+        if (tls_stream == nullptr && BbToggle::Disabled(BbToggle::ThreadedRecording)) {
             EnterDirectMode();
             bine_func(current_cmdbuf);
             return;
@@ -336,6 +349,11 @@ public:
 
     /// True when Record() defers commands (and RecordData() copies into chunks).
     [[nodiscard]] bool IsRecordingDeferred() const noexcept {
+        // A pass worker's stream always records into its own chunks; direct_mode belongs to the
+        // sequencer and must not shorten the lifetime of the worker's recorded data.
+        if (tls_stream != nullptr) {
+            return true;
+        }
         return !workers.empty() && !direct_mode &&
                !BbToggle::Disabled(BbToggle::ThreadedRecording);
     }
@@ -350,16 +368,20 @@ public:
         return S().pass_epoch;
     }
     [[nodiscard]] u64 ChunkEpoch() const noexcept {
-        return chunk_epoch;
+        return chunk_epoch.load(std::memory_order_relaxed);
     }
     void InvalidatePassDedup() noexcept {
         ++S().pass_epoch;
-        ++chunk_epoch;
+        BumpChunkEpoch();
     }
     void InvalidateCommandDedup() noexcept {
         ++S().command_buffer_epoch;
         ++S().pass_epoch;
-        ++chunk_epoch;
+        BumpChunkEpoch();
+    }
+    /// The chunk epoch is read by every drawing thread's multi-draw memo: atomic, monotonic.
+    void BumpChunkEpoch() noexcept {
+        chunk_epoch.fetch_add(1, std::memory_order_relaxed);
     }
     [[nodiscard]] const void* LastRecordedCommand() const noexcept {
         return S().record_chunk ? S().record_chunk->LastCommand() : nullptr;
@@ -458,9 +480,12 @@ public:
     /// WaitHostCopies() covers it.
     template <typename Func>
     void RecordHostCopy(Func&& bine_copy) {
-        RecordOrdered([bine_copy = std::forward<Func>(bine_copy), this, bine_seq = ++host_copies_issued] {
+        // Pass workers issue these in parallel: the sequence is taken atomically and completion
+        // is counted, not maxed by sequence (copies on different streams finish out of order).
+        host_copies_issued.fetch_add(1, std::memory_order_relaxed);
+        RecordOrdered([bine_copy = std::forward<Func>(bine_copy), this] {
             bine_copy();
-            host_copies_done.store(bine_seq, std::memory_order_release);
+            host_copies_done.fetch_add(1, std::memory_order_release);
         });
     }
 
@@ -565,7 +590,7 @@ private:
     /// Moves the full current chunk aside; a new one takes its place (swapped in: never null).
     void RetireChunk() {
         ProducerScope bine_producer{*this, "RetireChunk"};
-        ++chunk_epoch;
+        BumpChunkEpoch();
         auto bine_full = AcquireChunk();
         S().record_chunk.swap(bine_full);
         if (bine_full) {
@@ -602,6 +627,11 @@ private:
     /// Whether ordered tasks run on the calling thread right away: no recording threads, or
     /// direct mode after waiting for them (not a direct segment: earlier tasks may be queued).
     [[nodiscard]] bool OrderedInline() const noexcept {
+        // A pass worker's commands are deferred in its own chunks and direct_mode belongs to the
+        // sequencer: its ordered tasks go through the ordered chunks (after those commands).
+        if (tls_stream != nullptr) {
+            return false;
+        }
         return workers.empty() || (direct_mode && !direct_segment);
     }
 
@@ -723,8 +753,8 @@ private:
         }
     }
     std::unique_ptr<CommandPool> direct_pool; ///< used by the producer thread only
-    u64 host_copies_issued = 0;
-    std::atomic<u64> host_copies_done{0};
+    std::atomic<u64> host_copies_issued{0}; ///< incremented by every recording thread
+    std::atomic<u64> host_copies_done{0};   ///< completed copies (not their sequence: streams finish out of order)
     /// Host copy sources by 64 KiB granule in a direct-mapped table: a slot is pending while its
     /// note is newer than the last completed WaitHostCopies; a slot two granules share is a
     /// wildcard (any granule mapping there counts as pending).
@@ -741,7 +771,7 @@ private:
     u64 host_copy_big_seq = 0;       ///< last note too large for the table (counts as everywhere)
     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
     std::atomic<const char*> producer_where{nullptr}; ///< and where
-    u64 chunk_epoch = 1;
+    std::atomic<u64> chunk_epoch{1};
 public:
     /// bbport pass pool (docs/PASS_POOL.ru.md): the state of one stream of recorded commands,
     /// the render pass and dynamic state it leaves open. The producer uses main_stream; a pass
@@ -776,6 +806,10 @@ public:
     };
     RecordStream main_stream;
     static inline thread_local RecordStream* tls_stream = nullptr;
+    /// The thread is a pass pool worker lane (set once for the lane thread's life): it may run
+    /// the sequencer's deferred operations or end its direct segment at no time, even between
+    /// its streams (a submission from inside a pass seals the stream first).
+    static inline thread_local bool tls_pass_worker = false;
     [[nodiscard]] RecordStream& S() noexcept {
         return tls_stream != nullptr ? *tls_stream : main_stream;
     }
@@ -794,6 +828,9 @@ public:
     void SealStream();
     /// Diagnostics: a pass worker reached `what` (once per kind, with the call stack).
     static void ReportInStream(const char* what);
+    /// Diagnostics (BB_EXP_POOL_OWNERS): a pass worker took the sequencer's direct path (`what`:
+    /// Record while direct_mode is set, any CommandBuffer); once per kind, with the stack.
+    static void ReportDirectRecording(const char* what);
     [[nodiscard]] bool InStream() const noexcept {
         return tls_stream != nullptr;
     }

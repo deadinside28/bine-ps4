@@ -11,6 +11,7 @@
 #include <array>
 #include "shim/bb_env.h"
 #include <atomic>
+#include <mutex>
 #include <vector>
 
 #include "common/assert.h"
@@ -119,28 +120,48 @@ public:
     }
 
     /// Stage B, after recording a packet whose allocations end at `end`. Stamps of one
-    /// submission tick are merged: only the last end per tick is published.
+    /// submission tick are merged: only the last end per tick is published. Several pass workers
+    /// record packets at once: the pending stamp state is theirs together, a short spinlock (no
+    /// waits inside) keeps one publication in order.
     void Stamp(u64 end) {
+        const std::lock_guard lock{stamp_lock};
+        // Read under the lock: a tick read before it could be older than one another worker
+        // published meanwhile, and the pending stamp would go backwards.
         const u64 tick = scheduler.CurrentTick();
         if (tick != pending_tick && pending_end != last_published) {
             Publish(pending_end, pending_tick);
         }
-        if (end == pending_end) {
-            return;
+        if (tick != pending_tick) {
+            pending_end = end;
+            pending_tick = tick;
+        } else if (end > pending_end) {
+            pending_end = end;
         }
-        pending_end = end;
-        pending_tick = tick;
     }
 
     /// Stage B, after any packet (including submission tasks that advance the scheduler tick
     /// while the ring is full and `end` cannot advance).
     void OnTick(u64 tick) {
+        const std::lock_guard lock{stamp_lock};
         if (tick != pending_tick && pending_end != last_published) {
             Publish(pending_end, pending_tick);
         }
     }
 
 private:
+    /// A spinlock: those sections are a few stores, and a worker must not sleep on them.
+    class SpinLock {
+    public:
+        void lock() noexcept {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                __builtin_ia32_pause();
+            }
+        }
+        void unlock() noexcept { flag.clear(std::memory_order_release); }
+    private:
+        std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    };
+
     void Publish(u64 end, u64 tick) {
         const u64 at = stamps_head.load(std::memory_order_relaxed);
         if (at - stamps_tail.load(std::memory_order_acquire) >= stamps.size()) {
@@ -182,7 +203,8 @@ private:
     };
     std::vector<Hold> holds;
     u64 next_hold = 0; ///< the first region whose hold Allocate has not released yet
-    u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< stage B
+    SpinLock stamp_lock; ///< pending_end/pending_tick/last_published/stamps: all recording threads
+    u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< stage B, stamp_lock
     std::array<StampEntry, 1024> stamps{};
     alignas(64) std::atomic<u64> stamps_head{0}; ///< stage B writes
     alignas(64) std::atomic<u64> stamps_tail{0}; ///< stage A reads
