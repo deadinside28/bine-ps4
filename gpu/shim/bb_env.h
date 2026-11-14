@@ -28,8 +28,7 @@ static inline int bb_env_off(const char* name) {
 }
 
 /// BB_SHADER_V2 with its default applied: unset or empty is "on" (the v2 translator draws);
-/// "0" and "off" select "off" (the old v1 translator, the reference of every A/B); any other value
-/// (shadow, verify, verify2) is returned as it is.
+/// "0" and "off" select "off"; any other value is returned as it is.
 static inline const char* bb_shader_v2_mode(void) {
     const char* value = bb_env("BB_SHADER_V2");
     if (!value || !value[0]) {

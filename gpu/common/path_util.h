@@ -32,8 +32,6 @@ enum class PathType {
     CustomModulesDir,
 };
 
-/// Not empty and not longer than the system allows.
-[[nodiscard]] bool ValidatePath(const std::filesystem::path& bine_path);
 [[nodiscard]] std::string PathToUTF8String(const std::filesystem::path& bine_path);
 
 /// The folder of `type` (created now if it is not there).

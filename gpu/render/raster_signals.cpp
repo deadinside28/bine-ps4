@@ -202,18 +202,6 @@ std::string Rasterizer::DescribeSignals() {
     return out;
 }
 
-bool Rasterizer::WriteGuestMemory(VAddr address, const void* data, u32 size) {
-    if (size == 0 || (address | size) % 4 != 0) {
-        return false;
-    }
-    const auto [buffer, offset] = buffer_cache.ObtainBuffer(address, size, true);
-    if (!buffer_cache.IsInPlace(address, size)) {
-        return false;
-    }
-    runtime.UpdateBuffer(buffer, offset, {static_cast<const u8*>(data), size});
-    BbMem::ChunkEpoch::Bump(address, size);
-    return true;
-}
 
 bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
     if (!CommandWritesOnGpu() || size == 0 || (address | size) % 4 != 0) {

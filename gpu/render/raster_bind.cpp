@@ -265,22 +265,6 @@ void NoteResStats(const Pipeline* bine_pipeline) {
 }
 } // namespace
 
-Rasterizer::DrawBindingContext& Rasterizer::PrepareContext(u32 bine_worker) {
-    if (bine_worker == 0) {
-        return W().draw_bindings;
-    }
-    // A worker slot is taken by one preparation thread; the sentinel (~0u) never is.
-    ASSERT(bine_worker < MaxPrepareWorkers);
-    std::scoped_lock bine_lock{prepare_contexts_mutex};
-    if (bine_worker >= prepare_contexts.size()) {
-        prepare_contexts.resize(bine_worker + 1);
-    }
-    auto& bine_context = prepare_contexts[bine_worker];
-    if (!bine_context) {
-        bine_context = std::make_unique<DrawBindingContext>();
-    }
-    return *bine_context;
-}
 
 bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext& bine_ctx) {
     BB_SECTION(BindResources);
@@ -665,8 +649,7 @@ void Rasterizer::RecordDrawBindings(const Pipeline& bine_pipeline, DrawBindingCo
     // BeginDraw, EmitVertexBuffers/EmitIndexBuffer and the draw's flush, from the same context.)
     if (bine_pipeline.HasBindless()) {
         Bindless::NotifyTick(scheduler.CurrentTick());
-        // Counted here, where the draw is actually recorded: preparation may bind a v2 pipeline
-        // that verification then replaces with the old one (BB_SHADER_V2=verify2).
+        // Counted here, where the draw is actually recorded: preparation may bind a v2 pipeline.
         BbStats::v2_bindless_draws.fetch_add(1, std::memory_order_relaxed);
         if (!bine_ctx.bindless_descriptor_written) {
             BbStats::v2_bindless_stable_draws.fetch_add(1, std::memory_order_relaxed);

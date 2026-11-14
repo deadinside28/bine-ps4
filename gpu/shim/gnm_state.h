@@ -47,7 +47,6 @@ namespace Test {
 void Reset();
 void SetEnabled(bool enabled);
 /// The 16 SPI_SHADER_USER_DATA base values the game's setPointerInUserData reads.
-void SetUserDataTable(const std::uint16_t* base);
 std::uint64_t Compared();
 std::uint64_t FullMatch();
 std::uint64_t Mismatches(unsigned group);

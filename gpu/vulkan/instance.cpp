@@ -155,16 +155,15 @@ const Instance* stats_instance = nullptr;
 
 } // namespace
 
-Instance::Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation,
-                   bool bine_crashDiagnostic)
-    : Instance(bine_window.GetWindowInfo(), bine_deviceIndex, bine_validation, bine_crashDiagnostic) {}
+Instance::Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation)
+    : Instance(bine_window.GetWindowInfo(), bine_deviceIndex, bine_validation) {}
 
 Instance::Instance(s32 bine_deviceIndex, bool bine_validation)
-    : Instance(Frontend::WindowSystemInfo{}, bine_deviceIndex, bine_validation, false) {}
+    : Instance(Frontend::WindowSystemInfo{}, bine_deviceIndex, bine_validation) {}
 
 Instance::Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex,
-                   bool bine_validation, bool bine_crashDiagnostic)
-    : instance{CreateInstance(bine_windowInfo.type, bine_validation, bine_crashDiagnostic)} {
+                   bool bine_validation)
+    : instance{CreateInstance(bine_windowInfo.type, bine_validation)} {
     if (bine_validation) {
         debug_callback = CreateDebugCallback(*instance);
     }

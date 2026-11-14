@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (303)
+## Tuning (302)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -165,7 +165,6 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
-| `BB_DIRECT_MEMORY_ACCESS` | =1: shadPS4's direct memory access mode of the shader translator |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
 | `BB_DRIVER_PCACHE` | =0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache) |
@@ -427,7 +426,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (369)
+## Diagnostics (362)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -721,21 +720,14 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SHADER_OPT` | =1: translated SPIR-V optimized with SPIRV-Tools -O (Linux builds with spirv-tools) |
 | `BB_SHADER_STATS` | =file.csv: created pipelines' driver statistics (VK_KHR_pipeline_executable_properties) written there |
 | `BB_SHADER_STATS_KEEP` | =1: bb-probe --shader-stats keeps its temporary cache copy |
-| `BB_SHADER_V2` | default on (unset): v2 modules draw; =0 / =off: the old v1 translator, the reference of every A/B; =shadow: every compiled program is also translated by the v2 translator and validated (the module is not used); =on: v2 modules draw; =verify: every v2 draw is drawn again by the old pipeline into scratch targets and compared on the host; =verify2: every v2 draw and compute dispatch runs once with v2 and once with the old pipeline into the real targets (copied/restored, the old result stays in the frame; slow, debug) |
+| `BB_SHADER_V2` | default on (unset): v2 modules draw; =0 / =off: the old v1 translator, the reference of every A/B; =on: v2 modules draw |
 | `BB_SHADER_V2_ALLOW` | =hash,... / all / none (with BB_SHADER_V2=on): programs the v2 translator may draw; unset: all, an empty value: none (the refusal path) |
-| `BB_SHADER_V2_BUFFER` | =0 (with BB_SHADER_V2=on/verify): keep read-only V# buffers on the old path (default on: the v2 binder takes them) |
-| `BB_SHADER_V2_BUFFER_LOG` | =program hash/all (with BB_SHADER_V2=on/verify): print the V# a v2 module binds reads (once per program, bounded) |
-| `BB_SHADER_V2_COMPUTE` | =0 (with BB_SHADER_V2=on): keep compute dispatches on the old pipeline (default on; =verify and =verify2 compare their direct dispatches) |
-| `BB_SHADER_V2_DENY` | =hash,... (with BB_SHADER_V2=on/verify/verify2): replaces the built-in Bloodborne denylist (retest a subset); =none: nothing refused |
-| `BB_SHADER_V2_PAIR_DIFF` | =1 (default 0): re-enable the refusal of the vertex/fragment pairs the verify pass showed differing (24042a9b/babda34d, 44072322/cfa96da9, and the two added later); the default lets them draw through v2 |
-| `BB_SHADER_V2_SPIRV_DUMP` | =dir (with BB_SHADER_V2=on/verify/shadow): write every generated v2 module there as v2_<hash>_<stage>.spv for spirv-dis |
+| `BB_SHADER_V2_BUFFER` | =0 (with BB_SHADER_V2=on): keep read-only V# buffers on the old path (default on: the v2 binder takes them) |
+| `BB_SHADER_V2_BUFFER_LOG` | =program hash/all (with BB_SHADER_V2=on): print the V# a v2 module binds reads (once per program, bounded) |
+| `BB_SHADER_V2_COMPUTE` | =0 (with BB_SHADER_V2=on): keep compute dispatches on the old pipeline (default on) |
+| `BB_SHADER_V2_DENY` | =hash,... (with BB_SHADER_V2=on): replaces the built-in Bloodborne denylist (retest a subset); =none: nothing refused |
+| `BB_SHADER_V2_SPIRV_DUMP` | =dir (with BB_SHADER_V2=on): write every generated v2 module there as v2_<hash>_<stage>.spv for spirv-dis |
 | `BB_SHADER_V2_TABLE_LIVE` | =1 (experiment, off): a v2 module's buffer table is bound through the buffer cache at draw time instead of the CPU snapshot, so a GPU writer earlier in the command buffer is visible |
-| `BB_SHADER_V2_VERIFY2_ALL` | =1 (with BB_SHADER_V2=verify2): compare every draw and dispatch, not once per program pair (very slow) |
-| `BB_SHADER_V2_VERIFY_CONTROL` | =1 (with BB_SHADER_V2=verify): both draw scratch passes and the second compute pass use the old pipeline (a harness control: the comparison must report zero differences) |
-| `BB_SHADER_V2_VERIFY_DISPATCHES` | =N (with BB_SHADER_V2=verify, default 16): direct compute dispatches of one program the old and v2 pipelines are both run for and compared (indirect and copy dispatches are not) |
-| `BB_SHADER_V2_VERIFY_DISPATCH_BYTES` | =N (with BB_SHADER_V2=verify, default 16777216): the most written-buffer bytes one dispatch may snapshot for the compute comparison |
-| `BB_SHADER_V2_VERIFY_DUMP` | =1 (with BB_SHADER_V2=verify/verify2): print the first differing texels of each program's first draw (old and v2 bytes) |
-| `BB_SHADER_V2_VERIFY_FRAMES` | =N (with BB_SHADER_V2=verify, default 1): print the per-program summary every N frames |
 | `BB_SKIP_CS` | =hash,...: dispatches of these compute programs left out (measuring what they cost the GPU) |
 | `BB_SKIP_PS` | =hash,...: draws with these pixel shaders left out |
 | `BB_SLOW_BIND_LOG` | =microseconds: image memory binds slower than this |

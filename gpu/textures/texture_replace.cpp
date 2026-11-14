@@ -554,12 +554,6 @@ std::filesystem::path UserDir() {
     return "user";
 }
 
-std::vector<std::filesystem::path> TextureRoots() {
-    State& state = GetState();
-    Init(state);
-    std::scoped_lock lock{state.mutex};
-    return state.roots;
-}
 
 bool Enabled() {
     State& state = GetState();

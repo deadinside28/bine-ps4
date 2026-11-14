@@ -165,7 +165,6 @@ void ScheduleDump(Image& image, const Key& key, Vulkan::Runtime& runtime,
         const bool written = WriteDds(path, format, width, height, staging.mapped, bytes);
         runtime.GetStagingPool().FreeDeferred(staging);
         if (written) {
-            BbStats::tex_dump_files.fetch_add(1, std::memory_order_relaxed);
             std::printf("Texture dump: %s (%ux%u %s, %.1f KiB)\n", path.string().c_str(), width,
                         height, vk::to_string(format).c_str(), bytes / 1024.0);
         } else {

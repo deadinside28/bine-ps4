@@ -135,8 +135,6 @@ public:
     /// copy below. Nothing runs while no capture is armed.
     static void ArmPick();
     static void CancelPick();
-    /// Armed or recording (the window shows progress).
-    static bool PickRequested();
     /// Recording a capture that records IDs (the draw path asks this once per draw).
     static bool PickRecording();
     /// The captured ID image on the CPU, when the readback has finished. `epoch` is the frame

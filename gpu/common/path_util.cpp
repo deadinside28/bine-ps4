@@ -45,17 +45,6 @@ Paths& Instance() {
 
 } // namespace
 
-bool ValidatePath(const fs::path& path) {
-    if (path.empty()) {
-        LOG_ERROR(Common_Filesystem, "empty path");
-        return false;
-    }
-    if (path.native().size() >= PATH_MAX) {
-        LOG_ERROR(Common_Filesystem, "path too long: {}", path.string());
-        return false;
-    }
-    return true;
-}
 
 std::string PathToUTF8String(const fs::path& path) {
     const auto text = path.u8string();

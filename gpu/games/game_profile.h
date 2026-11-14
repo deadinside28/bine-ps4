@@ -76,7 +76,7 @@ struct Profile {
     /// reads on the CPU: its stores go through to the game's memory; 0 = none known.
     std::uint64_t buffer_copy_shader = 0;
     /// The v2 compute translator may take this game's dispatches. Off for a game whose modules
-    /// write wrong buffer data (BB_SHADER_V2=verify reports it) until the translation is fixed;
+    /// write wrong buffer data (the removed v1-vs-v2 verifier reported it) until it is fixed;
     /// BB_SHADER_V2_COMPUTE=1 still forces them for a bisection.
     bool shader_v2_compute = true;
     /// Host shaders that run in place of captured programs (render/shader_replace); each is

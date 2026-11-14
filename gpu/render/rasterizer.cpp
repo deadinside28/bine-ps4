@@ -22,8 +22,6 @@
 #include "render/v2_set_skip.h"
 #include "render/v2_table.h"
 #include "render/v2_series.h"
-#include "render/shader_v2_real_verify.h"
-#include "render/shader_v2_verify.h"
 #include "render/pass_mt.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "upscale/inf_display_fsr1.h"
@@ -56,20 +54,6 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     // BB_V2_TABLE: the set-2 row buffer exists before the first v2 module is compiled.
     if (V2Table::Requested()) {
         V2Table::Initialize(instance, buffer_cache, scheduler);
-    }
-    // BB_SHADER_V2=verify: the scratch targets and the per-program comparison (raster_verify.cpp).
-    if (ShaderV2::Verify()) {
-        v2_verify = std::make_unique<ShaderV2::Verifier>(instance, scheduler);
-        std::printf("V2 verify: BB_SHADER_V2=verify, every v2 draw is drawn again by the old "
-                    "pipeline and compared on the host\n");
-    }
-    // BB_SHADER_V2=verify2: the real pass copied and compared per program (raster_verify_real.cpp).
-    if (ShaderV2::Verify2()) {
-        v2_real_verify = std::make_unique<ShaderV2::RealVerifier>(instance, scheduler, runtime);
-        std::printf("V2 verify2: BB_SHADER_V2=verify2, every v2 draw is run once with the v2 "
-                    "modules and once with the old pipeline into the real targets; the old result "
-                    "stays in the frame%s\n",
-                    v2_real_verify->All() ? " (every draw; VERIFY2_ALL=1)" : "");
     }
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
@@ -374,21 +358,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (IsNoopDraw(regs, pipeline)) {
         return;
     }
-    // BB_SHADER_V2=verify2: once a program pair agreed, its later draws run the old pipeline
-    // only (the frame keeps the old result, and the pair pays no copies again). The old pipeline
-    // was selected by the GPU command thread for the v2 pipeline pointer.
-    const bool verify2_candidate = ShaderV2::Verify2() && v2_real_verify != nullptr &&
-                                   pipeline->V2Stages() != 0;
-    if (verify2_candidate) {
-        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
-        const u64 ps_hash = ps != nullptr ? ps->pgm_hash : 0;
-        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, {}, false);
-            old != nullptr && v2_real_verify->DrawDone(vs_hash, ps_hash)) {
-            pipeline = old;
-            used_prepared = nullptr;
-        }
-    }
     // bbport: the key guide icons for the device in use (a change: uploaded before this draw).
     prompts->Update();
     ctx.bind_prepared = used_prepared;
@@ -583,27 +552,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& state = BeginRendering(pipeline, ctx);
     CutPendingPassBefore(state);
 
-    // BB_SHADER_V2=verify2: a pass the copies cannot represent (MSAA, layers, a feedback loop,
-    // an upscaler/reduced proxy, an unsupported format) runs the old pipeline for this draw, so
-    // the frame stays the old one. The v2 pair is retried on a later draw of the same pair.
-    bool verify2_draw = verify2_candidate && pipeline->V2Stages() != 0;
-    if (verify2_draw && !Verify2CanCapture(state, ctx)) {
-        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, {}, false)) {
-            ResetBindings(false, ctx);
-            pipeline = old;
-            used_prepared = nullptr;
-            ctx.bind_prepared = nullptr;
-            ctx.draw_inputs = {pipeline, nullptr, index_offset, is_indexed, true, false};
-            read_draw = {pipeline, index_offset, is_indexed};
-            if (!BindResources(pipeline, ctx)) {
-                ResetBindings(false, ctx);
-                return;
-            }
-            inputs_resolved = ctx.draw_inputs.resolved;
-        }
-        verify2_draw = false;
-    }
-
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared, ctx);
         if (is_indexed) {
@@ -614,7 +562,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     read_draw = {};
     ctx.emit_index_offset = ~0ull;
     u32 draw_first_index = 0;
-    if (is_indexed && !verify2_draw && !ShaderV2::Verify() && !FrameCapture::Active() &&
+    if (is_indexed && !FrameCapture::Active() &&
         IndexRebaseEnabled()) {
         const u32 idx_sz = ctx.index_bind.type == vk::IndexType::eUint16 ? 2u : 4u;
         const u64 first_idx64 = ctx.index_bind.offset / idx_sz;
@@ -697,18 +645,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_instance = instance_offset;
-    VerifyDraw verify{};
-    const bool verify_draw =
-        (ShaderV2::Verify() || verify2_draw) && pipeline->V2Stages() != 0;
-    if (verify_draw) {
-        verify.num_indices = num_indices;
-        verify.num_instances = num_instances;
-        verify.first_vertex = first_vertex;
-        verify.first_instance = first_instance;
-    }
     BeginDraw(pipeline, state, is_indexed,
-              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx,
-              verify_draw ? &verify : nullptr);
+              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx);
 
     if (DrawCensus::Enabled()) {
         NoteDrawCensus(pipeline, state, census_pass_begins, is_indexed, vertex_offset,
@@ -759,7 +697,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
-    if (!Breadcrumbs::DrawCrumbsEnabled() && !DynCheck::Enabled() && !verify_draw &&
+    if (!Breadcrumbs::DrawCrumbsEnabled() && !DynCheck::Enabled() &&
         !FrameCapture::Active() && !gpu_profile_per_draw) {
         MultiDrawEmitDraw(scheduler, instance, pipe, is_indexed, num_indices, num_instances,
                           draw_first_index, first_vertex, first_instance, ctx.table_row);
@@ -814,12 +752,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
         scheduler.InvalidatePassDedup();
-    }
-    // BB_SHADER_V2=verify2: the draw above ran with the v2 modules into the real targets. Copy its
-    // result, restore the pre-draw targets, replay the old pipeline and compare; the old result
-    // is what the frame keeps.
-    if (verify2_draw) {
-        Verify2End(pipeline, state, is_indexed, ctx, verify);
     }
     // BB_TRACE_SHADER with BB_GPU_PROFILE: a mark right after the traced vertex shader's draws,
     // so the profile splits their pass into the draw and what follows it unlabeled.

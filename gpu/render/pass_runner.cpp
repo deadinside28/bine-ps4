@@ -23,18 +23,6 @@
 
 namespace Vulkan {
 
-void RecordFullBarrier(Scheduler& scheduler) {
-    scheduler.EndRendering();
-    scheduler.Record([](vk::CommandBuffer cmdbuf) {
-        const vk::MemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-    });
-}
 
 PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe& pipe_)
     : rasterizer{rasterizer_}, scheduler{scheduler_}, pipe{pipe_} {

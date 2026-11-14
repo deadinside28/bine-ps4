@@ -21,7 +21,6 @@ extern std::atomic<std::uint64_t> g_sub_eop_copy;
 extern std::atomic<std::uint64_t> g_unaligned_copy;
 extern std::atomic<std::uint64_t> g_no_source_copy;
 extern std::atomic<std::uint64_t> g_other_copy;
-extern std::atomic<std::uint64_t> g_gpu_hazard_copy;
 extern std::atomic<std::uint64_t> g_chunk_cache_hits;
 extern std::atomic<std::uint64_t> g_chunk_cache_misses;
 extern std::atomic<std::uint64_t> g_wraps_detected;

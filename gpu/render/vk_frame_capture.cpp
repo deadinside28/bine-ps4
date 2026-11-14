@@ -520,11 +520,6 @@ void FrameCapture::CancelPick() {
     pick_recording.store(false, std::memory_order_relaxed);
 }
 
-bool FrameCapture::PickRequested() {
-    return pick_wanted.load(std::memory_order_relaxed) ||
-           pick_recording.load(std::memory_order_relaxed);
-}
-
 bool FrameCapture::PickRecording() {
     return pick_recording.load(std::memory_order_relaxed);
 }

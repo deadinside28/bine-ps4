@@ -17,8 +17,6 @@ class DecoderImpl {
 public:
     DecoderImpl();
 
-    std::string disassembleInst(ZydisDecodedInstruction& inst, ZydisDecodedOperand* operands,
-                                u64 address);
     ZyanStatus decodeInstruction(ZydisDecodedInstruction& inst, ZydisDecodedOperand* operands,
                                  void* data, u64 size = 15);
 

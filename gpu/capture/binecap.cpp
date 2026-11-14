@@ -17,14 +17,6 @@ const char* StageName(Stage stage) noexcept {
     return "?";
 }
 
-const char* DescriptorKindName(DescriptorKind kind) noexcept {
-    switch (kind) {
-    case DescriptorKind::Buffer: return "V#";
-    case DescriptorKind::Image: return "T#";
-    case DescriptorKind::Sampler: return "S#";
-    }
-    return "?";
-}
 
 bool ParseStage(std::string_view text, Stage& out) noexcept {
     std::string lower;

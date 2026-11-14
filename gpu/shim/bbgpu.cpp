@@ -240,11 +240,6 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
     runtime_memory_gpu_protect(virtual_addr, size, True(perms & MemoryPermission::Read),
                                True(perms & MemoryPermission::Write));
 }
-boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
-    boost::icl::interval_set<VAddr> set;
-    set += boost::icl::interval<VAddr>::right_open(0x10'0000'0000ULL, 0xfc'0000'0000ULL);
-    return set;
-}
 } // namespace Core
 
 // Kernel services the vendored libraries call directly.

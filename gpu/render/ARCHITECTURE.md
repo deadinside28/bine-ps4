@@ -101,7 +101,7 @@ The v2 translator can consume descriptors in three shapes, all chosen per stage 
 | `BB_DRAW_PIPE` | on | two-stage draw pipeline |
 | `BB_PASS_MT` | off | pass-granular recording segments |
 | `BB_PASS_WORKERS` | 0 | pass preflight worker pool |
-| `BB_SHADER_V2` | off | `on`/`verify`/`shadow` v2 translator modes |
+| `BB_SHADER_V2` | off | `on` runs the v2 translator |
 | `BB_V2_TABLE`, `BB_V2_BINDLESS`, `BB_V2_SET_SKIP` | off | v2 descriptor shapes |
 | `BB_SKIP_NOOP_DRAWS` | off | drop draws that change nothing |
 | `BB_TIMELINE`, `BB_GPU_PROFILE` | off | timeline notes / per-draw GPU profile |

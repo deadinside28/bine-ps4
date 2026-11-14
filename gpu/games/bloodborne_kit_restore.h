@@ -19,14 +19,3 @@ namespace BbKitRestore {
 void Install();
 
 } // namespace BbKitRestore
-
-// The journal BBSC keeps of what it takes out (bloodborne_re.cpp, TickBbscDuelBellGive), one file
-// per character save: <user>/bbsc/kit-journal/<user id>-<slot>.txt.
-extern "C" {
-/// A new kit: whatever an earlier journal of this character said is stale.
-void bbport_kit_journal_reset(void);
-/// BBSC took `count` of goods `goods` out of the carried items (storage 0) or the storage box.
-void bbport_kit_journal_item(std::uint32_t goods, std::int32_t count, int storage);
-/// BBSC set event flag `flag` (6622: the Dream messenger's Beckoning Bell counts as given).
-void bbport_kit_journal_flag(std::uint32_t flag);
-}

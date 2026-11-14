@@ -11,7 +11,6 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
-#include "core/devtools/widget/gpu_memory.h"
 #include "render/scheduler.h"
 #include "vulkan/instance.h"
 
@@ -178,7 +177,6 @@ void StagingBufferPool::TickFrame() {
     for (u32 type = 0; type < NumTypes; ++type) {
         TrimIdle(MemoryType(type));
     }
-    PublishStats();
 }
 
 void StagingBufferPool::TrimIdle(MemoryType type) {
@@ -213,27 +211,5 @@ void StagingBufferPool::TrimIdle(MemoryType type) {
     });
 }
 
-void StagingBufferPool::PublishStats() const {
-    using namespace Core::Devtools::Widget;
-    if (!GpuMemoryViewer::IsEnabled()) {
-        return;
-    }
-    static constexpr std::array<const char*, NumTypes> names = {"DeviceLocal", "HostUncached",
-                                                                "HostCached"};
-    GpuMemoryGroup group{.name = "Staging"};
-    for (size_t i = 0; i < NumTypes; ++i) {
-        u64 bytes = 0;
-        for (const Segment& segment : segments[i].list) {
-            bytes += segment.buffer->SizeBytes();
-        }
-        for (const Whole& whole : wholes[i]) {
-            bytes += whole.buffer->SizeBytes();
-        }
-        if (bytes != 0) {
-            group.rows.push_back({.name = names[i], .bytes = bytes});
-        }
-    }
-    GpuMemoryViewer::Publish(std::move(group));
-}
 
 } // namespace Vulkan

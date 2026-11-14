@@ -71,8 +71,7 @@ bool InstallTrampoline(void* address, std::span<const std::uint8_t> expected_ins
 
 /// The protection the game's code goes back to after the port patches it: read and execute, or
 /// read, write and execute once a game module writes its own code (BBSC's byte patches, some
-/// switched while the game runs) and calls KeepGuestCodeWritable.
+/// switched while the game runs).
 int GuestCodeProtection();
-void KeepGuestCodeWritable();
 
 } // namespace Core

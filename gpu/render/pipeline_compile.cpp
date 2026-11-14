@@ -57,7 +57,6 @@ extern char** environ;
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
 #include "render/shader_capture.h"
-#include "render/shader_v2_shadow.h"
 #include "render/shader_v2.h"
 #include "render/v2_float_modes.h"
 #include "render/vk_draw_prep.h"
@@ -198,10 +197,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // the stages' flat user data comes from the thread that built the draw (a miss falls back to
     // the live SRT walk). The prepared path above compares the live walk with the worker's copy.
     // The previous draw's selection while it holds (pipeline_select_fast.cpp); BB_PIPELINE_MEMO=2
-    // makes the full one too and compares. The verify path's forced old selection must not take
-    // a remembered v2 pipeline.
-    const bool remember =
-        select_regs && !indirect && !ShaderV2::OldSelectionForced();
+    // makes the full one too and compares.
+    const bool remember = select_regs && !indirect;
     sel.draw_indirect_params = params;
     const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
     // BB_PIPELINE_DRAW_MEMO=2: the memo's result is checked against the full selection below.

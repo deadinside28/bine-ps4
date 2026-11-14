@@ -296,8 +296,7 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
     if (bine_mode == PassTargetFastPath::Mode::Off || !W().pass_target_snap || !W().begin_memo.valid ||
         BbToggle::Disabled(BbToggle::RenderStateMemo) ||
         BbToggle::Disabled(BbToggle::TextureBindingMemo) || FrameCapture::Active() ||
-        BbGnmObjects::Enabled() || draw_split_verify || ShaderV2::Verify() ||
-        ShaderV2::Verify2()) {
+        BbGnmObjects::Enabled() || draw_split_verify) {
         return false;
     }
     const auto& bine_regs = Regs();
@@ -445,8 +444,7 @@ bool Rasterizer::FastPassBeginUsable(const GraphicsPipeline* bine_pipeline) {
 void Rasterizer::StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline,
                                      const DrawBindingContext& bine_ctx) {
     if (PassTargetFastPath::GetMode() == PassTargetFastPath::Mode::Off || !W().begin_memo.valid ||
-        FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify ||
-        ShaderV2::Verify() || ShaderV2::Verify2()) {
+        FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify) {
         return;
     }
     const auto& bine_regs = Regs();

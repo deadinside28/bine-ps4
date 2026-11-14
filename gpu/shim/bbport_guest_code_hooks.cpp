@@ -121,9 +121,6 @@ int GuestCodeProtection() {
                                                          : PROT_READ | PROT_EXEC;
 }
 
-void KeepGuestCodeWritable() {
-    code_writable.store(true, std::memory_order_release);
-}
 
 bool InstallTrampoline(void* address, std::span<const std::uint8_t> expected,
                        std::size_t skip_bytes, const TrampolineEmitter& emit) {

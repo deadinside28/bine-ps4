@@ -9,13 +9,6 @@ DecoderImpl::DecoderImpl() {
     ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
 }
 
-std::string DecoderImpl::disassembleInst(ZydisDecodedInstruction& inst,
-                                         ZydisDecodedOperand* operands, u64 address) {
-    char text[256];
-    ZydisFormatterFormatInstruction(&formatter, &inst, operands, inst.operand_count_visible, text,
-                                    sizeof(text), address, ZYAN_NULL);
-    return text;
-}
 
 ZyanStatus DecoderImpl::decodeInstruction(ZydisDecodedInstruction& inst,
                                           ZydisDecodedOperand* operands, void* data, u64 size) {

@@ -64,11 +64,10 @@ bool PostThreadEnv() {
 
 bool Rasterizer::PostThreadTakes() const {
     static const bool pipe_verify = bb_env("BB_PIPE_VERIFY") != nullptr;
-    // Verify modes read stage A's registers in PostDraw; the game-async slots belong to the draw
-    // stage A holds; a constant engine dump may replace tables between stage A and the post
-    // thread (the records would snapshot them late).
-    return post_thread && pipe_synced && !pipe_verify && !ShaderV2::Verify() &&
-           !ShaderV2::Verify2() && BbGameAsync::GetMode() == BbGameAsync::Mode::Off &&
+    // The game-async slots belong to the draw stage A holds; a constant engine dump may replace
+    // tables between stage A and the post thread (the records would snapshot them late).
+    return post_thread && pipe_synced && !pipe_verify &&
+           BbGameAsync::GetMode() == BbGameAsync::Mode::Off &&
            !const_ram_used_.load(std::memory_order_relaxed);
 }
 

@@ -102,7 +102,7 @@ key. See [Textures](textures.md).
 ## Injections
 
 **The log says injections need `BB_SHADER_V2=on`.**
-Start with `BB_SHADER_V2=on`. `off`, `verify` and `shadow` do not run injections.
+Start with `BB_SHADER_V2=on`; without it injections do not run.
 
 **The injection file is ignored.**
 The name must end with `.vs.inject.glsl` and be a program hash (1–16 hex digits, optional `0x`)

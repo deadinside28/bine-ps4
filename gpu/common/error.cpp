@@ -13,8 +13,5 @@ std::string NativeErrorToString(int e) {
     return std::string{strerror_r(e, buffer, sizeof(buffer))};
 }
 
-std::string GetLastErrorMsg() {
-    return NativeErrorToString(errno);
-}
 
 } // namespace Common

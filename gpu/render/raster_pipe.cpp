@@ -168,10 +168,7 @@ bool Rasterizer::DrawPipeWanted() {
 }
 
 bool Rasterizer::UseDrawPipe() const {
-    // BB_SHADER_V2=verify finishes the GPU per verified draw: the recording thread would make the
-    // registers and the scratch targets change under it, so the draw is recorded here.
-    return draw_pipe && !ShaderV2::Verify() && !host_markers_enabled &&
-           !BbToggle::Disabled(BbToggle::DrawPipeline);
+    return draw_pipe && !host_markers_enabled && !BbToggle::Disabled(BbToggle::DrawPipeline);
 }
 
 bool Rasterizer::OnStageA() const {
@@ -925,7 +922,7 @@ void Rasterizer::CollectRingBindings(
     // answers gets its previous bindings and notes again (render/stage_memo.h).
     std::optional<StageMemoRun> stage_memo;
     if (StageMemo::GetMode() != StageMemo::Mode::Off && v2_stage && cs == nullptr &&
-        !need_camera_probe && !ShaderV2::Verify() && !ShaderV2::Verify2() && !RingTraceOn()) {
+        !need_camera_probe && !RingTraceOn()) {
         stage_memo.emplace(*this, stage, v2_descriptors.data(), out, v2_roots, v2_desc_indexed);
         if (stage_memo->Replayed()) {
             return;
@@ -943,8 +940,7 @@ void Rasterizer::CollectRingBindings(
     // its own begin). A RingBinding's address is relative to this stage's slice: stage B reads
     // it from ring_stage.roots, which points at the slice, not at the blob.
     const size_t stage_blob_base = v2_roots.size();
-    if (v2_stage && v2_stagea_skip && cs == nullptr && !need_camera_probe &&
-        !ShaderV2::Verify() && !ShaderV2::Verify2()) {
+    if (v2_stage && v2_stagea_skip && cs == nullptr && !need_camera_probe) {
         if (v2_summary != nullptr && v2_summary->pending_read_mask != 0) {
             const auto flat = stage.FlatUserData();
             // BB_V2_STAGEA_TABLES: the game's constant engine dumps its SRT tables into a ~25-page
@@ -1352,7 +1348,7 @@ void Rasterizer::CollectRingBindings(
     // exactly as it does for an old-path constant buffer.
     // BB_V2_PLAN_RING (default on): the same walk replaces the old buffer list on any v2 stage,
     // not only one without a legacy list; the descriptor index is what stage B's fast path uses.
-    const bool v2_plan_ring = v2_stage && v2_plan_ring_env && !ShaderV2::Verify();
+    const bool v2_plan_ring = v2_stage && v2_plan_ring_env;
     const bool v2_desc_loop = v2_stage && v2_needs_buffers &&
                               (stage.buffers.empty() || v2_plan_ring) && !v2_descriptors.empty();
     if (v2_desc_loop) {
@@ -1629,12 +1625,6 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     const auto* graphics =
         pipeline && !pipeline->IsCompute() ? static_cast<const GraphicsPipeline*>(pipeline)
                                            : nullptr;
-    // BB_SHADER_V2=verify2: this thread has the draw's registers, so the old pipeline of a v2
-    // draw is selected here and remembered for the recording thread (raster_verify_real.cpp).
-    if (graphics != nullptr && ShaderV2::Verify2() && graphics->V2Stages() != 0) {
-        Verify2OldGraphics(graphics, indirect != nullptr ? indirect_params : DrawIndirectParams{},
-                           indirect != nullptr);
-    }
     UpdateJitterPass(graphics);
     // The last draw of a frame: its packet leaves with the frame's phase, the next frame's
     // packets with the next one (FSR's dispatch of this frame carries the same phase).

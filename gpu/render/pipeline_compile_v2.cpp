@@ -163,14 +163,14 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_mod_params = {};
     if (!GcnV2::Inject::Active()) {
         // A one-time look at the mods: which programs carry an injection, while the old path
-        // (or the verify comparison) is what runs. Never a per-draw filesystem lookup.
+        // is what runs. Never a per-draw filesystem lookup.
         static const bool announced = [] {
             GcnV2::Inject::ReportUnsupported(0);
             return true;
         }();
         (void)announced;
     }
-    if (!ShaderV2::Enabled() || ShaderV2::OldSelectionForced() || !selection.regs) {
+    if (!ShaderV2::Enabled() || !selection.regs) {
         return;
     }
     // Draw-preparation workers run the same gate so a prepared pipeline key names the v2
@@ -261,18 +261,6 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             ShaderV2::NotePair(false, reason);
             ShaderV2::NotePairDraw(vs->pgm_hash, 0, std::move(reason));
         };
-        // =verify compares the two modules through the depth attachment: a stencil-only or
-        // clearing draw would leave both scratch targets at the clear value, so binding the
-        // vertex module would be unproven and it stays on the old path. The normal =on path
-        // needs no such proof: the old pipeline also has no fragment stage there, and the
-        // vertex module alone drives the same pass.
-        if (ShaderV2::Verify() &&
-            (key.z_format == Gcn::DepthBuffer::ZFormat::Invalid ||
-             !regs.depth_control.depth_enable || !regs.depth_control.depth_write_enable ||
-             regs.depth_render_control.depth_clear_enable)) {
-            refuse_vertex("missing_ps_no_depth_write");
-            return;
-        }
         if (!vs_state_ok) {
             refuse_vertex("missing_ps_vs_state: " + vs_reason);
             return;

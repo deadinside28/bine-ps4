@@ -64,20 +64,11 @@ float S2ToSnorm(s8 value) {
 float U4ToUnorm(u8 value) {
     return Normalized<15>(value);
 }
-float S4ToSnorm(s8 value) {
-    return Normalized<7>(value);
-}
 float U5ToUnorm(u8 value) {
     return Normalized<31>(value);
 }
-float S5ToSnorm(s8 value) {
-    return Normalized<15>(value);
-}
 float U6ToUnorm(u8 value) {
     return Normalized<63>(value);
-}
-float S6ToSnorm(s8 value) {
-    return Normalized<31>(value);
 }
 float U8ToUnorm(u8 value) {
     return Normalized<255>(value);

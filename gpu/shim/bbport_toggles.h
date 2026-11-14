@@ -55,7 +55,6 @@ enum : std::uint64_t {
     LockFreeUploadCheck = 64,
     FindImageCache = 128,
     DeferredUploads = 256,
-    AccessMemo = 512, ///< retired (the access tracker merges ranges itself)
     TextureBindingMemo = 1024,
     CoarseReadTracking = 2048, ///< set: buffer reads tracked by 4 KiB pages (before 2026-10-29)
     PreparedResources = 4096,
@@ -317,8 +316,8 @@ inline std::atomic<std::uint64_t> live_image_bytes{0}, live_images{0};
 /// Every Vulkan image we allocated (their memory as allocated: host sizes, mips, scene targets).
 inline std::atomic<std::uint64_t> vk_image_bytes{0};
 /// Host texture replacements installed (the mods' images sampled for guest textures) and their
-/// bytes; the dump files written.
-inline std::atomic<std::uint64_t> tex_replace_images{0}, tex_replace_bytes{0}, tex_dump_files{0};
+/// bytes.
+inline std::atomic<std::uint64_t> tex_replace_images{0}, tex_replace_bytes{0};
 /// Time inside vmaCreate*/vmaDestroy* of buffers and images (ns) and their calls, always on: a
 /// device memory allocation or free on Windows (WDDM) can take tens of ms near the VRAM budget.
 inline std::atomic<std::uint64_t> t_vk_alloc{0}, t_vk_free{0}, n_vk_alloc{0}, n_vk_free{0};
@@ -327,7 +326,7 @@ inline std::atomic<std::uint64_t> t_vk_submit{0}, n_vk_submit{0};
 /// Image creation split (ns): vkCreateImage, the memory, vkBindImageMemory.
 inline std::atomic<std::uint64_t> t_img_create{0}, t_img_alloc{0}, t_img_bind{0};
 /// Device memory made by kind (the Device memory lines): new mirrors (not from the pool), images.
-inline std::atomic<std::uint64_t> mirror_new_bytes{0}, image_new_bytes{0}, staging_new_bytes{0};
+inline std::atomic<std::uint64_t> mirror_new_bytes{0}, image_new_bytes{0};
 /// New mirror bytes by where they were made: [0] promotion, [1] merge across, [2] compaction.
 inline std::atomic<std::uint64_t> mirror_new_by[3]{};
 inline thread_local int mirror_new_reason = 0;

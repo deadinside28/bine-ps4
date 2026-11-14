@@ -759,8 +759,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     selection.v2_descriptors[stage] = nullptr;
     // BB_SHADER_V2=on (and BB_SHADER_V2_COMPUTE not =0) takes every game's dispatches now; the
     // per-game profile flag no longer gates v2 compute.
-    if (!ShaderV2::Enabled() || !ShaderV2::ComputeEnabled() || ShaderV2::OldSelectionForced() ||
-        code.empty()) {
+    if (!ShaderV2::Enabled() || !ShaderV2::ComputeEnabled() || code.empty()) {
         return;
     }
     const Shader::Info* info = selection.infos[0];

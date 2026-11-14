@@ -927,27 +927,6 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
     if (!StageImagesCompatible(fs, reason)) {
         return false;
     }
-    // Pairs the verify pass showed above max |d| 1 stay on the old module by name until each is
-    // understood: 24042a9b/babda34d and 44072322/cfa96da9 diverge by one code (an arithmetic
-    // difference the gates2 pass left to its own task; neither is in the heavy Bloodborne scene,
-    // so they could not be retested). 8cbc58fa/2eacb983 left this list on 2026-11-09: after the
-    // float-mode and interpolation fixes =verify shows 0.013 % of its float history target
-    // differing by one half-float step (max 0.000488, the same class as 8747a367/32e47788, which
-    // was never refused), not the earlier 12-20 % up to 1.11.
-    static constexpr std::array<std::array<u64, 2>, 4> verify_diff_pairs{{
-        {0x24042a9bu, 0xbabda34du},
-        {0x44072322u, 0xcfa96da9u},
-        {0x0b0acf50u, 0xcbbca5dcu},
-        {0xb28f5a56u, 0xdda49e89u},
-    }};
-    // BB_SHADER_V2_PAIR_DIFF=1 re-enables the refusal so =verify can retest the pairs.
-    static const bool pair_diff_refusal = bb_env_on("BB_SHADER_V2_PAIR_DIFF");
-    for (const auto& pair : verify_diff_pairs) {
-        if (pair_diff_refusal && vs_pgm_hash == pair[0] && fs.pgm_hash == pair[1]) {
-            reason = "pair_verify_diff";
-            return false;
-        }
-    }
     const auto& f = fs_runtime.hw.fs;
     // Off by default now; =1 keeps the v1 fragment module on motion draws (the legacy refusal).
     static const bool refuse_fs_motion = bb_env_on("BB_V2_REFUSE_FS_MOTION");

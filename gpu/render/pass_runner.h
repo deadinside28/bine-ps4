@@ -24,9 +24,6 @@ namespace Vulkan {
 
 class DrawPipe;
 
-/// A memory barrier between everything recorded before it in the stream and everything after.
-void RecordFullBarrier(Scheduler& scheduler);
-
 /// One pass handed to the worker.
 struct PassJob {
     u64 order = 0; ///< the sequencer's count of passes opened (PassDeps)

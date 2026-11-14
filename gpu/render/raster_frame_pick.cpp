@@ -294,18 +294,5 @@ void Rasterizer::FinishPickCapture() {
         });
 }
 
-void Rasterizer::DestroyPick() {
-    if (!pick_state) {
-        return;
-    }
-    auto& p = *pick_state;
-    if (p.view) {
-        instance.GetDevice().destroyImageView(p.view);
-    }
-    if (p.image) {
-        vmaDestroyImage(instance.GetAllocator(), p.image, p.allocation);
-    }
-    pick_state.reset();
-}
 
 } // namespace Vulkan

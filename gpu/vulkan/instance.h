@@ -28,8 +28,7 @@ namespace Vulkan {
 class Instance {
 public:
     /// The device for the window (`device_index` < 0: the best GPU).
-    Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation = false,
-             bool bine_crashDiagnostic = false);
+    Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation = false);
     /// A device without a window, for the renderer's regression tests.
     Instance(s32 bine_deviceIndex, bool bine_validation);
     ~Instance();
@@ -458,8 +457,7 @@ private:
         vk::ImageFormatProperties properties;
     };
 
-    Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex, bool bine_validation,
-             bool bine_crashDiagnostic);
+    Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex, bool bine_validation);
     void PickPhysicalDevice(s32 bine_deviceIndex);
     void ReadProperties();
     void CreateDevice();
