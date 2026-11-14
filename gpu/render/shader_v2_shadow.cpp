@@ -292,7 +292,8 @@ void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
                                : ShaderV2::UserDataBindingFragment;
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, stage == GcnV2::Spirv::Stage::Vertex ? &export_map : nullptr,
-                         0, nullptr, ud_binding);
+                         0, nullptr, ud_binding, nullptr, nullptr, nullptr, nullptr, 0, false,
+                         true, nullptr, nullptr, false, false, false, nullptr, info.pgm_hash);
     if (!translation.ok) {
         GcnV2::Spirv::Error error;
         error.reason = translation.reason;

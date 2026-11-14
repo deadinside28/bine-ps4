@@ -116,7 +116,8 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
               const Spirv::VertexStageInfo* vertex = nullptr,
               const Spirv::FragmentStageInfo* fragment = nullptr, bool table = false,
               const Inject::Program* injection = nullptr,
-              const Spirv::BindlessInfo* bindless = nullptr, bool table_draw_id = false) {
+              const Spirv::BindlessInfo* bindless = nullptr, bool table_draw_id = false,
+              u64 program_hash = 0) {
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(insts, cfg, &cfg_error)) {
@@ -159,7 +160,8 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
     const Plan::Plan plan = Plan::BuildPlan(ir);
     if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
                          subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
-                         false, true, nullptr, injection, bindless, table, table_draw_id)) {
+                         false, true, nullptr, injection, bindless, table, table_draw_id,
+                         program_hash)) {
         if (refusal_expected) {
             return false;
         }
@@ -189,6 +191,29 @@ u32 CountOpcode(std::span<const u32> words, spv::Op opcode) {
         at += length;
     }
     return count;
+}
+
+/// The file operand of the module's OpSource, resolved through the OpString ids of the debug
+/// section (the same scan the shader-mod layer does to name a module).
+std::string SourceFileName(std::span<const u32> words) {
+    std::unordered_map<u32, std::string> strings;
+    for (size_t at = 5; at < words.size();) {
+        const u32 count = words[at] >> 16;
+        const u32 opcode = words[at] & 0xffffu;
+        if (count == 0 || at + count > words.size() || opcode == u32(spv::Op::OpFunction)) {
+            break;
+        }
+        if (opcode == u32(spv::Op::OpString) && count >= 3) {
+            const char* text = reinterpret_cast<const char*>(&words[at + 2]);
+            strings[words[at + 1]] = std::string{text, ::strnlen(text, (count - 2) * 4)};
+        } else if (opcode == u32(spv::Op::OpSource) && count >= 4) {
+            if (const auto it = strings.find(words[at + 3]); it != strings.end()) {
+                return it->second;
+            }
+        }
+        at += count;
+    }
+    return {};
 }
 
 /// The checkout holding tests/mods (build.sh exports BB_TEST_SOURCE_DIR).
@@ -233,6 +258,37 @@ bool Validate(const std::vector<u32>& words) {
     (void)words;
     return true;
 #endif
+}
+
+void TestProgramNameSource() {
+    // A v2 module carries the GCN program's stable identity for the shader-mod layer: an
+    // OpSource (language Unknown, version 0) whose File operand is an OpString
+    // "GCN_<stage>_<16 hex pgm_hash>". The module bytes change with every translator revision;
+    // the name does not, so a mod can be bound to the program rather than to a module hash.
+    GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{end};
+    constexpr u64 hash = 0x0123456789abcdefull;
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, nullptr, nullptr, false, nullptr, nullptr, false,
+                  hash)) {
+        return;
+    }
+    Expect(Validate(words), "program name: module validates");
+    ExpectEq(CountOpcode(words, spv::Op::OpSource), 1, "program name: one OpSource");
+    ExpectEq(CountOpcode(words, spv::Op::OpString), 1, "program name: one OpString");
+    const std::string name = SourceFileName(words);
+    if (name != "GCN_VS_0123456789abcdef") {
+        std::printf("FAIL: program name: OpSource file \"%s\"\n", name.c_str());
+        ++failures;
+    }
+    // Without a hash (the compile-only callers) the module keeps no source line; the name is
+    // opt-in module content, not a default the old callers suddenly pay for.
+    std::vector<u32> unnamed;
+    if (Generate(insts, Spirv::Stage::Vertex, unnamed, error)) {
+        ExpectEq(CountOpcode(unnamed, spv::Op::OpSource), 0, "program name: no hash, no OpSource");
+    }
 }
 
 void TestMultiWordScalarLoad() {
@@ -4364,6 +4420,7 @@ void TestMultistageSet0Bindings() {
 
 int main() {
     TestMultiWordScalarLoad();
+    TestProgramNameSource();
     TestSelectionWithPhi();
     TestLoop();
     TestLoopMultipleBreaks();

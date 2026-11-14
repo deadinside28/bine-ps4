@@ -924,7 +924,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                          vertex_info, fragment_class ? fragment_info : nullptr,
                          packed_user_data ? info.ud_mask.mask : 0u, vertex_push,
                          buffer_offsets, float_modes, injection, bindless, table,
-                         table_draw_id, tess);
+                         table_draw_id, tess, info.pgm_hash);
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
