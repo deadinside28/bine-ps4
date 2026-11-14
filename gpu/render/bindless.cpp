@@ -161,6 +161,10 @@ bool Initialize(const Instance& instance) {
     created->instance = &instance;
     created->device = instance.GetDevice();
 
+    const vk::ShaderStageFlags stage_flags =
+        bb_env_on("BB_V2_READY")
+            ? (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment)
+            : vk::ShaderStageFlags(vk::ShaderStageFlagBits::eFragment);
     std::array<vk::DescriptorSetLayoutBinding, BindlessImageKindCount + 1> bindings{};
     std::array<vk::DescriptorBindingFlags, BindlessImageKindCount + 1> binding_flags{};
     for (u32 i = 0; i < BindlessImageKindCount; ++i) {
@@ -168,7 +172,7 @@ bool Initialize(const Instance& instance) {
             .binding = Shader::AbiV2::BindlessImageBinding(BindlessImageKind(i)),
             .descriptorType = vk::DescriptorType::eSampledImage,
             .descriptorCount = Shader::AbiV2::BindlessImageCapacity[i],
-            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            .stageFlags = stage_flags,
         };
         binding_flags[i] = vk::DescriptorBindingFlagBits::eUpdateAfterBind |
                            vk::DescriptorBindingFlagBits::ePartiallyBound;
@@ -177,7 +181,7 @@ bool Initialize(const Instance& instance) {
         .binding = Shader::AbiV2::BindlessSamplerBinding,
         .descriptorType = vk::DescriptorType::eSampler,
         .descriptorCount = Shader::AbiV2::BindlessSamplerCapacity,
-        .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        .stageFlags = stage_flags,
     };
     binding_flags[BindlessImageKindCount] = vk::DescriptorBindingFlagBits::eUpdateAfterBind |
                                             vk::DescriptorBindingFlagBits::ePartiallyBound;
