@@ -62,8 +62,9 @@ extern const Profile BloodborneProfile = {
     // 4 GraphicsPrivate, 5 GraphicsPrivateB, 10 (8 MiB, its type 3).
     .host_only_allocations = (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 6) | (1ull << 7) |
                              (1ull << 8) | (1ull << 9) | (1ull << 11) | (1ull << 12),
-    // Its heavy fragment programs (the 8.7-a-frame light pass, ps 71c96598) are cheaper with
-    // both (Steam Deck 32.8 -> 35.7-36.5 FPS, the GPU at ~1380 MHz instead of 1600; frame right).
+    // Both v2 switches are on for every game; they stay explicit here as the measured case: its
+    // heavy fragment programs (the 8.7-a-frame light pass, ps 71c96598) are cheaper with both
+    // (Steam Deck 32.8 -> 35.7-36.5 FPS, the GPU at ~1380 MHz instead of 1600; frame right).
     .v2_defer_lane_select = true,
     .v2_lane_regions = true,
     .mod_functions = ModFunctions,

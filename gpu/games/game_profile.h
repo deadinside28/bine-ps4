@@ -9,6 +9,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -97,11 +98,12 @@ struct Profile {
     bool display_bgra = false;
     /// v2 code generation: one lane select per written VGPR at the end of an EXEC stretch
     /// (BB_V2_DEFER_LANE_SELECT) and the stretch's vector-only instructions in a structured if on the
-    /// lane's EXEC bit (BB_V2_LANE_REGIONS). Measured per game: Bloodborne's heavy fragment programs
-    /// got cheaper (Steam Deck +9-11 % FPS, GPU work a frame -25 %); inFAMOUS hung the GPU with the
-    /// regions (2026-11-14). The variables override the profile both ways.
-    bool v2_defer_lane_select = false;
-    bool v2_lane_regions = false;
+    /// lane's EXEC bit (BB_V2_LANE_REGIONS). Both are on for every game; a profile names a value
+    /// only to turn one off (then every program of that game keeps the per-write select path).
+    /// Measured on Bloodborne: its heavy fragment programs got cheaper (Steam Deck +9-11 % FPS,
+    /// GPU work a frame -25 %). The variables override the profile both ways.
+    std::optional<bool> v2_defer_lane_select;
+    std::optional<bool> v2_lane_regions;
     /// Functions mods may name in `hook()` (the mods' Lua SDK, shim/bbport_mod_lua.cpp).
     std::span<const NamedCode> mod_functions;
 };
@@ -186,7 +188,7 @@ inline bool V2DeferLaneSelect() {
         return env != 0;
     }
     const Profile* profile = Active();
-    return profile && profile->v2_defer_lane_select;
+    return !profile || profile->v2_defer_lane_select.value_or(true);
 }
 inline bool V2LaneRegions() {
     static const int env = EnvSwitch("BB_V2_LANE_REGIONS");
@@ -194,7 +196,7 @@ inline bool V2LaneRegions() {
         return env != 0;
     }
     const Profile* profile = Active();
-    return profile && profile->v2_lane_regions;
+    return !profile || profile->v2_lane_regions.value_or(true);
 }
 
 /// Whether guest_rip is in code the active profile knows to write per-frame data.
