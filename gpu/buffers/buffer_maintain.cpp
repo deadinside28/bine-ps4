@@ -28,6 +28,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "cp/command_processor.h"
+#include "render/shader_v2.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
 #include "memory/dirty_tracker.h"
@@ -451,7 +452,11 @@ void BufferCache::ProcessPendingUnmaps() {
         IntervalList<> unbind;
         if (LayerMode()) {
             LayerDemote(first, end, false, 5); // the memory there is gone: no copy back
-            LayerRepublish(first, end);        // paged bindings read zero there now
+            if (Vulkan::ShaderV2::ReadyWanted()) {
+                LayerZeroEntries(first, end);
+            } else {
+                LayerRepublish(first, end); // paged bindings read zero there now
+            }
             layer_published.Subtract(first, end);
             ++layer_generation; // the mapping changed: memoized resolutions (LayerBind) go
         }
