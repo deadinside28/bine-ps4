@@ -290,6 +290,25 @@ struct Generated {
 /// The hash of the fields above: the v2 fragment module of one program differs per SPI state.
 [[nodiscard]] u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info);
 
+/// The stage state a v2 module is keyed by beyond the program: the stage info's hash
+/// (VertexStageHash/FragmentStageHash), the device's buffer-offset bit, the FP execution modes,
+/// the formatted V# formats and the constant-table formats (the fragment stage also its
+/// bindless switch). The v1 StageSpecialization does not name some of these fields, notably a
+/// T#'s exact sampled class (UInt vs SInt) and a fetch attribute's exact number format and
+/// conversion, so a remembered pipeline must compare this state too. `vertex`/`fragment`
+/// receive the stage info the module is generated from when non-null; `float_modes` the modes
+/// it declares. False with `reason` when the stage has no v2 state (`hash` is then 0).
+[[nodiscard]] bool ModuleStageState(const Shader::Info& info,
+                                    const Shader::RuntimeInfo& runtime,
+                                    const Shader::Profile& profile,
+                                    const Gcn::VsOutputControl& output_control,
+                                    std::span<const Gcn::ClipUserData> clip_planes,
+                                    std::span<const u32> code, u64& hash,
+                                    GcnV2::Spirv::VertexStageInfo* vertex,
+                                    GcnV2::Spirv::FragmentStageInfo* fragment,
+                                    GcnV2::Spirv::FloatModes* float_modes,
+                                    std::string& reason);
+
 /// Counts a module refusal the caller found before Generate (the same counters and summary as
 /// Generate's own refusals).
 void NoteRefusal(std::string reason);
