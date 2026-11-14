@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (304)
+## Tuning (305)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -385,6 +385,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_IMAGE_MODS` | =0 (default 1): refuse v2 programs whose image samples carry coarse derivatives (_CD) or a LOD clamp (_CL); the default lowers them, exactly as the v1 frontend does (Grad for _CD, the clamp VGPR consumed without a MinLod operand) |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
+| `BB_V2_JITTER_SHADER` | Move temporal upscaler scene jitter into the v2 vertex shader (clip.xy += ndc_jitter * clip.w after object motion) via a per-pass BDA uniform buffer and decouple Stage A from per-draw scene/camera probing (=1 on, default 0). |
 | `BB_V2_LANE_REGIONS` | =0 (default 1 for every game; a game profile may turn it off; with BB_V2_DEFER_LANE_SELECT): a stretch's vector-only instructions run inside a structured if on the lane's EXEC bit; its register merges become OpPhi instead of selects. Instructions that need the wave together (barriers, subgroup ballots such as the VOP2 carry and GDS append, cross-lane reads, EXEC writes) end the region and keep the select path |
 | `BB_V2_MATERIAL_MEMO` | =0 (default 1): disable the v2 fragment stage's material bundle cache: the bindless image and sampler indices of a whole stage are reused while its SRT table pointers and their ChunkEpoch or stage A's snapshot, the draw state and the texture cache generations are unchanged |
 | `BB_V2_MULTISTAGE` | =0 (default on, with BB_SHADER_V2=on): the LsHs (local+hull+domain) and EsGs (export+geometry) configurations are translated as a whole v2 pipeline, all stages or none; a motion-vector draw or a mod injection keeps the old modules |

@@ -9,6 +9,7 @@
 // depend on the compiler's output) and preload as usual; the driver compiles the pipelines at
 // start, not in the middle of a fight.
 #include "render/shader_rebuild.h"
+#include "render/v2_jitter_shader.h"
 #include "shader/spirv_opt.h"
 #include "shim/bb_env.h"
 
@@ -915,6 +916,10 @@ bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile
     // and the record keeps them (shader_v2_stage.cpp fills them the same way).
     Shader::MotionVectors::params_address = record.vertex.motion_params_address;
     Shader::MotionVectors::positions_address = record.vertex.motion_positions_address;
+    if (record.has_vertex && record.vertex.scene_jitter &&
+        Vulkan::V2JitterShader::BufferAddress() != 0) {
+        record.vertex.scene_jitter_address = Vulkan::V2JitterShader::BufferAddress();
+    }
     auto generated = Vulkan::ShaderV2::Generate(
         info, code, Vulkan::ShaderV2::UserDataBinding(record.sw_stage),
         record.has_vertex ? &record.vertex : nullptr,

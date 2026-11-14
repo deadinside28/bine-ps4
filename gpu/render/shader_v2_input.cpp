@@ -178,6 +178,8 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
     writer.Write(u32(in.motion_vectors));
     writer.Write(in.motion_params_address);
     writer.Write(in.motion_positions_address);
+    writer.Write(u32(in.scene_jitter));
+    writer.Write(in.scene_jitter_address);
     writer.Write(u32(in.user_clip_plane_mask));
     // The planes are module content only for the enabled bits; the empty case keeps the record
     // short and a zero mask can never select a stale plane.
@@ -242,6 +244,10 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
     out.motion_vectors = motion != 0;
     reader.Read(out.motion_params_address);
     reader.Read(out.motion_positions_address);
+    u32 scene_jitter = 0;
+    reader.Read(scene_jitter);
+    out.scene_jitter = scene_jitter != 0;
+    reader.Read(out.scene_jitter_address);
     u32 clip_mask = 0;
     reader.Read(clip_mask);
     out.user_clip_plane_mask = u8(clip_mask);

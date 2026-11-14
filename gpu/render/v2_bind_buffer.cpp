@@ -21,6 +21,9 @@
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
+#include "render/v2_jitter_shader.h"
+#include "shader/abi_v2/bindings.h"
+#include "upscale/v2_camera_tracker.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_set_skip.h"
 #include "shim/bbport_contributors.h"
@@ -113,9 +116,21 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         return value != nullptr && std::strcmp(value, "all") == 0;
     }();
     const bool log_stage = buffer_log_all || buffer_log == stage.pgm_hash;
-    const bool motion_stage =
-        stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
-        pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr;
+    const GcnV2::Plan::MotionPlan* motion_plan =
+        stage.sw_stage == Shader::SwStage::Vertex
+            ? pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex))
+            : nullptr;
+    bool motion_stage = motion_plan != nullptr && V2MotionWanted();
+    if (motion_stage && V2JitterShader::Enabled()) {
+        const bool need_motion_camera =
+            universal_camera_draw && !v2_motion.camera_sent && motion_plan->Valid() &&
+            (!camera_motion->HasPassCamera() || V2Camera::GetMode() == V2Camera::Mode::Verify);
+        const bool need_instance_motion =
+            motion_plan->has_instance_matrix && object_motion->Enabled() &&
+            motion_plan->instance_slot != GcnV2::Plan::NoSlot &&
+            resource.binding == Shader::AbiV2::ResourceBinding(true, motion_plan->instance_slot);
+        motion_stage = need_motion_camera || need_instance_motion;
+    }
     const RingBinding* fast_ring = nullptr;
     if (ring_by_desc != nullptr && !log_stage && !motion_stage &&
         !V2SetSkip::CensusEnabled()) {
@@ -193,12 +208,22 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // decoded sharp: the ring entry's size is the same range stage A decoded.
     const u64 camera_size = fast_ring != nullptr ? size : (readable ? sharp.GetSize() : 0);
     if (camera_size == 864 && gbuffer_draw && address != 0 &&
+        (!V2JitterShader::Enabled() ||
+         (!camera_motion->HasPassCamera() && !camera_motion->IsSidePass())) &&
         memory->IsValidGpuMapping(address, 0)) {
         camera_motion->OnConstants(reinterpret_cast<const float*>(address));
     }
+    if (camera_size == 240 && V2JitterShader::Enabled() && b_scene_jitter.camera_draw &&
+        address != 0 && InOrder()) {
+        const void* staged_cam =
+            (ring != nullptr && ring->direct == nullptr)
+                ? (ring->ring == 0 ? constant_ring->Data(ring->offset)
+                                   : worker_rings[ring->ring - 1]->Data(ring->offset))
+                : nullptr;
+        ProbeStageBSceneCamera(stage, desc_index, address, camera_size, staged_cam);
+    }
     // The vertex program's camera and instance matrices (motion plan): where they are.
-    if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
-        pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
+    if (address != 0 && motion_stage) {
         NoteV2Motion(pipeline, stage, resource, address, size, sharp.GetStride(), false);
     }
     // Stage A copied a small read-only buffer into the ring, and the old path binds that copy

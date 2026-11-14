@@ -25,6 +25,7 @@
 #include "render/bindless.h"
 #include "render/raster_internal.h"
 #include "render/shader_v2.h"
+#include "render/v2_jitter_shader.h"
 #include "shader/backend/bindings.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
@@ -717,8 +718,12 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                                      root_view.binding->size >= table_size &&
                                      root_view.binding->offset < RingInPlaceDirect &&
                                      root_view.data != nullptr;
+            const bool skip_v2_motion =
+                V2JitterShader::Enabled() &&
+                (!universal_camera_draw || v2_motion.camera_sent ||
+                 (camera_motion->HasPassCamera() && V2Camera::GetMode() != V2Camera::Mode::Verify));
             if (address != 0 && stage.sw_stage == Shader::SwStage::Vertex && V2MotionWanted() &&
-                pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
+                !skip_v2_motion && pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex)) != nullptr) {
                 NoteV2Motion(pipeline, stage, resource, address, table_size, 0, true,
                              root_staged ? root_view.data : nullptr,
                              root_staged ? root_view.size : 0);

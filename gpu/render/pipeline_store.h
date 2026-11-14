@@ -79,7 +79,8 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 //     record, so the translator hash alone does not reject the old file: this version does.
 // 35: the set-1 image arrays cover every sampled class (1-D/3-D/cube/integer, BB_V2_BINDLESS_ALL)
 //     and a descriptor record carries its array kind.
-constexpr u32 ShaderV2ModuleVersion = 35u;
+// 36: BB_V2_JITTER_SHADER adds per-pass BDA scene-jitter shift after object motion in vertex modules.
+constexpr u32 ShaderV2ModuleVersion = 36u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();

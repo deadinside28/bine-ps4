@@ -45,6 +45,7 @@
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/plan/plan.h"
+#include "shader/v2/plan/upscale_hints.h"
 #include "shader/v2/spirv/spirv.h"
 
 #include <spirv/unified1/GLSL.std.450.h>
@@ -158,10 +159,14 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
         *ir_out = ir;
     }
     const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::UpscaleHints upscale =
+        stage == Spirv::Stage::Vertex
+            ? Plan::AnalyzeUpscale(ir, plan, stage, vertex, fragment)
+            : Plan::UpscaleHints{};
     if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
                          subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
                          false, true, nullptr, injection, bindless, table, table_draw_id,
-                         program_hash)) {
+                         program_hash, upscale.vs_role)) {
         if (refusal_expected) {
             return false;
         }
@@ -4489,6 +4494,150 @@ void TestVertexMotion() {
            "vertex motion: no BDA extension without the flag");
 }
 
+void TestVertexSceneJitter() {
+    constexpr u64 JitterAddr = 0x1000'0040ull;
+    // Scene3D vertex program: exports fetch attributes v4..v7 as Pos0 (w is non-constant, z != w).
+    GcnInst exp_scene = MakeExp(12, 0xf);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(exp_scene, i, OperandField::VectorGPR, 4 + i);
+    }
+    GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> scene_insts{exp_scene, end};
+
+    Spirv::VertexStageInfo vertex;
+    vertex.num_input_vgprs = 3;
+    vertex.attributes.push_back({
+        .location = 0,
+        .dest_vgpr = 4,
+        .number_format = ::Gcn::NumberFormat::Float,
+        .number_conversion = ::Gcn::NumberConversion::None,
+        .swizzle = ::Gcn::CompMapping{.r = ::Gcn::CompSwizzle::Red,
+                                      .g = ::Gcn::CompSwizzle::Green,
+                                      .b = ::Gcn::CompSwizzle::Blue,
+                                      .a = ::Gcn::CompSwizzle::Alpha},
+    });
+    vertex.scene_jitter = true;
+    vertex.scene_jitter_address = JitterAddr;
+
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(scene_insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, &vertex)) {
+        return;
+    }
+    Expect(Validate(words), "scene jitter: Scene3D module validates");
+    const auto find_u64_ptr_offset = [&](u64 target_addr) -> size_t {
+        u32 u64_type = 0;
+        std::vector<u32> addr_ids;
+        for (size_t at = 5; at < words.size();) {
+            const u32 count = words[at] >> 16;
+            const spv::Op op = spv::Op(words[at] & 0xffffu);
+            if (count == 0 || at + count > words.size()) {
+                break;
+            }
+            if (op == spv::Op::OpTypeInt && count >= 4 && words[at + 2] == 64 &&
+                words[at + 3] == 0) {
+                u64_type = words[at + 1];
+            } else if (op == spv::Op::OpConstant && count >= 5 && words[at + 1] == u64_type) {
+                const u64 val = u64(words[at + 3]) | (u64(words[at + 4]) << 32);
+                if (val == target_addr) {
+                    addr_ids.push_back(words[at + 2]);
+                }
+            } else if (op == spv::Op::OpConvertUToPtr && count >= 4 &&
+                       std::ranges::find(addr_ids, words[at + 3]) != addr_ids.end()) {
+                return at;
+            }
+            at += count;
+        }
+        return size_t(-1);
+    };
+    Expect(find_u64_ptr_offset(JitterAddr) != size_t(-1),
+           "scene jitter: Scene3D loads X offset by BDA");
+    Expect(find_u64_ptr_offset(JitterAddr + 4u) != size_t(-1),
+           "scene jitter: Scene3D loads Y offset by BDA");
+
+    // Combined with object motion: EmitVertexMotion stores unjittered gl_Position before jitter
+    // loads BDA offsets and shifts gl_Position.xy.
+    Spirv::VertexStageInfo combo = vertex;
+    combo.motion_vectors = true;
+    combo.motion_params_address = 0x100000;
+    combo.motion_positions_address = 0x200000;
+    std::vector<u32> combo_words;
+    Spirv::Error combo_error;
+    if (!Generate(scene_insts, Spirv::Stage::Vertex, combo_words, combo_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &combo)) {
+        return;
+    }
+    Expect(Validate(combo_words), "scene jitter: Scene3D + object motion module validates");
+    size_t last_atomic = 0;
+    size_t first_jitter_ptr = size_t(-1);
+    {
+        u32 u64_type = 0;
+        std::vector<u32> addr_ids;
+        for (size_t at = 5; at < combo_words.size();) {
+            const u32 count = combo_words[at] >> 16;
+            const spv::Op op = spv::Op(combo_words[at] & 0xffffu);
+            if (count == 0 || at + count > combo_words.size()) {
+                break;
+            }
+            if (op == spv::Op::OpTypeInt && count >= 4 && combo_words[at + 2] == 64 &&
+                combo_words[at + 3] == 0) {
+                u64_type = combo_words[at + 1];
+            } else if (op == spv::Op::OpConstant && count >= 5 && combo_words[at + 1] == u64_type) {
+                const u64 val = u64(combo_words[at + 3]) | (u64(combo_words[at + 4]) << 32);
+                if (val == JitterAddr) {
+                    addr_ids.push_back(combo_words[at + 2]);
+                }
+            } else if (op == spv::Op::OpAtomicExchange) {
+                last_atomic = at;
+            } else if (first_jitter_ptr == size_t(-1) && op == spv::Op::OpConvertUToPtr &&
+                       count >= 4 &&
+                       std::ranges::find(addr_ids, combo_words[at + 3]) != addr_ids.end()) {
+                first_jitter_ptr = at;
+            }
+            at += count;
+        }
+    }
+    Expect(last_atomic > 0 && first_jitter_ptr != size_t(-1) && last_atomic < first_jitter_ptr,
+           "scene jitter: object motion captures unjittered clip position before jitter shift");
+
+    // FullscreenPass (Pos0.w == 1.0f, no attributes): jitter must NOT be emitted.
+    GcnInst mov_one = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(mov_one, 0, OperandField::LiteralConst, 0x3f800000);
+    Dst(mov_one, 0, OperandField::VectorGPR, 8);
+    GcnInst exp_fs = MakeExp(12, 0xf);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(exp_fs, i, OperandField::VectorGPR, 8);
+    }
+    const std::vector<GcnInst> fs_insts{mov_one, exp_fs, end};
+    Spirv::VertexStageInfo fs_vertex;
+    fs_vertex.num_input_vgprs = 3;
+    fs_vertex.scene_jitter = true;
+    fs_vertex.scene_jitter_address = JitterAddr;
+    std::vector<u32> fs_words;
+    Spirv::Error fs_error;
+    if (!Generate(fs_insts, Spirv::Stage::Vertex, fs_words, fs_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &fs_vertex)) {
+        return;
+    }
+    Expect(Validate(fs_words), "scene jitter: FullscreenPass module validates");
+    Expect(CountOpcode(fs_words, spv::Op::OpConvertUToPtr) == 0,
+           "scene jitter: FullscreenPass emits no jitter BDA load");
+
+    // Clip-disabled Scene3D: jitter must NOT be emitted.
+    Spirv::VertexStageInfo clip_off = vertex;
+    clip_off.clip_disabled = true;
+    std::vector<u32> clip_words;
+    Spirv::Error clip_error;
+    if (!Generate(scene_insts, Spirv::Stage::Vertex, clip_words, clip_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &clip_off)) {
+        return;
+    }
+    Expect(Validate(clip_words), "scene jitter: clip-disabled Scene3D validates");
+    Expect(CountOpcode(clip_words, spv::Op::OpConvertUToPtr) == 0,
+           "scene jitter: clip-disabled Scene3D emits no jitter BDA load");
+}
+
 // A mod injection's `vertex_pos` (docs/mods/injections.md): the first float fetch attribute's xyz
 // through the program's own VGPR path. The module must validate with and without an attribute,
 // and the injection must change the module (one more push-constant block, the position reads).
@@ -4768,6 +4917,7 @@ int main() {
     TestVertexStageInputs();
     TestStageInfoCompleteness();
     TestVertexMotion();
+    TestVertexSceneJitter();
     TestInjectionVertexPosition();
     TestGrassTrampleAsset();
     if (failures == 0) {
