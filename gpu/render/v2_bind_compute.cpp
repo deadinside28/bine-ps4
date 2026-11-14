@@ -233,19 +233,22 @@ ShaderV2::DescriptorBinding SourceBinding(const GcnV2::Plan::Resource& resource)
 /// The V# formats the old path's specialization bakes in: a formatted buffer's access format is
 /// read from the dispatch's V#, so a module is only valid for the formats it was translated with.
 /// The module cache adds this to its key (the key otherwise has only the program and the compute
-/// state, which do not change when a buffer is rebound with another format). A formatted buffer
-/// whose V# the old frontend cannot read has no key-able format: refuse it, never reuse a module
-/// translated with another one.
+/// state, which do not change when a buffer is rebound with another format). The translator reads
+/// the same dwords through the plan, so the salt uses the raw sharp too: a V# neither can read has
+/// no key-able format (refuse it, never reuse a module translated with another one), and the zero
+/// format (dfmt 0) is key-able like any other.
 std::optional<u64> FormatSalt(const Shader::Info& info) {
     u64 salt = 0;
+    const std::span<const u32> flat = info.FlatUserData();
     for (const auto& buffer : info.buffers) {
         if (!buffer.is_formatted || buffer.IsSpecial()) {
             continue;
         }
-        const auto format = GcnV2::Plan::FormatOfSharp(buffer.GetSharp(info));
-        if (!format.valid) {
+        Gcn::Buffer sharp;
+        if (flat.empty() || !buffer.sharp_fetch.Fetch(flat.data(), &sharp)) {
             return std::nullopt;
         }
+        const auto format = GcnV2::Plan::FormatOfSharp(sharp);
         salt = HashCombine(salt, u64(u32(format.data_format)) |
                                      (u64(u32(format.num_format)) << 8) |
                                      (u64(u32(format.num_conversion)) << 16) |
@@ -824,8 +827,8 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (formats) {
         state = HashCombine(state, *formats);
     }
-    // FetchBufferFormat also lowers formatted V#s read from a constant table; FormatSalt sees
-    // only the user-data ones, so the table V#s' formats are keyed here.
+    // FetchBufferFormat also lowers formatted V#s read from a constant table: the salt above sees
+    // the words flattened for this dispatch, and this keys the table's live words as well.
     state = HashCombine(state, ShaderV2::TableFormatsState(*info, code));
     // The module declares the images' dimensions, sampled types and storage-image formats; a
     // dispatch whose T#s differ must not reuse another's module (the cache hit path performs no
