@@ -357,6 +357,10 @@ public:
     /// The CPU wrote [address, address + size): VRAM copies there are refreshed before paged
     /// bindings read them.
     void LayerNoteCpuWrite(VAddr bine_address, u64 bine_size);
+    void LayerNoteReadyMap(VAddr bine_address, u64 bine_size);
+    bool LayerPrepareReadyPageTable(bool* out_updated = nullptr);
+    void LayerZeroEntries(u64 bine_first, u64 bine_end);
+    [[nodiscard]] Buffer* GetOrCreateReadyZeroBuffer();
     /// bbport BB_LAYER_MEMORY: [address, address + size) in place as a range of its chunk's buffer,
     /// when the layer's memory module finds it whole in one chunk.
     /// clamp_huge: a binding of 64 MiB or more that runs on past its chunk is cut at the end of
@@ -754,6 +758,11 @@ private:
     std::vector<std::pair<VAddr, u64>> layer_cpu_written;
     std::atomic<bool> layer_cpu_written_pending{false};
     std::atomic<bool> layer_uploads_pending{false};
+    std::mutex ready_map_mutex;
+    std::vector<std::pair<VAddr, u64>> ready_pending_maps;
+    std::atomic<bool> ready_map_pending{false};
+    bool ready_initial_seeded = false;
+    bool ready_pagetable_dirty = false;
     std::unique_ptr<Buffer> layer_trash; ///< where paged accesses out of range go
     /// What read-only paged bindings read where nothing is mapped (memory never written: zeros).
     std::unique_ptr<Buffer> layer_zeros;

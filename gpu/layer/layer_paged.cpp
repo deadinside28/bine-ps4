@@ -9,7 +9,9 @@
 #include <bit>
 #include <array>
 #include <atomic>
+#include <limits>
 #include <mutex>
+#include <utility>
 #include <unordered_set>
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -161,6 +163,7 @@ void BufferCache::LayerWriteEntries(u64 first, u64 end) {
                                     (first - window_first) * sizeof(vk::DeviceAddress), bytes},
     }};
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    ready_pagetable_dirty = true;
     lap(11);
 }
 
@@ -556,6 +559,155 @@ bool BufferCache::LayerGpuWriteToVram(VAddr address, u64 size) {
         }
     }
     return vram;
+}
+
+void BufferCache::LayerZeroEntries(u64 first, u64 end) {
+    if (!bda_pagetable_buffer || !LayerActive() || first >= end) {
+        return;
+    }
+    const u64 window_first = Shader::PageTableBase >> block_shift;
+    const u64 window_end = window_first + (Shader::PageTableSpan >> block_shift);
+    first = std::max(first, window_first);
+    end = std::min(end, window_end);
+    if (first >= end) {
+        return;
+    }
+    std::vector<std::pair<u64, u64>> runs;
+    layer_published.ForEachInRange(first, end, [&](const Interval& iv) {
+        runs.emplace_back(std::max<u64>(first, iv.start), std::min<u64>(end, iv.end));
+    });
+    const u64 half_bytes = bda_pagetable_buffer->SizeBytes() / 2;
+    for (const auto& [a, b] : runs) {
+        if (a >= b) {
+            continue;
+        }
+        const u64 bytes = (b - a) * sizeof(vk::DeviceAddress);
+        const u64 off = (a - window_first) * sizeof(vk::DeviceAddress);
+        runtime.FillBuffer(bda_pagetable_buffer.get(), off, bytes, 0);
+        runtime.FillBuffer(bda_pagetable_buffer.get(), half_bytes + off, bytes, 0);
+        ready_pagetable_dirty = true;
+    }
+}
+
+void BufferCache::LayerNoteReadyMap(VAddr address, u64 size) {
+    if (size == 0 || !LayerPagedActive()) {
+        return;
+    }
+    std::scoped_lock lk{ready_map_mutex};
+    ready_pending_maps.emplace_back(address, size);
+    ready_map_pending.store(true, std::memory_order_release);
+}
+
+Buffer* BufferCache::GetOrCreateReadyZeroBuffer() {
+    if (!layer_zeros) {
+        layer_zeros = std::make_unique<Buffer>(instance, 0, 64_KB, MemoryType::DeviceLocal,
+                                               "bbport paged zeros");
+        runtime.FillBuffer(layer_zeros.get(), 0, 64_KB, 0);
+        ready_pagetable_dirty = true;
+    }
+    return layer_zeros.get();
+}
+
+bool BufferCache::LayerPrepareReadyPageTable(bool* out_updated) {
+    if (out_updated != nullptr) {
+        *out_updated = false;
+    }
+    if (!LayerPagedActive() || !bda_pagetable_buffer) {
+        return false;
+    }
+    (void)GetOrCreateReadyZeroBuffer();
+    ProcessPendingUnmaps();
+    LayerProcessTraps();
+    LayerFlushUploads();
+
+    const u64 window_first = Shader::PageTableBase >> block_shift;
+    const u64 window_end = window_first + (Shader::PageTableSpan >> block_shift);
+    std::vector<std::pair<u64, u64>> scan_ranges;
+    if (!ready_initial_seeded) {
+        ready_initial_seeded = true;
+        scan_ranges.emplace_back(window_first, window_end);
+        // Drain any already queued initial map notifications since the full window scan covers them.
+        if (ready_map_pending.load(std::memory_order_acquire)) {
+            std::scoped_lock lk{ready_map_mutex};
+            ready_pending_maps.clear();
+            ready_map_pending.store(false, std::memory_order_release);
+        }
+    } else if (ready_map_pending.load(std::memory_order_acquire)) {
+        std::vector<std::pair<VAddr, u64>> pending;
+        {
+            std::scoped_lock lk{ready_map_mutex};
+            pending.swap(ready_pending_maps);
+            ready_map_pending.store(false, std::memory_order_release);
+        }
+        scan_ranges.reserve(pending.size());
+        for (const auto& [addr, size] : pending) {
+            if (size == 0 || addr > std::numeric_limits<u64>::max() - size) {
+                continue;
+            }
+            const u64 first = std::max(window_first, addr >> block_shift);
+            const u64 end = std::min(window_end, ((addr + size - 1) >> block_shift) + 1);
+            if (first < end) {
+                scan_ranges.emplace_back(first, end);
+            }
+        }
+    }
+
+    if (!scan_ranges.empty()) {
+        std::sort(scan_ranges.begin(), scan_ranges.end());
+        u64 merged = 0;
+        for (const auto& [a, b] : scan_ranges) {
+            if (merged != 0 && a <= scan_ranges[merged - 1].second) {
+                scan_ranges[merged - 1].second = std::max(scan_ranges[merged - 1].second, b);
+            } else {
+                scan_ranges[merged++] = {a, b};
+            }
+        }
+        scan_ranges.resize(merged);
+
+        BbGuestMemory::SetPagedRead(true);
+        for (const auto& [first, end] : scan_ranges) {
+            for (u64 block = first; block < end;) {
+                const auto span =
+                    Layer().ResolvePrefix(block << block_shift, (end - block) << block_shift);
+                if (!span) {
+                    const u64 unbacked = Layer().UnbackedEnd(block << block_shift) >> block_shift;
+                    block = unbacked > block ? std::min(end, unbacked) : (block + 1);
+                    continue;
+                }
+                const u64 whole = span->size >> block_shift;
+                if (whole == 0 || !span->source || span->source->device_address == 0) {
+                    block += std::max<u64>(1, whole);
+                    continue;
+                }
+                const u64 run_end = std::min(end, block + whole);
+                std::vector<std::pair<u64, u64>> missing;
+                u64 cur = block;
+                layer_published.ForEachInRange(block, run_end, [&](const Interval& iv) {
+                    const u64 a = std::max<u64>(block, iv.start);
+                    const u64 b = std::min<u64>(run_end, iv.end);
+                    if (cur < a) {
+                        missing.emplace_back(cur, a);
+                    }
+                    cur = std::max(cur, b);
+                });
+                if (cur < run_end) {
+                    missing.emplace_back(cur, run_end);
+                }
+                for (const auto& [ma, mb] : missing) {
+                    LayerWriteEntries(ma, mb);
+                    layer_published.Add({ma, mb});
+                }
+                block = run_end;
+            }
+        }
+        BbGuestMemory::SetPagedRead(false);
+    }
+
+    const bool updated = std::exchange(ready_pagetable_dirty, false);
+    if (out_updated != nullptr) {
+        *out_updated = updated;
+    }
+    return true;
 }
 
 } // namespace VideoCore
