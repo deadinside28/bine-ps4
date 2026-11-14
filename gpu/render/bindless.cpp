@@ -259,9 +259,8 @@ bool Initialize(const Instance& instance) {
     WriteSampler(*created, 0, fallback);
     created->ready = true;
     state = created.release();
-    std::printf("V2 bindless: images %u+%u+%u+%u, samplers %u, set %u\n",
-                Shader::AbiV2::BindlessImageCapacity[0], Shader::AbiV2::BindlessImageCapacity[1],
-                Shader::AbiV2::BindlessImageCapacity[2], Shader::AbiV2::BindlessImageCapacity[3],
+    std::printf("V2 bindless: images %u in %u arrays, samplers %u, set %u\n",
+                Shader::AbiV2::BindlessImageCapacityTotal, Shader::AbiV2::BindlessImageKindCount,
                 Shader::AbiV2::BindlessSamplerCapacity, Shader::AbiV2::BindlessSet);
     return true;
 }

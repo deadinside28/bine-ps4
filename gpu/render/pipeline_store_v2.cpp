@@ -117,6 +117,15 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     reader.Read(module.motion);
     reader.Read(module.upscale);
     reader.Read(module.descriptors);
+    // The binder indexes its 17 per-kind tables with bindless_kind and the pipeline builds a
+    // census bit from bindless_miss; a record of this version always carries both in range, a
+    // damaged file need not.
+    for (const ShaderV2::DescriptorBinding& descriptor : module.descriptors) {
+        if (descriptor.bindless_kind >= Shader::AbiV2::BindlessImageKindCount ||
+            u32(descriptor.bindless_miss) >= u32(ShaderV2::BindlessMiss::Count)) {
+            return false;
+        }
+    }
     reader.Read(module.spirv);
     // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged file.
     // The magic is derived from the contributor table: a hex-edited table rejects every cached

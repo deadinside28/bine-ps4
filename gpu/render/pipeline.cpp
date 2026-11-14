@@ -293,6 +293,15 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
             v2_offsets_exclusive_stages |= (1u << s);
         }
     }
+    // BB_V2_BINDLESS image census: which sampled-image classes of the fragment stage stay on
+    // their set-0 descriptor (a stage that is not bindless at all contributes its images too).
+    bindless_image_miss_mask = 0;
+    for (const auto& descriptor : v2_descriptors[u32(Shader::SwStage::Fragment)]) {
+        if (descriptor.kind == ShaderV2::DescriptorKind::SampledImage &&
+            descriptor.bindless_miss != 0) {
+            bindless_image_miss_mask |= u8(1u << (descriptor.bindless_miss - 1));
+        }
+    }
     // BB_V2_BINDLESS census: the first reason this pipeline's draws stay on per-slot
     // descriptors. The stage decides toggles/allowlist; its plan descriptors then tell the
     // plan reasons (no sampled image, storage image, the 24/8 push-block limits).

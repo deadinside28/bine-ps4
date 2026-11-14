@@ -26,6 +26,7 @@
 #include "render/pass_mt.h"
 
 #include <algorithm>
+#include <bit>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -660,6 +661,16 @@ void Rasterizer::RecordDrawBindings(const Pipeline& bine_pipeline, DrawBindingCo
         const auto bine_reason = u32(bine_pipeline.BindlessRefusalReason());
         if (bine_reason < BbStats::v2_bindless_refusals.size()) {
             BbStats::v2_bindless_refusals[bine_reason].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    // BB_V2_BINDLESS image census: one v2 draw whose fragment stage keeps a sampled image on
+    // set 0, by the first class that does. Per pipeline, so a memo hit or a set-skip replay
+    // cannot hide it.
+    if (const u8 bine_miss_mask = bine_pipeline.BindlessImageMissMask(); bine_miss_mask != 0) {
+        const u32 bine_miss = std::countr_zero(u32(bine_miss_mask)) + 1;
+        if (bine_miss < BbStats::v2_bindless_image_misses.size()) {
+            BbStats::v2_bindless_image_misses[bine_miss].fetch_add(1,
+                                                                   std::memory_order_relaxed);
         }
     }
     u32 bine_tableRow = ~0u;

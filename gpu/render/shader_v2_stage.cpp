@@ -378,6 +378,8 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
         reason = "fs_stage";
         return false;
     }
+    // The module's set-1 arrays: every sampled kind with BB_V2_BINDLESS_ALL (default 1).
+    out.bindless_all = ShaderV2::BindlessAll();
     // Bloodborne's display LUT pass (0x38d65b32: a 1025x3 1D-array LUT plus the
     // FrameGeneration::NoteDisplayLut capture in the binder) needs no refusal of its own any
     // more: the LUT is an ImageSpecialization (Dim1D, arrayed) and v2_bind_image.cpp notes it
@@ -483,6 +485,7 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
     hash = combine(hash, info.en_sample_coverage);
     hash = combine(hash, info.front_face_all_bits);
     hash = combine(hash, info.supports_amd);
+    hash = combine(hash, info.bindless_all);
     hash = HashCombine(hash, u64(info.num_samples) | (u64(info.num_inputs) << 32));
     for (const auto& input : info.inputs) {
         hash = HashCombine(hash, u64(input.location) | (u64(input.default_value) << 8) |

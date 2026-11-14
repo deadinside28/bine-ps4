@@ -517,6 +517,35 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         }
         std::printf("\n");
     }
+    // BB_V2_BINDLESS census, image level: a v2 draw whose fragment stage keeps a sampled image
+    // on its set-0 descriptor, by the first class that does. A stage that is not bindless at
+    // all contributes its images too; with BB_V2_BINDLESS=1 these are the stage's bindless
+    // images that an array could not take. The denominator is the v2 draws.
+    {
+        static std::array<u64, 6> window_image_misses{};
+        std::array<u64, 6> delta{};
+        u64 total = 0;
+        for (size_t i = 0; i < delta.size(); ++i) {
+            const u64 all = BbStats::v2_bindless_image_misses[i].load(std::memory_order_relaxed);
+            delta[i] = all - window_image_misses[i];
+            window_image_misses[i] = all;
+            total += delta[i];
+        }
+        if (total != 0) {
+            static constexpr std::array<const char*, 6> names{"none", "storage", "cube", "dim",
+                                                              "integer", "other"};
+            std::printf("Bindless image misses: %.0f/frame (%.1f%% of v2 draws):",
+                        frames ? double(total) / frames : 0.0,
+                        v2_window ? 100.0 * double(total) / double(v2_window) : 0.0);
+            for (size_t i = 1; i < names.size(); ++i) {
+                if (delta[i] != 0) {
+                    std::printf(" %s %llu;", names[i],
+                                static_cast<unsigned long long>(delta[i]));
+                }
+            }
+            std::printf("\n");
+        }
+    }
     // BB_V2_TABLE: the draws recorded from a set-2 row and how many resolved every V# into it
     // (a draw with a missing V# still names its row; the shader reads zero for that buffer).
     if (const u64 table = BbStats::v2_table_draws.load(std::memory_order_relaxed)) {

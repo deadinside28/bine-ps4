@@ -611,6 +611,11 @@ bool BindlessWanted(const Shader::Info& info) {
     return list.all || std::ranges::find(list.hashes, info.pgm_hash) != list.hashes.end();
 }
 
+bool BindlessAll() {
+    static const bool on = !bb_env_off("BB_V2_BINDLESS_ALL");
+    return on;
+}
+
 BindlessRefusal BindlessRefusalFor(const Shader::Info& info) {
     if (!Bindless::Requested()) {
         return BindlessRefusal::Disabled;
@@ -632,7 +637,13 @@ BindlessRefusal BindlessRefusalFor(const Shader::Info& info) {
 }
 
 u64 BindlessStageState(const Shader::Info& info, u64 stage_state) {
-    return BindlessWanted(info) ? HashCombine(stage_state, 0x424E444C45535331ull) : stage_state;
+    if (!BindlessWanted(info)) {
+        return stage_state;
+    }
+    // The flag picks the set-1 arrays a module declares: the same program translated under the
+    // other setting must not reuse this module from the disk cache.
+    return HashCombine(stage_state,
+                       0x424E444C45535331ull | (BindlessAll() ? (1ull << 63) : 0ull));
 }
 
 namespace {
@@ -965,11 +976,31 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             descriptor.kind == DescriptorKind::SampledImage && fragment_info != nullptr
                 ? GcnV2::Spirv::FindImageSpecialization(&fragment_info->images, resource.slot)
                 : nullptr;
+        const bool bindless_all = fragment_info != nullptr && fragment_info->bindless_all;
         descriptor.bindless =
             translation.bindless &&
             (descriptor.kind == DescriptorKind::Sampler ||
              (descriptor.kind == DescriptorKind::SampledImage &&
-              GcnV2::Spirv::ImageBindlessEligible(resource, image_spec)));
+              GcnV2::Spirv::ImageBindlessEligible(resource, image_spec, bindless_all)));
+        if (descriptor.bindless && descriptor.kind == DescriptorKind::SampledImage) {
+            descriptor.bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(resource, image_spec));
+        } else if (descriptor.kind == DescriptorKind::SampledImage &&
+                   (resource.usage & (GcnV2::Plan::UsageSample | GcnV2::Plan::UsageGather |
+                                      GcnV2::Plan::UsageLoad)) != 0) {
+            // The image-only census: this draw's stage reads the arrays, this image does not.
+            if ((resource.usage & GcnV2::Plan::UsageStore) != 0) {
+                descriptor.bindless_miss = u8(BindlessMiss::Storage);
+            } else if (image_spec != nullptr && image_spec->cube) {
+                descriptor.bindless_miss = u8(BindlessMiss::Cube);
+            } else if (image_spec != nullptr && image_spec->dim != GcnV2::Spirv::ImageDim::Dim2D) {
+                descriptor.bindless_miss = u8(BindlessMiss::Dim);
+            } else if (image_spec != nullptr &&
+                       image_spec->sample != GcnV2::Spirv::ImageSampleClass::Float) {
+                descriptor.bindless_miss = u8(BindlessMiss::Integer);
+            } else {
+                descriptor.bindless_miss = u8(BindlessMiss::Other);
+            }
+        }
         result.descriptors.push_back(descriptor);
     }
     std::string validation;

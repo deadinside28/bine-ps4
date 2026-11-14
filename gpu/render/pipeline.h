@@ -217,6 +217,11 @@ public:
     [[nodiscard]] ShaderV2::BindlessRefusal BindlessRefusalReason() const noexcept {
         return bindless_refusal;
     }
+    /// BB_V2_BINDLESS image census: bit (BindlessMiss - 1) set for every class of sampled image
+    /// this pipeline's fragment stage binds through set 0. The draw census counts the first bit.
+    [[nodiscard]] u8 BindlessImageMissMask() const noexcept {
+        return bindless_image_miss_mask;
+    }
     /// The mod's parameters with a zero clock; the caller writes the frame's seconds.
     [[nodiscard]] Shader::AbiV2::ModPushData ModPush() const noexcept {
         Shader::AbiV2::ModPushData data{};
@@ -278,6 +283,7 @@ protected:
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
     vk::UniqueDescriptorSetLayout table_gap_layout; ///< an empty set 1 between set 0 and the table
     ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
+    u8 bindless_image_miss_mask = 0; ///< BB_V2_BINDLESS census, see BindlessImageMissMask
     std::array<float, 16> mod_params{}; ///< the injection's params[0..3]
     std::array<std::vector<ShaderV2::DescriptorBinding>, Shader::MaxStageTypes> v2_descriptors;
     std::array<V2StageSummary, Shader::MaxStageTypes> v2_stage_summaries{};
