@@ -774,6 +774,16 @@ u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
     return draw_id ? HashCombine(state, 0x4452415749443031ull) : state;
 }
 
+bool ReadyWanted() {
+    static const bool on = bb_env_on("BB_V2_READY");
+    return on;
+}
+
+bool ReadyLog() {
+    static const bool on = bb_env_on("BB_V2_READY_LOG");
+    return on;
+}
+
 bool ComputeEnabled() {
     static const bool enabled = [] {
         // =on routes compute by default; BB_SHADER_V2_COMPUTE=0 keeps a dispatch on the old

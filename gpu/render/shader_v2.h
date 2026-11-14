@@ -133,6 +133,12 @@ enum class BindlessMiss : u8 {
 /// never share a cache entry. `draw_id` also separates the two row-addressing modes.
 [[nodiscard]] u64 TableStageState(u64 stage_state, bool table, bool draw_id = false);
 
+/// BB_V2_READY=1 (default off): GCN-style ready-draw fast path toggle.
+[[nodiscard]] bool ReadyWanted();
+
+/// BB_V2_READY_LOG=1 (default off): diagnostic logging for the ready path.
+[[nodiscard]] bool ReadyLog();
+
 /// BB_SHADER_V2=on (unless BB_SHADER_V2_COMPUTE=0): compute dispatches may use a v2 module
 /// too. The heavy-scene frame is clean with the remainder (paged V#s, atomic/loaded images) on
 /// the old path.
