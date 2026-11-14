@@ -28,6 +28,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_jitter_shader.h"
 #include "render/v2_flat_stats.h"
+#include "render/v2_vsharp_bind.h"
 #include "render/v2_vsharp_inplace.h"
 #include "buffers/gpu_write_epoch.h"
 #include "render/stage_memo.h"
@@ -1440,8 +1441,8 @@ void Rasterizer::CollectRingBindings(
             VAddr address = 0;
             u64 sharp_size = 0;
             u64 size = 0;
+            Gcn::Buffer sharp{};
             if (readable) {
-                Gcn::Buffer sharp{};
                 std::memcpy(&sharp, dwords.data(),
                             std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
                 address = VAddr(u64(sharp.base_address) & BbContributors::OrbisVAddrMask());
@@ -1452,12 +1453,12 @@ void Rasterizer::CollectRingBindings(
                                : memory->ClampRangeSize(address, sharp_size);
                 }
             }
-            if (!readable || address == 0 || sharp_size == 0 || size == 0) {
+            if (!readable || address == 0 || sharp_size == 0 || (vsharp_fmt_null && size == 0)) {
                 if (vsharp_fmt_null) {
                     // Null / zero-size V#: hand Stage B the shared 64-byte zeroed NullVsharpBuffer
                     // with size=0 so V2Table stays complete without per-draw stream copies.
                     out.push_back({desc_index, 0, RingDirect, 0, 0, 0, 0,
-                                   buffer_cache.NullVsharpBuffer(), 0});
+                                   VsharpBind::NullVsharpBuffer(instance), 0});
                 }
                 continue;
             }

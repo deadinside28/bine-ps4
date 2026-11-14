@@ -259,6 +259,9 @@ struct Generated {
     /// matrix sources (shader/v2/plan/motion_plan.h). The renderer's universal camera tracker
     /// and instance history read it; empty for a fragment module.
     GcnV2::Plan::MotionPlan motion;
+    /// Store-only Hull (TCS) tess-factor V# descriptors elided by this module (`Stage::Hull`,
+    /// `BB_V2_VSHARP_WRITABLE=1` on set-0 path).
+    u32 elided_tcs_factors = 0;
 };
 
 /// The descriptor of one plan resource, exactly as Generate declares it (without the module's
@@ -355,7 +358,8 @@ void NoteRefusal(std::string reason);
                                  u32 subgroup_size = 0,
                                  const GcnV2::Spirv::TessellationInfo* tess = nullptr,
                                  const GcnV2::Spirv::GeometryInfo* geometry = nullptr,
-                                 bool multistage = false);
+                                 bool multistage = false,
+                                 std::optional<bool> vsharp_writable_override = std::nullopt);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,
 /// and two v2 programs (or one program with different vertex state) never share a pipeline.

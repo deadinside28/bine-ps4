@@ -16,6 +16,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_image.h"
 #include "render/v2_bind_tables.h"
+#include "render/v2_vsharp_bind.h"
 #include "render/v2_vsharp_inplace.h"
 #include "shader/backend/bindings.h"
 #include "shader/resource.h"
@@ -322,12 +323,20 @@ u64 HashPush(const Shader::PushData& push) {
 bool PlanReusable(const Pipeline& pipeline, u32 stage_index) {
     for (const auto& resource : pipeline.V2Descriptors(stage_index)) {
         switch (resource.kind) {
-        case ShaderV2::DescriptorKind::StorageBuffer:
-            if ((resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
-                                   GcnV2::Plan::UsageAtomic | GcnV2::Plan::UsageFormatted)) != 0) {
+        case ShaderV2::DescriptorKind::StorageBuffer: {
+            u32 refuse_mask = 0;
+            if (ShaderV2::VsharpWritableOn()) {
+                refuse_mask |= GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                               GcnV2::Plan::UsageAtomic;
+            }
+            if (ShaderV2::VsharpFmtNullOn()) {
+                refuse_mask |= GcnV2::Plan::UsageFormatted;
+            }
+            if ((resource.usage & refuse_mask) != 0) {
                 return false;
             }
             break;
+        }
         case ShaderV2::DescriptorKind::SampledImage:
         case ShaderV2::DescriptorKind::Sampler:
             break;
@@ -1118,12 +1127,21 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
                 }
                 ctx.buffer_infos.push_back(use.info);
             } else {
-                if (VsharpInPlace::Enabled() || ShaderV2::VsharpWritableOn() ||
-                    ShaderV2::VsharpFmtNullOn()) {
+                const bool forbid_null =
+                    ShaderV2::VsharpFmtNullOn() && !VsharpBind::CanBindSet0Null(instance);
+                if (ShaderV2::VsharpWritableOn() || ShaderV2::VsharpFmtNullOn()) {
                     VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null,
-                                                    ShaderV2::VsharpFmtNullOn());
+                                                    ShaderV2::VsharpFmtNullOn() && !forbid_null);
                 }
-                ctx.buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
+                if (forbid_null) {
+                    static constexpr u32 zero = 0;
+                    auto& stream = buffer_cache.GetStreamBuffer();
+                    const u64 zero_offset =
+                        stream.Copy(&zero, sizeof(zero), instance.StorageMinAlignment());
+                    ctx.buffer_infos.emplace_back(stream.Handle(), zero_offset, sizeof(zero));
+                } else {
+                    ctx.buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
+                }
             }
             ctx.set_writes[write_index++] = vk::WriteDescriptorSet{
                 .dstBinding = slot.binding,

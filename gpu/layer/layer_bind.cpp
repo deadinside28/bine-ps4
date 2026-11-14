@@ -38,6 +38,7 @@
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/v2_vsharp_bind.h"
 #include "textures/texture_cache.h"
 // After the Vulkan headers of the video core (their configuration).
 #include "bblayer_gpu_memory.h"
@@ -412,7 +413,11 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
     }
     // Its blocks of known data go to VRAM at the next submission (as the arena gave VRAM to such
     // blocks when first bound): once per range while the residency is unchanged.
-    if (may_promote && !(is_written && force_writes_in_place)) {
+    const bool vsharp_write = is_written && Vulkan::VsharpBind::IsVsharpWriteInPlace();
+    if (vsharp_write) {
+        MarkWritableInPlaceBlocks(first, end);
+    }
+    if (may_promote && !vsharp_write) {
         LayerQueuePromotion(first, end);
     }
     const auto [buffer, offset] = *in_place;
@@ -444,43 +449,34 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
     return in_place;
 }
 
-const Buffer* BufferCache::NullVsharpBuffer() {
-    std::call_once(null_vsharp_once, [this] {
-        // 64-byte zeroed device-addressable buffer: a null/zero-size V# entry in V2Table points
-        // here with size=0 so shaders never dereference garbage and OOB reads/writes are skipped.
-        null_vsharp_buffer = std::make_unique<Buffer>(instance, 0, 64, MemoryType::Stream,
-                                                      "bbport null vsharp");
-        std::fill(null_vsharp_buffer->mapped_data.begin(), null_vsharp_buffer->mapped_data.end(),
-                  u8{0});
-        null_vsharp_buffer->Flush(0, null_vsharp_buffer->mapped_data.size());
-    });
-    return null_vsharp_buffer.get();
+void BufferCache::MarkWritableInPlaceBlocks(u64 first, u64 end) {
+    if (first >= end) {
+        return;
+    }
+    promote_candidates.Subtract(first, end);
+    dynamic_blocks.Add({first, end});
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    for (u64 block = first; block < end; ++block) {
+        layer_dynamic_second[block] = now;
+    }
 }
 
-bool BufferCache::SyncFormattedInPlace(const Buffer* buffer, u64 offset, VAddr address, u32 size,
-                                       std::pair<const Buffer*, u64>* vram_copy) {
-    return SynchronizeMemoryFromImage(buffer, offset, address, size, vram_copy);
-}
-
-void BufferCache::OnWritableInPlaceBind(VAddr address, u64 size) {
+void BufferCache::NoteVsharpWritableDirect(VAddr address, u64 size) {
+    if (size == 0) {
+        return;
+    }
+    const auto pool_lock = PoolLock();
     if (!shadows.empty() || !write_shadows.empty()) {
         DropShadows(address, size);
     }
+    const u64 first = address >> block_shift;
+    const u64 end = ((address + size - 1) >> block_shift) + 1;
+    MarkWritableInPlaceBlocks(first, end);
     BbFreeCheck::NoteGpuWrite(address, size, 0, BbFreeCheck::InPlaceWrite);
     NoteBindingWriteTick(address, size);
     BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
     BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
     TraceBinding(address, size, true, 0);
-}
-
-std::pair<const Buffer*, u64> BufferCache::BindWritableInPlace(VAddr address, u64 size,
-                                                               bool is_texel) {
-    const bool prev = force_writes_in_place;
-    force_writes_in_place = true;
-    const u32 clamped_size = static_cast<u32>(std::min<u64>(size, 0xFFFFFFFFull));
-    const auto result = ObtainBuffer(address, clamped_size, true, is_texel);
-    force_writes_in_place = prev;
-    return result;
 }
 
 bool BufferCache::BindMemoOn() {

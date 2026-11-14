@@ -161,9 +161,12 @@ void NoteClassOutcome(ClassKind kind, bool in_place, bool vram_mirror) {
     }
 }
 
-void NoteTcsFactorElided() {
+void NoteTcsFactorElided(u32 count) {
+    if (count == 0) {
+        return;
+    }
     NoteVisible();
-    tcs_elided_count.fetch_add(1, std::memory_order_relaxed);
+    tcs_elided_count.fetch_add(count, std::memory_order_relaxed);
 }
 
 bool IsFallback(VAddr address, u64 size) {

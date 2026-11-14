@@ -288,12 +288,14 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors_,
     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion_,
     bool mod_push, const std::array<float, 16>& mod_params_,
-    std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_, bool table_draw_id_)
+    std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_, bool table_draw_id_,
+    u32 v2_elided_tcs_factors_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
       fetch_shader{std::move(initial_fetch)} {
     v2_stages = key.v2_stages;
     uses_table = (v2_stages & Shader::AbiV2::TableStageBit) != 0;
     table_draw_id = uses_table && table_draw_id_;
+    v2_elided_tcs_factors = v2_elided_tcs_factors_;
     has_mod_push = mod_push;
     mod_params = mod_params_;
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {

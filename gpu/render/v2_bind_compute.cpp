@@ -37,6 +37,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_float_modes.h"
+#include "render/v2_vsharp_bind.h"
 #include "render/v2_vsharp_inplace.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
@@ -1018,13 +1019,14 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     }
     Gcn::Buffer sharp{};
     std::memcpy(&sharp, sharp_dwords.data(), sizeof(sharp));
-    const bool written =
-        (resource.usage &
-         u32(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic)) != 0;
-    const bool is_texel = (resource.usage & u32(GcnV2::Plan::UsageFormatted)) != 0;
     const bool writable_on = ShaderV2::VsharpWritableOn();
     const bool fmt_null_on = ShaderV2::VsharpFmtNullOn();
-    const bool count_classes = VsharpInPlace::Enabled() || writable_on || fmt_null_on;
+    const u32 write_mask =
+        u32(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageAtomic) |
+        (writable_on ? u32(GcnV2::Plan::UsageStore) : 0u);
+    const bool written = (resource.usage & write_mask) != 0;
+    const bool is_texel = (resource.usage & u32(GcnV2::Plan::UsageFormatted)) != 0;
+    const bool count_classes = writable_on || fmt_null_on;
     // BB_COPY_SKIP_SAME: the old BindBuffers binds the filtered control list in place of the
     // game's buffer 0. The module addresses entries from the descriptor's base, so the same
     // override keeps the two passes on the same list (the V# words it reads for the stride and
@@ -1093,7 +1095,7 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
         if (guest_size != 0) {
             if (written && writable_on) {
                 std::tie(bound, bound_offset) =
-                    buffer_cache.BindWritableInPlace(base, guest_size, is_texel && fmt_null_on);
+                    VsharpBind::BindWritableInPlace(buffer_cache, base, guest_size, is_texel);
             } else if (is_texel && !written && fmt_null_on) {
                 const VideoCore::Buffer* resolved_buf = nullptr;
                 u64 resolved_off = 0;
@@ -1103,8 +1105,8 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
                     bound = resolved_buf;
                     bound_offset = resolved_off;
                     std::pair<const VideoCore::Buffer*, u64> vram_copy{};
-                    buffer_cache.SyncFormattedInPlace(bound, bound_offset, base, u32(guest_size),
-                                                      &vram_copy);
+                    VsharpBind::SyncFormattedInPlace(buffer_cache, bound, bound_offset, base,
+                                                     u32(guest_size), &vram_copy);
                     if (vram_copy.first != nullptr) {
                         bound = vram_copy.first;
                         bound_offset = vram_copy.second;
@@ -1168,11 +1170,12 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
         }
     }
     const bool null_vsharp = !readable || base == 0 || sharp.GetSize() == 0 || guest_size == 0;
+    const bool bind_set0_null = null_vsharp && VsharpBind::CanBindSet0Null(instance);
     if (bound == nullptr) {
         if (null_vsharp && count_classes) {
-            VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, fmt_null_on);
+            VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, bind_set0_null);
         }
-        if (null_vsharp && fmt_null_on) {
+        if (bind_set0_null) {
             buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
         } else {
             // No sharp (or an unusable offset): a zero dword keeps the

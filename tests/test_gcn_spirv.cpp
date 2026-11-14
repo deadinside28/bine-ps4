@@ -5051,6 +5051,77 @@ void TestTableWritableAndFormattedModule() {
                    "translate loop table store: keeps set-0 StorageBuffer");
         }
     }
+
+    // (f) V2Table LoadTableSubDword (8/16-bit signed & unsigned loads).
+    for (const auto& [name, size, is_signed, cap] :
+         {std::tuple{"BUFFER_LOAD_UBYTE", 1u, false, spv::Capability::StorageBuffer8BitAccess},
+          std::tuple{"BUFFER_LOAD_SBYTE", 1u, true, spv::Capability::StorageBuffer8BitAccess},
+          std::tuple{"BUFFER_LOAD_USHORT", 2u, false, spv::Capability::StorageBuffer16BitAccess},
+          std::tuple{"BUFFER_LOAD_SSHORT", 2u, true, spv::Capability::StorageBuffer16BitAccess}}) {
+        GcnInst load = Make(name, Encoding::MUBUF, InstCategory::VectorMemory);
+        load.control.mubuf.count = 1;
+        load.control.mubuf.size = size;
+        load.control.mubuf.offset = 0;
+        Src(load, 0, OperandField::VectorGPR, 0);
+        Src(load, 1, OperandField::VectorGPR, 4);
+        Src(load, 2, OperandField::ScalarGPR, 4);
+        Src(load, 3, OperandField::ScalarGPR, 8);
+        Dst(load, 0, OperandField::VectorGPR, 4);
+        (void)is_signed;
+        const std::vector<GcnInst> insts{load, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/false, /*allow_formatted=*/false),
+               std::string(name) + " table: plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        const std::string what = std::string(name) + " table: ";
+        Expect(ok, what + "SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), what + "module validates");
+            Expect(HasCapability(words, cap), what + "declares 8/16-bit storage capability");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::TableSet,
+                                        Shader::AbiV2::TableBinding),
+                   what + "binds V2Table");
+            Expect(!HasDescriptorBinding(words, 0, 0), what + "no set-0 StorageBuffer");
+        }
+    }
+
+    // (g) Broadened table_writable fallback in GcnV2::Translate: a non-table_loop_store table
+    // failure (here `table_row_location` when location 29 collides with draw-id table row) falls
+    // back to set-0 StorageBuffer instead of failing translation.
+    {
+        Spirv::FragmentStageInfo fragment;
+        fragment.persp_center = true;
+        fragment.supports_amd = true;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = Shader::AbiV2::TableRowLocation;
+        const std::array<u32, 4> interp_and_store{0xC8110000u, 0xE0701000u, 0x80010100u,
+                                                  0xBF810000u};
+        const GcnV2::Translation out = GcnV2::Translate(
+            interp_and_store, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr,
+            nullptr, &fragment, 0xF0u, false, true, nullptr, nullptr, false, /*table=*/true,
+            /*table_draw_id=*/true, nullptr, 0, /*table_writable=*/true, false);
+        Expect(out.ok, "translate table_writable generic fallback: succeeds");
+        Expect(!out.table, "translate table_writable generic fallback: falls back off V2Table");
+        Expect(!out.table_draw_id,
+               "translate table_writable generic fallback: clears table_draw_id");
+        if (out.ok) {
+            Expect(Validate(out.spirv), "translate table_writable generic fallback: validates");
+            Expect(HasDescriptorBinding(out.spirv, 0, 0),
+                   "translate table_writable generic fallback: keeps set-0 StorageBuffer");
+        }
+    }
 }
 
 int main() {

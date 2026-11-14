@@ -268,6 +268,12 @@ public:
                bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
     }
 
+    /// True when both robustBufferAccess2 and nullDescriptor are enabled on the device (false
+    /// with BB_ROBUSTNESS=0); set-0 VK_NULL_HANDLE storage-buffer binding relies on this.
+    [[nodiscard]] bool IsRobustBufferAccess2Enabled() const noexcept {
+        return robust_buffer_access2;
+    }
+
     // Extensions.
     bool IsMaintenance8Supported() const {
         return ext.maintenance_8;
@@ -517,6 +523,7 @@ private:
     bool subgroup_clock = false;
     bool derivatives_linear = false;
     bool block_texel_view = false;
+    bool robust_buffer_access2 = false;
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
