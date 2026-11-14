@@ -49,6 +49,9 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
     writer.Write(u64(info.pgm_hash));
     writer.Write(sw_stage);
     writer.Write(stage_state);
+    // The key the module was made under (translator source hash, code generation switches): a
+    // reader with another translator or other switches must not take it under its own key.
+    writer.Write(ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state)));
     writer.Write(interp.inputs);
     writer.Write(interp.locations.data(), interp.locations.size() * sizeof(u32));
     writer.Write(u32(table));
@@ -98,6 +101,8 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     reader.Read(pgm_hash);
     reader.Read(sw_stage);
     reader.Read(stage_state);
+    u64 made_key{};
+    reader.Read(made_key);
     reader.Read(module.interp.inputs);
     reader.Read(module.interp.locations.data(), module.interp.locations.size() * sizeof(u32));
     u32 table = 0;
@@ -120,7 +125,9 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
         throw Serialization::CorruptData{"damaged v2 SPIR-V in the shader cache"};
     }
     module.key = ShaderV2ModuleKey(ShaderV2::StageHash(pgm_hash, sw_stage, stage_state));
-    return true;
+    // Made by another translator or with other code generation switches: the version alone
+    // let such a module in under today's key (a translator fix then ran the old code).
+    return made_key == module.key;
 }
 
 } // namespace PipelineStore
