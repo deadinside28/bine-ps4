@@ -123,7 +123,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                       std::move(generated.spirv), generated.descriptors,
                                       generated.interp, generated.motion, generated.table,
                                       generated.uses_flat_ud, generated.upscale,
-                                      generated.table_draw_id);
+                                      generated.table_draw_id, generated.elided_tcs_factors);
     // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
     // draw state and the run's switches. An injected module is not recorded: its content comes
     // from the mod's file at run time, and an injected pipeline is never saved either.
@@ -141,6 +141,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                              generated.motion, generated.table, generated.uses_flat_ud,
                              generated.upscale};
     compiled.table_draw_id = generated.table_draw_id;
+    compiled.elided_tcs_factors = generated.elided_tcs_factors;
     std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, std::move(compiled));
 }
@@ -160,6 +161,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_backing = {};
     selection.v2_mod_push = false;
     selection.v2_table_draw_id = false;
+    selection.v2_elided_tcs_factors = 0;
     selection.v2_mod_params = {};
     if (!GcnV2::Inject::Active()) {
         // A one-time look at the mods: which programs carry an injection, while the old path

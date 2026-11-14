@@ -72,7 +72,7 @@ enum class ClassKind : std::uint8_t {
 /// Per-class outcome: `in_place` = bound in guest memory (or zeroed without copy for Null);
 /// `vram_mirror` = served from VRAM mirror or detiled image copy without stream copy.
 void NoteClassOutcome(ClassKind kind, bool in_place, bool vram_mirror = false);
-void NoteTcsFactorElided();
+void NoteTcsFactorElided(u32 count = 1);
 
 /// Stage A: [address, address + size) is whole in one imported guest chunk the GPU may read, and
 /// nothing of ours (a VRAM copy, a queued write) is newer. Fills `buffer`/`offset` (chunk

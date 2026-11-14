@@ -363,18 +363,15 @@ public:
     /// the part in place (the descriptor range is clamped to the buffer).
     std::optional<std::pair<const Buffer*, u64>> LayerInPlace(VAddr bine_address, u64 bine_size,
                                                               bool bine_clampHuge = false);
-    /// 64-byte zeroed host-visible buffer with device address for null/zero-size V# table entries.
-    [[nodiscard]] const Buffer* NullVsharpBuffer();
-    /// Synchronizes HTile or tiled VRAM image aliases before reading a formatted V# in place.
-    bool SyncFormattedInPlace(const Buffer* buffer, u64 offset, VAddr address, u32 size,
-                              std::pair<const Buffer*, u64>* vram_copy);
-    /// Bookkeeping for a writable V# bound directly in place via RingDirect (drops shadows,
-    /// marks write tick & free-check without promoting to VRAM).
-    void OnWritableInPlaceBind(VAddr address, u64 size);
-    /// Binds a writable V# on Stage B with force_writes_in_place=true (demoting any VRAM mirror
-    /// back to the guest chunk and keeping future frames in place).
-    [[nodiscard]] std::pair<const Buffer*, u64> BindWritableInPlace(VAddr address, u64 size,
-                                                                    bool is_texel);
+    /// The image at device_addr, if any, tiled into `buffer` at `offset` (where the range is).
+    /// `vram_copy`: where the shader may read the whole range instead, when the image was tiled
+    /// in VRAM on its way to host memory (BB_TILE_BIND_VRAM; else left alone).
+    bool SynchronizeMemoryFromImage(const Buffer* bine_buffer, u64 bine_offset,
+                                    VAddr bine_deviceAddr, u32 bine_size,
+                                    std::pair<const Buffer*, u64>* bine_vramCopy = nullptr);
+    /// Direct in-place writable V# bookkeeping for Stage B (drops shadows, marks dynamic/write-tick
+    /// and suppresses stale VRAM promotion without going through ObtainBuffer).
+    void NoteVsharpWritableDirect(VAddr bine_address, u64 bine_size);
     std::optional<std::pair<const Buffer*, u64>> LayerInPlaceUncached(VAddr bine_address, u64 bine_size,
                                                                       bool bine_clampHuge);
     /// BB_TRACE_SHADER: what a binding got: the game's memory (a chunk buffer), a copy in the
@@ -556,12 +553,7 @@ private:
     const Buffer* UploadCopies(const Buffer* bine_arena, std::span<vk::BufferCopy> bine_copies,
                                size_t bine_totalSizeBytes);
 
-    /// The image at device_addr, if any, tiled into `buffer` at `offset` (where the range is).
-    /// `vram_copy`: where the shader may read the whole range instead, when the image was tiled
-    /// in VRAM on its way to host memory (BB_TILE_BIND_VRAM; else left alone).
-    bool SynchronizeMemoryFromImage(const Buffer* bine_buffer, u64 bine_offset, VAddr bine_deviceAddr, u32 bine_size,
-                                    std::pair<const Buffer*, u64>* bine_vramCopy = nullptr);
-    /// bbport BB_LAYER_MEMORY (statistics): a binding not whole in one chunk.
+    /// BB_LAYER_MEMORY (statistics): a binding not whole in one chunk.
     void NoteLayerMiss(VAddr bine_address, u64 bine_size, bool bine_isWritten);
     /// bbport BB_LAYER_MEMORY (buffer_cache_layer.cpp): a binding through the layer's memory
     /// module: a mirror in VRAM, or in place (empty: neither; the arena takes it). may_promote
@@ -769,8 +761,6 @@ private:
     std::unique_ptr<Buffer> layer_trash; ///< where paged accesses out of range go
     /// What read-only paged bindings read where nothing is mapped (memory never written: zeros).
     std::unique_ptr<Buffer> layer_zeros;
-    std::unique_ptr<Buffer> null_vsharp_buffer;
-    std::once_flag null_vsharp_once;
     /// Blocks with bytes nobody announced (an edge shared with other data, padding between
     /// images) in a mirror only so that the rest of a reading binding's range can be there:
     /// refreshed from the game's memory for every binding over them. Paged bindings and the
@@ -787,6 +777,7 @@ private:
     /// such marks expire as the CPU's do (LayerExpireCpuMarks).
     std::unordered_map<u64, u32> layer_dynamic_second;
     void LayerMarkCpuBlocks(u64 bine_first, u64 bine_end);
+    void MarkWritableInPlaceBlocks(u64 bine_first, u64 bine_end);
     void LayerExpireCpuMarks(VAddr bine_address, u64 bine_size);
     /// Blocks with bytes the CPU wrote unannounced, in a mirror for reading bindings anyway
     /// (BB_LAYER_WATCH, LayerWatchable): a write trap catches the CPU's next write, the block is

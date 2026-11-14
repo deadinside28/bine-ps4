@@ -307,7 +307,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             PipelineStore::SaveGraphics(key, pipeline_hash, copy);
         },
         sel.v2_descriptors, sel.v2_motion, sel.v2_mod_push, sel.v2_mod_params, sel.v2_upscale,
-        sel.v2_table_draw_id);
+        sel.v2_table_draw_id, sel.v2_elided_tcs_factors);
     if (!slot->Deferred()) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
@@ -375,14 +375,15 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
                       v2_backing = selection.v2_backing,
                       mod_push = selection.v2_mod_push,
                       mod_params = selection.v2_mod_params,
-                      table_draw_id = selection.v2_table_draw_id]() mutable {
+                      table_draw_id = selection.v2_table_draw_id,
+                      elided_tcs_factors = selection.v2_elided_tcs_factors]() mutable {
         const auto start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
         sdata.v2_backing = v2_backing;
         auto pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
             fetch, modules, sdata, false, nullptr, nullptr, v2_descriptors, v2_motion, mod_push,
-            mod_params, v2_upscale, table_draw_id);
+            mod_params, v2_upscale, table_draw_id, elided_tcs_factors);
         BbCompileLog::Record(BbCompileLog::Kind::Background, std::hash<GraphicsPipelineKey>{}(key),
                              start);
         std::scoped_lock lk{job->mutex};

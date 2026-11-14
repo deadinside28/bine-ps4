@@ -627,7 +627,7 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
         std::unique_lock lk{v2_mutex};
         v2_modules.emplace(loaded.key, V2ProgramModule{module, std::move(loaded.descriptors),
                                                        loaded.interp, loaded.motion, loaded.table,
-                                                       loaded.uses_flat_ud, loaded.upscale});
+                                                       loaded.uses_flat_ud, loaded.upscale, /*table_draw_id=*/false, loaded.elided_tcs_factors});
         v2_checked.insert(loaded.key);
         ++state.v2_merged;
     } catch (const std::exception&) {

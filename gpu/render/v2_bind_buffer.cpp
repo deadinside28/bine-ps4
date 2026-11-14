@@ -26,6 +26,7 @@
 #include "upscale/v2_camera_tracker.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_set_skip.h"
+#include "render/v2_vsharp_bind.h"
 #include "render/v2_vsharp_inplace.h"
 #include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_memory.h"
@@ -143,6 +144,9 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     bool readable = true;
     Gcn::Buffer sharp{};
     const RingBinding* ring = fast_ring;
+    const bool use_ring_by_desc =
+        ring_by_desc != nullptr &&
+        (ShaderV2::VsharpWritableOn() || ShaderV2::VsharpFmtNullOn());
     VAddr address = 0;
     u64 sharp_size = 0;
     if (fast_ring != nullptr) {
@@ -184,7 +188,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         // address and its own (clamped) size, so a V# whose own size is fully mapped matches
         // without the walk. Only when the V# extends past the mapping (or is too large for the
         // ring) is the range clamped and searched again with the clamped size stage A stored.
-        ring = ring_by_desc != nullptr ? ring_by_desc[desc_index]
+        ring = use_ring_by_desc ? ring_by_desc[desc_index]
                : (address != 0 && sharp_size != 0 &&
                   sharp_size <= VideoCore::BufferCache::STREAM_THRESHOLD)
                    ? FindRingBinding(stage, address, sharp_size)
@@ -195,7 +199,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         size = ring->size;
     } else if (readable && address != 0 && sharp_size != 0) {
         size = memory->ClampRangeSize(address, sharp_size);
-        if (ring_by_desc == nullptr && size != sharp_size) {
+        if (!use_ring_by_desc && size != sharp_size) {
             ring = (size != 0 && size <= VideoCore::BufferCache::STREAM_THRESHOLD)
                        ? FindRingBinding(stage, address, size)
                        : nullptr;
@@ -255,12 +259,13 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                         ring != nullptr ? "ring" : "range");
         }
     }
+    const bool writable_on = ShaderV2::VsharpWritableOn();
+    const bool fmt_null_on = ShaderV2::VsharpFmtNullOn();
     const bool is_written =
         (resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
                            GcnV2::Plan::UsageAtomic)) != 0;
     const bool is_texel = (resource.usage & GcnV2::Plan::UsageFormatted) != 0;
-    const bool count_classes = VsharpInPlace::Enabled() || ShaderV2::VsharpWritableOn() ||
-                               ShaderV2::VsharpFmtNullOn();
+    const bool count_classes = writable_on || fmt_null_on;
     u64 resolved = 0;
     if (ring != nullptr && ring->direct != nullptr) {
         // BB_GNM_DIRECT_CONSTS / V2 V# in-place: stage A proved residency and handed us the
@@ -282,26 +287,47 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                 }
                 return;
             }
-            buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
-            if (count_classes) {
-                VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, true);
+            if (VsharpBind::CanBindSet0Null(instance)) {
+                buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
+                if (count_classes) {
+                    VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, true);
+                }
+                if (V2SetSkip::CensusEnabled()) {
+                    resolved = MixBinding(3, 0);
+                }
+            } else {
+                static constexpr u32 zero = 0;
+                auto& stream = buffer_cache.GetStreamBuffer();
+                const u64 zero_offset =
+                    stream.Copy(&zero, sizeof(zero), instance.StorageMinAlignment());
+                buffer_infos.emplace_back(stream.Handle(), zero_offset, sizeof(zero));
+                if (count_classes) {
+                    VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, false);
+                }
+                if (V2SetSkip::CensusEnabled()) {
+                    resolved = MixBinding(2, zero_offset);
+                }
             }
-            if (V2SetSkip::CensusEnabled()) {
-                resolved = MixBinding(3, 0);
+            if (V2SetSkip::SkipEnabled()) {
+                V2SetSkip::NoteBufferUse(u32(stage.sw_stage), nullptr, 0, 0, 0, 0, 0, 0, 0, ~0u,
+                                         0, 0, buffer_index, resource.offset_index, 0, false,
+                                         false);
             }
         } else {
             const VideoCore::Buffer* buffer = ring->direct;
             u64 offset = ring->direct_offset;
             bool image_copy = false;
-            if (is_written) {
-                buffer_cache.OnWritableInPlaceBind(address, size);
+            const bool track_written = is_written && writable_on;
+            if (track_written) {
+                VsharpBind::OnWritableInPlaceBind(buffer_cache, address, size);
                 texture_cache.InvalidateMemoryFromGPU(address, size);
                 if (count_classes) {
                     VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Writable, true);
                 }
             } else if (is_texel) {
                 std::pair<const VideoCore::Buffer*, u64> vram_copy{};
-                buffer_cache.SyncFormattedInPlace(buffer, offset, address, u32(size), &vram_copy);
+                VsharpBind::SyncFormattedInPlace(buffer_cache, buffer, offset, address, u32(size),
+                                                 &vram_copy);
                 if (vram_copy.first != nullptr) {
                     buffer = vram_copy.first;
                     offset = vram_copy.second;
@@ -349,12 +375,12 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                 buffer_infos.emplace_back(
                     buffer->Handle(), offset_aligned,
                     std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
-                ctx.bound_buffers.emplace_back(buffer, offset, size, is_written, address);
-                if (!is_written && InPlaceReads::Enabled()) {
+                ctx.bound_buffers.emplace_back(buffer, offset, size, track_written, address);
+                if (!track_written && InPlaceReads::Enabled()) {
                     InPlaceReads::Note(address, size, scheduler.CurrentTick(), stage.pgm_hash, 0);
                 }
                 ctx.needs_barrier |=
-                    runtime.IsBufferAccessed(buffer, offset, size, is_written) ||
+                    runtime.IsBufferAccessed(buffer, offset, size, track_written) ||
                     runtime.PagedReadNeedsBarrier(address, size);
             } else {
                 static std::atomic<u32> told{0};
@@ -418,8 +444,6 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                                      resource.offset_index, 0, false, false);
         }
     } else {
-        const bool writable_on = ShaderV2::VsharpWritableOn();
-        const bool fmt_null_on = ShaderV2::VsharpFmtNullOn();
         const u64 alignment = instance.StorageMinAlignment();
         const VideoCore::Buffer* buffer = nullptr;
         u64 offset = 0;
@@ -462,7 +486,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                 const auto pre_stamp = BbMem::ChunkEpoch::CaptureStamp(address, size);
                 if (is_written && writable_on) {
                     std::tie(buffer, offset) =
-                        buffer_cache.BindWritableInPlace(address, size, is_texel);
+                        VsharpBind::BindWritableInPlace(buffer_cache, address, size, is_texel);
                 } else {
                     std::tie(buffer, offset) = buffer_cache.ObtainBuffer(
                         address, u32(size), is_written, is_texel);
@@ -510,7 +534,8 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                 return;
             }
             if (null_vsharp && fmt_null_on) {
-                ctx.table_address[entry] = buffer_cache.NullVsharpBuffer()->BufferDeviceAddress();
+                ctx.table_address[entry] =
+                    VsharpBind::NullVsharpBuffer(instance)->BufferDeviceAddress();
                 ctx.table_size[entry] = 0;
                 if (count_classes) {
                     VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, true);
@@ -574,28 +599,32 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
             buffer_infos.emplace_back(
                 buffer->Handle(), offset_aligned,
                 std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
-            ctx.bound_buffers.emplace_back(buffer, offset, size, is_written, address);
-            if (is_written) {
+            const bool track_written = is_written && writable_on;
+            ctx.bound_buffers.emplace_back(buffer, offset, size, track_written, address);
+            if (track_written) {
                 texture_cache.InvalidateMemoryFromGPU(address, size);
             }
-            if (!is_written && InPlaceReads::Enabled()) {
+            if (!track_written && InPlaceReads::Enabled()) {
                 InPlaceReads::Note(address, size, scheduler.CurrentTick(), stage.pgm_hash, 0);
             }
             ctx.needs_barrier |=
-                runtime.IsBufferAccessed(buffer, offset, size, is_written) ||
+                runtime.IsBufferAccessed(buffer, offset, size, track_written) ||
                 runtime.PagedReadNeedsBarrier(address, size);
         } else {
+            const bool forbid_null = fmt_null_on && !VsharpBind::CanBindSet0Null(instance);
             if (null_vsharp) {
                 if (count_classes) {
-                    VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, fmt_null_on);
+                    VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null,
+                                                    fmt_null_on && !forbid_null);
                 }
-                if (!fmt_null_on) {
+                if (!fmt_null_on || forbid_null) {
                     static std::atomic<u32> told{0};
                     if (told.fetch_add(1) < 8) {
                         std::printf("V2 buffer: %#llx+%llu bound null "
-                                    "(offset %llu, alignment %llu, no buffer)\n",
+                                    "(offset %llu, alignment %llu, %s)\n",
                                     (unsigned long long)address, (unsigned long long)size,
-                                    (unsigned long long)offset, (unsigned long long)alignment);
+                                    (unsigned long long)offset, (unsigned long long)alignment,
+                                    forbid_null ? "robustness off" : "no buffer");
                     }
                 }
             } else {
@@ -609,7 +638,15 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                                 buffer != nullptr ? "mixed pair" : "no buffer");
                 }
             }
-            buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
+            if (null_vsharp && forbid_null) {
+                static constexpr u32 zero = 0;
+                auto& stream = buffer_cache.GetStreamBuffer();
+                const u64 zero_offset =
+                    stream.Copy(&zero, sizeof(zero), instance.StorageMinAlignment());
+                buffer_infos.emplace_back(stream.Handle(), zero_offset, sizeof(zero));
+            } else {
+                buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
+            }
         }
         if (V2SetSkip::CensusEnabled()) {
             // The same V# words can still resolve elsewhere (a new residency generation, a
@@ -625,7 +662,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
             h = MixBinding(h, second);
             resolved = h;
         }
-        if (V2SetSkip::SkipEnabled() && !null_vsharp) {
+        if (V2SetSkip::SkipEnabled()) {
             V2SetSkip::NoteBufferUse(u32(stage.sw_stage), buffer, offset, size, address, tick,
                                      epoch_stamp, generation, second, ~0u, 0, 0, buffer_index,
                                      resource.offset_index, u8(adjust),

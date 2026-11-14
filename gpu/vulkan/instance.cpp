@@ -551,6 +551,7 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceRobustness2FeaturesEXT bine_robust{
         .robustBufferAccess2 = bine_robustAccess, .robustImageAccess2 = bine_robustAccess,
         .nullDescriptor = true};
+    robust_buffer_access2 = bine_robust.robustBufferAccess2 != 0 && bine_robust.nullDescriptor != 0;
     vk::PhysicalDeviceVertexAttributeDivisorFeatures bine_divisor{
         .vertexAttributeInstanceRateDivisor = true};
     vk::PhysicalDeviceCustomBorderColorFeaturesEXT bine_border{

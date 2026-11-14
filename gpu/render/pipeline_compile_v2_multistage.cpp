@@ -490,6 +490,9 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
         selection.v2_descriptors[slot] = &stage.module->descriptors;
         selection.v2_motion[slot] = &stage.module->motion;
         selection.v2_upscale[slot] = stage.module->upscale;
+        if (stage.sw == Shader::SwStage::TessellationControl) {
+            selection.v2_elided_tcs_factors = stage.module->elided_tcs_factors;
+        }
         stages |= 1u << slot;
         if (stage.module->uses_flat_ud) {
             stages |= Shader::AbiV2::FlatStageBit(slot);

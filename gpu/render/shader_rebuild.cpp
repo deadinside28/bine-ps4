@@ -932,7 +932,7 @@ bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile
     auto bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
         info, record.sw_stage, record.stage_state, generated.spirv, generated.descriptors,
         generated.interp, generated.motion, generated.table, generated.uses_flat_ud,
-        generated.upscale, generated.table_draw_id);
+        generated.upscale, generated.table_draw_id, generated.elided_tcs_factors);
     // The module key covers the v2 module version: a record of an earlier one is filed under the
     // key this build names, so the next start finds it there.
     if (!WriteFile(out / (HexName(out_key) + ".v2"), bytes)) {

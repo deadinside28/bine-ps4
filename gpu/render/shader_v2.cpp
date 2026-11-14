@@ -25,6 +25,7 @@
 #include "gcn/regs_raster.h"
 #include "common/hash.h"
 #include "render/bindless.h"
+#include "render/v2_vsharp_bind.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
@@ -337,7 +338,7 @@ void Bootstrap() {
 }
 
 bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
-                  GcnV2::Spirv::Stage stage, std::string& reason) {
+                  GcnV2::Spirv::Stage stage, bool writable_on, std::string& reason) {
     // The draw-time binder rebuilds a sharp from the flattened user data and binds a Vulkan
     // sampled image, sampler or storage buffer (a read V#: the module addresses it from the
     // sharp's base address). A written V# needs the old path's write tracking, a formatted V#
@@ -438,14 +439,11 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
             reason = "plan_buffer_offset";
             return false;
         }
-        // A hull program's tess-factor V# is store-only, and the emitter turns those stores
-        // into the tessellation level outputs (it refuses any other hull buffer store), so
-        // nothing is written to guest memory.
-        const bool hull_factors =
-            stage == GcnV2::Spirv::Stage::Hull &&
-            (resource.usage & (GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageRead |
-                               GcnV2::Plan::UsageAtomic)) == 0;
-        if (resource.kind == ResourceKind::Buffer && !hull_factors && !VsharpWritableOn() &&
+        // A hull program's tess-factor V# is store-only and unformatted, and the emitter turns
+        // those stores into the tessellation level outputs (it refuses any other hull buffer
+        // store), so nothing is written to guest memory.
+        const bool hull_factors = VsharpBind::IsElidedHullFactorResource(resource, stage);
+        if (resource.kind == ResourceKind::Buffer && !hull_factors && !writable_on &&
             (resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
                                GcnV2::Plan::UsageWrite)) != 0) {
             // A V# the shader writes needs the old path's write tracking and barrier bookkeeping;
@@ -801,7 +799,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    const GcnV2::Inject::Program* injection, bool table, bool table_draw_id,
                    std::optional<bool> bindless_override, u32 subgroup_size,
                    const GcnV2::Spirv::TessellationInfo* tess,
-                   const GcnV2::Spirv::GeometryInfo* geometry, bool multistage) {
+                   const GcnV2::Spirv::GeometryInfo* geometry, bool multistage,
+                   std::optional<bool> vsharp_writable_override) {
+    const bool writable_on = vsharp_writable_override.value_or(VsharpWritableOn());
     Generated result;
     result.user_data_binding = user_data_binding;
     if (!Enabled() || !Allowed(info.pgm_hash)) {
@@ -915,7 +915,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                          vertex_info, fragment_class ? fragment_info : nullptr,
                          packed_user_data ? info.ud_mask.mask : 0u, vertex_push,
                          buffer_offsets, float_modes, injection, bindless, table,
-                         table_draw_id, tess, info.pgm_hash, VsharpWritableOn(),
+                         table_draw_id, tess, info.pgm_hash, writable_on,
                          VsharpFmtNullOn());
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
@@ -940,7 +940,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
         }
     }
-    if (!BindablePlan(translation.plan, buffer_offsets, stage, result.reason)) {
+    if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason)) {
         Note(false, result.reason);
         return result;
     }
@@ -977,10 +977,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         }
         // Hull factor stores lower directly to gl_TessLevelOuter/Inner with no BufferVar or
         // V2Table access, so the store-only buffer needs no Vulkan StorageBuffer descriptor.
-        if (VsharpWritableOn() && !translation.table && resource.kind == ResourceKind::Buffer &&
-            stage == GcnV2::Spirv::Stage::Hull &&
-            (resource.usage & (GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageRead |
-                               GcnV2::Plan::UsageAtomic)) == 0) {
+        if (writable_on && !translation.table &&
+            VsharpBind::IsElidedHullFactorResource(resource, stage)) {
+            ++result.elided_tcs_factors;
             continue;
         }
         DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot);

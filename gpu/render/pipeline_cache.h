@@ -104,6 +104,7 @@ struct V2ProgramModule {
     bool uses_flat_ud = false; ///< Generated::uses_flat_ud: the stage binds a flat record
     GcnV2::Plan::UpscaleHints upscale; ///< Generated::upscale
     bool table_draw_id = false; ///< BB_V2_TABLE_DRAW_ID: the row is base + gl_DrawID
+    u32 elided_tcs_factors = 0; ///< store-only Hull tess-factor V# descriptors elided
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.
@@ -133,6 +134,7 @@ struct PipelineSelection {
     bool v2_mod_push = false;
     /// BB_V2_TABLE_DRAW_ID: both table modules add gl_DrawID to the pushed row.
     bool v2_table_draw_id = false;
+    u32 v2_elided_tcs_factors = 0;
     std::array<float, 16> v2_mod_params{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
