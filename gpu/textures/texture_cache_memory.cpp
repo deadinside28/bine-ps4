@@ -223,9 +223,6 @@ void TextureCache::NoteVramShort() {
     vram_short_until.store(SteadySeconds() + 30, std::memory_order_relaxed);
 }
 
-bool TextureCache::VramShort() {
-    return SteadySeconds() < vram_short_until.load(std::memory_order_relaxed);
-}
 
 void TextureCache::RunGarbageCollector() {
     // The mod textures changed? The next bind of a replaced image reloads its file (0.5 s).

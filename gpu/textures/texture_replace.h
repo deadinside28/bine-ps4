@@ -75,7 +75,6 @@ bool ShouldDump(const std::string& bine_stem);
 /// The texture roots of the mods (a stub until the manifest selects mods): every
 /// <mods>/<mod>/textures and <mods>/textures, later in load order winning; BB_TEX_REPLACE_DIR
 /// (one root, holding the files themselves) wins over both.
-std::vector<std::filesystem::path> TextureRoots();
 /// Logs a key once as rejected, with the reason.
 void NoteRejected(const Key& bine_key, const char* bine_why);
 /// Loads a .dds or .png replacement (unit tests and Lookup).

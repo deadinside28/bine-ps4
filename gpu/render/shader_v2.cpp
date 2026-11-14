@@ -183,10 +183,9 @@ Stats& State() {
 }
 
 /// A draw that stays on the old pipeline because v2 replaces only the plain vertex and fragment
-/// stages (tessellation, geometry and export-shader configurations), or because a depth-only
-/// draw writes no depth for the verify scratch targets to prove: neither is a refused pair.
+/// stages (tessellation, geometry and export-shader configurations): not a refused pair.
 bool ByDesignFallback(std::string_view reason) {
-    return reason.starts_with("stage_mode_") || reason == "missing_ps_no_depth_write";
+    return reason.starts_with("stage_mode_");
 }
 
 void Note(bool ok, std::string_view reason) {
@@ -567,42 +566,14 @@ void NoteRefusal(std::string reason) {
     Note(false, reason);
 }
 
-namespace {
-thread_local bool force_old_selection = false;
-} // namespace
-
 bool Enabled() {
     static const bool enabled = [] {
-        const char* value = bb_shader_v2_mode();
-        return std::strcmp(value, "on") == 0 || std::strcmp(value, "verify") == 0 ||
-               std::strcmp(value, "verify2") == 0;
+        return std::strcmp(bb_shader_v2_mode(), "on") == 0;
     }();
     if (enabled) {
         Bootstrap();
     }
     return enabled;
-}
-
-bool Verify() {
-    static const bool verify = [] {
-        return std::strcmp(bb_shader_v2_mode(), "verify") == 0;
-    }();
-    return verify && Enabled();
-}
-
-bool Verify2() {
-    static const bool verify2 = [] {
-        return std::strcmp(bb_shader_v2_mode(), "verify2") == 0;
-    }();
-    return verify2 && Enabled();
-}
-
-void ForceOldSelection(bool on) {
-    force_old_selection = on;
-}
-
-bool OldSelectionForced() {
-    return force_old_selection;
 }
 
 bool Allowed(u64 pgm_hash) {
@@ -794,15 +765,10 @@ u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
 
 bool ComputeEnabled() {
     static const bool enabled = [] {
-        // =verify compares a direct dispatch's written buffers with the old compute pipeline, and
-        // =verify2 does the same into the real targets, so both need the compute modules on v2.
-        // Indirect and copy dispatches are recorded without that comparison. =on takes the
-        // explicit opt-in and leaves an ordinary dispatch unverified. The heavy-scene frame is
-        // clean with the remainder on the old path, so =on routes compute by default;
-        // BB_SHADER_V2_COMPUTE=0 keeps a dispatch on the old pipeline.
+        // =on routes compute by default; BB_SHADER_V2_COMPUTE=0 keeps a dispatch on the old
+        // pipeline.
         const char* value = bb_shader_v2_mode();
-        return std::strcmp(value, "verify") == 0 || std::strcmp(value, "verify2") == 0 ||
-               (std::strcmp(value, "on") == 0 && !bb_env_off("BB_SHADER_V2_COMPUTE"));
+        return std::strcmp(value, "on") == 0 && !bb_env_off("BB_SHADER_V2_COMPUTE");
     }();
     return enabled;
 }
@@ -1133,6 +1099,63 @@ void PrintSummary() {
     }
     std::scoped_lock lock{State().mutex};
     PrintLocked("summary");
+}
+
+GcnV2::Spirv::VertexExportMap ExportMapFromRuntimeInfo(const Shader::RuntimeInfo& runtime_info) {
+    using Shader::Output;
+    using GcnV2::Spirv::ExportOutput;
+    GcnV2::Spirv::VertexExportMap map;
+    const auto& outputs = runtime_info.hw.vs.outputs;
+    const u32 vectors = std::min<u32>(runtime_info.hw.vs.num_outputs, outputs.size());
+    for (u32 vector = 0; vector < vectors; ++vector) {
+        for (u32 component = 0; component < outputs[vector].size(); ++component) {
+            const Output output = outputs[vector][component];
+            GcnV2::Spirv::ExportSlot slot;
+            switch (output) {
+            case Output::None:
+            case Output::EdgeFlag:
+            case Output::KillFlag:
+            case Output::GsCutFlag:
+                // GCN-only flags: no Vulkan output carries them.
+                break;
+            case Output::PointSize:
+                slot = {ExportOutput::PointSize, 0};
+                break;
+            case Output::RenderTargetIndex:
+                slot = {ExportOutput::Layer, 0};
+                break;
+            case Output::ViewportIndex:
+                slot = {ExportOutput::ViewportIndex, 0};
+                break;
+            case Output::CullDist0:
+            case Output::CullDist1:
+            case Output::CullDist2:
+            case Output::CullDist3:
+            case Output::CullDist4:
+            case Output::CullDist5:
+            case Output::CullDist6:
+            case Output::CullDist7:
+                slot = {ExportOutput::CullDistance,
+                        u8(u32(output) - u32(Output::CullDist0))};
+                break;
+            case Output::ClipDist0:
+            case Output::ClipDist1:
+            case Output::ClipDist2:
+            case Output::ClipDist3:
+            case Output::ClipDist4:
+            case Output::ClipDist5:
+            case Output::ClipDist6:
+            case Output::ClipDist7:
+                slot = {ExportOutput::ClipDistance,
+                        u8(u32(output) - u32(Output::ClipDist0))};
+                break;
+            default:
+                break;
+            }
+            map.position[vector][component] = slot;
+        }
+    }
+    return map;
 }
 
 } // namespace Vulkan::ShaderV2

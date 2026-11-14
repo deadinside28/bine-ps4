@@ -41,21 +41,6 @@
 
 namespace VideoCore {
 
-u64 BufferCache::LayerEntry(u64 block) {
-    // The device address of the block's current source: its mirror where valid, else the game's
-    // memory (a block mapped whole, in a chunk), else 0 (reads give zero, writes are dropped).
-    const VAddr va = block << block_shift;
-    if (Layer().AnyValid(block, block + 1) && !layer_volatile.Contains(block, block + 1)) {
-        if (const auto mirror = Layer().MirrorAt(va)) {
-            return mirror->device_address + (va - mirror->base);
-        }
-    }
-    const auto span = Layer().ResolveInPlace(va, block_size);
-    if (!span || span->source->device_address == 0) {
-        return 0;
-    }
-    return span->source->device_address + span->offset;
-}
 
 void BufferCache::LayerWriteEntries(u64 first, u64 end) {
     if (first >= end) {
@@ -460,14 +445,6 @@ int BufferCache::LayerGpuWritesMode() {
     return mode;
 }
 
-bool BufferCache::LayerInImage(VAddr address, u64 size) {
-    bool inside = false;
-    texture_cache.ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
-        inside = inside || (image.info.guest_address <= address &&
-                            address + size <= image.info.guest_address + image.info.guest_size);
-    });
-    return inside;
-}
 
 void BufferCache::LayerMarkCpuBlocks(u64 first, u64 end) {
     layer_cpu_blocks.Add({first, end});

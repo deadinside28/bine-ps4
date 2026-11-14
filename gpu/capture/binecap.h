@@ -41,7 +41,6 @@ enum class Stage : u8 { Vertex, Pixel, Compute, Geometry, Hull, Domain };
 enum class DescriptorKind : u8 { Buffer, Image, Sampler };
 
 [[nodiscard]] const char* StageName(Stage stage) noexcept;
-[[nodiscard]] const char* DescriptorKindName(DescriptorKind kind) noexcept;
 /// "vs", "ps", "cs", "gs", "hs", "ds" (case-insensitive), and the GCN spellings "vertex" etc.
 [[nodiscard]] bool ParseStage(std::string_view text, Stage& out) noexcept;
 

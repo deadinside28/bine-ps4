@@ -29,7 +29,6 @@ std::atomic<std::uint64_t> g_sub_eop_copy{0};
 std::atomic<std::uint64_t> g_unaligned_copy{0};
 std::atomic<std::uint64_t> g_no_source_copy{0};
 std::atomic<std::uint64_t> g_other_copy{0};
-std::atomic<std::uint64_t> g_gpu_hazard_copy{0};
 std::atomic<std::uint64_t> g_chunk_cache_hits{0};
 std::atomic<std::uint64_t> g_chunk_cache_misses{0};
 std::atomic<std::uint64_t> g_wraps_detected{0};
@@ -47,7 +46,6 @@ constexpr u64 kAddrLimit = u64{1} << 40;
 constexpr u32 kSlabShift = 14;  // 16 KiB constant-ring tracking slabs (== STREAM_THRESHOLD)
 constexpr u32 kChunkShift = 16; // 64 KiB layer memory chunks
 constexpr u64 kSlabSlots = kAddrLimit >> kSlabShift;
-constexpr u64 kChunkSlots = kAddrLimit >> kChunkShift;
 constexpr u32 kSlabMask = (1u << kSlabShift) - 1u;
 constexpr u32 kChunkMask = (1u << kChunkShift) - 1u;
 constexpr u32 kMaxConstBytes = 16384u;
@@ -77,12 +75,6 @@ struct alignas(32) SlabRing {
 };
 static_assert(sizeof(SlabRing) == 32);
 
-struct alignas(16) ChunkReadPackets {
-    std::atomic<u64> stage_a_pkt{0};
-    std::atomic<u64> stage_b_pkt{0};
-};
-static_assert(sizeof(ChunkReadPackets) == 16);
-
 // Lock-free O(1) 64-KiB chunk -> BbLayer::MemorySource seqlock cache (zero TLS).
 constexpr u32 kSourceCacheSlots = 8192;
 constexpr u32 kSourceCacheMask = kSourceCacheSlots - 1u;
@@ -96,7 +88,6 @@ struct alignas(64) SourceCacheSlot {
 };
 
 SlabRing* g_slabs = nullptr;
-ChunkReadPackets* g_pkt_chunks = nullptr;
 SourceCacheSlot g_source_cache[kSourceCacheSlots]{};
 std::once_flag g_tables_once;
 
@@ -112,11 +103,6 @@ void EnsureTables() {
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (s != MAP_FAILED) {
             g_slabs = static_cast<SlabRing*>(s);
-        }
-        void* p = mmap(nullptr, kChunkSlots * sizeof(ChunkReadPackets), PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (p != MAP_FAILED) {
-            g_pkt_chunks = static_cast<ChunkReadPackets*>(p);
         }
     });
 }
@@ -588,10 +574,6 @@ void NoteSlice(u64 address, u32 size, Origin origin) {
     }
 }
 
-void NoteGpuHazardCopy() {
-    Detail::g_gpu_hazard_copy.fetch_add(1, std::memory_order_relaxed);
-}
-
 DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 cache_generation,
                              u64 current_submit_tick,
                              const std::function<bool(u64)>& is_tick_free) {
@@ -728,76 +710,6 @@ DirectSlice ResolveChunkOnly(u64 address, u32 size, u64 storage_alignment, u64 c
     return out;
 }
 
-void NoteStageARead(u64 address, u64 size, u64 packet) {
-    EnsureTables();
-    if (!g_pkt_chunks || size == 0 || packet == 0 || address >= kAddrLimit) {
-        return;
-    }
-    const u64 c0 = address >> kChunkShift;
-    const u64 c1 = std::min<u64>((address + size - 1u) >> kChunkShift, kChunkSlots - 1u);
-    for (u64 c = c0; c <= c1; ++c) {
-        u64 prev = g_pkt_chunks[c].stage_a_pkt.load(std::memory_order_relaxed);
-        while (packet > prev &&
-               !g_pkt_chunks[c].stage_a_pkt.compare_exchange_weak(
-                   prev, packet, std::memory_order_release, std::memory_order_relaxed)) {
-        }
-    }
-}
-
-void NoteStageBRead(u64 address, u64 size, u64 packet, u64 current_tick) {
-    EnsureTables();
-    if (size == 0 || address >= kAddrLimit) {
-        return;
-    }
-    if (g_pkt_chunks && packet != 0) {
-        const u64 c0 = address >> kChunkShift;
-        const u64 c1 = std::min<u64>((address + size - 1u) >> kChunkShift, kChunkSlots - 1u);
-        for (u64 c = c0; c <= c1; ++c) {
-            u64 prev = g_pkt_chunks[c].stage_b_pkt.load(std::memory_order_relaxed);
-            while (packet > prev &&
-                   !g_pkt_chunks[c].stage_b_pkt.compare_exchange_weak(
-                       prev, packet, std::memory_order_release, std::memory_order_relaxed)) {
-            }
-        }
-    }
-    if (g_slabs && current_tick != 0) {
-        const u32 tick32 = u32(current_tick);
-        const u64 s0 = address >> kSlabShift;
-        const u64 s1 = std::min<u64>((address + size - 1u) >> kSlabShift, kSlabSlots - 1u);
-        for (u64 s = s0; s <= s1; ++s) {
-            if ((g_slabs[s].stage.load(std::memory_order_relaxed) >> 56) & kStageRingConfirmed) {
-                g_slabs[s].last_read_tick.store(tick32, std::memory_order_release);
-            }
-        }
-    }
-}
-
-u64 NewestStageARead(u64 address, u64 size) {
-    if (!g_pkt_chunks || size == 0 || address >= kAddrLimit) {
-        return 0;
-    }
-    const u64 c0 = address >> kChunkShift;
-    const u64 c1 = std::min<u64>((address + size - 1u) >> kChunkShift, kChunkSlots - 1u);
-    u64 newest = 0;
-    for (u64 c = c0; c <= c1; ++c) {
-        newest = std::max(newest, g_pkt_chunks[c].stage_a_pkt.load(std::memory_order_acquire));
-    }
-    return newest;
-}
-
-u64 NewestStageBRead(u64 address, u64 size) {
-    if (!g_pkt_chunks || size == 0 || address >= kAddrLimit) {
-        return 0;
-    }
-    const u64 c0 = address >> kChunkShift;
-    const u64 c1 = std::min<u64>((address + size - 1u) >> kChunkShift, kChunkSlots - 1u);
-    u64 newest = 0;
-    for (u64 c = c0; c <= c1; ++c) {
-        newest = std::max(newest, g_pkt_chunks[c].stage_b_pkt.load(std::memory_order_acquire));
-    }
-    return newest;
-}
-
 void SetModeForTest(Mode mode, bool force_gnm_lib) {
     g_test_mode_override.store(int(mode), std::memory_order_relaxed);
     g_test_gnm_override.store(force_gnm_lib, std::memory_order_relaxed);
@@ -808,9 +720,6 @@ void ResetForTest() {
     g_slice_tracking.store(-1, std::memory_order_relaxed);
     if (g_slabs) {
         madvise(g_slabs, kSlabSlots * sizeof(SlabRing), MADV_DONTNEED);
-    }
-    if (g_pkt_chunks) {
-        madvise(g_pkt_chunks, kChunkSlots * sizeof(ChunkReadPackets), MADV_DONTNEED);
     }
     for (auto& slot : g_source_cache) {
         slot.seq.store(0, std::memory_order_relaxed);
@@ -832,7 +741,6 @@ void ResetForTest() {
     Detail::g_unaligned_copy.store(0, std::memory_order_relaxed);
     Detail::g_no_source_copy.store(0, std::memory_order_relaxed);
     Detail::g_other_copy.store(0, std::memory_order_relaxed);
-    Detail::g_gpu_hazard_copy.store(0, std::memory_order_relaxed);
     Detail::g_chunk_cache_hits.store(0, std::memory_order_relaxed);
     Detail::g_chunk_cache_misses.store(0, std::memory_order_relaxed);
     Detail::g_wraps_detected.store(0, std::memory_order_relaxed);

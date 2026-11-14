@@ -242,14 +242,6 @@ bool BufferCache::IsInVramLayer(VAddr addr, u64 size) const {
     return Layer().Resolve(addr, size).kind == BbLayer::Resolution::Kind::Mirror;
 }
 
-bool BufferCache::LayerAllKnown(u64 first, u64 end) {
-    for (u64 block = first; block < end; ++block) {
-        if (!Layer().AnyValid(block, block + 1) && !LayerEligible(block)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 void BufferCache::LayerMakeVolatile(const std::vector<u64>& blocks) {
     for (const u64 block : blocks) {

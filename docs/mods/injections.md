@@ -7,8 +7,8 @@ grass, a breathing overlay, or a subtle wobble; it is not a full shader language
 replace the game's shaders.
 
 Injections are only used by the v2 shader translator. Start the game with
-`BB_SHADER_V2=on`; with `off`, `verify` or `shadow` the old path draws and the log says the
-injection is skipped. They are not part of the release default; they are for modding.
+`BB_SHADER_V2=on`; without it the log says the injection is skipped. They are not part of the
+release default; they are for modding.
 
 ## Files
 

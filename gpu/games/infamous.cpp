@@ -37,9 +37,9 @@ constexpr ReplacementShader InfReplacementShaders[] = {
 extern const Profile InfamousProfile = {
     .name = "inFAMOUS Second Son",
     .serials = Serials,
-    // The v2 compute modules write wrong buffer data here: BB_SHADER_V2=verify on the bridge
-    // reports, for example, cs 58652d72: 2596 of 3936 written bytes differ, one buffer's dwords
-    // get stray high bits (old 00000051, v2 2b380051). With compute v2 the game dies within
+    // The v2 compute modules write wrong buffer data here: the removed v1-vs-v2 verifier on the
+    // bridge reported, for example, cs 58652d72: 2596 of 3936 written bytes differ, one buffer's
+    // dwords get stray high bits (old 00000051, v2 2b380051). With compute v2 the game dies within
     // seconds of the bridge level load (guest signal 11 at a fixed offset with a garbage address,
     // or a host fault in BufferCache::GetArena); BB_SHADER_V2_COMPUTE=0 stops it. A deny list
     // built from the crashing run does not: the compute program hashes differ between runs.

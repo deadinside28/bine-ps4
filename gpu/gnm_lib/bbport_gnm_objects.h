@@ -24,8 +24,6 @@ void PublishTargetTexture(std::uint64_t address, std::uint32_t width, std::uint3
 void PublishDepthTarget(std::uint64_t address, bool verify_depth = true);
 
 /// Draw path, GPU thread: one T#/V#/target whose binding is being set up.
-void NoteTexture(std::uint64_t address);
-void NoteBuffer(std::uint64_t address, std::uint64_t size);
 void CountTsharp(std::uint64_t address, std::uint32_t format, std::uint32_t width,
                  std::uint32_t height, std::uint32_t levels);
 void CountVsharp(std::uint64_t address, std::uint32_t format, std::uint32_t stride,

@@ -351,7 +351,6 @@ public:
     /// render targets and other GPU-only data), 2 anywhere.
     static int LayerGpuWritesMode();
     bool LayerGpuWriteToVram(VAddr bine_address, u64 bine_size);
-    bool LayerInImage(VAddr bine_address, u64 bine_size);
     /// A paged binding (Shader::IsPagedBuffer): the record its shader reads ({address, size,
     /// trash address}, see EmitContext::PagedPointer), with page table entries for the range.
     std::pair<const Buffer*, u64> LayerPagedRecord(VAddr bine_address, u64 bine_size, bool bine_isWritten);
@@ -615,7 +614,6 @@ private:
     /// A watched block the CPU wrote: uploaded again before the next binding, trap set again.
     void LayerRefreshWatched(u64 bine_block);
     /// Every block of [first_block, end_block) in VRAM already or eligible (LayerEligible).
-    bool LayerAllKnown(u64 bine_firstBlock, u64 bine_endBlock);
     /// Candidate blocks (sorted) copied to VRAM: mirrors created or merged.
     void LayerPromote(const std::vector<u64>& bine_blocks);
     u64 LayerPromoteRun(u64 bine_firstBlock, u64 bine_endBlock);
@@ -639,7 +637,6 @@ private:
     /// NoteWriteTick for a written binding: only the parts precise_writes names, when it is set.
     void NoteBindingWriteTick(VAddr bine_address, u64 bine_size);
     /// Page table entry of a block (LayerPagedRecord), its writes, and rewrites after changes.
-    u64 LayerEntry(u64 bine_block);
     void LayerWriteEntries(u64 bine_firstBlock, u64 bine_endBlock);
     void LayerRepublish(u64 bine_firstBlock, u64 bine_endBlock);
     /// CPU writes into blocks with VRAM copies, uploaded before paged bindings.

@@ -22,7 +22,6 @@
 #include "render/raster_internal.h"
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
-#include "render/shader_v2_real_verify.h"
 #include "render/v2_series.h"
 #include <vk_mem_alloc.h>
 
@@ -39,10 +38,6 @@ void Rasterizer::DispatchDirect() {
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         return;
-    }
-    // BB_SHADER_V2=verify2: select the old pipeline here, where the registers are this dispatch's.
-    if (ShaderV2::Verify2() && v2_real_verify != nullptr && pipeline->V2Stages() != 0) {
-        Verify2OldCompute(pipeline);
     }
     // BB_DISPATCH_START_LOG=1 (diagnostics, the flicker): dispatches with a nonzero thread
     // group start (COMPUTE_START_X/Y/Z), which the translation does not apply.
@@ -463,24 +458,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         copy_control = {}; // the HLE ran the whole list (all its copies: the history holds)
         return;
     }
-    // BB_SHADER_V2=verify2: the old pipeline of this v2 dispatch, selected on the GPU command
-    // thread (GetComputePipeline reads that thread's registers). Once the program's written
-    // buffers were compared, its later dispatches run the old pipeline only.
-    const ComputePipeline* old_pipeline = nullptr;
-    bool verify2_now = false;
-    if (ShaderV2::Verify2() && v2_real_verify != nullptr && pipeline->V2Stages() != 0) {
-        old_pipeline = Verify2OldCompute(pipeline);
-        if (old_pipeline != nullptr) {
-            // The copy shader writes the game's memory in place (force_writes_in_place, precise
-            // ranges) and may run a filtered control list: the old replay below must bind the
-            // same state, so the flags are kept until after that bind.
-            if (!v2_real_verify->ComputeDone(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash)) {
-                verify2_now = true;
-            } else {
-                pipeline = old_pipeline;
-            }
-        }
-    }
     // bbport: the game's copy shader running as itself (BB_COPY_SHADER_NATIVE): its destinations stay in
     // the game's memory. They hold data our translator reads on the CPU (next to shader code the
     // game uploads this way); a VRAM copy of them showed it a stale copy (a black scene). The
@@ -547,16 +524,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             buffer_cache.NoteCopyWhere(src, copy_writes, cs_program.dim_x);
         }
     }
-    // BB_SHADER_V2=verify: a v2 dispatch is run both ways on the same inputs and its written
-    // buffers are compared (raster_v2_compute_verify.cpp). The copy shader's control list and the
-    // HLE paths above are not verification material (the HLE already ran the call on the CPU).
-    if (!copy_shader && kept_groups == 0 && VerifyV2Dispatch(*pipeline, ctx)) {
-        copy_control = {};
-        buffer_cache.force_writes_in_place = false;
-        buffer_cache.precise_writes = nullptr;
-        buffer_cache.paged_ranges = {};
-        return;
-    }
     const bool bound = BindResources(pipeline, ctx);
     if (!bound) {
         copy_control = {};
@@ -585,7 +552,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // commands go into the pass's prelude; the prelude's barrier stands for its accesses.
     bool prelude = false;
     if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() && !copy_shader &&
-        !writes_known && !verify2_now && !skip_barriers && kept_groups == 0 &&
+        !writes_known && !skip_barriers && kept_groups == 0 &&
         ctx.bound_images.empty() && ctx.image_infos.empty() && !ctx.bound_buffers.empty()) {
         boost::container::static_vector<Runtime::PreludeRange,
                                         Shader::NUM_BUFFERS * Shader::MaxStageTypes>
@@ -598,7 +565,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // The game's copy shader: its accesses by the game's address (the precise destinations and
     // the source pages its control list names); its whole paged bindings are not checked.
     if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() && copy_shader &&
-        writes_known && !copy_ranges[0].empty() && !verify2_now && !skip_barriers &&
+        writes_known && !copy_ranges[0].empty() && !skip_barriers &&
         ctx.bound_images.empty() && ctx.image_infos.empty()) {
         boost::container::static_vector<Runtime::PreludeRange,
                                         Shader::NUM_BUFFERS * Shader::MaxStageTypes>
@@ -620,13 +587,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                            : std::ranges::any_of(ctx.bound_buffers,
                                                  [](const auto& b) { return !b.buffer; })
                                ? 4
-                           : verify2_now || skip_barriers || kept_groups != 0 ? 5
+                           : skip_barriers || kept_groups != 0 ? 5
                                                                               : 6;
         ++why[reason];
         if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
             last = std::chrono::steady_clock::now();
             std::printf("Pass prelude dispatches (5 s): moved %llu; kept: copy shader %llu, images "
-                        "%llu, no buffer %llu, paged %llu, verify/filter %llu, range clash %llu\n",
+                        "%llu, no buffer %llu, paged %llu, kept groups %llu, range clash %llu\n",
                         (unsigned long long)why[0], (unsigned long long)why[1],
                         (unsigned long long)why[2], (unsigned long long)why[3],
                         (unsigned long long)why[4], (unsigned long long)why[5],
@@ -638,34 +605,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         runtime.FlushBarriers();
     }
 
-    // BB_SHADER_V2=verify2: snapshot the buffers this dispatch's v2 module writes, record the v2
-    // dispatch, copy and restore, then bind the old pipeline into the same context; the normal
-    // recording below is then the old dispatch. The v2 result must be recorded before the restore,
-    // so this is done here rather than around the final RecordCrumb.
-    std::vector<ShaderV2::RealBufferRange> verify2_ranges;
-    bool verify2_skip_draw = false;
-    if (verify2_now) {
-        // The v2 dispatch uses the same filtered work-group count as the old one below.
-        if (Verify2ComputeStart(pipeline, ctx, false, {}, 0, 0, 0, kept_groups, verify2_ranges)) {
-            if (BindResources(old_pipeline, ctx)) {
-                if (ctx.needs_barrier) {
-                    runtime.FlushBarriers();
-                }
-                pipeline = old_pipeline;
-            } else {
-                // The v2 dispatch already ran: put its result back and record no old dispatch.
-                for (u32 i = 0; i < verify2_ranges.size(); ++i) {
-                    v2_real_verify->RestoreBufferA(verify2_ranges[i], i);
-                }
-                ResetBindings(true, ctx);
-                verify2_skip_draw = true;
-                pipeline = nullptr;
-            }
-        } else {
-            verify2_now = false; // no written buffer to compare: the v2 dispatch runs as usual
-        }
-    }
-    // Bound above, also for verify2's old replay; the rest of the dispatch must not see them.
+    // Bound above; the rest of the dispatch must not see them.
     copy_control = {};
     buffer_cache.force_writes_in_place = false;
     buffer_cache.precise_writes = nullptr;
@@ -730,14 +670,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     // BB_DRAW_SPLIT=verify: the record phase (descriptor writes and push constants) only reads
     // the prepared context.
-    if (!verify2_skip_draw) {
-        if (split_verify) {
-            CaptureDrawSplit(ctx);
-        }
-        RecordDrawBindings(*pipeline, ctx);
-        if (split_verify) {
-            CheckDrawSplit(ctx);
-        }
+    if (split_verify) {
+        CaptureDrawSplit(ctx);
+    }
+    RecordDrawBindings(*pipeline, ctx);
+    if (split_verify) {
+        CheckDrawSplit(ctx);
     }
 
     const u32 dim_x = kept_groups ? kept_groups : cs_program.dim_x;
@@ -751,13 +689,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         .program = {cs.ProgramBase(), 0},
         .count = {dim_x, dim_y, dim_z},
     };
-    if (!verify2_skip_draw) {
-        const Pipeline* const pipe = pipeline; // its handle taken where recorded
-        scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
-            cmdbuf.dispatch(dim_x, dim_y, dim_z);
-        });
-    }
+    const Pipeline* const pipe = pipeline; // its handle taken where recorded
+    scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
+        cmdbuf.dispatch(dim_x, dim_y, dim_z);
+    });
     prelude_capture.reset();
     static const u64 log_barriers_after = [] {
         const char* env = bb_env("BB_BARRIER_LOG_AFTER");
@@ -786,11 +722,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     W().paged_writes_known = writes_known;
     ResetBindings(true, ctx);
     W().paged_writes_known = false;
-    // BB_SHADER_V2=verify2: the old dispatch is recorded (or skipped after a failed rebind):
-    // copy its result and compare it with the v2 one.
-    if (verify2_now && !verify2_skip_draw) {
-        Verify2ComputeEnd(cs.pgm_hash, verify2_ranges);
-    }
     // What it wrote in the game's memory (constants of the draws after it): copied into VRAM
     // here, outside any render pass, and read there instead of over the bus.
     if (writes_known && !skip_barriers) {
@@ -816,10 +747,6 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     if (!pipeline) {
         return;
     }
-    // BB_SHADER_V2=verify2: select the old pipeline here, where the registers are this dispatch's.
-    if (ShaderV2::Verify2() && v2_real_verify != nullptr && pipeline->V2Stages() != 0) {
-        Verify2OldCompute(pipeline);
-    }
     if (pipelined) {
         const IndirectDraw indirect = {address + offset, 0, size, 1};
         PostDraw(pipeline, nullptr, false, 0, &CsRegs(), &indirect);
@@ -835,21 +762,6 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     ++work_after_early;
     buffer_cache.NewPacket();
     scheduler.PopPendingOperations();
-    // BB_SHADER_V2=verify2: the old pipeline is selected on the GPU command thread; a program
-    // whose buffers already agreed runs the old pipeline only.
-    const ComputePipeline* old_pipeline = nullptr;
-    bool verify2_now = false;
-    if (ShaderV2::Verify2() && v2_real_verify != nullptr && pipeline->V2Stages() != 0) {
-        old_pipeline = Verify2OldCompute(pipeline);
-        if (old_pipeline != nullptr) {
-            if (!v2_real_verify->ComputeDone(
-                    pipeline->GetStage(Shader::SwStage::Compute).pgm_hash)) {
-                verify2_now = true;
-            } else {
-                pipeline = old_pipeline;
-            }
-        }
-    }
     if (!BindResources(pipeline, ctx)) {
         return;
     }
@@ -873,41 +785,17 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         }
         std::tie(args, args_offset) = indirect_guard->CheckArgs(*buffer, base);
     }
-    std::vector<ShaderV2::RealBufferRange> verify2_ranges;
-    bool verify2_skip_draw = false;
-    if (verify2_now) {
-        if (Verify2ComputeStart(pipeline, ctx, true, args, args_offset, 0, 0, 0, verify2_ranges)) {
-            if (BindResources(old_pipeline, ctx)) {
-                if (ctx.needs_barrier) {
-                    runtime.FlushBarriers();
-                }
-                pipeline = old_pipeline;
-            } else {
-                for (u32 i = 0; i < verify2_ranges.size(); ++i) {
-                    v2_real_verify->RestoreBufferA(verify2_ranges[i], i);
-                }
-                ResetBindings(true, ctx);
-                verify2_skip_draw = true;
-                pipeline = nullptr;
-            }
-        } else {
-            verify2_now = false;
-        }
+    if (split_verify) {
+        CaptureDrawSplit(ctx);
     }
-    if (!verify2_skip_draw) {
-        if (split_verify) {
-            CaptureDrawSplit(ctx);
-        }
-        RecordDrawBindings(*pipeline, ctx);
-        if (split_verify) {
-            CheckDrawSplit(ctx);
-        }
+    RecordDrawBindings(*pipeline, ctx);
+    if (split_verify) {
+        CheckDrawSplit(ctx);
     }
 
     const vk::Buffer raw_args = buffer->Handle();
     const u64 raw_offset = base;
-    const auto& cs_crumb = pipeline != nullptr ? pipeline->GetStage(Shader::SwStage::Compute)
-                                               : old_pipeline->GetStage(Shader::SwStage::Compute);
+    const auto& cs_crumb = pipeline->GetStage(Shader::SwStage::Compute);
     const u32 args_slot = Breadcrumbs::ArgsSlot();
     const Breadcrumbs::Crumb crumb{
         .kind = Breadcrumbs::Kind::DispatchIndirect,
@@ -917,20 +805,15 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         .count = {buffer_cache.IsInPlace(address, size) ? 1u : 0u, 0, 0},
         .args_slot = args_slot,
     };
-    if (!verify2_skip_draw) {
-        const Pipeline* const pipe = pipeline; // its handle taken where recorded
-        scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-            Breadcrumbs::CopyArgs(cmdbuf, raw_args, raw_offset, args_slot); // what the game wrote
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
-            cmdbuf.dispatchIndirect(args, args_offset);
-        });
-    }
+    const Pipeline* const pipe = pipeline; // its handle taken where recorded
+    scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
+        Breadcrumbs::CopyArgs(cmdbuf, raw_args, raw_offset, args_slot); // what the game wrote
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
+        cmdbuf.dispatchIndirect(args, args_offset);
+    });
     ShaderReplace::ReportIfDue(cs_crumb.pgm_hash);
 
     ResetBindings(true, ctx);
-    if (verify2_now && !verify2_skip_draw) {
-        Verify2ComputeEnd(cs_crumb.pgm_hash, verify2_ranges);
-    }
     scheduler.KickRecording();
 }
 

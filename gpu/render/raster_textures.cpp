@@ -19,15 +19,6 @@ namespace Vulkan {
 
 namespace {
 
-/// BB_SHADER_V2=verify2: remember the real image/view/layout of every sampled descriptor, for
-/// the first differing draw's dump. Off in every other mode.
-bool Verify2RecordViews() {
-    static const bool bine_on = [] {
-        return std::strcmp(bb_shader_v2_mode(), "verify2") == 0;
-    }();
-    return bine_on;
-}
-
 u64 SteadyNowMs() {
     const auto bine_now = std::chrono::steady_clock::now();
     return u64(std::chrono::duration_cast<std::chrono::milliseconds>(bine_now.time_since_epoch()).count());
@@ -201,7 +192,7 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 .pImageInfo = &bine_imageInfos[bine_firstImageIdx + bine_i],
             };
         }
-        if (!(bine_fastSet && bine_setSlot != nullptr && !Verify2RecordViews() &&
+        if (!(bine_fastSet && bine_setSlot != nullptr &&
               BindSamplersFromSet(*bine_setSlot, bine_stage, bine_prepared, bine_binding,
                                   bine_writeIndex, bine_ctx))) {
             // A sampler GC (or a state the set cannot remember) refreshes the set's samplers.
@@ -368,9 +359,6 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
         bool bine_isStorage = bine_desc.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
             bine_imageInfos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-            if (Verify2RecordViews()) {
-                bine_ctx.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
-            }
         } else {
             if (auto& bine_oldImage = texture_cache.GetImage(image_id);
                 bine_oldImage.BindingState().needs_rebind) {
@@ -517,10 +505,6 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 if (const vk::ImageView bine_atlas = prompts->AtlasView(runtime, bine_image, bine_desc.view_info)) {
                     bine_image.Content().usage.texture = 1u;
                     bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_atlas, vk::ImageLayout::eShaderReadOnlyOptimal);
-                    if (Verify2RecordViews()) {
-                        bine_ctx.NoteSampledView(image_id, bine_atlas, vk::ImageLayout::eShaderReadOnlyOptimal,
-                                        &bine_image);
-                    }
                     bine_setOk = false;
                     continue;
                 }
@@ -529,10 +513,6 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 if (const vk::ImageView bine_icon = prompts->View(bine_image.Content().prompt_icon, bine_desc.view_info)) {
                     bine_image.Content().usage.texture = 1u;
                     bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_icon, vk::ImageLayout::eShaderReadOnlyOptimal);
-                    if (Verify2RecordViews()) {
-                        bine_ctx.NoteSampledView(image_id, bine_icon, vk::ImageLayout::eShaderReadOnlyOptimal,
-                                        &bine_image);
-                    }
                     bine_setOk = false;
                     continue;
                 }
@@ -547,9 +527,6 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 if (const auto bine_proxy = scene_targets->SampleProxy(bine_image, bine_desc.view_info)) {
                     bine_image.Content().usage.texture = 1u;
                     bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_proxy->view, bine_proxy->layout);
-                    if (Verify2RecordViews()) {
-                        bine_ctx.NoteSampledView(image_id, bine_proxy->view, bine_proxy->layout, &bine_image);
-                    }
                     if (bine_setOk && bine_bindingIndex < bine_resolved.size()) {
                         bine_resolved[bine_bindingIndex] = {image_id, bine_proxy->view, bine_image.backing,
                                                    bine_desc.view_info.range, true};
@@ -583,9 +560,6 @@ void Rasterizer::BindTextures(const Shader::Info& bine_stage, const PreparedStag
                 upscaler->RedirectSampled(image_id, bine_imageView.info, bine_view, bine_layout);
             }
             bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_view, bine_layout);
-            if (Verify2RecordViews()) {
-                bine_ctx.NoteSampledView(image_id, bine_view, bine_layout, &bine_image);
-            }
             if (bine_setOk && bine_bindingIndex < bine_resolved.size()) {
                 bine_resolved[bine_bindingIndex] = {image_id, *bine_imageView.image_view, bine_image.backing,
                                            bine_desc.view_info.range};
@@ -778,7 +752,7 @@ void Rasterizer::BindSamplers(const Shader::Info& bine_stage, const PreparedStag
     const u32 bine_count = static_cast<u32>(bine_stage.samplers.size());
     std::array<Gcn::Sampler, TextureSet::MaxSamplers> bine_sharps;
     const bool bine_sinkUsable =
-        bine_sink != nullptr && bine_count <= TextureSet::MaxSamplers && !Verify2RecordViews();
+        bine_sink != nullptr && bine_count <= TextureSet::MaxSamplers;
     const u64 bine_samplerEpoch = bine_sinkUsable ? texture_cache.SamplerEpoch() : 0;
     for (u32 bine_samplerIndex = 0; bine_samplerIndex < bine_count; ++bine_samplerIndex) {
         const auto& bine_sampler = bine_stage.samplers[bine_samplerIndex];
@@ -794,9 +768,6 @@ void Rasterizer::BindSamplers(const Shader::Info& bine_stage, const PreparedStag
             bine_ssharp, Regs().ta_bc_base, bine_sampler.is_depth, bine_sampler.is_depth ? 0.0f : bine_samplerLodBias);
         if (bine_sinkUsable) {
             bine_sink->samplers[bine_samplerIndex] = bine_vkSampler;
-        }
-        if (Verify2RecordViews()) {
-            bine_ctx.NoteSampledSampler(bine_vkSampler, bine_ssharp, bine_binding.unified, bine_sampler.is_depth);
         }
         bine_imageInfos.emplace_back(bine_vkSampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& bine_setWrite = bine_setWrites[bine_writeIndex++];
@@ -964,9 +935,6 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
         const auto& bine_entry = bine_set->entries[bine_i];
         if (!bine_entry.id) {
             bine_imageInfos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-            if (Verify2RecordViews()) {
-                bine_ctx.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
-            }
             continue;
         }
         texture_cache.MarkFound(bine_entry.id);
@@ -978,9 +946,6 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
             const vk::ImageLayout bine_layout =
                 scene_targets->PrepareSample(bine_image, bine_entry.range.base.level);
             bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_entry.view, bine_layout);
-            if (Verify2RecordViews()) {
-                bine_ctx.NoteSampledView(bine_entry.id, bine_entry.view, bine_layout, &bine_image);
-            }
             ++W().proxy_samples;
             continue;
         }
@@ -1001,9 +966,6 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& bine_stage, const u64* 
                                        vk::AccessFlagBits2::eShaderRead, bine_entry.range);
         }
         bine_imageInfos.emplace_back(VK_NULL_HANDLE, bine_entry.view, bine_image.GetStateLayout());
-        if (Verify2RecordViews()) {
-            bine_ctx.NoteSampledView(bine_entry.id, bine_entry.view, bine_image.GetStateLayout(), &bine_image);
-        }
     }
     (void)bine_firstImageIdx;
     return true;

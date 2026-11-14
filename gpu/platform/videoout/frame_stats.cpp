@@ -499,7 +499,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                 frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
                 frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
     // BB_V2_BINDLESS census: the v2 draws that did not reach set 1, by the pipeline's first
-    // refusal reason. Counted in RecordDrawBindings, so a verify2 replacement is not counted.
+    // refusal reason. Counted in RecordDrawBindings, so a replacement draw is not counted.
     if (refusal_total != 0) {
         static constexpr std::array<const char*, u32(Vulkan::ShaderV2::BindlessRefusal::Count)>
             names{

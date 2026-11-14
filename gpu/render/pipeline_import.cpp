@@ -280,40 +280,6 @@ std::string Hex(u64 value) {
 
 } // namespace
 
-void PipelineCache::PrioritizeShaderImport(u64 hash) {
-    if (!import || !import->running.load(std::memory_order_relaxed)) {
-        return;
-    }
-    auto& store = BbCache::BlobStore::Instance();
-    if (!store.IsOpened()) {
-        return;
-    }
-    // A small file the import process polls (shader_rebuild.cpp, RunTasks): its workers take the
-    // program next instead of finishing the queue first. Written aside and renamed: a poll may
-    // otherwise read a half-written file and take a truncated hash.
-    const fs::path path = store.Directory() / "import.priority";
-#ifndef _WIN32
-    const fs::path temp = store.Directory() / "import.priority.tmp";
-    {
-        std::ofstream out{temp, std::ios::trunc};
-        out << Hex(hash) << '\n';
-        out.close();
-        if (!out) {
-            std::error_code ec;
-            fs::remove(temp, ec);
-            return;
-        }
-    }
-    std::error_code ec;
-    fs::rename(temp, path, ec);
-    if (ec) {
-        fs::remove(temp, ec);
-    }
-#else
-    std::ofstream{path, std::ios::trunc} << Hex(hash) << '\n';
-#endif
-}
-
 namespace {
 
 std::vector<u8> ReadImportFile(const fs::path& path) {

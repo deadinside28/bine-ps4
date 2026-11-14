@@ -96,9 +96,7 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
                                            const bool is_indexed,
                                            const DrawBindingContext& ctx) {
     const auto mode = Toggles::FastDrawStateModeNow();
-    // The verify paths replay draws with their own dynamic state (and call UpdateDynamicState
-    // directly): the cache cannot describe the command buffer any more.
-    if (mode == Toggles::FastDrawStateMode::Off || ShaderV2::Verify() || ShaderV2::Verify2()) {
+    if (mode == Toggles::FastDrawStateMode::Off) {
         UpdateDynamicState(pipeline, is_indexed, ctx);
         W().dyn_state_cache.valid = false;
         return;
@@ -539,12 +537,6 @@ void Rasterizer::ScopeMarkerEnd(bool from_guest) {
     }
 }
 
-void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest) {
-    if (MarkersEnabled(from_guest)) {
-        DrainDrawPipe();
-        RecordMarker(scheduler, MarkerOp::Insert, str);
-    }
-}
 
 void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 color,
                                          bool from_guest) {

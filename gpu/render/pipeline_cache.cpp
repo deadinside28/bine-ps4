@@ -199,11 +199,6 @@ PipelineCache::~PipelineCache() {
 
 bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& bine_workerSel) {
     bine_workerSel.indirect = false;
-    // BB_SHADER_V2=verify: the comparison forces the old selection and is a debugging path; do
-    // not prepare keys that its forced selection would not produce.
-    if (ShaderV2::Verify()) {
-        return false;
-    }
     // The workers run the v2 pair gate too (TryV2Stages without compiling), so their key carries
     // v2_stages when the modules are there.
     // Tessellation stages read constant buffers from memory at selection time: not prepared.

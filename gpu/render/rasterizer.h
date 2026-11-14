@@ -51,7 +51,6 @@ class CommandProcessor;
 #include "render/pipeline_cache.h"
 #include "render/scheduler.h"
 #include "render/v2_bind_tables.h"
-#include "render/shader_v2_real_verify.h"
 #include "textures/texture_cache.h"
 #include "render/pass_tasks.h"
 
@@ -68,10 +67,6 @@ class InfDisplayFsr1;
 class V2MaterialBundleCache;
 
 namespace ShaderV2 {
-class Verifier;
-class RealVerifier;
-struct RealAttachment;
-struct RealBufferRange;
 } // namespace ShaderV2
 
 /// BB_V2_INSTANCE_MOTION (default on): instanced draws find their object motion history by the
@@ -132,7 +127,6 @@ public:
 
     void ScopeMarkerBegin(const std::string_view& bine_str, bool bine_fromGuest = false);
     void ScopeMarkerEnd(bool bine_fromGuest = false);
-    void ScopedMarkerInsert(const std::string_view& bine_str, bool bine_fromGuest = false);
     void ScopedMarkerInsertColor(const std::string_view& bine_str, const u32 bine_color,
                                  bool bine_fromGuest = false);
 
@@ -258,10 +252,6 @@ public:
     bool HasUnsubmittedSignals();
     /// For a stall report: the signals waiting for the GPU, the ticks and the draw pipe.
     std::string DescribeSignals();
-    /// bbport (draw recording thread): `data` written into the game's memory by the
-    /// GPU in stream order, like the command processor's writes; false when the range is not
-    /// bound in place (the caller writes it with the CPU).
-    bool WriteGuestMemory(VAddr bine_address, const void* bine_data, u32 bine_size);
     /// bbport (in stream order: the recording thread): a WRITE_DATA performed by
     /// the GPU, as the command processor does, instead of a CPU store now (ahead of the GPU work
     /// recorded before it). Values of up to 8 bytes are registered for WAIT_REG_MEM until the GPU
@@ -429,7 +419,6 @@ private:
                         u32 bine_firstInstance, u32 bine_pickId);
     /// The capture just ended: copies the ID target to the host for the click readback.
     void FinishPickCapture();
-    void DestroyPick();
     struct PickState;
     std::shared_ptr<PickState> pick_state;
     /// The upscaler's redirection of the pass's targets to its output-size images.
@@ -514,26 +503,10 @@ private:
     /// Parts of DrawRecord and DrawIndirectRecord: the upscaler's view of the draw, the push
     /// data scaled to the target drawn into, and the pipeline bind, dynamic state and render
     /// pass (`jitter_eligible`: not a full-screen pass).
-    /// BB_SHADER_V2=verify: everything the same draw needs to be recorded again (a direct draw's
-    /// counts, or an indirect draw's argument buffers).
-    struct VerifyDraw {
-        bool indirect = false;
-        u32 num_indices = 0;
-        u32 num_instances = 0;
-        u32 first_vertex = 0;
-        u32 first_instance = 0;
-        vk::Buffer args{};
-        u64 args_offset = 0;
-        u32 stride = 0;
-        u32 max_count = 0;
-        vk::Buffer counts{};
-        u64 counts_offset = 0;
-        DrawIndirectParams params{};
-    };
     void NoteUpscalerDraw(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
     void ScaleToTarget(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     void BeginDraw(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state, bool bine_isIndexed,
-                   bool bine_jitterEligible, DrawBindingContext& bine_ctx, const VerifyDraw* bine_verify);
+                   bool bine_jitterEligible, DrawBindingContext& bine_ctx);
     /// BB_PASS_MT: closes the previous pass and makes the deferred segment cut before the draw
     /// records its vertex/index commands (those are per command buffer and would otherwise be
     /// left in the previous segment). Must be called once the draw's RenderState is known.
@@ -543,40 +516,6 @@ private:
     /// ChunkEpoch::StampHolds, answered from a validated pass preflight stamp when one vouches
     /// for the range (BB_PASS_WORKERS; pass_mt.h), else in full.
     [[nodiscard]] bool PassEpochHolds(u64 bine_stored, VAddr bine_address, u64 bine_size) const;
-    /// BB_SHADER_V2=verify: draws `pipeline`'s draw into two scratch targets, once with the old
-    /// pipeline and once with this one, and compares them after finishing the GPU.
-    void VerifyV2Draw(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state, bool bine_isIndexed,
-                      const DrawBindingContext& bine_ctx, const VerifyDraw& bine_draw);
-    /// BB_SHADER_V2=verify2: the old pipeline of a v2 draw, selected where the selection sees the
-    /// draw's registers (the GPU command thread) and remembered by the v2 pipeline pointer: the
-    /// recording thread may not re-select with the right register set.
-    const GraphicsPipeline* Verify2OldGraphics(const GraphicsPipeline* bine_pipeline,
-                                               const DrawIndirectParams& bine_params, bool bine_indirect);
-    const ComputePipeline* Verify2OldCompute(const ComputePipeline* bine_pipeline);
-    /// The pass targets can be copied to and restored from host memory for this draw.
-    bool Verify2CanCapture(const RenderState& bine_state, DrawBindingContext& bine_ctx);
-    bool Verify2Attachments(const RenderState& bine_state, DrawBindingContext& bine_ctx,
-                            std::array<ShaderV2::RealAttachment, 10>& bine_attachments);
-    /// Snapshot the pass's targets after the pass began (its clears are already stored) and
-    /// reopen it without the clears; the v2 draw follows. False: nothing captured.
-    bool Verify2Begin(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state, bool bine_isIndexed,
-                      DrawBindingContext& bine_ctx, const VerifyDraw& bine_draw);
-    /// Copy the v2 result, restore the snapshot, run the old pipeline with the same pass and draw
-    /// state into the same targets, copy that result and compare. The old result stays.
-    void Verify2End(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state, bool bine_isIndexed,
-                    DrawBindingContext& bine_ctx, const VerifyDraw& bine_draw);
-    /// The draw command a VerifyDraw names (direct counts or indirect argument buffers).
-    static void RecordVerifyDraw(vk::CommandBuffer bine_cmdbuf, const VerifyDraw& bine_draw,
-                                 bool bine_isIndexed);
-    /// BB_SHADER_V2=verify2: snapshot the buffers this dispatch writes, record the v2 dispatch,
-    /// copy its result and restore the snapshot. `indirect`: the v2 dispatch's argument buffer.
-    bool Verify2ComputeStart(const ComputePipeline* bine_pipeline, DrawBindingContext& bine_ctx, bool bine_indirect,
-                             vk::Buffer bine_args, u64 bine_argsOffset, u32 bine_maxCount, u32 bine_stride,
-                             u32 bine_groups,
-                             std::vector<ShaderV2::RealBufferRange>& bine_ranges);
-    /// After the old dispatch: copy its result and compare. True when every written range was
-    /// covered (the program may be marked verified).
-    bool Verify2ComputeEnd(u64 bine_csHash, const std::vector<ShaderV2::RealBufferRange>& bine_ranges);
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
                     bool bine_isIndexed, u32 bine_indexOffset);
@@ -624,11 +563,6 @@ private:
     void SyncPostRegs(const Gcn::RegDirty& dirty);
     /// Everything of a direct dispatch after the pipeline selection (GPU thread or stage B).
     void DispatchRecord(const ComputePipeline* bine_pipeline);
-    /// BB_SHADER_V2=verify: runs the dispatch with the old pipeline on the same inputs (the
-    /// written buffers are snapshotted and put back), then with the v2 one, and compares the
-    /// outputs (render/raster_v2_compute_verify.cpp). True when the dispatch is done here: the
-    /// caller records nothing more. `ctx` receives the v2 bindings when it starts binding.
-    bool VerifyV2Dispatch(const ComputePipeline& bine_pipeline, DrawBindingContext& bine_ctx);
     /// The compute registers of the dispatch being recorded.
     const Gcn::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* bine_rasterizer, const u8* bine_packet, u32 bine_size);
@@ -1020,26 +954,6 @@ private:
         };
         boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS * Shader::MaxStageTypes>
             bound_buffers;
-        /// BB_SHADER_V2=verify2: the sampled image, view and layout each path actually put into
-        /// its descriptor, in image_infos order (diagnostic; empty otherwise).
-        struct SampledView {
-            VideoCore::ImageId image_id;
-            vk::ImageView view;
-            vk::ImageLayout layout;
-            u32 is_target;
-            u32 is_bound;
-            u32 force_general;
-        };
-        std::vector<SampledView> sampled_views;
-        /// BB_SHADER_V2=verify2: the sampler each path bound for a descriptor, with the S# it was
-        /// built from and whether it was created as a depth-compare sampler.
-        struct SampledSampler {
-            vk::Sampler sampler;
-            std::array<u64, 2> sharp;
-            u32 binding;
-            bool depth;
-        };
-        std::vector<SampledSampler> sampled_samplers;
         u32 set_write_index{};
         Pipeline::DescriptorWrites set_writes;
         Shader::PushData push_data;
@@ -1127,51 +1041,12 @@ private:
             buffer_infos.clear();
             constant_table_infos.clear();
             image_infos.clear();
-            sampled_views.clear();
-            sampled_samplers.clear();
-        }
-        /// BB_SHADER_V2=verify2: remember a bound sampler (`sharp`: the S# it was created from).
-        void NoteSampledSampler(vk::Sampler bine_sampler, const Gcn::Sampler& bine_sharp, u32 bine_binding,
-                                bool bine_depth) {
-            SampledSampler bine_record{bine_sampler, {}, bine_binding, bine_depth};
-            std::memcpy(bine_record.sharp.data(), &bine_sharp, sizeof(u64) * 2);
-            sampled_samplers.push_back(bine_record);
-        }
-        /// BB_SHADER_V2=verify2: remember what a sampled descriptor points at (`image`: null for
-        /// a null view).
-        void NoteSampledView(VideoCore::ImageId bine_imageId, vk::ImageView bine_view,
-                             vk::ImageLayout bine_layout, const VideoCore::Image* bine_image) {
-            sampled_views.push_back(
-                {bine_imageId, bine_view, bine_layout, bine_image != nullptr ? bine_image->BindingState().is_target : 0u,
-                 bine_image != nullptr ? bine_image->BindingState().is_bound : 0u,
-                 bine_image != nullptr ? bine_image->BindingState().force_general : 0u});
         }
         /// A digest of the prepared descriptors and push constants (BB_DRAW_SPLIT=verify).
         [[nodiscard]] u64 Digest() const;
         /// The descriptor writes point into the info arrays, and the sizes agree.
         [[nodiscard]] bool Validate() const;
     };
-    /// BB_SHADER_V2=verify (shader_v2_verify.h): the scratch targets, host copies and the
-    /// per-program comparison. Null unless the mode is on.
-    std::unique_ptr<ShaderV2::Verifier> v2_verify;
-    /// BB_SHADER_V2=verify2 (shader_v2_real_verify.h): the real-pass copies and comparisons.
-    std::unique_ptr<ShaderV2::RealVerifier> v2_real_verify;
-    /// The old and the v2 module pairs' bindings for a verify draw.
-    DrawBindingContext verify_old_bindings;
-    DrawBindingContext verify_v2_bindings;
-    /// BB_SHADER_V2=verify (raster_v2_compute_verify.cpp): the host snapshot of a dispatch's
-    /// written buffers, kept between verified dispatches.
-    std::unique_ptr<VideoCore::Buffer> v2_compute_verify_host;
-    u64 v2_compute_verify_host_size = 0;
-    DrawBindingContext verify2_old_bindings; ///< verify2's replay of one draw
-    bool v2_verify2_pending = false; ///< Verify2Begin snapshot the draw's targets
-    std::mutex verify2_old_mutex;
-    std::unordered_map<const GraphicsPipeline*, const GraphicsPipeline*> verify2_old_graphics;
-    std::unordered_map<const ComputePipeline*, const ComputePipeline*> verify2_old_compute;
-    bool verify2_old_failed_logged = false;
-    /// The selection parameters of the indirect draw being recorded (BB_SHADER_V2=verify asks
-    /// for its old pipeline after the guard moved the arguments).
-    DrawIndirectParams indirect_params{};
 
     // bbport: texture descriptions depend only on the T# and three resource flags; building
     // them (mip layout sizes) for every binding of every draw was a hot spot.
@@ -1234,15 +1109,6 @@ private:
     const bool draw_split_verify = DrawSplitWanted();
     /// The context captured before the record phase (written only with draw_split_verify).
     DrawBindingContext split_prepared;
-    /// Slice 2b: one preparation context per worker. Worker 0 is the recording thread and uses
-    /// draw_bindings; each other slot is allocated on first use and reused by that worker, so
-    /// preparation never aliases another thread's scratch. Preparation still runs on the
-    /// recording thread, so nothing takes a slot above 0 yet; the mutex guards the lazy slots
-    /// for the first calls from preparation threads.
-    std::vector<std::unique_ptr<DrawBindingContext>> prepare_contexts;
-    std::mutex prepare_contexts_mutex;
-    static constexpr u32 MaxPrepareWorkers = 16;
-    DrawBindingContext& PrepareContext(u32 bine_worker);
 
     static bool BindHelperWanted();
     BindHelper bind_helper{BindHelperWanted()};

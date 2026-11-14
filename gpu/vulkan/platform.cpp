@@ -32,7 +32,6 @@ namespace Vulkan {
 namespace {
 
 constexpr const char* ValidationLayer = "VK_LAYER_KHRONOS_validation";
-constexpr const char* CrashDiagnosticLayer = "VK_LAYER_LUNARG_crash_diagnostic";
 
 VKAPI_ATTR VkBool32 VKAPI_CALL OnDebugMessage(vk::DebugUtilsMessageSeverityFlagBitsEXT severity,
                                               vk::DebugUtilsMessageTypeFlagsEXT,
@@ -55,23 +54,20 @@ bool Has(const auto& available, const char* name, auto member) {
 }
 
 /// The layers asked for that are installed.
-std::vector<const char*> Layers(bool validation, bool crash_diagnostic) {
+std::vector<const char*> Layers(bool validation) {
     const auto [result, available] = vk::enumerateInstanceLayerProperties();
     if (result != vk::Result::eSuccess) {
         LOG_ERROR(Render_Vulkan, "Failed to query layer properties: {}", vk::to_string(result));
         return {};
     }
     std::vector<const char*> layers;
-    for (const auto& [wanted, name] : {std::pair{validation, ValidationLayer},
-                                       std::pair{crash_diagnostic, CrashDiagnosticLayer}}) {
-        if (!wanted) {
-            continue;
-        }
-        if (Has(available, name, &vk::LayerProperties::layerName)) {
-            layers.push_back(name);
-        } else {
-            LOG_ERROR(Render_Vulkan, "Requested layer {} is not available", name);
-        }
+    if (!validation) {
+        return layers;
+    }
+    if (Has(available, ValidationLayer, &vk::LayerProperties::layerName)) {
+        layers.push_back(ValidationLayer);
+    } else {
+        LOG_ERROR(Render_Vulkan, "Requested layer {} is not available", ValidationLayer);
     }
     return layers;
 }
@@ -130,8 +126,7 @@ std::vector<const char*> Extensions(Frontend::WindowSystemType window_type,
 
 } // namespace
 
-vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
-                                  bool enable_crash_diagnostic) {
+vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation) {
     LOG_INFO(Render_Vulkan, "Creating vulkan instance");
 #ifdef _WIN32
     // Before the driver loads (it reads its profile then): NVIDIA cards kept low clocks.
@@ -178,7 +173,7 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion),
                VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version));
 
-    const auto layers = Layers(enable_validation, enable_crash_diagnostic);
+    const auto layers = Layers(enable_validation);
     auto extensions = Extensions(window_type, layers);
     if (Dlss* dlss = Dlss::Get()) {
         dlss->AppendInstanceExtensions(extensions); // the optional DLSS bridge needs its own
@@ -186,13 +181,9 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     LOG_INFO(Render_Vulkan, "Enabled instance extensions: {}", fmt::join(extensions, ", "));
     LOG_INFO(Render_Vulkan, "Enabled instance layers: {}", fmt::join(layers, ", "));
 
-    // Layer settings: the validation checks chosen, crash dumps into the log directory.
+    // Layer settings: the validation checks chosen.
     const vk::Bool32 core = EmulatorSettings.IsVkValidationCoreEnabled();
     const vk::Bool32 sync = EmulatorSettings.IsVkValidationSyncEnabled();
-    const vk::Bool32 gpu_assisted = EmulatorSettings.IsVkValidationGpuEnabled();
-    const vk::Bool32 on = vk::True;
-    static const std::string crash_dir = Common::FS::GetUserPathString(Common::FS::PathType::LogDir);
-    const char* crash_path = crash_dir.c_str();
     const auto setting = [](const char* layer, const char* name, const auto* value) {
         return vk::LayerSettingEXT{
             .pLayerName = layer,
@@ -208,15 +199,6 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         setting(ValidationLayer, "validate_core", &core),
         setting(ValidationLayer, "validate_sync", &sync),
         setting(ValidationLayer, "syncval_submit_time_validation", &sync),
-        setting(ValidationLayer, "gpuav_enable", &gpu_assisted),
-        setting(ValidationLayer, "gpuav_descriptor_checks", &gpu_assisted),
-        setting(ValidationLayer, "gpuav_buffers_validation", &gpu_assisted),
-        setting(ValidationLayer, "gpuav_indirect_draws_buffers", &gpu_assisted),
-        setting(ValidationLayer, "gpuav_indirect_dispatches_buffers", &gpu_assisted),
-        setting(ValidationLayer, "gpuav_indirect_trace_rays_buffers", &gpu_assisted),
-        setting(ValidationLayer, "gpuav_buffer_copies", &gpu_assisted),
-        setting("lunarg_crash_diagnostic", "output_path", &crash_path),
-        setting("lunarg_crash_diagnostic", "sync_after_commands", &on),
     };
     const vk::ApplicationInfo app{
         .pApplicationName = "bbport",

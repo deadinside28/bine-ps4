@@ -263,7 +263,6 @@ public:
     /// VRAM ran out (any thread): for the next 30 s the collector evicts by submissions again
     /// instead of keeping textures unused for seconds.
     static void NoteVramShort();
-    static bool VramShort();
 
     Detiler& GetTileManager() noexcept {
         return detiler;

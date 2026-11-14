@@ -689,41 +689,6 @@ int ScanGame(const char* game_dir, const char* out_csv, ProgramVisitor visitor,
     return 0;
 }
 
-int ScanGameIndex(const char* game_dir, const char* out_index) {
-    const auto start = std::chrono::steady_clock::now();
-    const fs::path root{game_dir};
-    Scanner scanner{nullptr, nullptr};
-    if (!ScanTree(root, scanner)) {
-        return 1;
-    }
-    std::ofstream out{out_index, std::ios::binary};
-    if (!out) {
-        std::fprintf(stderr, "scan-shaders: cannot write %s\n", out_index);
-        return 1;
-    }
-    u64 listed = 0;
-    for (const auto& [hash, hit] : scanner.Hits()) {
-        if (hit.container != "raw") {
-            continue; // a container's offsets are in its inflated stream (Load inflates it)
-        }
-        out << fmt::format("{:x} {} {:#x} {:#x}\n", hash, hit.file, hit.program.code_offset,
-                           hit.program.header_offset + BlockSize);
-        ++listed;
-    }
-    out.flush();
-    if (!out) {
-        std::fprintf(stderr, "scan-shaders: writing %s failed\n", out_index);
-        return 1;
-    }
-    const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::printf("Shader scan: %zu programs, %llu of them in raw files -> %s (%.1f GiB read, "
-                "%.1f s)\n",
-                scanner.Hits().size(), (unsigned long long)listed, out_index,
-                double(scanner.Bytes()) / double(1ull << 30), seconds);
-    return 0;
-}
-
 } // namespace BbShaderScan
 
 extern "C" int bbgpu_scan_shaders(const char* game_dir, const char* out_csv) {

@@ -154,7 +154,7 @@ The ones a modder uses most (all are in [ENVIRONMENT.md](../ENVIRONMENT.md)):
 | `BB_MOD_ARCHIVES=0` | no archive rebuilding |
 | `BB_TEX_REPLACE=0` | no texture replacement |
 | `BB_TEX_DUMP=1` | dump textures for making a replacement |
-| `BB_SHADER_V2=on` | enables shader injections (off/verify: injections are skipped) |
+| `BB_SHADER_V2=on` | enables shader injections (otherwise they are skipped) |
 | `BB_GAME_PROFILES_DIR` | try a profile file without installing it |
 | `BB_MOD_REQUIRE_SIGNED=1` | apply only mods that have `mod.sig` |
 

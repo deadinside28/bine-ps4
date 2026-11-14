@@ -24,7 +24,6 @@
 #include "gcn/sharps.h"
 #include "games/game_profile.h"
 #include "render/shader_v2.h"
-#include "render/shader_v2_shadow.h"
 // RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
 // the project's own TUs do not use -Wclass-memaccess, only this -Werror test does.
 #if defined(__GNUC__) && !defined(__clang__)
@@ -2841,7 +2840,7 @@ void TestVertexExportMap() {
                                          Shader::Output::None, Shader::Output::ViewportIndex};
         runtime_info.hw.vs.outputs[1] = {Shader::Output::ClipDist0, Shader::Output::None,
                                          Shader::Output::CullDist2, Shader::Output::None};
-        const auto converted = Vulkan::ShaderV2Shadow::ExportMapFromRuntimeInfo(runtime_info);
+        const auto converted = Vulkan::ShaderV2::ExportMapFromRuntimeInfo(runtime_info);
         const auto expected = Spirv::VertexExportMapFromControl(control);
         Expect(converted == expected,
                "runtime export map matches PA_CL_VS_OUT_CNTL (kill flag dropped)");

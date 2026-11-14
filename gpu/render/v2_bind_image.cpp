@@ -60,15 +60,6 @@ namespace Vulkan {
 
 namespace {
 
-/// BB_SHADER_V2=verify2: remember the real image/view/layout of every sampled descriptor, for
-/// the first differing draw's dump. Off in every other mode.
-bool Verify2RecordViews() {
-    static const bool on = [] {
-        return std::strcmp(bb_shader_v2_mode(), "verify2") == 0;
-    }();
-    return on;
-}
-
 /// BB_STREAM_STATS: which part of the v2 binder fills the stream ring (bytes per stage draw).
 bool StreamStats() {
     static const bool on = bb_env_on("BB_STREAM_STATS");
@@ -685,7 +676,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         num_img_smp >= 2 && num_img_smp <= MaxTexSetDescriptors &&
         !has_storage_img && stage.hw_stage != Shader::HwStage::Compute &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo) && !V2SetSkip::CensusEnabled() &&
-        !V2SetSkip::SkipEnabled() && !Verify2RecordViews() && !BbGnmObjects::Enabled();
+        !V2SetSkip::SkipEnabled() && !BbGnmObjects::Enabled();
 
     const auto bind_non_image_resource = [&](const ShaderV2::DescriptorBinding& resource,
                                              u32 desc_index) {
@@ -858,11 +849,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // alter one of the validated images — a layout transition, upload progress, the target or
     // redirect flags, a CPU write into its guest memory — bumps ImageStateEpoch. The image
     // ranges' wide generation is part of the hit key below. The diagnostics that record the
-    // per-image decisions (verify2, the GNM census, set census, the TAA resolve's image list)
-    // stay on the full path.
+    // per-image decisions (the GNM census, set census, the TAA resolve's image list) stay on
+    // the full path.
     static const bool pass_image_fast_env = !bb_env_off("BB_V2_PASS_IMAGE_FAST");
     const bool pass_image_fast =
-        pass_image_fast_env && !ShaderV2::Verify2() && !Verify2RecordViews() &&
+        pass_image_fast_env &&
         !BbGnmObjects::Enabled() && !V2SetSkip::CensusEnabled() && !FrameCapture::WantsDraws() &&
         !(inf_taa_fsr->Enabled() && stage.hw_stage == Shader::HwStage::Fragment &&
           inf_taa_fsr->IsTaaResolve(stage.pgm_hash));
@@ -885,7 +876,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     u32 material_image_count = 0;
     if (BbToggle::V2MaterialMemo() && stage_summary.material_eligible &&
         stage.hw_stage == Shader::HwStage::Fragment && !pipeline.IsCompute() &&
-        !V2SetSkip::CensusEnabled() && !V2SetSkip::SkipEnabled() && !Verify2RecordViews() &&
+        !V2SetSkip::CensusEnabled() && !V2SetSkip::SkipEnabled() &&
         !BbGnmObjects::Enabled() &&
         (flat.size() >= 16u ||
          (u32(stage_summary.material_flat_mask) >> flat.size()) == 0)) {
@@ -1271,9 +1262,6 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 // The stage has one sampler (the old path's sampler 0); the LUT's.
                 display_lut_sampler_handle = sampler;
             }
-            if (Verify2RecordViews()) {
-                ctx.NoteSampledSampler(sampler, sharp, resource.binding, depth);
-            }
             if (!readable) {
                 material_populate = false;
             }
@@ -1333,9 +1321,6 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             material_populate = false;
             if (V2SetSkip::SkipEnabled()) {
                 V2SetSkip::NoteImageUse(stage_index, {}, nullptr, 0, 0, 0, {}, false);
-            }
-            if (Verify2RecordViews()) {
-                ctx.NoteSampledView({}, VK_NULL_HANDLE, null_layout, nullptr);
             }
             if (resource.bindless) {
                 if (keep_image_infos) {
@@ -1447,9 +1432,6 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 if (V2SetSkip::SkipEnabled()) {
                     V2SetSkip::NoteImageUse(stage_index, {}, nullptr, sharp.Address(), 0, 0, {},
                                             false);
-                }
-                if (Verify2RecordViews()) {
-                    ctx.NoteSampledView({}, VK_NULL_HANDLE, null_layout, nullptr);
                 }
                 if (resource.bindless) {
                     if (keep_image_infos) {
@@ -1639,9 +1621,6 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             } else {
                 V2SetSkip::MarkStageUnreusable(stage_index);
             }
-        }
-        if (Verify2RecordViews()) {
-            ctx.NoteSampledView(image_id, choice.view, choice.layout, &image);
         }
         const auto expected_layout = image.info.props.is_depth
                                          ? vk::ImageLayout::eDepthStencilReadOnlyOptimal

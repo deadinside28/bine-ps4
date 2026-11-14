@@ -25,8 +25,7 @@ namespace Vulkan {
 
 constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_3;
 
-vk::UniqueInstance CreateInstance(Frontend::WindowSystemType bine_windowType, bool bine_enableValidation,
-                                  bool bine_enableCrashDiagnostic);
+vk::UniqueInstance CreateInstance(Frontend::WindowSystemType bine_windowType, bool bine_enableValidation);
 vk::SurfaceKHR CreateSurface(vk::Instance bine_instance, const Frontend::WindowSDL& bine_window);
 /// Validation and driver messages into the log.
 vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance bine_instance);

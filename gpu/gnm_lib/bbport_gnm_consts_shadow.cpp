@@ -185,7 +185,6 @@ Summary GetSummary() {
         .unaligned_copy = Detail::g_unaligned_copy.load(std::memory_order_relaxed),
         .no_source_copy = Detail::g_no_source_copy.load(std::memory_order_relaxed),
         .other_copy = Detail::g_other_copy.load(std::memory_order_relaxed),
-        .gpu_hazard_copy = Detail::g_gpu_hazard_copy.load(std::memory_order_relaxed),
         .chunk_cache_hits = Detail::g_chunk_cache_hits.load(std::memory_order_relaxed),
         .chunk_cache_misses = Detail::g_chunk_cache_misses.load(std::memory_order_relaxed),
         .wraps_detected = Detail::g_wraps_detected.load(std::memory_order_relaxed),
@@ -202,7 +201,7 @@ void Report() {
     const Summary s = GetSummary();
     const u64 direct_total = s.hook_arena_direct + s.inline_arena_direct + s.trapped_direct;
     const u64 copy_total = s.warmup_copy + s.wrap_hazard_copy + s.sub_eop_copy + s.unaligned_copy +
-                           s.no_source_copy + s.other_copy + s.gpu_hazard_copy;
+                           s.no_source_copy + s.other_copy;
     const u64 eval_total = direct_total + copy_total;
     if (s.hook_notes == 0 && eval_total == 0) {
         return;
@@ -211,7 +210,7 @@ void Report() {
     std::printf(
         "gnm consts: mode %u, direct %llu/%llu (%.1f%%: hook-ring %llu, inline-ring %llu, "
         "trapped-asset %llu), copied %llu (warmup %llu, wrap-hazard %llu, sub-eop %llu, "
-        "gpu-hazard %llu, unaligned %llu, no-src %llu, other %llu); hooks %llu "
+        "unaligned %llu, no-src %llu, other %llu); hooks %llu "
         "(init %llu, setBase %llu, cbAlloc %llu, setVsharp %llu), wraps %llu (hot %llu), "
         "chunk-cache %llu/%llu\n",
         unsigned(GetMode()), static_cast<unsigned long long>(direct_total),
@@ -223,7 +222,6 @@ void Report() {
         static_cast<unsigned long long>(s.warmup_copy),
         static_cast<unsigned long long>(s.wrap_hazard_copy),
         static_cast<unsigned long long>(s.sub_eop_copy),
-        static_cast<unsigned long long>(s.gpu_hazard_copy),
         static_cast<unsigned long long>(s.unaligned_copy),
         static_cast<unsigned long long>(s.no_source_copy),
         static_cast<unsigned long long>(s.other_copy),

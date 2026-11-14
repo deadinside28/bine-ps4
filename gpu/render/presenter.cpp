@@ -93,8 +93,7 @@ void WaitFence(vk::Device bine_device, vk::Fence bine_fence) {
 
 Presenter::Presenter(Frontend::WindowSDL& bine_window, BbCp::CommandProcessor* bine_cp)
     : window{bine_window},
-      instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
-               EmulatorSettings.IsVkCrashDiagnosticEnabled()},
+      instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled()},
       cp{bine_cp}, draw_scheduler{instance, true}, present_scheduler{instance},
       swapchain(instance, window), runtime(instance, draw_scheduler),
       rasterizer(std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)),

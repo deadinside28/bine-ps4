@@ -91,7 +91,6 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .vertex_sgpr_offset = vertex_sgpr_offset,
         .instance_sgpr_offset = instance_sgpr_offset,
     };
-    indirect_params = params;
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
     if (!pipeline) {
         return;
@@ -123,18 +122,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     if (IsNoopDraw(Regs(), pipeline)) {
         return;
-    }
-    // BB_SHADER_V2=verify2: an already compared pair runs the old pipeline only.
-    const bool verify2_candidate = ShaderV2::Verify2() && v2_real_verify != nullptr &&
-                                   pipeline->V2Stages() != 0;
-    if (verify2_candidate) {
-        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
-        const u64 ps_hash = ps != nullptr ? ps->pgm_hash : 0;
-        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, indirect_params, true);
-            old != nullptr && v2_real_verify->DrawDone(vs_hash, ps_hash)) {
-            pipeline = old;
-        }
     }
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
@@ -182,22 +169,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const auto& state = BeginRendering(pipeline, ctx);
     CutPendingPassBefore(state);
 
-    // BB_SHADER_V2=verify2: an unrepresentable pass runs the old pipeline for this draw.
-    bool verify2_draw = verify2_candidate && pipeline->V2Stages() != 0;
-    if (verify2_draw && !Verify2CanCapture(state, ctx)) {
-        if (const GraphicsPipeline* old = Verify2OldGraphics(pipeline, indirect_params, true)) {
-            ResetBindings(false, ctx);
-            pipeline = old;
-            ctx.bind_prepared = nullptr;
-            ctx.draw_inputs = {};
-            if (!BindResources(pipeline, ctx)) {
-                ResetBindings(false, ctx);
-                return;
-            }
-        }
-        verify2_draw = false;
-    }
-
     BindVertexBuffers(pipeline, ctx);
     if (is_indexed) {
         BindIndexBuffer(0, ctx);
@@ -216,20 +187,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
 
     ScaleToTarget(pipeline, ctx);
-    VerifyDraw verify{};
-    const bool verify_draw =
-        (ShaderV2::Verify() || verify2_draw) && pipeline->V2Stages() != 0;
-    if (verify_draw) {
-        verify.indirect = true;
-        verify.args = checked_args;
-        verify.args_offset = checked_offset;
-        verify.stride = stride;
-        verify.max_count = max_count;
-        verify.counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
-        verify.counts_offset = count_address != 0 ? count_offset : 0;
-        verify.params = indirect_params;
-    }
-    BeginDraw(pipeline, state, is_indexed, true, ctx, verify_draw ? &verify : nullptr);
+    BeginDraw(pipeline, state, is_indexed, true, ctx);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
@@ -278,10 +236,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         }
     });
     scheduler.InvalidatePassDedup();
-    // BB_SHADER_V2=verify2: compare the real pass (see DrawRecord).
-    if (verify2_draw) {
-        Verify2End(pipeline, state, is_indexed, ctx, verify);
-    }
 
     ResetBindings(false, ctx);
     scheduler.KickRecording();
@@ -457,8 +411,7 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
 }
 
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
-                           bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx,
-                           const VerifyDraw* verify) {
+                           bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx) {
     // BB_DRAW_SPLIT=verify: this is the record phase; everything before it (BindResources,
     // BeginRendering, the vertex/index resolves, ScaleToTarget, the motion parameters) is
     // preparation and may fill the context. The record phase must only read it. The snapshot
@@ -485,35 +438,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         // The generic upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
         draw_jitter = upscaler->Jitter();
     }
-    // BB_SHADER_V2=verify2: the pass's clears were stored when it began; the snapshot and the
-    // replay must not clear again. The caller's `state` still carries them for its own uses.
-    const bool verify2 = verify != nullptr && ShaderV2::Verify2();
-    // The cleared copy only exists for verify2: a 300-byte copy per draw for nothing was ~1 %
-    // of the draw thread.
-    RenderState verify_state;
-    const RenderState* draw_state_ptr = &state;
-    if (verify2) {
-        verify_state = state;
-        for (u32 i = 0; i < verify_state.num_color_attachments; ++i) {
-            verify_state.color_attachments[i].is_clear = 0;
-        }
-        verify_state.depth_stencil_attachment.depth_clear = false;
-        verify_state.depth_stencil_attachment.stencil_clear = false;
-        draw_state_ptr = &verify_state;
-    }
-    const RenderState& draw_state = *draw_state_ptr;
-    // BB_SHADER_V2=verify: the same draw with the old modules and with the v2 pair into scratch
-    // targets, compared after a finish. Before this draw's own state is recorded: the finish
-    // starts a new command buffer, so the vertex binds and the pass are recorded again below.
-    // verify2: snapshot the real pass's targets here (after its clears, before the v2 draw) and
-    // reopen the pass without clears; the draw below is the real one.
-    if (verify != nullptr) {
-        if (verify2) {
-            Verify2Begin(pipeline, state, is_indexed, ctx, *verify);
-        } else {
-            VerifyV2Draw(pipeline, state, is_indexed, ctx, *verify);
-        }
-    }
+    const RenderState& draw_state = state;
     // A new render pass sets its viewports and scissors again, even when the state tracker has
     // them already: single frames were drawn with the 960x540 viewport of the passes before (the
     // final picture in the top-left quarter, black around it; docs/Flicker_video_2026-10-17.ru.md).

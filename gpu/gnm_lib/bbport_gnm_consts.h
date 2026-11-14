@@ -61,7 +61,6 @@ struct Summary {
     std::uint64_t unaligned_copy;
     std::uint64_t no_source_copy;
     std::uint64_t other_copy;
-    std::uint64_t gpu_hazard_copy;
     std::uint64_t chunk_cache_hits;
     std::uint64_t chunk_cache_misses;
     std::uint64_t wraps_detected;
@@ -96,9 +95,6 @@ std::uint64_t MakeChunkCacheGeneration(std::uint64_t unmaps_queued, std::uint64_
 /// Guest-thread producer (4.4 ns hooks in BbGnmObjects / BbGnmDcb, lock-free, zero TLS).
 void NoteSlice(std::uint64_t address, std::uint32_t size, Origin origin);
 
-/// Records a small constant rejected earlier by GPU-modified / pending-write / mirror checks.
-void NoteGpuHazardCopy();
-
 /// Stage A / draw thread: evaluates [address, address + size) for direct zero-copy binding and
 /// resolves its {BbLayer::MemorySource*, offset} in O(1) per 64-KiB chunk.
 DirectSlice TryResolveDirect(std::uint64_t address, std::uint32_t size,
@@ -111,13 +107,6 @@ DirectSlice TryResolveDirect(std::uint64_t address, std::uint32_t size,
 /// per-binding checks cost stage A.
 DirectSlice ResolveChunkOnly(std::uint64_t address, std::uint32_t size,
                              std::uint64_t storage_alignment, std::uint64_t cache_generation);
-
-/// Collision-free 64-KiB chunk packet tracking (avoids hashed PendingReads false ConstRam waits).
-void NoteStageARead(std::uint64_t address, std::uint64_t size, std::uint64_t packet);
-void NoteStageBRead(std::uint64_t address, std::uint64_t size, std::uint64_t packet,
-                    std::uint64_t current_tick);
-std::uint64_t NewestStageARead(std::uint64_t address, std::uint64_t size);
-std::uint64_t NewestStageBRead(std::uint64_t address, std::uint64_t size);
 
 /// Shadow mode (=shadow): high bit set on returned id so it never collides with SubmConsts ids.
 inline constexpr std::uint64_t ShadowIdBit = std::uint64_t{1} << 63;

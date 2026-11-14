@@ -797,7 +797,7 @@ bool Rasterizer::V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeli
     if ((calls & 0xFFFFF) == 0) {
         V2SetSkip::PrintSkipStats();
     }
-    if (V2SetSkip::CensusEnabled() || pipeline.IsCompute() || ShaderV2::Verify2()) {
+    if (V2SetSkip::CensusEnabled() || pipeline.IsCompute()) {
         V2SetSkip::skip_bail_misc.fetch_add(1, std::memory_order_relaxed);
         return false;
     }

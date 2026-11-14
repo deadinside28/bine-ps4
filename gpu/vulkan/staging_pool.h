@@ -81,7 +81,6 @@ private:
     StagingBufferRef FromWhole(u64 size, VideoCore::MemoryType type, bool deferred);
     Segment& NewSegment(Segments& segments, VideoCore::MemoryType type);
     void TrimIdle(VideoCore::MemoryType type);
-    void PublishStats() const;
 
     const Instance& instance;
     Scheduler& scheduler;

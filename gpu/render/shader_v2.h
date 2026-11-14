@@ -36,6 +36,7 @@ struct FloatModes;
 struct FragmentStageInfo;
 struct GeometryInfo;
 struct TessellationInfo;
+struct VertexExportMap;
 struct VertexStageInfo;
 } // namespace GcnV2::Spirv
 
@@ -45,24 +46,13 @@ struct Program;
 
 namespace Vulkan::ShaderV2 {
 
-/// BB_SHADER_V2=on / =verify / =verify2 (shadow is handled by ShaderV2Shadow; any other value:
-/// off). "verify" is "on" plus the scratch-target comparison; "verify2" runs the real pass with
-/// v2 and then with the old pipeline into the pass's own targets.
+/// BB_SHADER_V2=on (any other value: off).
 [[nodiscard]] bool Enabled();
 
-/// BB_SHADER_V2=verify: the draws bound to v2 modules are also drawn with the old pipeline into
-/// scratch targets and compared pixel by pixel.
-[[nodiscard]] bool Verify();
-
-/// BB_SHADER_V2=verify2: each draw (and each compute dispatch) bound to v2 is recorded once with
-/// the v2 module and once with the old pipeline into the real targets, with the targets copied
-/// and restored in between; the old result stays in the frame (render/shader_v2_real_verify.h).
-[[nodiscard]] bool Verify2();
-
-/// The next pipeline selection keeps the old modules even under Enabled(): the verify paths ask
-/// for the pipeline the same draw would have used without v2.
-void ForceOldSelection(bool on);
-[[nodiscard]] bool OldSelectionForced();
+/// The POS1..POS3 map as BuildRuntimeInfo filled it from PA_CL_VS_OUT_CNTL. GCN-only flags
+/// (edge, kill, cut) have no Vulkan output and become None.
+[[nodiscard]] GcnV2::Spirv::VertexExportMap
+ExportMapFromRuntimeInfo(const Shader::RuntimeInfo& runtime_info);
 
 /// BB_SHADER_V2_ALLOW contains this program hash ("all" accepts every one), and
 /// BB_SHADER_V2_DENY does not (the built-in list is on unless DENY=none).
@@ -125,11 +115,9 @@ enum class BindlessRefusal : u8 {
 /// never share a cache entry. `draw_id` also separates the two row-addressing modes.
 [[nodiscard]] u64 TableStageState(u64 stage_state, bool table, bool draw_id = false);
 
-/// BB_SHADER_V2=verify / =verify2, or =on (unless BB_SHADER_V2_COMPUTE=0): compute dispatches
-/// may use a v2 module too. =verify and =verify2 compare the written buffers of direct
-/// dispatches with the old compute pipeline; indirect and copy dispatches stay unverified. =on
-/// leaves an ordinary dispatch unverified, and the heavy-scene frame is clean with the remainder
-/// (paged V#s, atomic/loaded images) on the old path.
+/// BB_SHADER_V2=on (unless BB_SHADER_V2_COMPUTE=0): compute dispatches may use a v2 module
+/// too. The heavy-scene frame is clean with the remainder (paged V#s, atomic/loaded images) on
+/// the old path.
 [[nodiscard]] bool ComputeEnabled();
 
 /// The v2 ABI: set 0, the stage's Plan resources at the bindings from Shader::AbiV2

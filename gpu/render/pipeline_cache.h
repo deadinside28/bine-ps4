@@ -476,9 +476,6 @@ private:
     /// compiler's threads.
     struct ShaderImport;
     void StartShaderImport();
-    /// The game needs this program now (pipeline_compile.cpp): an import still translating puts
-    /// it ahead of its queue.
-    void PrioritizeShaderImport(u64 bine_hash);
 #ifdef _WIN32
     static bool LaunchShaderImport(ShaderImport& state);
 #endif

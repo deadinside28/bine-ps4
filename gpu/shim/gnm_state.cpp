@@ -1211,10 +1211,6 @@ void Reset() {
 void SetEnabled(bool value) {
     enabled.store(value);
 }
-void SetUserDataTable(const std::uint16_t* base) {
-    std::memcpy(user_data_base, base, sizeof(user_data_base));
-    user_data_valid = true;
-}
 std::uint64_t Compared() {
     return compared.load();
 }

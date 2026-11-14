@@ -540,8 +540,6 @@ void PublishDepthTarget(u64 address, bool verify_depth) {
     if (verify_depth) BbGnmVerify::RecordDepthTarget(address);
 }
 
-void NoteTexture(u64 address) { NoteTextureAtBind(address, 0, 0); }
-void NoteBuffer(u64 address, u64 size) { NoteBufferAtBind(address, size); }
 void NoteColorTarget(u64 address) { BbGnmVerify::VerifyColorTargetBind(address); }
 void NoteDepthTarget(u64 address) { BbGnmVerify::VerifyDepthTargetBind(address); }
 
