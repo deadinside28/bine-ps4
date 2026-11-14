@@ -704,7 +704,9 @@ std::shared_ptr<const CachedPlan> DiscoverPlan(const Shader::Info& info,
         GcnV2::Translation translation =
             GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
                              instance.SubgroupSize(), &base,
-                             ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr);
+                             ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr,
+                             nullptr, 0, false, true, nullptr, nullptr, false, false, false,
+                             nullptr, info.pgm_hash);
         auto entry = std::make_shared<CachedPlan>();
         entry->ok = translation.ok;
         entry->reason = translation.reason.empty() ? "translate" : translation.reason;
@@ -886,7 +888,9 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (reason.empty()) {
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
                                        instance.SubgroupSize(), &compute,
-                                       ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr);
+                                       ShaderV2::UserDataBindingFragment, &fetch, nullptr,
+                                       nullptr, nullptr, 0, false, true, nullptr, nullptr,
+                                       false, false, false, nullptr, info->pgm_hash);
         if (!translation.ok) {
             reason = translation.reason.empty() ? "translate" : translation.reason;
             entry.detail = translation.detail;
