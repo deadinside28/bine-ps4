@@ -184,6 +184,22 @@ u64 PipelineCache::StageDrawSpec(const Shader::Info& info,
     return hash;
 }
 
+u64 PipelineCache::V2StageState(const Shader::Info& info, SwStage stage,
+                                std::span<const u32> code) const {
+    if (!ShaderV2::Enabled()) {
+        return 0;
+    }
+    const auto& regs = liverpool->regs;
+    u64 state = 0;
+    std::string reason;
+    if (!ShaderV2::ModuleStageState(info, sel.runtime_infos[u32(stage)], profile,
+                                    regs.vs_output_control, regs.clip_user_data, code, state,
+                                    nullptr, nullptr, nullptr, reason)) {
+        return 0;
+    }
+    return state;
+}
+
 u64 PipelineCache::FetchDrawSpec(const Shader::Gcn::FetchShaderData* fetch) {
     u64 hash = 0x4645544348444154ull; // "FETCHDAT"
     if (fetch == nullptr) {
@@ -540,13 +556,22 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                                             ShaderV2::TableFormatsState(h.ps->info, ps_code));
             }
         }
+        // The v1 permutations name what StageSpecialization::Matches compares, not the v2
+        // module's own fields (a T#'s UInt/SInt class, a fetch attribute's exact number format
+        // and conversion): two draws equal there can still need different v2 modules. Compare
+        // the module state the full selection keys the stages with.
+        const u64 vs_v2_state =
+            h.vs != nullptr ? V2StageState(h.vs->info, SwStage::Vertex, vs_code) : 0;
+        const u64 ps_v2_state =
+            h.ps != nullptr ? V2StageState(h.ps->info, SwStage::Fragment, ps_code) : 0;
         const size_t entry_base =
             PermEntrySet(select_key, vs_perm, ps_perm, motion) * RememberedEntryWays;
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             const RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
                 e.ps != h.ps || e.vs_perm != vs_perm || e.ps_perm != ps_perm ||
-                e.motion != u8(motion) || e.table_formats != table_formats) {
+                e.motion != u8(motion) || e.table_formats != table_formats ||
+                e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state) {
                 continue;
             }
             sel.motion = motion;
@@ -598,6 +623,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     u64 ps_hash = 0, vs_hash = 0;
     u32 ps_perm = ~0u, vs_perm = ~0u;
     u64 ps_formats = 0, vs_formats = 0;
+    u64 ps_v2_state = 0, vs_v2_state = 0;
     for (const auto [hw, sw] : {std::pair{HwStage::Fragment, SwStage::Fragment},
                                 std::pair{HwStage::Vertex, SwStage::Vertex}}) {
         const auto* info = sel.infos[u32(sw)];
@@ -637,14 +663,17 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
             ++remembered_why[9];
             return;
         }
+        const u64 v2_state = V2StageState(program->info, sw, params.code);
         if (sw == SwStage::Fragment) {
             ps_prog = program;
             ps_formats = ShaderV2::TableFormatsState(program->info, params.code);
+            ps_v2_state = v2_state;
             ps_hash = hash;
             ps_perm = u32(program->last_used);
         } else {
             vs_prog = program;
             vs_formats = ShaderV2::TableFormatsState(program->info, params.code);
+            vs_v2_state = v2_state;
             vs_hash = hash;
             vs_perm = u32(program->last_used);
         }
@@ -699,7 +728,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         RememberedEntry& e = remembered_entries[entry_base + way];
         if (e.pipeline != nullptr && e.key == select_key && e.vs == vs_prog && e.ps == ps_prog &&
             e.vs_perm == vs_perm && e.ps_perm == ps_perm && e.motion == u8(motion) &&
-            e.table_formats == table_formats) {
+            e.table_formats == table_formats && e.vs_v2_state == vs_v2_state &&
+            e.ps_v2_state == ps_v2_state) {
             e.pipeline = pipeline;
             return;
         }
@@ -713,6 +743,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .ps_perm = ps_perm,
          .motion = u8(motion),
          .table_formats = table_formats,
+         .vs_v2_state = vs_v2_state,
+         .ps_v2_state = ps_v2_state,
          .pipeline = pipeline};
 }
 

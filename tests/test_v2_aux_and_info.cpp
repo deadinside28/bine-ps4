@@ -17,6 +17,7 @@
 #include "gcn/formats.h"
 #include "gcn/sharps.h"
 #include "render/shader_v2.h"
+#include "shader/frontend/fetch_shader.h"
 #include "render/v2_stage_info.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -409,6 +410,204 @@ void TestFragmentSrgbDegamma() {
     }
 }
 
+/// The v2 module key names a T#'s exact sampled class (UInt vs SInt). v1's ImageSpecialization
+/// keeps only is_integer and num_conversion, which are the same for Uint and Sint (an 8-bit
+/// format maps both to None): a draw that only changed the class used to take the remembered
+/// pipeline of the other one. The stage state the memo now compares must separate them.
+void TestModuleStageStateFragmentClass() {
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    std::array<u32, 12> table{};
+    Gcn::Image image = MakeImage(64, 32);
+    image.num_format = u64(Gcn::NumberFormat::Uint);
+    std::memcpy(table.data(), &image, sizeof(image));
+    const Gcn::Sampler sampler = MakeSampler();
+    std::memcpy(table.data() + 8, &sampler, sizeof(sampler));
+    GuestTableLo = reinterpret_cast<uintptr_t>(table.data());
+    GuestTableBytes = sizeof(table);
+    bb_test_memory_is_mapped = GuestTableMapped;
+    bb_test_memory_read_backing = GuestTableRead;
+    const auto table_pointer = PointerHalf(table.data());
+    user_data[2] = table_pointer[0];
+    user_data[3] = table_pointer[1];
+
+    std::vector<u32> code;
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 4, 0, true));  // T# dwords 0..3 from s[2:3]
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 8, 4, true));  // T# dwords 4..7
+    Append(code, Smrd(OpS_LOAD_DWORDX4, 1, 12, 8, true)); // S# at s[12:15]
+    Append(code, Vintrp(OpV_INTERP_P2_F32, 0, 4, 0, 0));  // Param 0, smooth
+    AppendWide(code, Mimg(OpIMAGE_SAMPLE, 0xF, 8, 10, 1, 3));
+    AppendWide(code, Exp(0, 0xF, false, {0, 1, 2, 3}));
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Fragment, Shader::SwStage::Fragment);
+    runtime.hw.fs.addr_flags.persp_center_ena = 1;
+    runtime.hw.fs.num_inputs = 1;
+    runtime.hw.fs.inputs[0].param_index = 2;
+    const Shader::Profile profile{};
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0xC1A55ull};
+    Shader::Info info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, profile), "class: populates");
+    ExpectEq(info.images.size(), 1, "class: one image");
+
+    const Gcn::Image uint_sharp = info.images[0].GetSharp(info);
+    ExpectEq(u32(uint_sharp.GetNumberFmt()), u32(Gcn::NumberFormat::Uint),
+             "class: the T# reads as Uint");
+    u64 uint_state = 0;
+    std::string reason;
+    GcnV2::Spirv::FragmentStageInfo uint_stage{};
+    Expect(Vulkan::ShaderV2::ModuleStageState(info, runtime, profile, Gcn::VsOutputControl{}, {},
+                                              code, uint_state, nullptr, &uint_stage, nullptr,
+                                              reason),
+           "class: stage state builds");
+    Expect(uint_state != 0, "class: the module state is not empty");
+    ExpectEq(uint_stage.images.size(), 1, "class: the image specialization is kept");
+    if (uint_stage.images.size() == 1) {
+        Expect(uint_stage.images[0].sample == GcnV2::Spirv::ImageSampleClass::UInt,
+               "class: the module is told the T# is unsigned");
+    }
+
+    image.num_format = u64(Gcn::NumberFormat::Sint);
+    std::memcpy(table.data(), &image, sizeof(image));
+    info.RefreshFlatBuf(); // the T# the sharp is read from is the flattened table
+    const Gcn::Image sint_sharp = info.images[0].GetSharp(info);
+    ExpectEq(u32(sint_sharp.GetNumberFmt()), u32(Gcn::NumberFormat::Sint),
+             "class: the T# now reads as Sint");
+    u64 sint_state = 0;
+    GcnV2::Spirv::FragmentStageInfo sint_stage{};
+    Expect(Vulkan::ShaderV2::ModuleStageState(info, runtime, profile, Gcn::VsOutputControl{}, {},
+                                              code, sint_state, nullptr, &sint_stage, nullptr,
+                                              reason),
+           "class: stage state builds after the table change");
+    if (sint_stage.images.size() == 1) {
+        Expect(sint_stage.images[0].sample == GcnV2::Spirv::ImageSampleClass::SInt,
+               "class: the module is told the T# is signed");
+    }
+    Expect(sint_state != 0 && sint_state != uint_state,
+           "class: UInt and SInt T#s are different module states");
+    // The v1 image specialization cannot tell them apart: every field it copies is equal, so
+    // the entry memo had one pipeline for both.
+    ExpectEq(u32(Gcn::IsInteger(uint_sharp.GetNumberFmt())),
+             u32(Gcn::IsInteger(sint_sharp.GetNumberFmt())), "class: v1 is_integer is the same");
+    ExpectEq(u32(uint_sharp.GetNumberConversion()), u32(sint_sharp.GetNumberConversion()),
+             "class: v1 num_conversion is the same");
+    ExpectEq(u32(uint_sharp.GetViewType(false)), u32(sint_sharp.GetViewType(false)),
+             "class: v1 image type is the same");
+    Expect(uint_sharp.DstSelect() == sint_sharp.DstSelect(), "class: v1 dst_select is the same");
+}
+
+/// A fetch attribute's exact number format and conversion are module content beyond v1's number
+/// class: a 32-bit V# read as Unorm remaps to Uint and asks the module for Uint32ToUnorm, one
+/// read as Uint remaps to Uint and needs no conversion. v1's VsAttribSpecialization keeps only
+/// the class (Uint for both). The module key and the entry memo must separate the two states.
+void TestModuleStageStateVertexFormat() {
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    std::array<u32, 4> table{};
+    static_assert(sizeof(Gcn::Buffer) == sizeof(table));
+    Gcn::Buffer buffer{};
+    buffer.base_address = 0x4000;
+    buffer.stride = 16;
+    buffer.num_records = 4;
+    buffer.dst_sel_x = u64(Gcn::CompSwizzle::Red);
+    buffer.dst_sel_y = u64(Gcn::CompSwizzle::Green);
+    buffer.dst_sel_z = u64(Gcn::CompSwizzle::Blue);
+    buffer.dst_sel_w = u64(Gcn::CompSwizzle::Alpha);
+    buffer.num_format = u64(Gcn::NumberFormat::Unorm);
+    buffer.data_format = u64(Gcn::DataFormat::Format32);
+    std::memcpy(table.data(), &buffer, sizeof(buffer));
+    // The fetch shader: s_load_dwordx4 s[4:7], s[0:1], 0 (the V# table), one
+    // buffer_load_format_xyzw v1, v0, s[4:7], then s_setpc_b64 s[2:3]. The untyped (MUBUF)
+    // format load keeps the V#'s own number format, so the table can carry Unorm (32-bit unorm
+    // is not a host format) and the v2 stage reads Uint32ToUnorm from it.
+    std::array<u32, 4> fetch_code{};
+    fetch_code[0] = Smrd(OpS_LOAD_DWORDX4, 0, 4, 0, true);
+    const u64 load = (0x38ull << 26) | (3ull << 18) | (u64(1) << 40) | (u64(1) << 48);
+    fetch_code[1] = u32(load);
+    fetch_code[2] = u32(load >> 32);
+    constexpr u32 OpS_SETPC_B64 = 32;
+    fetch_code[3] = Sop1(OpS_SETPC_B64, 2);
+    const auto table_pointer = PointerHalf(table.data());
+    const auto fetch_pointer = PointerHalf(fetch_code.data());
+    user_data[0] = table_pointer[0];
+    user_data[1] = table_pointer[1];
+    user_data[2] = fetch_pointer[0];
+    user_data[3] = fetch_pointer[1];
+
+    std::vector<u32> code;
+    Append(code, Sop1(OpS_SWAPPC_B64, 2));
+    AppendWide(code, Exp(Position0Target, 0xF, false, {0, 1, 2, 3}));
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Vertex, Shader::SwStage::Vertex);
+    runtime.props.num_input_vgprs = 3;
+    const Shader::Profile profile{};
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0xF0F0ull};
+    Shader::Info info{Shader::HwStage::Vertex, Shader::SwStage::Vertex, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, profile), "attr format: populates");
+    Expect(info.has_fetch_shader && !info.fetch_shader_invalid,
+           "attr format: the fetch shader decodes");
+    const Shader::Gcn::FetchShaderData* fetch = Shader::Gcn::ParseFetchShaderRef(info);
+    Expect(fetch != nullptr && fetch->attributes.size() == 1,
+           "attr format: one fetch attribute");
+    if (fetch == nullptr || fetch->attributes.size() != 1) {
+        return;
+    }
+    const Gcn::VsOutputControl output_control{};
+    GcnV2::Spirv::VertexStageInfo unorm_stage{};
+    std::string reason;
+    Expect(Vulkan::ShaderV2::BuildVertexStageInfo(info, runtime, profile, output_control, {}, code,
+                                                  unorm_stage, reason),
+           "attr format: the Unorm stage builds");
+    ExpectEq(unorm_stage.attributes.size(), 1, "attr format: one stage attribute");
+    if (unorm_stage.attributes.size() == 1) {
+        ExpectEq(u32(unorm_stage.attributes[0].number_format),
+                 u32(Gcn::NumberFormat::Uint), "attr format: Unorm remaps to Uint");
+        ExpectEq(u32(unorm_stage.attributes[0].number_conversion),
+                 u32(Gcn::NumberConversion::Uint32ToUnorm),
+                 "attr format: the module converts the 32-bit unorm");
+    }
+    u64 unorm_state = 0;
+    Expect(Vulkan::ShaderV2::ModuleStageState(info, runtime, profile, output_control, {}, code,
+                                              unorm_state, nullptr, nullptr, nullptr, reason),
+           "attr format: the Unorm module state builds");
+
+    const Gcn::Buffer unorm_sharp = fetch->attributes[0].GetSharp(info);
+    buffer.num_format = u64(Gcn::NumberFormat::Uint);
+    std::memcpy(table.data(), &buffer, sizeof(buffer));
+    const Gcn::Buffer uint_sharp = fetch->attributes[0].GetSharp(info);
+    ExpectEq(u32(uint_sharp.GetNumberFmt()), u32(Gcn::NumberFormat::Uint),
+             "attr format: the Uint V# remaps to Uint");
+    ExpectEq(u32(uint_sharp.GetNumberConversion()), u32(Gcn::NumberConversion::None),
+             "attr format: the Uint V# needs no conversion");
+    GcnV2::Spirv::VertexStageInfo uint_stage{};
+    Expect(Vulkan::ShaderV2::BuildVertexStageInfo(info, runtime, profile, output_control, {}, code,
+                                                  uint_stage, reason),
+           "attr format: the Uint stage builds");
+    if (uint_stage.attributes.size() == 1) {
+        ExpectEq(u32(uint_stage.attributes[0].number_conversion),
+                 u32(Gcn::NumberConversion::None), "attr format: no conversion in the module");
+    }
+    u64 uint_state = 0;
+    Expect(Vulkan::ShaderV2::ModuleStageState(info, runtime, profile, output_control, {}, code,
+                                              uint_state, nullptr, nullptr, nullptr, reason),
+           "attr format: the Uint module state builds");
+    Expect(unorm_state != 0 && uint_state != 0 && unorm_state != uint_state,
+           "attr format: Unorm/32 and Uint/32 are different module states");
+    Expect(Vulkan::ShaderV2::VertexStageHash(unorm_stage) !=
+               Vulkan::ShaderV2::VertexStageHash(uint_stage),
+           "attr format: the stage hashes differ");
+    // The v1 attribute specialization cannot tell them apart: the class and the swizzle are the
+    // same, and it stores no number conversion.
+    Expect(Gcn::GetNumberClass(unorm_sharp.GetNumberFmt()) ==
+               Gcn::GetNumberClass(uint_sharp.GetNumberFmt()),
+           "attr format: v1 number class is the same");
+    Expect(unorm_sharp.DstSelect() == uint_sharp.DstSelect(),
+           "attr format: v1 dst_select is the same");
+}
+
 void TestVertexInfo() {
     std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
     // The minimal fetch shader: s_setpc_b64 s[0:1], no attributes (tests/test_fetch_shader.cpp).
@@ -629,6 +828,8 @@ int main() {
     TestVertexInfo();
     TestFragmentInfo();
     TestFragmentSrgbDegamma();
+    TestModuleStageStateFragmentClass();
+    TestModuleStageStateVertexFormat();
     TestComputeInfo();
     TestV2GenerateWaveSize();
     if (failures != 0) {

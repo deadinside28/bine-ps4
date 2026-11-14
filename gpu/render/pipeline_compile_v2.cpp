@@ -219,33 +219,20 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     std::string vs_reason;
     GcnV2::Spirv::VertexStageInfo vs_state{};
     u64 vs_state_hash = 0;
+    GcnV2::Spirv::FloatModes vs_float_modes{};
     const auto vs_code = Gcn::GetParams(regs.vs_program).code;
-    const bool vs_state_ok = ShaderV2::BuildVertexStageInfo(
+    // The key half of the stage state, shared with the remembered selection: a v1 permutation
+    // does not name every field of the v2 module (the exact T# class and attribute format).
+    const bool vs_state_ok = ShaderV2::ModuleStageState(
         *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], profile,
-        regs.vs_output_control, regs.clip_user_data, vs_code, vs_state, vs_reason);
+        regs.vs_output_control, regs.clip_user_data, vs_code, vs_state_hash, &vs_state, nullptr,
+        &vs_float_modes, vs_reason);
     if (!vs_state_ok) {
         // A copy: the pair detail below names the reason for a not_generated draw.
         if (!worker) {
             ShaderV2::NoteRefusal(vs_reason);
         }
-    } else {
-        // The v2 module adds PushData::buf_offsets only when the device needs them; the key
-        // must not hand a module built without them to a device that does.
-        vs_state_hash = ShaderV2::VertexStageHash(vs_state) ^
-                        (profile.needs_buffer_offsets ? (1ull << 63) : 0);
     }
-    // The stage's FP execution modes are module content too: the same program and draw state
-    // under another denorm/round mode is another module.
-    const auto& vs_runtime = selection.runtime_infos[u32(Shader::SwStage::Vertex)];
-    const GcnV2::Spirv::FloatModes vs_float_modes = ShaderV2::MakeFloatModes(
-        vs_runtime.props.fp_denorm_mode32, vs_runtime.props.fp_denorm_mode16_64,
-        vs_runtime.props.fp_round_mode32, vs_runtime.props.fp_round_mode16_64, profile,
-        vs->uses_fp16, vs->uses_fp64);
-    vs_state_hash = HashCombine(vs_state_hash, ShaderV2::FloatModesHash(vs_float_modes));
-    // The formatted V# formats the module lowers (see the fragment half below).
-    vs_state_hash = HashCombine(vs_state_hash, ShaderV2::BufferFormatsState(*vs));
-    // The same for the formatted V#s the program reads from a constant table.
-    vs_state_hash = HashCombine(vs_state_hash, ShaderV2::TableFormatsState(*vs, vs_code));
     // The mod's injection of this vertex program (BB_SHADER_V2=on only). Its content hash is
     // part of the module key, so an edited file is a new module and pipeline next frame; a
     // program with no injection never reaches Find (Empty is the scanned state).
@@ -367,34 +354,22 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     std::string fs_reason;
     GcnV2::Spirv::FragmentStageInfo fs_state{};
     u64 fs_state_hash = 0;
-    const bool fs_state_ok = ShaderV2::BuildFragmentStageInfo(
+    GcnV2::Spirv::FloatModes fs_float_modes{};
+    const auto fs_code = Gcn::GetParams(regs.ps_program).code;
+    // The same state TryRememberedSelection compares (BUFFER_*_FORMAT_* formats, the FP modes,
+    // the constant-table formats and the bindless switch are all module content).
+    const bool fs_state_ok = ShaderV2::ModuleStageState(
         *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile,
-        Gcn::GetParams(regs.ps_program).code, fs_state, fs_reason);
+        regs.vs_output_control, regs.clip_user_data, fs_code, fs_state_hash, nullptr, &fs_state,
+        &fs_float_modes, fs_reason);
     if (!fs_state_ok) {
         if (!worker) {
             ShaderV2::NoteRefusal(fs_reason);
         }
-    } else {
-        fs_state_hash = ShaderV2::FragmentStageHash(fs_state) ^
-                        (profile.needs_buffer_offsets ? (1ull << 63) : 0);
     }
     const auto& fs_runtime = selection.runtime_infos[u32(Shader::SwStage::Fragment)];
-    const GcnV2::Spirv::FloatModes fs_float_modes = ShaderV2::MakeFloatModes(
-        fs_runtime.props.fp_denorm_mode32, fs_runtime.props.fp_denorm_mode16_64,
-        fs_runtime.props.fp_round_mode32, fs_runtime.props.fp_round_mode16_64, profile,
-        fs->uses_fp16, fs->uses_fp64);
-    fs_state_hash = HashCombine(fs_state_hash, ShaderV2::FloatModesHash(fs_float_modes));
-    // BUFFER_*_FORMAT_* lowers from the draw's V# format into module code, so the format is
-    // module content (the old path's BufferSpecs are part of its permutation for the same
-    // reason). Both the GPU thread and a draw-prep worker hash the same info.
-    fs_state_hash = HashCombine(fs_state_hash, ShaderV2::BufferFormatsState(*fs));
-    fs_state_hash = HashCombine(fs_state_hash, ShaderV2::TableFormatsState(
-                                                   *fs, Gcn::GetParams(regs.ps_program).code));
-    // BB_V2_BINDLESS is module content: the set-1 arrays redraw the descriptor interface, so a
-    // module built with them and one without must not share a cache entry on disk or in memory.
-    fs_state_hash = ShaderV2::BindlessStageState(*fs, fs_state_hash);
     if (!worker) {
-        CompileV2Module(*fs, Gcn::GetParams(regs.ps_program).code, fs_state_hash, nullptr,
+        CompileV2Module(*fs, fs_code, fs_state_hash, nullptr,
                         fs_state_ok ? &fs_state : nullptr, fs_float_modes);
     }
     // BB_V2_TABLE: the module's push block is only the row index and its V# buffers come from

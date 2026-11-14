@@ -22,6 +22,7 @@
 #include "gcn/sharps.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
+#include "render/v2_float_modes.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -512,6 +513,59 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
         hash = combine(hash, true);
     }
     return hash;
+}
+
+bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
+                      const Shader::Profile& profile,
+                      const Gcn::VsOutputControl& output_control,
+                      std::span<const Gcn::ClipUserData> clip_planes,
+                      std::span<const u32> code, u64& hash,
+                      GcnV2::Spirv::VertexStageInfo* vertex,
+                      GcnV2::Spirv::FragmentStageInfo* fragment,
+                      GcnV2::Spirv::FloatModes* float_modes, std::string& reason) {
+    hash = 0;
+    // The modes come from the stage's runtime registers and the program's widths; a module
+    // under another mode is another module (the old backend declares them in the module).
+    const GcnV2::Spirv::FloatModes modes = MakeFloatModes(
+        runtime.props.fp_denorm_mode32, runtime.props.fp_denorm_mode16_64,
+        runtime.props.fp_round_mode32, runtime.props.fp_round_mode16_64, profile, info.uses_fp16,
+        info.uses_fp64);
+    if (float_modes != nullptr) {
+        *float_modes = modes;
+    }
+    u64 state = 0;
+    if (info.sw_stage == Shader::SwStage::Vertex) {
+        GcnV2::Spirv::VertexStageInfo local;
+        GcnV2::Spirv::VertexStageInfo& stage = vertex != nullptr ? *vertex : local;
+        if (!BuildVertexStageInfo(info, runtime, profile, output_control, clip_planes, code, stage,
+                                  reason)) {
+            return false;
+        }
+        state = VertexStageHash(stage);
+    } else if (info.sw_stage == Shader::SwStage::Fragment) {
+        GcnV2::Spirv::FragmentStageInfo local;
+        GcnV2::Spirv::FragmentStageInfo& stage = fragment != nullptr ? *fragment : local;
+        if (!BuildFragmentStageInfo(info, runtime, profile, code, stage, reason)) {
+            return false;
+        }
+        state = FragmentStageHash(stage);
+    } else {
+        reason = "module_state_stage";
+        return false;
+    }
+    // The same additions TryV2Stages makes to the module key, in its order: a device that needs
+    // PushData::buf_offsets, the FP execution modes, the formatted V#'s formats, the formats read
+    // from a constant table, and the fragment stage's bindless switch.
+    state ^= profile.needs_buffer_offsets ? (1ull << 63) : 0;
+    state = HashCombine(state, FloatModesHash(modes));
+    state = HashCombine(state, BufferFormatsState(info));
+    state = HashCombine(state, TableFormatsState(info, code));
+    if (info.sw_stage == Shader::SwStage::Fragment) {
+        state = BindlessStageState(info, state);
+    }
+    hash = state;
+    reason.clear();
+    return true;
 }
 
 namespace {

@@ -309,6 +309,12 @@ private:
         /// ShaderV2::TableFormatsState of both stages when the pipeline was selected: a v2
         /// module lowers those formats, so another format is another pipeline.
         u64 table_formats = 0;
+        /// ShaderV2::ModuleStageState of both stages when the pipeline was selected (0 for a
+        /// stage without a v2 module). A v1 permutation does not name a T#'s exact sampled
+        /// class or a fetch attribute's number format and conversion, but the v2 module does:
+        /// another state is another pipeline.
+        u64 vs_v2_state = 0;
+        u64 ps_v2_state = 0;
         const GraphicsPipeline* pipeline = nullptr; ///< null: an empty slot
     };
     static constexpr size_t RememberedHeaderWays = 2;
@@ -328,6 +334,11 @@ private:
     /// also resolve the draw's V#s into the snapshot the ring copies and vertex streams read, as
     /// Matches would.
     u64 StageDrawSpec(const Shader::Info& bine_info, Shader::DrawSharps* bine_capture) const;
+    /// ShaderV2::ModuleStageState of one stage as the draw's current selection keys it: the
+    /// v2 module fields a v1 permutation does not name. 0 when v2 is off or the stage has no
+    /// v2 module state.
+    u64 V2StageState(const Shader::Info& bine_info, Shader::SwStage bine_stage,
+                     std::span<const u32> bine_code) const;
     /// The parsed fetch shader's compared fields (null: the stage has none).
     static u64 FetchDrawSpec(const Shader::Gcn::FetchShaderData* bine_fetch);
     void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,
