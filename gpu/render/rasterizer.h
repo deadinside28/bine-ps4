@@ -601,7 +601,9 @@ private:
     /// caller binds it the old way. render/v2_vsharp_inplace.cpp.
     bool CollectVsharpInPlace(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_sharpSize,
                               bool bine_isWritten, bool bine_isFormatted,
-                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
+                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
+                              const Shader::Info* bine_stage = nullptr,
+                              const Gcn::Buffer* bine_sharp = nullptr);
     /// Stage A: decides whether the draw being packed writes the scene's camera space: the main
     /// G-buffer's extent, not screen-space (clip disabled), not its RG16F velocity pass and not
     /// the TAA replacement's UI/output target. Such a draw's viewport is shifted by the packet's

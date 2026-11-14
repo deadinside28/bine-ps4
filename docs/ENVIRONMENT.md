@@ -429,7 +429,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (363)
+## Diagnostics (364)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -779,6 +779,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_SET_SKIP` | =1: (default off) an identical descriptor set of a v2 stage (including its T#/S#/V# table words, re-read per draw) reuses its descriptor writes and only the stage's user data and flat record are refreshed |
 | `BB_V2_TABLE` | =1 (with BB_SHADER_V2=on, default off): the push constant is a row index into a set-2 storage buffer of per-draw PushData and V# {address, size}; a table pair needs both stages |
 | `BB_V2_TABLE_LOG` | =1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault) |
+| `BB_V2_VSHARP_VERIFY_WATCH` | =1 / chunk (default off, with BB_V2_VSHARP_INPLACE=verify): snapshot V# bytes and shader metadata at bind, print the differing words and shader on a verify mismatch, and arm a store-only hardware watchpoint on the changed bytes (=chunk: only ranges crossing a 64-KiB boundary) |
 | `BB_VERTEX_IN_PLACE` | =1: vertex data bound in place per frame, by why it has no VRAM copy, and what draws read of it (log lines) |
 | `BB_VK_MARKERS` | =1: the game's debug labels as Vulkan markers |
 | `BB_VK_VALIDATION` | =1: Vulkan validation layers |

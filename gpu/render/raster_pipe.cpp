@@ -1458,7 +1458,7 @@ void Rasterizer::CollectRingBindings(
             // A written or formatted V# is refused here and counted by its reason.
             if (vsharp_inplace &&
                 CollectVsharpInPlace(desc_index, address, size, sharp_size, is_written,
-                                     is_formatted, out)) {
+                                     is_formatted, out, &stage, &sharp)) {
                 continue;
             }
             // The V# counts as written when the plan writes, stores or atomically updates it.
