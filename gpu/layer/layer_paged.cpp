@@ -35,6 +35,7 @@
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/shader_v2.h"
 #include "textures/texture_cache.h"
 // After the Vulkan headers of the video core (their configuration).
 #include "bblayer_gpu_memory.h"
@@ -590,7 +591,7 @@ void BufferCache::LayerZeroEntries(u64 first, u64 end) {
 }
 
 void BufferCache::LayerNoteReadyMap(VAddr address, u64 size) {
-    if (size == 0 || !LayerPagedActive()) {
+    if (size == 0 || !Vulkan::ShaderV2::ReadyWanted() || !LayerPagedActive()) {
         return;
     }
     std::scoped_lock lk{ready_map_mutex};

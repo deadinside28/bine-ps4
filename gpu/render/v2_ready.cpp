@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2: GPU-side "ready" draw state manager (BB_V2_READY).
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -65,6 +67,8 @@ struct State {
     std::vector<ReadyImageEntry> shadow_images;
     std::vector<ReadySamplerEntry> shadow_samplers;
     std::vector<VideoCore::ImageId> image_tags;
+    std::unordered_map<u32, std::unordered_set<u32>> image_refs;
+    std::unordered_set<u64> unready_programs;
     std::vector<u8> dirty_image_buckets;
     std::vector<u8> dirty_sampler_buckets;
     std::array<u8, ReadyImageSets> image_bucket_rr{};
@@ -72,8 +76,7 @@ struct State {
 
     // Stage-5 runtime tracking:
     std::atomic<bool> bound_this_pass{false};
-    std::atomic<bool> ce_any{false};
-    std::vector<std::atomic<u64>> ce_bitmap;
+    CeTracker ce;
     std::mutex modified_mutex;
     std::unordered_set<u32> written_targets;
     std::unordered_set<u32> modified_images;
@@ -101,12 +104,29 @@ void EnsureEpochLocked(State& s) {
     std::fill(s.shadow_images.begin(), s.shadow_images.end(), ReadyImageEntry{});
     std::fill(s.shadow_samplers.begin(), s.shadow_samplers.end(), ReadySamplerEntry{});
     std::fill(s.image_tags.begin(), s.image_tags.end(), VideoCore::ImageId{});
+    s.image_refs.clear();
     std::fill(s.dirty_image_buckets.begin(), s.dirty_image_buckets.end(), u8{1});
     std::fill(s.dirty_sampler_buckets.begin(), s.dirty_sampler_buckets.end(), u8{1});
     s.image_bucket_rr.fill(0);
     s.sampler_bucket_rr.fill(0);
     s.dirty_any = true;
     s.epoch_dirty = true;
+}
+
+void TagImageLocked(State& s, u32 slot, VideoCore::ImageId image_id) {
+    if (const auto old = s.image_tags[slot]; old) {
+        auto it = s.image_refs.find(old.index);
+        if (it != s.image_refs.end()) {
+            it->second.erase(slot);
+            if (it->second.empty()) {
+                s.image_refs.erase(it);
+            }
+        }
+    }
+    s.image_tags[slot] = image_id;
+    if (image_id) {
+        s.image_refs[image_id.index].insert(slot);
+    }
 }
 
 } // namespace
@@ -285,7 +305,6 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     created->image_tags.resize(ReadyImageCapacity);
     created->dirty_image_buckets.assign(ReadyImageSets, 0);
     created->dirty_sampler_buckets.assign(ReadySamplerSets, 0);
-    created->ce_bitmap = std::vector<std::atomic<u64>>(ReadyCeBitmapWords);
     created->ready = true;
     state = created.release();
 
@@ -364,7 +383,7 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
             }
             e.bindless_index = bindless_index;
             e.flags = new_flags;
-            s.image_tags[base + w] = image_id;
+            TagImageLocked(s, base + w, image_id);
             s.dirty_image_buckets[bucket] = 1;
             s.dirty_any = true;
             return;
@@ -382,7 +401,7 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
     dst.bindless_index = bindless_index;
     dst.flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
     dst.epoch = s.current_epoch;
-    s.image_tags[base + way] = image_id;
+    TagImageLocked(s, base + way, image_id);
     s.dirty_image_buckets[bucket] = 1;
     s.dirty_any = true;
 }
@@ -541,10 +560,68 @@ void MarkBoundThisPass() noexcept {
     }
 }
 
-void NoteCeDump(VAddr /*dst_va*/, u64 /*size*/) noexcept {}
+bool NoteCeDump(VAddr dst_va, u64 size) noexcept {
+    return Available() && state->ce.Note(dst_va, size);
+}
 
-bool StageTouchesCe(u16 /*root_ptr_mask*/, std::span<const u32> /*ud*/) noexcept {
+bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
+                    std::span<const u32> root_read_bytes) noexcept {
+    if (!Available() || !state->ce.Any()) {
+        return false;
+    }
+    for (u32 root = 0; root < 16; ++root) {
+        if ((root_ptr_mask & (1u << root)) == 0) {
+            continue;
+        }
+        // An unknown span cannot prove independence. Checking only the root's first chunk
+        // misses a table crossing a CE chunk boundary.
+        if (root + 1 >= ud.size() || root >= root_read_bytes.size() || root_read_bytes[root] == 0) {
+            return true;
+        }
+        const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFu) << 32);
+        if (state->ce.Touches(address, root_read_bytes[root])) {
+            return true;
+        }
+    }
     return false;
+}
+
+void NoteImageDeleted(VideoCore::ImageId image_id) {
+    if (!Available() || !image_id) {
+        return;
+    }
+    State& s = *state;
+    std::scoped_lock lock{s.mutex};
+    const auto found = s.image_refs.find(image_id.index);
+    if (found == s.image_refs.end()) {
+        return;
+    }
+    for (const u32 slot : found->second) {
+        s.shadow_images[slot] = {};
+        s.image_tags[slot] = {};
+        s.dirty_image_buckets[slot / ReadyImageWays] = 1;
+    }
+    s.image_refs.erase(found);
+    s.dirty_any = true;
+    s.warmup_epoch.fetch_add(1, std::memory_order_release);
+}
+
+void MarkProgramUnready(u64 program_hash) {
+    if (!Available()) {
+        return;
+    }
+    std::scoped_lock lock{state->mutex};
+    if (state->unready_programs.insert(program_hash).second) {
+        state->warmup_epoch.fetch_add(1, std::memory_order_release);
+    }
+}
+
+bool IsProgramUnready(u64 program_hash) {
+    if (!Available()) {
+        return true;
+    }
+    std::scoped_lock lock{state->mutex};
+    return state->unready_programs.contains(program_hash);
 }
 
 void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {

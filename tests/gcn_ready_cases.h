@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Uses the synthetic-instruction and spirv-val harness in test_gcn_spirv.cpp.
+#pragma once
+
+#include "render/v2_ready_ce.h"
+
+void TestReadyCeTracker() {
+    Vulkan::V2Ready::CeTracker ce;
+    constexpr u64 base = Shader::PageTableBase;
+    constexpr u64 limit = base + Shader::PageTableSpan;
+    constexpr u64 chunk = u64{1} << Shader::AbiV2::ReadyCeChunkShift;
+    Expect(!ce.Any() && !ce.Touches(base, chunk), "CE bitmap starts empty");
+    Expect(!ce.Note(base, 0), "empty CE dump is ignored");
+    Expect(ce.Note(base + chunk - 1, 2), "CE dump crossing a chunk publishes both");
+    Expect(!ce.Note(base + chunk, 1), "repeated dump reports no first-touch event");
+    Expect(ce.Touches(base, 1) && ce.Touches(base + chunk, 1), "both CE chunks are tracked");
+    Expect(!ce.Touches(base + 2 * chunk, 1), "unrelated CE chunk stays eligible");
+    Expect(ce.Note(base + 3 * chunk, 1), "new CE chunk reports first touch");
+    Expect(ce.Touches(base + 3 * chunk - 8, 16), "SRT tail crossing into CE chunk is rejected");
+    Expect(!ce.Note(limit, 1) && !ce.Note(base - 8, 8), "outside-window dumps are ignored");
+    Expect(ce.Note(limit - chunk, ~u64{0}), "CE range overflow is clamped to the window");
+    Expect(ce.Touches(limit - 1, 1), "last CE chunk is tracked");
+    Expect(!ce.Touches(limit, ~u64{0}), "outside-window roots do not index the bitmap");
+}
+
+void TestReadyModules() {
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const auto generate = [&](const std::vector<GcnInst>& insts, Spirv::Stage stage,
+                               std::string_view refusal = {}, u32 shift = 16,
+                               const Spirv::VertexStageInfo* vertex = nullptr) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode{shift};
+        const bool ok = Generate(insts, stage, words, error, nullptr, nullptr, 64, nullptr,
+            nullptr, !refusal.empty(), nullptr, vertex, nullptr, false, nullptr, nullptr,
+            false, 0, &mode);
+        if (!refusal.empty()) {
+            Expect(!ok && error.reason == refusal, std::string("Ready refuses ") +
+                                                     std::string(refusal));
+            return;
+        }
+        if (!ok) {
+            return;
+        }
+        Expect(Validate(words), "Ready module validates for Vulkan 1.1");
+        Expect(!error.uses_flat_ud, "Ready does not read flattened user data");
+        Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+               "Ready uses physical addressing");
+        Expect(HasDescriptorBinding(words, 2, 0), "Ready binds the guest page table");
+        ExpectEq(CountStorageBufferVariables(words), 1,
+                 "Ready has no per-V# or constant-table descriptors");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 2,
+                 "Ready address reader is separate from main, including in loop headers");
+        Expect(CountOpcode(words, spv::Op::OpFunctionCall) != 0, "Ready reads through its helper");
+    };
+    TestReadyCeTracker();
+    GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+    scalar.control.smrd.imm = 1;
+    scalar.control.smrd.count = 4;
+    Src(scalar, 0, OperandField::ScalarGPR, 0);
+    Dst(scalar, 0, OperandField::ScalarGPR, 8);
+    for (auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+        generate({scalar, end}, stage);
+    }
+    // Loading the second table pointer from the first requires actual SSA addresses; the
+    // flattened user-data slots appended by the old SRT walker are unavailable in this ABI.
+    GcnInst nested = scalar;
+    nested.control.smrd.count = 1;
+    nested.name = "S_LOAD_DWORD";
+    Src(nested, 0, OperandField::ScalarGPR, 4); // SMRD pair index: s8/s9
+    Dst(nested, 0, OperandField::ScalarGPR, 12);
+    generate({scalar, nested, end}, Spirv::Stage::Vertex);
+
+    for (auto [name, bytes] : {std::pair{"BUFFER_LOAD_UBYTE", 1u},
+                               {"BUFFER_LOAD_USHORT", 2u}, {"BUFFER_LOAD_DWORD", 4u}}) {
+        GcnInst buffer = Make(name, Encoding::MUBUF, InstCategory::VectorMemory);
+        buffer.control.mubuf.count = 1;
+        buffer.control.mubuf.size = bytes;
+        buffer.control.mubuf.offset = 3; // deliberately unaligned (halfword crosses a dword)
+        Src(buffer, 0, OperandField::VectorGPR, 0);
+        Src(buffer, 1, OperandField::VectorGPR, 4);
+        Src(buffer, 2, OperandField::ScalarGPR, 1); // s4..s7, fits raw push
+        Src(buffer, 3, OperandField::ScalarGPR, 8);
+        Dst(buffer, 0, OperandField::VectorGPR, 4);
+        generate({buffer, end}, Spirv::Stage::Fragment);
+        // Same V# after S_LOAD, read directly from the first SRT root.
+        Src(buffer, 2, OperandField::ScalarGPR, 2); // s8..s11
+        generate({scalar, buffer, end}, Spirv::Stage::Vertex);
+        Src(buffer, 2, OperandField::ScalarGPR, 4); // s16..s19 cannot be pushed
+        generate({buffer, end}, Spirv::Stage::Vertex, "ready_ud");
+
+        GcnInst second_table = scalar;
+        Src(second_table, 0, OperandField::ScalarGPR, 4); // s8/s9 -> second SRT table
+        Dst(second_table, 0, OperandField::ScalarGPR, 12);
+        Src(buffer, 2, OperandField::ScalarGPR, 3); // s12..s15: V# from second SRT
+        generate({scalar, second_table, buffer, end}, Spirv::Stage::Vertex);
+
+        // A plan's flattened source offsets are insufficient for nested SRTs. They must not
+        // change the generated reads: the GCN operand's SSA chain is the authority.
+        Cfg::Program cfg;
+        Cfg::Dominators dom;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (BuildPipeline(std::vector<GcnInst>{scalar, second_table, buffer, end},
+                           cfg, dom, tree, ir)) {
+            auto plan = Plan::BuildPlan(ir);
+            const Spirv::ReadyInfo mode{16};
+            std::vector<u32> before, after;
+            Spirv::Error error;
+            const auto emit = [&](std::vector<u32>& out) {
+                return Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Vertex, out,
+                    &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr, nullptr,
+                    0, false, true, nullptr, nullptr, nullptr, false, false, 0, &mode);
+            };
+            Expect(emit(before), "nested V# baseline generates");
+            for (auto& resource : plan.resources) {
+                if (resource.kind == Plan::ResourceKind::Buffer) {
+                    for (auto& source : resource.sources) {
+                        source.offset += 64;
+                    }
+                }
+            }
+            Expect(emit(after) && before == after,
+                   "nested V# follows SSA operands, not flattened descriptor provenance");
+        }
+    }
+    generate({scalar, Branch("S_CBRANCH_SCC1", 1), Branch("S_BRANCH", -3), end},
+              Spirv::Stage::Vertex);
+    generate({scalar, end}, Spirv::Stage::Vertex, "ready_mode", 0);
+    generate({scalar, end}, Spirv::Stage::Vertex, "ready_mode", 31);
+    Spirv::VertexStageInfo viewport;
+    viewport.clip_disabled = true;
+    generate({scalar, end}, Spirv::Stage::Vertex, {}, 16, &viewport);
+    generate({MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0), end},
+              Spirv::Stage::Fragment, "ready_resource");
+
+    GcnInst store = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+    store.control.mubuf.count = 1;
+    store.control.mubuf.size = 4;
+    Src(store, 0, OperandField::VectorGPR, 0);
+    Src(store, 1, OperandField::VectorGPR, 4);
+    Src(store, 2, OperandField::ScalarGPR, 1);
+    generate({store, end}, Spirv::Stage::Vertex, "ready_resource");
+}

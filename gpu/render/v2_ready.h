@@ -8,6 +8,7 @@
 #include <array>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "common/types.h"
 #include "textures/types.h"
@@ -50,8 +51,13 @@ void FlushDirtyTables(bool inside_pass = false);
 void MarkBoundThisPass() noexcept;
 
 /// Tracks CE DumpConstRam writes to guest virtual ranges (for Ready draw fallback).
-void NoteCeDump(VAddr dst_va, u64 size) noexcept;
-[[nodiscard]] bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud) noexcept;
+[[nodiscard]] bool NoteCeDump(VAddr dst_va, u64 size) noexcept;
+[[nodiscard]] bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
+                                   std::span<const u32> root_read_bytes = {}) noexcept;
+
+void NoteImageDeleted(VideoCore::ImageId image_id);
+void MarkProgramUnready(u64 program_hash);
+[[nodiscard]] bool IsProgramUnready(u64 program_hash);
 
 /// Records a render-target or depth-target image written by the current draw/pass.
 void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept;
