@@ -288,6 +288,7 @@ void GpuClockCopyTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     }
     const u64 value = GpuClock64();
     if (!rasterizer.WriteDataOnGpu(target, &value, sizeof(value))) {
+        rasterizer.WaitForInPlaceReadsOf(target, sizeof(value));
         // Stage B's own host thread: the write and its counters are one in-flight GPU-side
         // write for the BB_GAME_ASYNC publishers on the game's threads.
         BbGameAsync::BeginGpuMemWrite();
