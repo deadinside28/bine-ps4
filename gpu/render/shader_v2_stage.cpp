@@ -23,6 +23,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_float_modes.h"
+#include "render/v2_jitter_shader.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -126,6 +127,9 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.max_viewport_width = profile.max_viewport_width;
     out.max_viewport_height = profile.max_viewport_height;
     out.motion_vectors = vs.motion_vectors;
+    out.scene_jitter =
+        V2JitterShader::Enabled() && !vs.clip_disable && V2JitterShader::BufferAddress() != 0;
+    out.scene_jitter_address = out.scene_jitter ? V2JitterShader::BufferAddress() : 0;
     if (out.motion_vectors) {
         // The module bakes the session's motion buffers into its buffer device addresses (the
         // old backend's EmitVertexMotion does the same), so a draw with motion selected must
@@ -366,6 +370,10 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
         hash = HashCombine(hash, u64(1));
         hash = HashCombine(hash, info.motion_params_address);
         hash = HashCombine(hash, info.motion_positions_address);
+    }
+    if (info.scene_jitter) {
+        hash = HashCombine(hash, u64(2));
+        hash = HashCombine(hash, info.scene_jitter_address);
     }
     return hash;
 }

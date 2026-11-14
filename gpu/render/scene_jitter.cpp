@@ -5,6 +5,7 @@
 // lives in Rasterizer::scene_jitter (render/scene_jitter_state.h). (3b.1: out of raster_pipe.)
 
 #include "render/raster_internal.h"
+#include "render/v2_jitter_shader.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan {
@@ -12,7 +13,8 @@ namespace Vulkan {
 void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
     scene_jitter.scene_draw = false;
     scene_jitter.camera_draw = false;
-    if (!pipeline || !scene_jitter_source || upscaler->Accumulating() || upscaler->RasterScaling()) {
+    if (V2JitterShader::Enabled() || !pipeline || !scene_jitter_source ||
+        upscaler->Accumulating() || upscaler->RasterScaling()) {
         return;
     }
     const auto& regs = Regs();
@@ -139,6 +141,9 @@ void Rasterizer::UpdateJitterPass(const GraphicsPipeline* pipeline) {
 }
 
 bool Rasterizer::SceneCameraWanted(const Shader::Info& stage) const {
+    if (V2JitterShader::Enabled()) {
+        return false;
+    }
     // BB_INF_TAA_JITTER=game: only one stage per frame can carry the scene camera the probe
     // looks for (a vertex stage, while this frame's phase has not been read yet, and either the
     // first camera candidate of the frame or the stage the probe already found).
@@ -171,6 +176,9 @@ void Rasterizer::ProbeSceneCamera(const Shader::Info& stage, u32 index, bool is_
 }
 
 void Rasterizer::EndSceneJitterFrame() {
+    if (V2JitterShader::Enabled()) {
+        return;
+    }
     const u32 finished_phase = scene_jitter.phase;
     ++scene_jitter.phase;
     scene_jitter.copies = 0;
@@ -184,6 +192,139 @@ void Rasterizer::EndSceneJitterFrame() {
             scene_jitter.camera_index = ~0u;
         }
         scene_jitter.game_offset = scene_jitter_source->AdvanceGameJitter(scene_jitter.phase);
+    }
+}
+
+void Rasterizer::UpdateStageBSceneJitter(const GraphicsPipeline* pipeline) {
+    b_scene_jitter.scene_pass = false;
+    b_scene_jitter.scene_draw = false;
+    b_scene_jitter.camera_draw = false;
+    if (!pipeline || !scene_jitter_source || upscaler->Accumulating() || upscaler->RasterScaling()) {
+        return;
+    }
+    const auto& regs = Regs();
+    const auto& key = pipeline->GetGraphicsKey();
+    const u32 colors = std::bit_width(key.mrt_mask);
+    if (!regs.IsClipDisabled() && std::popcount(key.mrt_mask) >= 5 &&
+        regs.depth_buffer.DepthValid()) {
+        if (const auto extent = CbExtent(0);
+            extent.Valid() && u64(extent.width) * 9 == u64(extent.height) * 16 &&
+            u64(extent.width) * extent.height >=
+                u64(b_scene_jitter.scene_width) * b_scene_jitter.scene_height) {
+            b_scene_jitter.scene_width = extent.width;
+            b_scene_jitter.scene_height = extent.height;
+            const auto& ctl = regs.viewport_control;
+            const auto& vp = regs.viewports[0];
+            if (ctl.xscale_enable && ctl.yscale_enable && vp.xscale != 0.0f && vp.yscale != 0.0f) {
+                b_scene_jitter.gbuffer_vp_scale = {vp.xscale, vp.yscale};
+            }
+            if (regs.color_buffers[0] &&
+                !FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+                scene_jitter.color0.store(regs.color_buffers[0].Address(),
+                                          std::memory_order_relaxed);
+                scene_jitter.depth.store(regs.depth_buffer.DepthAddress(),
+                                         std::memory_order_relaxed);
+                scene_jitter.record_width.store(extent.width, std::memory_order_relaxed);
+                scene_jitter.record_height.store(extent.height, std::memory_order_relaxed);
+            }
+        }
+    }
+    const bool shift_scene = scene_jitter_source->SceneJitterEnabled();
+    const bool game_jitter = scene_jitter_source->GameJitterMode();
+    if (!shift_scene && !game_jitter) {
+        return;
+    }
+    if (!b_scene_jitter.scene_width || !b_scene_jitter.scene_height) {
+        return;
+    }
+    u32 width = 0, height = 0;
+    if (colors && regs.color_control.mode != Gcn::ColorControl::OperationMode::Disable &&
+        regs.color_buffers[0]) {
+        if (const auto extent = CbExtent(0); extent.Valid()) {
+            width = extent.width;
+            height = extent.height;
+        }
+    }
+    if ((!width || !height) && DbExtent().Valid()) {
+        width = DbExtent().width;
+        height = DbExtent().height;
+    }
+    if (width != b_scene_jitter.scene_width || height != b_scene_jitter.scene_height) {
+        return;
+    }
+    if (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+        return;
+    }
+    for (u32 cb = 0; cb < colors; ++cb) {
+        const auto& color = regs.color_buffers[cb];
+        if (!color) {
+            continue;
+        }
+        if (color.GetDataFmt() == Gcn::DataFormat::Format16_16 &&
+            color.GetNumberFmt() == Gcn::NumberFormat::Float) {
+            return;
+        }
+    }
+    if (shift_scene) {
+        b_scene_jitter.scene_pass = true;
+    }
+    if (regs.IsClipDisabled()) {
+        return;
+    }
+    if (game_jitter) {
+        b_scene_jitter.camera_draw = true;
+    }
+    if (!shift_scene) {
+        return;
+    }
+    b_scene_jitter.scene_draw = true;
+    if (colors && regs.color_buffers[0]) {
+        scene_jitter.color0.store(regs.color_buffers[0].Address(), std::memory_order_relaxed);
+    }
+    scene_jitter.depth.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
+    scene_jitter.record_width.store(width, std::memory_order_relaxed);
+    scene_jitter.record_height.store(height, std::memory_order_relaxed);
+    ++b_scene_jitter.shifted_draws;
+}
+
+void Rasterizer::ProbeStageBSceneCamera(const Shader::Info& stage, u32 slot, VAddr address,
+                                        u64 size, const void* staged_bytes) {
+    if (!b_scene_jitter.camera_draw || stage.sw_stage != Shader::SwStage::Vertex ||
+        b_scene_jitter.game_frame == b_scene_jitter.phase || size != 240 ||
+        (b_scene_jitter.camera_slot != ~0u &&
+         (stage.pgm_hash != b_scene_jitter.camera_stage || slot != b_scene_jitter.camera_slot))) {
+        return;
+    }
+    std::array<u8, 240> camera{};
+    if (staged_bytes != nullptr) {
+        std::memcpy(camera.data(), staged_bytes, camera.size());
+    } else {
+        if (!address || !memory->IsValidGpuMapping(address, 0)) {
+            return;
+        }
+        memory->CopySparseMemory(address, camera.data(), camera.size());
+    }
+    std::array<float, 2> game_jitter{};
+    if (scene_jitter_source &&
+        scene_jitter_source->ObserveCameraMatrix(camera.data(), b_scene_jitter.scene_width,
+                                                 b_scene_jitter.scene_height, b_scene_jitter.phase,
+                                                 game_jitter)) {
+        b_scene_jitter.game_frame = b_scene_jitter.phase;
+        b_scene_jitter.game_offset = game_jitter;
+        b_scene_jitter.camera_stage = stage.pgm_hash;
+        b_scene_jitter.camera_slot = slot;
+    }
+}
+
+void Rasterizer::EndStageBSceneJitterFrame() {
+    const u32 finished_phase = b_scene_jitter.phase;
+    ++b_scene_jitter.phase;
+    b_scene_jitter.shifted_draws = 0;
+    if (scene_jitter_source && scene_jitter_source->GameJitterMode()) {
+        if (b_scene_jitter.game_frame != finished_phase) {
+            b_scene_jitter.camera_slot = ~0u;
+        }
+        b_scene_jitter.game_offset = scene_jitter_source->AdvanceGameJitter(b_scene_jitter.phase);
     }
 }
 

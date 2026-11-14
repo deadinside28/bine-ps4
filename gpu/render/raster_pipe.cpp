@@ -5,8 +5,10 @@
 
 #include "cp/cp_tasks.h"
 #include <dlfcn.h>
+#include <atomic>
 #include <chrono>
-#include <optional>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <x86intrin.h>
 #include "render/multi_draw.h"
@@ -24,6 +26,7 @@
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
+#include "render/v2_jitter_shader.h"
 #include "render/v2_flat_stats.h"
 #include "render/v2_vsharp_inplace.h"
 #include "buffers/gpu_write_epoch.h"
@@ -59,6 +62,28 @@ namespace Vulkan {
 // DrawPacket, u16 block indices, u32 block words (RegDirty::BlockWords each), then per stage a
 // PacketStage with its user data and flattened user data, then (verification) the full file.
 namespace {
+std::atomic<u64> stagea_memo_replayed{0};
+std::atomic<u64> stagea_fast_skipped{0};
+std::atomic<u64> stagea_camera_probe_blocked{0};
+
+void ArmStageASkipSummary() {
+    static const bool armed = [] {
+        if (bb_env("BB_FRAME_STATS") == nullptr) {
+            return false;
+        }
+        std::atexit([] {
+            std::printf(
+                "Stage A v2 skip total: memo_replayed=%llu fast_skipped=%llu "
+                "camera_probe_blocked=%llu\n",
+                (unsigned long long)stagea_memo_replayed.load(std::memory_order_relaxed),
+                (unsigned long long)stagea_fast_skipped.load(std::memory_order_relaxed),
+                (unsigned long long)stagea_camera_probe_blocked.load(std::memory_order_relaxed));
+        });
+        return true;
+    }();
+    (void)armed;
+}
+
 enum class PacketKind : u32 { Draw, Task, Dispatch, Special, Indirect, IndirectDispatch };
 struct TaskPacket {
     PacketKind kind;
@@ -918,7 +943,11 @@ void Rasterizer::CollectRingBindings(
     // first camera candidate of the frame or the stage the probe already found). Every other
     // scene stage takes the v2 fast path below: the jitter flag is set for all of them, but a
     // probe there would only walk their buffers to reject every binding.
+    ArmStageASkipSummary();
     const bool need_camera_probe = SceneCameraWanted(stage);
+    if (v2_stage && cs == nullptr && need_camera_probe) {
+        stagea_camera_probe_blocked.fetch_add(1, std::memory_order_relaxed);
+    }
     // BB_STAGE_MEMO: the same program with the same user data since nothing changed the checks'
     // answers gets its previous bindings and notes again (render/stage_memo.h).
     std::optional<StageMemoRun> stage_memo;
@@ -926,6 +955,7 @@ void Rasterizer::CollectRingBindings(
         !need_camera_probe && !RingTraceOn()) {
         stage_memo.emplace(*this, stage, v2_descriptors.data(), out, v2_roots, v2_desc_indexed);
         if (stage_memo->Replayed()) {
+            stagea_memo_replayed.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
@@ -942,6 +972,7 @@ void Rasterizer::CollectRingBindings(
     // it from ring_stage.roots, which points at the slice, not at the blob.
     const size_t stage_blob_base = v2_roots.size();
     if (v2_stage && v2_stagea_skip && cs == nullptr && !need_camera_probe) {
+        stagea_fast_skipped.fetch_add(1, std::memory_order_relaxed);
         if (v2_summary != nullptr && v2_summary->pending_read_mask != 0) {
             const auto flat = stage.FlatUserData();
             // BB_V2_STAGEA_TABLES: the game's constant engine dumps its SRT tables into a ~25-page
@@ -2221,6 +2252,9 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         }
         SeqWait(*pass_runner, reinterpret_cast<const void*>(
                                   reinterpret_cast<const TaskPacket*>(data)->task));
+        if (v2_jitter_shader) {
+            v2_jitter_shader->InvalidateCache();
+        }
         PassPool::EndPass();
         return false;
     }
@@ -2236,6 +2270,9 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
             open_pass = nullptr;
         }
         SeqWait(*pass_runner, reinterpret_cast<const void*>(1)); // the display pass
+        if (v2_jitter_shader) {
+            v2_jitter_shader->InvalidateCache();
+        }
         PassPool::EndPass();
         return false;
     }
@@ -2278,6 +2315,9 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         if (open_pass == nullptr) {
             // No free segment in this submission: the packet runs here, after the worker.
             SeqWait(*pass_runner, reinterpret_cast<const void*>(2));
+            if (v2_jitter_shader) {
+                v2_jitter_shader->InvalidateCache();
+            }
             return false;
         }
     }
@@ -2703,6 +2743,21 @@ void Rasterizer::PrintPipeStats() {
         std::printf(" ConstRam GPU waits=%.1f (%.2f ms/s)", constram_gpu_waits / seconds,
                     constram_gpu_wait_cycles / (cycles / seconds) * 1000.0 / seconds);
         constram_gpu_waits = constram_gpu_wait_cycles = 0;
+    }
+    {
+        static u64 last_memo_replayed = 0, last_fast_skipped = 0, last_cam_blocked = 0;
+        const u64 mr = stagea_memo_replayed.load(std::memory_order_relaxed);
+        const u64 fs = stagea_fast_skipped.load(std::memory_order_relaxed);
+        const u64 cb = stagea_camera_probe_blocked.load(std::memory_order_relaxed);
+        if (mr != last_memo_replayed || fs != last_fast_skipped || cb != last_cam_blocked) {
+            std::printf(" StageA_v2(memo=%.0f/s fast=%.0f/s cam_block=%llu)",
+                        double(mr - last_memo_replayed) / seconds,
+                        double(fs - last_fast_skipped) / seconds,
+                        (unsigned long long)(cb - last_cam_blocked));
+            last_memo_replayed = mr;
+            last_fast_skipped = fs;
+            last_cam_blocked = cb;
+        }
     }
     if (BbSections::Enabled()) {
         static std::array<u64, BbSections::Count> last_sections{};
