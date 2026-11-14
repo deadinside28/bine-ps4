@@ -435,7 +435,7 @@ s32 PS4_SYSV_ABI sceGnmMapComputeQueue(u32 pipe_id, u32 queue_id, u64 ring_base,
         return BbErr::GnmQueueBadReadPtr;
     }
     const auto slot = liverpool->asc_queues.insert(ring_base, read_ptr, ring_size_dw, pipe_id);
-    *liverpool->asc_queues[slot].read_addr = 0;
+    *liverpool->asc_queues[slot].rptr = 0;
     const u32 vqid = slot.index + 1; // DingDong numbers queues from 1
     LOG_INFO(Lib_GnmDriver, "compute pipe {} queue {} mapped to vqueue {}", pipe_id, queue_id, vqid);
     return s32(vqid);
@@ -461,13 +461,13 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 vqid, u32 next_dw) {
     WaitBeforeSubmit();
     auto& queue = liverpool->asc_queues[Common::SlotId{vqid - 1}];
     u32& read_dw = queue_read_dw[vqid - 1];
-    const auto* ring = reinterpret_cast<const u32*>(queue.map_addr);
+    const auto* ring = reinterpret_cast<const u32*>(queue.ring_base);
     if (next_dw != read_dw) {
         if (next_dw < read_dw && next_dw != 0) {
-            liverpool->SubmitAsc(vqid, {ring + read_dw, queue.ring_size_dw - read_dw});
+            liverpool->SubmitAsc(vqid, {ring + read_dw, queue.ring_dwords - read_dw});
             read_dw = 0;
         }
-        const u32 end = next_dw ? next_dw : queue.ring_size_dw;
+        const u32 end = next_dw ? next_dw : queue.ring_dwords;
         const std::span commands{ring + read_dw, end - read_dw};
         read_dw = next_dw;
         liverpool->SubmitAsc(vqid, commands);

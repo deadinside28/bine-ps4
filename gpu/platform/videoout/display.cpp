@@ -153,20 +153,21 @@ s32 Display::RegisterBuffers(Port* port, s32 start, void* const* addresses, s32 
         return error;
     }
     LOG_INFO(Lib_VideoOut,
-             "display buffers {} to {}: format {:#x}, tiling {}, {}x{}, pitch {}, option {:#x}",
-             start, start + count - 1, u32(attribute->pixel_format), s32(attribute->tiling_mode),
-             attribute->width, attribute->height, attribute->pitch_in_pixel, attribute->option);
+             "display buffers {} to {}: {}x{} pitch {} format {:#x} tiling {} option {:#x}",
+             start, start + count - 1, attribute->width, attribute->height,
+             attribute->pitch_in_pixel, u32(attribute->pixel_format),
+             s32(attribute->tiling_mode), attribute->option);
 
-    auto& group = port->groups[group_index];
-    group.attrib = *attribute;
-    group.is_occupied = true;
+    auto& slot = port->groups[group_index];
+    slot.attrib = *attribute;
+    slot.is_occupied = true;
     for (s32 i = 0; i < count; i++) {
         const auto address = reinterpret_cast<uintptr_t>(addresses[i]);
         port->buffers[start + i] = {group_index, address, 0};
         Vulkan::FrameCapture::AddDisplayBuffer(address);
         port->buffer_labels[start + i] = 0;
         port->SignalVoLabel();
-        presenter->RegisterVideoOutSurface(group, address);
+        presenter->RegisterVideoOutSurface(slot, address);
     }
     return group_index;
 }
@@ -207,11 +208,13 @@ bool Display::SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
             LOG_ERROR(Lib_VideoOut, "flip queue full");
             return false;
         }
+        // Counted together: the flips queued here plus the ones the GPU still shows.
+        auto& status = port->flip_status;
+        status.flip_pending_num += 1;
         if (at_eop) {
-            ++port->flip_status.gc_queue_num;
+            status.gc_queue_num += 1;
         }
-        ++port->flip_status.flip_pending_num; // queued and GPU-side flips together
-        port->flip_status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
+        status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     }
     if (at_eop) {
         QueueFlip(port, index, flip_arg, true);
@@ -223,8 +226,9 @@ bool Display::SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
 }
 
 void Display::QueueFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
-    Vulkan::Frame* frame;
+    Vulkan::Frame* frame = nullptr;
     if (index == -1) {
+        // No buffer named: the composer gets a blank frame.
         frame = presenter->PrepareBlankFrame(false);
     } else {
         const DisplayBuffer& buffer = port->buffers[index];

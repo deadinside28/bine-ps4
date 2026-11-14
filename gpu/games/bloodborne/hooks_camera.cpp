@@ -4,6 +4,7 @@
 // groups, the viewport), the free camera probe and the native mouse look. Split out of
 // gpu/shim/bbport_guest_hooks.cpp (2026-10-26).
 
+#include "common/time_points.h"
 #include "common/types.h"
 #include "shim/bb_env.h"
 #include "bbport_guest_hooks.h"
@@ -290,11 +291,14 @@ void PS4_SYSV_ABI ViewportAdjust(u64 movie, u64 viewport, u64 caller) {
         std::memcpy(&scale, v + 11, 4);
         std::memcpy(&aspect, v + 12, 4);
         if (++calls <= 24) {
-            std::printf("Viewport: movie %#llx from %#llx: buffer %dx%d at %d,%d %dx%d scissor %d,%d %dx%d "
-                        "flags %#x scale %.3f aspect %.3f; mode %d align %d\n",
-                        (unsigned long long)movie, (unsigned long long)(caller - ImageBase), v[0], v[1], v[2],
-                        v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], double(scale), double(aspect),
-                        *reinterpret_cast<const int*>(movie + 0xe8), *reinterpret_cast<const int*>(movie + 0xec));
+            const auto menu_handle = static_cast<unsigned long long>(movie);
+            const auto caller_offset = static_cast<unsigned long long>(caller - ImageBase);
+            const int movie_mode = *reinterpret_cast<const int*>(movie + 0xe8);
+            const int movie_align = *reinterpret_cast<const int*>(movie + 0xec);
+            std::printf("Viewport: movie %#llx from %#llx: scissor %d,%d %dx%d flags %#x scale "
+                        "%.3f aspect %.3f; buffer %dx%d at %d,%d %dx%d; mode %d align %d\n",
+                        menu_handle, caller_offset, v[6], v[7], v[8], v[9], v[10], double(scale),
+                        double(aspect), v[0], v[1], v[2], v[3], v[4], v[5], movie_mode, movie_align);
         }
     }
     // The game's full-screen movies (1920x1080 in a 1920x1080 frame) only.
@@ -585,9 +589,7 @@ bool CameraLookAdd(float pitch, float yaw) {
     // the caller drives the stick (lock-on switches targets with the stick) and the turn waiting
     // here is replaced rather than applied all at once later.
     static std::atomic<bool> active{true}, stored{false};
-    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch())
-                              .count();
+    const s64 now = BbTime::MonotonicMs();
     u64 old = look_delta.load(std::memory_order_acquire);
     if (stored.load(std::memory_order_relaxed)) {
         if (old == 0) {

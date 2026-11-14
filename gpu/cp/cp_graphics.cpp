@@ -24,6 +24,7 @@
 #include "bbport_write_log.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/time_points.h"
 #include "core/memory.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
@@ -207,7 +208,7 @@ void CommandProcessor::BeginGraphics(Work& work) {
                                       std::span<const u32> words) {
                  const auto slot = asc_queues.insert(ring, reinterpret_cast<u32*>(read_pointer),
                                                      ring_dwords, 1u);
-                 *asc_queues[slot].read_addr = 0;
+                 *asc_queues[slot].rptr = 0;
                  SubmitAsc(slot.index + 1, words);
              }});
     }
@@ -941,13 +942,15 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         }
         break;
     case Op::IndirectBuffer: {
-        const auto ib = IndirectBuffer::From(body);
-        if (ib.Chain()) {
-            work.walk.Replace({ib.Address(), ib.Dwords()});
+        const auto call = IndirectBuffer::From(body);
+        const std::span<const u32> target{call.Address(), call.Dwords()};
+        if (call.Chain()) {
+            // Chained: the buffer being walked is dropped, the walk goes on in the new one.
+            work.walk.Replace(target);
             return Step::Moved;
         }
         level.at += 1 + body_words;
-        work.walk.Push({ib.Address(), ib.Dwords()}, level.depth + 1);
+        work.walk.Push(target, level.depth + 1);
         return Step::Moved;
     }
     case Op::IncrementDeCounter:
@@ -1173,9 +1176,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     // written never comes: the game stood still, 2026-10-26).
     const auto bad_eop_ms = BbCp::g_bad_eop_at_ms.load(std::memory_order_relaxed);
     const bool bad_eop_recent =
-        bad_eop_ms != 0 &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count() + 1 - bad_eop_ms < 30000;
+        bad_eop_ms != 0 && BbTime::MonotonicMs() + 1 - bad_eop_ms < 30000;
     if (((work.copy && work.copy->repaired) || bad_eop_recent) &&
         !wait.Test(regs.reg_array.data())) {
         static const auto limit = std::chrono::milliseconds([] {
@@ -1205,10 +1206,8 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         return false;
     }
     if (stats) {
-        Diagnostics::NoteWait(work.wait_met_at_once ? 2 : 3,
-                              std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - work.wait_start)
-                                  .count());
+        const double waited_ms = BbTime::MillisecondsSince(work.wait_start);
+        Diagnostics::NoteWait(work.wait_met_at_once ? 2 : 3, waited_ms);
     }
     return true;
 }

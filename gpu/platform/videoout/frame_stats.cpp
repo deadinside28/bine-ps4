@@ -222,7 +222,8 @@ void PrintVulkanStall(bool long_frame) {
         Vulkan::VmaDeviceBudget(vu, vb);
         std::printf("       VRAM: %llu of %llu MiB budget\n", (unsigned long long)(vu >> 20), (unsigned long long)(vb >> 20));
         ic = c; ia = a; ib = b;
-        std::printf("       vkQueueSubmit: %.1f ms in %llu calls\n", (vs - stall_vs) / 1e6,
+        const double submit_ms = double(vs - stall_vs) / 1e6;
+        std::printf("       vkQueueSubmit: %.1f ms in %llu calls\n", submit_ms,
                     (unsigned long long)(vsn - stall_vsn));
     }
     stall_vs = vs;

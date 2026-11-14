@@ -4,6 +4,7 @@
 // BB_RE_ENTRY, BB_RE_ADVANCE): who calls what, with which values. Diagnostics only. Split
 // out of gpu/shim/bbport_guest_hooks.cpp (2026-10-26).
 
+#include "common/time_points.h"
 #include "common/types.h"
 #include "shim/bb_env.h"
 #include "bbport_guest_hooks.h"
@@ -245,8 +246,7 @@ void PS4_SYSV_ABI EntryProbe(u64, u64 rsi, float x) {
     slot.sum += x;
     slot.last_rsi.store(rsi, std::memory_order_relaxed);
     std::atomic<long long>& printed = entry_printed;
-    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch()).count();
+    const s64 now = BbTime::MonotonicMs();
     long long last = printed.load();
     if (now - last < 2000 || !printed.compare_exchange_strong(last, now)) return;
     for (std::size_t k = 0; k < entry_count; ++k) {

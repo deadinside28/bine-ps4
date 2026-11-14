@@ -156,7 +156,7 @@ CommandProcessor::Status CommandProcessor::RunCompute(Work& work) {
         walk.Push(work.dcb, 0);
     }
     const auto advance_ring = [&](u32 dwords) {
-        *ring.read_addr = (*ring.read_addr + dwords) % ring.ring_size_dw;
+        *ring.rptr = (*ring.rptr + dwords) % ring.ring_dwords;
     };
     while (!walk.Done()) {
         RunCommands();
@@ -171,13 +171,13 @@ CommandProcessor::Status CommandProcessor::RunCompute(Work& work) {
         if (on_ring && work.assembled_used != 0) {
             packet = work.assembled.data(); // the split packet, completed earlier (a retry)
             used = work.assembled_used;
-        } else if (on_ring && ring.tmp_dwords > 0) {
+        } else if (on_ring && ring.split_dwords > 0) {
             // The rest of a packet the last submission cut at the ring's end.
-            const u32 words = Header{ring.tmp_packet[0]}.BodyWords() + 1;
-            used = words - ring.tmp_dwords;
-            std::memcpy(ring.tmp_packet.data() + ring.tmp_dwords, level.at, used * sizeof(u32));
-            ring.tmp_dwords = 0;
-            work.assembled.assign(ring.tmp_packet.begin(), ring.tmp_packet.begin() + words);
+            const u32 words = Header{ring.split_packet[0]}.BodyWords() + 1;
+            used = words - ring.split_dwords;
+            std::memcpy(ring.split_packet.data() + ring.split_dwords, level.at, used * sizeof(u32));
+            ring.split_dwords = 0;
+            work.assembled.assign(ring.split_packet.begin(), ring.split_packet.begin() + words);
             work.assembled_used = used;
             packet = work.assembled.data();
         } else {
@@ -186,9 +186,9 @@ CommandProcessor::Status CommandProcessor::RunCompute(Work& work) {
             if (on_ring && used > u32(level.end - level.at)) {
                 // Cut by the ring's end: kept until the rest comes.
                 const u32 have = u32(level.end - level.at);
-                ASSERT_MSG(have <= ring.tmp_packet.size(), "split compute packet too large");
-                std::memcpy(ring.tmp_packet.data(), level.at, have * sizeof(u32));
-                ring.tmp_dwords = have;
+                ASSERT_MSG(have <= ring.split_packet.size(), "split compute packet too large");
+                std::memcpy(ring.split_packet.data(), level.at, have * sizeof(u32));
+                ring.split_dwords = have;
                 advance_ring(have);
                 walk.top = -1;
                 break;
@@ -487,7 +487,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
                                    release.Value64(), release.Data() == DataSel::Data32 ? 4 : 8);
         }
         if (rasterizer && Pipelined(op, body)) {
-            const ReleaseTask task{release, ring.pipe_id};
+            const ReleaseTask task{release, ring.pipe};
             if (rasterizer->RunInOrder(&ReleaseMemTask, &task, sizeof(task),
                                        BbToggle::PipelinedTasks, false) &&
                 (release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64)) {
@@ -504,7 +504,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             }
             break;
         }
-        ReleaseMemory(release, ring.pipe_id);
+        ReleaseMemory(release, ring.pipe);
         break;
     }
     default:

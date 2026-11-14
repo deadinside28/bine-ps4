@@ -13,15 +13,15 @@
 #pragma once
 
 #include <array>
+#include <span>
 #include <atomic>
-#include <chrono>
+#include <mutex>
 #include <condition_variable>
 #include <deque>
+#include <chrono>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <semaphore>
-#include <span>
 #include <thread>
 #include <vector>
 
@@ -81,31 +81,25 @@ public:
     void SetVoPort(BbVideoOut::Port* port) {
         vo_port = port;
     }
-    void BindRasterizer(Vulkan::Rasterizer* rasterizer_) {
-        rasterizer = rasterizer_;
+    /// The renderer the draws and dispatches of every queue go to.
+    void BindRasterizer(Vulkan::Rasterizer* renderer) {
+        rasterizer = renderer;
     }
 
-    /// Runs `func` on the command processor's thread, between packets.
-    template <bool wait_done = false>
-    void SendCommand(auto&& func) {
-        if constexpr (wait_done) {
-            std::binary_semaphore done{0};
-            {
-                std::scoped_lock lock{submit_mutex};
-                commands.emplace_back([&done, &func] {
-                    func();
-                    done.release();
-                });
-                ++num_commands;
-                submit_cv.notify_one();
-            }
-            done.acquire();
-        } else {
-            std::scoped_lock lock{submit_mutex};
-            commands.emplace_back(std::move(func));
-            ++num_commands;
-            submit_cv.notify_one();
+    /// Runs `command` on the command processor's thread, between packets.
+    /// `sync`: the caller waits until it has run (a flush that the caller must see finished).
+    template <bool sync = false>
+    void SendCommand(auto&& command) {
+        if constexpr (!sync) {
+            Enqueue(std::move(command));
+            return;
         }
+        std::binary_semaphore ran{0};
+        Enqueue([&] {
+            command();
+            ran.release();
+        });
+        ran.acquire();
     }
 
     /// Like SendCommand, for work that only queues an ordered task into the draw pipe (it needs no
@@ -129,13 +123,13 @@ public:
 
     /// A compute ring the game mapped (sceGnmMapComputeQueue).
     struct AscQueueInfo {
-        static constexpr size_t Pm4BufferSize = 1024;
-        VAddr map_addr;
-        u32* read_addr;
-        u32 ring_size_dw;
-        u32 pipe_id;
-        std::array<u32, Pm4BufferSize> tmp_packet; ///< a packet split by the ring's end
-        u32 tmp_dwords;
+        static constexpr size_t SplitBufferDwords = 1024;
+        VAddr ring_base;
+        u32* rptr;
+        u32 ring_dwords;
+        u32 pipe;
+        std::array<u32, SplitBufferDwords> split_packet; ///< a packet split by the ring's end
+        u32 split_dwords;
     };
     Common::SlotVector<AscQueueInfo> asc_queues{};
 
@@ -277,6 +271,13 @@ private:
     void SignalDecodedFrames();
     void SignalGpuIdle(u64 generation);
     size_t QueueSize(u32 queue);
+    /// Hands `command` to the GPU thread (submit_mutex; wakes it when it sleeps).
+    void Enqueue(Common::UniqueFunction<void>&& command) {
+        std::scoped_lock guard{submit_mutex};
+        commands.emplace_back(std::move(command));
+        ++num_commands;
+        submit_cv.notify_one();
+    }
 
     // Graphics.
     Status RunGraphics(Work& work);

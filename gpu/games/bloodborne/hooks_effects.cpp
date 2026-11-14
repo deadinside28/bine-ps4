@@ -192,11 +192,12 @@ void ApplyHotEffects(bool force, u64 fresh = 0) {
             std::memcpy(&caps, reinterpret_cast<const void*>(object + 0x48), 8);
             std::memcpy(&target_a, reinterpret_cast<const void*>(object + 0x10d0 + 0x68), 8);
             std::memcpy(&target_b, reinterpret_cast<const void*>(object + 0x10d0 + 0xc0), 8);
-            std::printf("Effects dump: %#llx switches %02x %02x %02x .. %02x caps %#llx ssao target "
-                        "%#llx/%#llx\n",
-                        (unsigned long long)object, block[8], block[9], block[10], block[14],
-                        (unsigned long long)caps, (unsigned long long)target_a,
-                        (unsigned long long)target_b);
+            std::printf("Effects object %#llx: switches %02x %02x %02x .. %02x, caps %#llx, ssao "
+                        "target %#llx/%#llx\n",
+                        static_cast<unsigned long long>(object), block[8], block[9], block[10],
+                        block[14], static_cast<unsigned long long>(caps),
+                        static_cast<unsigned long long>(target_a),
+                        static_cast<unsigned long long>(target_b));
         }
         for (const auto& flag : hot_flags) {
             int want = settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0;

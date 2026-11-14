@@ -21,13 +21,13 @@
 #include "bloodborne_kit_restore.h"
 #include "shim/bb_env.h"
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -38,6 +38,7 @@
 #include "bbgpu.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_toggles.h"
+#include "common/time_points.h"
 #include "common/types.h"
 
 extern "C" const char* runtime_file_user_dir(void);
@@ -348,9 +349,7 @@ bool LoadJournal(const std::filesystem::path& journal, std::vector<Give>& gives,
 
 bool BackupSave(const std::filesystem::path& save_dir) {
     namespace fs = std::filesystem;
-    const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
-                           std::chrono::system_clock::now().time_since_epoch())
-                           .count();
+    const s64 stamp = BbTime::WallSeconds();
     const fs::path target = fs::path{runtime_file_user_dir()} / "save-backups" /
                             ("before-kit-restore-" + std::to_string(stamp)) / save_dir.filename();
     std::error_code ec;
@@ -456,9 +455,7 @@ void Restore(Addr chr) {
     }
     if (from_journal) {
         std::error_code ec;
-        const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
+        const s64 stamp = BbTime::WallSeconds();
         std::filesystem::path done = journal;
         done += ".restored-" + std::to_string(stamp);
         std::filesystem::rename(journal, done, ec);

@@ -4,6 +4,7 @@
 // and occlusion queries without a handle. Split out of gpu/shim/bbport_guest_hooks.cpp
 // (2026-10-26).
 
+#include "common/time_points.h"
 #include "common/types.h"
 #include "shim/bb_env.h"
 #include "bbport_guest_hooks.h"
@@ -85,9 +86,8 @@ std::atomic<long long> gx_query_failure_told{0}, gx_query_guard_told{0};
 
 /// True the first time and then at most once a minute (`last`: steady clock, ms).
 bool OncePerMinute(std::atomic<long long>& last) {
-    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch()).count();
     long long seen = last.load(std::memory_order_relaxed);
+    const s64 now = BbTime::MonotonicMs();
     return (seen == 0 || now - seen >= 60000) && last.compare_exchange_strong(seen, now);
 }
 

@@ -5,12 +5,12 @@
 #include <string>
 
 extern "C" {
-#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
+#include <libavcodec/avcodec.h>
 #include <libavutil/mathematics.h>
-#include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
 }
 
 #include "common/alignment.h"
