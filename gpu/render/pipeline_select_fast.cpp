@@ -16,6 +16,7 @@
 #include "common/hash.h"
 #include "render/pipeline_cache.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 #include "shader/backend/bindings.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
@@ -242,6 +243,10 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .ps_perm = ps_perm,
              .motion = u8(motion),
              .table_formats = table_formats};
+    if (pipeline->UsesReady()) {
+        slot->ready_fetch = ReadyFetchSpec(header.vs->info,
+            Shader::Gcn::ParseFetchShaderRef(header.vs->info), nullptr);
+    }
 }
 
 size_t PipelineCache::PermEntrySet(const RegsState::Key& key, u32 vs_perm, u32 ps_perm,
@@ -411,6 +416,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             continue;
         }
         matched_key = true;
+        if (const auto* ready = TryReadySelection(h, capture)) return ready;
         if (capture != nullptr) {
             // A failed way filled the snapshot with parts of its specialization; the next way
             // must compare against its own captures.
@@ -485,6 +491,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     (h.ps != nullptr && v.ps_perm >= h.ps->modules.size())) {
                     continue;
                 }
+                if (!V2Ready::PipelineAllowed(*v.pipeline)) continue;
                 sel.motion = v.motion != 0;
                 ++remembered_hits;
                 ++draw_memo_hits;
@@ -574,6 +581,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state) {
                 continue;
             }
+            if (!V2Ready::PipelineAllowed(*e.pipeline)) continue;
             sel.motion = motion;
             ++remembered_hits;
             if (have_spec) {

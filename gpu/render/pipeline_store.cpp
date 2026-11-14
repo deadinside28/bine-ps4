@@ -248,7 +248,7 @@ void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata) {
     // An injected pipeline carries the mod's params and the second push range: its module is
     // cached by its own key, but the pipeline is rebuilt (with the file's current params).
-    if ((key.v2_stages & Shader::AbiV2::ModPushStageBit) != 0) {
+    if ((key.v2_stages & (Shader::AbiV2::ModPushStageBit | Shader::AbiV2::ReadyStageBit)) != 0) {
         return;
     }
     SavePipeline(key, sdata, 0, fmt::format("g_{:#018x}", hash));

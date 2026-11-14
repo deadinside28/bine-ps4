@@ -164,6 +164,7 @@ public:
     void NoteConstRamDump() noexcept {
         const_ram_used_.store(true, std::memory_order_relaxed);
     }
+    void NoteReadyCeDump(VAddr address, u64 size);
     /// Stage A, the game's memory in place: waits until the GPU has run `packet` (drawn reading in
     /// place what a CPU write is about to replace), when it has not yet.
     void WaitForInPlaceReads(u64 bine_packet);
@@ -898,6 +899,8 @@ private:
     /// upscaler or BB_DEBUG_MOTION camera, object motion). False: the per-draw plan work is
     /// skipped (upscaler=none has no velocity attachment).
     [[nodiscard]] bool V2MotionWanted() const;
+    void PrepareReadyResources(const Pipeline& pipeline, DrawBindingContext& ctx);
+    void RecordReadyBindings(const Pipeline& pipeline, DrawBindingContext& ctx);
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     /// bbport: FSR 3 in place of inFAMOUS's own TAA resolve (BB_INF_TAA_FSR).
     std::unique_ptr<InfTaaFsr> inf_taa_fsr;

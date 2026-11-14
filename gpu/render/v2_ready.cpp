@@ -9,6 +9,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "common/assert.h"
 #include "render/bindless.h"
 #include "render/pipeline.h"
+#include "render/pass_pool.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
@@ -139,8 +141,18 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     if (!ShaderV2::ReadyWanted()) {
         return;
     }
-    if (!Bindless::Available()) {
-        std::printf("V2 ready: disabled (bindless unavailable)\n");
+    const char* jitter = bb_env("BB_INF_TAA_JITTER");
+    if (jitter && (std::strcmp(jitter, "game") == 0 || std::strtoul(jitter, nullptr, 0) == 5)) {
+        // This mode observes camera buffers on stage A; Ready does not enumerate them.
+        std::printf("V2 ready: disabled (game jitter requires the camera probe)\n");
+        return;
+    }
+    if (PassPool::WorkerEnabled()) {
+        std::printf("V2 ready: disabled (pass workers require global-read admission)\n");
+        return;
+    }
+    if (!instance.SupportsBufferDeviceAddress() || !instance.IsShaderInt64Supported()) {
+        std::printf("V2 ready: disabled (buffer device addresses or shader int64 unavailable)\n");
         return;
     }
     if (!VideoCore::BufferCache::LayerPagedActive() ||
@@ -207,7 +219,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
 
     const std::array<vk::DescriptorSetLayout, 3> set_layouts{
         *created->empty_set0_layout,
-        Bindless::Layout(),
+        Bindless::Available() ? Bindless::Layout() : *created->empty_set0_layout,
         *created->layout,
     };
     const vk::PushConstantRange push_range{
@@ -557,6 +569,8 @@ void FlushDirtyTables(bool inside_pass) {
 void MarkBoundThisPass() noexcept {
     if (state != nullptr) {
         state->bound_this_pass.store(true, std::memory_order_relaxed);
+        state->runtime->AccessGlobal(vk::PipelineStageFlagBits2::eAllGraphics,
+                                     vk::AccessFlagBits2::eShaderRead);
     }
 }
 
@@ -646,8 +660,13 @@ bool PreparePass(Rasterizer& /*rasterizer*/) {
     if (!Available()) {
         return false;
     }
-    FlushDirtyTables(false);
-    return false;
+    bool updated = false;
+    state->buffer_cache->LayerPrepareReadyPageTable(&updated);
+    // The live subset has no T#/S#. Their publication belongs to future library admission,
+    // not to bindless release epochs of unrelated (legacy) draws.
+    const bool barrier = updated || state->runtime->HasPendingWrites();
+    if (barrier) state->runtime->FlushBarriers();
+    return barrier;
 }
 
 void NoteReadySelection(bool ready, std::string_view reason) noexcept {

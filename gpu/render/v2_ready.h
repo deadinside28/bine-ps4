@@ -17,6 +17,7 @@
 namespace VideoCore {
 class BufferCache;
 }
+namespace Shader::AbiV2 { struct ReadyPushData; }
 
 namespace Vulkan {
 
@@ -24,6 +25,7 @@ class Instance;
 class Rasterizer;
 class Runtime;
 class Scheduler;
+class Pipeline;
 
 namespace V2Ready {
 
@@ -31,6 +33,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
                 VideoCore::BufferCache& buffer_cache);
 
 [[nodiscard]] bool Available() noexcept;
+[[nodiscard]] bool PipelineAllowed(const Pipeline& pipeline);
 [[nodiscard]] vk::DescriptorSetLayout Layout() noexcept;
 [[nodiscard]] vk::DescriptorSetLayout EmptySet0Layout() noexcept;
 [[nodiscard]] vk::PipelineLayout PipelineLayout() noexcept;
@@ -74,6 +77,7 @@ void NoteReadySelection(bool ready, std::string_view reason = {}) noexcept;
 void NoteReadyDraw(bool ready) noexcept;
 void NoteMissHandled() noexcept;
 void PrintSummary();
+void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push);
 
 } // namespace V2Ready
 

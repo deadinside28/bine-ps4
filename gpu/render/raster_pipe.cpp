@@ -24,6 +24,8 @@
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
+#include "render/v2_ready_cpu.h"
 #include "render/v2_flat_stats.h"
 #include "render/v2_vsharp_inplace.h"
 #include "buffers/gpu_write_epoch.h"
@@ -261,6 +263,15 @@ bool ConstRamPipe() {
     return enabled;
 }
 } // namespace
+
+void Rasterizer::NoteReadyCeDump(VAddr address, u64 size) {
+    (void)V2Ready::NoteCeDump(address, size);
+    if (!V2Ready::Available() || size == 0) return;
+    if (!UseDrawPipe()) {
+        // Synchronous recording still leaves the live read queued on the GPU.
+        Finish();
+    }
+}
 
 void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
     if (!draw_pipe || !OnStageA()) {
@@ -1630,6 +1641,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                             const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
                             const Gcn::ComputeProgram* cs, const IndirectDraw* indirect) {
     BB_SECTION(APostDraw);
+    V2Ready::CpuScope ready_cpu{V2Ready::CpuPost,
+        pipeline && pipeline->UsesReady() && PostDrawThread::OnPostThread()};
     // The packet build touches the rasterizer's PostDraw scratch (post_draw_rings): the command
     // processor's own thread is the only writer.
     ASSERT(OnStageA());
@@ -1756,7 +1769,11 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                 }
             }
             ring.clear();
-            if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
+            if (pipeline && pipeline->UsesReady()) {
+                // Inline V# payloads can alias CE even without a CE table root. Every
+                // dump waits for this packet, including repeat dumps to a known chunk.
+                untracked_reads_packet = draw_pipe->NextPacket();
+            } else if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
                 // A v2 stage gets its flat record copied here, so the recording thread only
                 // binds it (the same one copy the old Flatbuf resource takes). A compute stage
                 // has no GraphicsPipeline and takes the same path: a dispatch's v2 stage binds
@@ -1805,7 +1822,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
             }
             ++num_stages;
             size += sizeof(PacketStage) +
-                    AlignPacket(u32(stage->UserData().size() + stage->FlatUserData().size()) *
+                    AlignPacket(u32(stage->UserData().size() +
+                                    (pipeline && pipeline->UsesReady() ? 0 : stage->FlatUserData().size())) *
                                 sizeof(u32)) +
                     u32(ring.size() * sizeof(RingBinding)) +
                     AlignPacket(v2_root_size[num_stages - 1]);
@@ -1945,7 +1963,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
         const u32 root_size = v2_root_size[stage_index - 1];
         // Through the accessors: on the post thread the stage's user data is the record's.
         const auto user_data = stage->UserData();
-        const auto flat_ud = stage->FlatUserData();
+        const auto flat_ud = pipeline && pipeline->UsesReady() ? std::span<const u32>{}
+                                                             : stage->FlatUserData();
         header = {stage,
                   stage->ProgramBase(),
                   static_cast<u32>(user_data.size()),

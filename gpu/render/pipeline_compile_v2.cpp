@@ -24,6 +24,8 @@
 #include "render/shader_v2.h"
 #include "render/shader_v2_input.h"
 #include "render/v2_float_modes.h"
+#include "render/v2_ready.h"
+#include "render/v2_ready_gate.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
@@ -41,7 +43,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                     bool table_draw_id,
                                     const GcnV2::Spirv::TessellationInfo* tess,
                                     const GcnV2::Spirv::GeometryInfo* geometry,
-                                    bool multistage) {
+                                    bool multistage, bool ready) {
     if (!ShaderV2::Enabled() || code.empty()) {
         return;
     }
@@ -74,11 +76,13 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     if (!v2_checked.insert(key).second) {
         return;
     }
+    const GcnV2::Spirv::ReadyInfo ready_info{profile.sparse_page_shift};
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
                                         &float_modes, injection, table, table_draw_id,
-                                        std::nullopt, profile.subgroup_size, tess, geometry,
-                                        multistage);
+                                        ready ? std::optional<bool>{false} : std::nullopt,
+                                        profile.subgroup_size, tess, geometry,
+                                        multistage, ready ? &ready_info : nullptr);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
         ShaderV2::NoteModuleRefusal(key, generated.reason);
@@ -119,7 +123,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     SetObjectName(device, module,
                   fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
     // Kept for the next start; a write failure leaves the translator to run again, not the game.
-    PipelineStore::SaveShaderV2Module(info, u32(info.sw_stage), stage_state,
+    if (!ready) PipelineStore::SaveShaderV2Module(info, u32(info.sw_stage), stage_state,
                                       std::move(generated.spirv), generated.descriptors,
                                       generated.interp, generated.motion, generated.table,
                                       generated.uses_flat_ud, generated.upscale,
@@ -130,7 +134,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     // A multi-stage module is not recorded for rebuilding: its stage state is the whole
     // pipeline's draw state (tessellation constants, ring map), not one stage's vertex/SPI
     // info, and a plain rebuild would not reproduce the tessellation/geometry modules.
-    if (injection == nullptr && !multistage &&
+    if (!ready && injection == nullptr && !multistage &&
         (info.sw_stage == Shader::SwStage::Vertex ||
          info.sw_stage == Shader::SwStage::Fragment)) {
         PipelineStore::SaveShaderV2Input(info, u32(info.sw_stage), stage_state, vertex, fragment,
@@ -141,6 +145,9 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                              generated.motion, generated.table, generated.uses_flat_ud,
                              generated.upscale};
     compiled.table_draw_id = generated.table_draw_id;
+    compiled.ready = ready;
+    compiled.ready_root_mask = generated.ready_root_mask;
+    compiled.ready_root_bytes = generated.ready_root_bytes;
     std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, std::move(compiled));
 }
@@ -269,10 +276,20 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code, vs_state_hash, &vs_state,
                             nullptr, vs_float_modes, injection);
         }
-        const u64 vs_key = PipelineStore::ShaderV2ModuleKey(
+        u64 vs_key = PipelineStore::ShaderV2ModuleKey(
             ShaderV2::StageHash(vs->pgm_hash, u32(vs->sw_stage), vs_state_hash));
         const auto* vs_module =
             ShaderV2::Allowed(vs->pgm_hash) ? FindV2ModuleByKey(vs_key) : nullptr;
+        if (!selection.motion && !selection.indirect && injection == nullptr &&
+            key.prim_type != Gcn::PrimitiveType::RectList &&
+            key.prim_type != Gcn::PrimitiveType::QuadList) {
+            u64 ready_key = 0;
+            if (const auto* ready = ReadyModule(*vs, vs_code, vs_state_hash, &vs_state, nullptr,
+                                               vs_float_modes, worker, ready_key)) {
+                vs_module = ready;
+                vs_key = ready_key;
+            }
+        }
         if (vs_module == nullptr) {
             refuse_vertex("missing_ps_not_generated:vs " + ShaderV2::ModuleRefusal(vs_key));
             return;
@@ -292,6 +309,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_backing[u32(Shader::SwStage::Vertex)] =
             old_hashes[u32(Shader::SwStage::Vertex)];
         key.v2_stages = 1u << u32(Shader::SwStage::Vertex);
+        if (vs_module->ready) key.v2_stages |= Shader::AbiV2::ReadyStageBit;
         if (vs_module->uses_flat_ud) {
             key.v2_stages |= Shader::AbiV2::FlatStageBit(u32(Shader::SwStage::Vertex));
         }
@@ -459,6 +477,23 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         vs_key = vs_table_key;
         fs_key = fs_table_key;
     }
+    bool ready_pair = false;
+    if (vs_state_ok && fs_state_ok && !selection.motion && !selection.indirect &&
+        injection == nullptr && !row_crosses_generated_tessellation) {
+        u64 ready_vs_key = 0, ready_fs_key = 0;
+        const auto* ready_vs = ReadyModule(*vs, vs_code, vs_state_hash, &vs_state, nullptr,
+                                           vs_float_modes, worker, ready_vs_key);
+        const auto* ready_fs = ReadyModule(*fs, fs_code, fs_state_hash, nullptr, &fs_state,
+                                           fs_float_modes, worker, ready_fs_key);
+        if (ready_vs && ready_fs) {
+            vs_module = ready_vs;
+            fs_module = ready_fs;
+            vs_key = ready_vs_key;
+            fs_key = ready_fs_key;
+            table_pair = false;
+            ready_pair = true;
+        }
+    }
     // Under pure v2 there is no old module to fall back to: a stage the front end filled
     // (selection.infos, not selection.modules, which TryV2Stages has not filled yet) needs its v2
     // module, or the whole draw is left to FillGraphicsPipelineKey, which skips it with a warning.
@@ -515,7 +550,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_mod_push = true;
         selection.v2_mod_params = injection->params;
     }
-    key.v2_stages = stages | (table_pair ? Shader::AbiV2::TableStageBit : 0u);
+    key.v2_stages = stages | (table_pair ? Shader::AbiV2::TableStageBit : 0u) |
+                    (ready_pair ? Shader::AbiV2::ReadyStageBit : 0u);
     selection.v2_table_draw_id = table_pair && table_draw_id;
     selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = vs_module != nullptr
                                                                  ? &vs_module->descriptors

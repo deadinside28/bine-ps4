@@ -104,6 +104,9 @@ struct V2ProgramModule {
     bool uses_flat_ud = false; ///< Generated::uses_flat_ud: the stage binds a flat record
     GcnV2::Plan::UpscaleHints upscale; ///< Generated::upscale
     bool table_draw_id = false; ///< BB_V2_TABLE_DRAW_ID: the row is base + gl_DrawID
+    bool ready = false; ///< session-local image-less Ready module
+    u16 ready_root_mask = 0;
+    std::array<u32, 16> ready_root_bytes{};
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.
@@ -287,6 +290,7 @@ private:
         u32 ps_perm = ~0u;
         u8 motion = 0;
         u64 table_formats = 0;
+        u64 ready_fetch = 0;
     };
     static constexpr size_t RememberedDrawVariants = 4;
     struct RememberedHeader {
@@ -317,6 +321,9 @@ private:
         u64 ps_v2_state = 0;
         const GraphicsPipeline* pipeline = nullptr; ///< null: an empty slot
     };
+    u64 ReadyFetchSpec(const Shader::Info& info, const Shader::Gcn::FetchShaderData* fetch,
+                       Shader::DrawSharps* capture) const;
+    const GraphicsPipeline* TryReadySelection(RememberedHeader& header, Shader::DrawSharps* capture);
     static constexpr size_t RememberedHeaderWays = 2;
     static constexpr size_t RememberedHeaderSets = 2048;
     static constexpr size_t RememberedHeaderSlots = RememberedHeaderSets * RememberedHeaderWays;
@@ -374,10 +381,14 @@ private:
                          bool bine_tableDrawId = false,
                          const GcnV2::Spirv::TessellationInfo* bine_tess = nullptr,
                          const GcnV2::Spirv::GeometryInfo* bine_geometry = nullptr,
-                         bool bine_multistage = false);
+                         bool bine_multistage = false, bool ready = false);
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
     [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;
+    const V2ProgramModule* ReadyModule(const Shader::Info& info, std::span<const u32> code,
+        u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
+        const GcnV2::Spirv::FragmentStageInfo* fragment,
+        const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key);
     /// The pair half of the v2 gate: both modules exist and are compatible with this draw, so
     /// the selection swaps them in and marks the pipeline key. Counts refusals by reason.
     void TryV2Stages(PipelineSelection& bine_sel);

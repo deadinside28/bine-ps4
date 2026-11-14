@@ -40,6 +40,7 @@
 #include "shader/v2/validate.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_table.h"
+#include "render/v2_ready_gate.h"
 
 namespace Vulkan::ShaderV2 {
 
@@ -775,7 +776,11 @@ u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
 }
 
 bool ReadyWanted() {
-    static const bool on = bb_env_on("BB_V2_READY");
+    static const bool on = [] {
+        const char* value = bb_env("BB_V2_READY");
+        return bb_env_on("BB_V2_READY") ||
+            (value && (std::strcmp(value, "verify") == 0 || std::strcmp(value, "measure") == 0));
+    }();
     return on;
 }
 
@@ -801,7 +806,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    const GcnV2::Inject::Program* injection, bool table, bool table_draw_id,
                    std::optional<bool> bindless_override, u32 subgroup_size,
                    const GcnV2::Spirv::TessellationInfo* tess,
-                   const GcnV2::Spirv::GeometryInfo* geometry, bool multistage) {
+                   const GcnV2::Spirv::GeometryInfo* geometry, bool multistage,
+                   const GcnV2::Spirv::ReadyInfo* ready) {
     Generated result;
     result.user_data_binding = user_data_binding;
     if (!Enabled() || !Allowed(info.pgm_hash)) {
@@ -911,7 +917,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                          vertex_info, fragment_class ? fragment_info : nullptr,
                          packed_user_data ? info.ud_mask.mask : 0u, vertex_push,
                          buffer_offsets, float_modes, injection, bindless, table,
-                         table_draw_id, tess, info.pgm_hash);
+                         table_draw_id, tess, info.pgm_hash, ready);
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
@@ -921,6 +927,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         result.reason = translation.reason;
         result.detail = translation.detail;
         Note(false, result.reason);
+        return result;
+    }
+    if (ready != nullptr && !V2Ready::RootSpans(translation.ir, result.ready_root_mask,
+                                              result.ready_root_bytes, result.reason)) {
         return result;
     }
     if (!GcnV2::Slice::ProgramCompatible(translation.ir, translation.plan, stage, result.reason)) {

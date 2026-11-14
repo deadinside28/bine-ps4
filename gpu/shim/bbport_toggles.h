@@ -244,6 +244,7 @@ inline std::atomic<std::uint64_t> v2_bindless_stable_draws{0}, v2_bindless_relay
 /// BB_V2_TABLE=1: draws recorded with a set-2 row, and those whose every V# resolved (the
 /// shader reads PushData and all buffers from the row).
 inline std::atomic<std::uint64_t> v2_table_draws{0}, v2_table_full_draws{0};
+inline std::atomic<std::uint64_t> v2_ready_draws{0};
 /// BB_V2_BINDLESS census: the first refusal reason of a v2 draw whose pipeline does not read
 /// set 1, indexed by Vulkan::ShaderV2::BindlessRefusal. Frame stats prints the window's counts.
 inline std::array<std::atomic<std::uint64_t>, 16> v2_bindless_refusals{};

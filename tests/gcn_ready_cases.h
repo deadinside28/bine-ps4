@@ -4,6 +4,7 @@
 #pragma once
 
 #include "render/v2_ready_ce.h"
+#include "render/v2_ready_gate.h"
 
 void TestReadyCeTracker() {
     Vulkan::V2Ready::CeTracker ce;
@@ -72,6 +73,21 @@ void TestReadyModules() {
     Src(nested, 0, OperandField::ScalarGPR, 4); // SMRD pair index: s8/s9
     Dst(nested, 0, OperandField::ScalarGPR, 12);
     generate({scalar, nested, end}, Spirv::Stage::Vertex);
+    for (const bool nested_root : {false, true}) {
+        Cfg::Program cfg;
+        Cfg::Dominators dom;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        const std::vector<GcnInst> code = nested_root ? std::vector<GcnInst>{scalar, nested, end}
+                                                     : std::vector<GcnInst>{scalar, end};
+        if (!BuildPipeline(code, cfg, dom, tree, ir)) continue;
+        u16 mask = 0;
+        std::array<u32, 16> spans{};
+        std::string reason;
+        const bool accepted = Vulkan::V2Ready::RootSpans(ir, mask, spans, reason);
+        Expect(accepted != nested_root, "live Ready admission excludes nested CE provenance");
+        if (accepted) Expect(mask == 1 && spans[0] == 16, "live root span covers complete S_LOAD");
+    }
 
     for (auto [name, bytes] : {std::pair{"BUFFER_LOAD_UBYTE", 1u},
                                {"BUFFER_LOAD_USHORT", 2u}, {"BUFFER_LOAD_DWORD", 4u}}) {

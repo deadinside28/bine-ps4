@@ -28,6 +28,7 @@
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
 #include "render/v2_table.h"
+#include "render/v2_ready.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 #include "bbgpu/shaders/pick_id_frag.h"
@@ -347,6 +348,11 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 bindless_refusal = ShaderV2::BindlessRefusal::Other;
             }
         }
+    }
+    if (UsesReady()) {
+        ready_layout = V2Ready::PipelineLayout();
+        ASSERT(ready_layout);
+        return;
     }
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> layout_bindings;
     // A V# stored in a guest constant table is read at run time through the table pointer at

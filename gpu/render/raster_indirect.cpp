@@ -23,6 +23,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_series.h"
 #include "render/v2_set_skip.h"
+#include "render/v2_ready.h"
 
 namespace Vulkan {
 
@@ -421,6 +422,9 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     if (split_verify) {
         CaptureDrawSplit(ctx);
     }
+    // Vertex/index resolution can publish a new mirror into the page table. Publish all
+    // events and order their uploads before deciding the pass's dynamic-state boundary.
+    if (pipeline->UsesReady()) V2Ready::PreparePass(*this);
     draw_jitter = {};
     // BB_INF_TAA_JITTER: the scene's sub-pixel shift is a viewport offset, not a changed
     // projection matrix. It moves every rasterized draw by the same fraction of a pixel, whether
