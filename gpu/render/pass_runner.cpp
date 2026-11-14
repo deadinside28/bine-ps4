@@ -371,6 +371,7 @@ void PassRunner::LoadRegisters(Lane& lane, const PassJob& pass) {
 void PassRunner::Run(std::stop_token stop, Lane& lane) {
     Common::SetCurrentThreadName("bb:PassWorker");
     DrawPipe::EnterPassWorker();
+    Scheduler::tls_pass_worker = true;
     VideoCore::Image::binding_lane = lane.index;
     // BB_EXP_SHARED_WORKER (experiment): every lane on the first lane's state.
     static const bool shared_worker = bb_env("BB_EXP_SHARED_WORKER") != nullptr;

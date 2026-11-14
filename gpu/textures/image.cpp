@@ -650,10 +650,24 @@ const Image::LayoutState& Image::Layouts() const {
     if (tls_shadows == nullptr || backing == nullptr) {
         return *backing;
     }
-    // Read before any transition in the pass: it is assumed to arrive in the whole state the
-    // image has now (the stitcher makes it so).
+    LayoutShadows& shadows = *tls_shadows;
+    const auto it = shadows.index.find(backing);
+    if (it != shadows.index.end()) {
+        return shadows.entries[it->second].state;
+    }
+    // The pass's first use: it assumes the image arrives in the backing's whole state now. The
+    // stitcher of another pass publishes backings' states at once (PassRunner::Stitch): read the
+    // 24-byte state under the same short lock so it is not torn.
+    State need;
+    {
+        std::unique_lock<std::recursive_mutex> backing_lock;
+        if (backing_state_locking) {
+            backing_lock = std::unique_lock{backing_state_mutex};
+        }
+        need = backing->state;
+    }
     bool created = false;
-    return const_cast<Image*>(this)->Shadow(backing->state, created);
+    return const_cast<Image*>(this)->Shadow(need, created);
 }
 
 } // namespace VideoCore

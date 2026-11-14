@@ -427,7 +427,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (368)
+## Diagnostics (369)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -522,6 +522,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_EXP_POOL_BEFORE_SCENE_STATS` | =1: BB_EXP_POOL_BEFORE_SCENE's packets to the pool / in order, every 10 s |
 | `BB_EXP_POOL_DMA_TASK` | =1 (with BB_PASS_POOL_TASKS=signals, T2.3): a DMA_DATA task runs on stage B without waiting for the pass workers, under their owners lock |
 | `BB_EXP_POOL_ORDERED_LANE` | =1 (BB_PASS_POOL=worker, 2+ workers, T2-BB.1): while the temporal upscaler follows the frame, its in-order draws go to the first pool lane (after 120 frames with the same scene colour) instead of waiting for every worker on stage B |
+| `BB_EXP_POOL_OWNERS` | =1 (diagnostics, BB_PASS_POOL=worker): report when a pass worker takes the sequencer's direct path (Scheduler::Record while direct_mode is set, or any Scheduler::CommandBuffer call), once per kind with the stack |
 | `BB_EXP_PUSH_REPEAT` | =1: every 5 s, how many of a draw's pushed descriptors equal what the same binding of the same pipeline layout held at the previous push |
 | `BB_EXP_RESET_MEMOS` | =bits (diagnostics): a pass worker clears these memos at each pass (1 texture sets, 2 image descriptions, 4 begin memo, 8 last targets, 16 dynamic state, 32 vertex layouts, 64 pass targets) |
 | `BB_EXP_SEQ_STATS` | =1 (BB_PASS_POOL=worker): every 5 s, the sequencer's waits for every worker by cause (task function, display pass +0x1, no free segment +0x2, upscaler or open occlusion query +0x3) |
