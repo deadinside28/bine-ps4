@@ -90,6 +90,7 @@ static void win_watch_print(int force) {
     printf("\n");
 }
 void runtime_re_watch_now(uint64_t address) { if (!win_started) win_watch_start(address); }
+void runtime_re_watch_write_now(uint64_t address) { runtime_re_watch_now(address); }
 void runtime_re_watch_report(void) { if (win_started) win_watch_print(1); }
 void runtime_re_watch(uint64_t address) { if (!win_requested) win_requested = address; }
 /* BB_RE_WATCH_FILE=<file>: an address in it (hex) watched from the moment it appears, again for
@@ -171,6 +172,8 @@ void runtime_re_watch_thread(void) {
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
@@ -185,174 +188,336 @@ void runtime_re_watch_thread(void) {
  * sample (the instruction after it) in the thread's ring buffer, drained at every pad read:
  * counts by address every 5 s. */
 #define WATCH_SLOTS 256
-#define WATCH_RING_PAGES 8
+#define WATCH_ADDR_MAX 4
+#define WATCH_MAX_RINGS 1024
+#define WATCH_RING_PAGES 4
+#define WATCH_STACK_WORDS 16
+#define WATCH_LAST_WORDS (5 + WATCH_STACK_WORDS)
 static uint64_t watch_rip[WATCH_SLOTS], watch_count[WATCH_SLOTS], watch_samples;
-static uint64_t watch_last[WATCH_SLOTS][13]; /* per address: rdx rsi rdi rbp rsp, 8 stack qwords */
-static struct perf_event_mmap_page *watch_rings[512];
-static int watch_fds[512];
+static uint64_t watch_last[WATCH_SLOTS][WATCH_LAST_WORDS]; /* rdx rsi rdi rbp rsp, up to 16 stack qwords */
+static uint8_t watch_last_stack_words[WATCH_SLOTS];
+static uint8_t watch_last_slot[WATCH_SLOTS];
+static pid_t watch_last_tid[WATCH_SLOTS];
+static struct perf_event_mmap_page *watch_rings[WATCH_MAX_RINGS];
+static int watch_fds[WATCH_MAX_RINGS];
+static pid_t watch_ring_tids[WATCH_MAX_RINGS];
+static uint8_t watch_ring_slots[WATCH_MAX_RINGS];
 static int watch_ring_count;
+static uint64_t watch_addrs[WATCH_ADDR_MAX];
+static int watch_addr_types[WATCH_ADDR_MAX];
+static uint32_t watch_addr_lens[WATCH_ADDR_MAX];
+static int watch_addr_count;
 static uint64_t watch_address, watch_follow_to;
-static void watch_note(uint64_t rip, const uint64_t *last) {
+static int watch_started;
+static int watch_immediate_prints;
+static pthread_mutex_t watch_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void watch_thread_name(pid_t tid, char *out, size_t size) {
+    snprintf(out, size, "?");
+    if (tid <= 0) return;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%d/comm", (int)tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (fgets(out, (int)size, f)) {
+        size_t len = strlen(out);
+        while (len && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = '\0';
+    }
+    fclose(f);
+}
+
+static void watch_print_details(uint64_t rip, const uint64_t *last, unsigned stack_words, pid_t tid) {
+    char comm[32];
+    watch_thread_name(tid, comm, sizeof comm);
+    Dl_info info;
+    if ((rip >> 40) && dladdr((void *)(uintptr_t)rip, &info) && info.dli_sname) {
+        const unsigned long off = (unsigned long)(rip - (uintptr_t)info.dli_saddr);
+        printf(" (%s+%#lx)", info.dli_sname, off);
+    }
+    printf(" [tid %d(%s) rdx %#llx rsi %#llx rdi %#llx rbp %#llx rsp %#llx; stack",
+           (int)tid, comm,
+           (unsigned long long)last[0], (unsigned long long)last[1],
+           (unsigned long long)last[2], (unsigned long long)last[3],
+           (unsigned long long)last[4]);
+    for (unsigned j = 0; j < stack_words && j < WATCH_STACK_WORDS; ++j) {
+        const uint64_t w = last[5 + j];
+        printf(" %#llx", (unsigned long long)w);
+        if ((w >> 40) && dladdr((void *)(uintptr_t)w, &info) && info.dli_sname) {
+            printf("(%s+%#lx)", info.dli_sname, (unsigned long)(w - (uintptr_t)info.dli_saddr));
+        }
+    }
+    printf("]");
+}
+
+static void watch_note(uint64_t rip, const uint64_t *last, unsigned stack_words, pid_t tid, int slot) {
     ++watch_samples;
-    for (unsigned i=0;i<WATCH_SLOTS;++i) {
-        const unsigned k=((unsigned)((rip*0x9E3779B97F4A7C15ull)>>56)+i) & (WATCH_SLOTS-1);
-        if (watch_rip[k]==rip || !watch_rip[k]) {
-            watch_rip[k]=rip; ++watch_count[k]; memcpy(watch_last[k],last,sizeof watch_last[k]);
+    if (slot >= 0 && slot < watch_addr_count && watch_addr_types[slot] == HW_BREAKPOINT_W &&
+        watch_immediate_prints < 24) {
+        ++watch_immediate_prints;
+        printf("RE watch WRITE hit [slot %d addr=%#llx+%u] rip=%#llx",
+               slot, (unsigned long long)watch_addrs[slot], watch_addr_lens[slot], (unsigned long long)rip);
+        watch_print_details(rip, last, stack_words, tid);
+        printf("\n");
+        fflush(stdout);
+    }
+    for (unsigned i = 0; i < WATCH_SLOTS; ++i) {
+        const unsigned k = ((unsigned)((rip * 0x9E3779B97F4A7C15ull) >> 56) + i) & (WATCH_SLOTS - 1);
+        if (watch_rip[k] == rip || !watch_rip[k]) {
+            watch_rip[k] = rip;
+            ++watch_count[k];
+            memcpy(watch_last[k], last, sizeof watch_last[k]);
+            watch_last_stack_words[k] = (uint8_t)(stack_words < WATCH_STACK_WORDS ? stack_words : WATCH_STACK_WORDS);
+            watch_last_slot[k] = (uint8_t)slot;
+            watch_last_tid[k] = tid;
             /* BB_RE_WATCH_FOLLOW=1: a host copy (libc's memcpy for the game) reading the watched
                bytes moves the watch to where they are copied (the same distance from rdi). */
-            static int follow=-1;
-            if (follow<0) { const char *e=bb_env("BB_RE_WATCH_FOLLOW"); follow=e ? atoi(e) : 0; }
-            if (follow && (rip>>40) && !watch_follow_to && last[1]!=last[2])
-                watch_follow_to=watch_address+(last[2]-last[1]);
+            static int follow = -1;
+            if (follow < 0) { const char *e = bb_env("BB_RE_WATCH_FOLLOW"); follow = e ? atoi(e) : 0; }
+            if (follow && (rip >> 40) && !watch_follow_to && last[1] != last[2])
+                watch_follow_to = watch_address + (last[2] - last[1]);
             return;
         }
     }
 }
-static void watch_stop(void) {
-    for (int r=0;r<watch_ring_count;++r) { munmap(watch_rings[r],(1+WATCH_RING_PAGES)*4096); close(watch_fds[r]); }
-    watch_ring_count=0;
-    memset(watch_rip,0,sizeof watch_rip); memset(watch_count,0,sizeof watch_count);
+
+static void watch_stop_locked(void) {
+    for (int r = 0; r < watch_ring_count; ++r) {
+        munmap(watch_rings[r], (1 + WATCH_RING_PAGES) * 4096);
+        close(watch_fds[r]);
+    }
+    watch_ring_count = 0;
+    watch_addr_count = 0;
+    watch_address = 0;
+    watch_immediate_prints = 0;
+    memset(watch_rip, 0, sizeof watch_rip);
+    memset(watch_count, 0, sizeof watch_count);
 }
-static pthread_mutex_t watch_mutex=PTHREAD_MUTEX_INITIALIZER;
+
 /* BB_RE_WATCH_WRITE=1: only stores. A read/write watch fires on every read of the range, which
  * buries the writer's samples under the readers' (a constant block is read every frame). Off:
  * reads and writes, as before. */
 static int watch_bp_type(void) {
-    static int type=-1;
-    if (type<0) { const char *e=bb_env("BB_RE_WATCH_WRITE"); type=e && e[0]=='1' ? HW_BREAKPOINT_W : HW_BREAKPOINT_RW; }
+    static int type = -1;
+    if (type < 0) { const char *e = bb_env("BB_RE_WATCH_WRITE"); type = e && e[0] == '1' ? HW_BREAKPOINT_W : HW_BREAKPOINT_RW; }
     return type;
 }
-static void watch_open(pid_t tid) {
-    struct perf_event_attr a; memset(&a,0,sizeof a);
-    a.type=PERF_TYPE_BREAKPOINT; a.size=sizeof a;
-    a.bp_type=watch_bp_type(); a.bp_addr=watch_address; a.bp_len=HW_BREAKPOINT_LEN_4;
-    a.sample_period=1; a.exclude_kernel=1; a.exclude_hv=1;
-    a.sample_type=PERF_SAMPLE_IP|PERF_SAMPLE_REGS_USER|PERF_SAMPLE_STACK_USER;
-    a.sample_regs_user=(1ull<<3)|(1ull<<4)|(1ull<<5)|(1ull<<6)|(1ull<<7);
-    a.sample_stack_user=64;
-    const int fd=(int)syscall(SYS_perf_event_open,&a,tid,-1,-1,0);
-    if (fd<0) return;
-    pthread_mutex_lock(&watch_mutex);
-    if (watch_ring_count>=512) { pthread_mutex_unlock(&watch_mutex); close(fd); return; }
-    void *ring=mmap(NULL,(1+WATCH_RING_PAGES)*4096,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
-    if (ring!=MAP_FAILED) { watch_fds[watch_ring_count]=fd; watch_rings[watch_ring_count++]=ring; }
-    else close(fd);
-    pthread_mutex_unlock(&watch_mutex);
+
+static void watch_fill_attr(struct perf_event_attr *a, uint64_t address, int bp_type, uint32_t bp_len_bytes) {
+    memset(a, 0, sizeof *a);
+    a->type = PERF_TYPE_BREAKPOINT;
+    a->size = sizeof *a;
+    a->bp_type = (uint32_t)bp_type;
+    a->bp_addr = address;
+    a->bp_len = bp_len_bytes == 8 ? HW_BREAKPOINT_LEN_8 : HW_BREAKPOINT_LEN_4;
+    a->sample_period = 1;
+    a->exclude_kernel = 1;
+    a->exclude_hv = 1;
+    a->sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER;
+    a->sample_regs_user = (1ull << 3) | (1ull << 4) | (1ull << 5) | (1ull << 6) | (1ull << 7); /* dx si di bp sp */
+    a->sample_stack_user = WATCH_STACK_WORDS * 8;
 }
+
+static int watch_open_locked(pid_t tid, int slot) {
+    if (slot < 0 || slot >= watch_addr_count || watch_ring_count >= WATCH_MAX_RINGS) return 0;
+    struct perf_event_attr a;
+    watch_fill_attr(&a, watch_addrs[slot], watch_addr_types[slot], watch_addr_lens[slot]);
+    const int fd = (int)syscall(SYS_perf_event_open, &a, tid, -1, -1, 0);
+    if (fd < 0) return 0;
+    void *ring = mmap(NULL, (1 + WATCH_RING_PAGES) * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ring != MAP_FAILED) {
+        watch_fds[watch_ring_count] = fd;
+        watch_rings[watch_ring_count] = ring;
+        watch_ring_tids[watch_ring_count] = tid;
+        watch_ring_slots[watch_ring_count] = (uint8_t)slot;
+        ++watch_ring_count;
+        return 1;
+    }
+    close(fd);
+    return 0;
+}
+
 /* A thread made after the watch started (the loaders made on entering the world): watched too. */
 void runtime_re_watch_thread(void) {
-    if (watch_address) watch_open((pid_t)syscall(SYS_gettid));
+    if (!__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE)) return;
+    const pid_t tid = (pid_t)syscall(SYS_gettid);
+    pthread_mutex_lock(&watch_mutex);
+    for (int s = 0; s < watch_addr_count; ++s) {
+        watch_open_locked(tid, s);
+    }
+    pthread_mutex_unlock(&watch_mutex);
 }
-static void watch_start(uint64_t address) {
-    watch_address=address;
-    struct perf_event_attr a; memset(&a,0,sizeof a);
-    a.type=PERF_TYPE_BREAKPOINT; a.size=sizeof a;
-    a.bp_type=watch_bp_type(); a.bp_addr=address; a.bp_len=HW_BREAKPOINT_LEN_4;
-    a.sample_period=1; a.exclude_kernel=1; a.exclude_hv=1;
-    a.sample_type=PERF_SAMPLE_IP|PERF_SAMPLE_REGS_USER|PERF_SAMPLE_STACK_USER;
-    a.sample_regs_user=(1ull<<3)|(1ull<<4)|(1ull<<5)|(1ull<<6)|(1ull<<7); /* dx si di bp sp */
-    a.sample_stack_user=64;
-    DIR *dir=opendir("/proc/self/task");
-    int threads=0;
-    for (struct dirent *e; dir && (e=readdir(dir));) {
-        if (e->d_name[0]=='.') continue;
+
+static int watch_add_slot_locked(uint64_t address, int bp_type, uint32_t bp_len_bytes) {
+    uint64_t aligned = address & ~(uint64_t)(bp_len_bytes - 1u);
+    for (int s = 0; s < watch_addr_count; ++s) {
+        if (address >= watch_addrs[s] && address < watch_addrs[s] + watch_addr_lens[s]) {
+            return s;
+        }
+    }
+    if (watch_addr_count >= WATCH_ADDR_MAX) {
+        return -1;
+    }
+    const int slot = watch_addr_count;
+    watch_addrs[slot] = aligned;
+    watch_addr_types[slot] = bp_type;
+    watch_addr_lens[slot] = bp_len_bytes;
+    watch_addr_count = slot + 1;
+    if (slot == 0) watch_address = aligned;
+
+    int armed = 0, threads = 0;
+    DIR *dir = opendir("/proc/self/task");
+    if (bp_len_bytes == 8) {
+        /* Fallback to 4-byte aligned watchpoint if kernel rejects 8-byte hw breakpoint. */
+        struct perf_event_attr test_attr;
+        watch_fill_attr(&test_attr, aligned, bp_type, 8);
+        const int test_fd = (int)syscall(SYS_perf_event_open, &test_attr, (pid_t)syscall(SYS_gettid), -1, -1, 0);
+        if (test_fd < 0 && (errno == EINVAL || errno == ENOTSUP)) {
+            bp_len_bytes = 4;
+            aligned = address & ~3ull;
+            watch_addrs[slot] = aligned;
+            watch_addr_lens[slot] = 4;
+        } else if (test_fd >= 0) {
+            close(test_fd);
+        }
+    }
+    for (struct dirent *e; dir && (e = readdir(dir));) {
+        if (e->d_name[0] == '.') continue;
         ++threads;
-        const int fd=(int)syscall(SYS_perf_event_open,&a,(pid_t)atoi(e->d_name),-1,-1,0);
-        if (fd<0 || watch_ring_count>=512) continue;
-        void *ring=mmap(NULL,(1+WATCH_RING_PAGES)*4096,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
-        if (ring!=MAP_FAILED) { watch_fds[watch_ring_count]=fd; watch_rings[watch_ring_count++]=ring; }
-        else close(fd);
+        if (watch_open_locked((pid_t)atoi(e->d_name), slot)) ++armed;
     }
     if (dir) closedir(dir);
-    printf("RE watch: %#llx on %d of %d threads (%s)\n",(unsigned long long)address,watch_ring_count,threads,watch_bp_type()==HW_BREAKPOINT_W?"writes only":"reads and writes");
+    __atomic_store_n(&watch_started, 1, __ATOMIC_RELEASE);
+    printf("RE watch [slot %d]: %#llx+%u on %d of %d threads (%s)\n",
+           slot, (unsigned long long)aligned, bp_len_bytes, armed, threads,
+           bp_type == HW_BREAKPOINT_W ? "writes only" : "reads and writes");
+    fflush(stdout);
+    return slot;
 }
+
 static void watch_drain(int force) {
-    for (int r=0;r<watch_ring_count;++r) {
-        struct perf_event_mmap_page *page=watch_rings[r];
-        const uint8_t *data=(const uint8_t*)page+4096;
-        const uint64_t size=WATCH_RING_PAGES*4096, head=__atomic_load_n(&page->data_head,__ATOMIC_ACQUIRE);
-        uint64_t tail=page->data_tail;
-        while (tail<head) {
+    pthread_mutex_lock(&watch_mutex);
+    for (int r = 0; r < watch_ring_count; ++r) {
+        struct perf_event_mmap_page *page = watch_rings[r];
+        const uint8_t *data = (const uint8_t *)page + 4096;
+        const uint64_t size = WATCH_RING_PAGES * 4096, head = __atomic_load_n(&page->data_head, __ATOMIC_ACQUIRE);
+        uint64_t tail = page->data_tail;
+        while (tail < head) {
             struct perf_event_header h;
-            for (unsigned i=0;i<sizeof h;++i) ((uint8_t*)&h)[i]=data[(tail+i)%size];
-            if (h.size==0) break;
-            if (h.type==PERF_RECORD_SAMPLE) {
-                /* ip, abi, 5 registers, stack size, 64 bytes, dynamic size */
-                uint64_t w[17]={0};
-                for (unsigned j=0;j<17;++j)
-                    for (unsigned i=0;i<8;++i) ((uint8_t*)&w[j])[i]=data[(tail+sizeof h+8*j+i)%size];
-                uint64_t last[13]={w[2],w[3],w[4],w[5],w[6],w[8],w[9],w[10],w[11],w[12],w[13],w[14],w[15]};
-                watch_note(w[0],last);
+            for (unsigned i = 0; i < sizeof h; ++i) ((uint8_t *)&h)[i] = data[(tail + i) % size];
+            if (h.size == 0) break;
+            if (h.type == PERF_RECORD_SAMPLE && h.size >= sizeof h + 8 * 8) {
+                /* ip, abi, 5 registers, stack_size, up to 16 stack qwords, dyn_size */
+                uint64_t w[9 + WATCH_STACK_WORDS] = {0};
+                const size_t max_q = sizeof w / sizeof w[0];
+                const size_t avail_q = (h.size - sizeof h) / 8;
+                const size_t n_q = avail_q < max_q ? avail_q : max_q;
+                for (size_t j = 0; j < n_q; ++j)
+                    for (unsigned i = 0; i < 8; ++i)
+                        ((uint8_t *)&w[j])[i] = data[(tail + sizeof h + 8 * j + i) % size];
+                uint64_t last[WATCH_LAST_WORDS] = {0};
+                for (unsigned j = 0; j < 5; ++j) last[j] = w[2 + j];
+                unsigned stack_words = 0;
+                const uint64_t stack_bytes = w[7];
+                if (n_q > 8 && stack_bytes >= 8) {
+                    const size_t q_from_bytes = (size_t)(stack_bytes / 8);
+                    const size_t q_avail = n_q - 8;
+                    size_t take = q_from_bytes < q_avail ? q_from_bytes : q_avail;
+                    if (take > WATCH_STACK_WORDS) take = WATCH_STACK_WORDS;
+                    for (size_t j = 0; j < take; ++j) last[5 + j] = w[8 + j];
+                    stack_words = (unsigned)take;
+                }
+                watch_note(w[0], last, stack_words, watch_ring_tids[r], watch_ring_slots[r]);
             }
-            tail+=h.size;
+            tail += h.size;
         }
-        __atomic_store_n(&page->data_tail,head,__ATOMIC_RELEASE);
+        __atomic_store_n(&page->data_tail, head, __ATOMIC_RELEASE);
     }
-    if (watch_follow_to && watch_follow_to!=watch_address) {
-        static int followed, hops=-1;
-        if (hops<0) { const char *e=bb_env("BB_RE_WATCH_FOLLOW"); hops=e ? atoi(e) : 0; }
-        if (followed++<hops) {
+    if (watch_follow_to && watch_follow_to != watch_address) {
+        static int followed, hops = -1;
+        if (hops < 0) { const char *e = bb_env("BB_RE_WATCH_FOLLOW"); hops = e ? atoi(e) : 0; }
+        if (followed++ < hops) {
             printf("RE watch: copied from %#llx to %#llx: watching there\n",
-                   (unsigned long long)watch_address,(unsigned long long)watch_follow_to);
-            const uint64_t to=watch_follow_to;
-            watch_stop(); watch_start(to); watch_follow_to=0;
+                   (unsigned long long)watch_address, (unsigned long long)watch_follow_to);
+            const uint64_t to = watch_follow_to;
+            const int bp = watch_bp_type();
+            watch_stop_locked();
+            watch_follow_to = 0;
+            watch_add_slot_locked(to, bp, 4);
+            pthread_mutex_unlock(&watch_mutex);
             return;
         }
     }
     static time_t printed;
-    const time_t now=time(NULL);
-    if (!force && now-printed<5) return;
-    printed=now;
-    printf("RE watch %#llx: %llu samples; by the instruction after the access:",(unsigned long long)watch_address,(unsigned long long)watch_samples);
-    for (unsigned i=0;i<WATCH_SLOTS;++i)
+    const time_t now = time(NULL);
+    if (!force && now - printed < 5) {
+        pthread_mutex_unlock(&watch_mutex);
+        return;
+    }
+    printed = now;
+    printf("RE watch (slots=%d, slot0=%#llx): %llu samples; by the instruction after the access:",
+           watch_addr_count, (unsigned long long)watch_address, (unsigned long long)watch_samples);
+    for (unsigned i = 0; i < WATCH_SLOTS; ++i) {
         if (watch_rip[i]) {
-            printf(" %#llx:%llu",(unsigned long long)watch_rip[i],(unsigned long long)watch_count[i]); watch_count[i]=0;
-            if (watch_rip[i]>>40) /* host code: its arguments and the return address */
-            {
-                printf(" [rdx %#llx rsi %#llx rdi %#llx rbp %#llx rsp %#llx; stack",
-                       (unsigned long long)watch_last[i][0],(unsigned long long)watch_last[i][1],
-                       (unsigned long long)watch_last[i][2],(unsigned long long)watch_last[i][3],
-                       (unsigned long long)watch_last[i][4]);
-                for (unsigned j=5;j<13;++j) printf(" %#llx",(unsigned long long)watch_last[i][j]);
-                printf("]");
-            }
+            printf(" [s%u]%#llx:%llu", (unsigned)watch_last_slot[i],
+                   (unsigned long long)watch_rip[i], (unsigned long long)watch_count[i]);
+            watch_count[i] = 0;
+            watch_print_details(watch_rip[i], watch_last[i], watch_last_stack_words[i], watch_last_tid[i]);
         }
+    }
     printf("\n");
+    if (force) fflush(stdout);
+    pthread_mutex_unlock(&watch_mutex);
 }
 
 
 /* BB_TLS_WATCH (runtime_thread.c): a watchpoint at once, before anything reads the pad; and what
  * touched it, printed when the game faults. */
-static int watch_started;
 void runtime_re_watch_now(uint64_t address) {
-    if (!watch_started) { watch_started=1; watch_start(address); }
+    if (__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&watch_mutex);
+    if (!watch_started) watch_add_slot_locked(address, watch_bp_type(), 4);
+    pthread_mutex_unlock(&watch_mutex);
 }
-void runtime_re_watch_report(void) { if (watch_started) watch_drain(1); }
+void runtime_re_watch_write_now(uint64_t address) {
+    if (!address) return;
+    pthread_mutex_lock(&watch_mutex);
+    watch_add_slot_locked(address, HW_BREAKPOINT_W, 8);
+    pthread_mutex_unlock(&watch_mutex);
+}
+void runtime_re_watch_report(void) {
+    if (__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE)) watch_drain(1);
+}
 
 /* The GPU library's probes ask for a watchpoint once they know an address. */
 static uint64_t watch_requested;
-void runtime_re_watch(uint64_t address) { if (!watch_requested) watch_requested=address; }
+void runtime_re_watch(uint64_t address) { if (!watch_requested) watch_requested = address; }
 
 uint64_t bbgpu_camera_state(void);
 
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) {
     /* BB_RE_WATCH_CAMSTATE=1: the current camera's aspect ratio (+0x54): who reads it. */
-    static int camstate=-1;
-    if (camstate<0) { const char *e=bb_env("BB_RE_WATCH_CAMSTATE"); camstate=e && e[0]=='1'; }
-    if (camstate==1 && !watch_requested && bbgpu_camera_state()) runtime_re_watch(bbgpu_camera_state()+0x54);
+    static int camstate = -1;
+    if (camstate < 0) { const char *e = bb_env("BB_RE_WATCH_CAMSTATE"); camstate = e && e[0] == '1'; }
+    if (camstate == 1 && !watch_requested && bbgpu_camera_state()) runtime_re_watch(bbgpu_camera_state() + 0x54);
     /* BB_RE_WATCH_AT=<reads>: not before that many pad reads (threads made later, entering the
        world, are not watched). */
-    static long watch_at=-1;
-    if (watch_at<0) { const char *e=bb_env("BB_RE_WATCH_AT"); watch_at=e ? atol(e) : 3000; }
-    if (watch_requested && !watch_started && (long)reads>=watch_at) { watch_started=1; watch_start(watch_requested); }
-    if (watch_started) { watch_drain(0); return; }
+    static long watch_at = -1;
+    if (watch_at < 0) { const char *e = bb_env("BB_RE_WATCH_AT"); watch_at = e ? atol(e) : 3000; }
+    if (watch_requested && !__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE) && (long)reads >= watch_at) {
+        pthread_mutex_lock(&watch_mutex);
+        if (!watch_started) watch_add_slot_locked(watch_requested, watch_bp_type(), 4);
+        pthread_mutex_unlock(&watch_mutex);
+    }
+    if (__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE)) { watch_drain(0); return; }
     static const char *watch_env, *watch_addr; static int watch_checked;
-    if (!watch_checked) { watch_env=bb_env("BB_RE_WATCH"); watch_addr=bb_env("BB_RE_WATCH_ADDR"); watch_checked=1; }
+    if (!watch_checked) { watch_env = bb_env("BB_RE_WATCH"); watch_addr = bb_env("BB_RE_WATCH_ADDR"); watch_checked = 1; }
     if (!watch_env && !watch_addr) return;
-    if ((long)reads==watch_at) {
-        watch_start(watch_addr ? strtoull(watch_addr,NULL,0)
-                               : (uint64_t)(uintptr_t)pad_buffer+strtoull(watch_env,NULL,0));
-        watch_started=1;
+    if ((long)reads == watch_at) {
+        const uint64_t target = watch_addr ? strtoull(watch_addr, NULL, 0)
+                                           : (uint64_t)(uintptr_t)pad_buffer + strtoull(watch_env, NULL, 0);
+        pthread_mutex_lock(&watch_mutex);
+        if (!watch_started) watch_add_slot_locked(target, watch_bp_type(), 4);
+        pthread_mutex_unlock(&watch_mutex);
     }
 }
 #endif
