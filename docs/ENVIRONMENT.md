@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (302)
+## Tuning (303)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -322,6 +322,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
 | `BB_PIPELINE_CACHE` | =0: no pipeline cache on disk |
+| `BB_PIPELINE_DRAW_MEMO` | =0: a draw whose stage descriptors and programs still match the last selection runs its stage matches again; =2: the draw memo is checked against the full selection |
 | `BB_PIPELINE_MEMO` | =0: every draw selects its pipeline in full; =2: the remembered selection is checked against the full one |
 | `BB_PIPE_SIGNALS` | =0: the frame's cache work on the GPU thread instead of the recording thread |
 | `BB_PIPE_SPIN_US` | =N: microseconds the draw pipe's threads spin before sleeping |

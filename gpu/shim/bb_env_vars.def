@@ -326,6 +326,7 @@ BB_ENV(BB_PASS_WORKERS, TUNING, "=N (default 0 off; needs BB_PASS_MT=1): persist
 BB_ENV(BB_PENDING_DEDUP, TUNING, "=1: repeated pending notes of one packet by the single writer are raised once")
 BB_ENV(BB_PENDING_SUMMARY, TUNING, "=0: pending checks without the summary level")
 BB_ENV(BB_PIPELINE_CACHE, TUNING, "=0: no pipeline cache on disk")
+BB_ENV(BB_PIPELINE_DRAW_MEMO, TUNING, "=0: a draw whose stage descriptors and programs still match the last selection runs its stage matches again; =2: the draw memo is checked against the full selection")
 BB_ENV(BB_PIPELINE_MEMO, TUNING, "=0: every draw selects its pipeline in full; =2: the remembered selection is checked against the full one")
 BB_ENV(BB_PIPELINE_MEMO_WHY, DEBUG, "=1: the register words that change a draw's pipeline selection key most often")
 BB_ENV(BB_PIPE_SIGNALS, TUNING, "=0: the frame's cache work on the GPU thread instead of the recording thread")

@@ -271,6 +271,24 @@ private:
     // selected (a key can select a dozen mesh variants through the fetch shader permutation and
     // motion). The second table is why a v2 stage's shared pipeline no longer makes every draw
     // overwrite the same slot: the entries differ by their permutations.
+    /// BB_PIPELINE_DRAW_MEMO: 0 off, 1 on, 2 checking (GetGraphicsPipeline runs the full
+    /// selection too and compares the two results).
+    [[nodiscard]] static int DrawMemoMode();
+    /// A draw's stage state: the fingerprints of the dwords StageSpecialization::Matches reads
+    /// from the stage's descriptors and fetch shader (pipeline_select_fast.cpp), plus the v2
+    /// modules' constant-table formats, the motion state and the permutation pair. A draw whose
+    /// state matches one already selected takes its pipeline without running the matches.
+    struct RememberedVariant {
+        u64 vs_spec = 0;
+        u64 ps_spec = 0;
+        u64 fetch = 0;
+        const GraphicsPipeline* pipeline = nullptr; ///< null: an empty slot
+        u32 vs_perm = ~0u;
+        u32 ps_perm = ~0u;
+        u8 motion = 0;
+        u64 table_formats = 0;
+    };
+    static constexpr size_t RememberedDrawVariants = 4;
     struct RememberedHeader {
         RegsState::Key key{};
         Program* ps = nullptr;
@@ -278,6 +296,8 @@ private:
         Program* vs = nullptr;
         u64 vs_hash = 0;
         bool valid = false;
+        std::array<RememberedVariant, RememberedDrawVariants> variants{};
+        u8 variant_clock = 0;
     };
     struct RememberedEntry {
         RegsState::Key key{};
@@ -303,6 +323,17 @@ private:
     const GraphicsPipeline* TryRememberedSelection();
     void RememberSelection(const GraphicsPipeline* bine_pipeline);
     void ForgetRemembered();
+    /// The fingerprint of the descriptor dwords StageSpecialization::Matches compares (the V#s'
+    /// base addresses only where BufferCache::LayerPagedActive's paged test reads them). `capture`:
+    /// also resolve the draw's V#s into the snapshot the ring copies and vertex streams read, as
+    /// Matches would.
+    u64 StageDrawSpec(const Shader::Info& bine_info, Shader::DrawSharps* bine_capture) const;
+    /// The parsed fetch shader's compared fields (null: the stage has none).
+    static u64 FetchDrawSpec(const Shader::Gcn::FetchShaderData* bine_fetch);
+    void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,
+                             u64 bine_fetch, const GraphicsPipeline* bine_pipeline, u32 bine_vsPerm,
+                             u32 bine_psPerm, bool bine_motion, u64 bine_tableFormats);
+    u64 draw_memo_hits = 0, draw_memo_misses = 0;
     std::unique_ptr<RememberedHeader[]> remembered_headers;
     std::unique_ptr<RememberedEntry[]> remembered_entries;
     /// Round-robin insertion within a set.

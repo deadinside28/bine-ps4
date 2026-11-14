@@ -27,6 +27,207 @@ namespace Vulkan {
 using Shader::HwStage;
 using Shader::SwStage;
 
+int PipelineCache::DrawMemoMode() {
+    // BB_PIPELINE_DRAW_MEMO: 0 off, 1 on (default), 2 checking (the full selection runs too and
+    // the two results are compared).
+    static const int mode = [] {
+        int wanted = 1;
+        if (const char* env = bb_env("BB_PIPELINE_DRAW_MEMO"); env != nullptr && env[0] != '\0') {
+            wanted = env[0] == '0' ? 0 : (env[0] == '2' || std::strcmp(env, "verify") == 0) ? 2 : 1;
+        }
+        // The register key (RegsState) is the memo's key across draws: without it every draw
+        // selects in full and a "check" run would compare nothing.
+        if (wanted != 0 && RegsState::Mode() == 0) {
+            std::printf("Pipeline draw memo: BB_PIPELINE_DRAW_MEMO needs BB_PIPELINE_MEMO=1: off\n");
+            return 0;
+        }
+        return wanted;
+    }();
+    return mode;
+}
+
+namespace {
+void MixU64(u64& seed, u64 value) {
+    seed = HashCombine(seed, value);
+}
+
+/// The compared fields of the specialization entries, mixed one by one (no struct padding, no
+/// descriptor dwords the specialization does not read: those change per draw without changing a
+/// permutation). A digest equal to a variant's is what StageSpecialization::Matches would accept
+/// for that variant's state, apart from the fields the register key and the program identity
+/// already cover (instance step rates, list sizes, user-data mask).
+void MixVsAttrib(u64& hash, const Shader::VsAttribSpecialization& entry) {
+    // The divisor is the instance step rate registers, which the selection key hashes.
+    MixU64(hash, u64(entry.num_class) | (u64(entry.dst_select.array[0]) << 8) |
+                      (u64(entry.dst_select.array[1]) << 16) |
+                      (u64(entry.dst_select.array[2]) << 24) |
+                      (u64(entry.dst_select.array[3]) << 32));
+}
+
+void MixBuffer(u64& hash, const Shader::BufferSpecialization& entry) {
+    MixU64(hash, u64(entry.stride) | (u64(entry.is_formatted) << 32) |
+                      (u64(entry.swizzle_enable) << 33) | (u64(entry.data_format) << 34) |
+                      (u64(entry.num_format) << 40) | (u64(entry.index_stride) << 44) |
+                      (u64(entry.element_size) << 46) | (u64(entry.paged) << 48));
+    MixU64(hash, u64(entry.dst_select.array[0]) | (u64(entry.dst_select.array[1]) << 8) |
+                      (u64(entry.dst_select.array[2]) << 16) |
+                      (u64(entry.dst_select.array[3]) << 24) | (u64(entry.num_conversion) << 32));
+}
+
+void MixImage(u64& hash, const Shader::ImageSpecialization& entry, bool srgb_matters) {
+    MixU64(hash, u64(entry.type) | (u64(entry.is_integer) << 8) | (u64(entry.is_storage) << 9) |
+                      (u64(entry.is_cube) << 10) | (u64(entry.is_srgb && srgb_matters) << 11) |
+                      (u64(entry.num_conversion) << 16));
+    MixU64(hash, u64(entry.dst_select.array[0]) | (u64(entry.dst_select.array[1]) << 8) |
+                      (u64(entry.dst_select.array[2]) << 16) |
+                      (u64(entry.dst_select.array[3]) << 24) | (u64(entry.num_bindings) << 32));
+}
+
+void MixFmask(u64& hash, const Shader::FMaskSpecialization& entry) {
+    MixU64(hash, u64(entry.width) | (u64(entry.height) << 32));
+}
+
+void MixSampler(u64& hash, const Shader::SamplerSpecialization& entry) {
+    MixU64(hash, u64(entry.force_unnormalized) | (u64(entry.force_degamma) << 1));
+}
+} // namespace
+
+u64 PipelineCache::StageDrawSpec(const Shader::Info& info,
+                                 Shader::DrawSharps* capture) const {
+    using Specialization = Shader::StageSpecialization;
+    u64 hash = 0x5350454344524157ull; // "SPECDRW"
+    auto* sharp_buffers = capture != nullptr ? &capture->Buffers(info) : nullptr;
+    // Buffers: FillBuffer's compared fields. The V#'s base address enters only through the paged
+    // test, so a mesh buffer that moved does not miss.
+    for (size_t i = 0; i < info.buffers.size(); ++i) {
+        const auto sharp = info.buffers[i].GetSharp(info);
+        if (sharp_buffers != nullptr) {
+            sharp_buffers->sharps[i] = sharp;
+        }
+        Shader::BufferSpecialization entry{};
+        if (sharp) {
+            Specialization::FillBuffer(entry, info.buffers[i], sharp, profile, info.pgm_hash);
+        }
+        MixBuffer(hash, entry);
+    }
+    if (sharp_buffers != nullptr) {
+        sharp_buffers->info = &info;
+        sharp_buffers->count = static_cast<u32>(info.buffers.size());
+        sharp_buffers->valid = true;
+    }
+    // An image's sRGB number format is compared only where a sampler forces degamma
+    // (StageSpecialization::NormalizeSrgb), i.e. where the draw's own samplers say so.
+    bool srgb_matters = false;
+    for (const auto& desc : info.samplers) {
+        if (const auto sharp = desc.GetSharp(info)) {
+            srgb_matters |= sharp.force_degamma;
+        }
+    }
+    for (const auto& desc : info.images) {
+        const auto sharp = desc.GetSharp(info);
+        Shader::ImageSpecialization entry{};
+        if (sharp) {
+            Specialization::FillImage(entry, desc, sharp, info);
+        }
+        MixImage(hash, entry, srgb_matters);
+        // The v2 module's image sample class tells UInt from SInt (is_integer does not); the
+        // same T# otherwise declines the view the module declares.
+        MixU64(hash, sharp ? u64(::Gcn::GetNumberClass(sharp.GetNumberFmt())) : 0);
+    }
+    for (const auto& desc : info.fmasks) {
+        const auto sharp = desc.GetSharp(info);
+        Shader::FMaskSpecialization entry{};
+        if (sharp) {
+            Specialization::FillFmask(entry, sharp);
+        }
+        MixFmask(hash, entry);
+    }
+    for (const auto& desc : info.samplers) {
+        const auto sharp = desc.GetSharp(info);
+        Shader::SamplerSpecialization entry{};
+        if (sharp) {
+            Specialization::FillSampler(entry, sharp);
+        }
+        MixSampler(hash, entry);
+    }
+    // The vertex stage's fetch-shader attributes: FillVsAttrib's compared fields (its divisor is
+    // the instance step rate registers, which the selection key hashes).
+    const auto* fetch =
+        info.sw_stage == SwStage::Vertex ? Shader::Gcn::ParseFetchShaderRef(info) : nullptr;
+    if (fetch != nullptr) {
+        auto* sharp_attribs = capture != nullptr ? &capture->vertex_attributes : nullptr;
+        u32 attrib_count = 0;
+        for (const auto& attr : fetch->attributes) {
+            const auto sharp = attr.GetSharp(info);
+            if (sharp_attribs != nullptr && attrib_count < sharp_attribs->sharps.size()) {
+                sharp_attribs->sharps[attrib_count] = sharp;
+            }
+            Shader::VsAttribSpecialization entry{};
+            if (sharp) {
+                entry.num_class = ::Gcn::GetNumberClass(sharp.GetNumberFmt());
+                entry.dst_select = sharp.DstSelect();
+            }
+            MixVsAttrib(hash, entry);
+            // The v2 vertex module's typed load names the exact format and conversion (two
+            // formats of one number class are one v1 specialization, two v2 modules).
+            MixU64(hash, sharp ? u64(sharp.GetNumberFmt()) |
+                                     (u64(sharp.GetNumberConversion()) << 32)
+                               : 0);
+            ++attrib_count;
+        }
+        if (sharp_attribs != nullptr) {
+            sharp_attribs->info = &info;
+            sharp_attribs->count = attrib_count;
+            sharp_attribs->valid = true;
+        }
+    }
+    return hash;
+}
+
+u64 PipelineCache::FetchDrawSpec(const Shader::Gcn::FetchShaderData* fetch) {
+    u64 hash = 0x4645544348444154ull; // "FETCHDAT"
+    if (fetch == nullptr) {
+        MixU64(hash, 0x4E4F4E45ull); // "NONE"
+        return hash;
+    }
+    MixU64(hash, fetch->size);
+    MixU64(hash, u64(u8(fetch->vertex_offset_sgpr)) | (u64(u8(fetch->instance_offset_sgpr)) << 8));
+    for (const auto& attr : fetch->attributes) {
+        MixU64(hash, u64(attr.semantic) | (u64(attr.dest_vgpr) << 8) |
+                          (u64(attr.num_elements) << 16) | (u64(attr.sgpr_base) << 24) |
+                          (u64(attr.dword_offset) << 32) | (u64(attr.instance_data) << 40) |
+                          (u64(attr.inst_offset) << 48) | (u64(attr.data_format) << 56));
+        MixU64(hash, attr.num_format);
+    }
+    return hash;
+}
+
+void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u64 ps_spec,
+                                        u64 fetch, const GraphicsPipeline* pipeline, u32 vs_perm,
+                                        u32 ps_perm, bool motion, u64 table_formats) {
+    RememberedVariant* slot = nullptr;
+    for (size_t way = 0; way < RememberedDrawVariants; ++way) {
+        RememberedVariant& candidate = header.variants[way];
+        if (candidate.pipeline != nullptr && candidate.vs_spec == vs_spec &&
+            candidate.ps_spec == ps_spec && candidate.fetch == fetch &&
+            candidate.motion == u8(motion) && candidate.table_formats == table_formats) {
+            slot = &candidate;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        slot = &header.variants[header.variant_clock++ & (RememberedDrawVariants - 1)];
+    }
+    *slot = {.vs_spec = vs_spec,
+             .ps_spec = ps_spec,
+             .fetch = fetch,
+             .pipeline = pipeline,
+             .vs_perm = vs_perm,
+             .ps_perm = ps_perm,
+             .motion = u8(motion),
+             .table_formats = table_formats};
+}
+
 size_t PipelineCache::PermEntrySet(const RegsState::Key& key, u32 vs_perm, u32 ps_perm,
                                    bool motion) {
     // Both halves of the selection key and the pair of permutations: one pipeline per tuple.
@@ -57,9 +258,14 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         std::printf("Pipeline selection: %llu register resets, %.1f blocks a draw looked at, %.1f "
                     "hashed\n", (unsigned long long)select_regs->resets,
                     double(select_regs->blocks_seen) / all, double(select_regs->blocks_hashed) / all);
+        std::printf("Pipeline selection draw memo: %llu draws took their state's pipeline, %llu "
+                    "missed (BB_PIPELINE_DRAW_MEMO=%d)\n",
+                    (unsigned long long)draw_memo_hits, (unsigned long long)draw_memo_misses,
+                    DrawMemoMode());
         select_regs->resets = select_regs->blocks_seen = select_regs->blocks_hashed = 0;
         remembered_why = {};
         remembered_hits = remembered_misses = 0;
+        draw_memo_hits = draw_memo_misses = 0;
     }
     // A loaded injection may change under a remembered pipeline. Poll the files here too (the
     // scan keeps its own 400 ms throttle; the counter only keeps the clock and the lock off the
@@ -86,13 +292,14 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
     sel.motion = false;
     // As RefreshGraphicsKey has it when the stages are looked up: the targets' formats. Only the
     // color targets are read from the key here (BuildRuntimeInfo's fragment stage); the rest of
-    // the key is the full selection's.
+    // the key is the full selection's. Filled when the draw memo misses: its hit has no use for
+    // them.
     std::memset(sel.graphics_key.color_buffers.data(), 0, sizeof(sel.graphics_key.color_buffers));
-    FillColorTargets(regs, sel.graphics_key);
     // The program pair is looked up once per key (2 ways); the permutation pair and motion then
     // pick the pipeline (4 ways per tuple). A stage's check is the expensive part (the program's
     // SRT walk and the fetch shader parse), so it only runs while a header and its entry are not
     // both known.
+    const int draw_memo_mode = DrawMemoMode();
     Shader::Backend::Bindings binding{};
     Shader::DrawSharps* capture =
         Shader::DrawSharpsEnabled() ? &Shader::CurrentDrawSharps() : nullptr;
@@ -179,6 +386,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
     const size_t header_base = (select_key.low & (RememberedHeaderSets - 1)) * RememberedHeaderWays;
     bool any_header = false;
     bool matched_key = false;
+    bool filled_targets = false;
     u32 reason = 2;
     for (size_t way = 0; way < RememberedHeaderWays; ++way) {
         RememberedHeader& h = remembered_headers[header_base + way];
@@ -198,32 +406,104 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         std::span<const u32> ps_code;
         std::span<const u32> vs_code;
         u32 way_reason = 2;
-        // The permutations are selected for the draw's motion state (BuildRuntimeInfo carries
-        // it), and motion is decided from the vertex program's resources: refresh that program
-        // first, so both stages below are matched with the state set. The vertex match then
-        // reuses the refreshed info.
-        u32 vs_status = 0;
-        bool motion = false;
+        // Both stages' programs and refreshed infos: motion (decided from the vertex program's
+        // resources, `sel.motion` both stages are specialized for) and the draw memo's
+        // fingerprints read them before any match. A stage's match below reuses them.
+        std::optional<Shader::ShaderParams> ps_params;
         std::optional<Shader::ShaderParams> vs_params;
-        if (h.vs != nullptr) {
-            vs_status = precheck_stage(h.vs, h.vs_hash, HwStage::Vertex, vs_params);
-            motion = vs_status == 0 && MotionPossible(regs) && MotionWanted(&h.vs->info);
-        }
-        sel.motion = motion;
-        // The stage order of RememberSelection: Fragment first, then Vertex.
+        u32 ps_status = 0;
+        u32 vs_status = 0;
         if (h.ps != nullptr) {
-            if ((way_reason = match_stage(h.ps, h.ps_hash, HwStage::Fragment, SwStage::Fragment,
-                                          true, ps_perm, ps_code, std::nullopt)) != 0) {
-                if (way_reason == 2) {
-                    h.valid = false; // the memory the program was in holds something else
-                }
-                reason = way_reason;
-                continue;
-            }
+            ps_status = precheck_stage(h.ps, h.ps_hash, HwStage::Fragment, ps_params);
         } else {
             const auto* pgm = regs.ProgramForStage(u32(HwStage::Fragment));
             if (pgm != nullptr && pgm->Address<u32*>() != nullptr) {
                 reason = 3; // the key hashes the PS program: this way is another pair's
+                continue;
+            }
+        }
+        bool motion = false;
+        if (h.vs != nullptr) {
+            vs_status = precheck_stage(h.vs, h.vs_hash, HwStage::Vertex, vs_params);
+            motion = vs_status == 0 && MotionPossible(regs) && MotionWanted(&h.vs->info);
+        } else {
+            const auto* pgm = regs.ProgramForStage(u32(HwStage::Vertex));
+            if (pgm != nullptr && pgm->Address<u32*>() != nullptr) {
+                reason = 3;
+                continue;
+            }
+        }
+        sel.motion = motion;
+        // The draw memo: the programs, the registers and every dword the stage matches read
+        // (the V#/T#/S# tables and the fetch shader) still name a selection this state made
+        // before: take its pipeline without the matches. The fingerprint also resolves the
+        // draw's V#s into the snapshot the ring copies and vertex streams read, as Matches
+        // would.
+        bool have_spec = false;
+        u64 vs_spec = 0, ps_spec = 0, fetch_spec = 0, spec_table_formats = 0;
+        if (draw_memo_mode != 0 && h.vs != nullptr && vs_status == 0 &&
+            (h.ps == nullptr || ps_status == 0)) {
+            vs_spec = StageDrawSpec(h.vs->info, capture);
+            ps_spec = h.ps != nullptr ? StageDrawSpec(h.ps->info, capture) : 0;
+            fetch_spec = FetchDrawSpec(Shader::Gcn::ParseFetchShaderRef(h.vs->info));
+            // The v2 modules lower the formats of the V#s the shader reads from constant tables;
+            // those come from the draw's flattened user data, which the register key ignores.
+            // The entry below names them, so a memo hit must name them too.
+            spec_table_formats = ShaderV2::TableFormatsState(h.vs->info, vs_params->code);
+            if (h.ps != nullptr) {
+                spec_table_formats =
+                    HashCombine(spec_table_formats,
+                                ShaderV2::TableFormatsState(h.ps->info, ps_params->code));
+            }
+            have_spec = true;
+            for (size_t variant = 0; variant < RememberedDrawVariants; ++variant) {
+                const RememberedVariant& v = h.variants[variant];
+                // The variant holds one pipeline for one full stage state: the descriptors and
+                // fetch shader, the permutation pair, motion and the v2 table formats.
+                if (v.pipeline == nullptr || v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
+                    v.fetch != fetch_spec || v.motion != u8(motion) ||
+                    v.table_formats != spec_table_formats) {
+                    continue;
+                }
+                if (v.vs_perm >= h.vs->modules.size() ||
+                    (h.ps != nullptr && v.ps_perm >= h.ps->modules.size())) {
+                    continue;
+                }
+                sel.motion = v.motion != 0;
+                ++remembered_hits;
+                ++draw_memo_hits;
+                BbGameAsync::PublishProgram(h.vs->info.pgm_base, h.vs->info,
+                                            h.vs->modules[v.vs_perm].spec.fetch_shader_data);
+                if (h.ps != nullptr) {
+                    BbGameAsync::PublishProgram(h.ps->info.pgm_base, h.ps->info,
+                                                h.ps->modules[v.ps_perm].spec.fetch_shader_data);
+                }
+                return v.pipeline;
+            }
+            ++draw_memo_misses;
+        }
+        if (!filled_targets) {
+            FillColorTargets(regs, sel.graphics_key);
+            filled_targets = true;
+        }
+        // The stage order of RememberSelection: Fragment first, then Vertex. A stage whose
+        // program check above failed (another program at the address, or a fetch shader that
+        // does not decode) must not run a match against the stale info: the prechecked params
+        // would skip the hash check and the way could select the old program's pipeline.
+        if (h.ps != nullptr) {
+            if (ps_status != 0) {
+                if (ps_status == 2) {
+                    h.valid = false; // the memory the program was in holds something else
+                }
+                reason = ps_status;
+                continue;
+            }
+            if ((way_reason = match_stage(h.ps, h.ps_hash, HwStage::Fragment, SwStage::Fragment,
+                                          false, ps_perm, ps_code, ps_params)) != 0) {
+                if (way_reason == 2) {
+                    h.valid = false;
+                }
+                reason = way_reason;
                 continue;
             }
         }
@@ -243,25 +523,22 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 reason = way_reason;
                 continue;
             }
-        } else {
-            const auto* pgm = regs.ProgramForStage(u32(HwStage::Vertex));
-            if (pgm != nullptr && pgm->Address<u32*>() != nullptr) {
-                reason = 3;
-                continue;
-            }
         }
         // The pipeline the pair selected for this permutation pair and motion state. v2 stages
         // share one GraphicsPipeline across many v1 permutations: the entry, not the programs,
         // names it.
         // The formatted V#s the stages read from constant tables are module content the
-        // permutations do not name (ShaderV2::TableFormatsState); zero for most programs.
-        u64 table_formats = 0;
-        if (h.vs != nullptr) {
-            table_formats = ShaderV2::TableFormatsState(h.vs->info, vs_code);
-        }
-        if (h.ps != nullptr) {
-            table_formats = HashCombine(table_formats,
-                                        ShaderV2::TableFormatsState(h.ps->info, ps_code));
+        // permutations do not name (ShaderV2::TableFormatsState); zero for most programs. The
+        // memo computed the same pair from the same params above.
+        u64 table_formats = spec_table_formats;
+        if (!have_spec) {
+            if (h.vs != nullptr) {
+                table_formats = ShaderV2::TableFormatsState(h.vs->info, vs_code);
+            }
+            if (h.ps != nullptr) {
+                table_formats = HashCombine(table_formats,
+                                            ShaderV2::TableFormatsState(h.ps->info, ps_code));
+            }
         }
         const size_t entry_base =
             PermEntrySet(select_key, vs_perm, ps_perm, motion) * RememberedEntryWays;
@@ -274,6 +551,10 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             }
             sel.motion = motion;
             ++remembered_hits;
+            if (have_spec) {
+                RememberDrawVariant(h, vs_spec, ps_spec, fetch_spec, e.pipeline, vs_perm, ps_perm,
+                                    motion, table_formats);
+            }
             return e.pipeline;
         }
         // An unseen (permutation pair, motion) tuple: the full selection runs once and
@@ -387,19 +668,31 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         }
     }
     if (header == nullptr) {
+        // A slot of another pair (or an invalid one): its learned draw variants are not this
+        // pair's states.
         header = &remembered_headers[header_base +
                                      (remembered_header_clock[header_set]++ &
                                       (RememberedHeaderWays - 1))];
+        *header = {};
     }
-    *header = {.key = select_key,
-               .ps = ps_prog,
-               .ps_hash = ps_hash,
-               .vs = vs_prog,
-               .vs_hash = vs_hash,
-               .valid = true};
+    // The same pair's header keeps the variants learned for its other draw states.
+    header->key = select_key;
+    header->ps = ps_prog;
+    header->ps_hash = ps_hash;
+    header->vs = vs_prog;
+    header->vs_hash = vs_hash;
+    header->valid = true;
     // The same pipeline selected again (the common case) updates its entry in place; otherwise
     // round-robin within the set keeps the pairs that share a select_key.
     const bool motion = sel.motion;
+    if (DrawMemoMode() != 0) {
+        // The draw memo's next hit takes these stage states straight to `pipeline`.
+        const u64 vs_spec = StageDrawSpec(vs_prog->info, nullptr);
+        const u64 ps_spec = ps_prog != nullptr ? StageDrawSpec(ps_prog->info, nullptr) : 0;
+        const u64 fetch_spec = FetchDrawSpec(Shader::Gcn::ParseFetchShaderRef(vs_prog->info));
+        RememberDrawVariant(*header, vs_spec, ps_spec, fetch_spec, pipeline, vs_perm, ps_perm,
+                            motion, table_formats);
+    }
     const size_t entry_set = PermEntrySet(select_key, vs_perm, ps_perm, motion);
     const size_t entry_base = entry_set * RememberedEntryWays;
     for (size_t way = 0; way < RememberedEntryWays; ++way) {
