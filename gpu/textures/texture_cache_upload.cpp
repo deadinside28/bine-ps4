@@ -40,11 +40,14 @@ u64 UploadBudgetBytes() {
 }
 
 /// This frame's image upload bytes (RefreshImage runs under the texture cache's lock).
+/// Rolls with presented frames (frame_number), not gpu_frames: gpu_frames only moves on a
+/// display pass (which previously stayed 0 with BB_UPSCALER=none), stalling partial mip uploads
+/// permanently after the first 32 MiB budget.
 struct UploadBudget {
     u64 frame = ~0ull;
     u64 spent = 0;
     void Roll() {
-        const u64 now = BbStats::gpu_frames.load(std::memory_order_relaxed);
+        const u64 now = BbStats::frame_number.load(std::memory_order_relaxed);
         if (now != frame) {
             frame = now;
             spent = 0;
