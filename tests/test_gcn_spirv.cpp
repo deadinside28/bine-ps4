@@ -117,7 +117,7 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
               const Spirv::FragmentStageInfo* fragment = nullptr, bool table = false,
               const Inject::Program* injection = nullptr,
               const Spirv::BindlessInfo* bindless = nullptr, bool table_draw_id = false,
-              u64 program_hash = 0) {
+              u64 program_hash = 0, const Spirv::ReadyInfo* ready = nullptr) {
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(insts, cfg, &cfg_error)) {
@@ -161,7 +161,7 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
     if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
                          subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
                          false, true, nullptr, injection, bindless, table, table_draw_id,
-                         program_hash)) {
+                         program_hash, ready)) {
         if (refusal_expected) {
             return false;
         }
@@ -4704,7 +4704,10 @@ void TestMultistageSet0Bindings() {
            "multistage: a ninth buffer of a tessellation stage is refused");
 }
 
+#include "gcn_ready_cases.h"
+
 int main() {
+    TestReadyModules();
     TestMultiWordScalarLoad();
     TestProgramNameSource();
     TestSelectionWithPhi();
