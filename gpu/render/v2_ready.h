@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2: GPU-side "ready" draw state manager (BB_V2_READY). Owns the Set 2
-// descriptor set/layout, shared 160-byte push pipeline layout, open-addressed 8-way T#/S# GPU
+// descriptor set/layout, shared 168-byte push pipeline layout, open-addressed 8-way T#/S# GPU
 // hash tables, host miss/miss-epoch handling, and pass-boundary coherence.
 #pragma once
 
@@ -79,6 +79,8 @@ void Shutdown() noexcept;
 [[nodiscard]] vk::DescriptorSet Set() noexcept;
 [[nodiscard]] vk::DeviceAddress ZeroBda() noexcept;
 [[nodiscard]] u32 CurrentEpoch() noexcept;
+[[nodiscard]] u32 PublishedEpoch() noexcept;
+[[nodiscard]] u32 PublishedTableMasks() noexcept;
 [[nodiscard]] u64 WarmupEpoch() noexcept;
 [[nodiscard]] u64 PublishedSeq() noexcept;
 [[nodiscard]] bool IsPublishedSeqCovered(u64 required_seq) noexcept;

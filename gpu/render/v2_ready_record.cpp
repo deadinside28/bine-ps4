@@ -26,13 +26,14 @@ void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push
     }
     state.push_pass_epoch = state.set0_pass_epoch = 0;
     struct Batch {
-        std::array<u32, 40> words;
+        std::array<u32, 42> words;
         u32 changed = 0;
         bool bind_set1 = false;
         bool bind_set2 = false;
     } batch;
+    static_assert(sizeof(push) == sizeof(batch.words));
     std::memcpy(batch.words.data(), &push, sizeof(push));
-    static constexpr std::array<u32, 4> ends{0, 16, 32, 40};
+    static constexpr std::array<u32, 4> ends{0, 16, 32, 42};
     for (u32 block = 0; block < 3; ++block) {
         const u32 first = ends[block], count = ends[block + 1] - first;
         const u64 mask = ((u64{1} << count) - 1) << first;

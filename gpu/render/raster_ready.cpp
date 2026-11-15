@@ -61,6 +61,8 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     const auto zero = V2Ready::ZeroBda();
     push.zero_bda_lo = u32(zero);
     push.zero_bda_hi = u32(zero >> 32);
+    push.table_epoch = V2Ready::PublishedEpoch();
+    push.table_masks = V2Ready::PublishedTableMasks();
     V2Ready::MarkBoundThisPass();
     V2Ready::RecordPushes(scheduler, push);
     BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);

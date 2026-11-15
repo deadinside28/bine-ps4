@@ -102,6 +102,9 @@ struct State {
 
     std::mutex mutex;
     std::atomic<u32> current_epoch{1};
+    std::atomic<u32> published_epoch{1};
+    std::atomic<u32> published_table_masks{
+        ReadyPackTableMasks(ReadyImageSets - 1u, ReadySamplerSets - 1u)};
     std::atomic<u32> extra_epoch_salt{0};
     std::atomic<u64> warmup_epoch{1};
     std::atomic<u64> invalidation_epoch{1};
@@ -695,6 +698,9 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     ctrl.zero_bda_lo = u32(created->zero_bda & 0xFFFFFFFFull);
     ctrl.zero_bda_hi = u32(created->zero_bda >> 32);
     created->current_epoch.store(ctrl.epoch, std::memory_order_relaxed);
+    created->published_epoch.store(ctrl.epoch, std::memory_order_relaxed);
+    created->published_table_masks.store(
+        ReadyPackTableMasks(ctrl.image_set_mask, ctrl.sampler_set_mask), std::memory_order_relaxed);
     runtime.UpdateBuffer(created->control_buffer.get(), 0,
                          std::span<const u8>{reinterpret_cast<const u8*>(&ctrl), sizeof(ctrl)});
 
@@ -749,6 +755,20 @@ u32 CurrentEpoch() noexcept {
         return 0;
     }
     return state->current_epoch.load(std::memory_order_acquire);
+}
+
+u32 PublishedEpoch() noexcept {
+    if (!Available()) {
+        return 0;
+    }
+    return state->published_epoch.load(std::memory_order_acquire);
+}
+
+u32 PublishedTableMasks() noexcept {
+    if (!Available()) {
+        return 0;
+    }
+    return state->published_table_masks.load(std::memory_order_acquire);
 }
 
 u64 WarmupEpoch() noexcept {
@@ -1204,6 +1224,10 @@ void FlushDirtyTables(bool inside_pass) {
     }
 
     s.dirty_any = false;
+    s.published_epoch.store(s.current_epoch.load(std::memory_order_relaxed),
+                            std::memory_order_release);
+    s.published_table_masks.store(ReadyPackTableMasks(s.image_sets - 1u, s.sampler_sets - 1u),
+                                  std::memory_order_release);
     const u64 flushed_seq = std::exchange(s.dirty_max_seq, 0);
     const u64 staged_seq = std::exchange(s.staged_published_seq, 0);
     UpdatePendingFlushFlagLocked(s);
@@ -1713,6 +1737,10 @@ void InitializeForUnitTest() noexcept {
     Shutdown();
     auto created = std::make_unique<State>();
     created->current_epoch.store(1, std::memory_order_relaxed);
+    created->published_epoch.store(1, std::memory_order_relaxed);
+    created->published_table_masks.store(
+        ReadyPackTableMasks(created->image_sets - 1u, created->sampler_sets - 1u),
+        std::memory_order_relaxed);
     created->shadow_images.resize(u64(created->image_sets) * ReadyImageWays);
     created->image_tags.resize(u64(created->image_sets) * ReadyImageWays);
     created->dirty_image_buckets.assign(created->image_sets, 0);
