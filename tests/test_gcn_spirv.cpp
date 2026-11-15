@@ -1069,7 +1069,7 @@ void TestSampleInterpCapability() {
 
     Spirv::FragmentStageInfo fragment;
     fragment.persp_sample = true;
-    fragment.supports_amd = true;
+    fragment.barycentrics = Spirv::BarycentricMode::Amd;
     fragment.num_inputs = 1;
     fragment.inputs[0].location = 0;
 
@@ -1198,7 +1198,7 @@ void TestInterpQualifierModes() {
         fragment.linear_center = linear_center;
         fragment.persp_centroid = persp_centroid;
         // The P2 source VGPR is an entry value: reading it needs the AMD barycentric builtins.
-        fragment.supports_amd = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Amd;
         return Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
                         nullptr, nullptr, false, nullptr, nullptr, &fragment);
     };
@@ -2851,6 +2851,166 @@ void TestVertexExportMap() {
         Expect(converted == expected,
                "runtime export map matches PA_CL_VS_OUT_CNTL (kill flag dropped)");
     }
+}
+
+// Whether a module decorates some variable with a Location.
+bool HasLocation(std::span<const u32> words, u32 location) {
+    for (const SpvOp& deco : FindOps(words, spv::Op::OpDecorate)) {
+        if (deco.count >= 3 && deco.operands[1] == u32(spv::Decoration::Location) &&
+            deco.operands[2] == location) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TestKhrManualInterpolation() {
+    // A Turing-or-later NVIDIA host (and Intel, RADV) has SPV_KHR_fragment_shader_barycentric but
+    // not AMD's explicit vertex parameters: the old frontend interpolates by hand there,
+    // (P1-P0)*I+P0 and (P2-P0)*J+dst (frontend/translate/vector_interpolation.cpp), from one
+    // PerVertexKHR array per input. KHR's barycentrics are three weights, so the GCN I/J pair
+    // reads components 1 and 2 (the AMD builtins carry the two directly).
+    auto generate = [](bool centroid, bool sample, bool nopersp, std::vector<u32>& words,
+                       Spirv::Error& error) {
+        GcnInst p1 = Make("V_INTERP_P1_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p1.control.vintrp.attr = 0;
+        p1.control.vintrp.chan = 1;
+        Src(p1, 0, OperandField::VectorGPR, 0);
+        Dst(p1, 0, OperandField::VectorGPR, 4);
+        GcnInst p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p2.control.vintrp.attr = 0;
+        p2.control.vintrp.chan = 2;
+        Src(p2, 0, OperandField::VectorGPR, 1);
+        Dst(p2, 0, OperandField::VectorGPR, 4);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{p1, p2, end};
+
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = !centroid && !sample && !nopersp;
+        fragment.persp_centroid = centroid;
+        fragment.persp_sample = sample;
+        fragment.linear_center = nopersp;
+        fragment.barycentrics = Spirv::BarycentricMode::Khr;
+        fragment.manual_interpolation = true;
+        return Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                        nullptr, nullptr, false, nullptr, nullptr, &fragment);
+    };
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(false, false, false, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR manual interp: module validates");
+        Expect(HasCapability(words, spv::Capability::FragmentBarycentricKHR),
+               "KHR manual interp: FragmentBarycentricKHR declared");
+        Expect(HasBuiltIn(words, spv::BuiltIn::BaryCoordKHR),
+               "KHR manual interp: BaryCoordKHR read");
+        Expect(HasDecoration(words, spv::Decoration::PerVertexKHR),
+               "KHR manual interp: PerVertexKHR array");
+        Expect(!HasCapability(words, spv::Capability::InterpolationFunction),
+               "KHR manual interp: no interpolation function");
+        ExpectEq(CountOpcode(words, spv::Op::OpFSub), 2,
+                 "KHR manual interp: (P1-P0) and (P2-P0) both subtracted");
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(true, false, false, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR centroid interp: module validates");
+        Expect(HasBuiltIn(words, spv::BuiltIn::BaryCoordKHR),
+               "KHR centroid interp: BaryCoordKHR read");
+        Expect(HasCapability(words, spv::Capability::InterpolationFunction),
+               "KHR centroid interp: InterpolationFunction declared");
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(false, true, false, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR sample interp: module validates");
+        Expect(HasCapability(words, spv::Capability::InterpolationFunction),
+               "KHR sample interp: InterpolationFunction declared");
+        Expect(HasCapability(words, spv::Capability::SampleRateShading),
+               "KHR sample interp: SampleRateShading declared");
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(false, false, true, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR no-perspective interp: module validates");
+        Expect(HasBuiltIn(words, spv::BuiltIn::BaryCoordNoPerspKHR),
+               "KHR no-perspective interp: BaryCoordNoPerspKHR read");
+        Expect(!HasBuiltIn(words, spv::BuiltIn::BaryCoordKHR),
+               "KHR no-perspective interp: no perspective builtin");
+    }
+}
+
+void TestVertexClipDistanceEmulation() {
+    // A host without the clip-distance built-in (NVIDIA): the four distances are one vec4
+    // varying at Location 0 (the old backend's cldist_attr0) and every other output moves one
+    // location up. The fragment module reads the same varying (the next test).
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    Spirv::VertexExportMap map;
+    map.position[1][0] = {Spirv::ExportOutput::ClipDistance, 0};
+    Spirv::VertexStageInfo vertex;
+    vertex.clip_distance_emulation = true;
+    const std::vector<GcnInst> insts{MakeExp(12, 0xF), MakeExp(14, 0x1), MakeExp(32, 0xF), end};
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, &map, 64, nullptr, nullptr,
+                  false, nullptr, &vertex)) {
+        return;
+    }
+    Expect(Validate(words), "emulated clip distances: vertex module validates");
+    Expect(HasLocation(words, 0), "emulated clip distances: the varying at Location 0");
+    Expect(HasLocation(words, 1), "emulated clip distances: the parameter moved up one");
+    Expect(!HasLocation(words, 2), "emulated clip distances: no unshifted parameter output");
+    Expect(!HasCapability(words, spv::Capability::ClipDistance),
+           "emulated clip distances: no ClipDistance built-in");
+}
+
+void TestFragmentClipDistanceEmulation() {
+    // The fragment side of the same host: the input at Location 0 is the four distances, every
+    // interpolant moves one location up (SPI_PS_INPUT_CNTL.OFFSET 2 -> Location 3 here) and an
+    // invocation outside a plane becomes a helper invocation instead of a whole-pipeline kill.
+    GcnInst p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+    p2.control.vintrp.attr = 0;
+    p2.control.vintrp.chan = 1;
+    Src(p2, 0, OperandField::VectorGPR, 0);
+    Dst(p2, 0, OperandField::VectorGPR, 4);
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{p2, end};
+
+    Spirv::FragmentStageInfo fragment;
+    fragment.num_inputs = 1;
+    fragment.inputs[0].location = 2;
+    fragment.persp_center = true;
+    fragment.barycentrics = Spirv::BarycentricMode::Amd;
+    fragment.clip_distance_emulation = true;
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, nullptr, &fragment)) {
+        return;
+    }
+    Expect(Validate(words), "emulated clip distances: fragment module validates");
+    Expect(HasLocation(words, 0), "emulated clip distances: reads the varying at Location 0");
+    Expect(HasLocation(words, 3), "emulated clip distances: offset 2 forms Location 3");
+    Expect(!HasLocation(words, 2), "emulated clip distances: nothing stays at offset 2");
+    Expect(HasCapability(words, spv::Capability::DemoteToHelperInvocation),
+           "emulated clip distances: DemoteToHelperInvocation declared");
+    ExpectEq(CountOpcode(words, spv::Op::OpDemoteToHelperInvocationEXT), 1,
+             "emulated clip distances: one demote for the four planes");
 }
 
 GcnInst ScalarMask(u32 dst, u32 mask) {
@@ -5103,7 +5263,7 @@ void TestTableWritableAndFormattedModule() {
     {
         Spirv::FragmentStageInfo fragment;
         fragment.persp_center = true;
-        fragment.supports_amd = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Amd;
         fragment.num_inputs = 1;
         fragment.inputs[0].location = Shader::AbiV2::TableRowLocation;
         const std::array<u32, 4> interp_and_store{0xC8110000u, 0xE0701000u, 0x80010100u,
@@ -5150,6 +5310,9 @@ int main() {
     TestFlatInterpInput();
     TestFlatMovInterp();
     TestInterpQualifierModes();
+    TestKhrManualInterpolation();
+    TestVertexClipDistanceEmulation();
+    TestFragmentClipDistanceEmulation();
     TestTypedBufferFormats();
     TestFormattedBufferFormats();
     TestNullBufferFormat();
