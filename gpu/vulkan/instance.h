@@ -135,8 +135,8 @@ public:
         return properties.limits.maxComputeSharedMemorySize;
     }
     /// The subgroup size the port builds for: the driver's, or 32 under BB_EMULATE_NV_LIMITS
-    /// (NVIDIA's). The shader translators, the pipeline cache's profile and the pipelines take it
-    /// from here, so one switch changes all of them together.
+    /// (NVIDIA's). The shader translators and the pipeline cache's profile take it from here; the
+    /// pipelines' required size is WaveSize(), which asks the driver which stages accept it.
     u32 SubgroupSize() const {
         return subgroup_size;
     }

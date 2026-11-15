@@ -12,9 +12,9 @@
 
 namespace Vulkan::NvEmulation {
 
-/// BB_EMULATE_NV_LIMITS=1 (reads the variable once). It turns BB_IMITATE_NVIDIA on unless the
-/// caller already chose it: the driver ID, the alignments, the missing format features and the
-/// guest-memory path are that mode's.
+/// BB_EMULATE_NV_LIMITS=1 (reads the variable once). It turns BB_IMITATE_NVIDIA on, overriding a
+/// contrary value with a line in the log: the driver ID, the alignments, the missing format
+/// features and the guest-memory path are that mode's.
 [[nodiscard]] bool Enabled();
 
 /// Whether the emulation hides this device extension: every VK_AMD_* one (VK_AMD_buffer_marker,
