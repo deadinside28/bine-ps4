@@ -3438,6 +3438,20 @@ void TestSplitComputeWave() {
         }
     }
 
+    auto word = Make("S_ANDN2_B32", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(word, 0, OperandField::ExecLo, 0);
+    Src(word, 1, OperandField::VccLo, 0);
+    Dst(word, 0, OperandField::ScalarGPR, 8);
+    // For a partial subgroup VCC=live and EXEC=low32 helpers. The only remaining bits
+    // are absent/helper-only; SCC must not keep the waterfall loop alive for those bits.
+    const std::vector<GcnInst> low_loop{init, cmp, word, Branch("S_CBRANCH_SCC1", -2), end};
+    if (BuildPipeline(low_loop, cfg, dom, tree, ir)) {
+        const auto low_plan = Plan::BuildPlan(ir);
+        Expect(Spirv::Generate(ir, cfg, dom, tree, low_plan, Spirv::Stage::Fragment,
+                               words, &error, nullptr, 32) && Validate(words),
+               "fragment32: B32 saved mask SCC loop validates");
+    }
+
     // The same wave operation under scalar control is legal for a single logical wave;
     // with several waves it requires a workgroup-uniformity proof and must fail closed.
     const std::vector<GcnInst> controlled{Branch("S_CBRANCH_SCC1", 1), cmp, first, end};
