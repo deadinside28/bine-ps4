@@ -382,6 +382,7 @@ public:
     [[nodiscard]] bool PostQueued() const {
         return post_thread && !post_thread->Idle();
     }
+    void PublishReadyResources();
 
 private:
     struct DrawBindingContext;
@@ -705,6 +706,8 @@ private:
                         const VideoCore::Image::Binding& bine_binding, bool bine_isStorage);
     void ForceAnisotropy(Gcn::Sampler& bine_sharp, bool bine_isDepth,
                          const DrawBindingContext& bine_ctx) const;
+    void ForceAnisotropy(Gcn::Sampler& bine_sharp, bool bine_isDepth,
+                         bool bine_pipelineIsCompute) const;
     /// BB_ANISO asks for more anisotropy and the game's samplers are not kept
     /// (BbToggle::ForcedAniso): the binders skip ForceAnisotropy entirely, not just its body.
     static bool ForceAnisoWanted() noexcept;

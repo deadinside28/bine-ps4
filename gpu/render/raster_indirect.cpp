@@ -422,9 +422,6 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     if (split_verify) {
         CaptureDrawSplit(ctx);
     }
-    // Vertex/index resolution can publish a new mirror into the page table. Publish all
-    // events and order their uploads before deciding the pass's dynamic-state boundary.
-    if (pipeline->UsesReady()) V2Ready::PreparePass(*this);
     draw_jitter = {};
     // BB_INF_TAA_JITTER: the scene's sub-pixel shift is a viewport offset, not a changed
     // projection matrix. It moves every rasterized draw by the same fraction of a pixel, whether
@@ -443,6 +440,17 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         draw_jitter = upscaler->Jitter();
     }
     const RenderState& draw_state = state;
+    if (V2Ready::Available() &&
+        (!scheduler.IsRendering() || scheduler.WillBeginRendering(draw_state) ||
+         (pipeline->UsesReady() && V2Ready::HasPendingWork()))) {
+        if (scheduler.IsRendering()) {
+            scheduler.EndRendering();
+        }
+        // Vertex/index resolution can publish a new mirror into the page table, and Ready
+        // admissions/modified textures can enqueue barriers or table updates. Prepare outside any
+        // active render pass before deciding the pass's dynamic-state and PendingPassCut boundary.
+        V2Ready::PreparePass(*this);
+    }
     // A new render pass sets its viewports and scissors again, even when the state tracker has
     // them already: single frames were drawn with the 960x540 viewport of the passes before (the
     // final picture in the top-left quarter, black around it; docs/Flicker_video_2026-10-17.ru.md).

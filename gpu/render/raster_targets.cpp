@@ -9,6 +9,7 @@
 #include "render/raster_internal.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 #include "shim/bb_env.h"
 #include "upscale/upscaler_hints.h"
 #include "upscale/v2_camera_tracker.h"
@@ -171,6 +172,7 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
             bine_colBuf, bine_hint));
         auto& bine_image = texture_cache.GetImage(image_id);
         bine_image.BindingState().is_target = 1u;
+        V2Ready::NoteWrittenTarget(image_id);
     }
 
     if ((bine_regs.depth_control.depth_enable && bine_regs.depth_buffer.DepthValid()) ||
@@ -192,6 +194,10 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
             bine_tag, bine_regs.depth_buffer, bine_regs.depth_view, bine_regs.depth_control, bine_htileAddress, bine_hint));
         auto& bine_image = texture_cache.GetImage(image_id);
         bine_image.BindingState().is_target = 1u;
+        if (bine_regs.depth_control.depth_write_enable ||
+            (bine_image.info.props.has_stencil && bine_regs.depth_control.stencil_enable)) {
+            V2Ready::NoteWrittenTarget(image_id);
+        }
     } else {
         bine_dbDesc.first = {};
     }
@@ -337,6 +343,7 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             if (bine_imageId) {
                 texture_cache.MarkFound(bine_imageId);
                 texture_cache.GetImage(bine_imageId).BindingState().is_target = 1u;
+                V2Ready::NoteWrittenTarget(bine_imageId);
             }
         }
     }
@@ -348,7 +355,12 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
         bine_boundImages.emplace_back(bine_dbDesc.first);
         if (bine_dbDesc.first) {
             texture_cache.MarkFound(bine_dbDesc.first);
-            texture_cache.GetImage(bine_dbDesc.first).BindingState().is_target = 1u;
+            auto& db_img = texture_cache.GetImage(bine_dbDesc.first);
+            db_img.BindingState().is_target = 1u;
+            if (bine_regs.depth_control.depth_write_enable ||
+                (db_img.info.props.has_stencil && bine_regs.depth_control.stencil_enable)) {
+                V2Ready::NoteWrittenTarget(bine_dbDesc.first);
+            }
         }
     } else {
         bine_dbDesc.first = {};
@@ -785,6 +797,7 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             bine_image = &texture_cache.GetImage(image_id);
         }
         texture_cache.UpdateImage(image_id);
+        V2Ready::NoteWrittenTarget(image_id);
         runtime.SetBackingSamples(bine_image, bine_key.color_samples[bine_cb]);
         const auto& bine_view = texture_cache.FindRenderTarget(image_id, desc);
         const u32 bine_slice = bine_view.info.range.base.layer;
@@ -894,6 +907,10 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
     const bool bine_hasStencil = bine_image.info.props.has_stencil;
     const bool bine_storage = bine_desc.view_info.is_storage;
     const bool bine_stencilWrite = bine_hasStencil && bine_regs.depth_control.stencil_enable && !bine_storage;
+    if (bine_regs.depth_control.depth_write_enable || bine_stencilWrite || bine_isDepthClear ||
+        bine_isStencilClear) {
+        V2Ready::NoteWrittenTarget(bine_imageId);
+    }
     const auto bine_layout = bine_storage ? (bine_hasStencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                : vk::ImageLayout::eDepthAttachmentOptimal)
                         : bine_stencilWrite ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
@@ -1276,7 +1293,9 @@ void Rasterizer::Resolve() {
     VideoCore::TextureCache::ImageDesc bine_srcDesc{bine_regs.color_buffers[0], CbExtent(0)};
     VideoCore::TextureCache::ImageDesc bine_dstDesc{bine_regs.color_buffers[1], CbExtent(1)};
     auto& bine_src = texture_cache.GetImage(texture_cache.FindImage(bine_srcDesc, true));
-    auto& bine_dst = texture_cache.GetImage(texture_cache.FindImage(bine_dstDesc, true));
+    const auto bine_dstId = texture_cache.FindImage(bine_dstDesc, true);
+    V2Ready::NoteWrittenTarget(bine_dstId);
+    auto& bine_dst = texture_cache.GetImage(bine_dstId);
     const VAddr bine_srcAddress = bine_regs.color_buffers[0].Address();
     const VAddr bine_dstAddress = bine_regs.color_buffers[1].Address();
     ScopeMarker("Resolve:MRT0={:#x}:MRT1={:#x}", fmt::make_format_args(bine_srcAddress, bine_dstAddress),
@@ -1298,7 +1317,9 @@ void Rasterizer::DepthStencilCopy(bool bine_isDepth, bool bine_isStencil) {
     auto bine_readDesc = bine_desc(false);
     auto bine_writeDesc = bine_desc(true);
     auto& bine_readImage = texture_cache.GetImage(texture_cache.FindImage(bine_readDesc));
-    auto& bine_writeImage = texture_cache.GetImage(texture_cache.FindImage(bine_writeDesc));
+    const auto bine_writeId = texture_cache.FindImage(bine_writeDesc);
+    V2Ready::NoteWrittenTarget(bine_writeId);
+    auto& bine_writeImage = texture_cache.GetImage(bine_writeId);
     VideoCore::SubresourceRange bine_range;
     bine_range.base.layer = bine_regs.depth_view.slice_start;
     bine_range.extent.layers = bine_regs.depth_view.NumSlices() - bine_range.base.layer;

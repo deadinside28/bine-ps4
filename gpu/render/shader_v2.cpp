@@ -1027,8 +1027,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                 ? GcnV2::Spirv::FindImageSpecialization(stage_images, resource.slot)
                 : nullptr;
         const bool bindless_all =
-            (fragment_class && fragment_info != nullptr && fragment_info->bindless_all) ||
-            (vertex_info != nullptr && vertex_info->bindless_all);
+            fragment_class && fragment_info != nullptr && fragment_info->bindless_all;
         descriptor.bindless =
             translation.bindless &&
             (descriptor.kind == DescriptorKind::Sampler ||
@@ -1055,6 +1054,28 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         }
         if (ready != nullptr && (descriptor.kind == DescriptorKind::SampledImage ||
                                  descriptor.kind == DescriptorKind::Sampler)) {
+            if (resource.source_count != descriptor.dwords || descriptor.dwords > 8) {
+                result.reason = "ready_sharp_source";
+                Note(false, result.reason);
+                return result;
+            }
+            for (u32 i = 0; i < descriptor.dwords; ++i) {
+                const auto& src = resource.sources[i];
+                const bool mod_ok =
+                    src.modified == 0 || (descriptor.kind == DescriptorKind::Sampler && i == 0 &&
+                                          src.modified == src.benign_ops);
+                const bool src_ok =
+                    mod_ok &&
+                    (src.table ? (src.kind == GcnV2::Plan::RefKind::UserData && src.root < 15)
+                               : (src.kind == GcnV2::Plan::RefKind::UserData
+                                      ? (src.offset == 0 && src.root < 16)
+                                      : src.kind == GcnV2::Plan::RefKind::Immediate));
+                if (!src_ok) {
+                    result.reason = "ready_sharp_source";
+                    Note(false, result.reason);
+                    return result;
+                }
+            }
             for (u32 i = 0; i < descriptor.dwords && i < 8; ++i) {
                 if (descriptor.source[i] < 16) {
                     result.ready_sharp_ud_mask |= u16(1u << descriptor.source[i]);

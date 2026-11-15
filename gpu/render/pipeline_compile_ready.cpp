@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/pipeline_cache.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/pipeline_store.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_gate.h"
@@ -24,9 +25,29 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         nullptr, false, false, nullptr, nullptr, false, true);
     const auto* module = FindV2ModuleByKey(key);
     if (!module || !module->ready) return nullptr;
+    if (!worker && info.pgm_base != 0) {
+        BbGnmReady::PublishReadyStage({
+            .pgm_addr = info.pgm_base,
+            .pgm_hash = info.pgm_hash,
+            .sw_stage = u32(info.sw_stage),
+            .stage_state = state,
+            .root_ptr_mask = module->ready_root_mask,
+            .root_read_bytes = module->ready_root_bytes,
+            .sharp_ud_mask = module->ready_sharp_ud_mask,
+            .force_degamma = module->ready_force_degamma,
+            .has_images = !module->ready_resources.empty(),
+            .ready = true,
+            .resources = module->ready_resources,
+        });
+    }
     if (V2Ready::StageTouchesCe(module->ready_root_mask, info.UserData(),
                                module->ready_root_bytes)) {
-        V2Ready::NoteReadySelection(false, "ce");
+        if (!worker) V2Ready::NoteReadySelection(false, "ce");
+        return nullptr;
+    }
+    if (!module->ready_resources.empty() &&
+        !BbGnmReady::IsStageAdmitted(u32(info.sw_stage), info.pgm_hash, state)) {
+        if (!worker) V2Ready::NoteReadySelection(false, "gnm_unadmitted");
         return nullptr;
     }
     return module;

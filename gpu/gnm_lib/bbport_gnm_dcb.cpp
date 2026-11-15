@@ -18,6 +18,7 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_code_hooks.h"
@@ -255,6 +256,13 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 // SDK 4.00 matches ComputeCommandBuffer::set{V,T,S}sharpInUserData(ccb, start_slot, sharp),
 // whereas SDK 1.75..2.50 match DrawCommandBuffer::set{V,T,S}sharpInUserData(dcb, stage, slot, sharp).
 void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
+    if (BbGnmReady::Wanted() && rdi != 0 && (rdi & 0x7u) == 0) {
+        u64 cmdptr = 0;
+        std::memcpy(&cmdptr, reinterpret_cast<const void*>(rdi + 0x10), sizeof(u64));
+        if (cmdptr != 0) {
+            BbGnmReady::NoteLibSetReg(cmdptr);
+        }
+    }
     if (!BbGnmObjects::Enabled()) {
         if (BbGnmConsts::SliceTracking()) {
             const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
@@ -296,6 +304,9 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetTsharpInUserData);
+    if (BbGnmReady::Wanted() && st.cmdptr != 0) {
+        BbGnmReady::NoteLibSetReg(st.cmdptr);
+    }
     const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
     if (sharp_ptr != 0) {
         Gcn::Image img{};
@@ -319,7 +330,10 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
 void ObserveSetSsharpCore(u64 rdi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
-    TrackDcb(rdi, kSetSsharpInUserData);
+    const DcbState st = TrackDcb(rdi, kSetSsharpInUserData);
+    if (BbGnmReady::Wanted() && st.cmdptr != 0) {
+        BbGnmReady::NoteLibSetReg(st.cmdptr);
+    }
     g_userdata_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -327,7 +341,10 @@ void ObserveSetSsharpCore(u64 rdi) {
 void ObserveSetPointerCore(u64 rdi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
-    TrackDcb(rdi, kSetPointerInUserData);
+    const DcbState st = TrackDcb(rdi, kSetPointerInUserData);
+    if (BbGnmReady::Wanted() && st.cmdptr != 0) {
+        BbGnmReady::NoteLibSetReg(st.cmdptr);
+    }
     g_userdata_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }

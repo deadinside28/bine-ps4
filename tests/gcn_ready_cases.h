@@ -159,4 +159,83 @@ void TestReadyModules() {
     Src(store, 1, OperandField::VectorGPR, 4);
     Src(store, 2, OperandField::ScalarGPR, 1);
     generate({store, end}, Spirv::Stage::Vertex, "ready_resource");
+
+    // Part 2: Ready sampled image + sampler path (allow_images=true, verify=false/true).
+    const auto generate_images = [&](const std::vector<GcnInst>& insts, bool verify,
+                                     std::string_view refusal = {}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode{16, true, verify};
+        const bool ok = Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+            nullptr, nullptr, !refusal.empty(), nullptr, nullptr, nullptr, false, nullptr, nullptr,
+            false, 0, &mode);
+        if (!refusal.empty()) {
+            Expect(!ok && error.reason == refusal, std::string("Ready images refuse ") +
+                                                     std::string(refusal));
+            return;
+        }
+        Expect(ok, "Ready images module generates");
+        if (!ok) {
+            return;
+        }
+        Expect(Validate(words), "Ready images module validates for Vulkan 1.1");
+        Expect(!error.uses_flat_ud, "Ready images do not read flattened user data");
+        Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                    Shader::AbiV2::ReadyPageTableBinding),
+               "Ready images bind Set 2 page table");
+        Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                    Shader::AbiV2::ReadyImageTableBinding),
+               "Ready images bind Set 2 T# lookup table");
+        Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                    Shader::AbiV2::ReadySamplerTableBinding),
+               "Ready images bind Set 2 S# lookup table");
+        Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                    Shader::AbiV2::ReadyControlBinding),
+               "Ready images bind Set 2 control buffer");
+        Expect(HasDescriptorBinding(words, Shader::AbiV2::BindlessSet,
+                                    Shader::AbiV2::BindlessImageBinding2D),
+               "Ready images bind Set 1 2D image array");
+        Expect(HasDescriptorBinding(words, Shader::AbiV2::BindlessSet,
+                                    Shader::AbiV2::BindlessSamplerBinding),
+               "Ready images bind Set 1 sampler array");
+        ExpectEq(CountStorageBufferVariables(words), 4u,
+                 "Ready images declare Set 2 tables + control only");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 4u,
+                 "Ready images separate page reader + T# lookup + S# lookup from main");
+        ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), verify ? 2u : 0u,
+                 verify ? "Ready verify emits atomic miss counters for T# and S#"
+                        : "Ready non-verify emits no atomic miss writes");
+    };
+
+    GcnInst direct_sample = MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0);
+    Src(direct_sample, 2, OperandField::ScalarGPR, 0); // s0..s7 T#
+    Src(direct_sample, 3, OperandField::ScalarGPR, 2); // s8..s11 S#
+    for (const bool verify : {false, true}) {
+        generate_images({direct_sample, end}, verify);
+    }
+
+    GcnInst load_tsharp = Make("S_LOAD_DWORDX8", Encoding::SMRD, InstCategory::ScalarMemory);
+    load_tsharp.control.smrd.imm = 1;
+    load_tsharp.control.smrd.offset = 0;
+    load_tsharp.control.smrd.count = 8;
+    Src(load_tsharp, 0, OperandField::ScalarGPR, 0); // s0..s1 SRT root
+    Dst(load_tsharp, 0, OperandField::ScalarGPR, 16);
+
+    GcnInst load_ssharp = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+    load_ssharp.control.smrd.imm = 1;
+    load_ssharp.control.smrd.offset = 8;
+    load_ssharp.control.smrd.count = 4;
+    Src(load_ssharp, 0, OperandField::ScalarGPR, 0); // s0..s1 SRT root
+    Dst(load_ssharp, 0, OperandField::ScalarGPR, 24);
+
+    GcnInst srt_sample = MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0);
+    Src(srt_sample, 2, OperandField::ScalarGPR, 4); // s16..s23 T#
+    Src(srt_sample, 3, OperandField::ScalarGPR, 6); // s24..s27 S#
+    for (const bool verify : {false, true}) {
+        generate_images({load_tsharp, load_ssharp, srt_sample, end}, verify);
+    }
+
+    GcnInst img_store = MakeImage("IMAGE_STORE", MimgModifier::Level0);
+    Src(img_store, 2, OperandField::ScalarGPR, 0);
+    generate_images({img_store, end}, false, "ready_resource");
 }

@@ -119,8 +119,8 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept;
 /// Records CPU/GPU modifications to an image in TextureCache.
 void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 
-/// Drains modified/written image IDs recorded since the last pass preparation.
-void DrainModifiedImageIds(std::vector<u32>& out_written, std::vector<u32>& out_modified);
+/// Collects previously registered image slots whose backing image was marked written or modified.
+void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots);
 [[nodiscard]] bool IsImageRegistered(VideoCore::ImageId image_id) noexcept;
 
 /// Coarse pass-boundary coherence before Scheduler::BeginRendering. Returns true if a coarse
@@ -134,6 +134,7 @@ void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] ReadyVerifyMiss HarvestVerifyMisses();
 [[nodiscard]] bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets,
                                             bool& out_unavailable);
+void InitializeForUnitTest() noexcept;
 
 /// Telemetry counters for BB_V2_READY_LOG / shutdown reports.
 void NoteReadySelection(bool ready, std::string_view reason = {}) noexcept;

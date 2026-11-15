@@ -3,9 +3,15 @@
 #include "render/raster_internal.h"
 #include <algorithm>
 #include <cstring>
+#include "bbport_button_prompts.h"
+#include "render/bindless.h"
+#include "render/gcn_to_vk.h"
+#include "render/v2_bind_image.h"
 #include "render/v2_ready.h"
 #include "render/v2_bind_tables.h"
 #include "shader/abi_v2/ready.h"
+#include "shader/v2/plan/plan.h"
+#include "shim/bbport_toggles.h"
 
 namespace Vulkan {
 void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingContext& ctx) {
@@ -59,5 +65,206 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     V2Ready::RecordPushes(scheduler, push);
     BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);
     V2Ready::NoteReadyDraw(true);
+}
+
+void Rasterizer::PublishReadyResources() {
+    if (!V2Ready::Available()) {
+        return;
+    }
+    V2Ready::SetSceneMipBiasActive(!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler &&
+                                   upscaler->SceneMipBias() != 0.0f);
+    thread_local std::vector<V2Ready::PendingImageSlot> pending_images;
+    thread_local std::vector<V2Ready::PendingSamplerSlot> pending_samplers;
+    thread_local std::vector<V2Ready::PendingImageSlot> modified_images;
+    pending_images.clear();
+    pending_samplers.clear();
+    modified_images.clear();
+
+    V2Ready::TakePendingAdmissions(pending_images, pending_samplers);
+    V2Ready::CollectModifiedRegisteredImages(modified_images);
+    if (pending_images.empty() && pending_samplers.empty() && modified_images.empty()) {
+        return;
+    }
+
+    const auto associate = [&](VideoCore::ImageId id) {
+        if (const auto depth_id = texture_cache.GetAssociatedDepth(texture_cache.GetImage(id))) {
+            return depth_id;
+        }
+        return id;
+    };
+    const bool prompts_active = prompts && prompts->Active();
+    const bool force_aniso = ForceAnisoWanted();
+    const auto border_base = Regs().ta_bc_base;
+    u64 max_reg_seq = 0;
+
+    const auto publish_image = [&](const V2Ready::PendingImageSlot& slot) {
+        if (Shader::AbiV2::ReadyIsNullTSharp(slot.tsharp[0], slot.tsharp[1], slot.tsharp[3])) {
+            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, {}, false, true);
+            return;
+        }
+        Gcn::Image sharp{};
+        std::memcpy(&sharp, slot.tsharp.data(), sizeof(sharp));
+        const auto kind = Shader::AbiV2::BindlessImageKind(slot.spec_key & 0x1Fu);
+        const bool is_depth = kind == Shader::AbiV2::BindlessImageKind::Depth2D ||
+                              kind == Shader::AbiV2::BindlessImageKind::Depth2DArray;
+        const bool is_array = ((slot.spec_key >> 7) & 1u) != 0;
+
+        Shader::ImageResource descriptor{};
+        descriptor.is_depth = is_depth;
+        descriptor.is_written = false;
+        descriptor.is_array = is_array;
+        descriptor.needs_native = true;
+
+        const bool deterministic_null_sharp =
+            sharp.Address() == 0 || sharp.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
+            !IsKnownFormat(sharp.GetDataFmt(), sharp.GetNumberFmt()) ||
+            (descriptor.is_depth &&
+             !GcnToVk::IsFormatDepthCompatible(
+                 GcnToVk::SurfaceFormat(sharp.GetDataFmt(), sharp.GetNumberFmt())));
+        if (deterministic_null_sharp || !memory->IsValidGpuMapping(sharp.Address(), 0)) {
+            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, {}, false, true);
+            return;
+        }
+
+        auto& desc_entry = CachedImageDescEntry(sharp, descriptor);
+        const auto raw_image_id = texture_cache.FindImage(desc_entry.desc);
+        const auto image_id = associate(raw_image_id);
+        auto& image = texture_cache.GetImage(image_id);
+        if (image.MaybePromptIcon() && prompts_active) {
+            image.Content().prompt_icon = u8(
+                BbPrompts::IconOf(reinterpret_cast<const void*>(image.info.guest_address), 1024));
+        }
+
+        VideoCore::TextureCache::ViewMemo view_memo{};
+        auto& view = texture_cache.FindTexture(image_id, desc_entry.desc, &view_memo, true);
+        const bool written_target = image.BindingState().is_target != 0;
+        const bool depth_or_stencil_write =
+            written_target && image.info.props.is_depth &&
+            (Regs().depth_control.depth_write_enable ||
+             (image.info.props.has_stencil && Regs().depth_control.stencil_enable));
+        bool requeue_written_target = false;
+        const vk::ImageView resolved_vk_view = *view.image_view;
+        const VideoCore::ImageViewInfo* resolved_view_info = &view.info;
+        const auto choice = V2BindImage::ResolveImageSlot<vk::ImageView, vk::ImageLayout>(
+            false, prompts_active, image.Content().prompt_atlas, image.Content().prompt_icon,
+            vk::ImageLayout::eShaderReadOnlyOptimal,
+            [&] {
+                const vk::ImageView atlas = prompts->AtlasView(runtime, image, *resolved_view_info);
+                if (atlas) {
+                    image.Content().usage.texture = 1u;
+                }
+                return atlas;
+            },
+            [&] {
+                const vk::ImageView icon = prompts->View(image.Content().prompt_icon, *resolved_view_info);
+                if (icon) {
+                    image.Content().usage.texture = 1u;
+                }
+                return icon;
+            },
+            [&]() -> std::pair<vk::ImageView, vk::ImageLayout> {
+                image.Content().usage.texture = 1u;
+                if (written_target) {
+                    if (!image.info.props.is_depth) {
+                        requeue_written_target = true;
+                        return {resolved_vk_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+                    }
+                    if (depth_or_stencil_write) {
+                        requeue_written_target = true;
+                        return {resolved_vk_view, vk::ImageLayout::eDepthStencilReadOnlyOptimal};
+                    }
+                    const auto cur_layout = image.GetStateLayout();
+                    if (cur_layout != vk::ImageLayout::eDepthStencilReadOnlyOptimal) {
+                        requeue_written_target = true;
+                    }
+                    return {resolved_vk_view, cur_layout};
+                }
+                TransitSampled(image, desc_entry.desc, image.BindingState(), false);
+                return {resolved_vk_view, image.GetStateLayout()};
+            },
+            [&](vk::ImageView& v, vk::ImageLayout& l) {
+                return inf_taa_fsr && inf_taa_fsr->Enabled() &&
+                       inf_taa_fsr->RedirectSampled(image_id, *resolved_view_info, v, l);
+            },
+            [&](vk::ImageView& v, vk::ImageLayout& l) {
+                return upscaler && upscaler->Enabled() &&
+                       upscaler->RedirectSampled(image_id, *resolved_view_info, v, l);
+            });
+
+        const bool external_view = choice.overridden;
+        const VideoCore::ImageViewId bound_view_id = view_memo.view_id;
+        if (!choice.view || (!external_view && !bound_view_id)) {
+            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true);
+            if (requeue_written_target) {
+                V2Ready::NoteWrittenTarget(image_id);
+            }
+            return;
+        }
+        bool created = false;
+        const u32 bindless_index =
+            external_view
+                ? Bindless::AcquireExternalImage(kind, choice.view, choice.layout, &created)
+                : Bindless::AcquireImage(kind, u64(bound_view_id.index) + 1, choice.view,
+                                         choice.layout, &created);
+        if (bindless_index == Bindless::InvalidIndex) {
+            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true);
+            if (requeue_written_target) {
+                V2Ready::NoteWrittenTarget(image_id);
+            }
+            return;
+        }
+        V2Ready::RegisterImage(slot.tsharp, slot.spec_key, bindless_index, image_id, written_target,
+                               false);
+        if (requeue_written_target) {
+            V2Ready::NoteWrittenTarget(image_id);
+        }
+    };
+
+    const auto publish_sampler = [&](const V2Ready::PendingSamplerSlot& slot) {
+        Gcn::Sampler sharp{};
+        std::memcpy(&sharp, slot.ssharp.data(), sizeof(sharp));
+        const bool gather_lz = ((slot.spec_key >> 2) & 1u) != 0;
+        const bool compare = ((slot.spec_key >> 3) & 1u) != 0;
+        const u32 sampler_edits = (slot.spec_key >> 4) & 0xFu;
+        const bool apply_scene_mip_bias = ((slot.spec_key >> 8) & 1u) != 0;
+        const float extra_lod_bias =
+            apply_scene_mip_bias && upscaler ? upscaler->SceneMipBias() : 0.0f;
+
+        const auto choice = V2BindImage::PrepareSampler(
+            gather_lz ? u32(GcnV2::Plan::UsageGatherLevelZero) : 0u, sampler_edits, sharp, compare,
+            extra_lod_bias, apply_scene_mip_bias);
+        sharp = choice.sharp;
+        if (force_aniso) {
+            ForceAnisotropy(sharp, compare, false);
+        }
+        const vk::Sampler sampler =
+            texture_cache.GetSampler(sharp, border_base, compare, choice.extra_lod_bias);
+        if (!sampler) {
+            V2Ready::RegisterSampler(slot.ssharp, slot.spec_key, 0, true);
+            return;
+        }
+        const u32 bindless_index =
+            Bindless::AcquireSampler(u64(static_cast<VkSampler>(sampler)), sampler);
+        if (bindless_index == Bindless::InvalidIndex) {
+            V2Ready::RegisterSampler(slot.ssharp, slot.spec_key, 0, true);
+            return;
+        }
+        V2Ready::RegisterSampler(slot.ssharp, slot.spec_key, bindless_index, false);
+    };
+
+    for (const auto& slot : pending_images) {
+        max_reg_seq = std::max(max_reg_seq, slot.reg_seq);
+        publish_image(slot);
+    }
+    for (const auto& slot : pending_samplers) {
+        max_reg_seq = std::max(max_reg_seq, slot.reg_seq);
+        publish_sampler(slot);
+    }
+    for (const auto& slot : modified_images) {
+        publish_image(slot);
+    }
+    if (max_reg_seq != 0 && !V2Ready::ContextUnavailable()) {
+        V2Ready::CommitPublishedSeq(max_reg_seq);
+    }
 }
 }
