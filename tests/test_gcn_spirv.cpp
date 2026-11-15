@@ -3110,6 +3110,9 @@ void TestIntegerInterpolationFix() {
     const auto vop1 = [](u32 opcode, u32 src0, u32 vdst) {
         return (0x3Fu << 25) | (opcode << 9) | (src0 & 0x1FFu) | ((vdst & 0xFFu) << 17);
     };
+    // A VOP1 source's 9-bit field names an SGPR at 0..255 and a VGPR at 256+n; VINTRP's source
+    // is VGPR-only and stays 0..255.
+    const auto vgpr = [](u32 reg) { return 0x100u | (reg & 0xFFu); };
     const auto translate = [](const std::vector<u32>& code, bool fix, std::vector<u32>& words,
                               Spirv::Error& error) {
         Spirv::FragmentStageInfo fragment;
@@ -3131,7 +3134,7 @@ void TestIntegerInterpolationFix() {
 
     // P2 interpolation, then V_CVT_U32_F32: one scale, feeding the conversion.
     {
-        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, 4, 5), EndPgm};
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
         std::vector<u32> words;
         Spirv::Error error;
         if (!translate(code, true, words, error)) {
@@ -3157,7 +3160,7 @@ void TestIntegerInterpolationFix() {
     // The same program without the fix: no scale at all (an AMD host and every non-Pascal host
     // reuse that module).
     {
-        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, 4, 5), EndPgm};
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
         std::vector<u32> words;
         Spirv::Error error;
         if (!translate(code, false, words, error)) {
@@ -3173,8 +3176,8 @@ void TestIntegerInterpolationFix() {
     // A V_MOV_B32 between the interpolation and the conversion adds the IR's Copy node; the
     // scale must still reach the conversion.
     {
-        const std::vector<u32> code{vintrp(1, 0, 4), vop1(MovB32, 4, 4),
-                                    vop1(CvtU32F32, 4, 5), EndPgm};
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(MovB32, vgpr(4), 4),
+                                    vop1(CvtU32F32, vgpr(4), 5), EndPgm};
         std::vector<u32> words;
         Spirv::Error error;
         if (!translate(code, true, words, error)) {
@@ -3195,7 +3198,7 @@ void TestIntegerInterpolationFix() {
     // V_CVT_FLR_I32_F32 is V_FLOOR_F32 then V_CVT_I32_F32: the scale goes before the floor, so
     // 2.9999998 floors to 3 and not to 2.
     {
-        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtFlrI32F32, 4, 5), EndPgm};
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtFlrI32F32, vgpr(4), 5), EndPgm};
         std::vector<u32> words;
         Spirv::Error error;
         if (!translate(code, true, words, error)) {
@@ -3227,7 +3230,7 @@ void TestIntegerInterpolationFix() {
     // previous value, so a conversion of it must not be scaled. Neither may a value that never
     // came from an interpolation.
     {
-        const std::vector<u32> code{vintrp(0, 0, 4), vop1(CvtU32F32, 4, 5), EndPgm};
+        const std::vector<u32> code{vintrp(0, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
         std::vector<u32> words;
         Spirv::Error error;
         if (!translate(code, true, words, error)) {
@@ -3241,7 +3244,7 @@ void TestIntegerInterpolationFix() {
                  "integer interp P1: the untouched P1 destination is not scaled");
     }
     {
-        const std::vector<u32> code{vop1(MovB32, 242, 4), vop1(CvtU32F32, 4, 5), EndPgm};
+        const std::vector<u32> code{vop1(MovB32, 242, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
         std::vector<u32> words;
         Spirv::Error error;
         if (!translate(code, true, words, error)) {
