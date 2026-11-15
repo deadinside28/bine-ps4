@@ -43,7 +43,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         }
         if (!GpuHolds(buffer_cache, address, num_bytes)) {
             // Ready reads are not enumerated in the legacy in-place range tracker.
-            if (V2Ready::Available()) Finish();
+            WaitForReadyReadsOf(address, num_bytes);
             BbFreeCheck::Check(address, num_bytes, &value, BbFreeCheck::DmaFill);
             // BB_GAME_ASYNC publishers read these tables from the game's threads: the fill and
             // its chunk counters become visible as one write they can check against.
@@ -83,7 +83,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
         !VideoCore::BufferCache::LayerMirrored(src, num_bytes) &&
         !texture_cache.FindImageFromRange(src, num_bytes)) {
-        if (V2Ready::Available()) Finish();
+        WaitForReadyReadsOf(dst, num_bytes);
         BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
         // Same as FillBuffer: the copy and the counters of the chunks it covers are published
         // to BB_GAME_ASYNC readers as one in-flight GPU-side write.

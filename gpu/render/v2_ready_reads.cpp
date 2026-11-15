@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/v2_ready_reads.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <vector>
+#include <x86intrin.h>
+
+#include "render/vk_draw_pipe.h"
+#include "render/pass_pool.h"
+#include "render/pipeline.h"
+#include "render/rasterizer.h"
+#include "render/scheduler.h"
+#include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
+#include "render/v2_ready.h"
+#include "shader/info.h"
+#include "shim/bb_env.h"
+
+namespace Vulkan::V2ReadyReads {
+namespace {
+
+/// One logged Ready draw. The pipeline outlives its queued draws (the cache never frees one while
+/// the port runs); the user data is the raw register copy the push block carries.
+struct Entry {
+    u64 tick = 0;
+    const Pipeline* pipeline = nullptr;
+    std::array<u32, 16> vs_ud{};
+    std::array<u32, 16> ps_ud{};
+};
+
+/// The read ranges of resolved draws, hashed per granule: 256 bytes for ranges up to 64 KiB (SRT
+/// roots are at most 4 KiB, raw constant buffers small), 64 KiB above. A slot holds the newest
+/// tick noted over it; old ticks are simply free, so nothing is ever cleared. A collision only
+/// makes a store wait longer.
+struct Ranges {
+    static constexpr u32 SmallShift = 8;
+    static constexpr u32 LargeShift = 16;
+    static constexpr u64 SmallLimit = 64_KB;
+    static constexpr u32 SmallBits = 18;
+    static constexpr u32 LargeBits = 16;
+    std::vector<u64> small = std::vector<u64>(1u << SmallBits);
+    std::vector<u64> small_summary = std::vector<u64>(1u << LargeBits); ///< per 64 KiB granule
+    std::vector<u64> large = std::vector<u64>(1u << LargeBits);
+
+    static u64 Slot(u64 granule, u32 bits) {
+        return (granule * 0x9E3779B97F4A7C15ull) >> (64 - bits);
+    }
+    static void Raise(u64& slot, u64 tick) {
+        slot = std::max(slot, tick);
+    }
+    void Note(VAddr address, u64 size, u64 tick) {
+        const VAddr end = address + size;
+        if (size <= SmallLimit) {
+            for (u64 g = address >> SmallShift; g <= (end - 1) >> SmallShift; ++g) {
+                Raise(small[Slot(g, SmallBits)], tick);
+            }
+            for (u64 g = address >> LargeShift; g <= (end - 1) >> LargeShift; ++g) {
+                Raise(small_summary[Slot(g, LargeBits)], tick);
+            }
+            return;
+        }
+        for (u64 g = address >> LargeShift; g <= (end - 1) >> LargeShift; ++g) {
+            Raise(large[Slot(g, LargeBits)], tick);
+        }
+    }
+    /// The newest tick above `done` noted over the range (0 when none).
+    u64 Newest(VAddr address, u64 size, u64 done) const {
+        const VAddr end = address + size;
+        u64 newest = 0;
+        for (u64 c = address >> LargeShift; c <= (end - 1) >> LargeShift; ++c) {
+            const u64 slot = Slot(c, LargeBits);
+            if (large[slot] > done) {
+                newest = std::max(newest, large[slot]);
+            }
+            if (small_summary[slot] <= done) {
+                continue;
+            }
+            const VAddr lo = std::max(address, c << LargeShift);
+            const VAddr hi = std::min(end, (c + 1) << LargeShift);
+            for (u64 g = lo >> SmallShift; g <= (hi - 1) >> SmallShift; ++g) {
+                const u64 tick = small[Slot(g, SmallBits)];
+                if (tick > done) {
+                    newest = std::max(newest, tick);
+                }
+            }
+        }
+        return newest;
+    }
+};
+
+constexpr u64 RingSize = 1u << 15;
+
+struct State {
+    std::unique_ptr<Entry[]> ring = std::make_unique<Entry[]>(RingSize);
+    std::atomic<u64> head{0};          ///< written by the recording thread only
+    /// Writer side; the mutex only orders stage A (drained) and stage B handing it over.
+    std::mutex mutex;
+    u64 cursor = 0;
+    Ranges ranges;
+    /// The newest tick of a draw whose reads are unknown (unresolvable descriptor, a draw
+    /// recorded off the sequencer, an entry overwritten before it was resolved): any write waits.
+    std::atomic<u64> unknown_tick{0};
+    // Statistics (per frame line).
+    std::atomic<u64> checks{0}, waits{0}, wait_cycles{0}, resolved{0}, skipped{0}, unknown{0},
+        lost{0};
+};
+
+State& GetState() {
+    static State* state = new State;
+    return *state;
+}
+
+void RaiseUnknown(State& s, u64 tick) {
+    u64 seen = s.unknown_tick.load(std::memory_order_relaxed);
+    while (seen < tick && !s.unknown_tick.compare_exchange_weak(seen, tick, std::memory_order_relaxed)) {
+    }
+}
+
+/// Notes one draw's reads: the SRT roots its S_LOADs read (bounded by V2Ready::RootSpans at
+/// compile time) and the raw V# buffers of its plan, resolved from the same user data and tables
+/// the GPU will read. False when a read cannot be bounded.
+bool NoteEntry(Ranges& ranges, const Entry& e) {
+    for (const auto* stage : e.pipeline->GetStages()) {
+        if (!stage) {
+            continue;
+        }
+        const bool vertex = stage->sw_stage == Shader::SwStage::Vertex;
+        if (!vertex && stage->sw_stage != Shader::SwStage::Fragment) {
+            return false;
+        }
+        const std::span<const u32> ud = vertex ? std::span<const u32>(e.vs_ud) : std::span<const u32>(e.ps_ud);
+        const u32 st = u32(stage->sw_stage);
+        const auto& summary = e.pipeline->GetV2StageSummary(st);
+        const u32 mask = u32(e.pipeline->ReadyRootMask(st)) | summary.pending_read_mask;
+        const auto root_bytes = e.pipeline->ReadyRootBytes(st);
+        for (u32 root = 0; root < 16; ++root) {
+            if ((mask & (1u << root)) == 0) {
+                continue;
+            }
+            const u32 bytes = std::max(root < root_bytes.size() ? root_bytes[root] : 0u,
+                                       root < summary.pending_read_bytes.size()
+                                           ? summary.pending_read_bytes[root] : 0u);
+            if (root + 1 >= ud.size() || bytes == 0) {
+                return false;
+            }
+            const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
+            if (address != 0) {
+                ranges.Note(address, bytes, e.tick);
+            }
+        }
+        for (const auto& desc : e.pipeline->V2Descriptors(st)) {
+            if (desc.kind == ShaderV2::DescriptorKind::Constants) {
+                const u32 root = desc.source[0];
+                if (root + 1 >= ud.size()) {
+                    return false;
+                }
+                const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
+                const u64 bytes = u64(desc.immediate[0]) + u64(desc.dwords) * 4;
+                if (address != 0 && bytes != 0) {
+                    ranges.Note(address, bytes, e.tick);
+                }
+                continue;
+            }
+            if (desc.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                continue; // images and samplers are read from the texture cache's copies
+            }
+            std::array<u32, 8> words{};
+            if (desc.dwords < 3 || !V2BindTables::Resolve(desc, ud, words)) {
+                return false;
+            }
+            // As the module computes it (ReadyLoad): a 40-bit base, Gcn::Buffer::GetSize.
+            const VAddr base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
+            const u32 stride = (words[1] >> 16) & 0x3FFFu;
+            const u64 size = stride == 0 ? u64(words[2]) : u64(u32(words[2] * stride));
+            if (base == 0 || size == 0) {
+                continue;
+            }
+            if (size > (256ull << 20)) {
+                return false;
+            }
+            ranges.Note(base, size, e.tick);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool RangesWanted() {
+    // BB_PASS_POOL=stream records into segments submitted later: the tick a draw is noted with
+    // is not proven to be the one that carries it, so that mode keeps Finish().
+    static const bool on = !bb_env_off("BB_V2_READY_WRITE_WAIT") && !PassPool::StreamEnabled();
+    return on;
+}
+
+void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
+              const std::array<u32, 16>& ps_ud, u64 tick) {
+    if (!RangesWanted()) {
+        return;
+    }
+    State& s = GetState();
+    if (DrawPipe::InPassWorker()) {
+        // The ring has one producer, the sequencer; a pass worker's draw is waited for whole.
+        RaiseUnknown(s, tick);
+        return;
+    }
+    const u64 head = s.head.load(std::memory_order_relaxed);
+    Entry& e = s.ring[head & (RingSize - 1)];
+    e.tick = tick;
+    e.pipeline = &pipeline;
+    e.vs_ud = vs_ud;
+    e.ps_ud = ps_ud;
+    s.head.store(head + 1, std::memory_order_release);
+}
+
+u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
+    State& s = GetState();
+    std::scoped_lock lock{s.mutex};
+    s.checks.fetch_add(1, std::memory_order_relaxed);
+    auto* semaphore = scheduler.GetWorkSemaphore();
+    semaphore->Refresh();
+    const u64 done = semaphore->KnownGpuTick();
+    const u64 head = s.head.load(std::memory_order_acquire);
+    if (head - s.cursor > RingSize) {
+        // Entries overwritten before a write resolved them: their ticks are not newer than the
+        // oldest one kept, which then bounds them.
+        s.lost.fetch_add(head - RingSize - s.cursor, std::memory_order_relaxed);
+        s.cursor = head - RingSize;
+        RaiseUnknown(s, s.ring[s.cursor & (RingSize - 1)].tick);
+    }
+    for (; s.cursor < head; ++s.cursor) {
+        const Entry& e = s.ring[s.cursor & (RingSize - 1)];
+        if (e.tick <= done) {
+            s.skipped.fetch_add(1, std::memory_order_relaxed);
+            continue; // the GPU has run it: its reads are over
+        }
+        s.resolved.fetch_add(1, std::memory_order_relaxed);
+        if (!NoteEntry(s.ranges, e)) {
+            s.unknown.fetch_add(1, std::memory_order_relaxed);
+            RaiseUnknown(s, e.tick);
+        }
+    }
+    u64 newest = s.ranges.Newest(address, size, done);
+    if (const u64 unknown = s.unknown_tick.load(std::memory_order_relaxed); unknown > done) {
+        newest = std::max(newest, unknown);
+    }
+    return newest > done ? newest : 0;
+}
+
+void NoteWait(u64 cycles) {
+    State& s = GetState();
+    s.waits.fetch_add(1, std::memory_order_relaxed);
+    s.wait_cycles.fetch_add(cycles, std::memory_order_relaxed);
+}
+
+void PrintSummary() {
+    if (!V2Ready::Available()) {
+        return;
+    }
+    State& s = GetState();
+    const u64 checks = s.checks.exchange(0, std::memory_order_relaxed);
+    const u64 waits = s.waits.exchange(0, std::memory_order_relaxed);
+    const u64 cycles = s.wait_cycles.exchange(0, std::memory_order_relaxed);
+    const u64 resolved = s.resolved.exchange(0, std::memory_order_relaxed);
+    const u64 skipped = s.skipped.exchange(0, std::memory_order_relaxed);
+    const u64 unknown = s.unknown.exchange(0, std::memory_order_relaxed);
+    const u64 lost = s.lost.exchange(0, std::memory_order_relaxed);
+    std::printf("Ready CPU-write waits (%s): %llu checks, %llu waits (%.1f Mcycles); draws resolved "
+                "%llu, already run %llu, unbounded %llu, lost %llu\n",
+                RangesWanted() ? "ranges" : "finish", (unsigned long long)checks,
+                (unsigned long long)waits, double(cycles) / 1e6, (unsigned long long)resolved,
+                (unsigned long long)skipped, (unsigned long long)unknown, (unsigned long long)lost);
+}
+
+} // namespace Vulkan::V2ReadyReads
+
+namespace Vulkan {
+
+void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
+    if (!V2Ready::Available() || size == 0) {
+        return;
+    }
+    if (!V2ReadyReads::RangesWanted()) {
+        // BB_V2_READY_WRITE_WAIT=0: the coarse rule (eb04e8c).
+        const u64 start = __rdtsc();
+        Finish();
+        V2ReadyReads::NoteWait(__rdtsc() - start);
+        return;
+    }
+    const bool on_b = DrawPipe::OnStageB();
+    if (draw_pipe && !on_b) {
+        // Every Ready draw before this write must be logged: stage B records them.
+        DrainDrawPipe();
+    }
+    const u64 tick = V2ReadyReads::NewestOver(scheduler, address, size);
+    if (tick == 0 || scheduler.IsFree(tick)) {
+        return;
+    }
+    const u64 start = __rdtsc();
+    if (!on_b) {
+        PublishSignals(); // as Finish does on stage A, before a submission it may cause
+    }
+    scheduler.Wait(tick); // submits the tick first when it is still being recorded
+    V2ReadyReads::NoteWait(__rdtsc() - start);
+}
+
+} // namespace Vulkan

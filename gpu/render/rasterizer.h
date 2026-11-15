@@ -171,6 +171,10 @@ public:
     /// A CPU write over guest memory the GPU may still read in place (stage B or stage A after a
     /// drain; BB_SUBM_CONSTS invariant S2): waits for the newest tick that read them.
     void WaitForInPlaceReadsOf(VAddr bine_address, u64 bine_size);
+    /// BB_V2_READY: the same for the Ready draws, whose shaders read guest memory through the GPU
+    /// page table: waits for the newest queued Ready draw whose reads overlap the write
+    /// (render/v2_ready_reads.cpp; BB_V2_READY_WRITE_WAIT=0: Finish()).
+    void WaitForReadyReadsOf(VAddr bine_address, u64 bine_size);
     /// NoteCommandWrite for a write made on stage A: handed to the recording thread in order (a copy
     /// of the bytes) instead of draining it first.
     void NoteCommandWriteInOrder(VAddr bine_addr, const void* bine_data, u64 bine_size);

@@ -32,6 +32,7 @@ extern "C" int runtime_memory_pool_fd(void);
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
+#include "render/v2_ready_reads.h"
 #include "render/vk_breadcrumbs.h"
 #include "memory/fault_sites.h"
 #include "vulkan/instance.h"
@@ -559,6 +560,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                     Vulkan::ShaderV2::ReadyImagesWanted() ? ", with images\n" : ", image-less\n");
         last_ready = ready;
         Vulkan::V2Ready::PrintCpuSummary();
+        Vulkan::V2ReadyReads::PrintSummary();
         if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted()) {
             Vulkan::V2Ready::PrintSummary();
         }
