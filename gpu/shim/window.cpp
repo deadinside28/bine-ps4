@@ -16,6 +16,8 @@
 #include "bbport_frame_rate.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
+#include "render/shader_v2.h"
+#include "render/v2_ready.h"
 
 
 namespace {
@@ -394,6 +396,9 @@ bool WindowSDL::PollEvents() {
             if (is_open) {
                 std::printf("Window: closed (%s): the game ends\n",
                             event.type == SDL_EVENT_QUIT ? "quit" : "close button");
+                if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted()) {
+                    Vulkan::V2Ready::PrintSummary();
+                }
             }
             is_open = false;
             break;

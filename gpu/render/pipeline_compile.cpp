@@ -186,14 +186,16 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     used_prepared = nullptr;
     sel.indirect = indirect;
     NoteDrawTarget(liverpool->regs);
-    if (prepared) {
+    if (prepared &&
+        (!V2Ready::Available() ||
+         liverpool->regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs)) {
         // The workers apply the same v2 pair gate to the modules they can see, so their key
-        // carries v2_stages when the pipeline it names was built that way.
+        // carries v2_stages when the pipeline it names was built that way. When BB_V2_READY is
+        // enabled on Vs draws we let TryRememberedSelection / full selection handle Ready
+        // publication and upgrades first, and reattach `used_prepared` below for non-Ready hits.
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
-            if (!pipeline->UsesReady()) {
-                used_prepared = prepared;
-                return pipeline;
-            }
+            used_prepared = prepared;
+            return pipeline;
         }
     }
     // BB_GAME_ASYNC: the caller holds the slot of this packet (ScopedDraw around this call), so
@@ -207,6 +209,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // BB_PIPELINE_DRAW_MEMO=2: the memo's result is checked against the full selection below.
     const bool check = RegsState::Mode() == 2 || DrawMemoMode() == 2;
     if (fast && !check) {
+        if (prepared && !fast->UsesReady()) {
+            if (const auto* prep_pipe = TryPreparedPipeline(*prepared); prep_pipe == fast) {
+                used_prepared = prepared;
+            }
+        }
         return fast;
     }
     sel.draw_indirect_params = params;
@@ -317,6 +324,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         sel.v2_ready_root_masks, sel.v2_ready_root_bytes);
     if (!slot->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
+    }
+    if (remember) {
+        RememberSelection(slot.get());
     }
     sel.fetch_shader.reset();
     return slot.get();

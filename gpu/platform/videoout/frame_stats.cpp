@@ -30,6 +30,7 @@ extern "C" uint64_t runtime_tsc_frequency(void);
 
 extern "C" int runtime_memory_pool_fd(void);
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
 #include "render/vk_breadcrumbs.h"
 #include "memory/fault_sites.h"
@@ -551,12 +552,16 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         static u64 last_ready = 0;
         const u64 ready = BbStats::v2_ready_draws.load(std::memory_order_relaxed);
         const u64 delta = ready - last_ready;
-        std::printf("Ready draws: %.0f/frame, %.2f%% of draws (%llu), image-less\n",
+        std::printf("Ready draws: %.0f/frame, %.2f%% of draws (%llu)%s",
                     frames ? double(delta) / frames : 0.0,
                     window_draw_delta ? 100.0 * double(delta) / window_draw_delta : 0.0,
-                    static_cast<unsigned long long>(delta));
+                    static_cast<unsigned long long>(delta),
+                    Vulkan::ShaderV2::ReadyImagesWanted() ? ", with images\n" : ", image-less\n");
         last_ready = ready;
         Vulkan::V2Ready::PrintCpuSummary();
+        if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted()) {
+            Vulkan::V2Ready::PrintSummary();
+        }
     }
     // BB_V2_TABLE: the draws recorded from a set-2 row and how many resolved every V# into it
     // (a draw with a missing V# still names its row; the shader reads zero for that buffer).
