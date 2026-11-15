@@ -645,7 +645,7 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
     if (info.sw_stage == Shader::SwStage::Fragment) {
         state = BindlessStageState(info, state);
     }
-    state = HashCombine(state, profile.SubgroupSize(u32(info.sw_stage)));
+    state = HashCombine(state, u64(profile.SubgroupSize(u32(info.sw_stage))));
     hash = state;
     reason.clear();
     return true;

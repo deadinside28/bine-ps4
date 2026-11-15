@@ -3351,7 +3351,7 @@ void TestComputeStage() {
     Expect(!no_info && error.reason == "compute_info", "compute: missing state is refused");
     const bool wave32 = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
                                         words, &error, nullptr, 32, &info);
-    Expect(!wave32 && error.reason == "wave_size", "compute: wave32 is refused");
+    Expect(wave32 && Validate(words), "compute: wave32 LDS module validates");
     Spirv::ComputeInfo no_lds = info;
     no_lds.lds_size = 0;
     const bool no_window = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
@@ -3372,6 +3372,86 @@ void TestComputeStage() {
                                           Spirv::Stage::Vertex, words, &error);
     Expect(!graphics && error.reason == "barrier_stage",
            "S_BARRIER outside compute is refused");
+}
+
+void TestSplitComputeWave() {
+    // Exercise cross-half operations with a multidimensional LocalSize and a partial wave.
+    // Only LocalInvocationId defines the logical lane; subgroup packing must not define it.
+    auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
+    Src(cmp, 0, OperandField::VectorGPR, 0);
+    Src(cmp, 1, OperandField::LiteralConst, 32);
+    auto first = Make("V_READFIRSTLANE_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(first, 0, OperandField::VectorGPR, 0);
+    Dst(first, 0, OperandField::ScalarGPR, 4);
+    auto lane = Make("V_READLANE_B32", Encoding::VOP2, InstCategory::VectorALU);
+    Src(lane, 0, OperandField::VectorGPR, 0);
+    Src(lane, 1, OperandField::LiteralConst, 40);
+    Dst(lane, 0, OperandField::ScalarGPR, 5);
+    const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{cmp, first, lane, end};
+    Cfg::Program cfg;
+    Cfg::Dominators dom;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
+    const auto plan = Plan::BuildPlan(ir);
+    const std::array<std::array<u32, 3>, 4> sizes{{{8, 8, 1}, {3, 11, 2}, {1, 1, 1}, {128, 1, 1}}};
+    for (const auto size : sizes) {
+        Spirv::ComputeInfo info;
+        info.num_thread = size;
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                                        words, &error, nullptr, 32, &info);
+        if (!ok) std::printf("split compute refusal: %s %s\n", error.reason.c_str(), error.detail.c_str());
+        Expect(ok, "split compute: ballot and cross-half reads generate");
+        if (ok) {
+            Expect(Validate(words), "split compute: module validates");
+            Expect(HasBuiltIn(words, spv::BuiltIn::LocalInvocationId), "split compute: linear local ID");
+            Expect(!HasBuiltIn(words, spv::BuiltIn::SubgroupLocalInvocationId), "split compute: no subgroup packing dependency");
+            Expect(CountOpcode(words, spv::Op::OpControlBarrier) >= 7, "split compute: exchange and reuse are ordered");
+        }
+    }
+    std::vector<u32> words;
+    Spirv::Error error;
+    Expect(!Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Vertex,
+                            words, &error, nullptr, 32) && error.reason == "wave32_readlane",
+           "graphics wave32: explicit cross-half read is refused");
+
+    auto init = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(init, 0, OperandField::LiteralConst, 0);
+    Dst(init, 0, OperandField::VectorGPR, 0);
+    auto shrink = Make("S_AND_B64", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(shrink, 0, OperandField::ExecLo, 0);
+    Src(shrink, 1, OperandField::VccLo, 0);
+    Dst(shrink, 0, OperandField::ExecLo, 0);
+    auto add = Make("V_ADD_I32", Encoding::VOP2, InstCategory::VectorALU);
+    Src(add, 0, OperandField::LiteralConst, 1);
+    Src(add, 1, OperandField::VectorGPR, 0);
+    Dst(add, 0, OperandField::VectorGPR, 0);
+    const std::vector<GcnInst> loop{init, cmp, shrink, add, Branch("S_CBRANCH_EXECNZ", -4), end};
+    if (BuildPipeline(loop, cfg, dom, tree, ir)) {
+        const auto loop_plan = Plan::BuildPlan(ir);
+        for (const auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+            Expect(Spirv::Generate(ir, cfg, dom, tree, loop_plan, stage, words, &error, nullptr, 32) && Validate(words),
+                   "graphics32: EXEC and VGPR loop phis stay valid");
+        }
+    }
+
+    // The same wave operation under scalar control is legal for a single logical wave;
+    // with several waves it requires a workgroup-uniformity proof and must fail closed.
+    const std::vector<GcnInst> controlled{Branch("S_CBRANCH_SCC1", 1), cmp, first, end};
+    if (!BuildPipeline(controlled, cfg, dom, tree, ir)) return;
+    const auto controlled_plan = Plan::BuildPlan(ir);
+    Spirv::ComputeInfo info;
+    info.num_thread = {64, 1, 1};
+    Expect(Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 32, &info) && Validate(words),
+           "split compute: one-wave scalar control validates");
+    info.num_thread = {128, 1, 1};
+    Expect(!Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
+                            words, &error, nullptr, 32, &info) && error.reason == "wave32_workgroup_control",
+           "split compute: unproven multi-wave barriers are refused");
 }
 
 void TestComputeLoopHeaderSelection() {
@@ -4161,12 +4241,15 @@ void TestDataShareCounter() {
     }
     Expect(bound, "GDS counter: counter buffer is bound at its plan slot");
 
-    // A subgroup other than 64 cannot reproduce the GCN wave. Generate as a vertex stage so
-    // the append-specific check in MemorySupported is the one that refuses, not the general
-    // compute-stage 64-lane gate.
+    // Graphics uses a logical wave32: count and MBCNT agree within the physical subgroup.
     const bool wave32 = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex,
                                         words, &error, nullptr, 32, &info);
-    Expect(!wave32 && error.reason == "wave_size", "GDS counter: wave32 is refused");
+    Expect(wave32 && Validate(words), "GDS counter: graphics wave32 module validates");
+
+    info.num_thread = {64, 1, 1};
+    Expect(Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 32, &info) && Validate(words),
+           "GDS counter: split wave64 append/consume validates");
 
     // The ordered form has stronger ordering than the relaxed counter update; it must stay a
     // refusal even though the plain append/consume now lower.
@@ -5407,6 +5490,7 @@ int main() {
     TestSamplerEditGate();
     TestSamplerEditsAreKept();
     TestComputeStage();
+    TestSplitComputeWave();
     TestComputeLoopHeaderSelection();
     TestComputePagedBuffer();
     TestComputeStorageImageAtomic();

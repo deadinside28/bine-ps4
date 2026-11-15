@@ -708,7 +708,7 @@ std::shared_ptr<const CachedPlan> DiscoverPlan(const Shader::Info& info,
         }
         GcnV2::Translation translation =
             GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                             instance.SubgroupSize(), &base,
+                             instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute), &base,
                              ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr,
                              nullptr, 0, false, true, nullptr, nullptr, false, false, false,
                              nullptr, info.pgm_hash);
@@ -817,7 +817,8 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             discovery_detail = plan->detail;
         }
     }
-    u64 state = compute.user_data_dwords;
+    u64 state = HashCombine(u64(compute.user_data_dwords),
+                            u64(instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute)));
     for (u32 i = 0; i < 3; ++i) {
         state = HashCombine(state, u64(compute.num_thread[i]) |
                                        (u64(compute.tgid_enable[i]) << 32));
@@ -880,18 +881,17 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     } else if (!discovery_reason.empty()) {
         reason = discovery_reason;
         entry.detail = discovery_detail;
-    } else if (instance.SubgroupSize() != 64) {
-        // The module's lane masks, MBCNT and LDS layout assume GCN's 64-lane wave; the old
-        // pipeline asks the driver for it explicitly (pipeline.cpp Wave64).
-        reason = "wave_size";
-    } else if (compute.lds_size >
+    } else if (compute.lds_size +
+                   (instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute) == 32
+                        ? ((compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2] + 63) & ~63u) * 4
+                        : 0) >
                instance.GetPhysicalDevice().getProperties().limits.maxComputeSharedMemorySize) {
         reason = "compute_lds";
     }
     GcnV2::Translation translation;
     if (reason.empty()) {
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                                       instance.SubgroupSize(), &compute,
+                                       instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute), &compute,
                                        ShaderV2::UserDataBindingFragment, &fetch, nullptr,
                                        nullptr, nullptr, 0, false, true, nullptr, nullptr,
                                        false, false, false, nullptr, info->pgm_hash);
