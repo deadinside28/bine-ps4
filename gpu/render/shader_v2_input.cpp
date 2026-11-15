@@ -163,7 +163,8 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
     writer.Write(in.step_rate_0);
     writer.Write(in.step_rate_1);
     u32 flags = u32(in.depth_negative_one_to_one) | (u32(in.clip_disabled) << 1) |
-                (u32(in.subtract_base_vertex) << 2) | (u32(in.subtract_base_instance) << 3);
+                (u32(in.subtract_base_vertex) << 2) | (u32(in.subtract_base_instance) << 3) |
+                (u32(in.clip_distance_emulation) << 4);
     writer.Write(flags);
     writer.Write(in.base_vertex_sgpr);
     writer.Write(in.base_instance_sgpr);
@@ -227,6 +228,7 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
     out.clip_disabled = (flags & 2u) != 0;
     out.subtract_base_vertex = (flags & 4u) != 0;
     out.subtract_base_instance = (flags & 8u) != 0;
+    out.clip_distance_emulation = (flags & 16u) != 0;
     reader.Read(out.base_vertex_sgpr);
     reader.Read(out.base_instance_sgpr);
     reader.Read(out.max_viewport_width);
@@ -273,7 +275,11 @@ void WriteFragment(Serialization::Writer& writer, const GcnV2::Spirv::FragmentSt
                     (u32(input.is_passthrough) << 2);
         writer.Write(flags);
     }
-    writer.Write(u32(in.supports_amd));
+    // The host's barycentric interface and the two module-interface switches, in one word: the
+    // module reads different builtins and the clip-distance emulation moves every location.
+    const u32 interpolation = u32(in.barycentrics) | (u32(in.manual_interpolation) << 2) |
+                              (u32(in.clip_distance_emulation) << 3);
+    writer.Write(interpolation);
     writer.Write(u32(in.motion_vectors));
     WriteImages(writer, in.images);
     WriteSamplers(writer, in.samplers);
@@ -294,10 +300,12 @@ void ReadFragment(Serialization::Reader& reader, GcnV2::Spirv::FragmentStageInfo
         input.is_flat = (slot_flags & 2u) != 0;
         input.is_passthrough = (slot_flags & 4u) != 0;
     }
-    u32 supports_amd = 0, motion = 0;
-    reader.Read(supports_amd);
+    u32 interpolation = 0, motion = 0;
+    reader.Read(interpolation);
     reader.Read(motion);
-    out.supports_amd = supports_amd != 0;
+    out.barycentrics = GcnV2::Spirv::BarycentricMode(interpolation & 3u);
+    out.manual_interpolation = (interpolation & 4u) != 0;
+    out.clip_distance_emulation = (interpolation & 8u) != 0;
     out.motion_vectors = motion != 0;
     ReadImages(reader, out.images);
     ReadSamplers(reader, out.samplers);
