@@ -203,6 +203,15 @@ public:
     [[nodiscard]] bool UsesReady() const noexcept {
         return (v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
     }
+    [[nodiscard]] bool UsesReadyImages() const noexcept {
+        return uses_ready_images;
+    }
+    [[nodiscard]] u64 ReadyStageState(u32 stage) const noexcept {
+        return v2_ready_stage_states[stage];
+    }
+    [[nodiscard]] bool StageHasReadyResources(u32 stage) const noexcept {
+        return v2_ready_stage_has_resources[stage];
+    }
     /// BB_V2_TABLE_DRAW_ID: a table pipeline whose modules add gl_DrawID to the pushed row, so
     /// consecutive draws with consecutive rows share one push constant and can merge.
     [[nodiscard]] bool UsesTableDrawId() const noexcept {
@@ -282,6 +291,9 @@ protected:
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
     vk::PipelineLayout ready_layout{}; ///< owned by V2Ready for the whole session
+    bool uses_ready_images = false;
+    std::array<u64, Shader::MaxStageTypes> v2_ready_stage_states{};
+    std::array<bool, Shader::MaxStageTypes> v2_ready_stage_has_resources{};
     bool table_draw_id = false; ///< the row is the pushed base plus gl_DrawID
     bool can_rebase_first_vertex = false; ///< BB_VERTEX_REBASE: the shift cannot alter v0
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
@@ -419,7 +431,9 @@ public:
                      std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> motion = {},
                      bool mod_push = false, const std::array<float, 16>& mod_params = {},
                      std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> upscale = {},
-                     bool table_draw_id = false);
+                     bool table_draw_id = false,
+                     std::array<u64, MaxShaderStages> ready_stage_states = {},
+                     bool uses_ready_images_ = false);
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()

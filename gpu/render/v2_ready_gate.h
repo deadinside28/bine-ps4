@@ -8,9 +8,8 @@
 namespace GcnV2::Ir { struct Program; }
 
 namespace Vulkan::V2Ready {
-u64 StageState(u64 state, u32 page_shift);
-/// The initial live subset requires bounded, direct UD roots. Nested/dynamic SRTs retain
-/// the old path until admission can prove every table's independence from CE.
+[[nodiscard]] u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify);
+/// The initial live subset requires bounded, direct UD roots or proven library SRTs.
 bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
                std::array<u32, 16>& bytes, std::string& reason);
 }

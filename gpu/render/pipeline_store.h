@@ -81,7 +81,8 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 //     and a descriptor record carries its array kind.
 // 36: Ready read-only modules use raw user-data pushes and the guest-VA page table.
 // 37: live image-less Ready selection and raw-UD translation mode.
-constexpr u32 ShaderV2ModuleVersion = 37u;
+// 38: Ready Set 2 image/sampler tables + Set 1 NonUniform lookup + verify miss counter.
+constexpr u32 ShaderV2ModuleVersion = 38u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();

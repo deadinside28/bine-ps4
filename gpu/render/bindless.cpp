@@ -10,6 +10,7 @@
 
 #include "common/assert.h"
 #include "render/scheduler.h"
+#include "render/shader_v2.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
@@ -162,7 +163,7 @@ bool Initialize(const Instance& instance) {
     created->device = instance.GetDevice();
 
     const vk::ShaderStageFlags stage_flags =
-        bb_env_on("BB_V2_READY")
+        ShaderV2::ReadyWanted()
             ? (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment)
             : vk::ShaderStageFlags(vk::ShaderStageFlagBits::eFragment);
     std::array<vk::DescriptorSetLayoutBinding, BindlessImageKindCount + 1> bindings{};

@@ -784,6 +784,26 @@ bool ReadyWanted() {
     return on;
 }
 
+bool ReadyImagesWanted() {
+    static const bool on = [] {
+        if (!ReadyWanted()) {
+            return false;
+        }
+        const char* value = bb_env("BB_V2_READY_IMAGES");
+        return !bb_env_off("BB_V2_READY_IMAGES") &&
+            (!value || (std::strcmp(value, "off") != 0 && std::strcmp(value, "false") != 0));
+    }();
+    return on;
+}
+
+bool ReadyVerifyWanted() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_V2_READY");
+        return value && std::strcmp(value, "verify") == 0;
+    }();
+    return on;
+}
+
 bool ReadyLog() {
     static const bool on = bb_env_on("BB_V2_READY_LOG");
     return on;
@@ -967,6 +987,16 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     // into PushData::buf_offsets for a buffer bound below its base address. The vertex range
     // sits above the old backend's, so a mixed pair's old stage cannot alias it.
     u32 buffer_ordinal = 0;
+    const auto* stage_images = fragment_class && fragment_info != nullptr
+                                   ? &fragment_info->images
+                                   : (vertex_info != nullptr ? &vertex_info->images : nullptr);
+    const auto* stage_samplers = fragment_class && fragment_info != nullptr
+                                     ? &fragment_info->samplers
+                                     : (vertex_info != nullptr ? &vertex_info->samplers : nullptr);
+    if (ready != nullptr && stage_samplers != nullptr) {
+        result.ready_force_degamma =
+            std::ranges::any_of(*stage_samplers, [](const auto& s) { return s.force_degamma; });
+    }
     for (const auto& resource : translation.plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
         if (resource.kind == ResourceKind::Constant) {
@@ -993,10 +1023,12 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         // A stage may keep a 1-D/3-D/cube/integer image on its set-0 descriptor while the rest
         // of its images use the arrays (ImageBindlessEligible is the generator's same test).
         const GcnV2::Spirv::ImageSpecialization* image_spec =
-            descriptor.kind == DescriptorKind::SampledImage && fragment_info != nullptr
-                ? GcnV2::Spirv::FindImageSpecialization(&fragment_info->images, resource.slot)
+            descriptor.kind == DescriptorKind::SampledImage && stage_images != nullptr
+                ? GcnV2::Spirv::FindImageSpecialization(stage_images, resource.slot)
                 : nullptr;
-        const bool bindless_all = fragment_info != nullptr && fragment_info->bindless_all;
+        const bool bindless_all =
+            (fragment_class && fragment_info != nullptr && fragment_info->bindless_all) ||
+            (vertex_info != nullptr && vertex_info->bindless_all);
         descriptor.bindless =
             translation.bindless &&
             (descriptor.kind == DescriptorKind::Sampler ||
@@ -1020,6 +1052,32 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             } else {
                 descriptor.bindless_miss = u8(BindlessMiss::Other);
             }
+        }
+        if (ready != nullptr && (descriptor.kind == DescriptorKind::SampledImage ||
+                                 descriptor.kind == DescriptorKind::Sampler)) {
+            for (u32 i = 0; i < descriptor.dwords && i < 8; ++i) {
+                if (descriptor.source[i] < 16) {
+                    result.ready_sharp_ud_mask |= u16(1u << descriptor.source[i]);
+                    if (((descriptor.table_mask >> i) & 1u) != 0 && descriptor.source[i] + 1 < 16) {
+                        result.ready_sharp_ud_mask |= u16(1u << (descriptor.source[i] + 1));
+                    }
+                }
+            }
+            ReadyResourceSlot slot{};
+            slot.binding = descriptor;
+            slot.plan_slot = resource.slot;
+            if (descriptor.kind == DescriptorKind::SampledImage) {
+                slot.expected_spec_key = GcnV2::Spirv::ReadyImageSpecKey(resource, image_spec);
+                slot.bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(resource, image_spec));
+            } else {
+                const GcnV2::Spirv::SamplerSpecialization* sampler_spec =
+                    stage_samplers != nullptr
+                        ? GcnV2::Spirv::FindSamplerSpecialization(stage_samplers, resource.slot)
+                        : nullptr;
+                slot.expected_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(resource, sampler_spec);
+                slot.is_depth = (descriptor.usage & u16(GcnV2::Plan::UsageCompare)) != 0;
+            }
+            result.ready_resources.push_back(std::move(slot));
         }
         result.descriptors.push_back(descriptor);
     }

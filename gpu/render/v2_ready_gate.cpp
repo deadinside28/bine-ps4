@@ -2,27 +2,51 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_ready_gate.h"
 #include "render/v2_ready.h"
+#include "render/bindless.h"
 #include "render/pipeline.h"
+#include "render/shader_v2.h"
 #include "shader/info.h"
 #include <algorithm>
+#include <bit>
 #include "common/hash.h"
 #include "shader/v2/ir/program.h"
 
 namespace Vulkan::V2Ready {
-bool PipelineAllowed(const Pipeline& pipeline) {
+bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
+    const auto fail = [&](std::string_view reason) {
+        if (out_reason != nullptr) {
+            *out_reason = reason;
+        }
+        return false;
+    };
     if (!pipeline.UsesReady()) return true;
-    if (!Available()) return false;
+    if (!Available()) return fail("ready_unavailable");
+    if (ContextUnavailable()) return fail("context_unavailable");
+    if (pipeline.UsesReadyImages()) {
+        if (!ShaderV2::ReadyImagesWanted()) return fail("ready_images_disabled");
+        if (!Bindless::Available()) return fail("bindless_unavailable");
+        if (!pipeline.IsCompute()) {
+            const auto& gfx = static_cast<const GraphicsPipeline&>(pipeline);
+            if (std::popcount(gfx.GetGraphicsKey().mrt_mask & 0xffu) >= 5 && SceneMipBiasActive()) {
+                return fail("scene_mip_bias");
+            }
+        }
+    }
     for (const auto* stage : pipeline.GetStages()) {
         if (!stage) continue;
+        if (IsProgramUnready(stage->pgm_hash)) return fail("program_unready");
         const auto& summary = pipeline.GetV2StageSummary(u32(stage->sw_stage));
         if (StageTouchesCe(u16(summary.pending_read_mask), stage->UserData(),
-                            summary.pending_read_bytes)) return false;
+                            summary.pending_read_bytes)) {
+            return fail("ce_touches");
+        }
     }
     return true;
 }
 
-u64 StageState(u64 state, u32 page_shift) {
-    return HashCombine(HashCombine(state, 0x5245414459303031ull), u64(page_shift));
+u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify) {
+    const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9);
+    return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 
 bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,

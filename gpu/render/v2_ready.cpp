@@ -15,8 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -24,8 +24,9 @@
 #include "buffers/buffer_cache.h"
 #include "common/assert.h"
 #include "render/bindless.h"
-#include "render/pipeline.h"
 #include "render/pass_pool.h"
+#include "render/pipeline.h"
+#include "render/rasterizer.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
@@ -43,6 +44,37 @@ using namespace Shader::AbiV2;
 static_assert((u64{1} << (36 - ReadyCeChunkShift)) == ReadyCeChunkCount);
 static_assert((Shader::PageTableSpan >> ReadyCeChunkShift) == ReadyCeChunkCount);
 
+struct PendingImgKey {
+    std::array<u32, 8> tsharp{};
+    u32 spec_key = 0;
+    bool operator==(const PendingImgKey&) const = default;
+};
+
+struct PendingImgHash {
+    size_t operator()(const PendingImgKey& k) const noexcept {
+        return size_t(ReadyHashTSharp(k.tsharp, k.spec_key)) ^ (size_t(k.tsharp[0]) << 32);
+    }
+};
+
+struct PendingSmpKey {
+    std::array<u32, 4> ssharp{};
+    u32 spec_key = 0;
+    bool operator==(const PendingSmpKey&) const = default;
+};
+
+struct PendingSmpHash {
+    size_t operator()(const PendingSmpKey& k) const noexcept {
+        return size_t(ReadyHashSSharp(k.ssharp, k.spec_key)) ^ (size_t(k.ssharp[0]) << 32);
+    }
+};
+
+struct RetiredTable {
+    u64 tick = 0;
+    vk::DescriptorPool pool{};
+    vk::DescriptorSet set{};
+    std::unique_ptr<VideoCore::Buffer> buffer;
+};
+
 struct State {
     const Instance* instance = nullptr;
     Scheduler* scheduler = nullptr;
@@ -52,8 +84,12 @@ struct State {
     vk::UniqueDescriptorSetLayout empty_set0_layout;
     vk::UniqueDescriptorSetLayout layout;
     vk::UniquePipelineLayout pipeline_layout;
-    vk::UniqueDescriptorPool pool;
+    std::vector<vk::UniqueDescriptorPool> pools;
+    vk::DescriptorPool current_pool{};
+    u32 pool_alloc_count = 0;
+    vk::DescriptorPool set_pool{};
     vk::DescriptorSet set{};
+    std::vector<RetiredTable> retired_tables;
 
     std::unique_ptr<VideoCore::Buffer> image_table_buffer;
     std::unique_ptr<VideoCore::Buffer> sampler_table_buffer;
@@ -62,9 +98,31 @@ struct State {
 
     std::mutex mutex;
     u32 current_epoch = 1;
+    u32 extra_epoch_salt = 0;
     std::atomic<u64> warmup_epoch{1};
+    std::atomic<u64> invalidation_epoch{1};
+    std::atomic<bool> context_unavailable_atomic{false};
+    std::atomic<bool> has_pending_admissions{false};
+    std::atomic<bool> dirty_or_pending_flush{false};
+    std::atomic<bool> scene_mip_bias_active{false};
+    std::atomic<u64> published_seq{0};
+
+    u32 image_sets = ReadyImageSets;
+    u32 sampler_sets = ReadySamplerSets;
+    bool context_unavailable = false;
     bool dirty_any = false;
     bool epoch_dirty = false;
+    bool mask_dirty = false;
+    bool table_needs_zero = false;
+    bool image_table_needs_realloc = false;
+    bool sampler_table_needs_realloc = false;
+
+    u64 reg_seq = 0;
+    u64 dirty_max_seq = 0;
+    std::unordered_map<PendingImgKey, u64, PendingImgHash> pending_image_map;
+    std::unordered_map<PendingSmpKey, u64, PendingSmpHash> pending_sampler_map;
+    std::vector<PendingImageSlot> pending_images;
+    std::vector<PendingSamplerSlot> pending_samplers;
 
     std::vector<ReadyImageEntry> shadow_images;
     std::vector<ReadySamplerEntry> shadow_samplers;
@@ -73,8 +131,6 @@ struct State {
     std::unordered_set<u64> unready_programs;
     std::vector<u8> dirty_image_buckets;
     std::vector<u8> dirty_sampler_buckets;
-    std::array<u8, ReadyImageSets> image_bucket_rr{};
-    std::array<u8, ReadySamplerSets> sampler_bucket_rr{};
 
     // Stage-5 runtime tracking:
     std::atomic<bool> bound_this_pass{false};
@@ -82,7 +138,9 @@ struct State {
     std::mutex modified_mutex;
     std::unordered_set<u32> written_targets;
     std::unordered_set<u32> modified_images;
+    std::atomic<bool> modified_images_pending{false};
 
+    u64 harvested_misses = 0;
     bool ready = false;
 };
 
@@ -95,24 +153,53 @@ std::atomic<u64> stat_draws_fallback{0};
 std::atomic<u64> stat_misses{0};
 std::mutex reason_mutex;
 std::map<std::string, u64> fallback_reasons;
+ReadyVerifyMiss last_verify_miss{};
+
+void UpdatePendingFlushFlagLocked(State& s) noexcept {
+    const bool work = s.dirty_any || s.epoch_dirty || s.mask_dirty || s.table_needs_zero ||
+                      s.image_table_needs_realloc || s.sampler_table_needs_realloc ||
+                      !s.pending_images.empty() || !s.pending_samplers.empty();
+    s.dirty_or_pending_flush.store(work, std::memory_order_release);
+}
+
+void ReclaimRetiredLocked(State& s) {
+    if (s.scheduler == nullptr || s.instance == nullptr || s.retired_tables.empty()) {
+        return;
+    }
+    const vk::Device device = s.instance->GetDevice();
+    for (auto it = s.retired_tables.begin(); it != s.retired_tables.end();) {
+        if (it->tick == 0 || s.scheduler->IsFree(it->tick)) {
+            if (it->set && it->pool) {
+                device.freeDescriptorSets(it->pool, it->set);
+            }
+            it = s.retired_tables.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 void EnsureEpochLocked(State& s) {
-    const u32 epoch = u32(Bindless::ReleaseEpoch()) + 1u;
+    const u32 bindless_ep = s.scheduler != nullptr ? u32(Bindless::ReleaseEpoch()) : 0u;
+    const u32 epoch = bindless_ep + 1u + s.extra_epoch_salt;
     if (epoch == s.current_epoch) {
         return;
     }
     s.current_epoch = epoch;
     s.warmup_epoch.fetch_add(1, std::memory_order_release);
+    s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+    s.context_unavailable = false;
+    s.context_unavailable_atomic.store(false, std::memory_order_release);
     std::fill(s.shadow_images.begin(), s.shadow_images.end(), ReadyImageEntry{});
     std::fill(s.shadow_samplers.begin(), s.shadow_samplers.end(), ReadySamplerEntry{});
     std::fill(s.image_tags.begin(), s.image_tags.end(), VideoCore::ImageId{});
     s.image_refs.clear();
-    std::fill(s.dirty_image_buckets.begin(), s.dirty_image_buckets.end(), u8{1});
-    std::fill(s.dirty_sampler_buckets.begin(), s.dirty_sampler_buckets.end(), u8{1});
-    s.image_bucket_rr.fill(0);
-    s.sampler_bucket_rr.fill(0);
+    std::fill(s.dirty_image_buckets.begin(), s.dirty_image_buckets.end(), u8{0});
+    std::fill(s.dirty_sampler_buckets.begin(), s.dirty_sampler_buckets.end(), u8{0});
+    s.table_needs_zero = true;
     s.dirty_any = true;
     s.epoch_dirty = true;
+    UpdatePendingFlushFlagLocked(s);
 }
 
 void TagImageLocked(State& s, u32 slot, VideoCore::ImageId image_id) {
@@ -129,6 +216,320 @@ void TagImageLocked(State& s, u32 slot, VideoCore::ImageId image_id) {
     if (image_id) {
         s.image_refs[image_id.index].insert(slot);
     }
+}
+
+const ReadyImageEntry* FindImageLocked(const State& s, const std::array<u32, 8>& tsharp,
+                                       u32 spec_key, u32* out_slot = nullptr,
+                                       u32* out_bucket = nullptr) noexcept {
+    const u32 bucket = ReadyHashTSharp(tsharp, spec_key) & (s.image_sets - 1u);
+    const u32 base = bucket * ReadyImageWays;
+    for (u32 w = 0; w < ReadyImageWays; ++w) {
+        const auto& e = s.shadow_images[base + w];
+        const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+        if (alive && e.spec_key == spec_key && e.tsharp == tsharp) {
+            if (out_slot != nullptr) {
+                *out_slot = base + w;
+            }
+            if (out_bucket != nullptr) {
+                *out_bucket = bucket;
+            }
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+const ReadySamplerEntry* FindSamplerLocked(const State& s, const std::array<u32, 4>& ssharp,
+                                           u32 spec_key, u32* out_slot = nullptr,
+                                           u32* out_bucket = nullptr) noexcept {
+    const u32 bucket = ReadyHashSSharp(ssharp, spec_key) & (s.sampler_sets - 1u);
+    const u32 base = bucket * ReadySamplerWays;
+    for (u32 w = 0; w < ReadySamplerWays; ++w) {
+        const auto& e = s.shadow_samplers[base + w];
+        const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+        if (alive && e.spec_key == spec_key && e.ssharp == ssharp) {
+            if (out_slot != nullptr) {
+                *out_slot = base + w;
+            }
+            if (out_bucket != nullptr) {
+                *out_bucket = bucket;
+            }
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+bool GrowImageTableLocked(State& s) {
+    if (s.image_sets >= ReadyMaxImageSets) {
+        return false;
+    }
+    u32 new_sets = s.image_sets * 2u;
+    while (new_sets <= ReadyMaxImageSets) {
+        std::vector<ReadyImageEntry> new_shadow(u64(new_sets) * ReadyImageWays);
+        std::vector<VideoCore::ImageId> new_tags(u64(new_sets) * ReadyImageWays);
+        std::vector<u8> counts(new_sets, 0);
+        bool overflow = false;
+        for (u32 slot = 0; slot < s.shadow_images.size(); ++slot) {
+            const auto& e = s.shadow_images[slot];
+            if (e.epoch != s.current_epoch || (e.flags & ReadyEntryValid) == 0) {
+                continue;
+            }
+            const u32 b = ReadyHashTSharp(e.tsharp, e.spec_key) & (new_sets - 1u);
+            if (counts[b] >= ReadyImageWays) {
+                overflow = true;
+                break;
+            }
+            const u32 dst_slot = b * ReadyImageWays + counts[b]++;
+            new_shadow[dst_slot] = e;
+            new_tags[dst_slot] = s.image_tags[slot];
+        }
+        if (!overflow) {
+            s.shadow_images = std::move(new_shadow);
+            s.image_tags = std::move(new_tags);
+            s.image_refs.clear();
+            for (u32 slot = 0; slot < s.image_tags.size(); ++slot) {
+                if (s.image_tags[slot]) {
+                    s.image_refs[s.image_tags[slot].index].insert(slot);
+                }
+            }
+            s.image_sets = new_sets;
+            s.dirty_image_buckets.assign(new_sets, 0);
+            for (u32 b = 0; b < new_sets; ++b) {
+                if (counts[b] != 0) {
+                    s.dirty_image_buckets[b] = 1;
+                }
+            }
+            s.image_table_needs_realloc = true;
+            s.mask_dirty = true;
+            s.dirty_any = true;
+            s.warmup_epoch.fetch_add(1, std::memory_order_release);
+            UpdatePendingFlushFlagLocked(s);
+            return true;
+        }
+        if (new_sets >= ReadyMaxImageSets) {
+            break;
+        }
+        new_sets *= 2u;
+    }
+    return false;
+}
+
+bool GrowSamplerTableLocked(State& s) {
+    if (s.sampler_sets >= ReadyMaxSamplerSets) {
+        return false;
+    }
+    u32 new_sets = s.sampler_sets * 2u;
+    while (new_sets <= ReadyMaxSamplerSets) {
+        std::vector<ReadySamplerEntry> new_shadow(u64(new_sets) * ReadySamplerWays);
+        std::vector<u8> counts(new_sets, 0);
+        bool overflow = false;
+        for (const auto& e : s.shadow_samplers) {
+            if (e.epoch != s.current_epoch || (e.flags & ReadyEntryValid) == 0) {
+                continue;
+            }
+            const u32 b = ReadyHashSSharp(e.ssharp, e.spec_key) & (new_sets - 1u);
+            if (counts[b] >= ReadySamplerWays) {
+                overflow = true;
+                break;
+            }
+            const u32 dst_slot = b * ReadySamplerWays + counts[b]++;
+            new_shadow[dst_slot] = e;
+        }
+        if (!overflow) {
+            s.shadow_samplers = std::move(new_shadow);
+            s.sampler_sets = new_sets;
+            s.dirty_sampler_buckets.assign(new_sets, 0);
+            for (u32 b = 0; b < new_sets; ++b) {
+                if (counts[b] != 0) {
+                    s.dirty_sampler_buckets[b] = 1;
+                }
+            }
+            s.sampler_table_needs_realloc = true;
+            s.mask_dirty = true;
+            s.dirty_any = true;
+            s.warmup_epoch.fetch_add(1, std::memory_order_release);
+            UpdatePendingFlushFlagLocked(s);
+            return true;
+        }
+        if (new_sets >= ReadyMaxSamplerSets) {
+            break;
+        }
+        new_sets *= 2u;
+    }
+    return false;
+}
+
+bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
+                       VideoCore::ImageId image_id, bool written_target) {
+    if (s.context_unavailable) {
+        return false;
+    }
+    const u32 new_flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const u32 h = ReadyHashTSharp(tsharp, spec_key);
+        const u32 bucket = h & (s.image_sets - 1u);
+        const u32 base = bucket * ReadyImageWays;
+        u32 free_way = ReadyImageWays;
+        for (u32 w = 0; w < ReadyImageWays; ++w) {
+            auto& e = s.shadow_images[base + w];
+            const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+            if (alive && e.spec_key == spec_key && e.tsharp == tsharp) {
+                if (e.bindless_index == bindless_index && e.flags == new_flags &&
+                    s.image_tags[base + w] == image_id) {
+                    return true;
+                }
+                e.bindless_index = bindless_index;
+                e.flags = new_flags;
+                TagImageLocked(s, base + w, image_id);
+                s.dirty_image_buckets[bucket] = 1;
+                s.dirty_any = true;
+                UpdatePendingFlushFlagLocked(s);
+                return true;
+            }
+            if (!alive && free_way == ReadyImageWays) {
+                free_way = w;
+            }
+        }
+        if (free_way < ReadyImageWays) {
+            auto& dst = s.shadow_images[base + free_way];
+            dst.tsharp = tsharp;
+            dst.spec_key = spec_key;
+            dst.bindless_index = bindless_index;
+            dst.flags = new_flags;
+            dst.epoch = s.current_epoch;
+            TagImageLocked(s, base + free_way, image_id);
+            s.dirty_image_buckets[bucket] = 1;
+            s.dirty_any = true;
+            UpdatePendingFlushFlagLocked(s);
+            return true;
+        }
+        if (!GrowImageTableLocked(s)) {
+            s.context_unavailable = true;
+            s.context_unavailable_atomic.store(true, std::memory_order_release);
+            s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+            return false;
+        }
+    }
+    return false;
+}
+
+bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_key,
+                         u32 bindless_index) {
+    if (s.context_unavailable) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const u32 h = ReadyHashSSharp(ssharp, spec_key);
+        const u32 bucket = h & (s.sampler_sets - 1u);
+        const u32 base = bucket * ReadySamplerWays;
+        u32 free_way = ReadySamplerWays;
+        for (u32 w = 0; w < ReadySamplerWays; ++w) {
+            auto& e = s.shadow_samplers[base + w];
+            const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+            if (alive && e.spec_key == spec_key && e.ssharp == ssharp) {
+                if (e.bindless_index == bindless_index) {
+                    return true;
+                }
+                e.bindless_index = bindless_index;
+                s.dirty_sampler_buckets[bucket] = 1;
+                s.dirty_any = true;
+                UpdatePendingFlushFlagLocked(s);
+                return true;
+            }
+            if (!alive && free_way == ReadySamplerWays) {
+                free_way = w;
+            }
+        }
+        if (free_way < ReadySamplerWays) {
+            auto& dst = s.shadow_samplers[base + free_way];
+            dst.ssharp = ssharp;
+            dst.spec_key = spec_key;
+            dst.bindless_index = bindless_index;
+            dst.flags = ReadyEntryValid;
+            dst.epoch = s.current_epoch;
+            s.dirty_sampler_buckets[bucket] = 1;
+            s.dirty_any = true;
+            UpdatePendingFlushFlagLocked(s);
+            return true;
+        }
+        if (!GrowSamplerTableLocked(s)) {
+            s.context_unavailable = true;
+            s.context_unavailable_atomic.store(true, std::memory_order_release);
+            s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+            return false;
+        }
+    }
+    return false;
+}
+
+vk::DescriptorPool CreateReadyPoolLocked(State& s, vk::Device device) {
+    const vk::DescriptorPoolSize pool_size{
+        .type = vk::DescriptorType::eStorageBuffer,
+        .descriptorCount = 64u * 4u,
+    };
+    auto [res, pool] = device.createDescriptorPoolUnique({
+        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 64,
+        .poolSizeCount = 1,
+        .pPoolSizes = &pool_size,
+    });
+    ASSERT_MSG(res == vk::Result::eSuccess, "V2 ready: descriptor pool: {}", vk::to_string(res));
+    s.pools.push_back(std::move(pool));
+    s.current_pool = *s.pools.back();
+    s.pool_alloc_count = 0;
+    return s.current_pool;
+}
+
+vk::DescriptorSet AllocateReadySetLocked(State& s, vk::Device device, vk::DescriptorPool& out_pool) {
+    if (!s.current_pool || s.pool_alloc_count >= 64) {
+        CreateReadyPoolLocked(s, device);
+    }
+    const vk::DescriptorSetLayout set_layout = *s.layout;
+    auto [res, sets] = device.allocateDescriptorSets({
+        .descriptorPool = s.current_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &set_layout,
+    });
+    if (res == vk::Result::eErrorOutOfPoolMemory || res == vk::Result::eErrorFragmentedPool) {
+        CreateReadyPoolLocked(s, device);
+        auto retry = device.allocateDescriptorSets({
+            .descriptorPool = s.current_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &set_layout,
+        });
+        res = retry.result;
+        sets = std::move(retry.value);
+    }
+    ASSERT_MSG(res == vk::Result::eSuccess && sets.size() == 1,
+               "V2 ready: allocate descriptor set: {}", vk::to_string(res));
+    ++s.pool_alloc_count;
+    out_pool = s.current_pool;
+    return sets[0];
+}
+
+void UpdateSet4Bindings(vk::Device device, vk::DescriptorSet dst_set,
+                        const VideoCore::Buffer* pt_buf, const VideoCore::Buffer* img_buf,
+                        const VideoCore::Buffer* smp_buf, const VideoCore::Buffer* ctrl_buf,
+                        u64 img_bytes, u64 smp_bytes) {
+    const std::array<vk::DescriptorBufferInfo, 4> buf_infos{{
+        {.buffer = pt_buf->Handle(), .offset = 0, .range = pt_buf->SizeBytes() / 2},
+        {.buffer = img_buf->Handle(), .offset = 0, .range = img_bytes},
+        {.buffer = smp_buf->Handle(), .offset = 0, .range = smp_bytes},
+        {.buffer = ctrl_buf->Handle(), .offset = 0, .range = sizeof(ReadyControlBuffer)},
+    }};
+    std::array<vk::WriteDescriptorSet, 4> writes{};
+    for (u32 i = 0; i < 4; ++i) {
+        writes[i] = vk::WriteDescriptorSet{
+            .dstSet = dst_set,
+            .dstBinding = i,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo = &buf_infos[i],
+        };
+    }
+    device.updateDescriptorSets(writes, {});
 }
 
 } // namespace
@@ -239,34 +640,11 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         created->pipeline_layout = std::move(pipe_layout);
     }
 
-    const vk::DescriptorPoolSize pool_size{
-        .type = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 4,
-    };
-    {
-        auto [res, pool] = device.createDescriptorPoolUnique({
-            .maxSets = 1,
-            .poolSizeCount = 1,
-            .pPoolSizes = &pool_size,
-        });
-        ASSERT_MSG(res == vk::Result::eSuccess, "V2 ready: descriptor pool: {}",
-                   vk::to_string(res));
-        created->pool = std::move(pool);
-    }
-    {
-        const vk::DescriptorSetLayout set_layout = *created->layout;
-        auto [res, sets] = device.allocateDescriptorSets({
-            .descriptorPool = *created->pool,
-            .descriptorSetCount = 1,
-            .pSetLayouts = &set_layout,
-        });
-        ASSERT_MSG(res == vk::Result::eSuccess && sets.size() == 1,
-                   "V2 ready: allocate descriptor set: {}", vk::to_string(res));
-        created->set = sets[0];
-    }
+    (void)CreateReadyPoolLocked(*created, device);
+    created->set = AllocateReadySetLocked(*created, device, created->set_pool);
 
-    const u64 image_bytes = u64(ReadyImageCapacity) * sizeof(ReadyImageEntry);
-    const u64 sampler_bytes = u64(ReadySamplerCapacity) * sizeof(ReadySamplerEntry);
+    const u64 image_bytes = u64(created->image_sets) * ReadyImageWays * sizeof(ReadyImageEntry);
+    const u64 sampler_bytes = u64(created->sampler_sets) * ReadySamplerWays * sizeof(ReadySamplerEntry);
     created->image_table_buffer = std::make_unique<VideoCore::Buffer>(
         instance, 0, image_bytes, VideoCore::MemoryType::DeviceLocal, "v2 ready images");
     created->sampler_table_buffer = std::make_unique<VideoCore::Buffer>(
@@ -279,26 +657,9 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         return;
     }
 
-    const std::array<vk::DescriptorBufferInfo, 4> buf_infos{{
-        {.buffer = pt_buf->Handle(), .offset = 0, .range = pt_buf->SizeBytes() / 2},
-        {.buffer = created->image_table_buffer->Handle(), .offset = 0, .range = image_bytes},
-        {.buffer = created->sampler_table_buffer->Handle(), .offset = 0, .range = sampler_bytes},
-        {.buffer = created->control_buffer->Handle(),
-         .offset = 0,
-         .range = sizeof(ReadyControlBuffer)},
-    }};
-    std::array<vk::WriteDescriptorSet, 4> writes{};
-    for (u32 i = 0; i < 4; ++i) {
-        writes[i] = vk::WriteDescriptorSet{
-            .dstSet = created->set,
-            .dstBinding = i,
-            .dstArrayElement = 0,
-            .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eStorageBuffer,
-            .pBufferInfo = &buf_infos[i],
-        };
-    }
-    device.updateDescriptorSets(writes, {});
+    UpdateSet4Bindings(device, created->set, pt_buf, created->image_table_buffer.get(),
+                       created->sampler_table_buffer.get(), created->control_buffer.get(),
+                       image_bytes, sampler_bytes);
 
     // Zero-initialize tables and publish initial control block in GPU stream order.
     runtime.FillBuffer(created->image_table_buffer.get(), 0, image_bytes, 0u);
@@ -306,17 +667,19 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     runtime.FillBuffer(created->control_buffer.get(), 0, 256u, 0u);
     ReadyControlBuffer ctrl{};
     ctrl.epoch = u32(Bindless::ReleaseEpoch()) + 1u;
+    ctrl.image_set_mask = created->image_sets - 1u;
+    ctrl.sampler_set_mask = created->sampler_sets - 1u;
     ctrl.zero_bda_lo = u32(created->zero_bda & 0xFFFFFFFFull);
     ctrl.zero_bda_hi = u32(created->zero_bda >> 32);
     created->current_epoch = ctrl.epoch;
     runtime.UpdateBuffer(created->control_buffer.get(), 0,
                          std::span<const u8>{reinterpret_cast<const u8*>(&ctrl), sizeof(ctrl)});
 
-    created->shadow_images.resize(ReadyImageCapacity);
-    created->shadow_samplers.resize(ReadySamplerCapacity);
-    created->image_tags.resize(ReadyImageCapacity);
-    created->dirty_image_buckets.assign(ReadyImageSets, 0);
-    created->dirty_sampler_buckets.assign(ReadySamplerSets, 0);
+    created->shadow_images.resize(u64(created->image_sets) * ReadyImageWays);
+    created->shadow_samplers.resize(u64(created->sampler_sets) * ReadySamplerWays);
+    created->image_tags.resize(u64(created->image_sets) * ReadyImageWays);
+    created->dirty_image_buckets.assign(created->image_sets, 0);
+    created->dirty_sampler_buckets.assign(created->sampler_sets, 0);
     created->ready = true;
     state = created.release();
 
@@ -371,91 +734,201 @@ u64 WarmupEpoch() noexcept {
     return state->warmup_epoch.load(std::memory_order_acquire);
 }
 
+u64 PublishedSeq() noexcept {
+    return Available() ? state->published_seq.load(std::memory_order_acquire) : 0;
+}
+
+bool IsPublishedSeqCovered(u64 required_seq) noexcept {
+    if (!Available()) {
+        return false;
+    }
+    return required_seq == 0 ||
+           state->published_seq.load(std::memory_order_acquire) >= required_seq;
+}
+
+u64 InvalidationEpoch() noexcept {
+    return Available() ? state->invalidation_epoch.load(std::memory_order_acquire) : 0;
+}
+
+bool ContextUnavailable() noexcept {
+    return !Available() || state->context_unavailable_atomic.load(std::memory_order_acquire);
+}
+
+bool HasPendingAdmissions() noexcept {
+    return Available() && state->has_pending_admissions.load(std::memory_order_acquire);
+}
+
+bool HasPendingWork() noexcept {
+    if (!Available()) {
+        return false;
+    }
+    const State& s = *state;
+    if (s.dirty_or_pending_flush.load(std::memory_order_acquire) ||
+        s.has_pending_admissions.load(std::memory_order_acquire) ||
+        s.modified_images_pending.load(std::memory_order_acquire) ||
+        s.runtime->HasPendingWrites()) {
+        return true;
+    }
+    return s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending();
+}
+
+void Shutdown() noexcept {
+    if (state == nullptr) {
+        return;
+    }
+    if (state->ready && state->scheduler != nullptr && ShaderV2::ReadyVerifyWanted()) {
+        state->scheduler->Finish();
+        (void)HarvestVerifyMisses();
+    } else if (state->ready) {
+        (void)HarvestVerifyMisses();
+    }
+    std::unique_ptr<State> owned(state);
+    state = nullptr;
+    std::scoped_lock lock{owned->mutex};
+    owned->ready = false;
+    owned->retired_tables.clear();
+    owned->image_table_buffer.reset();
+    owned->sampler_table_buffer.reset();
+    owned->control_buffer.reset();
+    owned->pools.clear();
+    owned->pipeline_layout.reset();
+    owned->layout.reset();
+    owned->empty_set0_layout.reset();
+}
+
+ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 spec_key) {
+    if (!Available()) {
+        return {RegStatus::Missing, 0};
+    }
+    if (ReadyIsNullTSharp(tsharp[0], tsharp[1], tsharp[3])) {
+        return {RegStatus::PublishedEligible, 0};
+    }
+    State& s = *state;
+    std::scoped_lock lock{s.mutex};
+    EnsureEpochLocked(s);
+    if (s.context_unavailable) {
+        return {RegStatus::ContextUnavailable, 0};
+    }
+    u32 bucket = 0;
+    if (const auto* e = FindImageLocked(s, tsharp, spec_key, nullptr, &bucket)) {
+        const bool dirty = s.image_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
+                           s.dirty_image_buckets[bucket] != 0;
+        if (!dirty) {
+            return {RegStatus::PublishedEligible, 0};
+        }
+        if (s.dirty_max_seq == 0) {
+            s.dirty_max_seq = ++s.reg_seq;
+        }
+        UpdatePendingFlushFlagLocked(s);
+        return {RegStatus::Pending, s.dirty_max_seq};
+    }
+    const PendingImgKey key{tsharp, spec_key};
+    if (const auto it = s.pending_image_map.find(key); it != s.pending_image_map.end()) {
+        return {RegStatus::Pending, it->second};
+    }
+    const u64 seq = ++s.reg_seq;
+    s.pending_images.push_back({tsharp, spec_key, seq});
+    s.pending_image_map.emplace(key, seq);
+    s.has_pending_admissions.store(true, std::memory_order_release);
+    UpdatePendingFlushFlagLocked(s);
+    return {RegStatus::Pending, seq};
+}
+
+ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp, u32 spec_key) {
+    if (!Available()) {
+        return {RegStatus::Missing, 0};
+    }
+    State& s = *state;
+    std::scoped_lock lock{s.mutex};
+    EnsureEpochLocked(s);
+    if (s.context_unavailable) {
+        return {RegStatus::ContextUnavailable, 0};
+    }
+    u32 bucket = 0;
+    if (FindSamplerLocked(s, ssharp, spec_key, nullptr, &bucket) != nullptr) {
+        const bool dirty = s.sampler_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
+                           s.dirty_sampler_buckets[bucket] != 0;
+        if (!dirty) {
+            return {RegStatus::PublishedEligible, 0};
+        }
+        if (s.dirty_max_seq == 0) {
+            s.dirty_max_seq = ++s.reg_seq;
+        }
+        UpdatePendingFlushFlagLocked(s);
+        return {RegStatus::Pending, s.dirty_max_seq};
+    }
+    const PendingSmpKey key{ssharp, spec_key};
+    if (const auto it = s.pending_sampler_map.find(key); it != s.pending_sampler_map.end()) {
+        return {RegStatus::Pending, it->second};
+    }
+    const u64 seq = ++s.reg_seq;
+    s.pending_samplers.push_back({ssharp, spec_key, seq});
+    s.pending_sampler_map.emplace(key, seq);
+    s.has_pending_admissions.store(true, std::memory_order_release);
+    UpdatePendingFlushFlagLocked(s);
+    return {RegStatus::Pending, seq};
+}
+
+void TakePendingAdmissions(std::vector<PendingImageSlot>& out_images,
+                           std::vector<PendingSamplerSlot>& out_samplers) {
+    out_images.clear();
+    out_samplers.clear();
+    if (!Available()) {
+        return;
+    }
+    State& s = *state;
+    std::scoped_lock lock{s.mutex};
+    out_images.swap(s.pending_images);
+    out_samplers.swap(s.pending_samplers);
+    s.pending_image_map.clear();
+    s.pending_sampler_map.clear();
+    s.has_pending_admissions.store(false, std::memory_order_release);
+    UpdatePendingFlushFlagLocked(s);
+}
+
+void CommitPublishedSeq(u64 max_reg_seq) noexcept {
+    if (!Available() || max_reg_seq == 0) {
+        return;
+    }
+    State& s = *state;
+    u64 cur = s.published_seq.load(std::memory_order_acquire);
+    while (cur < max_reg_seq &&
+           !s.published_seq.compare_exchange_weak(cur, max_reg_seq, std::memory_order_release,
+                                                  std::memory_order_acquire)) {
+    }
+}
+
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
-                   VideoCore::ImageId image_id, bool written_target) {
-    if (!Available() || bindless_index == 0 ||
+                   VideoCore::ImageId image_id, bool written_target, bool allow_zero) {
+    if (!Available() || (!allow_zero && bindless_index == 0) ||
         ReadyIsNullTSharp(tsharp[0], tsharp[1], tsharp[3])) {
         return;
     }
     State& s = *state;
-    const u32 h = ReadyHashTSharp(tsharp, spec_key);
-    const u32 bucket = h & (ReadyImageSets - 1u);
     std::scoped_lock lock{s.mutex};
     EnsureEpochLocked(s);
-    const u32 base = bucket * ReadyImageWays;
-    u32 free_way = ReadyImageWays;
-    for (u32 w = 0; w < ReadyImageWays; ++w) {
-        auto& e = s.shadow_images[base + w];
-        const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
-        if (alive && e.spec_key == spec_key && e.tsharp == tsharp) {
-            const u32 new_flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
-            if (e.bindless_index == bindless_index && e.flags == new_flags &&
-                s.image_tags[base + w] == image_id) {
-                return;
-            }
-            e.bindless_index = bindless_index;
-            e.flags = new_flags;
-            TagImageLocked(s, base + w, image_id);
-            s.dirty_image_buckets[bucket] = 1;
-            s.dirty_any = true;
-            return;
-        }
-        if (!alive && free_way == ReadyImageWays) {
-            free_way = w;
-        }
+    if (!InsertImageLocked(s, tsharp, spec_key, bindless_index, image_id, written_target)) {
+        return;
     }
-    const u32 way = free_way < ReadyImageWays
-                        ? free_way
-                        : (u32(s.image_bucket_rr[bucket]++) & (ReadyImageWays - 1u));
-    auto& dst = s.shadow_images[base + way];
-    dst.tsharp = tsharp;
-    dst.spec_key = spec_key;
-    dst.bindless_index = bindless_index;
-    dst.flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
-    dst.epoch = s.current_epoch;
-    TagImageLocked(s, base + way, image_id);
-    s.dirty_image_buckets[bucket] = 1;
-    s.dirty_any = true;
+    if (s.dirty_max_seq == 0) {
+        s.dirty_max_seq = ++s.reg_seq;
+    }
 }
 
-void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index) {
-    if (!Available() || bindless_index == 0) {
+void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
+                     bool allow_zero) {
+    if (!Available() || (!allow_zero && bindless_index == 0)) {
         return;
     }
     State& s = *state;
-    const u32 h = ReadyHashSSharp(ssharp, spec_key);
-    const u32 bucket = h & (ReadySamplerSets - 1u);
     std::scoped_lock lock{s.mutex};
     EnsureEpochLocked(s);
-    const u32 base = bucket * ReadySamplerWays;
-    u32 free_way = ReadySamplerWays;
-    for (u32 w = 0; w < ReadySamplerWays; ++w) {
-        auto& e = s.shadow_samplers[base + w];
-        const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
-        if (alive && e.spec_key == spec_key && e.ssharp == ssharp) {
-            if (e.bindless_index == bindless_index) {
-                return;
-            }
-            e.bindless_index = bindless_index;
-            s.dirty_sampler_buckets[bucket] = 1;
-            s.dirty_any = true;
-            return;
-        }
-        if (!alive && free_way == ReadySamplerWays) {
-            free_way = w;
-        }
+    if (!InsertSamplerLocked(s, ssharp, spec_key, bindless_index)) {
+        return;
     }
-    const u32 way = free_way < ReadySamplerWays
-                        ? free_way
-                        : (u32(s.sampler_bucket_rr[bucket]++) & (ReadySamplerWays - 1u));
-    auto& dst = s.shadow_samplers[base + way];
-    dst.ssharp = ssharp;
-    dst.spec_key = spec_key;
-    dst.bindless_index = bindless_index;
-    dst.flags = ReadyEntryValid;
-    dst.epoch = s.current_epoch;
-    s.dirty_sampler_buckets[bucket] = 1;
-    s.dirty_any = true;
+    if (s.dirty_max_seq == 0) {
+        s.dirty_max_seq = ++s.reg_seq;
+    }
 }
 
 void FlushDirtyTables(bool inside_pass) {
@@ -463,69 +936,129 @@ void FlushDirtyTables(bool inside_pass) {
         return;
     }
     State& s = *state;
-    std::vector<std::pair<u32, u32>> img_runs;
-    std::vector<std::pair<u32, u32>> smp_runs;
-    u32 upload_epoch = 0;
-    bool update_epoch = false;
-    u64 total_bytes = 0;
-
     static constexpr u64 ImgBucketBytes = u64(ReadyImageWays) * sizeof(ReadyImageEntry);
     static constexpr u64 SmpBucketBytes = u64(ReadySamplerWays) * sizeof(ReadySamplerEntry);
 
-    std::vector<ReadyImageEntry> img_staging;
-    std::vector<ReadySamplerEntry> smp_staging;
-    {
-        std::scoped_lock lock{s.mutex};
-        EnsureEpochLocked(s);
-        if (!s.dirty_any && !s.epoch_dirty) {
-            return;
-        }
-        const auto collect_runs = [](std::vector<u8>& dirty, u32 count,
-                                     std::vector<std::pair<u32, u32>>& out) {
-            u32 b = 0;
-            while (b < count) {
-                while (b < count && dirty[b] == 0) {
-                    ++b;
-                }
-                if (b >= count) {
-                    break;
-                }
-                const u32 start = b;
-                while (b < count && dirty[b] != 0) {
-                    dirty[b] = 0;
-                    ++b;
-                }
-                out.emplace_back(start, b);
+    std::scoped_lock lock{s.mutex};
+    ReclaimRetiredLocked(s);
+    EnsureEpochLocked(s);
+    if (s.context_unavailable) {
+        return;
+    }
+    if (!s.dirty_any && !s.epoch_dirty && !s.mask_dirty && !s.table_needs_zero &&
+        !s.image_table_needs_realloc && !s.sampler_table_needs_realloc) {
+        return;
+    }
+
+    const u64 image_bytes = u64(s.image_sets) * ImgBucketBytes;
+    const u64 sampler_bytes = u64(s.sampler_sets) * SmpBucketBytes;
+    const u64 tick = s.scheduler != nullptr ? s.scheduler->CurrentTick() : 0;
+
+    if (s.image_table_needs_realloc || s.sampler_table_needs_realloc) {
+        std::unique_ptr<VideoCore::Buffer> new_img;
+        std::unique_ptr<VideoCore::Buffer> new_smp;
+        if (s.image_table_needs_realloc) {
+            new_img = std::make_unique<VideoCore::Buffer>(
+                *s.instance, 0, image_bytes, VideoCore::MemoryType::DeviceLocal, "v2 ready images");
+            if (!new_img->Valid()) {
+                s.context_unavailable = true;
+                s.context_unavailable_atomic.store(true, std::memory_order_release);
+                s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+                return;
             }
-        };
-        collect_runs(s.dirty_image_buckets, ReadyImageSets, img_runs);
-        collect_runs(s.dirty_sampler_buckets, ReadySamplerSets, smp_runs);
-        u64 img_count = 0;
-        for (const auto& [a, b] : img_runs) {
-            img_count += (b - a) * ReadyImageWays;
-            total_bytes += (b - a) * ImgBucketBytes;
         }
-        u64 smp_count = 0;
-        for (const auto& [a, b] : smp_runs) {
-            smp_count += (b - a) * ReadySamplerWays;
-            total_bytes += (b - a) * SmpBucketBytes;
+        if (s.sampler_table_needs_realloc) {
+            new_smp = std::make_unique<VideoCore::Buffer>(*s.instance, 0, sampler_bytes,
+                                                          VideoCore::MemoryType::DeviceLocal,
+                                                          "v2 ready samplers");
+            if (!new_smp->Valid()) {
+                s.context_unavailable = true;
+                s.context_unavailable_atomic.store(true, std::memory_order_release);
+                s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+                return;
+            }
         }
-        img_staging.reserve(img_count);
-        for (const auto& [a, b] : img_runs) {
-            const auto* ptr = s.shadow_images.data() + a * ReadyImageWays;
-            img_staging.insert(img_staging.end(), ptr, ptr + (b - a) * ReadyImageWays);
+        const vk::Device device = s.instance->GetDevice();
+        vk::DescriptorPool new_pool{};
+        const vk::DescriptorSet new_set = AllocateReadySetLocked(s, device, new_pool);
+        const vk::DescriptorPool old_pool = std::exchange(s.set_pool, new_pool);
+        const vk::DescriptorSet old_set = std::exchange(s.set, new_set);
+        if (new_img) {
+            auto old_buf = std::exchange(s.image_table_buffer, std::move(new_img));
+            s.retired_tables.push_back({tick, old_pool, old_set, std::move(old_buf)});
+            s.runtime->FillBuffer(s.image_table_buffer.get(), 0, image_bytes, 0u);
+        } else if (old_set) {
+            s.retired_tables.push_back({tick, old_pool, old_set, nullptr});
         }
-        smp_staging.reserve(smp_count);
-        for (const auto& [a, b] : smp_runs) {
-            const auto* ptr = s.shadow_samplers.data() + a * ReadySamplerWays;
-            smp_staging.insert(smp_staging.end(), ptr, ptr + (b - a) * ReadySamplerWays);
+        if (new_smp) {
+            auto old_buf = std::exchange(s.sampler_table_buffer, std::move(new_smp));
+            s.retired_tables.push_back({tick, {}, {}, std::move(old_buf)});
+            s.runtime->FillBuffer(s.sampler_table_buffer.get(), 0, sampler_bytes, 0u);
         }
-        s.dirty_any = false;
-        upload_epoch = s.current_epoch;
-        update_epoch = std::exchange(s.epoch_dirty, false);
+        VideoCore::Buffer* pt_buf = s.buffer_cache->GetBdaPageTableBuffer();
+        UpdateSet4Bindings(device, s.set, pt_buf, s.image_table_buffer.get(),
+                           s.sampler_table_buffer.get(), s.control_buffer.get(), image_bytes,
+                           sampler_bytes);
+        s.image_table_needs_realloc = false;
+        s.sampler_table_needs_realloc = false;
+    }
+
+    if (s.table_needs_zero) {
+        s.runtime->FillBuffer(s.image_table_buffer.get(), 0, image_bytes, 0u);
+        s.runtime->FillBuffer(s.sampler_table_buffer.get(), 0, sampler_bytes, 0u);
+        s.table_needs_zero = false;
+    }
+
+    const auto collect_runs = [](std::vector<u8>& dirty, u32 count,
+                                 std::vector<std::pair<u32, u32>>& out) {
+        u32 b = 0;
+        while (b < count) {
+            while (b < count && dirty[b] == 0) {
+                ++b;
+            }
+            if (b >= count) {
+                break;
+            }
+            const u32 start = b;
+            while (b < count && dirty[b] != 0) {
+                dirty[b] = 0;
+                ++b;
+            }
+            out.emplace_back(start, b);
+        }
+    };
+
+    std::vector<std::pair<u32, u32>> img_runs;
+    std::vector<std::pair<u32, u32>> smp_runs;
+    collect_runs(s.dirty_image_buckets, s.image_sets, img_runs);
+    collect_runs(s.dirty_sampler_buckets, s.sampler_sets, smp_runs);
+
+    u64 img_count = 0;
+    u64 total_bytes = 0;
+    for (const auto& [a, b] : img_runs) {
+        img_count += u64(b - a) * ReadyImageWays;
+        total_bytes += u64(b - a) * ImgBucketBytes;
+    }
+    u64 smp_count = 0;
+    for (const auto& [a, b] : smp_runs) {
+        smp_count += u64(b - a) * ReadySamplerWays;
+        total_bytes += u64(b - a) * SmpBucketBytes;
     }
 
     if (total_bytes != 0) {
+        std::vector<ReadyImageEntry> img_staging;
+        std::vector<ReadySamplerEntry> smp_staging;
+        img_staging.reserve(img_count);
+        for (const auto& [a, b] : img_runs) {
+            const auto* ptr = s.shadow_images.data() + u64(a) * ReadyImageWays;
+            img_staging.insert(img_staging.end(), ptr, ptr + u64(b - a) * ReadyImageWays);
+        }
+        smp_staging.reserve(smp_count);
+        for (const auto& [a, b] : smp_runs) {
+            const auto* ptr = s.shadow_samplers.data() + u64(a) * ReadySamplerWays;
+            smp_staging.insert(smp_staging.end(), ptr, ptr + u64(b - a) * ReadySamplerWays);
+        }
+
         const auto staging =
             s.runtime->GetStagingPool().Request(total_bytes, VideoCore::MemoryType::HostUncached);
         u64 off = 0;
@@ -559,10 +1092,26 @@ void FlushDirtyTables(bool inside_pass) {
             s.runtime->CopyBuffer(staging.buffer, s.sampler_table_buffer.get(), copies);
         }
     }
-    if (update_epoch) {
+
+    if (s.epoch_dirty || s.mask_dirty) {
+        const std::array<u32, 3> ctrl_header{
+            s.current_epoch,
+            s.image_sets - 1u,
+            s.sampler_sets - 1u,
+        };
         s.runtime->UpdateBuffer(
             s.control_buffer.get(), offsetof(ReadyControlBuffer, epoch),
-            std::span<const u8>{reinterpret_cast<const u8*>(&upload_epoch), sizeof(upload_epoch)});
+            std::span<const u8>{reinterpret_cast<const u8*>(ctrl_header.data()),
+                                sizeof(ctrl_header)});
+        s.epoch_dirty = false;
+        s.mask_dirty = false;
+    }
+
+    s.dirty_any = false;
+    const u64 flushed_seq = std::exchange(s.dirty_max_seq, 0);
+    UpdatePendingFlushFlagLocked(s);
+    if (flushed_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
+        CommitPublishedSeq(flushed_seq);
     }
 }
 

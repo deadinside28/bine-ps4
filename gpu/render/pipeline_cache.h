@@ -104,9 +104,13 @@ struct V2ProgramModule {
     bool uses_flat_ud = false; ///< Generated::uses_flat_ud: the stage binds a flat record
     GcnV2::Plan::UpscaleHints upscale; ///< Generated::upscale
     bool table_draw_id = false; ///< BB_V2_TABLE_DRAW_ID: the row is base + gl_DrawID
-    bool ready = false; ///< session-local image-less Ready module
+    bool ready = false; ///< session-local Ready module
+    u64 stage_state = 0; ///< exact stage_state under which the module was compiled
     u16 ready_root_mask = 0;
     std::array<u32, 16> ready_root_bytes{};
+    u16 ready_sharp_ud_mask = 0;
+    bool ready_force_degamma = false;
+    std::vector<ShaderV2::ReadyResourceSlot> ready_resources;
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.
@@ -136,6 +140,8 @@ struct PipelineSelection {
     bool v2_mod_push = false;
     /// BB_V2_TABLE_DRAW_ID: both table modules add gl_DrawID to the pushed row.
     bool v2_table_draw_id = false;
+    std::array<u64, MaxShaderStages> v2_ready_stage_states{};
+    bool v2_ready_has_images = false;
     std::array<float, 16> v2_mod_params{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
