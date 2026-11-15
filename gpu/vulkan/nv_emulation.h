@@ -12,10 +12,30 @@
 
 namespace Vulkan::NvEmulation {
 
-/// BB_EMULATE_NV_LIMITS=1 (reads the variable once). It turns BB_IMITATE_NVIDIA on, overriding a
-/// contrary value with a line in the log: the driver ID, the alignments, the missing format
-/// features and the guest-memory path are that mode's.
+/// BB_EMULATE_NV_LIMITS=1 is NVIDIA's Pascal profile: the port's barycentric extension
+/// (VK_KHR_fragment_shader_barycentric) is missing too, as on a GTX 1060, so the shader paths
+/// for a host without any fragment barycentrics are the ones exercised. `=turing` is the
+/// Turing-and-later profile: VK_KHR_fragment_shader_barycentric is kept, the AMD-only
+/// VK_AMD_shader_explicit_vertex_parameter is not, which is what RADV (and Intel) give, so the
+/// KHR manual-interpolation branch runs on this GPU.
+enum class LimitsMode : unsigned char {
+    Off,
+    Pascal,
+    Turing,
+};
+
+/// The mode BB_EMULATE_NV_LIMITS selects (the variable is read once). Turing also turns
+/// BB_IMITATE_NVIDIA on, like Pascal does.
+[[nodiscard]] LimitsMode Mode();
+
+/// Whether the emulation is on (BB_EMULATE_NV_LIMITS=1 or =turing). It turns BB_IMITATE_NVIDIA
+/// on, overriding a contrary value with a line in the log: the driver ID, the alignments, the
+/// missing format features and the guest-memory path are that mode's.
 [[nodiscard]] bool Enabled();
+
+/// Whether VK_KHR_fragment_shader_barycentric survives the emulation: only in the Turing mode.
+/// A real Pascal card does not have it; a Turing card does.
+[[nodiscard]] bool BarycentricsKept();
 
 /// Whether the emulation hides this device extension: every VK_AMD_* one (VK_AMD_buffer_marker,
 /// VK_AMD_shader_ballot, ... are absent on NVIDIA's driver). VK_AMD_device_coherent_memory is

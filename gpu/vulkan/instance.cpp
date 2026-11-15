@@ -232,14 +232,23 @@ void Instance::ReadProperties() {
 
     const auto [result, extensions] = physical_device.enumerateDeviceExtensionProperties();
     Check<"list the GPU's extensions">(result);
+    // BB_EMULATE_NV_LIMITS=turing stands for Turing and later, where the fragment barycentrics
+    // extension exists (the Pascal list does not have it); everything else in the list stays
+    // hidden in both modes.
+    const bool bine_keep_barycentrics =
+        emulates_nv_limits && NvEmulation::BarycentricsKept();
     available_extensions.reserve(extensions.size());
     for (const auto& bine_extension : extensions) {
         const std::string_view bine_name = bine_extension.extensionName.data();
+        const bool bine_nv_missing =
+            std::ranges::contains(NvidiaMissingExtensions, bine_name) &&
+            !(bine_keep_barycentrics &&
+              bine_name == VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
         // BB_IMITATE_NVIDIA alone keeps the base's list; hiding every VK_AMD_* (except
         // VK_AMD_device_coherent_memory) belongs to BB_EMULATE_NV_LIMITS, so the older flag's
         // behaviour does not change.
         if (ImitateNvidia() &&
-            (std::ranges::contains(NvidiaMissingExtensions, bine_name) ||
+            (bine_nv_missing ||
              (emulates_nv_limits && NvEmulation::ExtensionMissing(bine_name)))) {
             continue;
         }
@@ -262,11 +271,15 @@ void Instance::ReadProperties() {
     }
     subgroup_size = emulates_nv_limits ? 32u : vk11_props.subgroupSize;
     if (emulates_nv_limits) {
-        std::printf("GPU: emulating NVIDIA limits (BB_EMULATE_NV_LIMITS): subgroup size %u "
+        std::printf("GPU: emulating NVIDIA limits (BB_EMULATE_NV_LIMITS%s): subgroup size %u "
                     "(required where the driver lists the stage: %s; the other stages keep its "
                     "default of %u), no VK_AMD_* device extensions except "
-                    "VK_AMD_device_coherent_memory\n",
-                    subgroup_size, RequiredSubgroupStagesString().c_str(), vk11_props.subgroupSize);
+                    "VK_AMD_device_coherent_memory, %s\n",
+                    NvEmulation::BarycentricsKept() ? "=turing" : "=1", subgroup_size,
+                    RequiredSubgroupStagesString().c_str(), vk11_props.subgroupSize,
+                    NvEmulation::BarycentricsKept()
+                        ? "VK_KHR_fragment_shader_barycentric kept (Turing)"
+                        : "no fragment shader barycentrics (Pascal)");
     }
     LOG_INFO(Render_Vulkan, "Subgroup size {}; extensions: {}", vk11_props.subgroupSize,
              fmt::join(available_extensions, ", "));
