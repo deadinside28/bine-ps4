@@ -163,6 +163,14 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
         // BB_V2_TABLE_DRAW_ID: a table module reads gl_DrawID; without the feature the modules
         // keep the push-constant row.
         .supports_shader_draw_parameters = bine_instance.SupportsShaderDrawParameters(),
+        .stage_subgroup_sizes = {
+            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eFragment),
+            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eTessellationControl),
+            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eTessellationEvaluation),
+            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eVertex),
+            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eGeometry),
+            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute),
+        },
     };
 }
 

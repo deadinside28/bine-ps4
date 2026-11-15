@@ -77,7 +77,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
                                         &float_modes, injection, table, table_draw_id,
-                                        std::nullopt, profile.subgroup_size, tess, geometry,
+                                        std::nullopt, profile.SubgroupSize(u32(info.sw_stage)), tess, geometry,
                                         multistage);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
