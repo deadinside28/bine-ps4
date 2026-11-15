@@ -3587,6 +3587,15 @@ void TestComputeLoopHeaderSelection() {
              "loop header selection: one loop merge");
     Expect(CountOpcode(words, spv::Op::OpSelectionMerge) >= 1,
            "loop header selection: the split block declares its selection");
+    // Under split compute the Loop node also wants a body label for this header. Both owners
+    // must share one label: a second allocation leaves an OpName-only, undefined label and
+    // spirv-val rejects the module (seen with Bloodborne's 16x1x1 compute program).
+    Spirv::ComputeInfo split_info = info;
+    split_info.num_thread = {16, 1, 1};
+    const bool split_ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+                                          Spirv::Stage::Compute, words, &error, nullptr, 32,
+                                          &split_info);
+    Expect(split_ok && Validate(words), "split compute: loop header selection validates");
 }
 
 void TestComputePagedBuffer() {
