@@ -1044,8 +1044,8 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
             : Gcn::Buffer::Null();
     if (copy_control.buffer != nullptr &&
         std::memcmp(&sharp, &control_sharp, sizeof(sharp)) == 0) {
-        // A plan slot at or above the array is accepted only when the host needs no offsets:
-        // there is no byte to write then.
+        // The control list binds at its own offset, so its push-block byte is zero; the array
+        // holds one byte per buffer of the dispatch (dense ordinal), not per plan slot.
         if (resource.offset_index < Shader::NUM_BUFFERS) {
             ctx.push_data.AddOffset(resource.offset_index, 0);
         }
@@ -1151,8 +1151,8 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
             // count at NUM_BUFFERS. The guard defends a malformed record.
             const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
             if (bound == nullptr || bound_adjust >= 256 || (bound_adjust != 0 && !offset_fits)) {
-                // PushData::buf_offsets holds one byte per slot; a descriptor further below its
-                // range cannot be expressed.
+                // PushData::buf_offsets holds one byte per buffer of the dispatch; a descriptor
+                // further below its range than the byte can say cannot be expressed.
                 bound = nullptr;
             } else {
                 // The module reads this slot's byte from the same stage split index the draw
