@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/types.h"
 #include "textures/types.h"
@@ -29,11 +30,45 @@ class Pipeline;
 
 namespace V2Ready {
 
+enum class RegStatus : u8 {
+    Missing = 0,
+    Pending,
+    PublishedEligible,
+    ContextUnavailable,
+};
+
+struct ReadyRegisterResult {
+    RegStatus status = RegStatus::Missing;
+    u64 required_seq = 0;
+};
+
+struct ReadyVerifyMiss {
+    u64 count = 0;
+    u32 kind = 0;
+    u32 word0 = 0;
+    u32 word1 = 0;
+    u32 spec_key = 0;
+};
+
+struct PendingImageSlot {
+    std::array<u32, 8> tsharp{};
+    u32 spec_key = 0;
+    u64 reg_seq = 0;
+};
+
+struct PendingSamplerSlot {
+    std::array<u32, 4> ssharp{};
+    u32 spec_key = 0;
+    u64 reg_seq = 0;
+};
+
 void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                 VideoCore::BufferCache& buffer_cache);
+void Shutdown() noexcept;
 
 [[nodiscard]] bool Available() noexcept;
-[[nodiscard]] bool PipelineAllowed(const Pipeline& pipeline);
+[[nodiscard]] bool PipelineAllowed(const Pipeline& pipeline,
+                                   std::string_view* out_reason = nullptr);
 [[nodiscard]] vk::DescriptorSetLayout Layout() noexcept;
 [[nodiscard]] vk::DescriptorSetLayout EmptySet0Layout() noexcept;
 [[nodiscard]] vk::PipelineLayout PipelineLayout() noexcept;
@@ -41,10 +76,26 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
 [[nodiscard]] vk::DeviceAddress ZeroBda() noexcept;
 [[nodiscard]] u32 CurrentEpoch() noexcept;
 [[nodiscard]] u64 WarmupEpoch() noexcept;
+[[nodiscard]] u64 PublishedSeq() noexcept;
+[[nodiscard]] bool IsPublishedSeqCovered(u64 required_seq) noexcept;
+[[nodiscard]] u64 InvalidationEpoch() noexcept;
+[[nodiscard]] bool ContextUnavailable() noexcept;
+[[nodiscard]] bool HasPendingAdmissions() noexcept;
+[[nodiscard]] bool HasPendingWork() noexcept;
+
+[[nodiscard]] ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp,
+                                                       u32 spec_key);
+[[nodiscard]] ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp,
+                                                         u32 spec_key);
+void TakePendingAdmissions(std::vector<PendingImageSlot>& out_images,
+                           std::vector<PendingSamplerSlot>& out_samplers);
+void CommitPublishedSeq(u64 max_reg_seq) noexcept;
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
-                   VideoCore::ImageId image_id = {}, bool written_target = false);
-void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index);
+                   VideoCore::ImageId image_id = {}, bool written_target = false,
+                   bool allow_zero = false);
+void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
+                     bool allow_zero = false);
 
 /// Uploads dirty GPU table buckets and updates control metadata. Must be called outside an
 /// active Vulkan render pass; `inside_pass = true` defers the copy to the next pass boundary.
@@ -68,9 +119,21 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept;
 /// Records CPU/GPU modifications to an image in TextureCache.
 void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 
+/// Drains modified/written image IDs recorded since the last pass preparation.
+void DrainModifiedImageIds(std::vector<u32>& out_written, std::vector<u32>& out_modified);
+[[nodiscard]] bool IsImageRegistered(VideoCore::ImageId image_id) noexcept;
+
 /// Coarse pass-boundary coherence before Scheduler::BeginRendering. Returns true if a coarse
 /// memory barrier was emitted or tables were updated.
 bool PreparePass(Rasterizer& rasterizer);
+void OnFrameBoundary(Rasterizer& rasterizer);
+
+void SetSceneMipBiasActive(bool active) noexcept;
+[[nodiscard]] bool SceneMipBiasActive() noexcept;
+
+[[nodiscard]] ReadyVerifyMiss HarvestVerifyMisses();
+[[nodiscard]] bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets,
+                                            bool& out_unavailable);
 
 /// Telemetry counters for BB_V2_READY_LOG / shutdown reports.
 void NoteReadySelection(bool ready, std::string_view reason = {}) noexcept;

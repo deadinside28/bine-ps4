@@ -76,7 +76,11 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     if (!v2_checked.insert(key).second) {
         return;
     }
-    const GcnV2::Spirv::ReadyInfo ready_info{profile.sparse_page_shift};
+    const GcnV2::Spirv::ReadyInfo ready_info{
+        .page_shift = profile.sparse_page_shift,
+        .allow_images = ShaderV2::ReadyImagesWanted(),
+        .verify = ShaderV2::ReadyVerifyWanted(),
+    };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
                                         &float_modes, injection, table, table_draw_id,
@@ -146,8 +150,12 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                              generated.upscale};
     compiled.table_draw_id = generated.table_draw_id;
     compiled.ready = ready;
+    compiled.stage_state = stage_state;
     compiled.ready_root_mask = generated.ready_root_mask;
     compiled.ready_root_bytes = generated.ready_root_bytes;
+    compiled.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
+    compiled.ready_force_degamma = generated.ready_force_degamma;
+    compiled.ready_resources = std::move(generated.ready_resources);
     std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, std::move(compiled));
 }
@@ -168,6 +176,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_mod_push = false;
     selection.v2_table_draw_id = false;
     selection.v2_mod_params = {};
+    selection.v2_ready_stage_states.fill(0);
+    selection.v2_ready_has_images = false;
     if (!GcnV2::Inject::Active()) {
         // A one-time look at the mods: which programs carry an injection, while the old path
         // is what runs. Never a per-draw filesystem lookup.
@@ -321,6 +331,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = &vs_module->descriptors;
         selection.v2_motion[u32(Shader::SwStage::Vertex)] = &vs_module->motion;
         selection.v2_upscale[u32(Shader::SwStage::Vertex)] = vs_module->upscale;
+        if (vs_module->ready) {
+            selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;
+            selection.v2_ready_has_images = !vs_module->ready_resources.empty();
+        }
         if (worker) {
             return;
         }
@@ -553,6 +567,12 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     key.v2_stages = stages | (table_pair ? Shader::AbiV2::TableStageBit : 0u) |
                     (ready_pair ? Shader::AbiV2::ReadyStageBit : 0u);
     selection.v2_table_draw_id = table_pair && table_draw_id;
+    if (ready_pair) {
+        selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;
+        selection.v2_ready_stage_states[u32(Shader::SwStage::Fragment)] = fs_module->stage_state;
+        selection.v2_ready_has_images =
+            !vs_module->ready_resources.empty() || !fs_module->ready_resources.empty();
+    }
     selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = vs_module != nullptr
                                                                  ? &vs_module->descriptors
                                                                  : nullptr;

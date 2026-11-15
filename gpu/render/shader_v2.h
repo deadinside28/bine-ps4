@@ -134,8 +134,14 @@ enum class BindlessMiss : u8 {
 /// never share a cache entry. `draw_id` also separates the two row-addressing modes.
 [[nodiscard]] u64 TableStageState(u64 stage_state, bool table, bool draw_id = false);
 
-/// BB_V2_READY=1 (default off): GCN-style ready-draw fast path toggle.
+/// BB_V2_READY=1|verify|measure (default off): GCN-style ready-draw fast path toggle.
 [[nodiscard]] bool ReadyWanted();
+
+/// BB_V2_READY_IMAGES=1 (default on when ReadyWanted()): allow admitted Ready images/samplers.
+[[nodiscard]] bool ReadyImagesWanted();
+
+/// BB_V2_READY=verify: emit GPU miss-counter checks in Ready SPIR-V and read them back on CPU.
+[[nodiscard]] bool ReadyVerifyWanted();
 
 /// BB_V2_READY_LOG=1 (default off): diagnostic logging for the ready path.
 [[nodiscard]] bool ReadyLog();
@@ -229,6 +235,14 @@ struct FragmentInterface {
     std::array<u32, 32> locations{};
 };
 
+struct ReadyResourceSlot {
+    DescriptorBinding binding;
+    u32 plan_slot = 0;         ///< GcnV2::Plan::Resource::slot (index into stage specs)
+    u32 expected_spec_key = 0; ///< ReadyImageSpecKey / ReadySamplerSpecKey baked into the module
+    u8 bindless_kind = 0;      ///< Shader::AbiV2::BindlessImageKind for sampled images
+    bool is_depth = false;     ///< True for comparison samplers (UsageCompare)
+};
+
 struct Generated {
     bool ok = false;
     std::string reason; ///< refusal class when !ok
@@ -244,6 +258,10 @@ struct Generated {
     bool table_draw_id = false;
     u16 ready_root_mask = 0;
     std::array<u32, 16> ready_root_bytes{};
+    /// Bit s: user-data SGPR s feeds a T#, S#, or SRT pointer used by a Ready image/sampler slot.
+    u16 ready_sharp_ud_mask = 0;
+    bool ready_force_degamma = false;
+    std::vector<ReadyResourceSlot> ready_resources;
     /// The module declares the flat user-data record (Translation::uses_flat_ud): only then do
     /// stage A copy it and stage B bind it.
     bool uses_flat_ud = false;
@@ -268,6 +286,18 @@ struct Generated {
 /// (V2BindTables::Resolve), which is how the image specializations are found.
 [[nodiscard]] DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource,
                                                u32 stage_slot);
+
+/// Evaluates a resolved runtime T# using the exact same specialization rules as FillImageSpecs.
+/// Returns false with `reason` when the T# has an unsupported MSAA/dimension/format form.
+[[nodiscard]] bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_degamma,
+                                       u32& out_spec_key, u8& out_bindless_kind,
+                                       bool& out_is_null, std::string* reason = nullptr);
+
+/// Evaluates a resolved runtime raw S# using the exact same specialization rules as
+/// FillSamplerSpecs and packs ReadySamplerSpecKey(usage, sampler_edits, ...).
+[[nodiscard]] bool MatchReadySamplerSlot(std::span<const u32, 4> raw_dwords, u16 usage,
+                                         u32 sampler_edits, u32& out_spec_key,
+                                         bool& out_is_null);
 
 /// The vertex program's draw state as the v2 VS module needs it: the fetch shader's attributes
 /// (locations, types, conversions), the old prologue's VGPR ids and the old epilogue's flags.

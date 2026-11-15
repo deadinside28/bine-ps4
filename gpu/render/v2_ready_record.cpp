@@ -3,9 +3,11 @@
 #include "render/v2_ready.h"
 #include <algorithm>
 #include <cstring>
+#include "render/bindless.h"
 #include "render/multi_draw.h"
 #include "render/pipeline.h"
 #include "render/scheduler.h"
+#include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/ready.h"
 
 namespace Vulkan::V2Ready {
@@ -26,7 +28,8 @@ void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push
     struct Batch {
         std::array<u32, 40> words;
         u32 changed = 0;
-        bool bind = false;
+        bool bind_set1 = false;
+        bool bind_set2 = false;
     } batch;
     std::memcpy(batch.words.data(), &push, sizeof(push));
     static constexpr std::array<u32, 4> ends{0, 16, 32, 40};
@@ -40,11 +43,25 @@ void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push
             state.v2_push_mask |= mask;
         }
     }
-    const auto set = Set();
-    batch.bind = state.v2_bound_set2 != VkDescriptorSet(set);
-    state.v2_bound_set2 = VkDescriptorSet(set);
-    if (batch.changed || batch.bind) scheduler.Record([batch, layout, set](vk::CommandBuffer cmd) {
-        if (batch.bind) cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 2, set, {});
+    const auto set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
+    const auto set2 = Set();
+    batch.bind_set1 = static_cast<bool>(set1) && state.v2_bound_set1 != VkDescriptorSet(set1);
+    batch.bind_set2 = static_cast<bool>(set2) && state.v2_bound_set2 != VkDescriptorSet(set2);
+    if (batch.bind_set1) {
+        state.v2_bound_set1 = VkDescriptorSet(set1);
+    }
+    if (batch.bind_set2) {
+        state.v2_bound_set2 = VkDescriptorSet(set2);
+    }
+    if (batch.changed || batch.bind_set1 || batch.bind_set2)
+        scheduler.Record([batch, layout, set1, set2](vk::CommandBuffer cmd) {
+        if (batch.bind_set1) {
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
+                                   Shader::AbiV2::BindlessSet, set1, {});
+        }
+        if (batch.bind_set2) {
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 2, set2, {});
+        }
         for (u32 block = 0; block < 3; ++block) if (batch.changed & (1u << block)) {
             cmd.pushConstants(layout, AllGraphicsStageBits, ends[block] * 4,
                               (ends[block + 1] - ends[block]) * 4, batch.words.data() + ends[block]);

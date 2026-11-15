@@ -865,6 +865,99 @@ bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
 
 } // namespace
 
+bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_degamma,
+                         u32& out_spec_key, u8& out_bindless_kind, bool& out_is_null,
+                         std::string* reason) {
+    GcnV2::Plan::Resource tmp_res{};
+    tmp_res.usage = usage;
+    if (Shader::AbiV2::ReadyIsNullTSharp(dwords[0], dwords[1], dwords[3])) {
+        out_spec_key = GcnV2::Spirv::ReadyImageSpecKey(tmp_res, nullptr);
+        out_bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(tmp_res, nullptr));
+        out_is_null = true;
+        return true;
+    }
+    ::Gcn::Image tsharp{};
+    std::memcpy(&tsharp, dwords.data(), sizeof(tsharp));
+    if (!tsharp.Valid()) {
+        if (reason != nullptr) {
+            *reason = "image_invalid";
+        }
+        return false;
+    }
+    GcnV2::Spirv::ImageSpecialization spec{};
+    const bool arrayed = (usage & u32(GcnV2::Plan::UsageArray)) != 0;
+    const ::Gcn::ImageType view = tsharp.GetViewType(arrayed);
+    switch (view) {
+    case ::Gcn::ImageType::Color1D:
+        spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
+        break;
+    case ::Gcn::ImageType::Color1DArray:
+        spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
+        spec.arrayed = true;
+        break;
+    case ::Gcn::ImageType::Color2D:
+        spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
+        break;
+    case ::Gcn::ImageType::Color2DArray:
+        spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
+        spec.arrayed = true;
+        break;
+    case ::Gcn::ImageType::Color3D:
+        spec.dim = GcnV2::Spirv::ImageDim::Dim3D;
+        break;
+    case ::Gcn::ImageType::Color2DMsaa:
+    case ::Gcn::ImageType::Color2DMsaaArray:
+        if (reason != nullptr) {
+            *reason = "image_msaa";
+        }
+        return false;
+    default:
+        if (reason != nullptr) {
+            *reason = "image_dim";
+        }
+        return false;
+    }
+    spec.cube = tsharp.IsCube();
+    std::string tmp_reason;
+    if (!ImageSampleClassOf(tsharp, spec, tmp_reason)) {
+        if (reason != nullptr) {
+            *reason = std::move(tmp_reason);
+        }
+        return false;
+    }
+    spec.is_srgb = force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
+    out_spec_key = GcnV2::Spirv::ReadyImageSpecKey(tmp_res, &spec);
+    out_bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(tmp_res, &spec));
+    out_is_null = false;
+    return true;
+}
+
+bool MatchReadySamplerSlot(std::span<const u32, 4> raw_dwords, u16 usage, u32 sampler_edits,
+                           u32& out_spec_key, bool& out_is_null) {
+    GcnV2::Plan::Resource tmp_res{};
+    tmp_res.usage = usage;
+    tmp_res.sampler_edits = sampler_edits;
+    if (Shader::AbiV2::ReadyIsNullSSharp(raw_dwords[0], raw_dwords[1], raw_dwords[2],
+                                         raw_dwords[3])) {
+        out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, nullptr);
+        out_is_null = true;
+        return true;
+    }
+    ::Gcn::Sampler sharp{};
+    std::memcpy(&sharp, raw_dwords.data(), sizeof(sharp));
+    if (!sharp) {
+        out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, nullptr);
+        out_is_null = true;
+        return true;
+    }
+    GcnV2::Spirv::SamplerSpecialization spec{};
+    spec.force_unnormalized = sharp.force_unnormalized != 0;
+    spec.force_degamma = sharp.force_degamma != 0;
+    out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, &spec);
+    out_is_null = false;
+    return true;
+}
+
 /// The v2 image emitter lowers 2D/2D-array float sampled images, and with the image
 /// specialization (BB_V2_EXTENDED_IMAGES, on by default) also 1D/1D-array/3D/cube views and
 /// integer (UInt/SInt) texels. Stages whose bound T#/S# still require an MSAA view, a number
