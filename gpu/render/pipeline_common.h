@@ -9,6 +9,7 @@
 #include "common/assert.h"
 #include "common/serdes.h"
 #include "render/pipeline.h"
+#include "vulkan/instance.h"
 
 namespace Vulkan::Pipelines {
 
@@ -16,6 +17,22 @@ namespace Vulkan::Pipelines {
 inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo Wave64{
     .requiredSubgroupSize = 64,
 };
+
+/// BB_EMULATE_NV_LIMITS: NVIDIA's 32-lane subgroup, required where the driver lists the stage.
+inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo Wave32{
+    .requiredSubgroupSize = 32,
+};
+
+/// The required subgroup size of a stage: 64 (the GCN wave) normally, 32 under the NVIDIA
+/// emulation; null where the driver does not accept a required size for this stage (RADV lists
+/// fragment, compute, task and mesh only: its vertex-class stages keep the device default).
+inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* WaveSize(
+    const Instance& bine_instance, vk::ShaderStageFlagBits bine_stage) {
+    if (bine_instance.EmulatesNvidiaLimits()) {
+        return bine_instance.IsSubgroupSize32Supported(bine_stage) ? &Wave32 : nullptr;
+    }
+    return bine_instance.IsSubgroupSize64Supported(bine_stage) ? &Wave64 : nullptr;
+}
 
 /// A cached pipeline the driver rejects is a damaged cache entry: the cache is rebuilt
 /// (PipelineCache::WarmUp) instead of stopping the game at every start.

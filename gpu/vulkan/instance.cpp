@@ -21,6 +21,7 @@
 #include "shader/abi_v2/bindless.h"
 #include "sdl_window.h"
 #include "upscale/vk_dlss.h"
+#include "vulkan/nv_emulation.h"
 
 namespace Vulkan {
 
@@ -211,6 +212,7 @@ void Instance::PickPhysicalDevice(s32 bine_deviceIndex) {
 }
 
 void Instance::ReadProperties() {
+    emulates_nv_limits = NvEmulation::Enabled();
     const auto bine_chain = physical_device.getProperties2<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
@@ -233,7 +235,8 @@ void Instance::ReadProperties() {
     available_extensions.reserve(extensions.size());
     for (const auto& bine_extension : extensions) {
         const std::string_view bine_name = bine_extension.extensionName.data();
-        if (ImitateNvidia() && std::ranges::contains(NvidiaMissingExtensions, bine_name)) {
+        if (ImitateNvidia() && (std::ranges::contains(NvidiaMissingExtensions, bine_name) ||
+                                NvEmulation::ExtensionMissing(bine_name))) {
             continue;
         }
         available_extensions.emplace_back(bine_name);
@@ -253,8 +256,38 @@ void Instance::ReadProperties() {
         properties.limits.minUniformBufferOffsetAlignment =
             std::max<vk::DeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 64);
     }
+    subgroup_size = emulates_nv_limits ? 32u : vk11_props.subgroupSize;
+    if (emulates_nv_limits) {
+        std::printf("GPU: emulating NVIDIA limits (BB_EMULATE_NV_LIMITS): subgroup size %u "
+                    "(required where the driver lists the stage: %s; the other stages keep its "
+                    "default of %u), no VK_AMD_* device extensions except "
+                    "VK_AMD_device_coherent_memory\n",
+                    subgroup_size, RequiredSubgroupStagesString().c_str(), vk11_props.subgroupSize);
+    }
     LOG_INFO(Render_Vulkan, "Subgroup size {}; extensions: {}", vk11_props.subgroupSize,
              fmt::join(available_extensions, ", "));
+}
+
+std::string Instance::RequiredSubgroupStagesString() const {
+    std::string bine_names;
+    const auto bine_add = [&](vk::ShaderStageFlagBits bine_stage, const char* bine_name) {
+        if (!(vk13_props.requiredSubgroupSizeStages & bine_stage)) {
+            return;
+        }
+        if (!bine_names.empty()) {
+            bine_names += ", ";
+        }
+        bine_names += bine_name;
+    };
+    bine_add(vk::ShaderStageFlagBits::eVertex, "vertex");
+    bine_add(vk::ShaderStageFlagBits::eTessellationControl, "tessellation control");
+    bine_add(vk::ShaderStageFlagBits::eTessellationEvaluation, "tessellation evaluation");
+    bine_add(vk::ShaderStageFlagBits::eGeometry, "geometry");
+    bine_add(vk::ShaderStageFlagBits::eFragment, "fragment");
+    bine_add(vk::ShaderStageFlagBits::eCompute, "compute");
+    bine_add(vk::ShaderStageFlagBits::eTaskEXT, "task");
+    bine_add(vk::ShaderStageFlagBits::eMeshEXT, "mesh");
+    return bine_names.empty() ? "none" : bine_names;
 }
 
 void Instance::CreateDevice() {
