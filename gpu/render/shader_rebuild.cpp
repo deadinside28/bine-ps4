@@ -9,6 +9,7 @@
 // depend on the compiler's output) and preload as usual; the driver compiles the pipelines at
 // start, not in the middle of a fight.
 #include "render/shader_rebuild.h"
+#include "render/shader_recipes_v2.h"
 #include "render/v2_jitter_shader.h"
 #include "shader/spirv_opt.h"
 #include "shim/bb_env.h"
@@ -684,6 +685,7 @@ int RebuildCaches() {
 
 
 int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_path) {
+    if (const int rc = ExportRecipesV2(cache_dir, game_dir, out_path); rc >= 0) return rc;
     const fs::path dir{cache_dir};
     GameShaders game;
     game.ScanAll(game_dir);
@@ -1276,6 +1278,7 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
                   u64 motion_params, u64 motion_positions) {
     const auto start = std::chrono::steady_clock::now();
     const fs::path dir{cache_dir};
+    if (bb_env_on("BB_SHADER_RECIPES_V2")) Game::Select(dir.filename().string().c_str());
     // Where the shipped pack's programs are in the game's own files (ExportRecipes), if listed.
     std::error_code index_ec;
     const std::string pack_path = pack != nullptr ? pack : "";
@@ -1293,8 +1296,14 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     // The cache of an older build, its metadata and pipeline keys kept by BlobStore::Clear: added
     // to the pack where an input gives each permutation (MergeMetas, as for another player's
     // cache), once; the merged pack is imported instead of the shipped one.
-    const bool has_pack = pack != nullptr && *pack != '\0' && std::strcmp(pack, "-") != 0 &&
+    bool has_pack = pack != nullptr && *pack != '\0' && std::strcmp(pack, "-") != 0 &&
                           fs::exists(pack, ec);
+    bool native_pack = false;
+    if (has_pack) {
+        const int rc = PrepareRecipesV2(pack, game_dir, dir, profile);
+        if (rc > 0) return rc;
+        if (rc == 0) { native_pack = true; has_pack = false; }
+    }
     const fs::path previous = dir / "previous", merged = dir / "previous.bin";
     fs::remove(merged, ec);
     if (has_pack && fs::is_directory(previous, ec)) {
@@ -1329,9 +1338,11 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     // `.v2in` records still rebuild what an update cleared.
     if (has_pack && !ReadPack(pack, programs, keys)) {
         std::printf("Shader recipes: %s is not for this build\n", pack);
-        return 1;
+        if (!bb_env_on("BB_SHADER_RECIPES_V2")) return 1;
+        programs.clear();
+        keys.clear();
     }
-    if (!has_pack) {
+    if (!has_pack && !native_pack) {
         std::printf("Shader recipes: no pack, translating the cache's own records\n");
     }
 #ifdef _WIN32
@@ -1380,7 +1391,7 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     // A key with v2_stages only loads when its module is in the cache: rebuild the cleared ones
     // from their records in the same worklist.
     AddV2Tasks(dir, {}, tasks);
-    if (tasks.empty()) {
+    if (tasks.empty() && !native_pack) {
         return 0;
     }
     // The translation needs guest addresses free: only in its own process, before the game
@@ -1450,10 +1461,19 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
             const auto ext = entry.path().extension();
             cache_files += (ext == ".spv" || ext == ".v2") ? 1 : 0;
         }
-        if (cache_files == 0) {
+        if (cache_files == 0 && !native_pack) {
             fs::remove_all(staging, ec);
             return 0;
         }
+    }
+    if (native_pack) {
+        for (const auto& entry : fs::directory_iterator{dir / "recipes.pending", ec}) {
+            fs::rename(entry.path(), staging / entry.path().filename(), ec);
+            if (ec) return 1;
+        }
+        fs::remove_all(dir / "recipes.pending", ec);
+        const std::array<u8, 1> marker{1};
+        if (!WriteFile(staging / "recipes.v2", marker)) return 1;
     }
     u32 spv_written = 0;
     for (const auto& entry : fs::directory_iterator{staging, ec}) {
