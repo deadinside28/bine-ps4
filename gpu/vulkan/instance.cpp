@@ -235,8 +235,12 @@ void Instance::ReadProperties() {
     available_extensions.reserve(extensions.size());
     for (const auto& bine_extension : extensions) {
         const std::string_view bine_name = bine_extension.extensionName.data();
-        if (ImitateNvidia() && (std::ranges::contains(NvidiaMissingExtensions, bine_name) ||
-                                NvEmulation::ExtensionMissing(bine_name))) {
+        // BB_IMITATE_NVIDIA alone keeps the base's list; hiding every VK_AMD_* (except
+        // VK_AMD_device_coherent_memory) belongs to BB_EMULATE_NV_LIMITS, so the older flag's
+        // behaviour does not change.
+        if (ImitateNvidia() &&
+            (std::ranges::contains(NvidiaMissingExtensions, bine_name) ||
+             (emulates_nv_limits && NvEmulation::ExtensionMissing(bine_name)))) {
             continue;
         }
         available_extensions.emplace_back(bine_name);
