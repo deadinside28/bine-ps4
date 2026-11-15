@@ -471,6 +471,13 @@ public:
                          VertexInputs<Gcn::Buffer>& guest_buffers, u32 step_rate_0,
                          u32 step_rate_1, std::span<const Gcn::Buffer> sharps = {}) const;
 
+    [[nodiscard]] const GraphicsPipeline* NonReadyFallback() const noexcept {
+        return non_ready_fallback;
+    }
+    void SetNonReadyFallback(const GraphicsPipeline* fallback) const noexcept {
+        non_ready_fallback = fallback;
+    }
+
 private:
     /// The driver's part: the create info from the key, stages and modules, and the pipeline.
     void Build(std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
@@ -485,6 +492,7 @@ private:
     std::array<vk::ShaderModule, MaxShaderStages> pick_modules{};
     vk::PipelineCache driver_cache{};
     mutable vk::UniquePipeline pick_pipeline;
+    mutable const GraphicsPipeline* non_ready_fallback = nullptr;
 };
 
 class ClipDistanceShaderKey {

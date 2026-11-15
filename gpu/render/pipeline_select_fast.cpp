@@ -237,7 +237,18 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
         }
     }
     if (slot == nullptr) {
-        slot = &header.variants[header.variant_clock++ & (RememberedDrawVariants - 1)];
+        for (size_t i = 0; i < RememberedDrawVariants; ++i) {
+            const size_t way = (header.variant_clock + i) & (RememberedDrawVariants - 1);
+            if (header.variants[way].pipeline == nullptr ||
+                (!pipeline->UsesReady() && !header.variants[way].pipeline->UsesReady())) {
+                slot = &header.variants[way];
+                header.variant_clock = u8(way + 1);
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            slot = &header.variants[header.variant_clock++ & (RememberedDrawVariants - 1)];
+        }
     }
     *slot = {.vs_spec = vs_spec,
              .ps_spec = ps_spec,
@@ -329,7 +340,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
     const int draw_memo_mode = DrawMemoMode();
     Shader::Backend::Bindings binding{};
     Shader::DrawSharps* capture =
-        Shader::DrawSharpsEnabled() ? &Shader::CurrentDrawSharps() : nullptr;
+        (!suppress_ready_ && Shader::DrawSharpsEnabled()) ? &Shader::CurrentDrawSharps() : nullptr;
     // The vertex program's checks before the stage matches: its refreshed info decides the
     // motion state both stages are specialized for. Returns a match_stage reason (0: ready) and
     // the params the stage match below reuses (its program and hash are checked once).
@@ -497,8 +508,9 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     (h.ps != nullptr && v.ps_perm >= h.ps->modules.size())) {
                     continue;
                 }
+                if (suppress_ready_ && v.pipeline->UsesReady()) continue;
                 if (!V2Ready::PipelineAllowed(*v.pipeline)) continue;
-                if (!v.pipeline->UsesReady() && !motion && V2Ready::Available()) {
+                if (!suppress_ready_ && !v.pipeline->UsesReady() && !motion && V2Ready::Available()) {
                     if (!v.ready_checked) {
                         v.ready_checked = true;
                         ++remembered_misses;
@@ -601,6 +613,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state) {
                 continue;
             }
+            if (suppress_ready_ && e.pipeline->UsesReady()) continue;
             if (!V2Ready::PipelineAllowed(*e.pipeline)) continue;
             if (e.pipeline->UsesReady()) {
                 ready_entry = &e;
@@ -611,7 +624,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             }
         }
         if (RememberedEntry* chosen = ready_entry != nullptr ? ready_entry : fallback_entry) {
-            if (!chosen->pipeline->UsesReady() && !motion && V2Ready::Available()) {
+            if (!suppress_ready_ && !chosen->pipeline->UsesReady() && !motion &&
+                V2Ready::Available()) {
                 if (!chosen->ready_checked) {
                     chosen->ready_checked = true;
                     ++remembered_misses;
@@ -661,6 +675,9 @@ void PipelineCache::ForgetRemembered() {
 }
 
 void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
+    if (suppress_ready_) {
+        return;
+    }
     const auto& regs = liverpool->regs;
     // The plain vertex-fragment configuration (the hardware stages of most draws); geometry and
     // tessellation stages take the full selection.

@@ -442,7 +442,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     const RenderState& draw_state = state;
     if (V2Ready::Available() &&
         (!scheduler.IsRendering() || scheduler.WillBeginRendering(draw_state) ||
-         (pipeline->UsesReady() && V2Ready::HasPendingWork()))) {
+         (pipeline->UsesReady() && (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())))) {
         if (scheduler.IsRendering()) {
             scheduler.EndRendering();
         }

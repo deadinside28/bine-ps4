@@ -17,6 +17,11 @@ enum SharpHookBit : u32 {
     kHookSsharp = 1u << 2,
     kHookPointer = 1u << 3,
     kHookAllCovered = 1u << 4,
+    kHookUserData = 1u << 5,
+    kHookUserDataRegion = 1u << 6,
+    kHookVsharpGfx4 = 1u << 7,
+    kHookTsharpGfx4 = 1u << 8,
+    kHookSsharpGfx4 = 1u << 9,
 };
 
 struct StagePublishInfo {
@@ -50,6 +55,7 @@ struct Summary {
     u64 cp_draws_rejected_resolve = 0;
     u64 cp_draws_rejected_register = 0;
     u64 cp_draws_rejected_seq = 0;
+    u64 cp_draws_rejected_untrapped = 0;
     u64 images_preregistered = 0;
     u64 samplers_preregistered = 0;
     u64 stages_published = 0;
@@ -63,6 +69,7 @@ u32 SharpHooksInstalled() noexcept;
 
 void NoteLibSetReg(u64 guest_write_addr) noexcept;
 bool IsLibSetReg(u64 guest_write_addr) noexcept;
+bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
 void PublishReadyStage(const StagePublishInfo& info) noexcept;
 
@@ -72,6 +79,7 @@ void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 void EndDraw() noexcept;
 bool HasAdmittedDraw() noexcept;
+u64 CurrentRequiredSeq() noexcept;
 
 struct ScopedDraw {
     ScopedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {

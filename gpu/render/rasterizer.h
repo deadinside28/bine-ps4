@@ -383,6 +383,7 @@ public:
         return post_thread && !post_thread->Idle();
     }
     void PublishReadyResources();
+    void PublishReadySubmissionInOrder();
 
 private:
     struct DrawBindingContext;
@@ -520,7 +521,8 @@ private:
     [[nodiscard]] bool PassEpochHolds(u64 bine_stored, VAddr bine_address, u64 bine_size) const;
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
-                    bool bine_isIndexed, u32 bine_indexOffset);
+                    bool bine_isIndexed, u32 bine_indexOffset, u64 bine_readyInvEpoch = 0,
+                    u64 bine_readyReqSeq = 0);
     /// DrawRecord's object/instance motion: the history anchor, the index range and the v2
     /// instance hashes of the draw (raster_indirect.cpp).
     void PrepareMotion(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx, bool bine_isIndexed,
@@ -543,20 +545,23 @@ private:
     /// Hands a draw (or, with `cs`, a dispatch) to the recording thread.
     void PostDraw(const Pipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared, bool bine_isIndexed,
                   u32 bine_indexOffset, const Gcn::ComputeProgram* bine_cs = nullptr,
-                  const IndirectDraw* bine_indirect = nullptr);
+                  const IndirectDraw* bine_indirect = nullptr, u64 bine_readyInvEpoch = 0,
+                  u64 bine_readyReqSeq = 0);
     /// PostDraw on the register file and draw extents it is given (stage A's own, or the post
     /// thread's copy). On the post thread `dirty` is the record's copy and stays as it is.
     void PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                     const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& cb_extent,
                     const Gcn::CbDbExtent& db_extent, const Pipeline* pipeline,
                     const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
-                    const Gcn::ComputeProgram* cs, const IndirectDraw* indirect);
+                    const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
+                    u64 ready_inv_epoch = 0, u64 ready_req_seq = 0);
     /// BB_POST_THREAD (render/raster_post_thread.cpp): whether a direct draw may go to the post
     /// thread, the record of one, running a record, and stage A's wait for the queue to run dry
     /// (before anything else it does on PostDraw's state).
     bool PostThreadTakes() const;
     void EnqueuePostDraw(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
-                         bool is_indexed, u32 index_offset);
+                         bool is_indexed, u32 index_offset, u64 ready_inv_epoch = 0,
+                         u64 ready_req_seq = 0);
     static void RunPostRecord(void* context, const u8* record, u32 size);
     void FlushPost();
     void StartPostThread();
@@ -1475,6 +1480,7 @@ private:
         Gcn::CbDbExtent pipe_db_extent{};
         u64 stage_b_packet = 0; ///< the packet this thread runs (RunDrawPacket)
         std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
+        std::array<std::vector<u32>, Shader::Info::MaxUdSnapshots> fallback_flat_ud{};
         u32 num_ring_stages = 0;
         /// The vertex stream V#s of the packet being recorded (empty elsewhere).
         std::span<const Gcn::Buffer> packet_vsharps;

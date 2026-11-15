@@ -231,24 +231,32 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
+    const u64 ready_inv_epoch = pipeline->UsesReady() ? V2Ready::InvalidationEpoch() : 0;
+    const u64 ready_req_seq =
+        (pipeline->UsesReady() && gnm_ready_slot && gnm_ready_slot->active)
+            ? BbGnmReady::CurrentRequiredSeq()
+            : 0;
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
     if (pipelined && FilterDrawPasses()) {
         if (PostThreadTakes()) {
-            EnqueuePostDraw(pipeline, used_prepared, is_indexed, index_offset);
+            EnqueuePostDraw(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch,
+                            ready_req_seq);
             return;
         }
-        PostDraw(pipeline, used_prepared, is_indexed, index_offset);
+        PostDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr,
+                 ready_inv_epoch, ready_req_seq);
         return;
     }
-    DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
+    DrawRecord(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq);
 }
 
 
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
-                            bool is_indexed, u32 index_offset) {
+                            bool is_indexed, u32 index_offset, u64 ready_inv_epoch,
+                            u64 ready_req_seq) {
     V2Ready::CpuScope ready_cpu{V2Ready::CpuB, pipeline && pipeline->UsesReady()};
     auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
@@ -465,6 +473,65 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (empty_draw && (skip_empty || (decompress_pass && !keep_decompress))) {
         ctx.bind_prepared = nullptr;
         return;
+    }
+    if (pipeline->UsesReady()) {
+        if (V2Ready::Available() && (V2Ready::NeedsEpochSync() || V2Ready::HasPendingWork())) {
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+            V2Ready::PreparePass(*this);
+        }
+        const bool ok = V2Ready::Available() &&
+                        V2Ready::RecordAllowed(*pipeline, ready_inv_epoch, ready_req_seq);
+        if (!ok) {
+            if (const GraphicsPipeline* fb = pipeline->NonReadyFallback()) {
+                V2Ready::NoteRecordFallback();
+                pipeline = fb;
+                ready_cpu.keep = false;
+                used_prepared = nullptr;
+                ctx.bind_prepared = nullptr;
+                W().motion_draw = pipeline->GetGraphicsKey().motion_vectors;
+                if (DrawPipe::OnStageB()) {
+                    for (u32 i = 0; i < Shader::Info::num_ud_snapshots; ++i) {
+                        auto& snap = Shader::Info::ud_snapshots[i];
+                        const auto* info = snap.info;
+                        if (info == nullptr) {
+                            continue;
+                        }
+                        const u32 flat_dw = info->srt_info.flattened_bufsize_dw;
+                        if (flat_dw == 0 || snap.flat_size >= flat_dw) {
+                            continue;
+                        }
+                        auto& dst = W().fallback_flat_ud[i];
+                        dst.assign(flat_dw, 0u);
+                        const u32 copy_dw = std::min(snap.user_data_size, flat_dw);
+                        if (copy_dw != 0 && snap.user_data != nullptr) {
+                            std::memcpy(dst.data(), snap.user_data, copy_dw * sizeof(u32));
+                        }
+                        if (info->srt_info.walker_func && snap.user_data != nullptr) {
+                            sigjmp_buf recover;
+                            if (sigsetjmp(recover, 0) == 0) {
+                                runtime_fault_recover = &recover;
+                                info->srt_info.walker_func(snap.user_data, dst.data());
+                                runtime_fault_recover = nullptr;
+                            } else {
+                                runtime_fault_recover = nullptr;
+                                std::fill(dst.begin() + copy_dw, dst.end(), 0u);
+                            }
+                        }
+                        snap.flat = dst.data();
+                        snap.flat_size = flat_dw;
+                    }
+                    ++Shader::Info::ud_snapshot_epoch;
+                } else {
+                    for (auto* stage : pipeline->GetStages()) {
+                        if (stage != nullptr) {
+                            const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
+                        }
+                    }
+                }
+            }
+        }
     }
     NoteUpscalerDraw(pipeline, ctx);
     const PreparedDraw* draw_prepared = ctx.bind_prepared;

@@ -31,6 +31,7 @@
 #include <vector>
 
 extern "C" {
+extern int bb_test_trap_covered;
 extern int (*bb_test_memory_is_mapped)(uintptr_t, uint64_t);
 extern void (*bb_test_memory_read_backing)(uintptr_t, void*, uint64_t);
 }
@@ -992,6 +993,8 @@ int main() {
 
         const u32 clear_body = 0;
         const u32 nop_body = 0;
+        const int prev_trap = bb_test_trap_covered;
+        bb_test_trap_covered = 1;
         std::vector<u32> words;
 
         // 1) Uncovered SET_SH_REG (without NoteLibSetReg) must be rejected by provenance.
@@ -1006,6 +1009,29 @@ int main() {
               "uncovered SET_SH_REG rejected for provenance");
         Check(!BbGnmReady::BeginDraw(bad_base + bad_draw_at * sizeof(u32), 100),
               "uncovered draw admitted in BeginDraw");
+
+        // 1b) Untrapped SRT page (bb_test_trap_covered = 0) must be rejected in HandleDrawPacket.
+        {
+            bb_test_trap_covered = 0;
+            std::vector<u32> untrap;
+            PutPacket(untrap, 0x12, &clear_body, 1);
+            const size_t vs_u = untrap.size();
+            PutShader(untrap, 0x48, kVsBase, vs_ud);
+            const size_t ps_u = untrap.size();
+            PutShader(untrap, 0x08, kPsBase, ready_ps_ud);
+            const size_t untrap_draw_at = untrap.size();
+            PutDrawIndex2(untrap);
+            const u64 untrap_base = reinterpret_cast<u64>(untrap.data());
+            BbGnmReady::NoteLibSetReg(untrap_base + vs_u * sizeof(u32));
+            BbGnmReady::NoteLibSetReg(untrap_base + ps_u * sizeof(u32));
+            const u64 prev_untrap = BbGnmReady::GetSummary().cp_draws_rejected_untrapped;
+            BbGnmReady::ObserveSubmission(untrap.data(), untrap.size(), untrap_base, 1001);
+            Check(BbGnmReady::GetSummary().cp_draws_rejected_untrapped > prev_untrap,
+                  "untrapped SRT draw was not rejected in HandleDrawPacket");
+            Check(!BbGnmReady::BeginDraw(untrap_base + untrap_draw_at * sizeof(u32), 1001),
+                  "untrapped SRT draw admitted in BeginDraw");
+            bb_test_trap_covered = 1;
+        }
 
         // 2) Covered SET_SH_REG (direct + cross-DCB trailing-NOP rollover) admits draw & pre-registers.
         std::vector<u32> sub1;
@@ -1044,11 +1070,21 @@ int main() {
             Vulkan::V2Ready::RegisterSampler(smp.ssharp, smp.spec_key, 7u);
             max_seq = std::max(max_seq, smp.reg_seq);
         }
-        Vulkan::V2Ready::CommitPublishedSeq(max_seq);
 
         const u64 ok_draw_addr = ok_base + ok_draw_at * sizeof(u32);
+        // Deferred publication check: StagePublishedSeq alone must not satisfy BeginDraw.
+        Vulkan::V2Ready::StagePublishedSeq(max_seq);
+        Check(!Vulkan::V2Ready::IsPublishedSeqCovered(max_seq),
+              "StagePublishedSeq satisfied IsPublishedSeqCovered before CommitPublishedSeq");
+        Check(!BbGnmReady::BeginDraw(ok_draw_addr, 102),
+              "BeginDraw admitted draw with staged-only published_seq");
+        Vulkan::V2Ready::CommitPublishedSeq(max_seq);
+        Check(Vulkan::V2Ready::IsPublishedSeqCovered(max_seq),
+              "CommitPublishedSeq did not publish max_seq");
+
         Check(BbGnmReady::BeginDraw(ok_draw_addr, 102), "covered admitted draw BeginDraw failed");
         Check(BbGnmReady::HasAdmittedDraw(), "HasAdmittedDraw false inside BeginDraw");
+        Check(BbGnmReady::CurrentRequiredSeq() == max_seq, "CurrentRequiredSeq mismatch");
         Check(BbGnmReady::IsStageAdmitted(static_cast<u32>(Shader::SwStage::Fragment),
                                           kReadyPsHash, kReadyPsState) &&
                   !BbGnmReady::IsStageAdmitted(static_cast<u32>(Shader::SwStage::Fragment),
@@ -1058,17 +1094,88 @@ int main() {
               "IsStageAdmitted stage_state match failed");
         BbGnmReady::EndDraw();
         Check(!BbGnmReady::HasAdmittedDraw(), "HasAdmittedDraw stayed true after EndDraw");
+        Check(BbGnmReady::CurrentRequiredSeq() == 0, "CurrentRequiredSeq non-zero after EndDraw");
+
+        // 2b) One-shot NoteLibSetReg ticket consumption: DCB ring reuse without fresh hooks fails.
+        {
+            const u64 prev_prov = BbGnmReady::GetSummary().cp_draws_rejected_prov;
+            BbGnmReady::ObserveSubmission(sub1.data(), sub1.size(), sub1_base, 103);
+            BbGnmReady::ObserveSubmission(sub2.data(), sub2.size(), ok_base, 104);
+            Check(BbGnmReady::GetSummary().cp_draws_rejected_prov > prev_prov,
+                  "NoteLibSetReg ticket survived DCB reuse");
+            Check(!BbGnmReady::BeginDraw(ok_draw_addr, 104),
+                  "reused DCB without fresh NoteLibSetReg admitted in BeginDraw");
+        }
+
+        // 2c) Root-pointer provenance check when sharp_ud_mask == 0 but root_ptr_mask != 0.
+        {
+            constexpr u32 kPsRootOnlyBase = 0x13345000u;
+            BbGnmReady::StagePublishInfo root_pub = ps_pub;
+            root_pub.pgm_addr = kPsRootOnlyBase;
+            root_pub.pgm_hash = kReadyPsHash + 1u;
+            root_pub.sharp_ud_mask = 0;
+            root_pub.root_ptr_mask = static_cast<u16>(1u << 2);
+            root_pub.root_read_bytes[2] = 48u;
+            BbGnmReady::PublishReadyStage(root_pub);
+
+            std::vector<u32> root_sub;
+            PutPacket(root_sub, 0x12, &clear_body, 1);
+            const size_t vs_r = root_sub.size();
+            PutShader(root_sub, 0x48, kVsBase, vs_ud);
+            PutShader(root_sub, 0x08, kPsRootOnlyBase, ready_ps_ud); // uncovered root pair s2..s3
+            PutDrawIndex2(root_sub);
+            const u64 root_base = reinterpret_cast<u64>(root_sub.data());
+            BbGnmReady::NoteLibSetReg(root_base + vs_r * sizeof(u32));
+            const u64 prev_prov = BbGnmReady::GetSummary().cp_draws_rejected_prov;
+            BbGnmReady::ObserveSubmission(root_sub.data(), root_sub.size(), root_base, 105);
+            Check(BbGnmReady::GetSummary().cp_draws_rejected_prov > prev_prov,
+                  "uncovered root_ptr_mask pair bypassed provenance check");
+        }
 
         // 3) ChunkEpoch bump invalidates SRT snapshot admission.
         BbMem::ChunkEpoch::Bump(srt_ptr, sizeof(u32));
         Check(!BbGnmReady::BeginDraw(ok_draw_addr, 102),
               "admitted draw survived ChunkEpoch bump");
 
+        // 3b) Op::ClearState + covered PutShader succeeds, then BumpInvalidationEpochForUnitTest
+        // invalidates both BeginDraw and V2Ready::RecordAllowed.
+        {
+            const u64 old_epoch = Vulkan::V2Ready::InvalidationEpoch();
+            std::vector<u32> epoch_sub;
+            PutPacket(epoch_sub, 0x12, &clear_body, 1);
+            const size_t vs_e = epoch_sub.size();
+            PutShader(epoch_sub, 0x48, kVsBase, vs_ud);
+            const size_t ps_e = epoch_sub.size();
+            PutShader(epoch_sub, 0x08, kPsBase, ready_ps_ud);
+            const size_t e_draw_at = epoch_sub.size();
+            PutDrawIndex2(epoch_sub);
+            const u64 e_base = reinterpret_cast<u64>(epoch_sub.data());
+            BbGnmReady::NoteLibSetReg(e_base + vs_e * sizeof(u32));
+            BbGnmReady::NoteLibSetReg(e_base + ps_e * sizeof(u32));
+            BbGnmReady::ObserveSubmission(epoch_sub.data(), epoch_sub.size(), e_base, 106);
+            // Headless unit test has no GPU FlushDirtyTables to clear dirty_image_buckets, so
+            // PreRegisterImageSlot advances dirty_max_seq; commit it before BeginDraw checks seq.
+            Vulkan::V2Ready::CommitPublishedSeq(max_seq + 10u);
+            const u64 e_draw_addr = e_base + e_draw_at * sizeof(u32);
+            Check(Vulkan::V2Ready::RecordAllowed(old_epoch, max_seq),
+                  "RecordAllowed rejected valid epoch before bump");
+            Check(BbGnmReady::BeginDraw(e_draw_addr, 106),
+                  "ClearState + covered PutShader draw failed before epoch bump");
+            BbGnmReady::EndDraw();
+
+            Vulkan::V2Ready::BumpInvalidationEpochForUnitTest();
+            Check(!Vulkan::V2Ready::RecordAllowed(old_epoch, max_seq),
+                  "RecordAllowed accepted stale invalidation_epoch");
+            Check(!BbGnmReady::BeginDraw(e_draw_addr, 106),
+                  "BeginDraw accepted stale invalidation_epoch after BumpInvalidationEpoch");
+        }
+
         // 4) Turning Ready off disables admission.
         BbGnmReady::SetWantedForTest(0);
         BbGnmReady::ResetForTest();
         Check(!BbGnmReady::BeginDraw(ok_draw_addr, 102), "=0 admitted Ready draw");
 
+        bb_test_trap_covered = prev_trap;
         bb_test_memory_is_mapped = prev_mapped;
         bb_test_memory_read_backing = prev_read;
         Vulkan::V2Ready::Shutdown();

@@ -264,7 +264,24 @@ void Rasterizer::PublishReadyResources() {
         publish_image(slot);
     }
     if (max_reg_seq != 0 && !V2Ready::ContextUnavailable()) {
-        V2Ready::CommitPublishedSeq(max_reg_seq);
+        V2Ready::StagePublishedSeq(max_reg_seq);
     }
+}
+
+void Rasterizer::PublishReadySubmissionInOrder() {
+    if (!V2Ready::HasPendingAdmissions()) {
+        return;
+    }
+    RunInOrder(
+        [](Rasterizer& self, const u8*) {
+            if (self.scheduler.IsRendering()) {
+                self.scheduler.EndRendering();
+            }
+            self.PublishReadyResources();
+            if (V2Ready::Available() && self.runtime.HasPendingWrites()) {
+                self.runtime.FlushBarriers();
+            }
+        },
+        nullptr, 0, BbToggle::PipelinedTasks, false);
 }
 }

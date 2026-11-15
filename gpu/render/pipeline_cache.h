@@ -336,6 +336,12 @@ private:
     u64 ReadyFetchSpec(const Shader::Info& info, const Shader::Gcn::FetchShaderData* fetch,
                        Shader::DrawSharps* capture) const;
     const GraphicsPipeline* TryReadySelection(RememberedHeader& header, Shader::DrawSharps* capture);
+    const GraphicsPipeline* GetGraphicsPipelineImpl(const DrawIndirectParams bine_params,
+                                                    const PreparedDraw* bine_prepared,
+                                                    bool bine_indirect);
+    void EnsureNonReadyFallback(const GraphicsPipeline* pipeline, const DrawIndirectParams& params,
+                                bool indirect);
+    bool suppress_ready_ = false;
     static constexpr size_t RememberedHeaderWays = 2;
     static constexpr size_t RememberedHeaderSets = 2048;
     static constexpr size_t RememberedHeaderSlots = RememberedHeaderSets * RememberedHeaderWays;

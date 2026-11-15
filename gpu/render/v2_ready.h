@@ -27,6 +27,7 @@ class Rasterizer;
 class Runtime;
 class Scheduler;
 class Pipeline;
+class GraphicsPipeline;
 
 namespace V2Ready {
 
@@ -82,6 +83,10 @@ void Shutdown() noexcept;
 [[nodiscard]] bool ContextUnavailable() noexcept;
 [[nodiscard]] bool HasPendingAdmissions() noexcept;
 [[nodiscard]] bool HasPendingWork() noexcept;
+[[nodiscard]] bool NeedsEpochSync() noexcept;
+[[nodiscard]] bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq) noexcept;
+[[nodiscard]] bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
+                                 u64 ready_req_seq) noexcept;
 
 [[nodiscard]] ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp,
                                                        u32 spec_key);
@@ -89,6 +94,7 @@ void Shutdown() noexcept;
                                                          u32 spec_key);
 void TakePendingAdmissions(std::vector<PendingImageSlot>& out_images,
                            std::vector<PendingSamplerSlot>& out_samplers);
+void StagePublishedSeq(u64 max_reg_seq) noexcept;
 void CommitPublishedSeq(u64 max_reg_seq) noexcept;
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
@@ -134,11 +140,13 @@ void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] ReadyVerifyMiss HarvestVerifyMisses();
 [[nodiscard]] bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets,
                                             bool& out_unavailable);
+void BumpInvalidationEpochForUnitTest() noexcept;
 void InitializeForUnitTest() noexcept;
 
 /// Telemetry counters for BB_V2_READY_LOG / shutdown reports.
 void NoteReadySelection(bool ready, std::string_view reason = {}) noexcept;
 void NoteReadyDraw(bool ready) noexcept;
+void NoteRecordFallback() noexcept;
 void NoteMissHandled() noexcept;
 void PrintSummary();
 void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push);
