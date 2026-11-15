@@ -22,6 +22,7 @@
 #include "render/v2_jitter_shader.h"
 #include "render/multi_draw.h"
 #include "render/shader_v2.h"
+#include "render/skip_census.h"
 #include "render/v2_series.h"
 #include "render/v2_set_skip.h"
 
@@ -84,6 +85,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         DrainDrawPipe();
         scheduler.PopPendingOperations();
         if (!FilterDraw()) {
+            SkipCensus::NoteDraw(SkipCensus::Site::PassOperation);
             return;
         }
     }
@@ -94,8 +96,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
     if (!pipeline) {
+        SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
+    SkipCensus::NoteDraw(SkipCensus::Site::Recorded);
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }

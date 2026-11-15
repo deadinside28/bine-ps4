@@ -58,6 +58,7 @@ extern char** environ;
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
+#include "render/skip_census.h"
 #include "render/shader_capture.h"
 #include "render/v2_stage_info.h"
 #include "render/vk_draw_prep.h"
@@ -194,6 +195,7 @@ bool PipelineCache::LooksLikeProgram(const u32* code, HwStage stage, bool may_sy
                     u32(stage), fmt::ptr(code), code[0], code[1], code[2], code[3], first,
                     Gcn::FindBinaryInfo(code) ? "found" : "missing");
     }
+    SkipCensus::SetReason(SkipCensus::Reason::NotWholeProgram);
     return false;
 }
 
@@ -254,6 +256,7 @@ bool PipelineCache::ProgramDecodes(const Shader::ShaderParams& params, HwStage s
                                 : "still not after a read back: draw skipped");
         }
         if (bad >= 0) {
+            SkipCensus::SetReason(SkipCensus::Reason::NotDecoding);
             return false;
         }
     }
@@ -279,6 +282,7 @@ bool PipelineCache::ProgramDecodes(const Shader::ShaderParams& params, HwStage s
                                 count);
                 }
             }
+            SkipCensus::SetReason(SkipCensus::Reason::FetchShader);
             return false;
         }
     }
@@ -349,6 +353,7 @@ bool PipelineCache::RefreshProgramInfo(Program& program, const Shader::ShaderPar
                         "data: draw skipped ({} so far)",
                         params.hash, info.fetch_shader_sgpr_base, count);
         }
+        SkipCensus::SetReason(SkipCensus::Reason::FetchShader);
         return false;
     }
     if (fetch && !worker && program_write_sync) {
@@ -366,6 +371,7 @@ bool PipelineCache::RefreshProgramInfo(Program& program, const Shader::ShaderPar
                             "({:#010x} {:#010x}): draw skipped ({} so far)",
                             params.hash, fmt::ptr(fetch), fetch[0], fetch[1], count);
             }
+            SkipCensus::SetReason(SkipCensus::Reason::FetchShader);
             return false;
         }
     }
@@ -417,6 +423,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                             "far): draw skipped",
                             u32(hw_stage), params.hash, count);
             }
+            SkipCensus::SetReason(new_program->info.fetch_shader_invalid
+                                      ? SkipCensus::Reason::FetchShader
+                                      : SkipCensus::Reason::NoV2Info);
             return {};
         }
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, stage_start);

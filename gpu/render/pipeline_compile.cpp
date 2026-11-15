@@ -56,6 +56,7 @@ extern char** environ;
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
+#include "render/skip_census.h"
 #include "render/shader_capture.h"
 #include "render/shader_v2.h"
 #include "render/v2_float_modes.h"
@@ -178,6 +179,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                                                            const PreparedDraw* prepared,
                                                            bool indirect) {
     BB_SECTION(APipeline);
+    SkipCensus::SetReason(SkipCensus::Reason::None);
     if (Shader::DrawSharpsEnabled()) {
         Shader::CurrentDrawSharps().Reset();
     }
@@ -257,6 +259,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             if (!job->done) {
                 if (skippable) {
                     ++async_skipped;
+                    SkipCensus::SetReason(SkipCensus::Reason::AsyncPending);
                     return nullptr; // drawn from the frame its pipeline is ready
                 }
                 // A pass that is not drawn every frame needs it now: the wait is compile time.
@@ -393,6 +396,7 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
         job->cv.notify_all();
     });
     sel.fetch_shader.reset();
+    SkipCensus::SetReason(SkipCensus::Reason::AsyncPending);
     return nullptr;
 }
 
@@ -453,6 +457,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    SkipCensus::SetReason(SkipCensus::Reason::None);
     if (Shader::DrawSharpsEnabled()) {
         Shader::CurrentDrawSharps().Reset();
     }
