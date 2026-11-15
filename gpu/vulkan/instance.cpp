@@ -285,6 +285,82 @@ void Instance::ReadProperties() {
              fmt::join(available_extensions, ", "));
 }
 
+u32 Instance::ForcedWaveSize(vk::ShaderStageFlagBits stage) const {
+    struct Forced {
+        vk::ShaderStageFlagBits stage;
+        u32 size;
+    };
+    static const std::vector<Forced> bine_forced = [] {
+        std::vector<Forced> out;
+        const char* bine_env = bb_env("BB_V2_WAVE");
+        if (bine_env == nullptr || bine_env[0] == '\0') {
+            return out;
+        }
+        // "32"/"64" for every stage, or `stage=size` items: vertex, tess_control, tess_eval,
+        // geometry, fragment, compute.
+        std::string_view rest{bine_env};
+        while (!rest.empty()) {
+            const size_t comma = rest.find(',');
+            std::string_view item = rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            const size_t equals = item.find('=');
+            const std::string_view name = equals == std::string_view::npos
+                                              ? std::string_view{"*"}
+                                              : item.substr(0, equals);
+            const std::string_view number = equals == std::string_view::npos
+                                                ? item
+                                                : item.substr(equals + 1);
+            const std::string text{number};
+            const u32 size = u32(std::strtoul(text.c_str(), nullptr, 10));
+            if (size != 32 && size != 64) {
+                continue;
+            }
+            const auto add = [&out, size](vk::ShaderStageFlagBits forced_stage) {
+                out.push_back({forced_stage, size});
+            };
+            if (name == "*") {
+                for (const vk::ShaderStageFlagBits forced_stage :
+                     {vk::ShaderStageFlagBits::eVertex,
+                      vk::ShaderStageFlagBits::eTessellationControl,
+                      vk::ShaderStageFlagBits::eTessellationEvaluation,
+                      vk::ShaderStageFlagBits::eGeometry,
+                      vk::ShaderStageFlagBits::eFragment,
+                      vk::ShaderStageFlagBits::eCompute}) {
+                    add(forced_stage);
+                }
+            } else if (name == "vertex") {
+                add(vk::ShaderStageFlagBits::eVertex);
+            } else if (name == "tess_control" || name == "tcs") {
+                add(vk::ShaderStageFlagBits::eTessellationControl);
+            } else if (name == "tess_eval" || name == "tes") {
+                add(vk::ShaderStageFlagBits::eTessellationEvaluation);
+            } else if (name == "geometry" || name == "gs") {
+                add(vk::ShaderStageFlagBits::eGeometry);
+            } else if (name == "fragment" || name == "fs") {
+                add(vk::ShaderStageFlagBits::eFragment);
+            } else if (name == "compute" || name == "cs") {
+                add(vk::ShaderStageFlagBits::eCompute);
+            }
+        }
+        if (!out.empty()) {
+            std::printf("GPU: BB_V2_WAVE=%s (diagnostic) forces the subgroup size of the stages "
+                        "whose driver accepts it\n",
+                        bine_env);
+        }
+        return out;
+    }();
+    for (const Forced& bine_choice : bine_forced) {
+        if (bine_choice.stage != stage) {
+            continue;
+        }
+        if ((bine_choice.size == 32 && IsSubgroupSize32Supported(stage)) ||
+            (bine_choice.size == 64 && IsSubgroupSize64Supported(stage))) {
+            return bine_choice.size;
+        }
+    }
+    return 0;
+}
+
 std::string Instance::RequiredSubgroupStagesString() const {
     std::string bine_names;
     const auto bine_add = [&](vk::ShaderStageFlagBits bine_stage, const char* bine_name) {

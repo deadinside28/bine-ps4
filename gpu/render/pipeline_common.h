@@ -28,6 +28,14 @@ inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo Wave32{
 /// fragment, compute, task and mesh only: its vertex-class stages keep the device default).
 inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* WaveSize(
     const Instance& bine_instance, vk::ShaderStageFlagBits bine_stage) {
+    switch (bine_instance.ForcedWaveSize(bine_stage)) {
+    case 32:
+        return &Wave32;
+    case 64:
+        return &Wave64;
+    default:
+        break;
+    }
     if (bine_instance.EmulatesNvidiaLimits()) {
         return bine_instance.IsSubgroupSize32Supported(bine_stage) ? &Wave32 : nullptr;
     }

@@ -91,7 +91,7 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
     const auto& bine_vk12 = bine_instance.GetVk12Properties();
     const auto bine_driver = bine_instance.GetDriverID();
     const bool bine_nvidia = bine_driver == vk::DriverId::eNvidiaProprietary;
-    return Shader::Profile{
+    Shader::Profile bine_profile{
         .max_viewport_width = bine_instance.GetMaxViewportWidth(),
         .max_viewport_height = bine_instance.GetMaxViewportHeight(),
         .max_shared_memory_size = bine_instance.MaxComputeSharedMemorySize(),
@@ -172,6 +172,31 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
             bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute),
         },
     };
+    // BB_V2_INTERP (diagnostic, for isolating a fragment defect from the 32-lane path):
+    // `khr` forces the KHR barycentrics and the hand-written per-vertex interpolation (the
+    // emulated Turing profile), `khr-host` keeps KHR but lets the host interpolate (the manual
+    // path off), `amd` forces AMD's explicit vertex parameters. Unset: the profile above.
+    if (const char* bine_interp = bb_env("BB_V2_INTERP")) {
+        const std::string_view bine_mode{bine_interp};
+        const bool bine_amd = bine_mode == "amd";
+        const bool bine_khr = bine_mode == "khr" || bine_mode == "khr-host";
+        const bool bine_manual = bine_mode == "khr";
+        bine_profile.supports_amd_shader_explicit_vertex_parameter = bine_amd;
+        bine_profile.supports_fragment_shader_barycentric = bine_khr;
+        bine_profile.needs_manual_interpolation = bine_manual;
+        bine_profile.needs_integer_interpolation_fix = false;
+        std::printf("GPU: BB_V2_INTERP=%s override: AMD explicit vertex parameter %d, KHR "
+                    "barycentrics %d, manual interpolation %d\n",
+                    bine_interp, bine_amd ? 1 : 0, bine_khr ? 1 : 0, bine_manual ? 1 : 0);
+    }
+    // BB_V2_CLIP_EMULATION (diagnostic): 0/1 forces the emulated clip-distance varying on or off
+    // (off refuses the programs that need it, as a host without the built-in would).
+    if (bb_env("BB_V2_CLIP_EMULATION") != nullptr) {
+        bine_profile.needs_clip_distance_emulation = bb_env_on("BB_V2_CLIP_EMULATION") != 0;
+        std::printf("GPU: BB_V2_CLIP_EMULATION=%d override\n",
+                    bine_profile.needs_clip_distance_emulation ? 1 : 0);
+    }
+    return bine_profile;
 }
 
 } // namespace
@@ -181,6 +206,18 @@ PipelineCache::PipelineCache(const Instance& bine_instance, Scheduler& bine_sche
     : instance{bine_instance}, scheduler{bine_scheduler}, liverpool{bine_liverpool},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes},
       profile{MakeProfile(bine_instance, bine_sparsePageShift)} {
+    if (bb_env("BB_V2_WAVE") != nullptr) {
+        // The diagnostic's effect per stage: ForcedWaveSize silently keeps the profile's size
+        // where the driver cannot force the requested one (RADV vertex-class stages).
+        std::printf("GPU: effective subgroup sizes: fragment %u, tess control %u, tess eval %u, "
+                    "vertex %u, geometry %u, compute %u\n",
+                    profile.SubgroupSize(u32(Shader::SwStage::Fragment)),
+                    profile.SubgroupSize(u32(Shader::SwStage::TessellationControl)),
+                    profile.SubgroupSize(u32(Shader::SwStage::TessellationEval)),
+                    profile.SubgroupSize(u32(Shader::SwStage::Vertex)),
+                    profile.SubgroupSize(u32(Shader::SwStage::Geometry)),
+                    profile.SubgroupSize(u32(Shader::SwStage::Compute)));
+    }
     sel.regs = &liverpool->regs;
     if (RegsState::Mode() != 0) {
         select_regs = std::make_unique<RegsState>(liverpool->regs);

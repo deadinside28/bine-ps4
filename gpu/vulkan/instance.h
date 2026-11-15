@@ -143,11 +143,19 @@ public:
     /// Match the requirement actually attached by Pipelines::WaveSize, including stages
     /// on which the driver only accepts its native default (RADV vertex/tess/geometry).
     u32 SubgroupSize(vk::ShaderStageFlagBits stage) const {
+        const u32 bine_forced = ForcedWaveSize(stage);
+        if (bine_forced != 0) {
+            return bine_forced;
+        }
         if (emulates_nv_limits) {
             return IsSubgroupSize32Supported(stage) ? 32u : vk11_props.subgroupSize;
         }
         return IsSubgroupSize64Supported(stage) ? 64u : vk11_props.subgroupSize;
     }
+    /// BB_V2_WAVE (diagnostic): the subgroup size this stage's pipelines and modules are built
+    /// for, overriding the profile; 0 leaves the profile's choice. A value the driver cannot
+    /// force for this stage is ignored (WaveSize returns null there).
+    u32 ForcedWaveSize(vk::ShaderStageFlagBits stage) const;
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
     }
