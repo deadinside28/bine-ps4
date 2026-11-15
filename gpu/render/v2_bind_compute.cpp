@@ -871,6 +871,9 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.state = state;
     entry.pgm = info->pgm_hash;
     std::string reason;
+    const u32 threads = compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2];
+    const u32 wave_scratch_bytes = instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute) == 32
+        ? (((threads + 63) & ~63u) + (threads > 32 ? (threads + 63) / 64 : 0)) * 4 : 0;
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
     // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
     // dispatches (32 and 56 bytes), so the built-in deny list no longer names it. An explicit
@@ -881,10 +884,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     } else if (!discovery_reason.empty()) {
         reason = discovery_reason;
         entry.detail = discovery_detail;
-    } else if (compute.lds_size +
-                   (instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute) == 32
-                        ? ((compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2] + 63) & ~63u) * 4
-                        : 0) >
+    } else if (compute.lds_size + wave_scratch_bytes >
                instance.GetPhysicalDevice().getProperties().limits.maxComputeSharedMemorySize) {
         reason = "compute_lds";
     }

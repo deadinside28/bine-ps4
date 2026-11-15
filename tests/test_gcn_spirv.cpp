@@ -3375,6 +3375,21 @@ void TestComputeStage() {
 }
 
 void TestSplitComputeWave() {
+    const auto barriers = [](std::span<const u32> code, spv::Scope scope) {
+        u32 count = 0;
+        for (const auto& op : FindOps(code, spv::Op::OpControlBarrier)) {
+            if (op.count >= 3 && ConstantWord(code, op.operands[0]) == u32(scope)) ++count;
+        }
+        return count;
+    };
+    const auto save = [](const std::vector<u32>& code, const std::string& name) {
+        if (const char* dir = std::getenv("BB_TEST_SPIRV_DIR")) {
+            std::filesystem::create_directories(dir);
+            std::ofstream file{std::filesystem::path{dir} / (name + ".spv"), std::ios::binary};
+            file.write(reinterpret_cast<const char*>(code.data()), code.size() * sizeof(u32));
+            Expect(bool(file), "split compute: module export succeeds");
+        }
+    };
     // Exercise cross-half operations with a multidimensional LocalSize and a partial wave.
     // Only LocalInvocationId defines the logical lane; subgroup packing must not define it.
     auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
@@ -3395,7 +3410,8 @@ void TestSplitComputeWave() {
     Ir::Program ir;
     if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
     const auto plan = Plan::BuildPlan(ir);
-    const std::array<std::array<u32, 3>, 4> sizes{{{8, 8, 1}, {3, 11, 2}, {1, 1, 1}, {128, 1, 1}}};
+    const std::array<std::array<u32, 3>, 7> sizes{{{8, 8, 1}, {3, 11, 2}, {1, 1, 1},
+        {32, 1, 1}, {33, 1, 1}, {96, 1, 1}, {128, 1, 1}}};
     for (const auto size : sizes) {
         Spirv::ComputeInfo info;
         info.num_thread = size;
@@ -3409,7 +3425,13 @@ void TestSplitComputeWave() {
             Expect(Validate(words), "split compute: module validates");
             Expect(HasBuiltIn(words, spv::BuiltIn::LocalInvocationId), "split compute: linear local ID");
             Expect(!HasBuiltIn(words, spv::BuiltIn::SubgroupLocalInvocationId), "split compute: no subgroup packing dependency");
-            Expect(CountOpcode(words, spv::Op::OpControlBarrier) >= 7, "split compute: exchange and reuse are ordered");
+            const u32 threads = size[0] * size[1] * size[2];
+            ExpectEq(barriers(words, spv::Scope::Workgroup), threads > 32 ? 1 : 0,
+                     "split compute: only initialisation synchronises all waves");
+            Expect((threads > 32 && CountOpcode(words, spv::Op::OpAtomicLoad) != 0) ||
+                   (threads <= 32 && CountOpcode(words, spv::Op::OpLoopMerge) == 0),
+                   "split compute: pairs wait on their counter, a single subgroup never spins");
+            save(words, "exchange-" + std::to_string(threads));
         }
     }
     std::vector<u32> words;
@@ -3436,6 +3458,12 @@ void TestSplitComputeWave() {
             Expect(Spirv::Generate(ir, cfg, dom, tree, loop_plan, stage, words, &error, nullptr, 32) && Validate(words),
                    "graphics32: EXEC and VGPR loop phis stay valid");
         }
+        Spirv::ComputeInfo loop_info;
+        loop_info.num_thread = {128, 1, 1};
+        const bool loop_ok = Spirv::Generate(ir, cfg, dom, tree, loop_plan, Spirv::Stage::Compute,
+                                             words, &error, nullptr, 32, &loop_info);
+        Expect(loop_ok && Validate(words), "split compute: collective in loop header validates");
+        if (loop_ok) save(words, "loop-128");
     }
 
     auto word = Make("S_ANDN2_B32", Encoding::SOP2, InstCategory::ScalarALU);
@@ -3452,8 +3480,7 @@ void TestSplitComputeWave() {
                "fragment32: B32 saved mask SCC loop validates");
     }
 
-    // The same wave operation under scalar control is legal for a single logical wave;
-    // with several waves it requires a workgroup-uniformity proof and must fail closed.
+    // Different waves may take different scalar branches. Exchange waits only for its pair.
     const std::vector<GcnInst> controlled{Branch("S_CBRANCH_SCC1", 1), cmp, first, end};
     if (!BuildPipeline(controlled, cfg, dom, tree, ir)) return;
     const auto controlled_plan = Plan::BuildPlan(ir);
@@ -3463,9 +3490,49 @@ void TestSplitComputeWave() {
                            words, &error, nullptr, 32, &info) && Validate(words),
            "split compute: one-wave scalar control validates");
     info.num_thread = {128, 1, 1};
-    Expect(!Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
-                            words, &error, nullptr, 32, &info) && error.reason == "wave32_workgroup_control",
-           "split compute: unproven multi-wave barriers are refused");
+    Expect(Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 32, &info) && Validate(words),
+           "split compute: multi-wave scalar control validates");
+
+    auto scalar_cmp = Make("S_CMP_LT_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(scalar_cmp, 0, OperandField::ScalarGPR, 4);
+    Src(scalar_cmp, 1, OperandField::LiteralConst, 64);
+    auto other_cmp = cmp;
+    Src(other_cmp, 1, OperandField::LiteralConst, 96);
+    // v0 is local invocation x: wave0 reads 0 into s4, wave1 reads 64. Each branch has
+    // its own ballot and cross-half read, with different numbers of rendezvous.
+    const std::vector<GcnInst> arms{first, scalar_cmp, Branch("S_CBRANCH_SCC1", 3),
+        cmp, first, Branch("S_BRANCH", 2), other_cmp, lane, end};
+    if (!BuildPipeline(arms, cfg, dom, tree, ir)) return;
+    const auto arms_plan = Plan::BuildPlan(ir);
+    for (const u32 threads : {66u, 128u}) {
+        info.num_thread = {threads, 1, 1};
+        const bool ok = Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+                                        words, &error, nullptr, 32, &info);
+        Expect(ok && Validate(words), "split compute: two waves in different collective arms validate");
+        if (ok) {
+            ExpectEq(barriers(words, spv::Scope::Workgroup), 1,
+                     "split compute: divergent waves share only the entry barrier");
+            save(words, "branches-" + std::to_string(threads));
+        }
+    }
+    info.num_thread = {128, 1, 1};
+    Expect(Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 64, &info) && Validate(words),
+           "native64: multi-wave scalar control still validates");
+    ExpectEq(CountOpcode(words, spv::Op::OpAtomicLoad), 0, "native64: no pair counters");
+    // A future lowering must not silently use a varying predicate as scalar wave control.
+    bool changed = false;
+    for (auto& value : ir.values) {
+        if (value.kind == Ir::ValueKind::Inst && value.var == Ir::VariableId(Ir::VarKind::Scc, 0)) {
+            value.uniform = false;
+            changed = true;
+        }
+    }
+    Expect(changed && !Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+                                      words, &error, nullptr, 32, &info) &&
+           error.reason == "wave32_workgroup_control",
+           "split compute: varying scalar control fails closed");
 }
 
 void TestComputeLoopHeaderSelection() {
