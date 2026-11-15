@@ -223,13 +223,15 @@ u64 PipelineCache::FetchDrawSpec(const Shader::Gcn::FetchShaderData* fetch) {
 void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u64 ps_spec,
                                         u64 fetch, const GraphicsPipeline* pipeline, u32 vs_perm,
                                         u32 ps_perm, bool motion, u64 table_formats,
-                                        bool ready_checked) {
+                                        bool ready_checked, bool gnm_ready_checked) {
     RememberedVariant* slot = nullptr;
     for (size_t way = 0; way < RememberedDrawVariants; ++way) {
         RememberedVariant& candidate = header.variants[way];
-        if (candidate.pipeline != nullptr && candidate.vs_spec == vs_spec &&
-            candidate.ps_spec == ps_spec && candidate.fetch == fetch &&
-            candidate.motion == u8(motion) && candidate.table_formats == table_formats) {
+        if (candidate.pipeline != nullptr &&
+            candidate.pipeline->UsesReady() == pipeline->UsesReady() &&
+            candidate.vs_spec == vs_spec && candidate.ps_spec == ps_spec &&
+            candidate.fetch == fetch && candidate.motion == u8(motion) &&
+            candidate.table_formats == table_formats) {
             slot = &candidate;
             break;
         }
@@ -245,7 +247,8 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .ps_perm = ps_perm,
              .motion = u8(motion),
              .table_formats = table_formats,
-             .ready_checked = pipeline->UsesReady() || ready_checked};
+             .ready_checked = pipeline->UsesReady() || ready_checked,
+             .gnm_ready_checked = pipeline->UsesReady() || gnm_ready_checked};
     if (pipeline->UsesReady()) {
         slot->ready_fetch = ReadyFetchSpec(header.vs->info,
             Shader::Gcn::ParseFetchShaderRef(header.vs->info), nullptr);
@@ -495,10 +498,17 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     continue;
                 }
                 if (!V2Ready::PipelineAllowed(*v.pipeline)) continue;
-                if (!v.pipeline->UsesReady() && !motion && !v.ready_checked &&
-                    BbGnmReady::HasAdmittedDraw()) {
-                    v.ready_checked = true;
-                    continue;
+                if (!v.pipeline->UsesReady() && !motion && V2Ready::Available()) {
+                    if (!v.ready_checked) {
+                        v.ready_checked = true;
+                        ++remembered_misses;
+                        return nullptr;
+                    }
+                    if (!v.gnm_ready_checked && BbGnmReady::HasAdmittedDraw()) {
+                        v.gnm_ready_checked = true;
+                        ++remembered_misses;
+                        return nullptr;
+                    }
                 }
                 sel.motion = v.motion != 0;
                 ++remembered_hits;
@@ -581,6 +591,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             h.ps != nullptr ? V2StageState(h.ps->info, SwStage::Fragment, ps_code) : 0;
         const size_t entry_base =
             PermEntrySet(select_key, vs_perm, ps_perm, motion) * RememberedEntryWays;
+        RememberedEntry* ready_entry = nullptr;
+        RememberedEntry* fallback_entry = nullptr;
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
@@ -590,18 +602,35 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 continue;
             }
             if (!V2Ready::PipelineAllowed(*e.pipeline)) continue;
-            if (!e.pipeline->UsesReady() && !motion && !e.ready_checked &&
-                BbGnmReady::HasAdmittedDraw()) {
-                e.ready_checked = true;
-                continue;
+            if (e.pipeline->UsesReady()) {
+                ready_entry = &e;
+                break;
+            }
+            if (fallback_entry == nullptr) {
+                fallback_entry = &e;
+            }
+        }
+        if (RememberedEntry* chosen = ready_entry != nullptr ? ready_entry : fallback_entry) {
+            if (!chosen->pipeline->UsesReady() && !motion && V2Ready::Available()) {
+                if (!chosen->ready_checked) {
+                    chosen->ready_checked = true;
+                    ++remembered_misses;
+                    return nullptr;
+                }
+                if (!chosen->gnm_ready_checked && BbGnmReady::HasAdmittedDraw()) {
+                    chosen->gnm_ready_checked = true;
+                    ++remembered_misses;
+                    return nullptr;
+                }
             }
             sel.motion = motion;
             ++remembered_hits;
             if (have_spec) {
-                RememberDrawVariant(h, vs_spec, ps_spec, fetch_spec, e.pipeline, vs_perm, ps_perm,
-                                    motion, table_formats, e.ready_checked);
+                RememberDrawVariant(h, vs_spec, ps_spec, fetch_spec, chosen->pipeline, vs_perm,
+                                    ps_perm, motion, table_formats, chosen->ready_checked,
+                                    chosen->gnm_ready_checked);
             }
-            return e.pipeline;
+            return chosen->pipeline;
         }
         // An unseen (permutation pair, motion) tuple: the full selection runs once and
         // RememberSelection inserts it.
@@ -735,25 +764,29 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     // The same pipeline selected again (the common case) updates its entry in place; otherwise
     // round-robin within the set keeps the pairs that share a select_key.
     const bool motion = sel.motion;
-    const bool ready_checked = pipeline->UsesReady() || BbGnmReady::HasAdmittedDraw();
+    const bool ready_checked = pipeline->UsesReady() || (!motion && V2Ready::Available());
+    const bool gnm_ready_checked =
+        pipeline->UsesReady() || (!motion && V2Ready::Available() && BbGnmReady::HasAdmittedDraw());
     if (DrawMemoMode() != 0) {
         // The draw memo's next hit takes these stage states straight to `pipeline`.
         const u64 vs_spec = StageDrawSpec(vs_prog->info, nullptr);
         const u64 ps_spec = ps_prog != nullptr ? StageDrawSpec(ps_prog->info, nullptr) : 0;
         const u64 fetch_spec = FetchDrawSpec(Shader::Gcn::ParseFetchShaderRef(vs_prog->info));
         RememberDrawVariant(*header, vs_spec, ps_spec, fetch_spec, pipeline, vs_perm, ps_perm,
-                            motion, table_formats, ready_checked);
+                            motion, table_formats, ready_checked, gnm_ready_checked);
     }
     const size_t entry_set = PermEntrySet(select_key, vs_perm, ps_perm, motion);
     const size_t entry_base = entry_set * RememberedEntryWays;
     for (size_t way = 0; way < RememberedEntryWays; ++way) {
         RememberedEntry& e = remembered_entries[entry_base + way];
-        if (e.pipeline != nullptr && e.key == select_key && e.vs == vs_prog && e.ps == ps_prog &&
+        if (e.pipeline != nullptr && e.pipeline->UsesReady() == pipeline->UsesReady() &&
+            e.key == select_key && e.vs == vs_prog && e.ps == ps_prog &&
             e.vs_perm == vs_perm && e.ps_perm == ps_perm && e.motion == u8(motion) &&
             e.table_formats == table_formats && e.vs_v2_state == vs_v2_state &&
             e.ps_v2_state == ps_v2_state) {
             e.pipeline = pipeline;
             e.ready_checked = ready_checked;
+            e.gnm_ready_checked = gnm_ready_checked;
             return;
         }
     }
@@ -769,7 +802,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .vs_v2_state = vs_v2_state,
          .ps_v2_state = ps_v2_state,
          .pipeline = pipeline,
-         .ready_checked = ready_checked};
+         .ready_checked = ready_checked,
+         .gnm_ready_checked = gnm_ready_checked};
 }
 
 } // namespace Vulkan

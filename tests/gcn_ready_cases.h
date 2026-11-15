@@ -238,4 +238,64 @@ void TestReadyModules() {
     GcnInst img_store = MakeImage("IMAGE_STORE", MimgModifier::Level0);
     Src(img_store, 2, OperandField::ScalarGPR, 0);
     generate_images({img_store, end}, false, "ready_resource");
+
+    // Dead s_mov_b32 m0, s16 (prim_mask) in a fragment shader must not trigger ready_ud, whereas
+    // actually using s16 in an ALU/export must fail with ready_ud.
+    {
+        GcnInst dead_m0 = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(dead_m0, 0, OperandField::ScalarGPR, 16);
+        Dst(dead_m0, 0, OperandField::M0, 0);
+
+        GcnInst interp_p1 = Make("V_INTERP_P1_F32", Encoding::VINTRP,
+                                 InstCategory::VectorInterpolation);
+        interp_p1.control.vintrp.attr = 0;
+        interp_p1.control.vintrp.chan = 0;
+        Src(interp_p1, 0, OperandField::VectorGPR, 0);
+        Dst(interp_p1, 0, OperandField::VectorGPR, 4);
+
+        GcnInst interp_p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP,
+                                 InstCategory::VectorInterpolation);
+        interp_p2.control.vintrp.attr = 0;
+        interp_p2.control.vintrp.chan = 0;
+        Src(interp_p2, 0, OperandField::VectorGPR, 1);
+        Dst(interp_p2, 0, OperandField::VectorGPR, 4);
+
+        GcnInst exp = MakeExp(0, 0x1);
+        Src(exp, 0, OperandField::VectorGPR, 4);
+
+        Spirv::FragmentStageInfo fragment;
+        fragment.persp_center = true;
+        fragment.supports_amd = true;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode{16, true, false};
+        const std::vector<GcnInst> dead_insts{dead_m0, interp_p1, interp_p2, exp, end};
+        const bool ok = Generate(dead_insts, Spirv::Stage::Fragment,
+                                 words, error, nullptr, nullptr, 64, nullptr, nullptr, false,
+                                 nullptr, nullptr, &fragment, false, nullptr, nullptr, false, 0,
+                                 &mode);
+        Expect(ok, "Ready PS with dead s_mov_b32 m0, s16 compiles");
+        if (ok) {
+            Expect(Validate(words), "Ready PS with dead s_mov_b32 m0, s16 validates");
+        }
+
+        GcnInst copy_s16 = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(copy_s16, 0, OperandField::ScalarGPR, 16);
+        Dst(copy_s16, 0, OperandField::ScalarGPR, 2);
+        GcnInst use_s16 = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(use_s16, 0, OperandField::ScalarGPR, 2);
+        Dst(use_s16, 0, OperandField::VectorGPR, 4);
+        words.clear();
+        error = {};
+        const std::vector<GcnInst> live_insts{copy_s16, use_s16, exp, end};
+        const bool live_ok = Generate(live_insts, Spirv::Stage::Fragment,
+                                      words, error, nullptr, nullptr, 64, nullptr, nullptr, true,
+                                      nullptr, nullptr, &fragment, false, nullptr, nullptr, false,
+                                      0, &mode);
+        Expect(!live_ok && error.reason == "ready_ud",
+               "Ready PS with live s16 ALU/export refuses with ready_ud");
+    }
 }

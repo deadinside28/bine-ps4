@@ -1474,6 +1474,8 @@ void PrintSummary() {
         }
     }
     BbGnmReady::Report();
+    std::fflush(stdout);
+    std::fflush(stderr);
 }
 
 void InitializeForUnitTest() noexcept {

@@ -211,6 +211,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
     if (prepared == nullptr) {
         game_async_slot.emplace(guest_draw_addr, submit_stamp);
+    }
+    if (guest_draw_addr != 0) {
         gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
     }
     const GraphicsPipeline* pipeline =
