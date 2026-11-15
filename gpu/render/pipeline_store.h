@@ -87,7 +87,10 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 //     and atomic v2 V# buffers bind in place (BB_V2_TABLE range-guarded stores/atomics; a store
 //     the guard cannot wrap falls back to set-0), formatted V# skips the texel stream copy, and
 //     null/zero-size V# reads zeros. Also stores the exact `elided_tcs_factors` count per module.
-constexpr u32 ShaderV2ModuleVersion = 37u;
+// 38: PushData::buf_offsets is indexed by the buffer's dense ordinal among the plan's Buffer
+//     resources, not by its plan slot (images/samplers advance a slot past NUM_BUFFERS, which
+//     refused or aliased those programs on a host whose storage alignment needs offsets).
+constexpr u32 ShaderV2ModuleVersion = 38u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();

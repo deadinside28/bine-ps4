@@ -423,6 +423,9 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
     // The paged mask counts the plan's Buffer/GDS slots in plan order, as spirv_generate.cpp
     // does when it maps the mask onto plan slots.
     u32 ordinal = 0;
+    // PushData::buf_offsets counts buffers, not plan slots (the draw binder and the module do
+    // the same); compute counts from 0 like the PS.
+    u32 buffer_ordinal = 0;
     for (const auto& resource : plan.resources) {
         const bool ordinal_kind =
             resource.kind == Kind::Buffer || resource.kind == Kind::Gds;
@@ -431,6 +434,7 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
         if (ordinal_kind) {
             ++ordinal;
         }
+        const u32 this_buffer = resource.kind == Kind::Buffer ? buffer_ordinal++ : 0;
         if (resource.kind == Kind::Shared) {
             continue; // Workgroup storage
         }
@@ -447,9 +451,11 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
             break;
         case Kind::Buffer:
             descriptor.kind = ShaderV2::DescriptorKind::StorageBuffer;
-            // The module adds PushData::buf_offsets[slot] (spirv_memory.cpp NodeBufferOffset);
-            // compute is never the vertex stage, so its index is the plan slot.
-            descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(false, resource.slot);
+            // The module adds PushData::buf_offsets[ordinal] (spirv_memory.cpp
+            // NodeBufferOffset); the index is this buffer's dense ordinal among the plan's
+            // Buffer resources, the same one the module's BufferOrdinal reads.
+            descriptor.offset_index =
+                Shader::AbiV2::BufferOffsetIndex(Shader::AbiV2::StageSlotCompute, this_buffer);
             // BB_LAYER_MEMORY: this slot is bound as its 32-byte PagedRecord and the module
             // reads through the BDA page table.
             descriptor.paged = paged;
@@ -1140,8 +1146,9 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
             const u64 alignment = instance.StorageMinAlignment();
             const u64 offset_aligned = Common::AlignDown(bound_offset, alignment);
             bound_adjust = bound_offset - offset_aligned;
-            // PushData::buf_offsets holds NUM_BUFFERS bytes; a slot past it is only accepted when
-            // the host needs no offsets, so its nonzero adjust cannot be passed to the module.
+            // PushData::buf_offsets holds one byte per buffer of the dispatch, indexed by the
+            // buffer's dense ordinal (the module's BufferOrdinal); the compute gate caps the
+            // count at NUM_BUFFERS. The guard defends a malformed record.
             const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
             if (bound == nullptr || bound_adjust >= 256 || (bound_adjust != 0 && !offset_fits)) {
                 // PushData::buf_offsets holds one byte per slot; a descriptor further below its

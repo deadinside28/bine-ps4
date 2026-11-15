@@ -5245,11 +5245,13 @@ void TestMultistageSet0Bindings() {
                    "multistage: user-data bindings of the five stages differ");
         }
     }
-    // The push block's offset array: eight buffers of each stage must not share a byte.
+    // The push block's offset array: eight buffers of each stage must not share a byte. The
+    // index is the buffer's ordinal inside its stage (BufferOffsetIndex), so the loop variable
+    // is that ordinal.
     std::array<bool, Shader::NUM_BUFFERS> taken{};
     for (size_t stage = 0; stage < slots.size(); ++stage) {
-        for (u32 slot = 0; slot < Shader::AbiV2::MultistageBufferOffsetSlice; ++slot) {
-            const u32 index = Shader::AbiV2::BufferOffsetIndexForSlot(slots[stage], slot);
+        for (u32 ordinal = 0; ordinal < Shader::AbiV2::MultistageBufferOffsetSlice; ++ordinal) {
+            const u32 index = Shader::AbiV2::BufferOffsetIndex(slots[stage], ordinal);
             Expect(index < Shader::NUM_BUFFERS, "multistage: buffer-offset index in range");
             Expect(!taken[index], "multistage: buffer-offset index used by one stage only");
             taken[index] = true;
