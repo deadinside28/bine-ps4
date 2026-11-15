@@ -21,6 +21,7 @@
 #include "buffers/buffer_cache.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 #include "vulkan/instance.h"
 
 namespace VideoCore {
@@ -303,6 +304,7 @@ void TextureCache::UploadRemainingLevels(Image& image, bool partial_ok) {
     image.Content().resident_level = u8(from);
     BumpImageStateEpoch();
     NoteImagesChanged(image); // bindings find the view of the levels there now
+    Vulkan::V2Ready::NoteImageModified(image.self_id);
     if (from == 0) {
         partial_completed.fetch_add(1, std::memory_order_relaxed);
         MaybeTextureReplacement(image); // the whole guest image is there: dump/replace it
@@ -369,6 +371,7 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
         image.Content().flags &= ~ImageFlagBits::Dirty;
         image.Content().resident_level = 0;
         BumpImageStateEpoch();
+        Vulkan::V2Ready::NoteImageModified(image.self_id);
         return;
     }
     BbStats::Timer timer{BbStats::t_refresh};
@@ -439,11 +442,13 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
         image.Content().flags &= ~ImageFlagBits::Dirty;
         image.Content().resident_level = 0;
         BumpImageStateEpoch();
+        Vulkan::V2Ready::NoteImageModified(image.self_id);
         return;
     }
     UploadImageLevels(image, first, copies);
     image.Content().resident_level = u8(first);
     BumpImageStateEpoch();
+    Vulkan::V2Ready::NoteImageModified(image.self_id);
     if (first == 0) {
         MaybeTextureReplacement(image); // hash/dump/replace the now complete guest image
     }

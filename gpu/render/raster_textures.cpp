@@ -630,7 +630,11 @@ bool Rasterizer::ForceAnisoWanted() noexcept {
 
 void Rasterizer::ForceAnisotropy(Gcn::Sampler& bine_sharp, bool bine_isDepth,
                                  const DrawBindingContext& bine_ctx) const {
-    const bool bine_pipelineIsCompute = bine_ctx.pipeline_is_compute;
+    ForceAnisotropy(bine_sharp, bine_isDepth, bine_ctx.pipeline_is_compute);
+}
+
+void Rasterizer::ForceAnisotropy(Gcn::Sampler& bine_sharp, bool bine_isDepth,
+                                 bool bine_pipelineIsCompute) const {
     // The toggle and the forced ratio first: the census below cost an atomic and MaxAniso() on
     // every sampler descriptor when forcing was off, which is most of what this function cost.
     if (!ForceAnisoWanted() || bine_isDepth || bine_pipelineIsCompute) {

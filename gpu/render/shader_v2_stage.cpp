@@ -950,6 +950,9 @@ bool MatchReadySamplerSlot(std::span<const u32, 4> raw_dwords, u16 usage, u32 sa
         out_is_null = true;
         return true;
     }
+    if ((usage & u16(GcnV2::Plan::UsageGatherLevelZero)) != 0 && sharp.force_unnormalized != 0) {
+        return false;
+    }
     GcnV2::Spirv::SamplerSpecialization spec{};
     spec.force_unnormalized = sharp.force_unnormalized != 0;
     spec.force_degamma = sharp.force_degamma != 0;

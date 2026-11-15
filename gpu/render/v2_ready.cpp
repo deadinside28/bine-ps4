@@ -23,6 +23,7 @@
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
 #include "common/assert.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/bindless.h"
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
@@ -139,6 +140,8 @@ struct State {
     std::unordered_set<u32> written_targets;
     std::unordered_set<u32> modified_images;
     std::atomic<bool> modified_images_pending{false};
+    std::atomic<u32> registered_image_count{0};
+    std::atomic<u64> written_targets_gen{1};
 
     u64 harvested_misses = 0;
     bool ready = false;
@@ -170,7 +173,7 @@ void ReclaimRetiredLocked(State& s) {
     for (auto it = s.retired_tables.begin(); it != s.retired_tables.end();) {
         if (it->tick == 0 || s.scheduler->IsFree(it->tick)) {
             if (it->set && it->pool) {
-                device.freeDescriptorSets(it->pool, it->set);
+                (void)device.freeDescriptorSets(it->pool, it->set);
             }
             it = s.retired_tables.erase(it);
         } else {
@@ -194,6 +197,7 @@ void EnsureEpochLocked(State& s) {
     std::fill(s.shadow_samplers.begin(), s.shadow_samplers.end(), ReadySamplerEntry{});
     std::fill(s.image_tags.begin(), s.image_tags.end(), VideoCore::ImageId{});
     s.image_refs.clear();
+    s.registered_image_count.store(0, std::memory_order_release);
     std::fill(s.dirty_image_buckets.begin(), s.dirty_image_buckets.end(), u8{0});
     std::fill(s.dirty_sampler_buckets.begin(), s.dirty_sampler_buckets.end(), u8{0});
     s.table_needs_zero = true;
@@ -216,6 +220,7 @@ void TagImageLocked(State& s, u32 slot, VideoCore::ImageId image_id) {
     if (image_id) {
         s.image_refs[image_id.index].insert(slot);
     }
+    s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
 }
 
 const ReadyImageEntry* FindImageLocked(const State& s, const std::array<u32, 8>& tsharp,
@@ -293,6 +298,7 @@ bool GrowImageTableLocked(State& s) {
                     s.image_refs[s.image_tags[slot].index].insert(slot);
                 }
             }
+            s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
             s.image_sets = new_sets;
             s.dirty_image_buckets.assign(new_sets, 0);
             for (u32 b = 0; b < new_sets; ++b) {
@@ -366,7 +372,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
         return false;
     }
     const u32 new_flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (;;) {
         const u32 h = ReadyHashTSharp(tsharp, spec_key);
         const u32 bucket = h & (s.image_sets - 1u);
         const u32 base = bucket * ReadyImageWays;
@@ -419,7 +425,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
     if (s.context_unavailable) {
         return false;
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (;;) {
         const u32 h = ReadyHashSSharp(ssharp, spec_key);
         const u32 bucket = h & (s.sampler_sets - 1u);
         const u32 base = bucket * ReadySamplerWays;
@@ -766,7 +772,7 @@ bool HasPendingWork() noexcept {
     if (s.dirty_or_pending_flush.load(std::memory_order_acquire) ||
         s.has_pending_admissions.load(std::memory_order_acquire) ||
         s.modified_images_pending.load(std::memory_order_acquire) ||
-        s.runtime->HasPendingWrites()) {
+        (s.runtime != nullptr && s.runtime->HasPendingWrites())) {
         return true;
     }
     return s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending();
@@ -1165,8 +1171,11 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
         s.dirty_image_buckets[slot / ReadyImageWays] = 1;
     }
     s.image_refs.erase(found);
+    s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
     s.dirty_any = true;
     s.warmup_epoch.fetch_add(1, std::memory_order_release);
+    s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+    UpdatePendingFlushFlagLocked(s);
 }
 
 void MarkProgramUnready(u64 program_hash) {
@@ -1192,8 +1201,19 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {
         return;
     }
     State& s = *state;
+    if (s.registered_image_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    static thread_local u32 last_id = ~0u;
+    static thread_local u64 last_gen = 0;
+    const u64 gen = s.written_targets_gen.load(std::memory_order_acquire);
+    if (last_id == image_id.index && last_gen == gen) {
+        return;
+    }
     std::scoped_lock lock{s.modified_mutex};
     s.written_targets.insert(image_id.index);
+    last_id = image_id.index;
+    last_gen = gen;
 }
 
 void NoteImageModified(VideoCore::ImageId image_id) noexcept {
@@ -1203,19 +1223,204 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept {
     State& s = *state;
     std::scoped_lock lock{s.modified_mutex};
     s.modified_images.insert(image_id.index);
+    s.modified_images_pending.store(true, std::memory_order_release);
 }
 
-bool PreparePass(Rasterizer& /*rasterizer*/) {
+void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
+    out_slots.clear();
+    if (!Available()) {
+        return;
+    }
+    State& s = *state;
+    std::unordered_set<u32> ids;
+    {
+        std::scoped_lock lock{s.modified_mutex};
+        ids.swap(s.written_targets);
+        s.written_targets_gen.fetch_add(1, std::memory_order_release);
+        for (const u32 id : s.modified_images) {
+            ids.insert(id);
+        }
+        s.modified_images.clear();
+        s.modified_images_pending.store(false, std::memory_order_release);
+    }
+    if (ids.empty()) {
+        return;
+    }
+    std::scoped_lock lock{s.mutex};
+    std::unordered_set<PendingImgKey, PendingImgHash> seen;
+    for (const u32 img_index : ids) {
+        const auto it = s.image_refs.find(img_index);
+        if (it == s.image_refs.end()) {
+            continue;
+        }
+        for (const u32 slot : it->second) {
+            const auto& e = s.shadow_images[slot];
+            if (e.epoch != s.current_epoch || (e.flags & ReadyEntryValid) == 0) {
+                continue;
+            }
+            if (seen.emplace(PendingImgKey{e.tsharp, e.spec_key}).second) {
+                out_slots.push_back({e.tsharp, e.spec_key, 0});
+            }
+        }
+    }
+}
+
+bool IsImageRegistered(VideoCore::ImageId image_id) noexcept {
+    if (!Available() || !image_id) {
+        return false;
+    }
+    State& s = *state;
+    std::scoped_lock lock{s.mutex};
+    return s.image_refs.contains(image_id.index);
+}
+
+bool PreparePass(Rasterizer& rasterizer) {
     if (!Available()) {
         return false;
     }
     bool updated = false;
     state->buffer_cache->LayerPrepareReadyPageTable(&updated);
-    // The live subset has no T#/S#. Their publication belongs to future library admission,
-    // not to bindless release epochs of unrelated (legacy) draws.
+    rasterizer.PublishReadyResources();
+    FlushDirtyTables(false);
     const bool barrier = updated || state->runtime->HasPendingWrites();
-    if (barrier) state->runtime->FlushBarriers();
+    if (barrier) {
+        state->runtime->FlushBarriers();
+    }
     return barrier;
+}
+
+void OnFrameBoundary(Rasterizer& rasterizer) {
+    if (!Available()) {
+        return;
+    }
+    if (ContextUnavailable()) {
+        State& s = *state;
+        std::scoped_lock lock{s.mutex};
+        ++s.extra_epoch_salt;
+        EnsureEpochLocked(s);
+    }
+    if (ShaderV2::ReadyVerifyWanted()) {
+        (void)HarvestVerifyMisses();
+    }
+    if (HasPendingWork()) {
+        if (state->scheduler != nullptr && state->scheduler->IsRendering()) {
+            state->scheduler->EndRendering();
+        }
+        (void)PreparePass(rasterizer);
+    }
+}
+
+void SetSceneMipBiasActive(bool active) noexcept {
+    if (state != nullptr) {
+        state->scene_mip_bias_active.store(active, std::memory_order_release);
+    }
+}
+
+bool SceneMipBiasActive() noexcept {
+    return Available() && state->scene_mip_bias_active.load(std::memory_order_acquire);
+}
+
+ReadyVerifyMiss HarvestVerifyMisses() {
+    if (!Available() || !state->control_buffer ||
+        state->control_buffer->mapped_data.size() < sizeof(ReadyControlBuffer)) {
+        return last_verify_miss;
+    }
+    State& s = *state;
+    s.control_buffer->Invalidate(0, sizeof(ReadyControlBuffer));
+    ReadyControlBuffer ctrl{};
+    std::memcpy(&ctrl, s.control_buffer->mapped_data.data(), sizeof(ctrl));
+    std::scoped_lock lock{s.mutex};
+    if (u64(ctrl.miss_count) > s.harvested_misses) {
+        const u64 delta = u64(ctrl.miss_count) - s.harvested_misses;
+        s.harvested_misses = u64(ctrl.miss_count);
+        stat_misses.fetch_add(delta, std::memory_order_relaxed);
+    }
+    last_verify_miss = {
+        s.harvested_misses,
+        ctrl.miss_kind,
+        ctrl.miss_word0,
+        ctrl.miss_word1,
+        ctrl.miss_spec_key,
+    };
+    return last_verify_miss;
+}
+
+bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets, bool& out_unavailable) {
+    State s{};
+    s.current_epoch = 1;
+    s.shadow_images.resize(u64(s.image_sets) * ReadyImageWays);
+    s.image_tags.resize(u64(s.image_sets) * ReadyImageWays);
+    s.dirty_image_buckets.assign(s.image_sets, 0);
+    s.shadow_samplers.resize(u64(s.sampler_sets) * ReadySamplerWays);
+    s.dirty_sampler_buckets.assign(s.sampler_sets, 0);
+
+    const bool test_overflow = (insert_count == ~0u);
+    const u32 target = test_overflow ? 9u : insert_count;
+    if (images) {
+        const u32 collide_mask = test_overflow ? (ReadyMaxImageSets - 1u) : (ReadyImageSets - 1u);
+        std::vector<std::array<u32, 8>> inserted;
+        inserted.reserve(target);
+        for (u32 v = 1; inserted.size() < target; ++v) {
+            std::array<u32, 8> tsharp{};
+            tsharp[0] = v;
+            tsharp[1] = 0x100000u;
+            tsharp[3] = 0x80000000u;
+            if ((ReadyHashTSharp(tsharp, 1u) & collide_mask) != 0) {
+                continue;
+            }
+            const u32 bindless_idx = u32(inserted.size()) + 1u;
+            const bool ok = InsertImageLocked(s, tsharp, 1u, bindless_idx, {}, false);
+            if (test_overflow && inserted.size() == 8u) {
+                if (ok || !s.context_unavailable) {
+                    return false;
+                }
+                break;
+            }
+            if (!ok) {
+                return false;
+            }
+            inserted.push_back(tsharp);
+        }
+        for (size_t i = 0; i < inserted.size(); ++i) {
+            const auto* found = FindImageLocked(s, inserted[i], 1u);
+            if (found == nullptr || found->bindless_index != u32(i) + 1u) {
+                return false;
+            }
+        }
+        out_sets = s.image_sets;
+    } else {
+        const u32 collide_mask =
+            test_overflow ? (ReadyMaxSamplerSets - 1u) : (ReadySamplerSets - 1u);
+        std::vector<std::array<u32, 4>> inserted;
+        inserted.reserve(target);
+        for (u32 v = 1; inserted.size() < target; ++v) {
+            std::array<u32, 4> ssharp{v, 1u, 0u, 0u};
+            if ((ReadyHashSSharp(ssharp, 1u) & collide_mask) != 0) {
+                continue;
+            }
+            const u32 bindless_idx = u32(inserted.size()) + 1u;
+            const bool ok = InsertSamplerLocked(s, ssharp, 1u, bindless_idx);
+            if (test_overflow && inserted.size() == 8u) {
+                if (ok || !s.context_unavailable) {
+                    return false;
+                }
+                break;
+            }
+            if (!ok) {
+                return false;
+            }
+            inserted.push_back(ssharp);
+        }
+        for (size_t i = 0; i < inserted.size(); ++i) {
+            const auto* found = FindSamplerLocked(s, inserted[i], 1u);
+            if (found == nullptr || found->bindless_index != u32(i) + 1u) {
+                return false;
+            }
+        }
+        out_sets = s.sampler_sets;
+    }
+    out_unavailable = s.context_unavailable;
+    return true;
 }
 
 void NoteReadySelection(bool ready, std::string_view reason) noexcept {
@@ -1257,12 +1462,31 @@ void PrintSummary() {
                 (unsigned long long)stat_selections_ready.load(std::memory_order_relaxed),
                 (unsigned long long)stat_selections_fallback.load(std::memory_order_relaxed),
                 (unsigned long long)miss);
+    if (miss != 0 && last_verify_miss.kind != 0) {
+        std::printf("  V2 ready first miss: kind=%u w0=%#x w1=%#x spec=%#x\n",
+                    last_verify_miss.kind, last_verify_miss.word0, last_verify_miss.word1,
+                    last_verify_miss.spec_key);
+    }
     if (ShaderV2::ReadyLog()) {
         std::scoped_lock lock{reason_mutex};
         for (const auto& [r, c] : fallback_reasons) {
             std::printf("  V2 ready fallback [%s]: %llu\n", r.c_str(), (unsigned long long)c);
         }
     }
+    BbGnmReady::Report();
+}
+
+void InitializeForUnitTest() noexcept {
+    Shutdown();
+    auto created = std::make_unique<State>();
+    created->current_epoch = 1;
+    created->shadow_images.resize(u64(created->image_sets) * ReadyImageWays);
+    created->image_tags.resize(u64(created->image_sets) * ReadyImageWays);
+    created->dirty_image_buckets.assign(created->image_sets, 0);
+    created->shadow_samplers.resize(u64(created->sampler_sets) * ReadySamplerWays);
+    created->dirty_sampler_buckets.assign(created->sampler_sets, 0);
+    created->ready = true;
+    state = created.release();
 }
 
 } // namespace Vulkan::V2Ready

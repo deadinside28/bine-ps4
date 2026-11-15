@@ -17,6 +17,7 @@
 
 #include "bbport_sections.h"
 #include "common/hash.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
@@ -156,6 +157,21 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
     compiled.ready_force_degamma = generated.ready_force_degamma;
     compiled.ready_resources = std::move(generated.ready_resources);
+    if (ready && info.pgm_base != 0) {
+        BbGnmReady::PublishReadyStage({
+            .pgm_addr = info.pgm_base,
+            .pgm_hash = info.pgm_hash,
+            .sw_stage = u32(info.sw_stage),
+            .stage_state = stage_state,
+            .root_ptr_mask = compiled.ready_root_mask,
+            .root_read_bytes = compiled.ready_root_bytes,
+            .sharp_ud_mask = compiled.ready_sharp_ud_mask,
+            .force_degamma = compiled.ready_force_degamma,
+            .has_images = !compiled.ready_resources.empty(),
+            .ready = true,
+            .resources = compiled.ready_resources,
+        });
+    }
     std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, std::move(compiled));
 }
@@ -177,6 +193,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_table_draw_id = false;
     selection.v2_mod_params = {};
     selection.v2_ready_stage_states.fill(0);
+    selection.v2_ready_root_masks.fill(0);
+    selection.v2_ready_root_bytes = {};
     selection.v2_ready_has_images = false;
     if (!GcnV2::Inject::Active()) {
         // A one-time look at the mods: which programs carry an injection, while the old path
@@ -333,6 +351,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_upscale[u32(Shader::SwStage::Vertex)] = vs_module->upscale;
         if (vs_module->ready) {
             selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;
+            selection.v2_ready_root_masks[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_mask;
+            selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
             selection.v2_ready_has_images = !vs_module->ready_resources.empty();
         }
         if (worker) {
@@ -570,6 +590,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     if (ready_pair) {
         selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;
         selection.v2_ready_stage_states[u32(Shader::SwStage::Fragment)] = fs_module->stage_state;
+        selection.v2_ready_root_masks[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_mask;
+        selection.v2_ready_root_masks[u32(Shader::SwStage::Fragment)] = fs_module->ready_root_mask;
+        selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
+        selection.v2_ready_root_bytes[u32(Shader::SwStage::Fragment)] = fs_module->ready_root_bytes;
         selection.v2_ready_has_images =
             !vs_module->ready_resources.empty() || !fs_module->ready_resources.empty();
     }

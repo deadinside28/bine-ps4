@@ -141,6 +141,8 @@ struct PipelineSelection {
     /// BB_V2_TABLE_DRAW_ID: both table modules add gl_DrawID to the pushed row.
     bool v2_table_draw_id = false;
     std::array<u64, MaxShaderStages> v2_ready_stage_states{};
+    std::array<u16, MaxShaderStages> v2_ready_root_masks{};
+    std::array<std::array<u32, 16>, MaxShaderStages> v2_ready_root_bytes{};
     bool v2_ready_has_images = false;
     std::array<float, 16> v2_mod_params{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
@@ -297,6 +299,7 @@ private:
         u8 motion = 0;
         u64 table_formats = 0;
         u64 ready_fetch = 0;
+        bool ready_checked = false;
     };
     static constexpr size_t RememberedDrawVariants = 4;
     struct RememberedHeader {
@@ -326,6 +329,7 @@ private:
         u64 vs_v2_state = 0;
         u64 ps_v2_state = 0;
         const GraphicsPipeline* pipeline = nullptr; ///< null: an empty slot
+        bool ready_checked = false;
     };
     u64 ReadyFetchSpec(const Shader::Info& info, const Shader::Gcn::FetchShaderData* fetch,
                        Shader::DrawSharps* capture) const;
@@ -356,7 +360,8 @@ private:
     static u64 FetchDrawSpec(const Shader::Gcn::FetchShaderData* bine_fetch);
     void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,
                              u64 bine_fetch, const GraphicsPipeline* bine_pipeline, u32 bine_vsPerm,
-                             u32 bine_psPerm, bool bine_motion, u64 bine_tableFormats);
+                             u32 bine_psPerm, bool bine_motion, u64 bine_tableFormats,
+                             bool bine_readyChecked = false);
     u64 draw_memo_hits = 0, draw_memo_misses = 0;
     std::unique_ptr<RememberedHeader[]> remembered_headers;
     std::unique_ptr<RememberedEntry[]> remembered_entries;

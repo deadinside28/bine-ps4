@@ -1,0 +1,100 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <span>
+#include "common/types.h"
+
+namespace Vulkan::ShaderV2 {
+struct ReadyResourceSlot;
+} // namespace Vulkan::ShaderV2
+
+namespace BbGnmReady {
+
+enum SharpHookBit : u32 {
+    kHookVsharp = 1u << 0,
+    kHookTsharp = 1u << 1,
+    kHookSsharp = 1u << 2,
+    kHookPointer = 1u << 3,
+    kHookAllCovered = 1u << 4,
+};
+
+struct StagePublishInfo {
+    u64 pgm_addr = 0;
+    u64 pgm_hash = 0;
+    u32 sw_stage = 0;
+    u64 stage_state = 0;
+    u16 root_ptr_mask = 0;
+    std::array<u32, 16> root_read_bytes{};
+    u16 sharp_ud_mask = 0;
+    bool force_degamma = false;
+    bool has_images = false;
+    bool ready = false;
+    std::span<const Vulkan::ShaderV2::ReadyResourceSlot> resources{};
+};
+
+struct Summary {
+    u64 submissions = 0;
+    u64 draws_seen = 0;
+    u64 draws_admitted = 0;
+    u64 draws_rejected_no_slot = 0;
+    u64 draws_rejected_mismatch = 0;
+    u64 draws_rejected_stage = 0;
+    u64 draws_rejected_unready = 0;
+    u64 lib_set_regs = 0;
+    u64 rollover_set_regs = 0;
+    u64 cp_draws_admitted = 0;
+    u64 cp_draws_rejected_ce = 0;
+    u64 cp_draws_rejected_hooks = 0;
+    u64 cp_draws_rejected_prov = 0;
+    u64 cp_draws_rejected_resolve = 0;
+    u64 cp_draws_rejected_register = 0;
+    u64 cp_draws_rejected_seq = 0;
+    u64 images_preregistered = 0;
+    u64 samplers_preregistered = 0;
+    u64 stages_published = 0;
+    u32 sharp_hooks_mask = 0;
+};
+
+bool Wanted() noexcept;
+
+void NoteSharpHooksInstalled(u32 sharp_hook_mask) noexcept;
+u32 SharpHooksInstalled() noexcept;
+
+void NoteLibSetReg(u64 guest_write_addr) noexcept;
+bool IsLibSetReg(u64 guest_write_addr) noexcept;
+
+void PublishReadyStage(const StagePublishInfo& info) noexcept;
+
+void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
+                       u64 submit_stamp) noexcept;
+
+bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
+void EndDraw() noexcept;
+bool HasAdmittedDraw() noexcept;
+
+struct ScopedDraw {
+    ScopedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
+        active = BeginDraw(guest_draw_addr, submit_stamp);
+    }
+    ~ScopedDraw() {
+        if (active) {
+            EndDraw();
+        }
+    }
+    ScopedDraw(const ScopedDraw&) = delete;
+    ScopedDraw& operator=(const ScopedDraw&) = delete;
+
+    bool active = false;
+};
+
+bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept;
+
+Summary GetSummary() noexcept;
+void Report() noexcept;
+
+void ResetForTest() noexcept;
+void SetWantedForTest(int wanted) noexcept;
+void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept;
+
+} // namespace BbGnmReady

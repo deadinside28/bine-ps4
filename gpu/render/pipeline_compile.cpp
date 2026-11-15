@@ -305,13 +305,17 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, deferred,
         [key = sel.graphics_key, pipeline_hash,
          backing = sel.v2_backing](const GraphicsPipeline::SerializationSupport& data) {
+            if ((key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0) {
+                return;
+            }
             auto copy = data;
             copy.v2_backing = backing;
             PipelineStore::SaveGraphics(key, pipeline_hash, copy);
         },
         sel.v2_descriptors, sel.v2_motion, sel.v2_mod_push, sel.v2_mod_params, sel.v2_upscale,
-        sel.v2_table_draw_id, sel.v2_ready_stage_states, sel.v2_ready_has_images);
-    if (!slot->Deferred()) {
+        sel.v2_table_draw_id, sel.v2_ready_stage_states, sel.v2_ready_has_images,
+        sel.v2_ready_root_masks, sel.v2_ready_root_bytes);
+    if (!slot->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
     sel.fetch_shader.reset();
@@ -380,14 +384,17 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
                       mod_params = selection.v2_mod_params,
                       table_draw_id = selection.v2_table_draw_id,
                       ready_stage_states = selection.v2_ready_stage_states,
-                      ready_has_images = selection.v2_ready_has_images]() mutable {
+                      ready_has_images = selection.v2_ready_has_images,
+                      ready_root_masks = selection.v2_ready_root_masks,
+                      ready_root_bytes = selection.v2_ready_root_bytes]() mutable {
         const auto start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
         sdata.v2_backing = v2_backing;
         auto pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
             fetch, modules, sdata, false, nullptr, nullptr, v2_descriptors, v2_motion, mod_push,
-            mod_params, v2_upscale, table_draw_id, ready_stage_states, ready_has_images);
+            mod_params, v2_upscale, table_draw_id, ready_stage_states, ready_has_images,
+            ready_root_masks, ready_root_bytes);
         BbCompileLog::Record(BbCompileLog::Kind::Background, std::hash<GraphicsPipelineKey>{}(key),
                              start);
         std::scoped_lock lk{job->mutex};
@@ -402,7 +409,7 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
 
 const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
                                                       PendingPipeline& job) {
-    if (!job.saved) {
+    if (!job.saved && (key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(key, std::hash<GraphicsPipelineKey>{}(key), job.sdata);
     }
     auto& slot = graphics_pipelines[key];
@@ -417,7 +424,8 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     // depend on the draw's vertex buffers (VK_EXT_vertex_input_dynamic_state). A size rule (the
     // scene's, the output's) missed most passes: many set a 16384 scissor.
     static const bool enabled = !bb_env_off("BB_ASYNC_PIPELINES");
-    if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs) {
+    if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs ||
+        (selection.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0) {
         return false;
     }
     const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);

@@ -15,6 +15,7 @@
 #include "memory/page_watch.h"
 #include "render/bindless.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 
 namespace VideoCore {
 
@@ -23,6 +24,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.cache_flags & ImageFlagBits::Registered), "image registered twice");
     image.cache_flags |= ImageFlagBits::Registered;
+    image.self_id = image_id;
     NoteImagesChanged(image);
     const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
     total_used_memory += bytes;
@@ -177,6 +179,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     }
     image.Content().flags |= ImageFlagBits::MaybeCpuDirty;
     image.content.CpuChanged(ImageFlagBits::MaybeCpuDirty);
+    Vulkan::V2Ready::NoteImageModified(image_id);
     UntrackImage(image_id);
 }
 
@@ -192,6 +195,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(!image.IsTracked(), "image still watched");
     ASSERT_MSG(False(image.cache_flags & ImageFlagBits::Registered), "image still registered");
+    Vulkan::V2Ready::NoteImageDeleted(image_id);
     const auto& meta = image.info.meta_info;
     for (const VAddr address : {meta.cmask_addr, meta.fmask_addr, meta.htile_addr}) {
         if (address) {
@@ -281,7 +285,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     if (ImageContent::Enabled()) { content_lock = ImageContent::Lock(); }
     // Only fully overwritten images starting at `address` can be refreshed wholesale.
     // A partial overwrite must preserve the image's other GPU-only texels.
-    ForEachImageInRegion(address, 1, [&](ImageId, Image& image) {
+    ForEachImageInRegion(address, 1, [&](ImageId image_id, Image& image) {
         static const bool log = bb_env("BB_IMAGE_SYNC_LOG") != nullptr;
         if (log) {
             static std::atomic<u32> printed{0};
@@ -300,6 +304,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         WatchImage(image, "GPU write (marked for refresh)");
         image.Content().flags |= ImageFlagBits::GpuDirty; // uploaded again from memory on next use
         image.content.CpuChanged(ImageFlagBits::GpuDirty); // outside a pass: later than open ones
+        Vulkan::V2Ready::NoteImageModified(image_id);
     });
 }
 

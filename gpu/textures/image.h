@@ -316,6 +316,7 @@ struct Image {
     /// The cache is re-uploading the guest copy before it copies or retargets the image: a fresh
     /// replacement would make the copy sizes and the target usage disagree with the guest's.
     bool suppress_replacement = false;
+    ImageId self_id{};
 
 private:
     static Common::IncrementalIdProvider<u64> next_uid;

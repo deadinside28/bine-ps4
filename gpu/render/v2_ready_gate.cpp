@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_ready_gate.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/v2_ready.h"
 #include "render/bindless.h"
 #include "render/pipeline.h"
@@ -35,10 +36,17 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
     for (const auto* stage : pipeline.GetStages()) {
         if (!stage) continue;
         if (IsProgramUnready(stage->pgm_hash)) return fail("program_unready");
-        const auto& summary = pipeline.GetV2StageSummary(u32(stage->sw_stage));
+        const u32 st = u32(stage->sw_stage);
+        const auto& summary = pipeline.GetV2StageSummary(st);
         if (StageTouchesCe(u16(summary.pending_read_mask), stage->UserData(),
-                            summary.pending_read_bytes)) {
+                            summary.pending_read_bytes) ||
+            StageTouchesCe(pipeline.ReadyRootMask(st), stage->UserData(),
+                           pipeline.ReadyRootBytes(st))) {
             return fail("ce_touches");
+        }
+        if (pipeline.StageHasReadyResources(st) &&
+            !BbGnmReady::IsStageAdmitted(st, stage->pgm_hash, pipeline.ReadyStageState(st))) {
+            return fail("gnm_unadmitted");
         }
     }
     return true;

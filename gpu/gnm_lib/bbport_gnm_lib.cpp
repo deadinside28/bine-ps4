@@ -5,6 +5,7 @@
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_signatures.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
@@ -349,7 +350,8 @@ bool Enabled() {
 }
 
 bool AnyHooksWanted() {
-    static const bool wanted = Enabled() || BbGameAsync::ProducerWanted();
+    static const bool wanted =
+        Enabled() || BbGameAsync::ProducerWanted() || BbGnmReady::Wanted();
     return wanted;
 }
 
@@ -446,6 +448,25 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
                 stats.entries, sdk, stats.matched, stats.unique, stats.context);
 
     std::uint32_t installed = 0;
+    std::uint32_t sharp_hooks_mask = 0;
+    const auto sharp_bit_for = [](const char* name) -> std::uint32_t {
+        if (!name) {
+            return 0;
+        }
+        if (std::strcmp(name, "dcb.setVsharpInUserData") == 0) {
+            return BbGnmReady::kHookVsharp;
+        }
+        if (std::strcmp(name, "dcb.setTsharpInUserData") == 0) {
+            return BbGnmReady::kHookTsharp;
+        }
+        if (std::strcmp(name, "dcb.setSsharpInUserData") == 0) {
+            return BbGnmReady::kHookSsharp;
+        }
+        if (std::strcmp(name, "dcb.setPointerInUserData") == 0) {
+            return BbGnmReady::kHookPointer;
+        }
+        return 0;
+    };
     for (std::uint32_t index = 0; index < g_implementation_count; ++index) {
         g_hooked[index] = false;
         g_matched_sdk[index] = 0;
@@ -474,7 +495,10 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
             (std::strcmp(implementation.name, "dcb.drawIndex") == 0 ||
              std::strcmp(implementation.name, "dcb.drawIndexAuto") == 0 ||
              std::strcmp(implementation.name, "dcb.drawIndexOffset") == 0);
-        if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer) {
+        const std::uint32_t sharp_bit = sharp_bit_for(implementation.name);
+        const bool sharp_ready = BbGnmReady::Wanted() && sharp_bit != 0;
+        if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer &&
+            !sharp_ready) {
             g_hooked[index] = true;
             continue;
         }
@@ -495,6 +519,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
                                                g_replace[index])) {
             ++installed;
             g_hooked[index] = true;
+            sharp_hooks_mask |= sharp_bit;
             std::printf("libGnm: %s at 0x%llx (%s)\n", implementation.name,
                         static_cast<unsigned long long>(match->address),
                         g_replace[index] ? "replace" : (fast ? "observe, fast" : "observe"));
@@ -503,6 +528,20 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
                         static_cast<unsigned long long>(match->address));
         }
     }
+    const auto sharp_covered = [&](const char* name, std::uint32_t bit) {
+        if ((sharp_hooks_mask & bit) != 0 || CoveredByImport(name)) {
+            return true;
+        }
+        const CoveredElsewhere* elsewhere = FindCoveredElsewhere(name, sdk);
+        return elsewhere != nullptr && elsewhere->reason == kNotNeeded;
+    };
+    if (sharp_covered("dcb.setVsharpInUserData", BbGnmReady::kHookVsharp) &&
+        sharp_covered("dcb.setTsharpInUserData", BbGnmReady::kHookTsharp) &&
+        sharp_covered("dcb.setSsharpInUserData", BbGnmReady::kHookSsharp) &&
+        sharp_covered("dcb.setPointerInUserData", BbGnmReady::kHookPointer)) {
+        sharp_hooks_mask |= BbGnmReady::kHookAllCovered;
+    }
+    BbGnmReady::NoteSharpHooksInstalled(sharp_hooks_mask);
     UpdateActiveCoverage(sdk);
     const CoverageStats& cov = g_last_coverage;
     const std::uint32_t covered =

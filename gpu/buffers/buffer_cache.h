@@ -359,6 +359,7 @@ public:
     void LayerNoteCpuWrite(VAddr bine_address, u64 bine_size);
     void LayerNoteReadyMap(VAddr bine_address, u64 bine_size);
     bool LayerPrepareReadyPageTable(bool* out_updated = nullptr);
+    [[nodiscard]] bool LayerHasReadyPageTablePending() const noexcept;
     void LayerZeroEntries(u64 bine_first, u64 bine_end);
     [[nodiscard]] Buffer* GetOrCreateReadyZeroBuffer();
     /// bbport BB_LAYER_MEMORY: [address, address + size) in place as a range of its chunk's buffer,
@@ -761,8 +762,8 @@ private:
     std::mutex ready_map_mutex;
     std::vector<std::pair<VAddr, u64>> ready_pending_maps;
     std::atomic<bool> ready_map_pending{false};
-    bool ready_initial_seeded = false;
-    bool ready_pagetable_dirty = false;
+    std::atomic<bool> ready_initial_seeded{false};
+    std::atomic<bool> ready_pagetable_dirty{false};
     std::unique_ptr<Buffer> layer_trash; ///< where paged accesses out of range go
     /// What read-only paged bindings read where nothing is mapped (memory never written: zeros).
     std::unique_ptr<Buffer> layer_zeros;

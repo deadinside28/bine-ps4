@@ -7,6 +7,7 @@
 #include <optional>
 #include "buffers/memory_model.h"
 #include "gnm_lib/bbport_gnm_consts.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "shim/bb_env.h"
 #include <set>
 #include <string>
@@ -50,12 +51,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
          VideoCore::SmallReadsInPlace(instance.IsIntegrated())));
     // BB_V2_BINDLESS: the set-1 arrays exist before the first v2 module is compiled (the
     // selection asks Bindless::Available()).
-    if (Bindless::Requested()) {
-        Bindless::Initialize(instance);
+    if (Bindless::Requested() || ShaderV2::ReadyWanted()) {
+        (void)Bindless::Initialize(instance);
     }
     // BB_V2_TABLE: the set-2 row buffer exists before the first v2 module is compiled.
     if (V2Table::Requested()) {
-        V2Table::Initialize(instance, buffer_cache, scheduler);
+        (void)V2Table::Initialize(instance, buffer_cache, scheduler);
     }
     V2Ready::Initialize(instance, scheduler, runtime, buffer_cache);
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
@@ -159,7 +160,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     });
 }
 
-Rasterizer::~Rasterizer() = default;
+Rasterizer::~Rasterizer() {
+    V2Ready::Shutdown();
+}
 
 bool Rasterizer::InfDisplayOverride(VAddr address, TemporalUpscaler::Display& display) {
     if (!inf_display_fsr1) {
@@ -205,8 +208,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // selection used to look it up again, and the second lookup ran 15 lines after the first for
     // the same (guest_draw_addr, submit_stamp). Prepared draws have their own flat data.
     std::optional<BbGameAsync::ScopedDraw> game_async_slot;
+    std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
     if (prepared == nullptr) {
         game_async_slot.emplace(guest_draw_addr, submit_stamp);
+        gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
     }
     const GraphicsPipeline* pipeline =
         pipeline_cache.GetGraphicsPipeline({}, prepared, false);
@@ -301,6 +306,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // job, but that runs only with camera motion (an upscaler), so with BB_UPSCALER=none the
     // profile's slices never rotated and never printed.
     if (display_pass) {
+        V2Ready::OnFrameBoundary(*this);
         if (auto* profiler = GpuProfiler::Get()) {
             profiler->BeginFrame();
         }

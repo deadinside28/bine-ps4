@@ -1,0 +1,1137 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "gnm_lib/bbport_gnm_ready.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <csetjmp>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "cp/cp_packets.h"
+#include "cp/cp_pm4.h"
+#include "gcn/regs_shader.h"
+#include "gnm_lib/bbport_game_async.h"
+#include "memory/chunk_epoch.h"
+#include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
+#include "render/v2_ready.h"
+#include "shader/runtime_info.h"
+#include "shader/v2/plan/sampler_edits.h"
+#include "shim/bbport_toggles.h"
+
+namespace BbGnmReady {
+namespace {
+
+constexpr u64 kAddressMask = 0xFFFFFFFFFFFFull;
+constexpr u32 kShWords = 0x200;
+constexpr u32 kShBitsetWords = kShWords / 64;
+constexpr u32 kPsBlock = 0x08;
+constexpr u32 kVsBlock = 0x48;
+constexpr u32 kStageHeaderWords = 4;
+constexpr u32 kUserDataDwords = 16;
+constexpr u32 kComputeShOffset = 0x200;
+
+constexpr u32 kMaxIndirectDepth = 4;
+constexpr u32 kMaxNopRunDwords = 16;
+constexpr u32 kMaxReadyChunks = 32;
+constexpr u32 kMaxAdmittedPerDraw = 8;
+
+constexpr u32 kRingSlots = 8192;
+constexpr u32 kIndexSlots = 65536;
+constexpr u32 kLibSets = 65536;
+constexpr u32 kLibWays = 2;
+
+struct PublishedVariant {
+    u64 pgm_addr = 0;
+    u64 pgm_hash = 0;
+    u32 sw_stage = 0;
+    u64 stage_state = 0;
+    u16 root_ptr_mask = 0;
+    std::array<u32, 16> root_read_bytes{};
+    u16 sharp_ud_mask = 0;
+    bool force_degamma = false;
+    bool has_images = false;
+    std::vector<Vulkan::ShaderV2::ReadyResourceSlot> resources;
+};
+
+struct StageKey {
+    u64 pgm_addr = 0;
+    u32 sw_stage = 0;
+
+    bool operator==(const StageKey&) const = default;
+};
+
+struct StageKeyHash {
+    std::size_t operator()(const StageKey& k) const noexcept {
+        u64 h = k.pgm_addr * 0x9E3779B97F4A7C15ull;
+        h ^= u64(k.sw_stage) * 0xBF58476D1CE4E5B9ull;
+        return std::size_t(h ^ (h >> 30));
+    }
+};
+
+struct AdmittedStage {
+    u64 pgm_hash = 0;
+    u64 stage_state = 0;
+    u32 sw_stage = 0;
+    u32 pad = 0;
+};
+
+struct DrawSlot {
+    std::atomic<u64> seq{0};
+    u64 cmdptr = 0;
+    u64 stamp = 0;
+    u64 invalidation_epoch = 0;
+    u64 gpu_write_seq = 0;
+    u64 required_seq = 0;
+    u64 chunk_epoch = 0;
+    u32 chunk_count = 0;
+    u32 admitted_count = 0;
+    u32 chunks[kMaxReadyChunks]{};
+    AdmittedStage admitted[kMaxAdmittedPerDraw]{};
+};
+
+struct LibSetBucket {
+    std::atomic<u64> addrs[kLibWays]{};
+    std::atomic<u32> next_way{0};
+};
+
+struct CpMirror {
+    std::array<u32, kShWords> sh{};
+    std::array<u64, kShBitsetWords> valid{};
+    u16 ps_ud_lib_mask = 0;
+    u16 vs_ud_lib_mask = 0;
+    bool lib_nop_pending = false;
+    bool from_rollover = false;
+    bool cp_rollover_pending = false;
+    u32 nop_dwords = 0;
+};
+
+std::atomic<int> g_test_wanted{-1};
+std::atomic<u32> g_sharp_hooks_mask{0};
+
+std::mutex g_publish_mutex;
+std::unordered_map<StageKey, std::vector<PublishedVariant>, StageKeyHash> g_published_stages;
+
+std::mutex g_sub_mutex;
+CpMirror g_mirror;
+
+DrawSlot g_slots[kRingSlots];
+std::atomic<u32> g_next_slot{0};
+std::atomic<u32> g_index[kIndexSlots]{};
+LibSetBucket g_lib_regs[kLibSets]{};
+
+std::atomic<u64> g_submissions{0};
+std::atomic<u64> g_draws_seen{0};
+std::atomic<u64> g_draws_admitted{0};
+std::atomic<u64> g_draws_rejected_no_slot{0};
+std::atomic<u64> g_draws_rejected_mismatch{0};
+std::atomic<u64> g_draws_rejected_stage{0};
+std::atomic<u64> g_draws_rejected_unready{0};
+std::atomic<u64> g_lib_set_regs{0};
+std::atomic<u64> g_rollover_set_regs{0};
+std::atomic<u64> g_cp_draws_admitted{0};
+std::atomic<u64> g_cp_draws_rejected_ce{0};
+std::atomic<u64> g_cp_draws_rejected_hooks{0};
+std::atomic<u64> g_cp_draws_rejected_prov{0};
+std::atomic<u64> g_cp_draws_rejected_resolve{0};
+std::atomic<u64> g_cp_draws_rejected_register{0};
+std::atomic<u64> g_cp_draws_rejected_seq{0};
+std::atomic<u64> g_images_preregistered{0};
+std::atomic<u64> g_samplers_preregistered{0};
+std::atomic<u64> g_stages_published{0};
+
+thread_local const DrawSlot* tls_slot = nullptr;
+thread_local u64 tls_seq = 0;
+
+template <typename F>
+bool Guarded(F&& body) noexcept {
+    sigjmp_buf recover;
+    sigjmp_buf* const saved = runtime_fault_recover;
+    if (sigsetjmp(recover, 0) != 0) {
+        runtime_fault_recover = saved;
+        return false;
+    }
+    runtime_fault_recover = &recover;
+    body();
+    runtime_fault_recover = saved;
+    return true;
+}
+
+[[nodiscard]] u32 Mix32(u64 x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    x ^= x >> 33;
+    return static_cast<u32>(x);
+}
+
+[[nodiscard]] u32 IndexHash(u64 addr) noexcept {
+    return Mix32(addr >> 2) & (kIndexSlots - 1);
+}
+
+[[nodiscard]] u32 LibHash(u64 addr) noexcept {
+    return Mix32(addr >> 2) & (kLibSets - 1);
+}
+
+struct ChunkList {
+    std::array<u32, kMaxReadyChunks> chunks{};
+    u32 count = 0;
+
+    bool Add(u64 address, u64 size) noexcept {
+        if (BbMem::ChunkEpoch::table == nullptr) {
+            return true;
+        }
+        address &= kAddressMask;
+        if (size == 0) {
+            return true;
+        }
+        if (address >= BbMem::ChunkEpoch::Limit) {
+            return false;
+        }
+        if (size > BbMem::ChunkEpoch::Limit - address) {
+            size = BbMem::ChunkEpoch::Limit - address;
+        }
+        const u32 first = static_cast<u32>(address >> BbMem::ChunkEpoch::Shift);
+        const u32 last = static_cast<u32>((address + size - 1) >> BbMem::ChunkEpoch::Shift);
+        for (u32 c = first; c <= last; ++c) {
+            bool exists = false;
+            for (u32 i = 0; i < count; ++i) {
+                if (chunks[i] == c) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                if (count >= kMaxReadyChunks) {
+                    return false;
+                }
+                chunks[count++] = c;
+            }
+        }
+        return true;
+    }
+};
+
+[[nodiscard]] u64 SumChunks(const u32* chunks, u32 count) noexcept {
+    const auto* table = BbMem::ChunkEpoch::table;
+    if (table == nullptr || count == 0) {
+        return 0;
+    }
+    u64 sum = 0;
+    for (u32 i = 0; i < count; ++i) {
+        sum += table[chunks[i]].load(std::memory_order_acquire);
+    }
+    return sum;
+}
+
+[[nodiscard]] bool ChunksHold(const u32* chunks, u32 count, u64 expected_sum) noexcept {
+    if (count == 0 || BbMem::ChunkEpoch::table == nullptr) {
+        return true;
+    }
+    return SumChunks(chunks, count) == expected_sum;
+}
+
+void ClearMirror(CpMirror& m) noexcept {
+    m.sh.fill(0);
+    m.valid.fill(0);
+    m.ps_ud_lib_mask = 0;
+    m.vs_ud_lib_mask = 0;
+    m.lib_nop_pending = false;
+    m.from_rollover = false;
+    m.cp_rollover_pending = false;
+    m.nop_dwords = 0;
+}
+
+void InvalidateSh(CpMirror& m) noexcept {
+    m.valid.fill(0);
+    m.ps_ud_lib_mask = 0;
+    m.vs_ud_lib_mask = 0;
+}
+
+void SetValid(CpMirror& m, u32 index) noexcept {
+    if (index < kShWords) {
+        m.valid[index >> 6] |= (u64{1} << (index & 63u));
+    }
+}
+
+[[nodiscard]] bool IsValid(const CpMirror& m, u32 index) noexcept {
+    return index < kShWords && (m.valid[index >> 6] & (u64{1} << (index & 63u))) != 0;
+}
+
+[[nodiscard]] bool RangeValid(const CpMirror& m, u32 first, u32 count) noexcept {
+    if (first + count > kShWords) {
+        return false;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        if (!IsValid(m, first + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] u16 ValidUdMask(const CpMirror& m, u32 ud_base) noexcept {
+    u16 mask = 0;
+    for (u32 i = 0; i < kUserDataDwords; ++i) {
+        if (IsValid(m, ud_base + i)) {
+            mask |= static_cast<u16>(1u << i);
+        }
+    }
+    return mask;
+}
+
+[[nodiscard]] u16 ExpandPairMask(u16 root_ptr_mask) noexcept {
+    u16 out = 0;
+    for (u32 i = 0; i < 15; ++i) {
+        if ((root_ptr_mask & (1u << i)) != 0) {
+            out |= static_cast<u16>(3u << i);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] bool ReadStageHeader(const CpMirror& m, u32 block, u64& out_pgm_addr,
+                                   std::array<u32, kUserDataDwords>& out_ud) noexcept {
+    out_pgm_addr = 0;
+    if (!RangeValid(m, block, 2)) {
+        return false;
+    }
+    Gcn::ShaderProgram program{};
+    std::memcpy(&program, &m.sh[block], 2 * sizeof(u32));
+    out_pgm_addr = reinterpret_cast<u64>(program.Address<const u32*>()) & kAddressMask;
+    if (out_pgm_addr == 0 || (out_pgm_addr & 3u) != 0) {
+        return false;
+    }
+    std::memcpy(out_ud.data(), &m.sh[block + kStageHeaderWords],
+                kUserDataDwords * sizeof(u32));
+    return true;
+}
+
+void ForgetSlot(u64 cmdptr) noexcept {
+    std::atomic<u32>& bucket = g_index[IndexHash(cmdptr)];
+    const u32 packed = bucket.load(std::memory_order_acquire);
+    if (packed == 0) {
+        return;
+    }
+    const DrawSlot& slot = g_slots[packed - 1];
+    const u64 seq = slot.seq.load(std::memory_order_acquire);
+    if ((seq & 1u) == 0 && slot.cmdptr == cmdptr) {
+        bucket.store(0, std::memory_order_release);
+    }
+}
+
+void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_write_seq,
+                     u64 required_seq, const ChunkList& chunks, u64 chunk_epoch,
+                     std::span<const AdmittedStage> admitted) noexcept {
+    const u32 id = g_next_slot.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);
+    DrawSlot& slot = g_slots[id];
+    const u64 seq = slot.seq.load(std::memory_order_relaxed);
+    const u64 odd_seq = (seq + 1u) | 1u;
+    slot.seq.store(odd_seq, std::memory_order_release);
+
+    slot.cmdptr = cmdptr;
+    slot.stamp = stamp;
+    slot.invalidation_epoch = invalidation_epoch;
+    slot.gpu_write_seq = gpu_write_seq;
+    slot.required_seq = required_seq;
+    slot.chunk_epoch = chunk_epoch;
+    slot.chunk_count = chunks.count;
+    for (u32 i = 0; i < chunks.count; ++i) {
+        slot.chunks[i] = chunks.chunks[i];
+    }
+    const u32 count = static_cast<u32>(std::min<std::size_t>(admitted.size(), kMaxAdmittedPerDraw));
+    slot.admitted_count = count;
+    for (u32 i = 0; i < count; ++i) {
+        slot.admitted[i] = admitted[i];
+    }
+
+    slot.seq.store(odd_seq + 1u, std::memory_order_release);
+    g_index[IndexHash(cmdptr)].store(id + 1u, std::memory_order_release);
+}
+
+enum class RejectReason : u8 {
+    None = 0,
+    Ce,
+    Resolve,
+    Register,
+    Prov,
+};
+
+struct DrawCandidates {
+    std::array<PublishedVariant, 8> vs_variants;
+    std::array<PublishedVariant, 8> ps_variants;
+    u32 vs_count = 0;
+    u32 ps_count = 0;
+};
+
+void LookupPublishedWithImages(u64 pgm_addr, u32 sw_stage,
+                               std::array<PublishedVariant, 8>& out,
+                               u32& out_count) noexcept {
+    out_count = 0;
+    if (pgm_addr == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_publish_mutex};
+    const auto it = g_published_stages.find(StageKey{pgm_addr, sw_stage});
+    if (it == g_published_stages.end()) {
+        return;
+    }
+    for (const auto& v : it->second) {
+        if (!v.has_images) {
+            continue;
+        }
+        if (out_count < out.size()) {
+            out[out_count++] = v;
+        }
+    }
+}
+
+void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) noexcept {
+    guest_draw_addr &= kAddressMask;
+    if (guest_draw_addr == 0) {
+        return;
+    }
+    ForgetSlot(guest_draw_addr);
+
+    u64 vs_pgm = 0;
+    u64 ps_pgm = 0;
+    std::array<u32, kUserDataDwords> vs_ud{};
+    std::array<u32, kUserDataDwords> ps_ud{};
+    const bool have_vs = ReadStageHeader(m, kVsBlock, vs_pgm, vs_ud);
+    const bool have_ps = ReadStageHeader(m, kPsBlock, ps_pgm, ps_ud);
+    if (!have_vs && !have_ps) {
+        return;
+    }
+
+    DrawCandidates cand;
+    if (have_vs) {
+        LookupPublishedWithImages(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex),
+                                  cand.vs_variants, cand.vs_count);
+    }
+    if (have_ps) {
+        LookupPublishedWithImages(ps_pgm, static_cast<u32>(Shader::SwStage::Fragment),
+                                  cand.ps_variants, cand.ps_count);
+    }
+    if (cand.vs_count == 0 && cand.ps_count == 0) {
+        return;
+    }
+
+    if ((SharpHooksInstalled() & kHookAllCovered) == 0) {
+        g_cp_draws_rejected_hooks.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    const u64 inv_epoch0 = Vulkan::V2Ready::InvalidationEpoch();
+    const u64 gpu_seq0 = BbGameAsync::GpuWriteSeq();
+    if ((gpu_seq0 & 1u) != 0 || Vulkan::V2Ready::ContextUnavailable()) {
+        g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    ChunkList draw_chunks;
+    const u16 vs_valid_ud = have_vs ? ValidUdMask(m, kVsBlock + kStageHeaderWords) : 0;
+    const u16 ps_valid_ud = have_ps ? ValidUdMask(m, kPsBlock + kStageHeaderWords) : 0;
+
+    const auto collect_chunks = [&](const PublishedVariant& v,
+                                    const std::array<u32, kUserDataDwords>& ud,
+                                    u16 valid_ud_mask) -> bool {
+        const u16 need_ud = v.sharp_ud_mask | ExpandPairMask(v.root_ptr_mask);
+        if ((valid_ud_mask & need_ud) != need_ud) {
+            return true;
+        }
+        for (const auto& slot : v.resources) {
+            if (slot.binding.table_mask == 0) {
+                continue;
+            }
+            for (u32 i = 0; i < slot.binding.dwords && i < 8; ++i) {
+                if ((slot.binding.table_mask & (1u << i)) == 0) {
+                    continue;
+                }
+                const u32 src = slot.binding.source[i];
+                if (src + 1 >= kUserDataDwords) {
+                    return false;
+                }
+                const u64 ptr =
+                    (u64(ud[src]) | (u64(ud[src + 1]) << 32)) & kAddressMask;
+                if (ptr != 0) {
+                    if (!draw_chunks.Add(ptr + slot.binding.table_offset[i], sizeof(u32))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    for (u32 i = 0; i < cand.vs_count; ++i) {
+        if (!collect_chunks(cand.vs_variants[i], vs_ud, vs_valid_ud)) {
+            g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    for (u32 i = 0; i < cand.ps_count; ++i) {
+        if (!collect_chunks(cand.ps_variants[i], ps_ud, ps_valid_ud)) {
+            g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+
+    const u64 pre_chunk_epoch = SumChunks(draw_chunks.chunks.data(), draw_chunks.count);
+
+    std::array<AdmittedStage, kMaxAdmittedPerDraw> admitted{};
+    u32 admitted_count = 0;
+    u64 max_required_seq = 0;
+    RejectReason primary_reject = RejectReason::None;
+    const auto note_reject = [&](RejectReason r) {
+        if (primary_reject == RejectReason::None) {
+            primary_reject = r;
+        }
+    };
+
+    const auto evaluate_variant = [&](const PublishedVariant& v,
+                                      std::span<const u32> ud_span,
+                                      u16 ud_lib_mask, u16 valid_ud_mask) {
+        const u16 need_ud = v.sharp_ud_mask | ExpandPairMask(v.root_ptr_mask);
+        if ((valid_ud_mask & need_ud) != need_ud) {
+            note_reject(RejectReason::Prov);
+            return;
+        }
+        if (Vulkan::V2Ready::StageTouchesCe(v.root_ptr_mask, ud_span, v.root_read_bytes)) {
+            note_reject(RejectReason::Ce);
+            return;
+        }
+        if ((ud_lib_mask & v.sharp_ud_mask) != v.sharp_ud_mask) {
+            note_reject(RejectReason::Prov);
+            return;
+        }
+
+        u64 variant_req_seq = 0;
+        for (const auto& slot : v.resources) {
+            std::array<u32, 8> dwords{};
+            bool resolved = false;
+            if (!Guarded([&] {
+                    resolved = Vulkan::V2BindTables::Resolve(slot.binding, ud_span, dwords);
+                }) ||
+                !resolved) {
+                note_reject(RejectReason::Resolve);
+                return;
+            }
+
+            if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::SampledImage) {
+                u32 spec_key = 0;
+                u8 bindless_kind = 0;
+                bool is_null = false;
+                if (!Vulkan::ShaderV2::MatchReadyImageSlot(
+                        std::span<const u32, 8>{dwords}, slot.binding.usage, v.force_degamma,
+                        spec_key, bindless_kind, is_null)) {
+                    note_reject(RejectReason::Resolve);
+                    return;
+                }
+                if (is_null) {
+                    continue;
+                }
+                if (spec_key != slot.expected_spec_key || bindless_kind != slot.bindless_kind) {
+                    note_reject(RejectReason::Resolve);
+                    return;
+                }
+                const auto res = Vulkan::V2Ready::PreRegisterImageSlot(dwords, spec_key);
+                if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
+                    res.status != Vulkan::V2Ready::RegStatus::Pending) {
+                    note_reject(RejectReason::Register);
+                    return;
+                }
+                variant_req_seq = std::max(variant_req_seq, res.required_seq);
+                g_images_preregistered.fetch_add(1, std::memory_order_relaxed);
+            } else if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::Sampler) {
+                std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
+                u32 spec_key = 0;
+                bool is_null = false;
+                if (!Vulkan::ShaderV2::MatchReadySamplerSlot(
+                        raw4, slot.binding.usage, slot.binding.sampler_edits, spec_key, is_null)) {
+                    note_reject(RejectReason::Resolve);
+                    return;
+                }
+                if (spec_key != slot.expected_spec_key) {
+                    note_reject(RejectReason::Resolve);
+                    return;
+                }
+                const auto res = Vulkan::V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
+                if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
+                    res.status != Vulkan::V2Ready::RegStatus::Pending) {
+                    note_reject(RejectReason::Register);
+                    return;
+                }
+                variant_req_seq = std::max(variant_req_seq, res.required_seq);
+                g_samplers_preregistered.fetch_add(1, std::memory_order_relaxed);
+
+                if (slot.binding.sampler_edits != 0) {
+                    const u32 edited0 =
+                        GcnV2::Plan::ApplySamplerEdits(raw4[0], slot.binding.sampler_edits);
+                    if (edited0 != raw4[0]) {
+                        std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
+                        const auto edit_res =
+                            Vulkan::V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
+                        if (edit_res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
+                            edit_res.status != Vulkan::V2Ready::RegStatus::Pending) {
+                            note_reject(RejectReason::Register);
+                            return;
+                        }
+                        variant_req_seq = std::max(variant_req_seq, edit_res.required_seq);
+                        g_samplers_preregistered.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
+        if (admitted_count < kMaxAdmittedPerDraw) {
+            admitted[admitted_count++] = AdmittedStage{
+                .pgm_hash = v.pgm_hash,
+                .stage_state = v.stage_state,
+                .sw_stage = v.sw_stage,
+                .pad = 0,
+            };
+            max_required_seq = std::max(max_required_seq, variant_req_seq);
+        }
+    };
+
+    for (u32 i = 0; i < cand.vs_count; ++i) {
+        evaluate_variant(cand.vs_variants[i], vs_ud, m.vs_ud_lib_mask, vs_valid_ud);
+    }
+    for (u32 i = 0; i < cand.ps_count; ++i) {
+        evaluate_variant(cand.ps_variants[i], ps_ud, m.ps_ud_lib_mask, ps_valid_ud);
+    }
+
+    if (admitted_count == 0) {
+        switch (primary_reject) {
+        case RejectReason::Ce:
+            g_cp_draws_rejected_ce.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case RejectReason::Resolve:
+            g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case RejectReason::Register:
+            g_cp_draws_rejected_register.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case RejectReason::Prov:
+            g_cp_draws_rejected_prov.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case RejectReason::None:
+            break;
+        }
+        return;
+    }
+
+    const u64 post_chunk_epoch = SumChunks(draw_chunks.chunks.data(), draw_chunks.count);
+    if (post_chunk_epoch != pre_chunk_epoch ||
+        BbGameAsync::GpuWriteSeq() != gpu_seq0 ||
+        Vulkan::V2Ready::InvalidationEpoch() != inv_epoch0 ||
+        Vulkan::V2Ready::ContextUnavailable()) {
+        g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    PublishDrawSlot(guest_draw_addr, submit_stamp, inv_epoch0, gpu_seq0, max_required_seq,
+                    draw_chunks, pre_chunk_epoch,
+                    std::span<const AdmittedStage>{admitted.data(), admitted_count});
+    g_cp_draws_admitted.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 guest_dcb,
+                u32 depth, u64 submit_stamp) noexcept {
+    using BbCp::Header;
+    using BbCp::Op;
+
+    if (depth == 0) {
+        m.lib_nop_pending = m.cp_rollover_pending;
+        m.from_rollover = m.cp_rollover_pending;
+        m.cp_rollover_pending = false;
+        m.nop_dwords = 0;
+    }
+
+    const auto clear_nop = [&]() {
+        m.lib_nop_pending = false;
+        m.from_rollover = false;
+        m.nop_dwords = 0;
+    };
+
+    std::size_t at = 0;
+    while (at < dword_count) {
+        const u32 raw = dwords[at];
+        const Header header{raw};
+        const u64 pkt_guest = (guest_dcb & kAddressMask) + u64(at) * sizeof(u32);
+
+        if (header.Type() == 2) {
+            ++at;
+            continue;
+        }
+        if (header.Type() != 3) {
+            return false;
+        }
+        const u32 body_words = header.BodyWords();
+        if (at + 1 + body_words > dword_count) {
+            return false;
+        }
+        const u32* const body = dwords + at + 1;
+        const Op op = header.Opcode();
+
+        if (op == Op::Nop) {
+            const u32 pkt_dwords = 1u + body_words;
+            if (IsLibSetReg(pkt_guest)) {
+                m.lib_nop_pending = true;
+                m.from_rollover = false;
+                m.nop_dwords = pkt_dwords;
+            } else if (m.lib_nop_pending) {
+                m.nop_dwords += pkt_dwords;
+                if (m.nop_dwords > kMaxNopRunDwords) {
+                    clear_nop();
+                }
+            }
+            at += pkt_dwords;
+            continue;
+        }
+
+        if (op == Op::SetShReg) {
+            const bool direct_lib = IsLibSetReg(pkt_guest);
+            const bool from_lib = direct_lib || m.lib_nop_pending;
+            if (!direct_lib && m.lib_nop_pending && m.from_rollover) {
+                g_rollover_set_regs.fetch_add(1, std::memory_order_relaxed);
+            }
+            clear_nop();
+
+            if (body_words >= 1) {
+                const u32 first = body[0] & 0xFFFFu;
+                if (first < kComputeShOffset) {
+                    const u32 count = body_words - 1;
+                    for (u32 i = 0; i < count; ++i) {
+                        const u32 idx = first + i;
+                        if (idx >= kShWords) {
+                            break;
+                        }
+                        m.sh[idx] = body[1 + i];
+                        SetValid(m, idx);
+                        if (idx >= kPsBlock + kStageHeaderWords &&
+                            idx < kPsBlock + kStageHeaderWords + kUserDataDwords) {
+                            const u16 bit = static_cast<u16>(
+                                1u << (idx - (kPsBlock + kStageHeaderWords)));
+                            if (from_lib) {
+                                m.ps_ud_lib_mask |= bit;
+                            } else {
+                                m.ps_ud_lib_mask &= static_cast<u16>(~bit);
+                            }
+                        } else if (idx >= kVsBlock + kStageHeaderWords &&
+                                   idx < kVsBlock + kStageHeaderWords + kUserDataDwords) {
+                            const u16 bit = static_cast<u16>(
+                                1u << (idx - (kVsBlock + kStageHeaderWords)));
+                            if (from_lib) {
+                                m.vs_ud_lib_mask |= bit;
+                            } else {
+                                m.vs_ud_lib_mask &= static_cast<u16>(~bit);
+                            }
+                        }
+                    }
+                }
+            }
+            at += 1 + body_words;
+            continue;
+        }
+
+        if (op == Op::IndirectBuffer) {
+            if (depth >= kMaxIndirectDepth || body_words < 3) {
+                clear_nop();
+                return false;
+            }
+            const auto ib = BbCp::IndirectBuffer::From(body, body_words);
+            const u32* const address = ib.Address();
+            const u32 ib_dwords = ib.Dwords();
+            if (address != nullptr && ib_dwords != 0) {
+                bool ok = false;
+                if (!Guarded([&] {
+                        ok = ScanBuffer(m, address, ib_dwords,
+                                        reinterpret_cast<u64>(address), depth + 1, submit_stamp);
+                    }) ||
+                    !ok) {
+                    return false;
+                }
+            }
+            if (ib.Chain()) {
+                return true;
+            }
+            at += 1 + body_words;
+            continue;
+        }
+
+        // Any other packet terminates a libGnm leading-NOP provenance window.
+        clear_nop();
+
+        if (op == Op::ClearState) {
+            ClearMirror(m);
+            at += 1 + body_words;
+            continue;
+        }
+        if (op == Op::SetShRegOffset || op == Op::LoadShReg) {
+            InvalidateSh(m);
+            at += 1 + body_words;
+            continue;
+        }
+        if (op == Op::CondExec) {
+            if (body_words < 3) {
+                return false;
+            }
+            const auto cond = BbCp::CondExec::From(body, body_words);
+            u32 value = 0;
+            if (!Guarded([&] {
+                    value = *reinterpret_cast<const volatile u32*>(cond.Address());
+                })) {
+                return false;
+            }
+            std::size_t skip = value == 0 ? cond.Dwords() : 0;
+            at += 1 + body_words;
+            if (skip > dword_count - at) {
+                return false;
+            }
+            at += skip;
+            continue;
+        }
+
+        if (op == Op::DrawIndex2 || op == Op::DrawIndexAuto || op == Op::DrawIndexOffset2) {
+            HandleDrawPacket(m, pkt_guest, submit_stamp);
+        }
+
+        at += 1 + body_words;
+    }
+
+    if (depth == 0) {
+        const u64 guest_end = (guest_dcb & kAddressMask) + u64(dword_count) * sizeof(u32);
+        if (m.lib_nop_pending || IsLibSetReg(guest_end)) {
+            m.cp_rollover_pending = true;
+            m.lib_nop_pending = false;
+            m.from_rollover = false;
+            m.nop_dwords = 0;
+        }
+    }
+    return true;
+}
+
+const DrawSlot* LookupSlot(u64 addr, u64 stamp, u64* out_seq, bool* out_mismatch) noexcept {
+    if (out_mismatch != nullptr) {
+        *out_mismatch = false;
+    }
+    const u32 packed = g_index[IndexHash(addr)].load(std::memory_order_acquire);
+    if (packed == 0) {
+        return nullptr;
+    }
+    const DrawSlot& slot = g_slots[packed - 1];
+    const u64 seq = slot.seq.load(std::memory_order_acquire);
+    if ((seq & 1u) != 0 || slot.cmdptr != addr) {
+        return nullptr;
+    }
+    if (stamp != 0 && slot.stamp != stamp) {
+        if (out_mismatch != nullptr) {
+            *out_mismatch = true;
+        }
+        return nullptr;
+    }
+    if (slot.seq.load(std::memory_order_acquire) != seq) {
+        return nullptr;
+    }
+    if (out_seq != nullptr) {
+        *out_seq = seq;
+    }
+    return &slot;
+}
+
+} // namespace
+
+bool Wanted() noexcept {
+    const int forced = g_test_wanted.load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    return Vulkan::ShaderV2::ReadyWanted() && Vulkan::ShaderV2::ReadyImagesWanted();
+}
+
+void NoteSharpHooksInstalled(u32 sharp_hook_mask) noexcept {
+    g_sharp_hooks_mask.store(sharp_hook_mask, std::memory_order_release);
+}
+
+u32 SharpHooksInstalled() noexcept {
+    return g_sharp_hooks_mask.load(std::memory_order_acquire);
+}
+
+void NoteLibSetReg(u64 guest_write_addr) noexcept {
+    const u64 addr = guest_write_addr & kAddressMask;
+    if (addr == 0) {
+        return;
+    }
+    LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
+    for (u32 w = 0; w < kLibWays; ++w) {
+        if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
+            g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const u32 way = bucket.next_way.fetch_add(1, std::memory_order_relaxed) % kLibWays;
+    bucket.addrs[way].store(addr, std::memory_order_release);
+    g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool IsLibSetReg(u64 guest_write_addr) noexcept {
+    const u64 addr = guest_write_addr & kAddressMask;
+    if (addr == 0) {
+        return false;
+    }
+    const LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
+    for (u32 w = 0; w < kLibWays; ++w) {
+        if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void PublishReadyStage(const StagePublishInfo& info) noexcept {
+    if (!info.ready || info.pgm_addr == 0) {
+        return;
+    }
+    const u64 pgm_addr = info.pgm_addr & kAddressMask;
+    PublishedVariant var;
+    var.pgm_addr = pgm_addr;
+    var.pgm_hash = info.pgm_hash;
+    var.sw_stage = info.sw_stage;
+    var.stage_state = info.stage_state;
+    var.root_ptr_mask = info.root_ptr_mask;
+    var.root_read_bytes = info.root_read_bytes;
+    var.sharp_ud_mask = info.sharp_ud_mask;
+    var.force_degamma = info.force_degamma;
+    var.has_images = info.has_images && !info.resources.empty();
+    var.resources.assign(info.resources.begin(), info.resources.end());
+
+    std::scoped_lock lock{g_publish_mutex};
+    auto& vec = g_published_stages[StageKey{pgm_addr, info.sw_stage}];
+    // If a program hash at the same guest address changed, replace stale variants for the old hash.
+    if (!vec.empty() && vec[0].pgm_hash != info.pgm_hash) {
+        vec.clear();
+    }
+    for (auto& existing : vec) {
+        if (existing.pgm_hash == var.pgm_hash && existing.stage_state == var.stage_state) {
+            existing = std::move(var);
+            return;
+        }
+    }
+    if (vec.size() >= 8) {
+        vec.erase(vec.begin());
+    }
+    vec.push_back(std::move(var));
+    g_stages_published.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
+                       u64 submit_stamp) noexcept {
+    if (!Wanted() || dwords == nullptr || dword_count == 0) {
+        return;
+    }
+    g_submissions.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{g_sub_mutex};
+    if (!ScanBuffer(g_mirror, dwords, dword_count, guest_dcb, 0, submit_stamp)) {
+        ClearMirror(g_mirror);
+    }
+}
+
+bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
+    tls_slot = nullptr;
+    tls_seq = 0;
+    if (!Wanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    const u64 addr = guest_draw_addr & kAddressMask;
+    g_draws_seen.fetch_add(1, std::memory_order_relaxed);
+
+    u64 seq = 0;
+    bool mismatch = false;
+    const DrawSlot* const slot = LookupSlot(addr, submit_stamp, &seq, &mismatch);
+    if (slot == nullptr) {
+        if (mismatch) {
+            g_draws_rejected_mismatch.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_draws_rejected_no_slot.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
+    }
+
+    if (slot->gpu_write_seq != BbGameAsync::GpuWriteSeq() ||
+        !ChunksHold(slot->chunks, slot->chunk_count, slot->chunk_epoch) ||
+        slot->invalidation_epoch != Vulkan::V2Ready::InvalidationEpoch() ||
+        Vulkan::V2Ready::ContextUnavailable() ||
+        (!Vulkan::V2Ready::IsPublishedSeqCovered(slot->required_seq) &&
+         !Vulkan::V2Ready::HasPendingWork()) ||
+        slot->seq.load(std::memory_order_acquire) != seq) {
+        g_draws_rejected_unready.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    tls_slot = slot;
+    tls_seq = seq;
+    g_draws_admitted.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void EndDraw() noexcept {
+    tls_slot = nullptr;
+    tls_seq = 0;
+}
+
+bool HasAdmittedDraw() noexcept {
+    return tls_slot != nullptr && tls_slot->seq.load(std::memory_order_acquire) == tls_seq;
+}
+
+bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
+    if (!HasAdmittedDraw()) {
+        return false;
+    }
+    const DrawSlot* const slot = tls_slot;
+    const u32 count = slot->admitted_count;
+    bool matched = false;
+    for (u32 i = 0; i < count && i < kMaxAdmittedPerDraw; ++i) {
+        const auto& entry = slot->admitted[i];
+        if (entry.sw_stage == sw_stage && entry.pgm_hash == pgm_hash &&
+            entry.stage_state == stage_state) {
+            matched = true;
+            break;
+        }
+    }
+    if (slot->seq.load(std::memory_order_acquire) != tls_seq) {
+        return false;
+    }
+    if (!matched) {
+        g_draws_rejected_stage.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+Summary GetSummary() noexcept {
+    return Summary{
+        .submissions = g_submissions.load(std::memory_order_relaxed),
+        .draws_seen = g_draws_seen.load(std::memory_order_relaxed),
+        .draws_admitted = g_draws_admitted.load(std::memory_order_relaxed),
+        .draws_rejected_no_slot = g_draws_rejected_no_slot.load(std::memory_order_relaxed),
+        .draws_rejected_mismatch = g_draws_rejected_mismatch.load(std::memory_order_relaxed),
+        .draws_rejected_stage = g_draws_rejected_stage.load(std::memory_order_relaxed),
+        .draws_rejected_unready = g_draws_rejected_unready.load(std::memory_order_relaxed),
+        .lib_set_regs = g_lib_set_regs.load(std::memory_order_relaxed),
+        .rollover_set_regs = g_rollover_set_regs.load(std::memory_order_relaxed),
+        .cp_draws_admitted = g_cp_draws_admitted.load(std::memory_order_relaxed),
+        .cp_draws_rejected_ce = g_cp_draws_rejected_ce.load(std::memory_order_relaxed),
+        .cp_draws_rejected_hooks = g_cp_draws_rejected_hooks.load(std::memory_order_relaxed),
+        .cp_draws_rejected_prov = g_cp_draws_rejected_prov.load(std::memory_order_relaxed),
+        .cp_draws_rejected_resolve = g_cp_draws_rejected_resolve.load(std::memory_order_relaxed),
+        .cp_draws_rejected_register = g_cp_draws_rejected_register.load(std::memory_order_relaxed),
+        .cp_draws_rejected_seq = g_cp_draws_rejected_seq.load(std::memory_order_relaxed),
+        .images_preregistered = g_images_preregistered.load(std::memory_order_relaxed),
+        .samplers_preregistered = g_samplers_preregistered.load(std::memory_order_relaxed),
+        .stages_published = g_stages_published.load(std::memory_order_relaxed),
+        .sharp_hooks_mask = g_sharp_hooks_mask.load(std::memory_order_relaxed),
+    };
+}
+
+void Report() noexcept {
+    if (!Wanted() && g_submissions.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    const Summary s = GetSummary();
+    std::printf(
+        "BbGnmReady: hooks=0x%x subs=%llu lib_sets=%llu rollover=%llu stages=%llu "
+        "cp_admit=%llu cp_rej(ce=%llu hooks=%llu prov=%llu res=%llu reg=%llu seq=%llu) "
+        "prereg(img=%llu smp=%llu) draws=%llu admit=%llu rej(slot=%llu mis=%llu stg=%llu unr=%llu)\n",
+        s.sharp_hooks_mask, static_cast<unsigned long long>(s.submissions),
+        static_cast<unsigned long long>(s.lib_set_regs),
+        static_cast<unsigned long long>(s.rollover_set_regs),
+        static_cast<unsigned long long>(s.stages_published),
+        static_cast<unsigned long long>(s.cp_draws_admitted),
+        static_cast<unsigned long long>(s.cp_draws_rejected_ce),
+        static_cast<unsigned long long>(s.cp_draws_rejected_hooks),
+        static_cast<unsigned long long>(s.cp_draws_rejected_prov),
+        static_cast<unsigned long long>(s.cp_draws_rejected_resolve),
+        static_cast<unsigned long long>(s.cp_draws_rejected_register),
+        static_cast<unsigned long long>(s.cp_draws_rejected_seq),
+        static_cast<unsigned long long>(s.images_preregistered),
+        static_cast<unsigned long long>(s.samplers_preregistered),
+        static_cast<unsigned long long>(s.draws_seen),
+        static_cast<unsigned long long>(s.draws_admitted),
+        static_cast<unsigned long long>(s.draws_rejected_no_slot),
+        static_cast<unsigned long long>(s.draws_rejected_mismatch),
+        static_cast<unsigned long long>(s.draws_rejected_stage),
+        static_cast<unsigned long long>(s.draws_rejected_unready));
+}
+
+void ResetForTest() noexcept {
+    EndDraw();
+    {
+        std::scoped_lock lock{g_publish_mutex};
+        g_published_stages.clear();
+    }
+    {
+        std::scoped_lock lock{g_sub_mutex};
+        ClearMirror(g_mirror);
+    }
+    g_next_slot.store(0, std::memory_order_relaxed);
+    for (auto& slot : g_slots) {
+        slot.seq.store(0, std::memory_order_relaxed);
+        slot.cmdptr = 0;
+        slot.stamp = 0;
+        slot.invalidation_epoch = 0;
+        slot.gpu_write_seq = 0;
+        slot.required_seq = 0;
+        slot.chunk_epoch = 0;
+        slot.chunk_count = 0;
+        slot.admitted_count = 0;
+    }
+    for (auto& idx : g_index) {
+        idx.store(0, std::memory_order_relaxed);
+    }
+    for (auto& b : g_lib_regs) {
+        for (auto& a : b.addrs) {
+            a.store(0, std::memory_order_relaxed);
+        }
+        b.next_way.store(0, std::memory_order_relaxed);
+    }
+    g_submissions.store(0);
+    g_draws_seen.store(0);
+    g_draws_admitted.store(0);
+    g_draws_rejected_no_slot.store(0);
+    g_draws_rejected_mismatch.store(0);
+    g_draws_rejected_stage.store(0);
+    g_draws_rejected_unready.store(0);
+    g_lib_set_regs.store(0);
+    g_rollover_set_regs.store(0);
+    g_cp_draws_admitted.store(0);
+    g_cp_draws_rejected_ce.store(0);
+    g_cp_draws_rejected_hooks.store(0);
+    g_cp_draws_rejected_prov.store(0);
+    g_cp_draws_rejected_resolve.store(0);
+    g_cp_draws_rejected_register.store(0);
+    g_cp_draws_rejected_seq.store(0);
+    g_images_preregistered.store(0);
+    g_samplers_preregistered.store(0);
+    g_stages_published.store(0);
+    g_sharp_hooks_mask.store(0);
+    g_test_wanted.store(-1);
+}
+
+void SetWantedForTest(int wanted) noexcept {
+    g_test_wanted.store(wanted, std::memory_order_release);
+}
+
+void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept {
+    g_sharp_hooks_mask.store(sharp_hook_mask, std::memory_order_release);
+}
+
+} // namespace BbGnmReady

@@ -289,7 +289,9 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion_,
     bool mod_push, const std::array<float, 16>& mod_params_,
     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_, bool table_draw_id_,
-    std::array<u64, MaxShaderStages> ready_stage_states_, bool uses_ready_images_)
+    std::array<u64, MaxShaderStages> ready_stage_states_, bool uses_ready_images_,
+    std::array<u16, MaxShaderStages> ready_root_masks_,
+    std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
       fetch_shader{std::move(initial_fetch)} {
     v2_stages = key.v2_stages;
@@ -303,6 +305,8 @@ GraphicsPipeline::GraphicsPipeline(
             v2_descriptors[stage] = *v2_descriptors_[stage];
             v2_upscale[stage] = v2_upscale_[stage];
             v2_ready_stage_states[stage] = ready_stage_states_[stage];
+            v2_ready_root_masks[stage] = ready_root_masks_[stage];
+            v2_ready_root_bytes[stage] = ready_root_bytes_[stage];
             v2_ready_stage_has_resources[stage] = std::ranges::any_of(
                 v2_descriptors[stage], [](const auto& descriptor) {
                     return descriptor.kind == ShaderV2::DescriptorKind::SampledImage ||

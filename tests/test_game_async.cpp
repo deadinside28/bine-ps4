@@ -7,11 +7,17 @@
 // on the game thread; a changed user data register is rejected; the ring wrap makes an old
 // address a miss; =0 publishes nothing.
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 
+#include "gcn/formats.h"
+#include "gcn/sharps.h"
 #include "memory/chunk_epoch.h"
+#include "render/shader_v2.h"
+#include "render/v2_ready.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/srt_walker.h"
+#include "shader/v2/plan/plan.h"
 
 #include <array>
 #include <atomic>
@@ -23,6 +29,11 @@
 #include <sys/mman.h>
 #include <thread>
 #include <vector>
+
+extern "C" {
+extern int (*bb_test_memory_is_mapped)(uintptr_t, uint64_t);
+extern void (*bb_test_memory_read_backing)(uintptr_t, void*, uint64_t);
+}
 
 namespace {
 
@@ -842,6 +853,227 @@ int main() {
     BbGameAsync::ObserveDraw(reinterpret_cast<u64>(&dcb), 0);
     Check(BbGameAsync::GetSummary().prepared == 0, "=0 prepared a draw");
     Check(!BbGameAsync::LookupForTest(dcb.cmd), "=0 published an address");
+
+    // ---- BbGnmReady + V2Ready admission, provenance, Set-2 grow & epoch tests ----------------
+    {
+        Vulkan::V2Ready::InitializeForUnitTest();
+        BbGnmReady::ResetForTest();
+        BbGnmReady::SetWantedForTest(1);
+        BbGnmReady::SetSharpHooksInstalledForTest(BbGnmReady::kHookAllCovered);
+
+        // Verify growable 8-way bucket table never silently evicts (resizes sets until limit).
+        {
+            u32 grown_sets = 0;
+            bool became_unavailable = false;
+            Check(Vulkan::V2Ready::TestGrowTableForUnitTest(true, 9u, grown_sets,
+                                                            became_unavailable),
+                  "V2Ready image table grows instead of evicting");
+            Check(!became_unavailable && grown_sets > 2048u,
+                  "V2Ready image table grew cleanly above default sets");
+            Check(Vulkan::V2Ready::TestGrowTableForUnitTest(false, 9u, grown_sets,
+                                                            became_unavailable) &&
+                      !became_unavailable && grown_sets > 256u,
+                  "V2Ready sampler table grows cleanly on 9th bucket collision");
+            Check(Vulkan::V2Ready::TestGrowTableForUnitTest(true, ~0u, grown_sets,
+                                                            became_unavailable) &&
+                      became_unavailable,
+                  "V2Ready sets context unavailable at max table collision instead of evicting");
+        }
+        Vulkan::V2Ready::InitializeForUnitTest();
+
+        u32* const srt_mem = static_cast<u32*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1,
+                                                    0));
+        Check(srt_mem != MAP_FAILED, "Ready SRT mapping failed");
+
+        Gcn::Image tsharp{};
+        tsharp.base_address = 0x12345;
+        tsharp.width = 64;
+        tsharp.height = 32;
+        tsharp.data_format = u64(Gcn::DataFormat::Format8_8_8_8);
+        tsharp.num_format = u64(Gcn::NumberFormat::Unorm);
+        tsharp.dst_sel_x = u64(Gcn::CompSwizzle::Red);
+        tsharp.dst_sel_y = u64(Gcn::CompSwizzle::Green);
+        tsharp.dst_sel_z = u64(Gcn::CompSwizzle::Blue);
+        tsharp.dst_sel_w = u64(Gcn::CompSwizzle::Alpha);
+        tsharp.type = u64(Gcn::ImageType::Color2D);
+
+        Gcn::Sampler ssharp{};
+        ssharp.clamp_x = Gcn::ClampMode::Wrap;
+        ssharp.clamp_y = Gcn::ClampMode::Mirror;
+        ssharp.clamp_z = Gcn::ClampMode::ClampLastTexel;
+        ssharp.filter_mode = Gcn::FilterMode::Blend;
+        ssharp.min_lod = 0;
+        ssharp.max_lod = 12;
+
+        std::memcpy(srt_mem, &tsharp, sizeof(tsharp));
+        std::memcpy(srt_mem + 8, &ssharp, sizeof(ssharp));
+
+        static uintptr_t ready_srt_lo = 0;
+        static uintptr_t ready_srt_hi = 0;
+        ready_srt_lo = reinterpret_cast<uintptr_t>(srt_mem);
+        ready_srt_hi = ready_srt_lo + 4096;
+        auto prev_mapped = bb_test_memory_is_mapped;
+        auto prev_read = bb_test_memory_read_backing;
+        bb_test_memory_is_mapped = +[](uintptr_t a, uint64_t sz) -> int {
+            return a >= ready_srt_lo && a + sz <= ready_srt_hi ? 1 : 0;
+        };
+        bb_test_memory_read_backing = +[](uintptr_t a, void* out, uint64_t sz) {
+            std::memcpy(out, reinterpret_cast<const void*>(a), sz);
+        };
+
+        std::array<u32, 8> tsharp_dwords{};
+        std::array<u32, 4> ssharp_dwords{};
+        std::memcpy(tsharp_dwords.data(), &tsharp, sizeof(tsharp));
+        std::memcpy(ssharp_dwords.data(), &ssharp, sizeof(ssharp));
+
+        Vulkan::ShaderV2::ReadyResourceSlot img_slot{};
+        img_slot.plan_slot = 0;
+        img_slot.binding.kind = Vulkan::ShaderV2::DescriptorKind::SampledImage;
+        img_slot.binding.dwords = 8;
+        img_slot.binding.usage = u16(GcnV2::Plan::UsageSample);
+        img_slot.binding.table_mask = 0xFFu;
+        for (u32 i = 0; i < 8; ++i) {
+            img_slot.binding.source[i] = 2u;
+            img_slot.binding.table_offset[i] = i * 4u;
+        }
+        bool is_null = false;
+        Check(Vulkan::ShaderV2::MatchReadyImageSlot(tsharp_dwords, img_slot.binding.usage, false,
+                                                    img_slot.expected_spec_key,
+                                                    img_slot.bindless_kind, is_null) &&
+                  !is_null,
+              "MatchReadyImageSlot failed on test 2D T#");
+
+        Vulkan::ShaderV2::ReadyResourceSlot smp_slot{};
+        smp_slot.plan_slot = 1;
+        smp_slot.binding.kind = Vulkan::ShaderV2::DescriptorKind::Sampler;
+        smp_slot.binding.dwords = 4;
+        smp_slot.binding.usage = u16(GcnV2::Plan::UsageSample);
+        smp_slot.binding.table_mask = 0x0Fu;
+        for (u32 i = 0; i < 4; ++i) {
+            smp_slot.binding.source[i] = 2u;
+            smp_slot.binding.table_offset[i] = 32u + i * 4u;
+        }
+        Check(Vulkan::ShaderV2::MatchReadySamplerSlot(ssharp_dwords, smp_slot.binding.usage, 0,
+                                                      smp_slot.expected_spec_key, is_null) &&
+                  !is_null,
+              "MatchReadySamplerSlot failed on test S#");
+
+        const std::array<Vulkan::ShaderV2::ReadyResourceSlot, 2> ps_slots{img_slot, smp_slot};
+        constexpr u64 kReadyVsHash = 0x101010101u;
+        constexpr u64 kReadyPsHash = 0x202020202u;
+        constexpr u64 kReadyPsState = 0x55AAu;
+
+        BbGnmReady::StagePublishInfo vs_pub{};
+        vs_pub.pgm_addr = kVsBase;
+        vs_pub.pgm_hash = kReadyVsHash;
+        vs_pub.sw_stage = static_cast<u32>(Shader::SwStage::Vertex);
+        vs_pub.stage_state = 0;
+        vs_pub.ready = true;
+        BbGnmReady::PublishReadyStage(vs_pub);
+
+        BbGnmReady::StagePublishInfo ps_pub{};
+        ps_pub.pgm_addr = kPsBase;
+        ps_pub.pgm_hash = kReadyPsHash;
+        ps_pub.sw_stage = static_cast<u32>(Shader::SwStage::Fragment);
+        ps_pub.stage_state = kReadyPsState;
+        ps_pub.root_ptr_mask = static_cast<u16>(1u << 2); // pair s2..s3
+        ps_pub.root_read_bytes[2] = 48u;
+        ps_pub.sharp_ud_mask = 0b1100u; // s2..s3
+        ps_pub.has_images = true;
+        ps_pub.ready = true;
+        ps_pub.resources = ps_slots;
+        BbGnmReady::PublishReadyStage(ps_pub);
+
+        auto ready_ps_ud = Ud(0x5500);
+        const u64 srt_ptr = reinterpret_cast<u64>(srt_mem);
+        ready_ps_ud[2] = u32(srt_ptr);
+        ready_ps_ud[3] = u32(srt_ptr >> 32);
+
+        const u32 clear_body = 0;
+        const u32 nop_body = 0;
+        std::vector<u32> words;
+
+        // 1) Uncovered SET_SH_REG (without NoteLibSetReg) must be rejected by provenance.
+        PutPacket(words, 0x12, &clear_body, 1);
+        PutShader(words, 0x48, kVsBase, vs_ud);
+        PutShader(words, 0x08, kPsBase, ready_ps_ud);
+        const size_t bad_draw_at = words.size();
+        PutDrawIndex2(words);
+        const u64 bad_base = reinterpret_cast<u64>(words.data());
+        BbGnmReady::ObserveSubmission(words.data(), words.size(), bad_base, 100);
+        Check(BbGnmReady::GetSummary().cp_draws_rejected_prov >= 1,
+              "uncovered SET_SH_REG rejected for provenance");
+        Check(!BbGnmReady::BeginDraw(bad_base + bad_draw_at * sizeof(u32), 100),
+              "uncovered draw admitted in BeginDraw");
+
+        // 2) Covered SET_SH_REG (direct + cross-DCB trailing-NOP rollover) admits draw & pre-registers.
+        std::vector<u32> sub1;
+        PutPacket(sub1, 0x12, &clear_body, 1);
+        const size_t vs_pkt = sub1.size();
+        PutShader(sub1, 0x48, kVsBase, vs_ud);
+        const size_t ps_nop_pkt = sub1.size();
+        PutPacket(sub1, 0x10, &nop_body, 1); // rollover trailing NOP marked by libGnm
+        const u64 sub1_base = reinterpret_cast<u64>(sub1.data());
+        BbGnmReady::NoteLibSetReg(sub1_base + vs_pkt * sizeof(u32));
+        BbGnmReady::NoteLibSetReg(sub1_base + ps_nop_pkt * sizeof(u32));
+        BbGnmReady::ObserveSubmission(sub1.data(), sub1.size(), sub1_base, 101);
+
+        std::vector<u32> sub2;
+        PutShader(sub2, 0x08, kPsBase, ready_ps_ud);
+        const size_t ok_draw_at = sub2.size();
+        PutDrawIndex2(sub2);
+        const u64 ok_base = reinterpret_cast<u64>(sub2.data());
+        BbGnmReady::ObserveSubmission(sub2.data(), sub2.size(), ok_base, 102);
+        const auto sum_after = BbGnmReady::GetSummary();
+        Check(sum_after.cp_draws_admitted >= 1 && sum_after.images_preregistered >= 1 &&
+                  sum_after.samplers_preregistered >= 1 && sum_after.rollover_set_regs >= 1,
+              "covered rollover submission did not admit draw and pre-register T#/S#");
+
+        std::vector<Vulkan::V2Ready::PendingImageSlot> pending_imgs;
+        std::vector<Vulkan::V2Ready::PendingSamplerSlot> pending_smps;
+        Vulkan::V2Ready::TakePendingAdmissions(pending_imgs, pending_smps);
+        Check(pending_imgs.size() == 1 && pending_smps.size() == 1,
+              "pending admission queue count mismatch");
+        u64 max_seq = 0;
+        for (const auto& img : pending_imgs) {
+            Vulkan::V2Ready::RegisterImage(img.tsharp, img.spec_key, 42u);
+            max_seq = std::max(max_seq, img.reg_seq);
+        }
+        for (const auto& smp : pending_smps) {
+            Vulkan::V2Ready::RegisterSampler(smp.ssharp, smp.spec_key, 7u);
+            max_seq = std::max(max_seq, smp.reg_seq);
+        }
+        Vulkan::V2Ready::CommitPublishedSeq(max_seq);
+
+        const u64 ok_draw_addr = ok_base + ok_draw_at * sizeof(u32);
+        Check(BbGnmReady::BeginDraw(ok_draw_addr, 102), "covered admitted draw BeginDraw failed");
+        Check(BbGnmReady::HasAdmittedDraw(), "HasAdmittedDraw false inside BeginDraw");
+        Check(BbGnmReady::IsStageAdmitted(static_cast<u32>(Shader::SwStage::Fragment),
+                                          kReadyPsHash, kReadyPsState) &&
+                  !BbGnmReady::IsStageAdmitted(static_cast<u32>(Shader::SwStage::Fragment),
+                                               kReadyPsHash, kReadyPsState + 1) &&
+                  !BbGnmReady::IsStageAdmitted(static_cast<u32>(Shader::SwStage::Vertex),
+                                               kReadyVsHash, 0),
+              "IsStageAdmitted stage_state match failed");
+        BbGnmReady::EndDraw();
+        Check(!BbGnmReady::HasAdmittedDraw(), "HasAdmittedDraw stayed true after EndDraw");
+
+        // 3) ChunkEpoch bump invalidates SRT snapshot admission.
+        BbMem::ChunkEpoch::Bump(srt_ptr, sizeof(u32));
+        Check(!BbGnmReady::BeginDraw(ok_draw_addr, 102),
+              "admitted draw survived ChunkEpoch bump");
+
+        // 4) Turning Ready off disables admission.
+        BbGnmReady::SetWantedForTest(0);
+        BbGnmReady::ResetForTest();
+        Check(!BbGnmReady::BeginDraw(ok_draw_addr, 102), "=0 admitted Ready draw");
+
+        bb_test_memory_is_mapped = prev_mapped;
+        bb_test_memory_read_backing = prev_read;
+        Vulkan::V2Ready::Shutdown();
+        munmap(srt_mem, 4096);
+    }
 
     std::printf("game-async-test: passed\n");
     return 0;

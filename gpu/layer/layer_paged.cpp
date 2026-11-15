@@ -704,11 +704,17 @@ bool BufferCache::LayerPrepareReadyPageTable(bool* out_updated) {
         BbGuestMemory::SetPagedRead(false);
     }
 
-    const bool updated = std::exchange(ready_pagetable_dirty, false);
+    const bool updated = ready_pagetable_dirty.exchange(false, std::memory_order_acq_rel);
     if (out_updated != nullptr) {
         *out_updated = updated;
     }
     return true;
+}
+
+bool BufferCache::LayerHasReadyPageTablePending() const noexcept {
+    return !ready_initial_seeded.load(std::memory_order_acquire) ||
+           ready_map_pending.load(std::memory_order_acquire) ||
+           ready_pagetable_dirty.load(std::memory_order_acquire);
 }
 
 } // namespace VideoCore

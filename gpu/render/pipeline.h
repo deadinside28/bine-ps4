@@ -212,6 +212,12 @@ public:
     [[nodiscard]] bool StageHasReadyResources(u32 stage) const noexcept {
         return v2_ready_stage_has_resources[stage];
     }
+    [[nodiscard]] u16 ReadyRootMask(u32 stage) const noexcept {
+        return v2_ready_root_masks[stage];
+    }
+    [[nodiscard]] std::span<const u32> ReadyRootBytes(u32 stage) const noexcept {
+        return v2_ready_root_bytes[stage];
+    }
     /// BB_V2_TABLE_DRAW_ID: a table pipeline whose modules add gl_DrawID to the pushed row, so
     /// consecutive draws with consecutive rows share one push constant and can merge.
     [[nodiscard]] bool UsesTableDrawId() const noexcept {
@@ -294,6 +300,8 @@ protected:
     bool uses_ready_images = false;
     std::array<u64, Shader::MaxStageTypes> v2_ready_stage_states{};
     std::array<bool, Shader::MaxStageTypes> v2_ready_stage_has_resources{};
+    std::array<u16, Shader::MaxStageTypes> v2_ready_root_masks{};
+    std::array<std::array<u32, 16>, Shader::MaxStageTypes> v2_ready_root_bytes{};
     bool table_draw_id = false; ///< the row is the pushed base plus gl_DrawID
     bool can_rebase_first_vertex = false; ///< BB_VERTEX_REBASE: the shift cannot alter v0
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
@@ -433,7 +441,9 @@ public:
                      std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> upscale = {},
                      bool table_draw_id = false,
                      std::array<u64, MaxShaderStages> ready_stage_states = {},
-                     bool uses_ready_images_ = false);
+                     bool uses_ready_images_ = false,
+                     std::array<u16, MaxShaderStages> ready_root_masks_ = {},
+                     std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_ = {});
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()

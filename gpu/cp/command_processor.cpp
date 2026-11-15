@@ -34,6 +34,7 @@
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "core/emulator_settings.h"
 #include "bbport_sections.h"
@@ -688,6 +689,10 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         std::scoped_lock order_lock{submission_order};
         work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
         BbGameAsync::ObserveSubmission(
+            dcb.data(), dcb.size(),
+            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
+            work->stamp);
+        BbGnmReady::ObserveSubmission(
             dcb.data(), dcb.size(),
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
             work->stamp);

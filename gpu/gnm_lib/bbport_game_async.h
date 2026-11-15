@@ -117,6 +117,7 @@ void NoteVsharpVerifyMismatch();
 /// may touch sees the odd sequence and does not publish. Nested on one thread.
 void BeginGpuMemWrite();
 void EndGpuMemWrite();
+std::uint64_t GpuWriteSeq() noexcept;
 
 /// RAII around one draw's pipeline selection (BeginDraw/EndDraw).
 struct ScopedDraw {

@@ -1614,6 +1614,10 @@ void EndGpuMemWrite() {
     }
 }
 
+std::uint64_t GpuWriteSeq() noexcept {
+    return g_gpu_write_seq.load(std::memory_order_acquire);
+}
+
 void ResetForTest() {
     g_prepared.store(0);
     g_prep_skipped.store(0);
