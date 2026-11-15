@@ -36,6 +36,8 @@ constexpr u32 ShaderBinaryVersionSpecConst = ShaderBinaryVersion | 0x40000000u;
 /// first run with the switch would take the other rules' modules from the disk cache.
 constexpr u32 ShaderBinaryVersionGcnNanBit = 0x20000000u;
 constexpr u32 ShaderBinaryVersionGcnNan = ShaderBinaryVersion | ShaderBinaryVersionGcnNanBit;
+// Also bump when resource discovery/flattening semantics change: native recipes may reuse
+// Info/SRT metadata across module-only translator changes.
 constexpr u32 ShaderMetaVersion = 8u;    // the object motion buffer addresses
 constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fragment motion vectors on by default; 7: GraphicsPipelineKey::v2_stages; 8: v2_backing; 9: v2_stages TableStageBit; 10: v2_stages FlatStageBit; 11: BB_SHADER_V2 on by default; 12: v2 fragment motion vectors; 13: refuse non-2D/LUT images and table image modifiers in v2; 14: refuse fs_motion by default and skybox pair b28f5a56/dda49e89
 /// BB_SHADER_V2 module layout in the cache (descriptors, SPIR-V and the key's fields): bump when

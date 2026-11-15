@@ -203,6 +203,8 @@ void PipelineCache::StartShaderImport() {
         import->programs.clear();
         import->keys.clear();
         import->v2_modules.clear();
+        import->recipe_metas.clear();
+        import->next_recipe_meta = 0;
         import->next_program = import->next_key = 0;
         import->next_v2 = 0;
     }
@@ -364,6 +366,7 @@ bool RemapImportedKey(const std::unordered_map<u64, u64>& remap, std::vector<u8>
             for (auto& stage : key.stage_hashes) {
                 map(stage);
             }
+            for (auto& backing : sdata.v2_backing) map(backing);
             key.Serialize(out);
             sdata.Serialize(out);
         }
@@ -413,15 +416,19 @@ void PipelineCache::MergeShaderImport(bool at_start) {
         state.start = std::chrono::steady_clock::now();
         std::map<u64, std::vector<fs::path>> by_program;
         std::vector<fs::path> v2_inputs;
+        const bool native_disabled = fs::exists(from / "recipes.v2", ec) &&
+                                     !bb_env_on("BB_SHADER_RECIPES_V2");
         for (const auto& entry : fs::directory_iterator{from, ec}) {
             const auto ext = entry.path().extension();
             if (ext == ".spv" || ext == ".in") {
                 const u64 hash = std::strtoull(entry.path().stem().string().c_str(), nullptr, 16);
                 by_program[hash].push_back(entry.path());
             } else if (ext == ".key") {
-                state.keys.push_back(entry.path());
+                if (!native_disabled) state.keys.push_back(entry.path());
             } else if (ext == ".v2") {
                 state.v2_modules.push_back(entry.path());
+            } else if (ext == ".rmeta") {
+                if (bb_env_on("BB_SHADER_RECIPES_V2")) state.recipe_metas.push_back(entry.path());
             } else if (ext == ".v2in") {
                 v2_inputs.push_back(entry.path());
             }
@@ -459,6 +466,10 @@ void PipelineCache::MergeShaderImport(bool at_start) {
     const auto in_budget = [&] {
         return at_start || std::chrono::steady_clock::now() < deadline;
     };
+    while (state.next_recipe_meta < state.recipe_metas.size() && in_budget()) {
+        MergeImportedRecipeMeta(state, state.recipe_metas[state.next_recipe_meta++]);
+    }
+    if (state.next_recipe_meta < state.recipe_metas.size()) return;
     // The programs first, then the v2 modules, then the pipeline keys that name them.
     while (state.next_program < state.programs.size() && in_budget()) {
         MergeImportedProgram(state, state.next_program++);
@@ -627,7 +638,7 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
         std::unique_lock lk{v2_mutex};
         v2_modules.emplace(loaded.key, V2ProgramModule{module, std::move(loaded.descriptors),
                                                        loaded.interp, loaded.motion, loaded.table,
-                                                       loaded.uses_flat_ud, loaded.upscale, /*table_draw_id=*/false, loaded.elided_tcs_factors});
+                                                       loaded.uses_flat_ud, loaded.upscale, loaded.table_draw_id, loaded.elided_tcs_factors});
         v2_checked.insert(loaded.key);
         ++state.v2_merged;
     } catch (const std::exception&) {

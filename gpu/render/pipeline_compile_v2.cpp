@@ -114,6 +114,11 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
             std::fclose(file);
         }
     }
+    if (bb_env_on("BB_COMPILE_TRACE")) {
+        std::printf("Compile: v2 module %#llx (program %#llx)\n",
+                    static_cast<unsigned long long>(key),
+                    static_cast<unsigned long long>(info.pgm_hash));
+    }
     const vk::Device device = instance.GetDevice();
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);
     SetObjectName(device, module,

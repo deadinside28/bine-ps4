@@ -449,7 +449,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
 
 std::optional<size_t> PipelineCache::AdoptImportedPermutation(std::vector<u8>&& meta,
                                                               std::vector<u32>&& spv,
-                                                              std::vector<u8>&& input) {
+                                                              std::vector<u8>&& input, bool metadata_only) {
     Shader::Info info{};
     Shader::StageSpecialization spec{};
     spec.info = &info;
@@ -472,18 +472,18 @@ std::optional<size_t> PipelineCache::AdoptImportedPermutation(std::vector<u8>&& 
         found != modules.end()) {
         return size_t(std::distance(modules.begin(), found));
     }
-    if (spv.size() < 5 || spv[0] != 0x07230203u) {
-        return std::nullopt;
-    }
-    auto [result, module] = instance.GetDevice().createShaderModule(
-        {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
-    if (result != vk::Result::eSuccess) {
-        return std::nullopt;
+    vk::ShaderModule module{};
+    if (!metadata_only) {
+        if (spv.size() < 5 || spv[0] != 0x07230203u) return std::nullopt;
+        auto [result, made] = instance.GetDevice().createShaderModule(
+            {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
+        if (result != vk::Result::eSuccess) return std::nullopt;
+        module = made;
     }
     // As the game numbers a new permutation (GetProgram): the next index, saved under it.
     const size_t idx = modules.size();
     PipelineStore::SaveShaderMeta(info, spec, HashCombine(info.pgm_hash, idx), idx);
-    PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, idx);
+    if (!metadata_only) PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, idx);
     if (!input.empty()) {
         PipelineStore::SaveShaderInput(std::move(input), info.pgm_hash, idx);
     }

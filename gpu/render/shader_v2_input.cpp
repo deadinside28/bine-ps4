@@ -390,7 +390,8 @@ bool ParseV2Input(std::span<const u8> bytes, V2Input& out) {
     // `key` is the module key the record was saved under (the version in it is the one of that
     // build): the fields are what translates the module again, and the reader names the module
     // with this build's key (shader_rebuild.cpp), so a v2 module version does not strand it.
-    return out.key != 0;
+    return out.key != 0 && ar.IsEoS() && out.num_user_data <= 16 &&
+           out.fragment.num_inputs <= out.fragment.inputs.size();
 }
 
 void SaveShaderV2Input(const Shader::Info& info, u32 sw_stage, u64 stage_state,

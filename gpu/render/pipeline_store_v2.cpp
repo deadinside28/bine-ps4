@@ -178,7 +178,7 @@ u32 PipelineCache::LoadShaderV2Modules() {
                                                                loaded.table,
                                                                loaded.uses_flat_ud,
                                                                loaded.upscale,
-                                                               /*table_draw_id=*/false,
+                                                               loaded.table_draw_id,
                                                                loaded.elided_tcs_factors});
                 v2_checked.insert(loaded.key);
                 ++num_v2_modules;
