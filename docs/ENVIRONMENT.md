@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (306)
+## Tuning (307)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -393,6 +393,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_PUSH_DEDUP` | =1 (default 0): deduplicate per-slot v2 set-0 descriptor and push-constant words per command buffer; its bookkeeping cost more than the writes it saved (4.63 vs 4.18 us per packet in a 4-run ABBA) |
 | `BB_V2_READY` | =0/1/verify/measure (default 0, with BB_SHADER_V2=on): experimental read-only VS/PS Ready path; raw user data and GPU guest-VA/Set 2 reads replace stage-A constants and stage-B descriptors; CE, nested/unbounded SRT, formatted/writable resources, indirect draws, game jitter and pass workers retain the old path; verify counts GPU table misses |
 | `BB_V2_READY_IMAGES` | =0/1 (default 1 when BB_V2_READY is active): allow admitted pre-registered sampled images/samplers on Ready draws; =0 restricts Ready to the image-less subset |
+| `BB_V2_READY_WRITE_WAIT` | =0/1 (default 1 when BB_V2_READY is active): a CPU fallback of an ordered command write (DMA fill/copy, WRITE_DATA, GPU clock copy) waits only for the newest queued Ready draw whose SRT roots or raw V# buffers overlap it; =0 finishes the GPU before every such write |
 | `BB_V2_REFUSE_FS_MOTION` | =1 (default 0): keep the legacy refusal that puts motion draws on the v1 fragment module; the default uses the v2 object motion vector emitter, which measured slower on Bloodborne 2026-11-11 (88.0-88.7 vs 100.6-102.1 FPS for the v1 module), so =1 is the performance rollback |
 | `BB_V2_REFUSE_TABLE_IMAGE_MODS` | =1 (default 0): refuse v2 programs whose modified image opcodes are resolved through SRT tables; the default takes the combination now that the modifiers lower and the material table span keeps the table descriptors stable |
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |

@@ -8,6 +8,7 @@
 #include "render/gcn_to_vk.h"
 #include "render/v2_bind_image.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_reads.h"
 #include "render/v2_bind_tables.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/v2/plan/plan.h"
@@ -65,6 +66,7 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.table_masks = V2Ready::PublishedTableMasks();
     V2Ready::MarkBoundThisPass();
     V2Ready::RecordPushes(scheduler, push);
+    V2ReadyReads::NoteDraw(pipeline, push.vs_ud, push.ps_ud, scheduler.CurrentTick());
     BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);
     V2Ready::NoteReadyDraw(true);
 }

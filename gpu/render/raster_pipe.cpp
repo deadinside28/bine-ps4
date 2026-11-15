@@ -429,12 +429,9 @@ void Rasterizer::WaitForInPlaceReads(u64 packet) {
 }
 
 void Rasterizer::WaitForInPlaceReadsOf(VAddr address, u64 size) {
-    if (V2Ready::Available() && size != 0) {
-        // This is the CPU fallback of an ordered command write. Ready's shader reads
-        // have no per-V# ranges, so waiting only for gpu_reads would miss them.
-        Finish();
-        return;
-    }
+    // This is the CPU fallback of an ordered command write. Ready's shader reads are not in
+    // gpu_reads: they are waited for by their own ranges first.
+    WaitForReadyReadsOf(address, size);
     if (!draw_pipe || size == 0) {
         return;
     }
