@@ -134,8 +134,11 @@ public:
     u32 MaxComputeSharedMemorySize() const {
         return properties.limits.maxComputeSharedMemorySize;
     }
+    /// The subgroup size the port builds for: the driver's, or 32 under BB_EMULATE_NV_LIMITS
+    /// (NVIDIA's). The shader translators, the pipeline cache's profile and the pipelines take it
+    /// from here, so one switch changes all of them together.
     u32 SubgroupSize() const {
-        return vk11_props.subgroupSize;
+        return subgroup_size;
     }
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
@@ -267,6 +270,20 @@ public:
                vk13_props.maxSubgroupSize >= 64 &&
                bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
     }
+    /// requiredSubgroupSize=32 for BB_EMULATE_NV_LIMITS; the same stage restrictions apply
+    /// (RADV lists fragment, compute, task and mesh, so its vertex-class stages cannot be forced).
+    bool IsSubgroupSize32Supported(vk::ShaderStageFlagBits bine_stage) const {
+        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 32 &&
+               vk13_props.maxSubgroupSize >= 32 &&
+               bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
+    }
+    /// BB_EMULATE_NV_LIMITS: the device is treated as NVIDIA's (see vulkan/nv_emulation.h).
+    bool EmulatesNvidiaLimits() const {
+        return emulates_nv_limits;
+    }
+    /// Stage bit names of VkPhysicalDeviceSubgroupSizeControlProperties::
+    /// requiredSubgroupSizeStages, for the startup line of the emulation.
+    std::string RequiredSubgroupStagesString() const;
 
     /// True when both robustBufferAccess2 and nullDescriptor are enabled on the device (false
     /// with BB_ROBUSTNESS=0); set-0 VK_NULL_HANDLE storage-buffer binding relies on this.
@@ -504,6 +521,8 @@ private:
     vk::PhysicalDeviceVulkan12Properties vk12_props;
     vk::PhysicalDeviceVulkan13Properties vk13_props;
     vk::DriverId driver_id{};
+    u32 subgroup_size = 0;
+    bool emulates_nv_limits = false;
     u32 max_push_descriptors = 0;
     u32 max_multi_draw_count = 0;
     vk::PhysicalDeviceFeatures features;

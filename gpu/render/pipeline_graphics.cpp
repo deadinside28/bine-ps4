@@ -425,7 +425,7 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module,
                                const vk::SpecializationInfo* specialization = nullptr) {
         shaders.push_back({
-            .pNext = instance.IsSubgroupSize64Supported(stage) ? &Pipelines::Wave64 : nullptr,
+            .pNext = Pipelines::WaveSize(instance, stage),
             .stage = stage,
             .module = module,
             .pName = "main",
@@ -578,7 +578,7 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
             return;
         }
         shaders.push_back({
-            .pNext = instance.IsSubgroupSize64Supported(stage) ? &Pipelines::Wave64 : nullptr,
+            .pNext = Pipelines::WaveSize(instance, stage),
             .stage = stage,
             .module = module,
             .pName = "main",
