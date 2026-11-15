@@ -10,6 +10,7 @@
 #include "render/v2_jitter_shader.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"
+#include "render/skip_census.h"
 #include "shim/bb_env.h"
 #include "upscale/upscaler_hints.h"
 #include "upscale/v2_camera_tracker.h"
@@ -75,14 +76,18 @@ bool Rasterizer::FilterDraw() {
     case DrawPass::Draw:
         return true;
     case DrawPass::Skip:
+        SkipCensus::NoteOp(SkipCensus::Op::Skip);
         break;
     case DrawPass::EliminateFastClear:
+        SkipCensus::NoteOp(SkipCensus::Op::FastClear);
         EliminateFastClear();
         break;
     case DrawPass::Resolve:
+        SkipCensus::NoteOp(SkipCensus::Op::Resolve);
         Resolve();
         break;
     case DrawPass::DepthStencilCopy:
+        SkipCensus::NoteOp(SkipCensus::Op::DepthCopy);
         DepthStencilCopy(bine_info.depth_copy, bine_info.stencil_copy);
         break;
     }

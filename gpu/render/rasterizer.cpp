@@ -19,6 +19,7 @@
 #include "render/multi_draw.h"
 #include "memory/writer_census.h"
 #include "render/shader_v2.h"
+#include "render/skip_census.h"
 #include "render/v2_jitter_shader.h"
 #include "render/v2_set_skip.h"
 #include "render/v2_table.h"
@@ -188,6 +189,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     const bool pipelined = UseDrawPipe();
     if (pipelined && !FilterDrawPasses() &&
         !BbToggle::Disabled(BbToggle::PipelinedMemoryWrites)) {
+        SkipCensus::NoteDraw(SkipCensus::Site::PassPacket);
         PostDraw(nullptr, nullptr, false, 0);
         return;
     }
@@ -196,6 +198,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
         if (!FilterDraw()) {
+            SkipCensus::NoteDraw(SkipCensus::Site::PassOperation);
             return;
         }
     }
@@ -220,8 +223,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                              : DrawPreparation::OtherPrograms);
     }
     if (!pipeline) {
+        SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
+    SkipCensus::NoteDraw(SkipCensus::Site::Recorded);
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
