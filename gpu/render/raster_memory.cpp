@@ -220,6 +220,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     buffer_cache.UnmapInPlace(addr, size);
+    V2Ready::NotePageTableUnmapped();
     buffer_cache.DropTwins(addr, size);
     DrainDrawPipe();
     buffer_cache.InvalidateMemory(addr, size);

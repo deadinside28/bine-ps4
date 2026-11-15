@@ -18,6 +18,9 @@
 namespace VideoCore {
 class BufferCache;
 }
+namespace Vulkan::ShaderV2 {
+struct DescriptorBinding;
+}
 namespace Shader::AbiV2 { struct ReadyPushData; }
 
 namespace Vulkan {
@@ -115,6 +118,16 @@ void MarkBoundThisPass() noexcept;
 [[nodiscard]] bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
                                    std::span<const u32> root_read_bytes = {}) noexcept;
 
+/// Bumps epoch when guest memory backing the Ready page table is unmapped.
+void NotePageTableUnmapped() noexcept;
+/// Checks whether `[addr, addr + size)` is inside `[PageTableBase, +PageTableSpan)` and backed
+/// by GPU-visible guest sources across its 64 KiB page-table blocks.
+[[nodiscard]] bool IsReadyRangeBacked(VAddr addr, u64 size) noexcept;
+[[nodiscard]] bool StageRootsBacked(u16 root_ptr_mask, std::span<const u32> ud,
+                                    std::span<const u32> root_read_bytes = {}) noexcept;
+[[nodiscard]] bool StageInlineBuffersBacked(
+    std::span<const ShaderV2::DescriptorBinding> descriptors, std::span<const u32> ud) noexcept;
+
 void NoteImageDeleted(VideoCore::ImageId image_id);
 void MarkProgramUnready(u64 program_hash);
 [[nodiscard]] bool IsProgramUnready(u64 program_hash);
@@ -140,6 +153,8 @@ void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] ReadyVerifyMiss HarvestVerifyMisses();
 [[nodiscard]] bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets,
                                             bool& out_unavailable);
+using BackingCheckFn = bool (*)(VAddr addr, u64 size);
+void SetBackingCheckForUnitTest(BackingCheckFn fn) noexcept;
 void BumpInvalidationEpochForUnitTest() noexcept;
 void InitializeForUnitTest() noexcept;
 

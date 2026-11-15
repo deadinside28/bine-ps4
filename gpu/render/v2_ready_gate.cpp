@@ -44,6 +44,13 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
                            pipeline.ReadyRootBytes(st))) {
             return fail("ce_touches");
         }
+        if (!StageRootsBacked(u16(summary.pending_read_mask), stage->UserData(),
+                              summary.pending_read_bytes) ||
+            !StageRootsBacked(pipeline.ReadyRootMask(st), stage->UserData(),
+                              pipeline.ReadyRootBytes(st)) ||
+            !StageInlineBuffersBacked(pipeline.V2Descriptors(st), stage->UserData())) {
+            return fail("unbacked");
+        }
         if (pipeline.StageHasReadyResources(st) &&
             !BbGnmReady::IsStageAdmitted(st, stage->pgm_hash, pipeline.ReadyStageState(st))) {
             return fail("gnm_unadmitted");

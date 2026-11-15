@@ -100,4 +100,6 @@ inline bool LayerTrapsOn() {
     return on;
 }
 
+[[nodiscard]] bool LayerHasPendingTraps() noexcept;
+
 } // namespace VideoCore

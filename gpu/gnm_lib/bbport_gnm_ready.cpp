@@ -551,6 +551,10 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
             note_reject(RejectReason::Ce);
             return;
         }
+        if (!Vulkan::V2Ready::StageRootsBacked(v.root_ptr_mask, ud_span, v.root_read_bytes)) {
+            note_reject(RejectReason::Resolve);
+            return;
+        }
         if ((ud_lib_mask & need_ud) != need_ud) {
             note_reject(RejectReason::Prov);
             return;

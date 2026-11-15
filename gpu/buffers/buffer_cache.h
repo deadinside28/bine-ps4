@@ -336,6 +336,9 @@ public:
     [[nodiscard]] u64 UnmapsQueued() const noexcept {
         return unmaps_queued.load(std::memory_order_acquire);
     }
+    [[nodiscard]] u64 ReadyMapsQueued() const noexcept {
+        return ready_maps_queued.load(std::memory_order_acquire);
+    }
     [[nodiscard]] u64 LayerGeneration() const noexcept {
         return layer_generation;
     }
@@ -762,6 +765,7 @@ private:
     std::mutex ready_map_mutex;
     std::vector<std::pair<VAddr, u64>> ready_pending_maps;
     std::atomic<bool> ready_map_pending{false};
+    std::atomic<u64> ready_maps_queued{0};
     std::atomic<bool> ready_initial_seeded{false};
     std::atomic<bool> ready_pagetable_dirty{false};
     std::unique_ptr<Buffer> layer_trash; ///< where paged accesses out of range go
