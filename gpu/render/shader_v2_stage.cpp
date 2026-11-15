@@ -448,13 +448,10 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     // FrameGeneration::NoteDisplayLut capture in the binder) needs no refusal of its own any
     // more: the LUT is an ImageSpecialization (Dim1D, arrayed) and v2_bind_image.cpp notes it
     // like the old path. BB_V2_EXTENDED_IMAGES=0 keeps the whole class on the old module.
-    if (profile.needs_integer_interpolation_fix) {
-        // The old backend nudges truncations of interpolated integers (interpolated_integer_pass)
-        // on hosts without fragment-shader barycentrics; v2 has no equivalent pass yet, so those
-        // hosts keep the old module rather than flicker.
-        reason = "fs_integer_interp";
-        return false;
-    }
+    // A host without fragment-shader barycentrics (Pascal) cannot interpolate an integer
+    // attribute exactly: the IR pass scales its truncations (interpolated_integer_pass in the old
+    // backend). The stage flag is module content, so the hash below separates the two modules.
+    out.integer_interpolation_fix = profile.needs_integer_interpolation_fix;
     const auto& fs = runtime.hw.fs;
     if (fs.addr_flags.pos_fixed_pt_ena) {
         // The old prologue writes nothing for the fixed-point position slot either: a program
@@ -557,9 +554,14 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
     hash = combine(hash, info.front_face_all_bits);
     hash = HashCombine(hash, u64(u32(info.barycentrics)));
     // A program that interpolates by hand (a host with KHR barycentrics only) has another
-    // module body and another interface; the same goes for the emulated clip distances.
+    // module body and another interface; the same goes for the emulated clip distances and the
+    // truncation scale of a host without barycentrics. Each keeps the hash it had when its flag
+    // is off, so a host that does not need the fix keeps its cached modules.
     if (info.manual_interpolation) {
         hash = combine(hash, true);
+    }
+    if (info.integer_interpolation_fix) {
+        hash = HashCombine(hash, u64(5));
     }
     if (info.clip_distance_emulation) {
         hash = HashCombine(hash, u64(3));
