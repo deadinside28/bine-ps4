@@ -3093,6 +3093,172 @@ GcnInst ScalarMask(u32 dst, u32 mask) {
     return inst;
 }
 
+void TestIntegerInterpolationFix() {
+    // A host without fragment-shader barycentrics (Pascal) cannot interpolate an integer
+    // attribute exactly: the v2 IR pass scales a truncation of an interpolated input by
+    // 1 + 2^-16 (the old backend's interpolated_integer_pass) before the conversion. The scale
+    // has to sit between the interpolant and the truncation for the module to keep Bloodborne's
+    // instanced objects from flickering. The host interpolates here, so the program's P1 stays a
+    // no-op and only P2 writes the attribute.
+    constexpr u32 EndPgm = 0xBF810000u;
+    constexpr u32 CvtU32F32 = 7;    // VOP1
+    constexpr u32 CvtFlrI32F32 = 13; // VOP1: V_FLOOR_F32 then V_CVT_I32_F32
+    constexpr u32 MovB32 = 1;       // VOP1
+    const auto vintrp = [](u32 opcode, u32 vsrc0, u32 vdst) {
+        return (0x32u << 26) | (opcode << 16) | (vsrc0 & 0xFFu) | ((vdst & 0xFFu) << 18);
+    };
+    const auto vop1 = [](u32 opcode, u32 src0, u32 vdst) {
+        return (0x3Fu << 25) | (opcode << 9) | (src0 & 0x1FFu) | ((vdst & 0xFFu) << 17);
+    };
+    // A VOP1 source's 9-bit field names an SGPR at 0..255 and a VGPR at 256+n; VINTRP's source
+    // is VGPR-only and stays 0..255.
+    const auto vgpr = [](u32 reg) { return 0x100u | (reg & 0xFFu); };
+    const auto translate = [](const std::vector<u32>& code, bool fix, std::vector<u32>& words,
+                              Spirv::Error& error) {
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = true;
+        fragment.integer_interpolation_fix = fix;
+        const GcnV2::Translation out = GcnV2::Translate(
+            code, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr, nullptr,
+            &fragment, 0, false, true, nullptr, nullptr, false, false, false, nullptr, 0, false,
+            false);
+        words = out.spirv;
+        if (!out.ok) {
+            error.reason = out.reason;
+            error.detail = out.detail;
+        }
+        return out.ok;
+    };
+
+    // P2 interpolation, then V_CVT_U32_F32: one scale, feeding the conversion.
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: Pascal integer interp: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "Pascal integer interp: module validates");
+        const auto muls = FindOps(words, spv::Op::OpFMul);
+        ExpectEq(u64(muls.size()), 1, "Pascal integer interp: one applied scale");
+        const auto converts = FindOps(words, spv::Op::OpConvertFToU);
+        ExpectEq(u64(converts.size()), 1, "Pascal integer interp: one conversion");
+        if (!muls.empty() && !converts.empty()) {
+            const SpvOp& mul = muls[0];
+            const SpvOp& convert = converts[0];
+            ExpectEq(convert.operands[2], mul.operands[1],
+                     "Pascal integer interp: the conversion truncates the scaled value");
+            ExpectEq(ConstantWord(words, mul.operands[3]), 0x3F800080ull,
+                     "Pascal integer interp: the scale is 1 + 2^-16");
+        }
+    }
+    // The same program without the fix: no scale at all (an AMD host and every non-Pascal host
+    // reuse that module).
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, false, words, error)) {
+            std::printf("FAIL: integer interp off: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp off: module validates");
+        ExpectEq(u64(CountOpcode(words, spv::Op::OpFMul)), 0,
+                 "integer interp off: no scale in the module");
+    }
+    // A V_MOV_B32 between the interpolation and the conversion adds the IR's Copy node; the
+    // scale must still reach the conversion.
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(MovB32, vgpr(4), 4),
+                                    vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp through MOV: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp through MOV: module validates");
+        const auto muls = FindOps(words, spv::Op::OpFMul);
+        ExpectEq(u64(muls.size()), 1, "integer interp through MOV: one applied scale");
+        const auto converts = FindOps(words, spv::Op::OpConvertFToU);
+        if (!muls.empty() && !converts.empty()) {
+            ExpectEq(converts[0].operands[2], muls[0].operands[1],
+                     "integer interp through MOV: scale feeds the conversion");
+        }
+    }
+    // V_CVT_FLR_I32_F32 is V_FLOOR_F32 then V_CVT_I32_F32: the scale goes before the floor, so
+    // 2.9999998 floors to 3 and not to 2.
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtFlrI32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp floor: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp floor: module validates");
+        const auto muls = FindOps(words, spv::Op::OpFMul);
+        ExpectEq(u64(muls.size()), 1, "integer interp floor: one applied scale");
+        const auto floors = FindOps(words, spv::Op::OpExtInst);
+        const auto converts = FindOps(words, spv::Op::OpConvertFToS);
+        ExpectEq(u64(converts.size()), 1, "integer interp floor: one signed conversion");
+        bool floor_scaled = false;
+        for (const SpvOp& ext : floors) {
+            if (ext.count >= 5 && ext.operands[3] == u32(GLSLstd450Floor) && !muls.empty() &&
+                ext.operands[4] == muls[0].operands[1]) {
+                floor_scaled = true;
+            }
+        }
+        Expect(floor_scaled, "integer interp floor: the floor reads the scaled value");
+        if (!muls.empty() && !converts.empty()) {
+            Expect(converts[0].operands[2] != muls[0].operands[1],
+                   "integer interp floor: the conversion reads the floor, not the scale");
+        }
+    }
+    // V_INTERP_P1_F32 writes nothing when the host interpolates: its destination keeps the
+    // previous value, so a conversion of it must not be scaled. Neither may a value that never
+    // came from an interpolation.
+    {
+        const std::vector<u32> code{vintrp(0, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp P1: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp P1: module validates");
+        ExpectEq(u64(CountOpcode(words, spv::Op::OpFMul)), 0,
+                 "integer interp P1: the untouched P1 destination is not scaled");
+    }
+    {
+        const std::vector<u32> code{vop1(MovB32, 242, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp constant: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp constant: module validates");
+        ExpectEq(u64(CountOpcode(words, spv::Op::OpFMul)), 0,
+                 "integer interp constant: a non-interpolated value is not scaled");
+    }
+}
+
 void TestSamplerEditGate() {
     // The step-7 review case: RejectSamplerEdits makes the T# dynamic. The image then has no
     // plan slot, but the dynamic S# must still refuse; the fallback image must not bypass the
@@ -5563,6 +5729,7 @@ int main() {
     TestInterpQualifierModes();
     TestKhrManualInterpolation();
     TestKhrManualMovAndIntegerUse();
+    TestIntegerInterpolationFix();
     TestVertexClipDistanceEmulation();
     TestFragmentClipDistanceEmulation();
     TestTypedBufferFormats();

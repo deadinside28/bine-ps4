@@ -538,6 +538,46 @@ void TestModuleStageStateFragmentClass() {
     Expect(uint_sharp.DstSelect() == sint_sharp.DstSelect(), "class: v1 dst_select is the same");
 }
 
+/// A host without fragment barycentrics (Pascal) has no exact interpolation of an integer
+/// attribute. The stage used to refuse such programs (fs_integer_interp); the v2 IR pass applies
+/// the old backend's scale instead, so the stage builds and its flag is module content: a module
+/// built with it must not be reused by a host without it.
+void TestIntegerInterpolationStage() {
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    std::vector<u32> code;
+    Append(code, Vintrp(OpV_INTERP_P2_F32, 0, 4, 0, 0)); // Param 0, smooth (v0 = barycentric I)
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Fragment, Shader::SwStage::Fragment);
+    runtime.hw.fs.addr_flags.persp_center_ena = 1;
+    runtime.hw.fs.num_inputs = 1;
+    runtime.hw.fs.inputs[0].param_index = 0;
+    const Shader::Profile plain{};
+    Shader::Profile pascal = plain;
+    pascal.needs_integer_interpolation_fix = true;
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0x1A7E2ull};
+    Shader::Info info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, plain), "integer interp: populates");
+
+    GcnV2::Spirv::FragmentStageInfo stage{};
+    std::string reason;
+    Expect(Vulkan::ShaderV2::BuildFragmentStageInfo(info, runtime, pascal, code, stage, reason),
+           "integer interp: a Pascal host builds the stage (no fs_integer_interp refusal)");
+    Expect(stage.integer_interpolation_fix, "integer interp: the stage asks for the IR fix");
+
+    GcnV2::Spirv::FragmentStageInfo plain_stage{};
+    Expect(Vulkan::ShaderV2::BuildFragmentStageInfo(info, runtime, plain, code, plain_stage,
+                                                    reason),
+           "integer interp: a host with barycentrics builds the stage");
+    Expect(!plain_stage.integer_interpolation_fix,
+           "integer interp: the other host does not ask for it");
+    Expect(Vulkan::ShaderV2::FragmentStageHash(stage) !=
+               Vulkan::ShaderV2::FragmentStageHash(plain_stage),
+           "integer interp: the flag is part of the stage hash");
+}
+
 /// A fetch attribute's exact number format and conversion are module content beyond v1's number
 /// class: a 32-bit V# read as Unorm remaps to Uint and asks the module for Uint32ToUnorm, one
 /// read as Uint remaps to Uint and needs no conversion. v1's VsAttribSpecialization keeps only
@@ -944,6 +984,7 @@ int main() {
     TestFragmentInfo();
     TestFragmentSrgbDegamma();
     TestModuleStageStateFragmentClass();
+    TestIntegerInterpolationStage();
     TestModuleStageStateVertexFormat();
     TestComputeInfo();
     TestV2GenerateWaveSize();
