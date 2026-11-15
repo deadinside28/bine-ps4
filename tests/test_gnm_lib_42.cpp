@@ -9,6 +9,7 @@
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "platform/gnm/gnm.h"
 #include "shim/fast_entry_hook.h"
@@ -314,6 +315,46 @@ int main() {
     BbGnmObjects::CountVsharp(cbuf_addr, u32(Gcn::DataFormat::Format32_32_32_32), 16, 10);
     BbGnmObjects::NoteColorTarget(0x1ff000000ull);
     Check(BbGnmVerify::GetStats().mismatches == 3, "corrupted T#/V#/RT metadata detected");
+
+    // 4. SDK 4.00 Gfx4 sharp hooks and generic setUserData / setUserDataRegion provenance tickets.
+    BbGnmReady::ResetForTest();
+    BbGnmReady::SetWantedForTest(1);
+
+    dcb.cmdptr = dcb.begin + 512;
+    Gcn::Buffer vsharp4_gfx4{};
+    vsharp4_gfx4.base_address = 0x1f0004000ull;
+    vsharp4_gfx4.stride = 16;
+    vsharp4_gfx4.num_records = 4;
+    call_fast("dcb.setVsharpInUserDataGfx4", dcb_ptr, 0, 8,
+              reinterpret_cast<u64>(&vsharp4_gfx4));
+    Check(BbGnmObjects::IsKnownAddressForTest(0x1f0004000ull),
+          "dcb.setVsharpInUserDataGfx4 V# published from rcx");
+    Check(BbGnmReady::ConsumeLibSetReg(dcb.cmdptr),
+          "dcb.setVsharpInUserDataGfx4 recorded provenance ticket");
+    Check(!BbGnmReady::ConsumeLibSetReg(dcb.cmdptr),
+          "ConsumeLibSetReg ticket was not one-shot");
+
+    dcb.cmdptr += 64;
+    Gcn::Image tsharp4_gfx4 = Gcn::Image::Null(false);
+    tsharp4_gfx4.base_address = 0x1f0008000ull >> 8;
+    tsharp4_gfx4.width = 127;
+    tsharp4_gfx4.height = 127;
+    call_fast("dcb.setTsharpInUserDataGfx4", dcb_ptr, 0, 4,
+              reinterpret_cast<u64>(&tsharp4_gfx4));
+    Check(BbGnmObjects::IsKnownAddressForTest(0x1f0008000ull),
+          "dcb.setTsharpInUserDataGfx4 T# published from rcx");
+    Check(BbGnmReady::ConsumeLibSetReg(dcb.cmdptr) && !BbGnmReady::ConsumeLibSetReg(dcb.cmdptr),
+          "dcb.setTsharpInUserDataGfx4 one-shot ticket failed");
+
+    for (const char* ud_hook :
+         {"dcb.setSsharpInUserDataGfx4", "dcb.setUserData", "dcb.setUserDataRegion"}) {
+        dcb.cmdptr += 64;
+        call_fast(ud_hook, dcb_ptr, 0, 2, 0x12345678ull);
+        Check(BbGnmReady::ConsumeLibSetReg(dcb.cmdptr) &&
+                  !BbGnmReady::ConsumeLibSetReg(dcb.cmdptr),
+              "setUserData/Gfx4S# one-shot provenance ticket failed");
+    }
+    BbGnmReady::ResetForTest();
 
 #if defined(__linux__)
     TlsCheckState tls{};

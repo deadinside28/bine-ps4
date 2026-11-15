@@ -71,6 +71,8 @@ struct DrawPacket {
     PacketKind kind;
     const Pipeline* pipeline;
     const PreparedDraw* prepared;
+    u64 ready_inv_epoch;
+    u64 ready_req_seq;
     u32 index_offset;
     u8 is_indexed;
     u8 regs_reset;
@@ -1629,7 +1631,7 @@ void Rasterizer::CollectRingBindings(
 
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
                           bool is_indexed, u32 index_offset, const Gcn::ComputeProgram* cs,
-                          const IndirectDraw* indirect) {
+                          const IndirectDraw* indirect, u64 ready_inv_epoch, u64 ready_req_seq) {
     if (post_thread) {
         // Stage A packs this one itself: the post thread's records go first, and its register
         // file follows these blocks as if it had applied them.
@@ -1638,14 +1640,15 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     PostDrawOn(liverpool->regs, liverpool->pipe_dirty, liverpool->last_cb_extent,
                liverpool->last_db_extent, pipeline, used_prepared, is_indexed, index_offset, cs,
-               indirect);
+               indirect, ready_inv_epoch, ready_req_seq);
 }
 
 void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                             const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& cb_extent,
                             const Gcn::CbDbExtent& db_extent, const Pipeline* pipeline,
                             const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
-                            const Gcn::ComputeProgram* cs, const IndirectDraw* indirect) {
+                            const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
+                            u64 ready_inv_epoch, u64 ready_req_seq) {
     BB_SECTION(APostDraw);
     V2Ready::CpuScope ready_cpu{V2Ready::CpuPost,
         pipeline && pipeline->UsesReady() && PostDrawThread::OnPostThread()};
@@ -1932,6 +1935,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                              : PacketKind::Special;
     packet.pipeline = pipeline;
     packet.prepared = used_prepared;
+    packet.ready_inv_epoch = ready_inv_epoch;
+    packet.ready_req_seq = ready_req_seq;
     packet.index_offset = index_offset;
     packet.is_indexed = is_indexed;
     packet.regs_reset = dirty.reset;
@@ -2545,7 +2550,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                                 packet.is_indexed, *indirect);
     } else {
         self.DrawRecord(static_cast<const GraphicsPipeline*>(packet.pipeline), packet.prepared,
-                        packet.is_indexed, packet.index_offset);
+                        packet.is_indexed, packet.index_offset, packet.ready_inv_epoch,
+                        packet.ready_req_seq);
     }
     Shader::Info::num_ud_snapshots = 0;
     ++Shader::Info::ud_snapshot_epoch;

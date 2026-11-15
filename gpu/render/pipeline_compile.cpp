@@ -178,15 +178,50 @@ void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared,
                                                            bool indirect) {
+    const GraphicsPipeline* pipeline = GetGraphicsPipelineImpl(params, prepared, indirect);
+    if (pipeline != nullptr && pipeline->UsesReady() && pipeline->NonReadyFallback() == nullptr) {
+        EnsureNonReadyFallback(pipeline, params, indirect);
+    }
+    return pipeline;
+}
+
+void PipelineCache::EnsureNonReadyFallback(const GraphicsPipeline* pipeline,
+                                           const DrawIndirectParams& params, bool indirect) {
+    if (suppress_ready_ || pipeline == nullptr || !pipeline->UsesReady() ||
+        pipeline->NonReadyFallback() != nullptr) {
+        return;
+    }
+    const PreparedDraw* saved_used_prepared = used_prepared;
+    struct SuppressGuard {
+        bool& flag;
+        const PreparedDraw*& used;
+        const PreparedDraw* saved;
+        ~SuppressGuard() {
+            flag = false;
+            used = saved;
+        }
+    } guard{suppress_ready_, used_prepared, saved_used_prepared};
+    suppress_ready_ = true;
+    const GraphicsPipeline* fallback = GetGraphicsPipelineImpl(params, nullptr, indirect);
+    pipeline->SetNonReadyFallback(fallback);
+}
+
+const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirectParams params,
+                                                               const PreparedDraw* prepared,
+                                                               bool indirect) {
     BB_SECTION(APipeline);
-    if (Shader::DrawSharpsEnabled()) {
+    if (!suppress_ready_ && Shader::DrawSharpsEnabled()) {
         Shader::CurrentDrawSharps().Reset();
     }
-    PollShaderImport();
+    if (!suppress_ready_) {
+        PollShaderImport();
+    }
     used_prepared = nullptr;
     sel.indirect = indirect;
-    NoteDrawTarget(liverpool->regs);
-    if (prepared &&
+    if (!suppress_ready_) {
+        NoteDrawTarget(liverpool->regs);
+    }
+    if (!suppress_ready_ && prepared &&
         (!V2Ready::Available() ||
          liverpool->regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs)) {
         // The workers apply the same v2 pair gate to the modules they can see, so their key
@@ -209,7 +244,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // BB_PIPELINE_DRAW_MEMO=2: the memo's result is checked against the full selection below.
     const bool check = RegsState::Mode() == 2 || DrawMemoMode() == 2;
     if (fast && !check) {
-        if (prepared && !fast->UsesReady()) {
+        if (!suppress_ready_ && prepared && !fast->UsesReady()) {
             if (const auto* prep_pipe = TryPreparedPipeline(*prepared); prep_pipe == fast) {
                 used_prepared = prepared;
             }
@@ -233,7 +268,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             std::printf("Pipeline selection check: remembered %p, full selection %p\n",
                         (const void*)fast, (const void*)found->second.get());
         }
-        if (remember) {
+        if (remember && !suppress_ready_) {
             RememberSelection(found->second.get());
         }
         return found->second.get();
@@ -325,7 +360,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (!slot->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
-    if (remember) {
+    if (remember && !suppress_ready_) {
         RememberSelection(slot.get());
     }
     sel.fetch_shader.reset();
@@ -434,7 +469,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     // depend on the draw's vertex buffers (VK_EXT_vertex_input_dynamic_state). A size rule (the
     // scene's, the output's) missed most passes: many set a 16384 scissor.
     static const bool enabled = !bb_env_off("BB_ASYNC_PIPELINES");
-    if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs ||
+    if (suppress_ready_ || !enabled || !instance.IsVertexInputDynamicState() || !selection.regs ||
         (selection.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0) {
         return false;
     }

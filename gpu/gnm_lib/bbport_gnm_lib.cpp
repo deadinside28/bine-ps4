@@ -465,6 +465,21 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         if (std::strcmp(name, "dcb.setPointerInUserData") == 0) {
             return BbGnmReady::kHookPointer;
         }
+        if (std::strcmp(name, "dcb.setUserData") == 0) {
+            return BbGnmReady::kHookUserData;
+        }
+        if (std::strcmp(name, "dcb.setUserDataRegion") == 0) {
+            return BbGnmReady::kHookUserDataRegion;
+        }
+        if (std::strcmp(name, "dcb.setVsharpInUserDataGfx4") == 0) {
+            return BbGnmReady::kHookVsharpGfx4;
+        }
+        if (std::strcmp(name, "dcb.setTsharpInUserDataGfx4") == 0) {
+            return BbGnmReady::kHookTsharpGfx4;
+        }
+        if (std::strcmp(name, "dcb.setSsharpInUserDataGfx4") == 0) {
+            return BbGnmReady::kHookSsharpGfx4;
+        }
         return 0;
     };
     for (std::uint32_t index = 0; index < g_implementation_count; ++index) {
@@ -487,6 +502,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
             implementation.name &&
             (std::strcmp(implementation.name, "dcb.allocateFromCommandBuffer") == 0 ||
              std::strcmp(implementation.name, "dcb.setVsharpInUserData") == 0 ||
+             std::strcmp(implementation.name, "dcb.setVsharpInUserDataGfx4") == 0 ||
              std::strcmp(implementation.name, "Buffer.initAsConstantBuffer") == 0);
         // BB_GAME_ASYNC only needs the three direct draw entries; the rest stay unhooked unless
         // the libGnm layer's own consumers ask for them.
@@ -538,7 +554,13 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
     if (sharp_covered("dcb.setVsharpInUserData", BbGnmReady::kHookVsharp) &&
         sharp_covered("dcb.setTsharpInUserData", BbGnmReady::kHookTsharp) &&
         sharp_covered("dcb.setSsharpInUserData", BbGnmReady::kHookSsharp) &&
-        sharp_covered("dcb.setPointerInUserData", BbGnmReady::kHookPointer)) {
+        sharp_covered("dcb.setPointerInUserData", BbGnmReady::kHookPointer) &&
+        sharp_covered("dcb.setUserData", BbGnmReady::kHookUserData) &&
+        sharp_covered("dcb.setUserDataRegion", BbGnmReady::kHookUserDataRegion) &&
+        (sdk < 0x04000000u ||
+         (sharp_covered("dcb.setVsharpInUserDataGfx4", BbGnmReady::kHookVsharpGfx4) &&
+          sharp_covered("dcb.setTsharpInUserDataGfx4", BbGnmReady::kHookTsharpGfx4) &&
+          sharp_covered("dcb.setSsharpInUserDataGfx4", BbGnmReady::kHookSsharpGfx4)))) {
         sharp_hooks_mask |= BbGnmReady::kHookAllCovered;
     }
     BbGnmReady::NoteSharpHooksInstalled(sharp_hooks_mask);

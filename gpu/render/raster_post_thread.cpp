@@ -25,6 +25,8 @@ namespace {
 struct PostRecord {
     const GraphicsPipeline* pipeline;
     const PreparedDraw* used_prepared;
+    u64 ready_inv_epoch;
+    u64 ready_req_seq;
     u32 index_offset;
     u8 is_indexed;
     u8 full_regs; ///< the whole register file follows (CLEAR_STATE), not the blocks
@@ -97,7 +99,7 @@ void Rasterizer::SyncPostRegs(const Gcn::RegDirty& dirty) {
 
 void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
                                  const PreparedDraw* used_prepared, bool is_indexed,
-                                 u32 index_offset) {
+                                 u32 index_offset, u64 ready_inv_epoch, u64 ready_req_seq) {
     BB_SECTION(APostDraw);
     auto& dirty = liverpool->pipe_dirty;
     const auto& regs = liverpool->regs;
@@ -151,6 +153,8 @@ void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
     auto& record = *reinterpret_cast<PostRecord*>(out);
     record.pipeline = pipeline;
     record.used_prepared = used_prepared;
+    record.ready_inv_epoch = ready_inv_epoch;
+    record.ready_req_seq = ready_req_seq;
     record.index_offset = index_offset;
     record.is_indexed = is_indexed ? 1 : 0;
     record.full_regs = full_regs ? 1 : 0;
@@ -291,7 +295,7 @@ void Rasterizer::RunPostRecord(void* context, const u8* data, u32) {
     Gcn::RegDirty dirty = record.dirty;
     self.PostDrawOn(regs, dirty, record.cb_extent, record.db_extent, record.pipeline,
                     record.used_prepared, record.is_indexed != 0, record.index_offset, nullptr,
-                    nullptr);
+                    nullptr, record.ready_inv_epoch, record.ready_req_seq);
     post_cb_extent = nullptr;
     post_db_extent = nullptr;
     stage_regs = nullptr;

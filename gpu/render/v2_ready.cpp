@@ -32,6 +32,7 @@
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "shader/abi_v2/ready.h"
+#include "shader/info.h"
 #include "shader/profile.h"
 #include "vulkan/instance.h"
 #include "vulkan/staging_pool.h"
@@ -98,10 +99,11 @@ struct State {
     vk::DeviceAddress zero_bda = 0;
 
     std::mutex mutex;
-    u32 current_epoch = 1;
-    u32 extra_epoch_salt = 0;
+    std::atomic<u32> current_epoch{1};
+    std::atomic<u32> extra_epoch_salt{0};
     std::atomic<u64> warmup_epoch{1};
     std::atomic<u64> invalidation_epoch{1};
+    std::atomic<bool> has_unready_programs{false};
     std::atomic<bool> context_unavailable_atomic{false};
     std::atomic<bool> has_pending_admissions{false};
     std::atomic<bool> dirty_or_pending_flush{false};
@@ -120,6 +122,7 @@ struct State {
 
     u64 reg_seq = 0;
     u64 dirty_max_seq = 0;
+    u64 staged_published_seq = 0;
     std::unordered_map<PendingImgKey, u64, PendingImgHash> pending_image_map;
     std::unordered_map<PendingSmpKey, u64, PendingSmpHash> pending_sampler_map;
     std::vector<PendingImageSlot> pending_images;
@@ -153,6 +156,7 @@ std::atomic<u64> stat_selections_ready{0};
 std::atomic<u64> stat_selections_fallback{0};
 std::atomic<u64> stat_draws_ready{0};
 std::atomic<u64> stat_draws_fallback{0};
+std::atomic<u64> stat_record_fallbacks{0};
 std::atomic<u64> stat_misses{0};
 std::mutex reason_mutex;
 std::map<std::string, u64> fallback_reasons;
@@ -161,6 +165,7 @@ ReadyVerifyMiss last_verify_miss{};
 void UpdatePendingFlushFlagLocked(State& s) noexcept {
     const bool work = s.dirty_any || s.epoch_dirty || s.mask_dirty || s.table_needs_zero ||
                       s.image_table_needs_realloc || s.sampler_table_needs_realloc ||
+                      s.dirty_max_seq != 0 || s.staged_published_seq != 0 ||
                       !s.pending_images.empty() || !s.pending_samplers.empty();
     s.dirty_or_pending_flush.store(work, std::memory_order_release);
 }
@@ -184,11 +189,11 @@ void ReclaimRetiredLocked(State& s) {
 
 void EnsureEpochLocked(State& s) {
     const u32 bindless_ep = s.scheduler != nullptr ? u32(Bindless::ReleaseEpoch()) : 0u;
-    const u32 epoch = bindless_ep + 1u + s.extra_epoch_salt;
-    if (epoch == s.current_epoch) {
+    const u32 epoch = bindless_ep + 1u + s.extra_epoch_salt.load(std::memory_order_acquire);
+    if (epoch == s.current_epoch.load(std::memory_order_relaxed)) {
         return;
     }
-    s.current_epoch = epoch;
+    s.current_epoch.store(epoch, std::memory_order_release);
     s.warmup_epoch.fetch_add(1, std::memory_order_release);
     s.invalidation_epoch.fetch_add(1, std::memory_order_release);
     s.context_unavailable = false;
@@ -226,11 +231,12 @@ void TagImageLocked(State& s, u32 slot, VideoCore::ImageId image_id) {
 const ReadyImageEntry* FindImageLocked(const State& s, const std::array<u32, 8>& tsharp,
                                        u32 spec_key, u32* out_slot = nullptr,
                                        u32* out_bucket = nullptr) noexcept {
+    const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     const u32 bucket = ReadyHashTSharp(tsharp, spec_key) & (s.image_sets - 1u);
     const u32 base = bucket * ReadyImageWays;
     for (u32 w = 0; w < ReadyImageWays; ++w) {
         const auto& e = s.shadow_images[base + w];
-        const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+        const bool alive = e.epoch == cur_epoch && (e.flags & ReadyEntryValid) != 0;
         if (alive && e.spec_key == spec_key && e.tsharp == tsharp) {
             if (out_slot != nullptr) {
                 *out_slot = base + w;
@@ -247,11 +253,12 @@ const ReadyImageEntry* FindImageLocked(const State& s, const std::array<u32, 8>&
 const ReadySamplerEntry* FindSamplerLocked(const State& s, const std::array<u32, 4>& ssharp,
                                            u32 spec_key, u32* out_slot = nullptr,
                                            u32* out_bucket = nullptr) noexcept {
+    const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     const u32 bucket = ReadyHashSSharp(ssharp, spec_key) & (s.sampler_sets - 1u);
     const u32 base = bucket * ReadySamplerWays;
     for (u32 w = 0; w < ReadySamplerWays; ++w) {
         const auto& e = s.shadow_samplers[base + w];
-        const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+        const bool alive = e.epoch == cur_epoch && (e.flags & ReadyEntryValid) != 0;
         if (alive && e.spec_key == spec_key && e.ssharp == ssharp) {
             if (out_slot != nullptr) {
                 *out_slot = base + w;
@@ -269,6 +276,7 @@ bool GrowImageTableLocked(State& s) {
     if (s.image_sets >= ReadyMaxImageSets) {
         return false;
     }
+    const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     u32 new_sets = s.image_sets * 2u;
     while (new_sets <= ReadyMaxImageSets) {
         std::vector<ReadyImageEntry> new_shadow(u64(new_sets) * ReadyImageWays);
@@ -277,7 +285,7 @@ bool GrowImageTableLocked(State& s) {
         bool overflow = false;
         for (u32 slot = 0; slot < s.shadow_images.size(); ++slot) {
             const auto& e = s.shadow_images[slot];
-            if (e.epoch != s.current_epoch || (e.flags & ReadyEntryValid) == 0) {
+            if (e.epoch != cur_epoch || (e.flags & ReadyEntryValid) == 0) {
                 continue;
             }
             const u32 b = ReadyHashTSharp(e.tsharp, e.spec_key) & (new_sets - 1u);
@@ -325,13 +333,14 @@ bool GrowSamplerTableLocked(State& s) {
     if (s.sampler_sets >= ReadyMaxSamplerSets) {
         return false;
     }
+    const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     u32 new_sets = s.sampler_sets * 2u;
     while (new_sets <= ReadyMaxSamplerSets) {
         std::vector<ReadySamplerEntry> new_shadow(u64(new_sets) * ReadySamplerWays);
         std::vector<u8> counts(new_sets, 0);
         bool overflow = false;
         for (const auto& e : s.shadow_samplers) {
-            if (e.epoch != s.current_epoch || (e.flags & ReadyEntryValid) == 0) {
+            if (e.epoch != cur_epoch || (e.flags & ReadyEntryValid) == 0) {
                 continue;
             }
             const u32 b = ReadyHashSSharp(e.ssharp, e.spec_key) & (new_sets - 1u);
@@ -372,6 +381,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
         return false;
     }
     const u32 new_flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
+    const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     for (;;) {
         const u32 h = ReadyHashTSharp(tsharp, spec_key);
         const u32 bucket = h & (s.image_sets - 1u);
@@ -379,7 +389,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
         u32 free_way = ReadyImageWays;
         for (u32 w = 0; w < ReadyImageWays; ++w) {
             auto& e = s.shadow_images[base + w];
-            const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+            const bool alive = e.epoch == cur_epoch && (e.flags & ReadyEntryValid) != 0;
             if (alive && e.spec_key == spec_key && e.tsharp == tsharp) {
                 if (e.bindless_index == bindless_index && e.flags == new_flags &&
                     s.image_tags[base + w] == image_id) {
@@ -403,7 +413,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
             dst.spec_key = spec_key;
             dst.bindless_index = bindless_index;
             dst.flags = new_flags;
-            dst.epoch = s.current_epoch;
+            dst.epoch = cur_epoch;
             TagImageLocked(s, base + free_way, image_id);
             s.dirty_image_buckets[bucket] = 1;
             s.dirty_any = true;
@@ -425,6 +435,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
     if (s.context_unavailable) {
         return false;
     }
+    const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     for (;;) {
         const u32 h = ReadyHashSSharp(ssharp, spec_key);
         const u32 bucket = h & (s.sampler_sets - 1u);
@@ -432,7 +443,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
         u32 free_way = ReadySamplerWays;
         for (u32 w = 0; w < ReadySamplerWays; ++w) {
             auto& e = s.shadow_samplers[base + w];
-            const bool alive = e.epoch == s.current_epoch && (e.flags & ReadyEntryValid) != 0;
+            const bool alive = e.epoch == cur_epoch && (e.flags & ReadyEntryValid) != 0;
             if (alive && e.spec_key == spec_key && e.ssharp == ssharp) {
                 if (e.bindless_index == bindless_index) {
                     return true;
@@ -453,7 +464,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
             dst.spec_key = spec_key;
             dst.bindless_index = bindless_index;
             dst.flags = ReadyEntryValid;
-            dst.epoch = s.current_epoch;
+            dst.epoch = cur_epoch;
             s.dirty_sampler_buckets[bucket] = 1;
             s.dirty_any = true;
             UpdatePendingFlushFlagLocked(s);
@@ -677,7 +688,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     ctrl.sampler_set_mask = created->sampler_sets - 1u;
     ctrl.zero_bda_lo = u32(created->zero_bda & 0xFFFFFFFFull);
     ctrl.zero_bda_hi = u32(created->zero_bda >> 32);
-    created->current_epoch = ctrl.epoch;
+    created->current_epoch.store(ctrl.epoch, std::memory_order_relaxed);
     runtime.UpdateBuffer(created->control_buffer.get(), 0,
                          std::span<const u8>{reinterpret_cast<const u8*>(&ctrl), sizeof(ctrl)});
 
@@ -730,7 +741,7 @@ u32 CurrentEpoch() noexcept {
     if (!Available()) {
         return 0;
     }
-    return u32(Bindless::ReleaseEpoch()) + 1u;
+    return state->current_epoch.load(std::memory_order_acquire);
 }
 
 u64 WarmupEpoch() noexcept {
@@ -776,6 +787,56 @@ bool HasPendingWork() noexcept {
         return true;
     }
     return s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending();
+}
+
+bool NeedsEpochSync() noexcept {
+    if (!Available()) {
+        return false;
+    }
+    const State& s = *state;
+    if (s.scheduler == nullptr) {
+        return false;
+    }
+    const u32 bindless_ep = u32(Bindless::ReleaseEpoch());
+    const u32 expected = bindless_ep + 1u + s.extra_epoch_salt.load(std::memory_order_acquire);
+    return expected != s.current_epoch.load(std::memory_order_acquire);
+}
+
+bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq) noexcept {
+    if (!Available() || ContextUnavailable()) {
+        return false;
+    }
+    State& s = *state;
+    if (ready_inv_epoch == 0 ||
+        s.invalidation_epoch.load(std::memory_order_acquire) != ready_inv_epoch) {
+        return false;
+    }
+    if (ready_req_seq != 0 &&
+        s.published_seq.load(std::memory_order_acquire) < ready_req_seq) {
+        return false;
+    }
+    return true;
+}
+
+bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
+                   u64 ready_req_seq) noexcept {
+    if (!RecordAllowed(ready_inv_epoch, ready_req_seq)) {
+        return false;
+    }
+    State& s = *state;
+    if (pipeline.UsesReadyImages() &&
+        std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0xffu) >= 5 && SceneMipBiasActive()) {
+        return false;
+    }
+    if (s.has_unready_programs.load(std::memory_order_acquire)) {
+        std::scoped_lock lock{s.mutex};
+        for (const auto* stage : pipeline.GetStages()) {
+            if (stage != nullptr && s.unready_programs.contains(stage->pgm_hash)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void Shutdown() noexcept {
@@ -892,6 +953,21 @@ void TakePendingAdmissions(std::vector<PendingImageSlot>& out_images,
     UpdatePendingFlushFlagLocked(s);
 }
 
+void StagePublishedSeq(u64 max_reg_seq) noexcept {
+    if (!Available() || max_reg_seq == 0) {
+        return;
+    }
+    State& s = *state;
+    std::scoped_lock lock{s.mutex};
+    if (s.context_unavailable) {
+        return;
+    }
+    if (max_reg_seq > s.staged_published_seq) {
+        s.staged_published_seq = max_reg_seq;
+    }
+    UpdatePendingFlushFlagLocked(s);
+}
+
 void CommitPublishedSeq(u64 max_reg_seq) noexcept {
     if (!Available() || max_reg_seq == 0) {
         return;
@@ -953,6 +1029,13 @@ void FlushDirtyTables(bool inside_pass) {
     }
     if (!s.dirty_any && !s.epoch_dirty && !s.mask_dirty && !s.table_needs_zero &&
         !s.image_table_needs_realloc && !s.sampler_table_needs_realloc) {
+        const u64 flushed_seq = std::exchange(s.dirty_max_seq, 0);
+        const u64 staged_seq = std::exchange(s.staged_published_seq, 0);
+        UpdatePendingFlushFlagLocked(s);
+        const u64 commit_seq = std::max(flushed_seq, staged_seq);
+        if (commit_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
+            CommitPublishedSeq(commit_seq);
+        }
         return;
     }
 
@@ -1101,7 +1184,7 @@ void FlushDirtyTables(bool inside_pass) {
 
     if (s.epoch_dirty || s.mask_dirty) {
         const std::array<u32, 3> ctrl_header{
-            s.current_epoch,
+            s.current_epoch.load(std::memory_order_relaxed),
             s.image_sets - 1u,
             s.sampler_sets - 1u,
         };
@@ -1115,9 +1198,11 @@ void FlushDirtyTables(bool inside_pass) {
 
     s.dirty_any = false;
     const u64 flushed_seq = std::exchange(s.dirty_max_seq, 0);
+    const u64 staged_seq = std::exchange(s.staged_published_seq, 0);
     UpdatePendingFlushFlagLocked(s);
-    if (flushed_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
-        CommitPublishedSeq(flushed_seq);
+    const u64 commit_seq = std::max(flushed_seq, staged_seq);
+    if (commit_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
+        CommitPublishedSeq(commit_seq);
     }
 }
 
@@ -1184,6 +1269,7 @@ void MarkProgramUnready(u64 program_hash) {
     }
     std::scoped_lock lock{state->mutex};
     if (state->unready_programs.insert(program_hash).second) {
+        state->has_unready_programs.store(true, std::memory_order_release);
         state->warmup_epoch.fetch_add(1, std::memory_order_release);
     }
 }
@@ -1191,6 +1277,9 @@ void MarkProgramUnready(u64 program_hash) {
 bool IsProgramUnready(u64 program_hash) {
     if (!Available()) {
         return true;
+    }
+    if (!state->has_unready_programs.load(std::memory_order_acquire)) {
+        return false;
     }
     std::scoped_lock lock{state->mutex};
     return state->unready_programs.contains(program_hash);
@@ -1247,6 +1336,7 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
         return;
     }
     std::scoped_lock lock{s.mutex};
+    const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     std::unordered_set<PendingImgKey, PendingImgHash> seen;
     for (const u32 img_index : ids) {
         const auto it = s.image_refs.find(img_index);
@@ -1255,7 +1345,7 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
         }
         for (const u32 slot : it->second) {
             const auto& e = s.shadow_images[slot];
-            if (e.epoch != s.current_epoch || (e.flags & ReadyEntryValid) == 0) {
+            if (e.epoch != cur_epoch || (e.flags & ReadyEntryValid) == 0) {
                 continue;
             }
             if (seen.emplace(PendingImgKey{e.tsharp, e.spec_key}).second) {
@@ -1296,7 +1386,7 @@ void OnFrameBoundary(Rasterizer& rasterizer) {
     if (ContextUnavailable()) {
         State& s = *state;
         std::scoped_lock lock{s.mutex};
-        ++s.extra_epoch_salt;
+        s.extra_epoch_salt.fetch_add(1, std::memory_order_release);
         EnsureEpochLocked(s);
     }
     if (ShaderV2::ReadyVerifyWanted()) {
@@ -1347,7 +1437,7 @@ ReadyVerifyMiss HarvestVerifyMisses() {
 
 bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets, bool& out_unavailable) {
     State s{};
-    s.current_epoch = 1;
+    s.current_epoch.store(1, std::memory_order_relaxed);
     s.shadow_images.resize(u64(s.image_sets) * ReadyImageWays);
     s.image_tags.resize(u64(s.image_sets) * ReadyImageWays);
     s.dirty_image_buckets.assign(s.image_sets, 0);
@@ -1447,6 +1537,20 @@ void NoteMissHandled() noexcept {
     stat_misses.fetch_add(1, std::memory_order_relaxed);
 }
 
+void NoteRecordFallback() noexcept {
+    stat_record_fallbacks.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BumpInvalidationEpochForUnitTest() noexcept {
+    if (!Available()) {
+        return;
+    }
+    State& s = *state;
+    std::scoped_lock lock{s.mutex};
+    s.extra_epoch_salt.fetch_add(1, std::memory_order_release);
+    EnsureEpochLocked(s);
+}
+
 void PrintSummary() {
     if (!ShaderV2::ReadyWanted()) {
         return;
@@ -1456,12 +1560,13 @@ void PrintSummary() {
     const u64 tot = rd + fb;
     const double pct = tot != 0 ? (100.0 * double(rd) / double(tot)) : 0.0;
     const u64 miss = stat_misses.load(std::memory_order_relaxed);
+    const u64 rec_fb = stat_record_fallbacks.load(std::memory_order_relaxed);
     std::printf("V2 ready summary: ready_draws=%llu fallback_draws=%llu (%.2f%% ready) "
-                "sel_ready=%llu sel_fallback=%llu misses=%llu\n",
+                "sel_ready=%llu sel_fallback=%llu rec_fb=%llu misses=%llu\n",
                 (unsigned long long)rd, (unsigned long long)fb, pct,
                 (unsigned long long)stat_selections_ready.load(std::memory_order_relaxed),
                 (unsigned long long)stat_selections_fallback.load(std::memory_order_relaxed),
-                (unsigned long long)miss);
+                (unsigned long long)rec_fb, (unsigned long long)miss);
     if (miss != 0 && last_verify_miss.kind != 0) {
         std::printf("  V2 ready first miss: kind=%u w0=%#x w1=%#x spec=%#x\n",
                     last_verify_miss.kind, last_verify_miss.word0, last_verify_miss.word1,
@@ -1481,7 +1586,7 @@ void PrintSummary() {
 void InitializeForUnitTest() noexcept {
     Shutdown();
     auto created = std::make_unique<State>();
-    created->current_epoch = 1;
+    created->current_epoch.store(1, std::memory_order_relaxed);
     created->shadow_images.resize(u64(created->image_sets) * ReadyImageWays);
     created->image_tags.resize(u64(created->image_sets) * ReadyImageWays);
     created->dirty_image_buckets.assign(created->image_sets, 0);

@@ -37,7 +37,7 @@ u64 PipelineCache::ReadyFetchSpec(const Shader::Info& info,
 
 const GraphicsPipeline* PipelineCache::TryReadySelection(RememberedHeader& h,
     Shader::DrawSharps* capture) {
-    if (!V2Ready::Available() || sel.indirect || !h.vs) return nullptr;
+    if (suppress_ready_ || !V2Ready::Available() || sel.indirect || !h.vs) return nullptr;
     bool candidate = false;
     for (const auto& v : h.variants) candidate |= v.pipeline && v.pipeline->UsesReady();
     if (!candidate) return nullptr;

@@ -43,10 +43,10 @@ constexpr u32 kMaxNopRunDwords = 16;
 constexpr u32 kMaxReadyChunks = 32;
 constexpr u32 kMaxAdmittedPerDraw = 8;
 
-constexpr u32 kRingSlots = 8192;
-constexpr u32 kIndexSlots = 65536;
-constexpr u32 kLibSets = 65536;
-constexpr u32 kLibWays = 2;
+constexpr u32 kRingSlots = 32768;
+constexpr u32 kIndexSlots = 131072;
+constexpr u32 kLibSets = 131072;
+constexpr u32 kLibWays = 4;
 
 struct PublishedVariant {
     u64 pgm_addr = 0;
@@ -143,12 +143,14 @@ std::atomic<u64> g_cp_draws_rejected_prov{0};
 std::atomic<u64> g_cp_draws_rejected_resolve{0};
 std::atomic<u64> g_cp_draws_rejected_register{0};
 std::atomic<u64> g_cp_draws_rejected_seq{0};
+std::atomic<u64> g_cp_draws_rejected_untrapped{0};
 std::atomic<u64> g_images_preregistered{0};
 std::atomic<u64> g_samplers_preregistered{0};
 std::atomic<u64> g_stages_published{0};
 
 thread_local const DrawSlot* tls_slot = nullptr;
 thread_local u64 tls_seq = 0;
+thread_local u64 tls_req_seq = 0;
 
 template <typename F>
 bool Guarded(F&& body) noexcept {
@@ -186,13 +188,13 @@ struct ChunkList {
     u32 count = 0;
 
     bool Add(u64 address, u64 size) noexcept {
-        if (BbMem::ChunkEpoch::table == nullptr) {
-            return true;
-        }
-        address &= kAddressMask;
         if (size == 0) {
             return true;
         }
+        if (BbMem::ChunkEpoch::table == nullptr) {
+            return false;
+        }
+        address &= kAddressMask;
         if (address >= BbMem::ChunkEpoch::Limit) {
             return false;
         }
@@ -232,8 +234,28 @@ struct ChunkList {
     return sum;
 }
 
-[[nodiscard]] bool ChunksHold(const u32* chunks, u32 count, u64 expected_sum) noexcept {
-    if (count == 0 || BbMem::ChunkEpoch::table == nullptr) {
+[[nodiscard]] bool ChunksAllTrapped(const u32* chunks, u32 count) noexcept {
+    if (count == 0) {
+        return true;
+    }
+    if (BbMem::ChunkEpoch::table == nullptr) {
+        return false;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        if (!BbMem::ChunkEpoch::Trapped(u64(chunks[i]) << BbMem::ChunkEpoch::Shift,
+                                        u64(1) << BbMem::ChunkEpoch::Shift)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool ChunksTrappedAndHold(const u32* chunks, u32 count,
+                                        u64 expected_sum) noexcept {
+    if (!ChunksAllTrapped(chunks, count)) {
+        return false;
+    }
+    if (count == 0) {
         return true;
     }
     return SumChunks(chunks, count) == expected_sum;
@@ -249,6 +271,22 @@ void ClearMirror(CpMirror& m) noexcept {
     m.cp_rollover_pending = false;
     m.nop_dwords = 0;
 }
+
+void ApplyClearState(CpMirror& m) noexcept {
+    m.sh.fill(0);
+    m.valid.fill(~u64{0});
+    m.ps_ud_lib_mask = 0xFFFFu;
+    m.vs_ud_lib_mask = 0xFFFFu;
+    m.lib_nop_pending = false;
+    m.from_rollover = false;
+    m.cp_rollover_pending = false;
+    m.nop_dwords = 0;
+}
+
+const bool g_mirror_initialized = [] {
+    ApplyClearState(g_mirror);
+    return true;
+}();
 
 void InvalidateSh(CpMirror& m) noexcept {
     m.valid.fill(0);
@@ -431,7 +469,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
 
     const u64 inv_epoch0 = Vulkan::V2Ready::InvalidationEpoch();
     const u64 gpu_seq0 = BbGameAsync::GpuWriteSeq();
-    if ((gpu_seq0 & 1u) != 0 || Vulkan::V2Ready::ContextUnavailable()) {
+    if ((gpu_seq0 & 0xFFFFull) != 0 || Vulkan::V2Ready::ContextUnavailable()) {
         g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -484,6 +522,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
         }
     }
 
+    if (!ChunksAllTrapped(draw_chunks.chunks.data(), draw_chunks.count)) {
+        g_cp_draws_rejected_untrapped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     const u64 pre_chunk_epoch = SumChunks(draw_chunks.chunks.data(), draw_chunks.count);
 
     std::array<AdmittedStage, kMaxAdmittedPerDraw> admitted{};
@@ -508,7 +551,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
             note_reject(RejectReason::Ce);
             return;
         }
-        if ((ud_lib_mask & v.sharp_ud_mask) != v.sharp_ud_mask) {
+        if ((ud_lib_mask & need_ud) != need_ud) {
             note_reject(RejectReason::Prov);
             return;
         }
@@ -629,8 +672,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
         return;
     }
 
-    const u64 post_chunk_epoch = SumChunks(draw_chunks.chunks.data(), draw_chunks.count);
-    if (post_chunk_epoch != pre_chunk_epoch ||
+    if (!ChunksTrappedAndHold(draw_chunks.chunks.data(), draw_chunks.count, pre_chunk_epoch) ||
         BbGameAsync::GpuWriteSeq() != gpu_seq0 ||
         Vulkan::V2Ready::InvalidationEpoch() != inv_epoch0 ||
         Vulkan::V2Ready::ContextUnavailable()) {
@@ -684,7 +726,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
 
         if (op == Op::Nop) {
             const u32 pkt_dwords = 1u + body_words;
-            if (IsLibSetReg(pkt_guest)) {
+            if (ConsumeLibSetReg(pkt_guest)) {
                 m.lib_nop_pending = true;
                 m.from_rollover = false;
                 m.nop_dwords = pkt_dwords;
@@ -699,7 +741,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
         }
 
         if (op == Op::SetShReg) {
-            const bool direct_lib = IsLibSetReg(pkt_guest);
+            const bool direct_lib = ConsumeLibSetReg(pkt_guest);
             const bool from_lib = direct_lib || m.lib_nop_pending;
             if (!direct_lib && m.lib_nop_pending && m.from_rollover) {
                 g_rollover_set_regs.fetch_add(1, std::memory_order_relaxed);
@@ -772,7 +814,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
         clear_nop();
 
         if (op == Op::ClearState) {
-            ClearMirror(m);
+            ApplyClearState(m);
             at += 1 + body_words;
             continue;
         }
@@ -810,7 +852,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
 
     if (depth == 0) {
         const u64 guest_end = (guest_dcb & kAddressMask) + u64(dword_count) * sizeof(u32);
-        if (m.lib_nop_pending || IsLibSetReg(guest_end)) {
+        if (m.lib_nop_pending || ConsumeLibSetReg(guest_end)) {
             m.cp_rollover_pending = true;
             m.lib_nop_pending = false;
             m.from_rollover = false;
@@ -897,6 +939,23 @@ bool IsLibSetReg(u64 guest_write_addr) noexcept {
     return false;
 }
 
+bool ConsumeLibSetReg(u64 guest_write_addr) noexcept {
+    const u64 addr = guest_write_addr & kAddressMask;
+    if (addr == 0) {
+        return false;
+    }
+    LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
+    for (u32 w = 0; w < kLibWays; ++w) {
+        u64 expected = addr;
+        if (bucket.addrs[w].compare_exchange_strong(expected, 0,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void PublishReadyStage(const StagePublishInfo& info) noexcept {
     if (!info.ready || info.pgm_addr == 0) {
         return;
@@ -948,6 +1007,7 @@ void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
+    tls_req_seq = 0;
     if (!Wanted() || guest_draw_addr == 0) {
         return false;
     }
@@ -966,12 +1026,11 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         return false;
     }
 
-    if (slot->gpu_write_seq != BbGameAsync::GpuWriteSeq() ||
-        !ChunksHold(slot->chunks, slot->chunk_count, slot->chunk_epoch) ||
+    if ((BbGameAsync::GpuWriteSeq() & 0xFFFFull) != 0 ||
+        !ChunksTrappedAndHold(slot->chunks, slot->chunk_count, slot->chunk_epoch) ||
         slot->invalidation_epoch != Vulkan::V2Ready::InvalidationEpoch() ||
         Vulkan::V2Ready::ContextUnavailable() ||
-        (!Vulkan::V2Ready::IsPublishedSeqCovered(slot->required_seq) &&
-         !Vulkan::V2Ready::HasPendingWork()) ||
+        !Vulkan::V2Ready::IsPublishedSeqCovered(slot->required_seq) ||
         slot->seq.load(std::memory_order_acquire) != seq) {
         g_draws_rejected_unready.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -979,6 +1038,7 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
 
     tls_slot = slot;
     tls_seq = seq;
+    tls_req_seq = slot->required_seq;
     g_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -986,10 +1046,15 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
 void EndDraw() noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
+    tls_req_seq = 0;
 }
 
 bool HasAdmittedDraw() noexcept {
     return tls_slot != nullptr && tls_slot->seq.load(std::memory_order_acquire) == tls_seq;
+}
+
+u64 CurrentRequiredSeq() noexcept {
+    return HasAdmittedDraw() ? tls_req_seq : 0;
 }
 
 bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
@@ -1035,6 +1100,8 @@ Summary GetSummary() noexcept {
         .cp_draws_rejected_resolve = g_cp_draws_rejected_resolve.load(std::memory_order_relaxed),
         .cp_draws_rejected_register = g_cp_draws_rejected_register.load(std::memory_order_relaxed),
         .cp_draws_rejected_seq = g_cp_draws_rejected_seq.load(std::memory_order_relaxed),
+        .cp_draws_rejected_untrapped =
+            g_cp_draws_rejected_untrapped.load(std::memory_order_relaxed),
         .images_preregistered = g_images_preregistered.load(std::memory_order_relaxed),
         .samplers_preregistered = g_samplers_preregistered.load(std::memory_order_relaxed),
         .stages_published = g_stages_published.load(std::memory_order_relaxed),
@@ -1049,7 +1116,7 @@ void Report() noexcept {
     const Summary s = GetSummary();
     std::printf(
         "BbGnmReady: hooks=0x%x subs=%llu lib_sets=%llu rollover=%llu stages=%llu "
-        "cp_admit=%llu cp_rej(ce=%llu hooks=%llu prov=%llu res=%llu reg=%llu seq=%llu) "
+        "cp_admit=%llu cp_rej(ce=%llu hooks=%llu prov=%llu res=%llu reg=%llu seq=%llu untrap=%llu) "
         "prereg(img=%llu smp=%llu) draws=%llu admit=%llu rej(slot=%llu mis=%llu stg=%llu unr=%llu)\n",
         s.sharp_hooks_mask, static_cast<unsigned long long>(s.submissions),
         static_cast<unsigned long long>(s.lib_set_regs),
@@ -1062,6 +1129,7 @@ void Report() noexcept {
         static_cast<unsigned long long>(s.cp_draws_rejected_resolve),
         static_cast<unsigned long long>(s.cp_draws_rejected_register),
         static_cast<unsigned long long>(s.cp_draws_rejected_seq),
+        static_cast<unsigned long long>(s.cp_draws_rejected_untrapped),
         static_cast<unsigned long long>(s.images_preregistered),
         static_cast<unsigned long long>(s.samplers_preregistered),
         static_cast<unsigned long long>(s.draws_seen),
@@ -1080,7 +1148,7 @@ void ResetForTest() noexcept {
     }
     {
         std::scoped_lock lock{g_sub_mutex};
-        ClearMirror(g_mirror);
+        ApplyClearState(g_mirror);
     }
     g_next_slot.store(0, std::memory_order_relaxed);
     for (auto& slot : g_slots) {
@@ -1119,6 +1187,7 @@ void ResetForTest() noexcept {
     g_cp_draws_rejected_resolve.store(0);
     g_cp_draws_rejected_register.store(0);
     g_cp_draws_rejected_seq.store(0);
+    g_cp_draws_rejected_untrapped.store(0);
     g_images_preregistered.store(0);
     g_samplers_preregistered.store(0);
     g_stages_published.store(0);

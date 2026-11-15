@@ -13,7 +13,7 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     std::span<const u32> code, u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
     const GcnV2::Spirv::FragmentStageInfo* fragment,
     const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key) {
-    if (!V2Ready::Available() || !ShaderV2::Allowed(info.pgm_hash) ||
+    if (suppress_ready_ || !V2Ready::Available() || !ShaderV2::Allowed(info.pgm_hash) ||
         info.pgm_hash == 0x38d65b32ull) {
         return nullptr;
     }
