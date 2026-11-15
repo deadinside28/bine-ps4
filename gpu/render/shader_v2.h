@@ -375,7 +375,8 @@ void NoteRefusal(std::string reason);
 [[nodiscard]] bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                                   const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
                                   std::span<const Shader::PsColorBuffer> fs_key_colors,
-                                  const Shader::Profile& profile, u32 v2_stages,
+                                  const Shader::Profile& profile,
+                                  const Gcn::VsOutputControl& vs_output_control, u32 v2_stages,
                                   const FragmentInterface& v2_fs, std::string& reason);
 
 /// The vertex half of PairCompatible for a draw with no fragment program at all (a depth-only

@@ -491,7 +491,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     }
     if (!ShaderV2::PairCompatible(*vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], *fs,
                                   selection.runtime_infos[u32(Shader::SwStage::Fragment)],
-                                  selection.graphics_key.color_buffers, profile, stages,
+                                  selection.graphics_key.color_buffers, profile,
+                                  regs.vs_output_control, stages,
                                   fs_module != nullptr ? fs_module->interp
                                                        : ShaderV2::FragmentInterface{},
                                   reason)) {
