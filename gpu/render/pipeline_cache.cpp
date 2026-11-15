@@ -175,8 +175,9 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
     // BB_V2_INTERP (diagnostic, for isolating a fragment defect from the 32-lane path):
     // `khr` forces the KHR barycentrics and the hand-written per-vertex interpolation (the
     // emulated Turing profile), `khr-host` keeps KHR but lets the host interpolate (the manual
-    // path off), `amd` forces AMD's explicit vertex parameters. Unset: the profile above.
-    if (const char* bine_interp = bb_env("BB_V2_INTERP")) {
+    // path off), `amd` forces AMD's explicit vertex parameters. Unset or empty: the profile above.
+    if (const char* bine_interp = bb_env("BB_V2_INTERP");
+        bine_interp != nullptr && bine_interp[0] != '\0') {
         const std::string_view bine_mode{bine_interp};
         const bool bine_amd = bine_mode == "amd";
         const bool bine_khr = bine_mode == "khr" || bine_mode == "khr-host";
@@ -185,13 +186,29 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
         bine_profile.supports_fragment_shader_barycentric = bine_khr;
         bine_profile.needs_manual_interpolation = bine_manual;
         bine_profile.needs_integer_interpolation_fix = false;
+        if (bine_amd && !bine_instance.IsAmdShaderExplicitVertexParameterSupported()) {
+            std::printf("GPU: BB_V2_INTERP=amd, but the device has no enabled "
+                        "VK_AMD_shader_explicit_vertex_parameter: its modules will not validate\n");
+        }
+        if (bine_khr && !bine_instance.IsFragmentShaderBarycentricSupported()) {
+            std::printf("GPU: BB_V2_INTERP=%s, but the device has no enabled "
+                        "VK_KHR_fragment_shader_barycentric: its modules will not validate\n",
+                        bine_interp);
+        }
+        if (!bine_amd && !bine_khr) {
+            std::printf("GPU: BB_V2_INTERP=%s is not khr, khr-host or amd: forcing the "
+                        "no-barycentrics interface\n",
+                        bine_interp);
+        }
         std::printf("GPU: BB_V2_INTERP=%s override: AMD explicit vertex parameter %d, KHR "
                     "barycentrics %d, manual interpolation %d\n",
                     bine_interp, bine_amd ? 1 : 0, bine_khr ? 1 : 0, bine_manual ? 1 : 0);
     }
-    // BB_V2_CLIP_EMULATION (diagnostic): 0/1 forces the emulated clip-distance varying on or off
-    // (off refuses the programs that need it, as a host without the built-in would).
-    if (bb_env("BB_V2_CLIP_EMULATION") != nullptr) {
+    // BB_V2_CLIP_EMULATION (diagnostic): 0/1 forces the emulated clip-distance varying on or off.
+    // Off leaves the built-in clip/cull-distance interface to the host: a device that has it
+    // (AMD) keeps working, one without it rejects the module.
+    if (const char* bine_clip = bb_env("BB_V2_CLIP_EMULATION");
+        bine_clip != nullptr && bine_clip[0] != '\0') {
         bine_profile.needs_clip_distance_emulation = bb_env_on("BB_V2_CLIP_EMULATION") != 0;
         std::printf("GPU: BB_V2_CLIP_EMULATION=%d override\n",
                     bine_profile.needs_clip_distance_emulation ? 1 : 0);
@@ -206,7 +223,7 @@ PipelineCache::PipelineCache(const Instance& bine_instance, Scheduler& bine_sche
     : instance{bine_instance}, scheduler{bine_scheduler}, liverpool{bine_liverpool},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes},
       profile{MakeProfile(bine_instance, bine_sparsePageShift)} {
-    if (bb_env("BB_V2_WAVE") != nullptr) {
+    if (const char* bine_wave = bb_env("BB_V2_WAVE"); bine_wave != nullptr && bine_wave[0] != '\0') {
         // The diagnostic's effect per stage: ForcedWaveSize silently keeps the profile's size
         // where the driver cannot force the requested one (RADV vertex-class stages).
         std::printf("GPU: effective subgroup sizes: fragment %u, tess control %u, tess eval %u, "
