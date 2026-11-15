@@ -166,7 +166,7 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
                                 info.sw_stage == Shader::SwStage::Vertex;
     if (out.user_clip_plane_mask != 0) {
         if (clip_emulation) {
-            if ((out.user_clip_plane_mask >> EmulatedClipDistanceCount) != 0) {
+            if ((out.user_clip_plane_mask >> GcnV2::Spirv::EmulatedClipDistanceCount) != 0) {
                 // The varying holds four distances; a plane beyond the fourth would be written
                 // past it (the old backend writes into the same four-component array).
                 reason = "vs_clip_planes";
@@ -204,7 +204,7 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
                         reason = "vs_clip_emulation";
                         return false;
                     }
-                    if (slot.index >= EmulatedClipDistanceCount) {
+                    if (slot.index >= GcnV2::Spirv::EmulatedClipDistanceCount) {
                         reason = "vs_clip_index";
                         return false;
                     }
@@ -976,7 +976,7 @@ bool PairCompatibleVertex(const Shader::Info& vs, const Shader::RuntimeInfo& vs_
 }
 
 bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
-                              u64 vs_pgm_hash, bool vs_motion_vectors,
+                              bool vs_motion_vectors, bool vs_clip_emulation,
                               std::span<const Shader::PsColorBuffer> fs_key_colors,
                               const Shader::Profile& profile,
                               const FragmentInterface& v2_fs_iface, std::string& reason) {
@@ -992,7 +992,11 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
         reason = "fs_motion";
         return false;
     }
-    if (f.clip_distance_emulation) {
+    // The emulated clip distances arrive as Location 0 and every other input moves up; the
+    // module is only correct over a producer that writes that varying. Only the plain vertex
+    // stage lowers them (BuildVertexStageInfo); a domain or copy shader does not, and its
+    // unshifted outputs would be read at the wrong locations.
+    if (f.clip_distance_emulation && !vs_clip_emulation) {
         reason = "fs_clip";
         return false;
     }
@@ -1159,9 +1163,16 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason.clear();
         return true;
     }
-    return FragmentStageCompatible(fs, fs_runtime, vs.pgm_hash,
-                                   vs_runtime.hw.vs.motion_vectors, fs_key_colors, profile,
-                                   v2_fs_iface, reason);
+    // The fragment module's emulated clip distances need the plain vertex module's varying at
+    // Location 0 and its one-location shift; the fragment state's flag is the draw's (the same
+    // registers both stages read). A hull/export producer never writes it.
+    const bool vs_clip_emulation =
+        profile.needs_clip_distance_emulation && vs.hw_stage == Shader::HwStage::Vertex &&
+        vs.sw_stage == Shader::SwStage::Vertex &&
+        (vs_runtime.hw.vs.user_clip_plane_mask != 0 ||
+         vs.stores.GetAny(Shader::IR::Attribute::ClipDistance));
+    return FragmentStageCompatible(fs, fs_runtime, vs_runtime.hw.vs.motion_vectors,
+                                   vs_clip_emulation, fs_key_colors, profile, v2_fs_iface, reason);
 }
 
 } // namespace Vulkan::ShaderV2

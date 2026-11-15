@@ -431,7 +431,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (365)
+## Diagnostics (366)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -499,7 +499,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DYNAMIC_STATE_ALWAYS` | =1: all dynamic state set again at every draw |
 | `BB_DYNSTATE_CHECK` | =1: the scissor each command buffer really has, and who set it |
 | `BB_EFFECT_DUMP` | set: the game's effect options objects every 10 s |
-| `BB_EMULATE_NV_LIMITS` | =1 (tests on AMD): BB_IMITATE_NVIDIA plus NVIDIA's 32-lane subgroups (required where the driver lists the stage) and no VK_AMD_* device extensions except VK_AMD_device_coherent_memory |
+| `BB_EMULATE_NV_LIMITS` | =1 (Pascal, tests on AMD) / =turing (Turing and later): BB_IMITATE_NVIDIA plus NVIDIA's 32-lane subgroups (required where the driver lists the stage) and no VK_AMD_* device extensions except VK_AMD_device_coherent_memory; =turing also keeps VK_KHR_fragment_shader_barycentric |
 | `BB_EXPERIMENT_CYCLE` | =bits,bits,...:seconds: the experiment bits step through the list, over and over (test builds) |
 | `BB_EXP_BARRIER_ALL` | set (experiment): a full memory barrier before every draw and dispatch |
 | `BB_EXP_BARRIER_TARGET` | =hex address (experiment): a full barrier before each draw into that target |

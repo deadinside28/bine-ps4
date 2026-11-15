@@ -390,15 +390,17 @@ void NoteRefusal(std::string reason);
 /// The fragment half of PairCompatible, for a multi-stage pipeline whose vertex-class stage is
 /// an export or local program (a domain stage exports the fragment attributes there too). The
 /// caller passes the program that owns the fragment's varying layout and whether it writes
-/// motion vectors.
+/// motion vectors and the emulated clip-distance varying (see BuildVertexStageInfo: only a plain
+/// vertex program writes it; a domain or copy shader has no such output and the fragment module's
+/// shifted inputs would read undefined values).
 /// The stage's bound images the v2 emitter can lower: no MSAA view, no number conversion and no
 /// sharp post op. A stage that samples anything else keeps its old module, because the v2 image
 /// type would not match the view the draw binds. Shared by the pair gate and BB_V2_MULTISTAGE.
 [[nodiscard]] bool StageImagesCompatible(const Shader::Info& stage, std::string& reason);
 
 [[nodiscard]] bool FragmentStageCompatible(
-    const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime, u64 vs_pgm_hash,
-    bool vs_motion_vectors, std::span<const Shader::PsColorBuffer> fs_key_colors,
+    const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime, bool vs_motion_vectors,
+    bool vs_clip_emulation, std::span<const Shader::PsColorBuffer> fs_key_colors,
     const Shader::Profile& profile, const FragmentInterface& v2_fs, std::string& reason);
 
 /// Statistics: a pair was bound to v2 modules, or refused for `reason` after both modules existed.
