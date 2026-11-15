@@ -361,8 +361,9 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
             const u64 alignment = instance.StorageMinAlignment();
             const u64 offset_aligned = Common::AlignDown(offset, alignment);
             const u64 adjust = offset - offset_aligned;
-            // PushData::buf_offsets holds NUM_BUFFERS bytes. The plan accepts a slot above it
-            // only on a host that needs no offsets (BindablePlan); such a bind must skip the
+            // PushData::buf_offsets holds one byte per buffer of the stage, indexed by the
+            // buffer's dense ordinal (BindablePlan caps the count at NUM_BUFFERS on a host that
+            // needs offsets). The guard stays as a defence: a slot past the array has no byte to
             // write, and a nonzero adjust it cannot express falls back to a null range like a
             // mixed pair.
             const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
@@ -580,12 +581,12 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
             return;
         }
         const u64 offset_aligned = Common::AlignDown(offset, alignment);
-        // The module adds PushData::buf_offsets[slot] to every address (spirv_memory.cpp
+        // The module adds PushData::buf_offsets[ordinal] to every address (spirv_memory.cpp
         // BufferAddress), the way the old backend's DefineBufferProperties does, so the
         // descriptor can start at the alignment. A mixed pair's old stage writes the same bytes
         // by its own buffer index; a nonzero offset is only passed when no old stage of this
-        // draw binds buffers.
-        // See the direct path above: a slot past PushData::buf_offsets has no byte to write.
+        // draw binds buffers. The index is the buffer's dense ordinal (the array counts buffers,
+        // not plan slots); the guard only defends a malformed record.
         const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
         const bool offset_ok = adjust == 0 || (V2OffsetsExclusive(pipeline, stage) && offset_fits);
         if (buffer != nullptr && offset_ok) {

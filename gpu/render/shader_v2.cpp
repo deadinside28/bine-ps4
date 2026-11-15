@@ -369,8 +369,12 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
     // BB_V2_REFUSE_TABLE_IMAGE_MODS=1 restores the refusal for an A/B or a rollback.
     bool uses_table_word = false;
     bool has_image_mods = false;
+    u32 num_buffers = 0;
     for (const auto& resource : plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
+        if (resource.kind == ResourceKind::Buffer) {
+            ++num_buffers;
+        }
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a pointer in the user data (a constant table): the binder turns
             // the pointer into a guest buffer and the module reads at the SMRD offset. Only a
@@ -430,15 +434,6 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
             return false;
         }
         has_image_mods |= resource.kind == ResourceKind::Image && resource.image_mods != 0;
-        if (resource.kind == ResourceKind::Buffer && needs_buffer_offsets &&
-            resource.slot >= Shader::NUM_BUFFERS) {
-            // The binder reports the bytes below the storage alignment in
-            // Shader::PushData::buf_offsets, one byte per plan slot below NUM_BUFFERS. A host
-            // whose storage alignment is 4 bytes needs no offsets at all: the module never
-            // reads the array and slots above it bind like any other descriptor.
-            reason = "plan_buffer_offset";
-            return false;
-        }
         // A hull program's tess-factor V# is store-only and unformatted, and the emitter turns
         // those stores into the tessellation level outputs (it refuses any other hull buffer
         // store), so nothing is written to guest memory.
@@ -470,6 +465,14 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
         reason = "plan_table_image_mods";
         return false;
     }
+    if (needs_buffer_offsets && num_buffers > Shader::NUM_BUFFERS) {
+        // The binder reports the bytes below the storage alignment in
+        // Shader::PushData::buf_offsets, one byte per buffer of the stage (the dense ordinal,
+        // not the plan slot: images and samplers advance a slot too). A host whose storage
+        // alignment is 4 bytes needs no offsets at all, so its plans are not capped here.
+        reason = "plan_buffer_offset";
+        return false;
+    }
     reason.clear();
     return true;
 }
@@ -482,11 +485,12 @@ u32 FlatIndex(const GcnV2::Plan::DwordSource& source) {
 
 } // namespace
 
-DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, u32 stage_slot) {
+DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, u32 stage_slot,
+                                 u32 buffer_ordinal) {
     using ResourceKind = GcnV2::Plan::ResourceKind;
     DescriptorBinding descriptor{};
     descriptor.binding = Shader::AbiV2::ResourceBindingForSlot(stage_slot, resource.slot);
-    descriptor.offset_index = Shader::AbiV2::BufferOffsetIndexForSlot(stage_slot, resource.slot);
+    descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(stage_slot, buffer_ordinal);
     descriptor.dwords = u8(resource.dwords);
     descriptor.usage = u16(resource.usage);
     descriptor.sampler_edits = resource.sampler_edits;
@@ -964,6 +968,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     u32 buffer_ordinal = 0;
     for (const auto& resource : translation.plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
+        // A plan slot is a global resource index (images and samplers advance it too); the
+        // push block's 40 offset bytes and the table row's entries count buffers instead.
+        const u32 ordinal = resource.kind == ResourceKind::Buffer ? buffer_ordinal++ : 0;
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a table pointer in the user data: the module reads the guest range
             // at the SMRD offsets, so the binder needs the pointer's flat index and the extent
@@ -982,13 +989,14 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             ++result.elided_tcs_factors;
             continue;
         }
-        DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot);
+        DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot, ordinal);
         if (descriptor.kind == DescriptorKind::Sampler && fragment_class) {
             descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
         }
         if (descriptor.kind == DescriptorKind::StorageBuffer) {
-            // BB_V2_TABLE: the shader's dense buffer ordinal, the order of the row's entries.
-            descriptor.table_index = u8(buffer_ordinal++);
+            // BB_V2_TABLE: the shader's dense buffer ordinal, the order of the row's entries
+            // (TableBufferIndex counts the same Buffer resources, elided ones included).
+            descriptor.table_index = u8(ordinal);
         }
         // The translator's own bindless decision: the module of an image or sampler reads the
         // set-1 array, so the layout must not declare its slot and the binder pushes an index.

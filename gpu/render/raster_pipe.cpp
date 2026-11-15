@@ -1401,9 +1401,9 @@ void Rasterizer::CollectRingBindings(
                                       binding.size};
         }
         // desc_index doubles as the RingBinding index (stage B reports it; a pure-v2 stage has no
-        // v1 buffer list to index). A plan buffer slot outside NUM_BUFFERS is only accepted on a
-        // host whose storage alignment needs no PushData::buf_offsets (BindablePlan), and the
-        // descriptor count stays below the reserved root range by construction.
+        // v1 buffer list to index). A plan buffer slot may sit above NUM_BUFFERS: the push
+        // block's offsets count buffers (the dense ordinal), so the slot number is not the
+        // array index. The descriptor count stays below the reserved root range by construction.
         const bool vsharp_inplace = VsharpInPlace::Enabled();
         const bool vsharp_writable = ShaderV2::VsharpWritableOn();
         const bool vsharp_fmt_null = ShaderV2::VsharpFmtNullOn();

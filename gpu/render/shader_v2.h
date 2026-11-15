@@ -174,7 +174,7 @@ enum class DescriptorKind : u8 {
 struct DescriptorBinding {
     static constexpr u32 FlatNone = 0xFFFFFFFFu;
     u32 binding = 0;        ///< descriptor binding (Shader::AbiV2::ResourceBinding)
-    u32 offset_index = 0;   ///< PushData::buf_offsets index of a StorageBuffer (stage split)
+    u32 offset_index = 0;   ///< PushData::buf_offsets byte (dense buffer ordinal, stage split)
     DescriptorKind kind = DescriptorKind::StorageBuffer;
     u8 dwords = 0;
     u16 usage = 0; ///< GcnV2::Plan::ResourceUsage bits (arrayed, compare, gather-lz)
@@ -268,8 +268,11 @@ struct Generated {
 /// bindless/surface-uv decisions, which the generated module sets). A stage adapter that needs
 /// the draw's T# before the module exists resolves this descriptor's dwords itself
 /// (V2BindTables::Resolve), which is how the image specializations are found.
+/// `buffer_ordinal` is this Buffer's dense position among the plan's Buffer resources -- the
+/// PushData::buf_offsets byte the module adds (Shader::AbiV2::BufferOffsetIndex); callers that
+/// only read the descriptor's dwords leave it at 0.
 [[nodiscard]] DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource,
-                                               u32 stage_slot);
+                                               u32 stage_slot, u32 buffer_ordinal = 0);
 
 /// The vertex program's draw state as the v2 VS module needs it: the fetch shader's attributes
 /// (locations, types, conversions), the old prologue's VGPR ids and the old epilogue's flags.
