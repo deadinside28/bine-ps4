@@ -36,6 +36,8 @@
 #include "shader/profile.h"
 #include "vulkan/instance.h"
 #include "vulkan/staging_pool.h"
+// After the Vulkan headers of the video core (their configuration).
+#include "layer/bblayer_gpu_memory.h"
 
 namespace Vulkan::V2Ready {
 
@@ -145,6 +147,10 @@ struct State {
     std::atomic<bool> modified_images_pending{false};
     std::atomic<u32> registered_image_count{0};
     std::atomic<u64> written_targets_gen{1};
+
+    static constexpr u32 kBackedMemoSlots = 16384;
+    std::unique_ptr<std::atomic<u64>[]> backed_memo;
+    std::atomic<BackingCheckFn> test_backing_fn{nullptr};
 
     u64 harvested_misses = 0;
     bool ready = false;
@@ -697,6 +703,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     created->image_tags.resize(u64(created->image_sets) * ReadyImageWays);
     created->dirty_image_buckets.assign(created->image_sets, 0);
     created->dirty_sampler_buckets.assign(created->sampler_sets, 0);
+    created->backed_memo = std::make_unique<std::atomic<u64>[]>(State::kBackedMemoSlots);
     created->ready = true;
     state = created.release();
 
@@ -1232,12 +1239,125 @@ bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
         if (root + 1 >= ud.size() || root >= root_read_bytes.size() || root_read_bytes[root] == 0) {
             return true;
         }
-        const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFu) << 32);
+        const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
         if (state->ce.Touches(address, root_read_bytes[root])) {
             return true;
         }
     }
     return false;
+}
+
+void NotePageTableUnmapped() noexcept {
+    if (!Available()) {
+        return;
+    }
+    state->warmup_epoch.fetch_add(1, std::memory_order_release);
+    state->invalidation_epoch.fetch_add(1, std::memory_order_release);
+}
+
+bool IsReadyRangeBacked(VAddr addr, u64 size) noexcept {
+    if (size == 0) {
+        return true;
+    }
+    if (!Available()) {
+        return false;
+    }
+    State& s = *state;
+    if (const auto fn = s.test_backing_fn.load(std::memory_order_acquire); fn != nullptr) {
+        return fn(addr, size);
+    }
+    if (s.buffer_cache == nullptr) {
+        return true;
+    }
+    if (!VideoCore::BufferCache::LayerPagedActive()) {
+        return false;
+    }
+    if (addr < Shader::PageTableBase || size > Shader::PageTableSpan ||
+        addr - Shader::PageTableBase > Shader::PageTableSpan - size) {
+        return false;
+    }
+    const u64 gen_mix =
+        (s.buffer_cache->UnmapsQueued() * 0x9E3779B97F4A7C15ull) ^
+        (s.buffer_cache->ReadyMapsQueued() * 0xBF58476D1CE4E5B9ull) ^
+        (BbLayer::GpuMemory::Get().SourceVersion() * 0x94D049BB133111EBull);
+    const u64 gen43 =
+        ((((gen_mix >> 21) ^ (gen_mix & 0x1FFFFFull)) & ((1ull << 43) - 1ull)) | 1ull);
+    const u64 first_rel = (addr - Shader::PageTableBase) >> 16;
+    const u64 last_rel = (addr + size - 1 - Shader::PageTableBase) >> 16;
+    if (last_rel - first_rel <= 8 && s.backed_memo != nullptr) {
+        for (u64 rel = first_rel; rel <= last_rel; ++rel) {
+            const u32 slot = u32(((rel * 0x9E3779B1u) >> 18) & (State::kBackedMemoSlots - 1));
+            const u64 word = s.backed_memo[slot].load(std::memory_order_acquire);
+            if ((word >> 21) == gen43 && (word & 0xFFFFFull) == rel) {
+                if (((word >> 20) & 1ull) == 0) {
+                    return false;
+                }
+                continue;
+            }
+            const bool ok = BbLayer::GpuMemory::Get().IsRangeBackedForPageTable(
+                Shader::PageTableBase + (rel << 16), 1ull << 16);
+            s.backed_memo[slot].store((gen43 << 21) | (u64(ok) << 20) | rel,
+                                      std::memory_order_release);
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return BbLayer::GpuMemory::Get().IsRangeBackedForPageTable(addr, size);
+}
+
+bool StageRootsBacked(u16 root_ptr_mask, std::span<const u32> ud,
+                      std::span<const u32> root_read_bytes) noexcept {
+    if (!Available()) {
+        return false;
+    }
+    if (root_ptr_mask == 0) {
+        return true;
+    }
+    for (u32 root = 0; root < 16; ++root) {
+        if ((root_ptr_mask & (1u << root)) == 0) {
+            continue;
+        }
+        if (root + 1 >= ud.size() || root >= root_read_bytes.size() || root_read_bytes[root] == 0) {
+            return false;
+        }
+        const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
+        if (!IsReadyRangeBacked(address, root_read_bytes[root])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool StageInlineBuffersBacked(std::span<const ShaderV2::DescriptorBinding> descriptors,
+                              std::span<const u32> ud) noexcept {
+    if (!Available()) {
+        return false;
+    }
+    for (const auto& desc : descriptors) {
+        if (desc.kind != ShaderV2::DescriptorKind::StorageBuffer || desc.table_mask != 0 ||
+            desc.dwords < 3) {
+            continue;
+        }
+        std::array<u32, 3> d{};
+        for (u32 j = 0; j < 3; ++j) {
+            if (desc.source[j] == ShaderV2::DescriptorBinding::FlatNone) {
+                d[j] = desc.immediate[j];
+            } else if (desc.source[j] < ud.size()) {
+                d[j] = ud[desc.source[j]];
+            } else {
+                return false;
+            }
+        }
+        const VAddr base = u64(d[0]) | (u64(d[1] & 0xFFu) << 32);
+        const u32 stride = (d[1] >> 16) & 0x3FFFu;
+        const u64 size = stride == 0 ? u64(d[2]) : u64(u32(d[2] * stride));
+        if (base != 0 && size > 0 && size < (64ull << 20) && !IsReadyRangeBacked(base, size)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void NoteImageDeleted(VideoCore::ImageId image_id) {
@@ -1539,6 +1659,12 @@ void NoteMissHandled() noexcept {
 
 void NoteRecordFallback() noexcept {
     stat_record_fallbacks.fetch_add(1, std::memory_order_relaxed);
+}
+
+void SetBackingCheckForUnitTest(BackingCheckFn fn) noexcept {
+    if (state != nullptr) {
+        state->test_backing_fn.store(fn, std::memory_order_release);
+    }
 }
 
 void BumpInvalidationEpochForUnitTest() noexcept {

@@ -226,6 +226,10 @@ u64 BufferCache::LayerTrapFaults() {
     return layer_trap_faults.load(std::memory_order_relaxed);
 }
 
+bool LayerHasPendingTraps() noexcept {
+    return layer_trap_pending.load(std::memory_order_acquire);
+}
+
 bool BufferCache::LayerMirrored(VAddr addr, u64 size) {
     if (size == 0 || !LayerActive()) {
         return false;

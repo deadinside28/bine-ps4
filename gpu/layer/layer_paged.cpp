@@ -591,7 +591,11 @@ void BufferCache::LayerZeroEntries(u64 first, u64 end) {
 }
 
 void BufferCache::LayerNoteReadyMap(VAddr address, u64 size) {
-    if (size == 0 || !Vulkan::ShaderV2::ReadyWanted() || !LayerPagedActive()) {
+    if (size == 0) {
+        return;
+    }
+    ready_maps_queued.fetch_add(1, std::memory_order_release);
+    if (!Vulkan::ShaderV2::ReadyWanted() || !LayerPagedActive()) {
         return;
     }
     std::scoped_lock lk{ready_map_mutex};
@@ -712,9 +716,15 @@ bool BufferCache::LayerPrepareReadyPageTable(bool* out_updated) {
 }
 
 bool BufferCache::LayerHasReadyPageTablePending() const noexcept {
+    if (!LayerPagedActive() || !bda_pagetable_buffer) {
+        return false;
+    }
     return !ready_initial_seeded.load(std::memory_order_acquire) ||
            ready_map_pending.load(std::memory_order_acquire) ||
-           ready_pagetable_dirty.load(std::memory_order_acquire);
+           ready_pagetable_dirty.load(std::memory_order_acquire) ||
+           unmaps_pending.load(std::memory_order_acquire) ||
+           layer_uploads_pending.load(std::memory_order_acquire) ||
+           LayerHasPendingTraps();
 }
 
 } // namespace VideoCore

@@ -45,6 +45,12 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         if (!worker) V2Ready::NoteReadySelection(false, "ce");
         return nullptr;
     }
+    if (!V2Ready::StageRootsBacked(module->ready_root_mask, info.UserData(),
+                                   module->ready_root_bytes) ||
+        !V2Ready::StageInlineBuffersBacked(module->descriptors, info.UserData())) {
+        if (!worker) V2Ready::NoteReadySelection(false, "unbacked");
+        return nullptr;
+    }
     if (!module->ready_resources.empty() &&
         !BbGnmReady::IsStageAdmitted(u32(info.sw_stage), info.pgm_hash, state)) {
         if (!worker) V2Ready::NoteReadySelection(false, "gnm_unadmitted");

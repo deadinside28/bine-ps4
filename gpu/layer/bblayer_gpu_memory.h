@@ -118,6 +118,11 @@ public:
     /// when even va is not in a source.
     std::optional<Span> ResolvePrefix(std::uint64_t va, std::uint64_t size) const;
 
+    /// Lock-free check (no GuestPopulate side effect): every 64 KiB page-table block covering
+    /// [va, va + size) translates to direct memory with an imported GPU GuestSource carrying a
+    /// non-zero device address.
+    bool IsRangeBackedForPageTable(std::uint64_t va, std::uint64_t size) const noexcept;
+
     /// Where [va, va + size) is: in place, in one mirror, or mixed (see Resolution).
     Resolution Resolve(std::uint64_t va, std::uint64_t size) const;
 

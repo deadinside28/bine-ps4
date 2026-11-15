@@ -1170,6 +1170,43 @@ int main() {
                   "BeginDraw accepted stale invalidation_epoch after BumpInvalidationEpoch");
         }
 
+        // 3c) StageRootsBacked / NotePageTableUnmapped checks.
+        {
+            Vulkan::V2Ready::SetBackingCheckForUnitTest(
+                +[](VAddr, u64) -> bool { return false; });
+            Check(!Vulkan::V2Ready::StageRootsBacked(ps_pub.root_ptr_mask, ready_ps_ud,
+                                                     ps_pub.root_read_bytes),
+                  "StageRootsBacked accepted unbacked root pointer");
+            std::vector<u32> unbacked_sub;
+            PutPacket(unbacked_sub, 0x12, &clear_body, 1);
+            const size_t vs_b = unbacked_sub.size();
+            PutShader(unbacked_sub, 0x48, kVsBase, vs_ud);
+            const size_t ps_b = unbacked_sub.size();
+            PutShader(unbacked_sub, 0x08, kPsBase, ready_ps_ud);
+            const size_t b_draw_at = unbacked_sub.size();
+            PutDrawIndex2(unbacked_sub);
+            const u64 b_base = reinterpret_cast<u64>(unbacked_sub.data());
+            BbGnmReady::NoteLibSetReg(b_base + vs_b * sizeof(u32));
+            BbGnmReady::NoteLibSetReg(b_base + ps_b * sizeof(u32));
+            const u64 prev_resolve = BbGnmReady::GetSummary().cp_draws_rejected_resolve;
+            BbGnmReady::ObserveSubmission(unbacked_sub.data(), unbacked_sub.size(), b_base, 107);
+            Check(BbGnmReady::GetSummary().cp_draws_rejected_resolve > prev_resolve,
+                  "unbacked root pointer was not rejected in HandleDrawPacket");
+            Check(!BbGnmReady::BeginDraw(b_base + b_draw_at * sizeof(u32), 107),
+                  "unbacked draw admitted in BeginDraw");
+
+            Vulkan::V2Ready::SetBackingCheckForUnitTest(nullptr);
+            Check(Vulkan::V2Ready::StageRootsBacked(ps_pub.root_ptr_mask, ready_ps_ud,
+                                                    ps_pub.root_read_bytes),
+                  "StageRootsBacked did not recover after clearing unit-test backing hook");
+
+            const u64 unmap_epoch = Vulkan::V2Ready::InvalidationEpoch();
+            Vulkan::V2Ready::NotePageTableUnmapped();
+            Check(Vulkan::V2Ready::InvalidationEpoch() != unmap_epoch &&
+                      !Vulkan::V2Ready::RecordAllowed(unmap_epoch, 0),
+                  "NotePageTableUnmapped did not invalidate previous invalidation_epoch");
+        }
+
         // 4) Turning Ready off disables admission.
         BbGnmReady::SetWantedForTest(0);
         BbGnmReady::ResetForTest();

@@ -243,6 +243,48 @@ std::optional<Span> GpuMemory::ResolvePrefix(std::uint64_t va, std::uint64_t siz
     return Span{source, phys - source->base, va, std::min(covered, limit)};
 }
 
+bool GpuMemory::IsRangeBackedForPageTable(std::uint64_t va, std::uint64_t size) const noexcept {
+    if (size == 0) {
+        return true;
+    }
+    if (!translate || va > ~std::uint64_t{0} - size) {
+        return false;
+    }
+    const std::uint64_t block_size = std::uint64_t{1} << block_shift;
+    const std::uint64_t first = va >> block_shift;
+    const std::uint64_t end = ((va + size - 1) >> block_shift) + 1;
+    for (std::uint64_t block = first; block < end;) {
+        const std::uint64_t bva = block << block_shift;
+        std::uint64_t phys = 0, map_end = 0;
+        if (!translate(bva, &phys, &map_end) || map_end <= bva) {
+            return false;
+        }
+        const MemorySource* source = FindSource(phys, block_size);
+        if (!source || source->device_address == 0 ||
+            source->base + source->size < phys + block_size) {
+            return false;
+        }
+        const std::uint64_t limit =
+            std::min<std::uint64_t>((end - block) << block_shift, source->base + source->size - phys);
+        std::uint64_t covered = map_end - bva;
+        while (covered < limit) {
+            const std::uint64_t at = bva + covered;
+            std::uint64_t next_phys = 0, next_end = 0;
+            if (!translate(at, &next_phys, &next_end) || next_phys != phys + covered ||
+                next_end <= at) {
+                break;
+            }
+            covered = next_end - bva;
+        }
+        const std::uint64_t whole = std::min(covered, limit) >> block_shift;
+        if (whole == 0) {
+            return false;
+        }
+        block += whole;
+    }
+    return true;
+}
+
 Resolution GpuMemory::Resolve(std::uint64_t va, std::uint64_t size) const {
     if (size == 0) {
         return {};
