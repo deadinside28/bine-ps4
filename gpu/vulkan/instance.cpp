@@ -311,8 +311,11 @@ u32 Instance::ForcedWaveSize(vk::ShaderStageFlagBits stage) const {
                                                 ? item
                                                 : item.substr(equals + 1);
             const std::string text{number};
-            const u32 size = u32(std::strtoul(text.c_str(), nullptr, 10));
-            if (size != 32 && size != 64) {
+            char* bine_end = nullptr;
+            const u32 size = u32(std::strtoul(text.c_str(), &bine_end, 10));
+            if (bine_end == text.c_str() || *bine_end != '\0' || (size != 32 && size != 64)) {
+                std::printf("GPU: BB_V2_WAVE: ignoring '%s' (expected 32 or 64)\n",
+                            std::string(item).c_str());
                 continue;
             }
             const auto add = [&out, size](vk::ShaderStageFlagBits forced_stage) {
