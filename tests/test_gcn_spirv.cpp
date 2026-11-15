@@ -3013,6 +3013,78 @@ void TestFragmentClipDistanceEmulation() {
              "emulated clip distances: one demote for the four planes");
 }
 
+void TestKhrManualMovAndIntegerUse() {
+    // A non-flat V_INTERP_MOV_F32 has no host interpolant: the manual path reads the per-vertex
+    // array (selector 0 is P1, not P0; the old frontend's (source + 1) % 3).
+    {
+        GcnInst mov = Make("V_INTERP_MOV_F32", Encoding::VINTRP,
+                           InstCategory::VectorInterpolation);
+        mov.control.vintrp.attr = 0;
+        mov.control.vintrp.chan = 2;
+        Src(mov, 0, OperandField::VectorGPR, 0);
+        Dst(mov, 0, OperandField::VectorGPR, 4);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{mov, end};
+
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Khr;
+        fragment.manual_interpolation = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                      nullptr, nullptr, false, nullptr, nullptr, &fragment)) {
+            return;
+        }
+        Expect(Validate(words), "KHR manual MOV: module validates");
+        Expect(HasDecoration(words, spv::Decoration::PerVertexKHR),
+               "KHR manual MOV: per-vertex array");
+        ExpectEq(CountOpcode(words, spv::Op::OpFSub), 1, "KHR manual MOV: P1 - P0");
+    }
+    // The interpolated VGPR holds raw uint bits: an integer consumer after the manual
+    // interpolation must still validate. AsU32 can only bitcast when the emitter noted the float
+    // type of its OpFma/OpCompositeExtract result (a Turing NVIDIA host, the reason the game's
+    // own shaders reached OpBitwiseAnd with a float operand before this).
+    {
+        GcnInst p1 = Make("V_INTERP_P1_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p1.control.vintrp.attr = 0;
+        p1.control.vintrp.chan = 1;
+        Src(p1, 0, OperandField::VectorGPR, 0);
+        Dst(p1, 0, OperandField::VectorGPR, 4);
+        GcnInst p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p2.control.vintrp.attr = 0;
+        p2.control.vintrp.chan = 1;
+        Src(p2, 0, OperandField::VectorGPR, 1);
+        Dst(p2, 0, OperandField::VectorGPR, 4);
+        GcnInst and_inst = Make("V_AND_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(and_inst, 0, OperandField::VectorGPR, 4);
+        Src(and_inst, 1, OperandField::LiteralConst, 1);
+        Dst(and_inst, 0, OperandField::VectorGPR, 5);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{p1, p2, and_inst, end};
+
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Khr;
+        fragment.manual_interpolation = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                      nullptr, nullptr, false, nullptr, nullptr, &fragment)) {
+            return;
+        }
+        Expect(Validate(words), "KHR manual interp: an integer consumer validates");
+        ExpectEq(CountOpcode(words, spv::Op::OpBitwiseAnd), 1,
+                 "KHR manual interp: the integer consumer is an OpBitwiseAnd");
+    }
+}
+
 GcnInst ScalarMask(u32 dst, u32 mask) {
     GcnInst inst = Make("S_AND_B32", Encoding::SOP2, InstCategory::ScalarALU);
     Src(inst, 0, OperandField::ScalarGPR, dst);
@@ -5311,6 +5383,7 @@ int main() {
     TestFlatMovInterp();
     TestInterpQualifierModes();
     TestKhrManualInterpolation();
+    TestKhrManualMovAndIntegerUse();
     TestVertexClipDistanceEmulation();
     TestFragmentClipDistanceEmulation();
     TestTypedBufferFormats();

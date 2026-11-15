@@ -74,6 +74,31 @@ bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
                       std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers,
                       bool& force_degamma);
 
+/// Whether the vertex module writes the emulated clip-distance varying: the user clip planes it
+/// lowers and the ClipDistance slots of the draw's export map, the same two sources
+/// BuildVertexStageInfo fills it from. The pair gate uses this one predicate, so the fragment
+/// stage cannot refuse a producer that does write the varying (or read one that does not).
+bool VertexEmulatesClipDistances(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
+                                 const Gcn::VsOutputControl& output_control) {
+    if (info.hw_stage != Shader::HwStage::Vertex ||
+        info.sw_stage != Shader::SwStage::Vertex) {
+        return false;
+    }
+    if ((runtime.hw.vs.user_clip_plane_mask & 0x3Fu) != 0) {
+        return true;
+    }
+    const GcnV2::Spirv::VertexExportMap exports =
+        GcnV2::Spirv::VertexExportMapFromControl(output_control);
+    for (const auto& position : exports.position) {
+        for (const auto& slot : position) {
+            if (slot.output == GcnV2::Spirv::ExportOutput::ClipDistance) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
@@ -164,6 +189,9 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     const bool clip_emulation = profile.needs_clip_distance_emulation &&
                                 info.hw_stage == Shader::HwStage::Vertex &&
                                 info.sw_stage == Shader::SwStage::Vertex;
+    out.clip_distance_emulation =
+        profile.needs_clip_distance_emulation &&
+        VertexEmulatesClipDistances(info, runtime, output_control);
     if (out.user_clip_plane_mask != 0) {
         if (clip_emulation) {
             if ((out.user_clip_plane_mask >> GcnV2::Spirv::EmulatedClipDistanceCount) != 0) {
@@ -172,7 +200,6 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
                 reason = "vs_clip_planes";
                 return false;
             }
-            out.clip_distance_emulation = true;
         }
         if (clip_planes.size() < out.user_clip_planes.size()) {
             reason = "vs_clip_planes";
@@ -208,7 +235,6 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
                         reason = "vs_clip_index";
                         return false;
                     }
-                    out.clip_distance_emulation = true;
                 } else if (slot.output == GcnV2::Spirv::ExportOutput::CullDistance) {
                     if (!clip_emulation) {
                         reason = "vs_clip_emulation";
@@ -1141,7 +1167,8 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
 bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                     const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
                     std::span<const Shader::PsColorBuffer> fs_key_colors,
-                    const Shader::Profile& profile, u32 v2_stages,
+                    const Shader::Profile& profile,
+                    const Gcn::VsOutputControl& vs_output_control, u32 v2_stages,
                     const FragmentInterface& v2_fs_iface, std::string& reason) {
     if (vs.hw_stage != Shader::HwStage::Vertex || fs.hw_stage != Shader::HwStage::Fragment) {
         reason = "stage";
@@ -1165,12 +1192,11 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     }
     // The fragment module's emulated clip distances need the plain vertex module's varying at
     // Location 0 and its one-location shift; the fragment state's flag is the draw's (the same
-    // registers both stages read). A hull/export producer never writes it.
+    // registers both stages read). A hull/export producer never writes it. The same predicate
+    // BuildVertexStageInfo uses keeps the two stages from disagreeing.
     const bool vs_clip_emulation =
-        profile.needs_clip_distance_emulation && vs.hw_stage == Shader::HwStage::Vertex &&
-        vs.sw_stage == Shader::SwStage::Vertex &&
-        (vs_runtime.hw.vs.user_clip_plane_mask != 0 ||
-         vs.stores.GetAny(Shader::IR::Attribute::ClipDistance));
+        profile.needs_clip_distance_emulation &&
+        VertexEmulatesClipDistances(vs, vs_runtime, vs_output_control);
     return FragmentStageCompatible(fs, fs_runtime, vs_runtime.hw.vs.motion_vectors,
                                    vs_clip_emulation, fs_key_colors, profile, v2_fs_iface, reason);
 }

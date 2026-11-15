@@ -14,7 +14,7 @@ LimitsMode Mode() {
     static const LimitsMode mode = [] {
         const char* const bine_value = bb_env("BB_EMULATE_NV_LIMITS");
         LimitsMode selected = LimitsMode::Off;
-        if (bine_value != nullptr && std::strncmp(bine_value, "turing", 6) == 0) {
+        if (bine_value != nullptr && std::strcmp(bine_value, "turing") == 0) {
             selected = LimitsMode::Turing;
         } else if (bb_env_on("BB_EMULATE_NV_LIMITS")) {
             selected = LimitsMode::Pascal;
