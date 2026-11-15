@@ -107,7 +107,8 @@ struct State {
     std::atomic<u64> unknown_tick{0};
     // Statistics (per frame line).
     std::atomic<u64> checks{0}, waits{0}, wait_cycles{0}, resolved{0}, skipped{0}, unknown{0},
-        lost{0};
+        lost{0}, probe_ok{0}, probe_bad{0};
+    u32 logged = 0;
 };
 
 State& GetState() {
@@ -124,7 +125,7 @@ void RaiseUnknown(State& s, u64 tick) {
 /// Notes one draw's reads: the SRT roots its S_LOADs read (bounded by V2Ready::RootSpans at
 /// compile time) and the raw V# buffers of its plan, resolved from the same user data and tables
 /// the GPU will read. False when a read cannot be bounded.
-bool NoteEntry(Ranges& ranges, const Entry& e) {
+bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe) {
     for (const auto* stage : e.pipeline->GetStages()) {
         if (!stage) {
             continue;
@@ -151,6 +152,7 @@ bool NoteEntry(Ranges& ranges, const Entry& e) {
             const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
             if (address != 0) {
                 ranges.Note(address, bytes, e.tick);
+                probe = address;
             }
         }
         for (const auto& desc : e.pipeline->V2Descriptors(st)) {
@@ -233,6 +235,8 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
         s.cursor = head - RingSize;
         RaiseUnknown(s, s.ring[s.cursor & (RingSize - 1)].tick);
     }
+    VAddr probe = 0;
+    u64 probe_tick = 0;
     for (; s.cursor < head; ++s.cursor) {
         const Entry& e = s.ring[s.cursor & (RingSize - 1)];
         if (e.tick <= done) {
@@ -240,14 +244,34 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
             continue; // the GPU has run it: its reads are over
         }
         s.resolved.fetch_add(1, std::memory_order_relaxed);
-        if (!NoteEntry(s.ranges, e)) {
+        VAddr root = 0;
+        if (!NoteEntry(s.ranges, e, root)) {
             s.unknown.fetch_add(1, std::memory_order_relaxed);
             RaiseUnknown(s, e.tick);
+        } else if (root != 0) {
+            probe = root;
+            probe_tick = e.tick;
         }
     }
     u64 newest = s.ranges.Newest(address, size, done);
     if (const u64 unknown = s.unknown_tick.load(std::memory_order_relaxed); unknown > done) {
         newest = std::max(newest, unknown);
+    }
+    if (ShaderV2::ReadyLog()) {
+        // Self-check of the live table: a root just noted must be found again at its tick.
+        if (probe != 0) {
+            (s.ranges.Newest(probe, 4, done) >= probe_tick ? s.probe_ok : s.probe_bad)
+                .fetch_add(1, std::memory_order_relaxed);
+        }
+        if (s.logged < 24) {
+            ++s.logged;
+            std::printf("Ready CPU-write check: %#llx+%llu, done tick %llu, queued Ready draws up "
+                        "to tick %llu, overlap tick %llu\n",
+                        (unsigned long long)address, (unsigned long long)size,
+                        (unsigned long long)done,
+                        (unsigned long long)(head ? s.ring[(head - 1) & (RingSize - 1)].tick : 0),
+                        (unsigned long long)newest);
+        }
     }
     return newest > done ? newest : 0;
 }
@@ -270,11 +294,14 @@ void PrintSummary() {
     const u64 skipped = s.skipped.exchange(0, std::memory_order_relaxed);
     const u64 unknown = s.unknown.exchange(0, std::memory_order_relaxed);
     const u64 lost = s.lost.exchange(0, std::memory_order_relaxed);
+    const u64 probe_ok = s.probe_ok.exchange(0, std::memory_order_relaxed);
+    const u64 probe_bad = s.probe_bad.exchange(0, std::memory_order_relaxed);
     std::printf("Ready CPU-write waits (%s): %llu checks, %llu waits (%.1f Mcycles); draws resolved "
-                "%llu, already run %llu, unbounded %llu, lost %llu\n",
+                "%llu, already run %llu, unbounded %llu, lost %llu; self-check %llu ok %llu bad\n",
                 RangesWanted() ? "ranges" : "finish", (unsigned long long)checks,
                 (unsigned long long)waits, double(cycles) / 1e6, (unsigned long long)resolved,
-                (unsigned long long)skipped, (unsigned long long)unknown, (unsigned long long)lost);
+                (unsigned long long)skipped, (unsigned long long)unknown, (unsigned long long)lost,
+                (unsigned long long)probe_ok, (unsigned long long)probe_bad);
 }
 
 } // namespace Vulkan::V2ReadyReads
