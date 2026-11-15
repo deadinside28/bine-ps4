@@ -140,6 +140,14 @@ public:
     u32 SubgroupSize() const {
         return subgroup_size;
     }
+    /// Match the requirement actually attached by Pipelines::WaveSize, including stages
+    /// on which the driver only accepts its native default (RADV vertex/tess/geometry).
+    u32 SubgroupSize(vk::ShaderStageFlagBits stage) const {
+        if (emulates_nv_limits) {
+            return IsSubgroupSize32Supported(stage) ? 32u : vk11_props.subgroupSize;
+        }
+        return IsSubgroupSize64Supported(stage) ? 64u : vk11_props.subgroupSize;
+    }
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
     }
