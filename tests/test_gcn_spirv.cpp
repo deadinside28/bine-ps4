@@ -4265,6 +4265,10 @@ void TestDataShareCounter() {
                            words, &error, nullptr, 32, &info) && Validate(words),
            "GDS counter: split wave64 append/consume validates");
 
+    Expect(!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+                            words, &error, nullptr, 32) && error.reason == "wave32_fragment_gds",
+           "GDS counter: fragment helper election is refused in wave32");
+
     // The ordered form has stronger ordering than the relaxed counter update; it must stay a
     // refusal even though the plain append/consume now lower.
     GcnInst ordered = MakeDs("DS_ORDERED_COUNT", 4, 0x04);
