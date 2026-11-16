@@ -22,6 +22,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bbport_toggles.h"
@@ -432,7 +433,8 @@ void LookupPublishedWithImages(u64 pgm_addr, u32 sw_stage,
     }
 }
 
-void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) noexcept {
+void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, u64 buf_start,
+                      u64 buf_end) noexcept {
     guest_draw_addr &= kAddressMask;
     if (guest_draw_addr == 0) {
         return;
@@ -446,6 +448,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
     const bool have_vs = ReadStageHeader(m, kVsBlock, vs_pgm, vs_ud);
     const bool have_ps = ReadStageHeader(m, kPsBlock, ps_pgm, ps_ud);
     if (!have_vs && !have_ps) {
+        Vulkan::V2ReadyCensus::NoteNoStageHeader(vs_pgm, ps_pgm);
         return;
     }
 
@@ -459,6 +462,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
                                   cand.ps_variants, cand.ps_count);
     }
     if (cand.vs_count == 0 && cand.ps_count == 0) {
+        if (Vulkan::V2ReadyCensus::Enabled()) {
+            Vulkan::V2ReadyCensus::NoteNoCandidate(vs_pgm, ps_pgm, {}, {});
+        }
         return;
     }
 
@@ -477,10 +483,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
     ChunkList draw_chunks;
     const u16 vs_valid_ud = have_vs ? ValidUdMask(m, kVsBlock + kStageHeaderWords) : 0;
     const u16 ps_valid_ud = have_ps ? ValidUdMask(m, kPsBlock + kStageHeaderWords) : 0;
+    const bool census = Vulkan::V2ReadyCensus::Enabled();
+    constexpr u32 kMaxCensusEntries = 64;
+    std::array<Vulkan::V2ReadyCensus::UntrappedEntry, kMaxCensusEntries> census_entries{};
+    u32 census_count = 0;
 
     const auto collect_chunks = [&](const PublishedVariant& v,
                                     const std::array<u32, kUserDataDwords>& ud,
-                                    u16 valid_ud_mask) -> bool {
+                                    u16 valid_ud_mask, u16 lib_mask) -> bool {
         const u16 need_ud = v.sharp_ud_mask | ExpandPairMask(v.root_ptr_mask);
         if ((valid_ud_mask & need_ud) != need_ud) {
             return true;
@@ -500,8 +510,24 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
                 const u64 ptr =
                     (u64(ud[src]) | (u64(ud[src + 1]) << 32)) & kAddressMask;
                 if (ptr != 0) {
-                    if (!draw_chunks.Add(ptr + slot.binding.table_offset[i], sizeof(u32))) {
+                    const u64 table = ptr + slot.binding.table_offset[i];
+                    if (!draw_chunks.Add(table, sizeof(u32))) {
                         return false;
+                    }
+                    // BB_V2_READY_CENSUS: which SRT word each 64 KiB chunk comes from, and
+                    // whether the UD pair naming it was written by an intercepted libGnm call.
+                    if (census && census_count < kMaxCensusEntries) {
+                        const bool lib = (lib_mask & (3u << src)) == (3u << src);
+                        census_entries[census_count++] = Vulkan::V2ReadyCensus::UntrappedEntry{
+                            .table_addr = table,
+                            .chunk_addr = table & ~u64{0xFFFF},
+                            .pgm_hash = v.pgm_hash,
+                            .pgm_addr = u32(v.pgm_addr),
+                            .sw_stage = v.sw_stage,
+                            .ud_source = src,
+                            .from_lib = lib,
+                            .in_buffer = table >= buf_start && table < buf_end,
+                        };
                     }
                 }
             }
@@ -510,13 +536,13 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
     };
 
     for (u32 i = 0; i < cand.vs_count; ++i) {
-        if (!collect_chunks(cand.vs_variants[i], vs_ud, vs_valid_ud)) {
+        if (!collect_chunks(cand.vs_variants[i], vs_ud, vs_valid_ud, m.vs_ud_lib_mask)) {
             g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
     for (u32 i = 0; i < cand.ps_count; ++i) {
-        if (!collect_chunks(cand.ps_variants[i], ps_ud, ps_valid_ud)) {
+        if (!collect_chunks(cand.ps_variants[i], ps_ud, ps_valid_ud, m.ps_ud_lib_mask)) {
             g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -524,6 +550,35 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp) 
 
     if (!ChunksAllTrapped(draw_chunks.chunks.data(), draw_chunks.count)) {
         g_cp_draws_rejected_untrapped.fetch_add(1, std::memory_order_relaxed);
+        if (census) {
+            std::array<Vulkan::V2ReadyCensus::UntrappedEntry, kMaxCensusEntries> failing{};
+            u32 failing_count = 0;
+            for (u32 i = 0; i < census_count && failing_count < kMaxCensusEntries; ++i) {
+                const auto& e = census_entries[i];
+                if (!BbMem::ChunkEpoch::Trapped(e.chunk_addr, u64{1} << BbMem::ChunkEpoch::Shift)) {
+                    failing[failing_count++] = e;
+                }
+            }
+            for (u32 i = 0; i < draw_chunks.count && failing_count < kMaxCensusEntries; ++i) {
+                const u64 chunk = u64(draw_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift;
+                if (BbMem::ChunkEpoch::Trapped(chunk, u64{1} << BbMem::ChunkEpoch::Shift)) {
+                    continue;
+                }
+                bool covered = false;
+                for (u32 j = 0; j < failing_count; ++j) {
+                    if (failing[j].chunk_addr == chunk) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered) {
+                    // The 4-byte SRT word crossed into this chunk; no ref names it exactly.
+                    failing[failing_count++] = Vulkan::V2ReadyCensus::UntrappedEntry{
+                        .table_addr = 0, .chunk_addr = chunk};
+                }
+            }
+            Vulkan::V2ReadyCensus::NoteUntrapped(failing.data(), failing_count);
+        }
         return;
     }
 
@@ -848,7 +903,9 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
         }
 
         if (op == Op::DrawIndex2 || op == Op::DrawIndexAuto || op == Op::DrawIndexOffset2) {
-            HandleDrawPacket(m, pkt_guest, submit_stamp);
+            const u64 bine_buf_start = guest_dcb & kAddressMask;
+            HandleDrawPacket(m, pkt_guest, submit_stamp, bine_buf_start,
+                             bine_buf_start + u64(dword_count) * sizeof(u32));
         }
 
         at += 1 + body_words;
@@ -1142,6 +1199,7 @@ void Report() noexcept {
         static_cast<unsigned long long>(s.draws_rejected_mismatch),
         static_cast<unsigned long long>(s.draws_rejected_stage),
         static_cast<unsigned long long>(s.draws_rejected_unready));
+    Vulkan::V2ReadyCensus::Report();
 }
 
 void ResetForTest() noexcept {

@@ -3,6 +3,7 @@
 #include "render/v2_ready_gate.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "render/bindless.h"
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
@@ -19,6 +20,7 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
         if (out_reason != nullptr) {
             *out_reason = reason;
         }
+        V2ReadyCensus::NoteGateReject(reason);
         return false;
     };
     if (!pipeline.UsesReady()) return true;

@@ -26,6 +26,7 @@
 #include "render/shader_v2_input.h"
 #include "render/v2_float_modes.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "render/v2_ready_gate.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
@@ -34,6 +35,20 @@
 #include "vulkan/shader_module.h"
 
 namespace Vulkan {
+
+namespace {
+/// A v2 translator refusal class for the pipeline census (the detail stays in the program
+/// registry). The Ready-specific classes first, then the generic module refusals.
+ShaderV2::ReadyRefusal RefusalClass(std::string_view text) noexcept {
+    if (text.starts_with("ready_mode")) return ShaderV2::ReadyRefusal::ReadyMode;
+    if (text.starts_with("ready_resource")) return ShaderV2::ReadyRefusal::ReadyResource;
+    if (text.starts_with("ready_memory")) return ShaderV2::ReadyRefusal::ReadyMemory;
+    if (text.starts_with("ready_dynamic")) return ShaderV2::ReadyRefusal::ReadyDynamic;
+    if (text.starts_with("ready_sharp_source")) return ShaderV2::ReadyRefusal::ReadySharpSource;
+    if (text == "invalid" || text.starts_with("invalid:")) return ShaderV2::ReadyRefusal::Invalid;
+    return ShaderV2::ReadyRefusal::ModuleOther;
+}
+} // namespace
 
 void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u32> code,
                                     u64 stage_state,
@@ -196,6 +211,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_ready_root_masks.fill(0);
     selection.v2_ready_root_bytes = {};
     selection.v2_ready_has_images = false;
+    selection.ready_refusal = ShaderV2::ReadyRefusal::NotV2;
+    selection.ready_refusal_stage = 0xFF;
     if (!GcnV2::Inject::Active()) {
         // A one-time look at the mods: which programs carry an injection, while the old path
         // is what runs. Never a per-draw filesystem lookup.
@@ -220,6 +237,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     const auto* fs = selection.infos[u32(Shader::SwStage::Fragment)];
     using Vgt = Gcn::ShaderStageEnable::VgtStages;
     if (regs.stage_enable.raw != Vgt::Vs) {
+        selection.ready_refusal = ShaderV2::ReadyRefusal::StageMode;
+        selection.ready_refusal_stage = 0xFF;
         // BB_V2_MULTISTAGE: the LsHs and EsGs configurations translate as a whole pipeline (the
         // local/export program as the vertex stage, the hull/domain or geometry programs around
         // it). The combined LsHsEsGs configuration is not modelled yet.
@@ -241,6 +260,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         return;
     }
     if (vs == nullptr) {
+        selection.ready_refusal = ShaderV2::ReadyRefusal::MissingStage;
+        selection.ready_refusal_stage = 0xFF;
         const std::string reason = fs == nullptr ? "missing_stage_both" : "missing_stage_vs";
         if (!worker) {
             ShaderV2::NotePair(false, reason);
@@ -264,6 +285,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         regs.vs_output_control, regs.clip_user_data, vs_code, vs_state_hash, &vs_state, nullptr,
         &vs_float_modes, vs_reason);
     if (!vs_state_ok) {
+        selection.ready_refusal = ShaderV2::ReadyRefusal::VsState;
+        selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
         // A copy: the pair detail below names the reason for a not_generated draw.
         if (!worker) {
             ShaderV2::NoteRefusal(vs_reason);
@@ -286,6 +309,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         }
     }
     vs_state_hash = GcnV2::Inject::StageState(injection, vs_state_hash);
+    if (injection != nullptr) {
+        selection.ready_refusal = ShaderV2::ReadyRefusal::Injection;
+        selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+    }
     if (fs == nullptr) {
         // A draw with no fragment program: the old pipeline has no fragment stage either, and a
         // v2 vertex module alone can drive the same depth-only pass. The absent stage is the old
@@ -309,19 +336,39 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             ShaderV2::StageHash(vs->pgm_hash, u32(vs->sw_stage), vs_state_hash));
         const auto* vs_module =
             ShaderV2::Allowed(vs->pgm_hash) ? FindV2ModuleByKey(vs_key) : nullptr;
-        if (!selection.motion && !selection.indirect && injection == nullptr &&
-            key.prim_type != Gcn::PrimitiveType::RectList &&
-            key.prim_type != Gcn::PrimitiveType::QuadList) {
+        ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
+        const bool ready_attempt = !selection.motion && !selection.indirect &&
+                                   injection == nullptr &&
+                                   key.prim_type != Gcn::PrimitiveType::RectList &&
+                                   key.prim_type != Gcn::PrimitiveType::QuadList;
+        if (!ready_attempt) {
+            if (selection.motion) {
+                selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
+            } else if (selection.indirect) {
+                selection.ready_refusal = ShaderV2::ReadyRefusal::Indirect;
+            } else if (injection != nullptr) {
+                selection.ready_refusal = ShaderV2::ReadyRefusal::Injection;
+            } else {
+                selection.ready_refusal = ShaderV2::ReadyRefusal::RowTessellation;
+            }
+            selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+        } else {
             u64 ready_key = 0;
             if (const auto* ready = ReadyVertexModule(*vs, vs_code, vs_state_hash, vs_state,
                                                       vs_float_modes, worker, ready_key,
-                                                      vs_pulled)) {
+                                                      vs_pulled, &ready_refusal)) {
                 vs_module = ready;
                 vs_key = ready_key;
+            } else {
+                selection.ready_refusal = ready_refusal;
+                selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
             }
         }
         if (vs_module == nullptr) {
             refuse_vertex("missing_ps_not_generated:vs " + ShaderV2::ModuleRefusal(vs_key));
+            if (selection.ready_refusal == ShaderV2::ReadyRefusal::Unknown) {
+                selection.ready_refusal = ShaderV2::ReadyRefusal::NoModule;
+            }
             return;
         }
         // A draw whose clip distances are emulated (a host without clip distances, user clip
@@ -339,7 +386,11 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_backing[u32(Shader::SwStage::Vertex)] =
             old_hashes[u32(Shader::SwStage::Vertex)];
         key.v2_stages = 1u << u32(Shader::SwStage::Vertex);
-        if (vs_module->ready) key.v2_stages |= Shader::AbiV2::ReadyStageBit;
+        if (vs_module->ready) {
+            key.v2_stages |= Shader::AbiV2::ReadyStageBit;
+            selection.ready_refusal = ShaderV2::ReadyRefusal::None;
+            selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+        }
         if (vs_module->ready && vs_pulled) key.v2_stages |= Shader::AbiV2::VertexPullStageBit;
         if (vs_module->uses_flat_ud) {
             key.v2_stages |= Shader::AbiV2::FlatStageBit(u32(Shader::SwStage::Vertex));
@@ -387,7 +438,15 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         }
         ShaderV2::NotePair(false, reason);
         ShaderV2::NotePairDraw(vs->pgm_hash, fs->pgm_hash, std::move(reason));
+        if (selection.ready_refusal == ShaderV2::ReadyRefusal::Unknown ||
+            selection.ready_refusal == ShaderV2::ReadyRefusal::NotV2) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::ModuleOther;
+        }
     };
+    if (vs_state_ok) {
+        selection.ready_refusal = ShaderV2::ReadyRefusal::Unknown;
+        selection.ready_refusal_stage = 0xFF;
+    }
     if (!worker) {
         CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code, vs_state_hash,
                         vs_state_ok ? &vs_state : nullptr, nullptr, vs_float_modes, injection);
@@ -406,6 +465,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         regs.vs_output_control, regs.clip_user_data, fs_code, fs_state_hash, nullptr, &fs_state,
         &fs_float_modes, fs_reason);
     if (!fs_state_ok) {
+        if (vs_state_ok) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::FsState;
+            selection.ready_refusal_stage = u32(Shader::SwStage::Fragment);
+        }
         if (!worker) {
             ShaderV2::NoteRefusal(fs_reason);
         }
@@ -515,13 +578,18 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         fs_key = fs_table_key;
     }
     bool ready_pair = false;
-    if (vs_state_ok && fs_state_ok && !selection.motion && !selection.indirect &&
-        injection == nullptr && !row_crosses_generated_tessellation) {
+    const bool ready_attempt = vs_state_ok && fs_state_ok && !selection.motion &&
+                               !selection.indirect && injection == nullptr &&
+                               !row_crosses_generated_tessellation;
+    if (ready_attempt) {
         u64 ready_vs_key = 0, ready_fs_key = 0;
+        ShaderV2::ReadyRefusal vs_refusal = ShaderV2::ReadyRefusal::Unknown;
+        ShaderV2::ReadyRefusal fs_refusal = ShaderV2::ReadyRefusal::Unknown;
         const auto* ready_vs = ReadyVertexModule(*vs, vs_code, vs_state_hash, vs_state,
-                                                 vs_float_modes, worker, ready_vs_key, vs_pulled);
+                                                 vs_float_modes, worker, ready_vs_key, vs_pulled,
+                                                 &vs_refusal);
         const auto* ready_fs = ReadyModule(*fs, fs_code, fs_state_hash, nullptr, &fs_state,
-                                           fs_float_modes, worker, ready_fs_key);
+                                           fs_float_modes, worker, ready_fs_key, &fs_refusal);
         if (ready_vs && ready_fs) {
             vs_module = ready_vs;
             fs_module = ready_fs;
@@ -529,7 +597,24 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             fs_key = ready_fs_key;
             table_pair = false;
             ready_pair = true;
+        } else if (ready_vs == nullptr) {
+            selection.ready_refusal = vs_refusal;
+            selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+        } else {
+            selection.ready_refusal = fs_refusal;
+            selection.ready_refusal_stage = u32(Shader::SwStage::Fragment);
         }
+    } else if (vs_state_ok && fs_state_ok) {
+        if (selection.motion) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
+        } else if (selection.indirect) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::Indirect;
+        } else if (injection != nullptr) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::Injection;
+        } else {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::RowTessellation;
+        }
+        selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
     }
     // Under pure v2 there is no old module to fall back to: a stage the front end filled
     // (selection.infos, not selection.modules, which TryV2Stages has not filled yet) needs its v2
@@ -592,6 +677,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
                     (ready_pair && vs_pulled ? Shader::AbiV2::VertexPullStageBit : 0u);
     selection.v2_table_draw_id = table_pair && table_draw_id;
     if (ready_pair) {
+        selection.ready_refusal = ShaderV2::ReadyRefusal::None;
         selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;
         selection.v2_ready_stage_states[u32(Shader::SwStage::Fragment)] = fs_module->stage_state;
         selection.v2_ready_root_masks[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_mask;
