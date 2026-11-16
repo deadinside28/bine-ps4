@@ -17,8 +17,10 @@
 #include "gcn/formats.h"
 #include "gcn/sharps.h"
 #include "render/shader_v2.h"
-#include "shader/frontend/fetch_shader.h"
 #include "render/v2_stage_info.h"
+#include "render/v2_vsharp_bind.h"
+#include "shader/abi_v2/bindings.h"
+#include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/profile.h"
 // RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
@@ -139,6 +141,35 @@ u32 CountOpcode(std::span<const u32> words, u32 opcode) {
         at += length;
     }
     return count;
+}
+
+bool HasDescriptorBinding(std::span<const u32> words, u32 set, u32 binding) {
+    constexpr u32 OpDecorate = 71;
+    constexpr u32 DecorationBinding = 33;
+    constexpr u32 DecorationDescriptorSet = 34;
+    for (size_t at = 5; at + 3 < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        if ((words[at] & 0xffffu) == OpDecorate && words[at + 2] == DecorationDescriptorSet &&
+            words[at + 3] == set) {
+            const u32 target = words[at + 1];
+            for (size_t other = 5; other + 3 < words.size();) {
+                const u32 other_length = words[other] >> 16;
+                if (other_length == 0 || other + other_length > words.size()) {
+                    break;
+                }
+                if ((words[other] & 0xffffu) == OpDecorate && words[other + 1] == target &&
+                    words[other + 2] == DecorationBinding && words[other + 3] == binding) {
+                    return true;
+                }
+                other += other_length;
+            }
+        }
+        at += length;
+    }
+    return false;
 }
 
 Shader::HwFragmentRuntimeInfo FragmentInfo() {
@@ -290,6 +321,16 @@ u64 DsSwizzle(u32 offset0, u32 offset1, u32 vaddr, u32 vdst) {
     return (0x36ull << 26) | (53ull << 18) | (u64(offset0 & 0xFFu)) |
            (u64(offset1 & 0xFFu) << 8) | (u64(vaddr & 0xFFu) << 32) |
            (u64(vdst & 0xFFu) << 56);
+}
+
+/// MUBUF 64-bit encoding (encoding 0x38): buffer_load/store/atomic with VADDR, VDATA, SRSRC, SOFFSET.
+u64 Mubuf(u32 opcode, u32 vaddr, u32 vdata, u32 srsrc_group, u32 soffset, u32 offset = 0,
+          bool offen = false) {
+    u64 word = (0x38ull << 26) | (u64(opcode & 0x7Fu) << 18) | u64(offset & 0xFFFu) |
+               (offen ? (1ull << 12) : 0ull);
+    word |= (u64(vaddr & 0xFFu) << 32) | (u64(vdata & 0xFFu) << 40) |
+            (u64(srsrc_group & 0x1Fu) << 48) | (u64(soffset & 0xFFu) << 56);
+    return word;
 }
 
 void Append(std::vector<u32>& words, u32 instruction) {
@@ -495,6 +536,46 @@ void TestModuleStageStateFragmentClass() {
     ExpectEq(u32(uint_sharp.GetViewType(false)), u32(sint_sharp.GetViewType(false)),
              "class: v1 image type is the same");
     Expect(uint_sharp.DstSelect() == sint_sharp.DstSelect(), "class: v1 dst_select is the same");
+}
+
+/// A host without fragment barycentrics (Pascal) has no exact interpolation of an integer
+/// attribute. The stage used to refuse such programs (fs_integer_interp); the v2 IR pass applies
+/// the old backend's scale instead, so the stage builds and its flag is module content: a module
+/// built with it must not be reused by a host without it.
+void TestIntegerInterpolationStage() {
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    std::vector<u32> code;
+    Append(code, Vintrp(OpV_INTERP_P2_F32, 0, 4, 0, 0)); // Param 0, smooth (v0 = barycentric I)
+    Append(code, Sopp(OpS_END_PGM));
+
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(Shader::HwStage::Fragment, Shader::SwStage::Fragment);
+    runtime.hw.fs.addr_flags.persp_center_ena = 1;
+    runtime.hw.fs.num_inputs = 1;
+    runtime.hw.fs.inputs[0].param_index = 0;
+    const Shader::Profile plain{};
+    Shader::Profile pascal = plain;
+    pascal.needs_integer_interpolation_fix = true;
+    const auto params = Shader::ShaderParams{
+        std::span<const u32, 16>{user_data}, std::span<const u32>{code}, 0x1A7E2ull};
+    Shader::Info info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, params};
+    Expect(Vulkan::PopulateInfoFromV2(info, code, runtime, plain), "integer interp: populates");
+
+    GcnV2::Spirv::FragmentStageInfo stage{};
+    std::string reason;
+    Expect(Vulkan::ShaderV2::BuildFragmentStageInfo(info, runtime, pascal, code, stage, reason),
+           "integer interp: a Pascal host builds the stage (no fs_integer_interp refusal)");
+    Expect(stage.integer_interpolation_fix, "integer interp: the stage asks for the IR fix");
+
+    GcnV2::Spirv::FragmentStageInfo plain_stage{};
+    Expect(Vulkan::ShaderV2::BuildFragmentStageInfo(info, runtime, plain, code, plain_stage,
+                                                    reason),
+           "integer interp: a host with barycentrics builds the stage");
+    Expect(!plain_stage.integer_interpolation_fix,
+           "integer interp: the other host does not ask for it");
+    Expect(Vulkan::ShaderV2::FragmentStageHash(stage) !=
+               Vulkan::ShaderV2::FragmentStageHash(plain_stage),
+           "integer interp: the flag is part of the stage hash");
 }
 
 /// A fetch attribute's exact number format and conversion are module content beyond v1's number
@@ -820,6 +901,81 @@ void TestV2GenerateWaveSize() {
     }
 }
 
+/// `BB_V2_VSHARP_WRITABLE`: a store-only unformatted Hull (TCS) tess-factor V# lowers directly to
+/// gl_TessLevel* outputs, so `ShaderV2::Generate` elides its StorageBuffer descriptor, emits no
+/// set-0 binding, counts `elided_tcs_factors == 1`, and `StageNeedsStorageBuffers` stays false.
+void TestHullWritableFactorElision() {
+    GcnV2::Plan::Resource res{};
+    res.kind = GcnV2::Plan::ResourceKind::Buffer;
+    res.usage = GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore;
+    Expect(Vulkan::VsharpBind::IsElidedHullFactorResource(res, GcnV2::Spirv::Stage::Hull),
+           "hull factor elision: store-only unformatted Hull buffer eligible");
+    for (const u32 extra :
+         {u32(GcnV2::Plan::UsageLoad), u32(GcnV2::Plan::UsageRead),
+          u32(GcnV2::Plan::UsageAtomic), u32(GcnV2::Plan::UsageFormatted)}) {
+        GcnV2::Plan::Resource blocked = res;
+        blocked.usage |= extra;
+        Expect(!Vulkan::VsharpBind::IsElidedHullFactorResource(blocked, GcnV2::Spirv::Stage::Hull),
+               "hull factor elision: read/load/atomic/formatted disqualifies");
+    }
+    Expect(!Vulkan::VsharpBind::IsElidedHullFactorResource(res, GcnV2::Spirv::Stage::Vertex),
+           "hull factor elision: non-Hull stage disqualifies");
+
+    std::vector<u32> code;
+    // BUFFER_STORE_DWORD v1, off, s[0:3], s4 offset:0 (s4 == tess.factor_buffer_sgpr)
+    AppendWide(code, Mubuf(28u, 0u, 1u, 0u, 4u, 0u, false));
+    Append(code, Sopp(OpS_END_PGM));
+
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> user_data{};
+    const auto params = Shader::ShaderParams{std::span<const u32, 16>{user_data},
+                                             std::span<const u32>{code}, 0x7C5FA01ull};
+    Shader::Info info{Shader::HwStage::Hull, Shader::SwStage::TessellationControl, params};
+    Shader::BufferResource written_buf{};
+    written_buf.is_written = true;
+    info.buffers.push_back(written_buf);
+
+    GcnV2::Spirv::TessellationInfo tess{};
+    tess.constants.ls_stride = 16;
+    tess.constants.hs_cp_stride = 16;
+    tess.constants.hs_output_base = 64;
+    tess.constants.num_patches = 1;
+    tess.constants.patch_const_size = 16;
+    tess.constants.patch_const_base = 64;
+    tess.constants.patch_output_size = 64;
+    tess.input_control_points = 3;
+    tess.output_control_points = 3;
+    tess.primitive = Gcn::TessellationType::Triangle;
+    tess.factor_buffer_sgpr = 4;
+
+    const u32 hs_binding_slot = GcnV2::Spirv::BindingSlot(GcnV2::Spirv::Stage::Hull);
+    const u32 hs_user_data =
+        Vulkan::ShaderV2::UserDataBinding(u32(Shader::SwStage::TessellationControl));
+    const Vulkan::ShaderV2::Generated generated = Vulkan::ShaderV2::Generate(
+        info, code, hs_user_data, nullptr, nullptr, true, nullptr, nullptr, false, false,
+        std::nullopt, 64, &tess, nullptr, true, /*ready=*/nullptr,
+        /*vsharp_writable_override=*/true);
+    Expect(generated.ok, "hull factor elision: Generate compiles with writable on");
+    if (generated.ok) {
+        Expect(Validate(generated.spirv, SPV_ENV_VULKAN_1_3),
+               "hull factor elision: module validates");
+        ExpectEq(generated.elided_tcs_factors, 1u,
+                 "hull factor elision: counts 1 elided factor V#");
+        const bool has_storage_desc = std::ranges::any_of(
+            generated.descriptors, [](const Vulkan::ShaderV2::DescriptorBinding& d) {
+                return d.kind == Vulkan::ShaderV2::DescriptorKind::StorageBuffer;
+            });
+        Expect(!has_storage_desc, "hull factor elision: no StorageBuffer descriptor");
+        Expect(!HasDescriptorBinding(
+                   generated.spirv, 0u,
+                   Shader::AbiV2::ResourceBindingForSlot(hs_binding_slot, 0u)),
+               "hull factor elision: no set-0 StorageBuffer binding declared in SPIR-V");
+        Expect(!Vulkan::VsharpBind::StageNeedsStorageBuffers(generated.descriptors, info, true),
+               "hull factor elision: needs_buffers=false when writable on");
+        Expect(Vulkan::VsharpBind::StageNeedsStorageBuffers(generated.descriptors, info, false),
+               "hull factor elision: legacy written check keeps needs_buffers=true when off");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -829,9 +985,11 @@ int main() {
     TestFragmentInfo();
     TestFragmentSrgbDegamma();
     TestModuleStageStateFragmentClass();
+    TestIntegerInterpolationStage();
     TestModuleStageStateVertexFormat();
     TestComputeInfo();
     TestV2GenerateWaveSize();
+    TestHullWritableFactorElision();
     if (failures != 0) {
         std::printf("v2-aux-and-info-test: %d failure(s)\n", failures);
         return 1;

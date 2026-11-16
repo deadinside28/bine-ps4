@@ -18,6 +18,8 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
 #include "render/v2_set_skip.h"
+#include "render/v2_vsharp_bind.h"
+#include "render/v2_vsharp_inplace.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/inject.h"
 #include "upscale/motion_history.h"
@@ -445,6 +447,9 @@ bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext
             }
             const u32 bine_stageIndex = u32(bine_stage->sw_stage);
             if ((bine_pipeline->V2Stages() & (1u << bine_stageIndex)) != 0) {
+                if (bine_stage->sw_stage == Shader::SwStage::TessellationControl) {
+                    VsharpBind::NoteDrawBind(*bine_pipeline);
+                }
                 // One call into the v2 binder: the Plan descriptors (sampled images, samplers,
                 // constant tables), the stage's packed user-data slots and its flattened record.
                 // The user-data slots start where the old backend's do: a vertex stage from the

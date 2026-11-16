@@ -100,7 +100,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                         vertex, fragment, profile.needs_buffer_offsets,
                                         &float_modes, injection, table, table_draw_id,
                                         ready ? std::optional<bool>{false} : std::nullopt,
-                                        profile.subgroup_size, tess, geometry,
+                                        profile.SubgroupSize(u32(info.sw_stage)), tess, geometry,
                                         multistage, ready ? &ready_info : nullptr);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
@@ -141,6 +141,11 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
             std::fclose(file);
         }
     }
+    if (bb_env_on("BB_COMPILE_TRACE")) {
+        std::printf("Compile: v2 module %#llx (program %#llx)\n",
+                    static_cast<unsigned long long>(key),
+                    static_cast<unsigned long long>(info.pgm_hash));
+    }
     const vk::Device device = instance.GetDevice();
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);
     SetObjectName(device, module,
@@ -150,7 +155,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                       std::move(generated.spirv), generated.descriptors,
                                       generated.interp, generated.motion, generated.table,
                                       generated.uses_flat_ud, generated.upscale,
-                                      generated.table_draw_id);
+                                      generated.table_draw_id, generated.elided_tcs_factors);
     // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
     // draw state and the run's switches. An injected module is not recorded: its content comes
     // from the mod's file at run time, and an injected pipeline is never saved either.
@@ -175,6 +180,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
     compiled.ready_force_degamma = generated.ready_force_degamma;
     compiled.ready_resources = std::move(generated.ready_resources);
+    compiled.elided_tcs_factors = generated.elided_tcs_factors;
     // BB_GNM_READY_CAPTURE_KEY / BB_V2_READY_DRAW_POOL: publication is not here. Translation
     // happens before the draw-time gates, and a variant published here could name a pulled stage
     // the gates then refuse. PipelineCache::ReadyModule publishes the variant that passed them.
@@ -197,6 +203,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_backing = {};
     selection.v2_mod_push = false;
     selection.v2_table_draw_id = false;
+    selection.v2_elided_tcs_factors = 0;
     selection.v2_mod_params = {};
     selection.v2_ready_stage_states.fill(0);
     selection.v2_ready_root_masks.fill(0);
@@ -639,7 +646,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     }
     if (!ShaderV2::PairCompatible(*vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], *fs,
                                   selection.runtime_infos[u32(Shader::SwStage::Fragment)],
-                                  selection.graphics_key.color_buffers, profile, stages,
+                                  selection.graphics_key.color_buffers, profile,
+                                  regs.vs_output_control, stages,
                                   fs_module != nullptr ? fs_module->interp
                                                        : ShaderV2::FragmentInterface{},
                                   reason)) {

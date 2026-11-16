@@ -37,6 +37,8 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_float_modes.h"
+#include "render/v2_vsharp_bind.h"
+#include "render/v2_vsharp_inplace.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
 #include "shader/v2/pipeline.h"
@@ -421,6 +423,9 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
     // The paged mask counts the plan's Buffer/GDS slots in plan order, as spirv_generate.cpp
     // does when it maps the mask onto plan slots.
     u32 ordinal = 0;
+    // PushData::buf_offsets counts buffers, not plan slots (the draw binder and the module do
+    // the same); compute counts from 0 like the PS.
+    u32 buffer_ordinal = 0;
     for (const auto& resource : plan.resources) {
         const bool ordinal_kind =
             resource.kind == Kind::Buffer || resource.kind == Kind::Gds;
@@ -429,6 +434,7 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
         if (ordinal_kind) {
             ++ordinal;
         }
+        const u32 this_buffer = resource.kind == Kind::Buffer ? buffer_ordinal++ : 0;
         if (resource.kind == Kind::Shared) {
             continue; // Workgroup storage
         }
@@ -445,9 +451,11 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
             break;
         case Kind::Buffer:
             descriptor.kind = ShaderV2::DescriptorKind::StorageBuffer;
-            // The module adds PushData::buf_offsets[slot] (spirv_memory.cpp NodeBufferOffset);
-            // compute is never the vertex stage, so its index is the plan slot.
-            descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(false, resource.slot);
+            // The module adds PushData::buf_offsets[ordinal] (spirv_memory.cpp
+            // NodeBufferOffset); the index is this buffer's dense ordinal among the plan's
+            // Buffer resources, the same one the module's BufferOrdinal reads.
+            descriptor.offset_index =
+                Shader::AbiV2::BufferOffsetIndex(Shader::AbiV2::StageSlotCompute, this_buffer);
             // BB_LAYER_MEMORY: this slot is bound as its 32-byte PagedRecord and the module
             // reads through the BDA page table.
             descriptor.paged = paged;
@@ -706,7 +714,7 @@ std::shared_ptr<const CachedPlan> DiscoverPlan(const Shader::Info& info,
         }
         GcnV2::Translation translation =
             GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                             instance.SubgroupSize(), &base,
+                             instance.ComputeSubgroupSize(info.pgm_hash), &base,
                              ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr,
                              nullptr, 0, false, true, nullptr, nullptr, false, false, false,
                              nullptr, info.pgm_hash);
@@ -815,7 +823,8 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             discovery_detail = plan->detail;
         }
     }
-    u64 state = compute.user_data_dwords;
+    u64 state = HashCombine(u64(compute.user_data_dwords),
+                            u64(instance.ComputeSubgroupSize(info->pgm_hash)));
     for (u32 i = 0; i < 3; ++i) {
         state = HashCombine(state, u64(compute.num_thread[i]) |
                                        (u64(compute.tgid_enable[i]) << 32));
@@ -868,6 +877,9 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.state = state;
     entry.pgm = info->pgm_hash;
     std::string reason;
+    const u32 threads = compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2];
+    const u32 wave_scratch_bytes = instance.ComputeSubgroupSize(info->pgm_hash) == 32
+        ? (((threads + 63) & ~63u) + (threads > 32 ? (threads + 63) / 64 : 0)) * 4 : 0;
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
     // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
     // dispatches (32 and 56 bytes), so the built-in deny list no longer names it. An explicit
@@ -878,18 +890,14 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     } else if (!discovery_reason.empty()) {
         reason = discovery_reason;
         entry.detail = discovery_detail;
-    } else if (instance.SubgroupSize() != 64) {
-        // The module's lane masks, MBCNT and LDS layout assume GCN's 64-lane wave; the old
-        // pipeline asks the driver for it explicitly (pipeline.cpp Wave64).
-        reason = "wave_size";
-    } else if (compute.lds_size >
+    } else if (compute.lds_size + wave_scratch_bytes >
                instance.GetPhysicalDevice().getProperties().limits.maxComputeSharedMemorySize) {
         reason = "compute_lds";
     }
     GcnV2::Translation translation;
     if (reason.empty()) {
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                                       instance.SubgroupSize(), &compute,
+                                       instance.ComputeSubgroupSize(info->pgm_hash), &compute,
                                        ShaderV2::UserDataBindingFragment, &fetch, nullptr,
                                        nullptr, nullptr, 0, false, true, nullptr, nullptr,
                                        false, false, false, nullptr, info->pgm_hash);
@@ -911,12 +919,12 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     }
     const vk::Device device = instance.GetDevice();
     // BB_SHADER_V2_SPIRV_DUMP=<dir>: the compute binder makes its module itself, so the draw
-    // path's dump in pipeline_compile.cpp does not see it; write the same name here.
+    // path's dump in pipeline_compile.cpp does not see it. Keep every resource specialization.
     static const char* spirv_dump_dir = bb_env("BB_SHADER_V2_SPIRV_DUMP");
     if ((reason.empty() || reason == "invalid") && spirv_dump_dir != nullptr && !translation.spirv.empty()) {
         const std::string path =
-            fmt::format("{}/v2_{:016x}_{}.spv", spirv_dump_dir,
-                        u64(info->pgm_hash), u32(Shader::SwStage::Compute));
+            fmt::format("{}/v2_{:016x}_{}_{:016x}.spv", spirv_dump_dir,
+                        u64(info->pgm_hash), u32(Shader::SwStage::Compute), state);
         if (FILE* file = std::fopen(path.c_str(), "wb")) {
             std::fwrite(translation.spirv.data(), sizeof(u32), translation.spirv.size(), file);
             std::fclose(file);
@@ -1017,9 +1025,14 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     }
     Gcn::Buffer sharp{};
     std::memcpy(&sharp, sharp_dwords.data(), sizeof(sharp));
-    const bool written =
-        (resource.usage &
-         u32(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageAtomic)) != 0;
+    const bool writable_on = ShaderV2::VsharpWritableOn();
+    const bool fmt_null_on = ShaderV2::VsharpFmtNullOn();
+    const u32 write_mask =
+        u32(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageAtomic) |
+        (writable_on ? u32(GcnV2::Plan::UsageStore) : 0u);
+    const bool written = (resource.usage & write_mask) != 0;
+    const bool is_texel = (resource.usage & u32(GcnV2::Plan::UsageFormatted)) != 0;
+    const bool count_classes = writable_on || fmt_null_on;
     // BB_COPY_SKIP_SAME: the old BindBuffers binds the filtered control list in place of the
     // game's buffer 0. The module addresses entries from the descriptor's base, so the same
     // override keeps the two passes on the same list (the V# words it reads for the stride and
@@ -1031,8 +1044,8 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
             : Gcn::Buffer::Null();
     if (copy_control.buffer != nullptr &&
         std::memcmp(&sharp, &control_sharp, sizeof(sharp)) == 0) {
-        // A plan slot at or above the array is accepted only when the host needs no offsets:
-        // there is no byte to write then.
+        // The control list binds at its own offset, so its push-block byte is zero; the array
+        // holds one byte per buffer of the dispatch (dense ordinal), not per plan slot.
         if (resource.offset_index < Shader::NUM_BUFFERS) {
             ctx.push_data.AddOffset(resource.offset_index, 0);
         }
@@ -1085,48 +1098,101 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     u64 guest_size = 0;
     if (readable && base != 0 && sharp.GetSize() != 0) {
         guest_size = memory->ClampRangeSize(base, sharp.GetSize());
-        std::tie(bound, bound_offset) =
-            buffer_cache.ObtainBuffer(base, guest_size, written, false);
-        guest_offset = bound_offset;
-        const u64 alignment = instance.StorageMinAlignment();
-        const u64 offset_aligned = Common::AlignDown(bound_offset, alignment);
-        bound_adjust = bound_offset - offset_aligned;
-        // PushData::buf_offsets holds NUM_BUFFERS bytes; a slot past it is only accepted when
-        // the host needs no offsets, so its nonzero adjust cannot be passed to the module.
-        const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
-        if (bound == nullptr || bound_adjust >= 256 || (bound_adjust != 0 && !offset_fits)) {
-            // PushData::buf_offsets holds one byte per slot; a descriptor further below its
-            // range cannot be expressed.
-            bound = nullptr;
-        } else {
-            // The module reads this slot's byte from the same stage split index the draw binder
-            // uses (Shader::AbiV2::BufferOffsetIndex; compute counts from 0 like the PS).
-            if (bound_adjust != 0) {
-                static std::atomic<u32> told{0};
-                if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    std::printf("V2 buffer: %#llx+%llu bound %llu below (adjust %llu)\n",
-                                (unsigned long long)base,
-                                (unsigned long long)guest_size,
-                                (unsigned long long)offset_aligned,
-                                (unsigned long long)bound_adjust);
+        if (guest_size != 0) {
+            if (written && writable_on) {
+                std::tie(bound, bound_offset) =
+                    VsharpBind::BindWritableInPlace(buffer_cache, base, guest_size, is_texel);
+            } else if (is_texel && !written && fmt_null_on) {
+                const VideoCore::Buffer* resolved_buf = nullptr;
+                u64 resolved_off = 0;
+                if (VsharpInPlace::Resolve(buffer_cache, base, guest_size, false,
+                                           instance.StorageMinAlignment(), &resolved_buf,
+                                           &resolved_off)) {
+                    bound = resolved_buf;
+                    bound_offset = resolved_off;
+                    std::pair<const VideoCore::Buffer*, u64> vram_copy{};
+                    VsharpBind::SyncFormattedInPlace(buffer_cache, bound, bound_offset, base,
+                                                     u32(guest_size), &vram_copy);
+                    if (vram_copy.first != nullptr) {
+                        bound = vram_copy.first;
+                        bound_offset = vram_copy.second;
+                    }
+                } else {
+                    std::tie(bound, bound_offset) =
+                        buffer_cache.ObtainBuffer(base, u32(guest_size), false, true);
+                }
+            } else {
+                std::tie(bound, bound_offset) =
+                    buffer_cache.ObtainBuffer(base, u32(guest_size), written, false);
+            }
+            if (count_classes) {
+                auto& stream_buf = buffer_cache.GetStreamBuffer();
+                if (written) {
+                    const bool in_place =
+                        bound != nullptr && bound->is_chunk_buffer &&
+                        !VideoCore::BufferCache::LayerMirrored(base, guest_size);
+                    VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Writable, in_place,
+                                                    bound != nullptr && !in_place);
+                } else if (is_texel) {
+                    const bool is_stream = bound == nullptr || bound == &stream_buf;
+                    const bool in_place =
+                        !is_stream && bound->is_chunk_buffer &&
+                        !VideoCore::BufferCache::LayerMirrored(base, guest_size);
+                    VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Formatted, in_place,
+                                                    !is_stream && !in_place);
                 }
             }
-            if (offset_fits) {
-                ctx.push_data.AddOffset(resource.offset_index, u32(bound_adjust));
+            guest_offset = bound_offset;
+            const u64 alignment = instance.StorageMinAlignment();
+            const u64 offset_aligned = Common::AlignDown(bound_offset, alignment);
+            bound_adjust = bound_offset - offset_aligned;
+            // PushData::buf_offsets holds one byte per buffer of the dispatch, indexed by the
+            // buffer's dense ordinal (the module's BufferOrdinal); the compute gate caps the
+            // count at NUM_BUFFERS. The guard defends a malformed record.
+            const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
+            if (bound == nullptr || bound_adjust >= 256 || (bound_adjust != 0 && !offset_fits)) {
+                // PushData::buf_offsets holds one byte per buffer of the dispatch; a descriptor
+                // further below its range than the byte can say cannot be expressed.
+                bound = nullptr;
+            } else {
+                // The module reads this slot's byte from the same stage split index the draw
+                // binder uses (Shader::AbiV2::BufferOffsetIndex; compute counts from 0 like the
+                // PS).
+                if (bound_adjust != 0) {
+                    static std::atomic<u32> told{0};
+                    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        std::printf("V2 buffer: %#llx+%llu bound %llu below (adjust %llu)\n",
+                                    (unsigned long long)base, (unsigned long long)guest_size,
+                                    (unsigned long long)offset_aligned,
+                                    (unsigned long long)bound_adjust);
+                    }
+                }
+                if (offset_fits) {
+                    ctx.push_data.AddOffset(resource.offset_index, u32(bound_adjust));
+                }
+                bound_offset = offset_aligned;
+                bound_size =
+                    std::min<u64>(guest_size + bound_adjust, bound->SizeBytes() - bound_offset);
             }
-            bound_offset = offset_aligned;
-            bound_size =
-                std::min<u64>(guest_size + bound_adjust, bound->SizeBytes() - bound_offset);
         }
     }
+    const bool null_vsharp = !readable || base == 0 || sharp.GetSize() == 0 || guest_size == 0;
+    const bool bind_set0_null = null_vsharp && VsharpBind::CanBindSet0Null(instance);
     if (bound == nullptr) {
-        // No sharp (or an unusable offset): a zero dword keeps the
-        // descriptor valid; the old path binds what the sharp names.
-        static constexpr u32 zero = 0;
-        auto& stream = buffer_cache.GetStreamBuffer();
-        const u64 zero_offset =
-            stream.Copy(&zero, sizeof(zero), instance.StorageMinAlignment());
-        buffer_infos.emplace_back(stream.Handle(), zero_offset, sizeof(zero));
+        if (null_vsharp && count_classes) {
+            VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, bind_set0_null);
+        }
+        if (bind_set0_null) {
+            buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
+        } else {
+            // No sharp (or an unusable offset): a zero dword keeps the
+            // descriptor valid; the old path binds what the sharp names.
+            static constexpr u32 zero = 0;
+            auto& stream = buffer_cache.GetStreamBuffer();
+            const u64 zero_offset =
+                stream.Copy(&zero, sizeof(zero), instance.StorageMinAlignment());
+            buffer_infos.emplace_back(stream.Handle(), zero_offset, sizeof(zero));
+        }
     } else {
         buffer_infos.emplace_back(bound->Handle(), bound_offset, bound_size);
         // The guest range, not the aligned descriptor: the old BindGuestBuffer records the same

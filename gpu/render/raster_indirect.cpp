@@ -19,8 +19,10 @@
 
 #include "render/pass_mt.h"
 #include "render/raster_internal.h"
+#include "render/v2_jitter_shader.h"
 #include "render/multi_draw.h"
 #include "render/shader_v2.h"
+#include "render/skip_census.h"
 #include "render/v2_series.h"
 #include "render/v2_set_skip.h"
 #include "render/v2_ready.h"
@@ -85,6 +87,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         DrainDrawPipe();
         scheduler.PopPendingOperations();
         if (!FilterDraw()) {
+            SkipCensus::NoteDraw(SkipCensus::Site::PassOperation);
             return;
         }
     }
@@ -95,8 +98,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
     if (!pipeline) {
+        SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
+    SkipCensus::NoteDraw(SkipCensus::Site::Recorded);
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
@@ -138,7 +143,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     NoteUpscalerDraw(pipeline, ctx);
     // Without the draw pipe this thread classifies the draw as DrawRecord does; otherwise the
     // packet's stage-A flag is used by BeginDraw.
-    if (!DrawPipe::OnStageB()) {
+    if (V2JitterShader::Enabled()) {
+        if (InOrder()) {
+            UpdateStageBSceneJitter(pipeline);
+        }
+    } else if (!DrawPipe::OnStageB()) {
         UpdateJitterPass(pipeline);
     }
     if (!BindResources(pipeline, ctx)) {
@@ -425,21 +434,43 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         CaptureDrawSplit(ctx);
     }
     draw_jitter = {};
-    // BB_INF_TAA_JITTER: the scene's sub-pixel shift is a viewport offset, not a changed
-    // projection matrix. It moves every rasterized draw by the same fraction of a pixel, whether
-    // its vertex shader builds clip.xy from the camera constant buffer or from a per-instance
-    // MVP that already contains the camera; the depth prepass and the G-buffer therefore land on
-    // the same pixel grid. Stage A marked the scene draws; the packet carries the frame's phase.
-    const bool stage_b = DrawPipe::OnStageB();
-    const u32 jitter_phase = stage_b ? W().packet_jitter_phase : scene_jitter.phase;
-    const bool scene_draw = stage_b ? W().packet_jitter_scene != 0 : scene_jitter.scene_draw;
+    std::array<float, 2> pass_pixel_jitter{};
+    bool is_scene_pass = false;
+    if (V2JitterShader::Enabled()) {
+        const bool has_v2_vs =
+            (pipeline->GetGraphicsKey().v2_stages & (1u << u32(Shader::SwStage::Vertex))) != 0;
+        if (inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled() && InOrder() &&
+            b_scene_jitter.scene_pass) {
+            pass_pixel_jitter = inf_taa_fsr->JitterForPhase(b_scene_jitter.phase);
+            is_scene_pass = true;
+            if (!has_v2_vs && b_scene_jitter.scene_draw) {
+                draw_jitter = pass_pixel_jitter;
+            }
+        } else if (upscaler->Enabled() && ctx.db_desc.first &&
+                   ctx.db_desc.first == camera_motion->Depth()) {
+            pass_pixel_jitter = upscaler->Jitter();
+            is_scene_pass = true;
+            if (!has_v2_vs && jitter_eligible) {
+                draw_jitter = pass_pixel_jitter;
+            }
+        }
+    } else {
+        // BB_INF_TAA_JITTER: the scene's sub-pixel shift is a viewport offset, not a changed
+        // projection matrix. It moves every rasterized draw by the same fraction of a pixel, whether
+        // its vertex shader builds clip.xy from the camera constant buffer or from a per-instance
+        // MVP that already contains the camera; the depth prepass and the G-buffer therefore land on
+        // the same pixel grid. Stage A marked the scene draws; the packet carries the frame's phase.
+        const bool stage_b = DrawPipe::OnStageB();
+        const u32 jitter_phase = stage_b ? W().packet_jitter_phase : scene_jitter.phase;
+        const bool scene_draw = stage_b ? W().packet_jitter_scene != 0 : scene_jitter.scene_draw;
 
-    if (scene_draw && inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled()) {
-        draw_jitter = inf_taa_fsr->JitterForPhase(jitter_phase);
-    } else if (jitter_eligible && upscaler->Enabled() && ctx.db_desc.first &&
-               ctx.db_desc.first == camera_motion->Depth()) {
-        // The generic upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
-        draw_jitter = upscaler->Jitter();
+        if (scene_draw && inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled()) {
+            draw_jitter = inf_taa_fsr->JitterForPhase(jitter_phase);
+        } else if (jitter_eligible && upscaler->Enabled() && ctx.db_desc.first &&
+                   ctx.db_desc.first == camera_motion->Depth()) {
+            // The generic upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
+            draw_jitter = upscaler->Jitter();
+        }
     }
     const RenderState& draw_state = state;
     {
@@ -511,6 +542,27 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // BB_DYNAMIC_STATE_ALWAYS=1 (diagnostics): all dynamic state again at every draw.
     static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
     const bool pass_starts = scheduler.WillBeginRendering(draw_state);
+    if (pass_starts && v2_jitter_shader && V2JitterShader::Enabled()) {
+        const auto& jregs = Regs();
+        const auto& jctl = jregs.viewport_control;
+        const auto& jvp = jregs.viewports[0];
+        float jxscale = b_scene_jitter.gbuffer_vp_scale[0];
+        float jyscale = b_scene_jitter.gbuffer_vp_scale[1];
+        if (!jregs.IsClipDisabled() && jctl.xscale_enable && jctl.yscale_enable &&
+            jvp.xscale != 0.0f && jvp.yscale != 0.0f) {
+            jxscale = jvp.xscale;
+            jyscale = jvp.yscale;
+            if (is_scene_pass && InOrder()) {
+                b_scene_jitter.gbuffer_vp_scale = {jxscale, jyscale};
+            }
+        }
+        const bool force_write =
+            !InOrder() || &W() != &main_worker || pass_runner != nullptr || pool_stream != nullptr;
+        v2_jitter_shader->UpdatePassJitter(
+            scheduler,
+            V2JitterShader::ComputeNdcJitter(pass_pixel_jitter, jxscale, jyscale, target_scale),
+            force_write);
+    }
     {
         V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynState};
         if (pass_starts && scheduler.PendingPassCut()) {

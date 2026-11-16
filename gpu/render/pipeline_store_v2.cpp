@@ -42,7 +42,8 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
                                         const GcnV2::Plan::MotionPlan& motion, bool table,
                                         bool uses_flat_ud,
                                         const GcnV2::Plan::UpscaleHints& upscale,
-                                        bool table_draw_id) {
+                                        bool table_draw_id,
+                                        u32 elided_tcs_factors) {
     Serialization::Archive ar;
     Serialization::Writer writer{ar};
     writer.Write(ShaderV2ModuleVersion);
@@ -57,6 +58,7 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
     writer.Write(u32(table));
     writer.Write(u32(uses_flat_ud));
     writer.Write(u32(table_draw_id));
+    writer.Write(elided_tcs_factors);
     // The struct is written raw and AnalyzeMotionPlan builds its result on the stack: its padding
     // is indeterminate, so a module translated again without the game would differ from the live
     // one in bytes no reader reads (zero the padding, keep every member).
@@ -75,14 +77,16 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         const std::vector<ShaderV2::DescriptorBinding>& descriptors,
                         const ShaderV2::FragmentInterface& interp,
                         const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
-                        const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id) {
+                        const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id,
+                        u32 elided_tcs_factors) {
     if (!BbCache::BlobStore::Instance().IsOpened()) {
         return;
     }
     const u64 key = ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state));
     auto bytes =
         SerializeShaderV2Module(info, sw_stage, stage_state, spirv, descriptors, interp, motion,
-                                table, uses_flat_ud, upscale, table_draw_id);
+                                table, uses_flat_ud, upscale, table_draw_id,
+                                elided_tcs_factors);
     BbCache::BlobStore::Instance().Save(BbCache::BlobType::ShaderV2Module,
                                         fmt::format("{:#018x}", key), std::move(bytes));
 }
@@ -114,6 +118,7 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     u32 table_draw_id = 0;
     reader.Read(table_draw_id);
     module.table_draw_id = table_draw_id != 0;
+    reader.Read(module.elided_tcs_factors);
     reader.Read(module.motion);
     reader.Read(module.upscale);
     reader.Read(module.descriptors);
@@ -167,12 +172,13 @@ u32 PipelineCache::LoadShaderV2Modules() {
                 SetObjectName(instance.GetDevice(), module,
                               fmt::format("v2_{:#018x}", loaded.key));
                 std::unique_lock lk{v2_mutex};
-                v2_modules.emplace(loaded.key, V2ProgramModule{module,
-                                                               std::move(loaded.descriptors),
-                                                               loaded.interp, loaded.motion,
-                                                               loaded.table,
-                                                               loaded.uses_flat_ud,
-                                                               loaded.upscale});
+                // By name, not position: the Ready fields sit between table_draw_id and
+                // elided_tcs_factors, so a tenth positional value would land in `ready`.
+                V2ProgramModule cached{module, std::move(loaded.descriptors), loaded.interp,
+                                       loaded.motion, loaded.table, loaded.uses_flat_ud,
+                                       loaded.upscale, loaded.table_draw_id};
+                cached.elided_tcs_factors = loaded.elided_tcs_factors;
+                v2_modules.emplace(loaded.key, std::move(cached));
                 v2_checked.insert(loaded.key);
                 ++num_v2_modules;
             } catch (const std::exception& e) {

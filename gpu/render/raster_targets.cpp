@@ -7,9 +7,11 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "render/settled_census.h"
 #include "render/raster_internal.h"
+#include "render/v2_jitter_shader.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/skip_census.h"
 #include "shim/bb_env.h"
 #include "upscale/upscaler_hints.h"
 #include "upscale/v2_camera_tracker.h"
@@ -75,14 +77,18 @@ bool Rasterizer::FilterDraw() {
     case DrawPass::Draw:
         return true;
     case DrawPass::Skip:
+        SkipCensus::NoteOp(SkipCensus::Op::Skip);
         break;
     case DrawPass::EliminateFastClear:
+        SkipCensus::NoteOp(SkipCensus::Op::FastClear);
         EliminateFastClear();
         break;
     case DrawPass::Resolve:
+        SkipCensus::NoteOp(SkipCensus::Op::Resolve);
         Resolve();
         break;
     case DrawPass::DepthStencilCopy:
+        SkipCensus::NoteOp(SkipCensus::Op::DepthCopy);
         DepthStencilCopy(bine_info.depth_copy, bine_info.stencil_copy);
         break;
     }
@@ -217,6 +223,11 @@ void Rasterizer::ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBin
         const auto& bine_vp = bine_regs.viewports[0];
         camera_motion->OnGBufferPass(bine_dbDesc.first, bine_vp.xscale < 0.0f ? -1.0f : 1.0f,
                                      bine_vp.yscale < 0.0f ? -1.0f : 1.0f);
+        if (!bine_regs.IsClipDisabled() && bine_regs.viewport_control.xscale_enable &&
+            bine_regs.viewport_control.yscale_enable && bine_vp.xscale != 0.0f &&
+            bine_vp.yscale != 0.0f) {
+            b_scene_jitter.gbuffer_vp_scale = {bine_vp.xscale, bine_vp.yscale};
+        }
     }
     // BB_V2_UNIVERSAL_CAMERA: =verify reads the plan's camera in the same G-buffer draws as the
     // constants'; =1 where no game constants were seen, in any pass with a color target and a
@@ -227,7 +238,8 @@ void Rasterizer::ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBin
         if (bine_mode == V2Camera::Mode::Verify) {
             universal_camera_draw = gbuffer_draw;
         } else if (bine_mode == V2Camera::Mode::On && !camera_motion->LegacyCameraSeen() &&
-                   std::popcount(bine_key.mrt_mask) >= 1) {
+                   std::popcount(bine_key.mrt_mask) >= 1 &&
+                   (!V2JitterShader::Enabled() || !camera_motion->HasPassCamera())) {
             const auto* bine_plan = bine_pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
             universal_camera_draw = bine_plan != nullptr && bine_plan->Valid();
         }
