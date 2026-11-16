@@ -228,7 +228,9 @@ struct PipelineTotals {
 };
 
 std::mutex ring_mutex;
-std::array<Slot, kRingSlots> ring;
+// Allocated on the first Enabled(): the ring is ~59 MiB, and as a static array it paid its BSS
+// and zero-initialization on every run, flag or not.
+Slot* g_ring = nullptr;
 Counters counters;
 
 /// BB_GNM_READY_CAPTURE_KEY: the ordered tasks the port queued itself, with the position of the
@@ -528,14 +530,16 @@ void CompareLocked(Slot& slot) {
     AddPipelineKeys(r, b);
     // Every joined draw whose stage B key is known is compared, with or without a record: a
     // missing record is a miss of the key capture, not a draw to hide from the denominator.
-    if (b.has_key != 0) {
+    // Only the key comparison needs it: with the pool alone the record key is assembled for the
+    // pool, and a full field comparison here would be work whose result is never printed.
+    if (b.has_key != 0 && ReadyKeyShadow::Enabled()) {
         ReadyKeyShadow::NoteJoin(r.key, b.key);
     }
 }
 
 Slot& SlotFor(u64 packet, u64 stamp) {
     const u64 key = packet ^ (stamp * 0x9E3779B97F4A7C15ull);
-    Slot& slot = ring[size_t(key) & kRingMask];
+    Slot& slot = g_ring[size_t(key) & kRingMask];
     if (slot.packet == packet && slot.stamp == stamp) {
         return slot;
     }
@@ -723,7 +727,8 @@ void ReportPortBoundariesLocked() {
     before_stamp.erase(std::unique(before_stamp.begin(), before_stamp.end()), before_stamp.end());
 
     std::vector<const Slot*> joined;
-    for (const Slot& slot : ring) {
+    for (u32 i = 0; i < kRingSlots; ++i) {
+        const Slot& slot = g_ring[i];
         if (slot.has_r && slot.has_b) {
             joined.push_back(&slot);
         }
@@ -797,7 +802,8 @@ void ReportPortBoundariesLocked() {
 }
 
 void SweepOrphansLocked() {
-    for (Slot& slot : ring) {
+    for (u32 i = 0; i < kRingSlots; ++i) {
+        Slot& slot = g_ring[i];
         if (slot.has_r && !slot.has_b && slot.stamp < stage_b_stamp) {
             ++counters.r_orphans;
             slot = Slot{};
@@ -823,7 +829,13 @@ void ReportPipeline(const char* what, const PipelineTotals& totals, std::size_t 
 } // namespace
 
 bool Enabled() {
-    static const bool on = EnabledOnce();
+    static const bool on = [] {
+        const bool enabled = EnabledOnce();
+        if (enabled) {
+            g_ring = new Slot[kRingSlots]();
+        }
+        return enabled;
+    }();
     return on;
 }
 
