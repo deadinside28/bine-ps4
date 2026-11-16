@@ -335,8 +335,17 @@ const WaitTest& GetWaitTest() {
         }
         char* end = nullptr;
         t.address = VAddr(std::strtoull(env, &end, 16)); // guest addresses are logged in hex
-        if (end != nullptr && *end == '|') {
-            t.size = std::strtoull(end + 1, nullptr, 0);
+        if (end == env || (*end != '|' && *end != '/')) {
+            // Only <address hex>|<size>: a typo must not silently become `0|0`. The document
+            // shows it as `<address hex>/<size>` (its table cannot hold a pipe), so both work.
+            std::printf("BB_V2_READY_WRITE_WAIT_TEST=%s: not <address hex>|<size>, off\n", env);
+            return t;
+        }
+        char* size_end = nullptr;
+        t.size = std::strtoull(end + 1, &size_end, 0);
+        if (size_end == end + 1) {
+            std::printf("BB_V2_READY_WRITE_WAIT_TEST=%s: no size, off\n", env);
+            return t;
         }
         t.newest = t.address == 0 && t.size == 0;
         t.active = t.newest || t.size != 0;
@@ -425,7 +434,8 @@ void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
     if (DrawPipe::InPassWorker()) {
         // Waiting here would hold the worker's segment (and its own unsubmitted pass). The
         // command tasks store a CPU fallback after the GPU instead; count a store that still
-        // gets here so a regression shows.
+        // gets here so a regression shows. The Finish() of BB_V2_READY_WRITE_WAIT=0 is skipped
+        // too: on a worker it would wait for a GPU that is waiting for this pass.
         V2ReadyReads::NoteWorkerStore(address, size);
         return;
     }
@@ -441,8 +451,10 @@ void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
         // Every Ready draw before this write must be logged: stage B records them.
         DrainDrawPipe();
     }
-    u64 tick = V2ReadyReads::NewestOver(scheduler, address, size);
-    tick = std::max(tick, V2ReadyReads::TestTick(scheduler));
+    // The test range first: NewestOver resolves the queued draws and moves the ring cursor, so
+    // `0|0` (the newest queued draw) would find its tail empty after it.
+    u64 tick = V2ReadyReads::TestTick(scheduler);
+    tick = std::max(tick, V2ReadyReads::NewestOver(scheduler, address, size));
     if (tick == 0 || scheduler.IsFree(tick)) {
         return;
     }
