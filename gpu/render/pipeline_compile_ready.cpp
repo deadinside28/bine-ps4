@@ -33,6 +33,10 @@ ShaderV2::ReadyRefusal RefusalFromText(std::string_view text) noexcept {
 }
 } // namespace
 
+void PipelineCache::PublishPairReady(bool ready) {
+    BbGnmReady::PublishPairReady(ready);
+}
+
 const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     std::span<const u32> code, u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
     const GcnV2::Spirv::FragmentStageInfo* fragment,

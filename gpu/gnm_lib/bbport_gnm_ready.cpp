@@ -106,6 +106,10 @@ struct DrawSlot {
     u64 chunk_epoch = 0;
     u32 chunk_count = 0;
     u32 admitted_count = 0;
+    /// The pair gate's answer for this draw: 0 unknown (the selection did not publish), 1 the
+    /// Ready pair drew it, 2 the non-Ready twin did. Written after the admission slot, from the
+    /// same thread that holds it (PublishPairReady), and read by the record with the slot.
+    std::atomic<u32> pair_ready{0};
     u32 chunks[kMaxReadyChunks]{};
     AdmittedStage admitted[kMaxAdmittedPerDraw]{};
 };
@@ -160,6 +164,45 @@ struct LastPublished {
 
 constexpr u32 kLastPublishedSlots = 512;
 std::array<LastPublished, kLastPublishedSlots> g_last_published;
+
+// The pair gate's actual choice (PublishChosenStage): one entry per (address, stage, conditions),
+// with the same role as LastPublished above but a separate table and lock, because this one is
+// written on the draw thread by the selection and read on the fold thread, while the admission's
+// table must keep naming only Ready variants.
+struct ChosenStageEntry {
+    u64 pgm_hash = 0;
+    u64 stage_state = 0;
+    u64 stage_hash = 0;
+    u32 sw_stage = 0;
+    u32 flags = 0;
+    u32 v2_bits = 0;
+    u32 conditions = 0;
+};
+
+std::mutex g_chosen_mutex;
+std::unordered_map<StageKey, std::vector<ChosenStageEntry>, StageKeyHash> g_chosen_stages;
+
+struct ChosenMemo {
+    u64 pgm_addr = 0;
+    u64 pgm_hash = 0;
+    u64 stage_state = 0;
+    u64 stage_hash = 0;
+    u32 sw_stage = 0;
+    u32 flags = 0;
+    u32 v2_bits = 0;
+    u32 conditions = 0;
+    u32 valid = 0;
+};
+
+constexpr u32 kChosenMemoSlots = 1024;
+std::array<ChosenMemo, kChosenMemoSlots> g_chosen_memo;
+
+std::size_t ChosenMemoIndex(u64 pgm_addr, u32 sw_stage, u32 conditions,
+                            bool ready) noexcept {
+    u64 h = (pgm_addr >> 2) * 0x9E3779B97F4A7C15ull ^ u64(sw_stage) * 0xBF58476D1CE4E5B9ull ^
+            u64(conditions) * 0x94D049BB133111EBull ^ (ready ? 0xC2B2AE3D27D4EB4Full : 0ull);
+    return std::size_t(h >> 40) & (kChosenMemoSlots - 1);
+}
 
 std::size_t LastPublishedIndex(u64 pgm_addr, u32 sw_stage) noexcept {
     const u64 h = (pgm_addr >> 2) * 0x9E3779B97F4A7C15ull ^
@@ -462,6 +505,7 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
     for (u32 i = 0; i < count; ++i) {
         slot.admitted[i] = admitted[i];
     }
+    slot.pair_ready.store(0, std::memory_order_relaxed);
 
     slot.seq.store(odd_seq + 1u, std::memory_order_release);
     g_index[IndexHash(cmdptr)].store(id + 1u, std::memory_order_release);
@@ -1585,6 +1629,121 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
 }
 
+void PublishChosenStage(const ChosenStageInfo& info) noexcept {
+    if (info.pgm_addr == 0) {
+        return;
+    }
+    const u64 addr = info.pgm_addr & kAddressMask;
+    const bool ready = (info.v2_bits & Shader::AbiV2::ReadyStageBit) != 0;
+    std::scoped_lock lock{g_chosen_mutex};
+    ChosenMemo& memo =
+        g_chosen_memo[ChosenMemoIndex(addr, info.sw_stage, info.conditions, ready)];
+    if (memo.valid != 0 && memo.pgm_addr == addr && memo.sw_stage == info.sw_stage &&
+        memo.conditions == info.conditions && memo.pgm_hash == info.pgm_hash &&
+        memo.stage_state == info.stage_state && memo.stage_hash == info.stage_hash &&
+        memo.flags == info.flags && memo.v2_bits == info.v2_bits) {
+        return;
+    }
+    auto& vec = g_chosen_stages[StageKey{addr, info.sw_stage}];
+    // The same address can name another program after a reload: the old variants are not this
+    // draw's and would make the record's stage hash name a pipeline it never picked.
+    if (!vec.empty() && vec.front().pgm_hash != info.pgm_hash) {
+        vec.clear();
+    }
+    ChosenStageEntry entry{
+        .pgm_hash = info.pgm_hash,
+        .stage_state = info.stage_state,
+        .stage_hash = info.stage_hash,
+        .sw_stage = info.sw_stage,
+        .flags = info.flags,
+        .v2_bits = info.v2_bits,
+        .conditions = info.conditions,
+    };
+    bool replaced = false;
+    for (auto& existing : vec) {
+        // The same conditions keep the last Ready and the last non-Ready variant apart: the
+        // record's oracle decides which class this draw took, and a single slot per conditions
+        // would have dropped the other class whenever the gate flipped.
+        if (existing.conditions == entry.conditions &&
+            ((existing.v2_bits ^ entry.v2_bits) & Shader::AbiV2::ReadyStageBit) == 0) {
+            existing = entry;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        if (vec.size() >= 8) {
+            vec.erase(vec.begin());
+        }
+        vec.push_back(entry);
+    }
+    memo.pgm_addr = addr;
+    memo.pgm_hash = info.pgm_hash;
+    memo.stage_state = info.stage_state;
+    memo.stage_hash = info.stage_hash;
+    memo.sw_stage = info.sw_stage;
+    memo.flags = info.flags;
+    memo.v2_bits = info.v2_bits;
+    memo.conditions = info.conditions;
+    memo.valid = 1;
+}
+
+bool PublishedChosenStage(u64 pgm_addr, u32 sw_stage, u32 conditions, bool want_ready,
+                          ChosenStageInfo& out) noexcept {
+    out = {};
+    const u64 addr = pgm_addr & kAddressMask;
+    if (addr == 0) {
+        return false;
+    }
+    const auto of_class = [want_ready](const ChosenStageEntry& entry) {
+        return ((entry.v2_bits & Shader::AbiV2::ReadyStageBit) != 0) == want_ready;
+    };
+    std::scoped_lock lock{g_chosen_mutex};
+    const auto it = g_chosen_stages.find(StageKey{addr, sw_stage});
+    if (it == g_chosen_stages.end()) {
+        return false;
+    }
+    const ChosenStageEntry* pick = nullptr;
+    for (const auto& entry : it->second) {
+        if (entry.conditions == conditions && of_class(entry)) {
+            pick = &entry;
+            break;
+        }
+    }
+    if (pick == nullptr) {
+        for (const auto& entry : it->second) {
+            if (entry.conditions == (conditions | kChosenMotion) && of_class(entry)) {
+                pick = &entry;
+                break;
+            }
+        }
+    }
+    if (pick == nullptr) {
+        constexpr u32 kKnown = 0x1Fu | kChosenHasPs | kChosenIndirect;
+        for (const auto& entry : it->second) {
+            if ((entry.conditions & kKnown) == (conditions & kKnown) && of_class(entry)) {
+                pick = &entry;
+                break;
+            }
+        }
+    }
+    if (pick == nullptr) {
+        return false;
+    }
+    out = ChosenStageInfo{
+        .pgm_addr = addr,
+        .pgm_hash = pick->pgm_hash,
+        .stage_state = pick->stage_state,
+        .stage_hash = pick->stage_hash,
+        .sw_stage = pick->sw_stage,
+        .flags = pick->flags,
+        .v2_bits = pick->v2_bits,
+        .conditions = pick->conditions,
+        .valid = true,
+    };
+    return true;
+}
+
 bool ReadyStagePublished(u64 pgm_addr, u32 sw_stage, u64 pgm_hash, u64 stage_state,
                          u32 mrt_mask) noexcept {
     const u64 addr = pgm_addr & kAddressMask;
@@ -1798,6 +1957,42 @@ bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
     return true;
 }
 
+void PublishPairReady(bool ready) noexcept {
+    if (!HasAdmittedDraw()) {
+        return;
+    }
+    // The slot is published as const to the draw path; this write is the diagnostic answer for
+    // this very draw, under the same thread-local slot and seqlock.
+    DrawSlot* const slot = const_cast<DrawSlot*>(tls_slot);
+    if (slot->seq.load(std::memory_order_acquire) != tls_seq) {
+        return;
+    }
+    slot->pair_ready.store(ready ? 1u : 2u, std::memory_order_release);
+}
+
+bool PublishedPairReady(u64 guest_draw_addr, u64 submit_stamp, bool& ready) noexcept {
+    ready = false;
+    if (!Wanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    u64 seq = 0;
+    bool mismatch = false;
+    const DrawSlot* const slot =
+        LookupSlot(guest_draw_addr & kAddressMask, submit_stamp, &seq, &mismatch);
+    if (slot == nullptr) {
+        return false;
+    }
+    const u32 value = slot->pair_ready.load(std::memory_order_acquire);
+    if (slot->seq.load(std::memory_order_acquire) != seq) {
+        return false;
+    }
+    if (value != 1 && value != 2) {
+        return false;
+    }
+    ready = value == 1;
+    return true;
+}
+
 void EndDraw() noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
@@ -1947,6 +2142,11 @@ void ResetForTest() noexcept {
         g_last_published = {};
     }
     {
+        std::scoped_lock lock{g_chosen_mutex};
+        g_chosen_stages.clear();
+        g_chosen_memo = {};
+    }
+    {
         std::scoped_lock lock{g_sub_mutex};
         ApplyClearState(g_mirror);
     }
@@ -1961,6 +2161,7 @@ void ResetForTest() noexcept {
         slot.chunk_epoch = 0;
         slot.chunk_count = 0;
         slot.admitted_count = 0;
+        slot.pair_ready.store(0, std::memory_order_relaxed);
     }
     for (auto& idx : g_index) {
         idx.store(0, std::memory_order_relaxed);

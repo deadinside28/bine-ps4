@@ -51,8 +51,18 @@ struct RecordKey {
     GraphicsPipelineKey key;
     u32 known = 0;    ///< KeyField bits
     u32 admitted = 0; ///< stages with an admission slot (their hash is in key.stage_hashes)
+    /// Stages whose variant came from stage B's publication (not the admission's Ready variant).
+    u32 published = 0;
+    /// Of those, the stages whose published variant is Ready.
+    u32 published_ready = 0;
     bool valid = false;
 };
+
+/// The draw conditions a record can name for the pair gate's variant class: the primitive type,
+/// the presence of a fragment program, an indirect draw. Motion is stage B's selection (it reads
+/// the vertex stage's V# buffers) and has no field in the record, so the publication keeps it
+/// apart and a record lookup prefers the non-motion variant.
+[[nodiscard]] u32 ConditionsOfDraw(const BbGnmShadow::PassDraw& draw);
 
 /// Fold thread: assembles the key of a recorded draw. `draw` is the published record, its packet
 /// and submission identify the admission slot. Returns an invalid key when the draw has no
