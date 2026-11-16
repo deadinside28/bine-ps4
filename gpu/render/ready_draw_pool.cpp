@@ -707,9 +707,9 @@ void Report() {
 
     // A Special marks the pass it sits in, but only passes with a joined slot reach the class
     // checks. The slot ring keeps the last draws of the process, not a window, so a retained
-    // special pass is either inside that span (and then it has no slot at all: the port's own
-    // draws, a presentation blit) or older than it; the counts separate the two, and the special
-    // draw count below is the window's.
+    // special pass is either older than the ring's first pass, or at/after it with no slot in the
+    // ring: a special-only pass, or one whose slots collided with another draw's. The counts
+    // separate those, and the special draw count below is the window's.
     const u64 slot_first_pass = passes.empty() ? 0 : passes.front().t.pass;
     u64 special_passes_retained = 0;
     u64 special_passes_no_slot = 0;
@@ -1098,8 +1098,8 @@ void Report() {
                 (unsigned long long)counters.miss_b_ready,
                 (unsigned long long)counters.miss_b_not_ready);
     std::printf("  excluded passes: special %llu of %llu retained special passes (%llu older "
-                "than the slot ring, %llu in its span without a slot; %llu special draws in "
-                "window), task start "
+                "than the slot ring, %llu at or after its first pass without a slot; %llu special "
+                "draws in window), task start "
                 "%llu, port task "
                 "%llu, incomplete "
                 "record %llu, not Ready %llu, not found %llu, begins differ %llu; port tasks "
