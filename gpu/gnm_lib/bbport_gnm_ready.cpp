@@ -166,6 +166,13 @@ std::atomic<u64> g_cp_draws_rejected_untrapped{0};
 std::atomic<u64> g_images_preregistered{0};
 std::atomic<u64> g_samplers_preregistered{0};
 std::atomic<u64> g_stages_published{0};
+// BB_GNM_READY_CAPTURE_KEY: which stages the draw's register header and the admission cover.
+std::atomic<u64> g_cp_have_vs_header{0};
+std::atomic<u64> g_cp_have_ps_header{0};
+std::atomic<u64> g_cp_vs_candidates{0};
+std::atomic<u64> g_cp_ps_candidates{0};
+std::atomic<u64> g_cp_admitted_vs{0};
+std::atomic<u64> g_cp_admitted_ps{0};
 std::atomic<u64> g_verify_checks{0};
 std::atomic<u64> g_verify_mismatch{0};
 std::atomic<u64> g_verify_state_diff{0};
@@ -635,6 +642,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     std::array<u32, kUserDataDwords> ps_ud{};
     const bool have_vs = ReadStageHeader(m, kVsBlock, vs_pgm, vs_ud);
     const bool have_ps = ReadStageHeader(m, kPsBlock, ps_pgm, ps_ud);
+    const bool capture_key = count && CaptureKeyOnce();
+    if (capture_key) {
+        if (have_vs) g_cp_have_vs_header.fetch_add(1, std::memory_order_relaxed);
+        if (have_ps) g_cp_have_ps_header.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!have_vs && !have_ps) {
         if (count) {
             Vulkan::V2ReadyCensus::NoteNoStageHeader(vs_pgm, ps_pgm);
@@ -648,13 +660,23 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     // CP then publishes a slot for a draw the Ready selection can already take on its own, so
     // the draw-time retry heuristics and the admission record agree instead of missing it.
     static const bool imageless_cp = bb_env_on("BB_V2_READY_IMAGELESS_CP");
+    // BB_GNM_READY_CAPTURE_KEY: the key names both stages. A vertex stage has no sampled images,
+    // so its published variants are all image-less and the default candidate lookup would drop
+    // them; the record would name only the fragment stage. The capture mode asks for them the
+    // same way BB_V2_READY_IMAGELESS_CP does (the modules stay image-less: no image slot is
+    // registered for them).
+    const bool want_imageless = imageless_cp || capture_key;
     if (have_vs) {
-        LookupPublishedCandidates(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex), imageless_cp,
+        LookupPublishedCandidates(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex), want_imageless,
                                   cand.vs_variants, cand.vs_count);
     }
     if (have_ps) {
         LookupPublishedCandidates(ps_pgm, static_cast<u32>(Shader::SwStage::Fragment),
-                                  imageless_cp, cand.ps_variants, cand.ps_count);
+                                  want_imageless, cand.ps_variants, cand.ps_count);
+    }
+    if (capture_key) {
+        if (cand.vs_count != 0) g_cp_vs_candidates.fetch_add(1, std::memory_order_relaxed);
+        if (cand.ps_count != 0) g_cp_ps_candidates.fetch_add(1, std::memory_order_relaxed);
     }
     if (cand.vs_count == 0 && cand.ps_count == 0) {
         if (count && Vulkan::V2ReadyCensus::Enabled()) {
@@ -1022,6 +1044,15 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     }
 
     if (count) {
+        if (capture_key) {
+            bool has_vs = false, has_ps = false;
+            for (u32 i = 0; i < admitted_count; ++i) {
+                has_vs |= admitted[i].sw_stage == u32(Shader::SwStage::Vertex);
+                has_ps |= admitted[i].sw_stage == u32(Shader::SwStage::Fragment);
+            }
+            if (has_vs) g_cp_admitted_vs.fetch_add(1, std::memory_order_relaxed);
+            if (has_ps) g_cp_admitted_ps.fetch_add(1, std::memory_order_relaxed);
+        }
         PublishDrawSlot(guest_draw_addr, submit_stamp, inv_epoch0, gpu_seq0, max_required_seq,
                         draw_chunks, pre_chunk_epoch,
                         std::span<const AdmittedStage>{admitted.data(), admitted_count});
@@ -1808,6 +1839,24 @@ void Report() noexcept {
         static_cast<unsigned long long>(s.draws_rejected_mismatch),
         static_cast<unsigned long long>(s.draws_rejected_stage),
         static_cast<unsigned long long>(s.draws_rejected_unready));
+    if (CaptureKeyOnce()) {
+        // BB_GNM_READY_CAPTURE_KEY: the stages the admission record can name, and the ones the
+        // pipeline key compares. A vertex stage missing here is the record's coverage hole.
+        std::printf("BbGnmReady stages: draws with vs header %llu, ps header %llu; candidates vs "
+                    "%llu, ps %llu; admitted draws vs %llu, ps %llu\n",
+                    static_cast<unsigned long long>(
+                        g_cp_have_vs_header.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_have_ps_header.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_vs_candidates.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_ps_candidates.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_admitted_vs.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_admitted_ps.load(std::memory_order_relaxed)));
+    }
     if (BbGnmReadyQueue::Wanted() != BbGnmReadyQueue::Mode::Off) {
         std::printf("BbGnmReady scan: jobs=%llu waits=%llu wait_cycles=%llu backpressure=%llu "
                     "verify(checks=%llu mismatch=%llu state=%llu unsafe=%llu conservative=%llu)\n",
@@ -1868,6 +1917,12 @@ void ResetForTest() noexcept {
     g_lib_set_regs.store(0);
     g_rollover_set_regs.store(0);
     g_cp_draws_admitted.store(0);
+    g_cp_have_vs_header.store(0);
+    g_cp_have_ps_header.store(0);
+    g_cp_vs_candidates.store(0);
+    g_cp_ps_candidates.store(0);
+    g_cp_admitted_vs.store(0);
+    g_cp_admitted_ps.store(0);
     g_cp_draws_rejected_ce.store(0);
     g_cp_draws_rejected_hooks.store(0);
     g_cp_draws_rejected_prov.store(0);

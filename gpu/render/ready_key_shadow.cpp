@@ -75,6 +75,10 @@ struct Counters {
     u64 full_equal = 0;
     u64 full_diff = 0;
     u64 motion = 0;
+    u64 stage_b_ready = 0; ///< stage B's key carries the Ready bit (the class 2b would take)
+    u64 stage_b_ready_equal = 0;
+    std::array<u64, KfCount> compared_ready{};
+    std::array<u64, KfCount> differ_ready{};
     std::array<u64, KfCount> compared{};
     std::array<u64, KfCount> differ{};
     std::array<u64, 8> stage_compared{};
@@ -82,6 +86,20 @@ struct Counters {
     std::array<u64, 8> stage_no_slot{}; ///< stage B named a hash, the record had no admission
     u64 builds = 0;
     u64 build_cycles = 0;
+    // The admission record's shape: how many entries the draw has and which stages they name.
+    // A stage the pipeline key names but no entry does is the record's coverage hole.
+    std::array<u64, 9> stage_count_hist{};
+    std::array<u64, 8> stage_present{};
+    std::array<u64, 8> stage_multi{};
+    struct Sample {
+        u32 admitted = 0;
+        u32 record_v2 = 0;
+        u32 stage_b_v2 = 0;
+        std::array<u64, 6> record_hash{};
+        std::array<u64, 6> stage_b_hash{};
+    };
+    std::array<Sample, 3> samples{};
+    u64 sample_count = 0;
 };
 
 Counters counters;
@@ -127,18 +145,37 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
         counters.build_cycles += __rdtsc() - t0;
         return out;
     }
+    // One variant per stage. The admission can name several (a state or a pulled/plain pair);
+    // stage B's ReadyVertexModule takes the pulled variant when there is one, so prefer it here
+    // instead of letting the last published entry win.
+    std::array<u32, 8> chosen{};
+    std::array<bool, 8> has_chosen{};
     for (u32 i = 0; i < stage_count; ++i) {
-        const auto& stage = stages[i];
-        if (stage.sw_stage >= 8) {
+        const u32 sw_stage = stages[i].sw_stage;
+        if (sw_stage >= 8) {
             continue;
         }
-        out.key.stage_hashes[stage.sw_stage] = PipelineStore::ShaderV2ModuleKey(
-            ShaderV2::StageHash(stage.pgm_hash, stage.sw_stage, stage.stage_state));
-        out.admitted |= 1u << stage.sw_stage;
-        if (stage.sw_stage == u32(Shader::SwStage::Fragment)) {
+        const bool pulled = (stages[i].flags & BbGnmReady::kStageVertexPulled) != 0;
+        const bool chosen_pulled =
+            has_chosen[sw_stage] &&
+            (stages[chosen[sw_stage]].flags & BbGnmReady::kStageVertexPulled) != 0;
+        if (!has_chosen[sw_stage] || (pulled && !chosen_pulled)) {
+            chosen[sw_stage] = i;
+            has_chosen[sw_stage] = true;
+        }
+    }
+    for (u32 sw_stage = 0; sw_stage < 8; ++sw_stage) {
+        if (!has_chosen[sw_stage]) {
+            continue;
+        }
+        const auto& stage = stages[chosen[sw_stage]];
+        out.key.stage_hashes[sw_stage] = PipelineStore::ShaderV2ModuleKey(
+            ShaderV2::StageHash(stage.pgm_hash, sw_stage, stage.stage_state));
+        out.admitted |= 1u << sw_stage;
+        if (sw_stage == u32(Shader::SwStage::Fragment)) {
             out.key.mrt_mask = stage.mrt_mask;
         }
-        const u32 stage_bit = 1u << stage.sw_stage;
+        const u32 stage_bit = 1u << sw_stage;
         if ((stage.flags & BbGnmReady::kStageVertexPulled) != 0) {
             out.key.v2_stages |= Shader::AbiV2::VertexPullStageBit;
         }
@@ -147,18 +184,34 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
             out.key.v2_stages |= Shader::AbiV2::ReadyStageBit;
         }
         if ((stage.flags & BbGnmReady::kStageFlatUd) != 0) {
-            out.key.v2_stages |= Shader::AbiV2::FlatStageBit(stage.sw_stage);
+            out.key.v2_stages |= Shader::AbiV2::FlatStageBit(sw_stage);
+        }
+    }
+    {
+        std::array<u32, 8> per_stage{};
+        for (u32 i = 0; i < stage_count; ++i) {
+            const u32 sw_stage = stages[i].sw_stage;
+            if (sw_stage < 8) {
+                ++per_stage[sw_stage];
+            }
+        }
+        ++counters.stage_count_hist[std::min<u32>(stage_count, 8)];
+        for (u32 stage = 0; stage < 8; ++stage) {
+            if (per_stage[stage] != 0) {
+                ++counters.stage_present[stage];
+                if (per_stage[stage] > 1) {
+                    ++counters.stage_multi[stage];
+                }
+            }
         }
     }
     // The table pair is named by both modules; the admission publishes it per stage.
-    bool table_vs = false, table_ps = false;
-    for (u32 i = 0; i < stage_count; ++i) {
-        if (stages[i].sw_stage == u32(Shader::SwStage::Vertex)) {
-            table_vs = (stages[i].flags & BbGnmReady::kStageTable) != 0;
-        } else if (stages[i].sw_stage == u32(Shader::SwStage::Fragment)) {
-            table_ps = (stages[i].flags & BbGnmReady::kStageTable) != 0;
-        }
-    }
+    const bool table_vs =
+        has_chosen[u32(Shader::SwStage::Vertex)] &&
+        (stages[chosen[u32(Shader::SwStage::Vertex)]].flags & BbGnmReady::kStageTable) != 0;
+    const bool table_ps =
+        has_chosen[u32(Shader::SwStage::Fragment)] &&
+        (stages[chosen[u32(Shader::SwStage::Fragment)]].flags & BbGnmReady::kStageTable) != 0;
     if (table_vs && table_ps) {
         out.key.v2_stages |= Shader::AbiV2::TableStageBit;
     }
@@ -396,13 +449,26 @@ void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
     }
     u32 known = 0;
     const u32 diff = DiffFields(record, stage_b, known);
+    const bool b_ready = (stage_b.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+    if (b_ready) {
+        ++counters.stage_b_ready;
+        if (diff == 0) {
+            ++counters.stage_b_ready_equal;
+        }
+    }
     for (u32 field = 0; field < KfCount; ++field) {
         if ((known & (1u << field)) == 0) {
             continue;
         }
         ++counters.compared[field];
+        if (b_ready) {
+            ++counters.compared_ready[field];
+        }
         if ((diff & (1u << field)) != 0) {
             ++counters.differ[field];
+            if (b_ready) {
+                ++counters.differ_ready[field];
+            }
         }
     }
     for (u32 stage = 0; stage < 8; ++stage) {
@@ -418,6 +484,14 @@ void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
         ++counters.full_equal;
     } else {
         ++counters.full_diff;
+        if (counters.sample_count < counters.samples.size()) {
+            Counters::Sample& sample = counters.samples[counters.sample_count++];
+            sample.admitted = record.admitted;
+            sample.record_v2 = record.key.v2_stages;
+            sample.stage_b_v2 = stage_b.v2_stages;
+            sample.record_hash = record.key.stage_hashes;
+            sample.stage_b_hash = stage_b.stage_hashes;
+        }
     }
 }
 
@@ -430,11 +504,14 @@ void Report() {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };
     std::printf("Ready key shadow: %llu draws joined, %.2f%% with an admission record; full key "
-                "equal %.2f%% of those (draws with motion %llu)\n",
+                "equal %.2f%% of those (draws with motion %llu); among stage B Ready keys %.2f%% "
+                "(%llu joined)\n",
                 (unsigned long long)counters.joined,
                 pct(counters.joined - counters.no_record, counters.joined),
                 pct(counters.full_equal, counters.joined - counters.no_record),
-                (unsigned long long)counters.motion);
+                (unsigned long long)counters.motion,
+                pct(counters.stage_b_ready_equal, counters.stage_b_ready),
+                (unsigned long long)counters.stage_b_ready);
     std::printf("  per field (compared/differ):");
     for (u32 field = 0; field < KfCount; ++field) {
         if (counters.compared[field] == 0) {
@@ -445,7 +522,7 @@ void Report() {
                     (unsigned long long)counters.differ[field]);
     }
     std::printf("\n  stages (hash equal/differ, stage B named without a record):");
-    static constexpr const char* kStageNames[] = {"vs", "tcs", "tes", "gs", "fs", "cs", "?", "?"};
+    static constexpr const char* kStageNames[] = {"fs", "tcs", "tes", "vs", "gs", "cs", "?", "?"};
     for (u32 stage = 0; stage < 8; ++stage) {
         if (counters.stage_compared[stage] == 0 && counters.stage_no_slot[stage] == 0) {
             continue;
@@ -455,6 +532,40 @@ void Report() {
                                          counters.stage_differ[stage]),
                     (unsigned long long)counters.stage_differ[stage],
                     (unsigned long long)counters.stage_no_slot[stage]);
+    }
+    std::printf("  per field, stage B Ready keys (compared/differ):");
+    for (u32 field = 0; field < KfCount; ++field) {
+        if (counters.compared_ready[field] == 0) {
+            continue;
+        }
+        std::printf(" %s %llu/%llu", FieldName(field),
+                    (unsigned long long)counters.compared_ready[field],
+                    (unsigned long long)counters.differ_ready[field]);
+    }
+    std::printf("\n  admission entries per draw:");
+    for (u32 count = 0; count <= 8; ++count) {
+        if (counters.stage_count_hist[count] != 0) {
+            std::printf(" %u:%llu", count, (unsigned long long)counters.stage_count_hist[count]);
+        }
+    }
+    std::printf("; draws naming a stage:");
+    for (u32 stage = 0; stage < 8; ++stage) {
+        if (counters.stage_present[stage] != 0) {
+            std::printf(" %s %llu (multi %llu)", kStageNames[stage],
+                        (unsigned long long)counters.stage_present[stage],
+                        (unsigned long long)counters.stage_multi[stage]);
+        }
+    }
+    std::printf("\n");
+    for (u64 i = 0; i < counters.sample_count; ++i) {
+        const Counters::Sample& sample = counters.samples[i];
+        std::printf("  sample diff: admitted %#x record v2 %#x stage B v2 %#x; hashes record vs "
+                    "%#llx fs %#llx, stage B vs %#llx fs %#llx\n",
+                    sample.admitted, sample.record_v2, sample.stage_b_v2,
+                    (unsigned long long)sample.record_hash[u32(Shader::SwStage::Vertex)],
+                    (unsigned long long)sample.record_hash[u32(Shader::SwStage::Fragment)],
+                    (unsigned long long)sample.stage_b_hash[u32(Shader::SwStage::Vertex)],
+                    (unsigned long long)sample.stage_b_hash[u32(Shader::SwStage::Fragment)]);
     }
     std::printf("\n  cost: key build %.1f ns/draw on the fold thread\n",
                 counters.builds && hz > 0.0
