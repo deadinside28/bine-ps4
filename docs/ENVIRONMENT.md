@@ -431,7 +431,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (369)
+## Diagnostics (370)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -787,6 +787,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_TABLE_LOG` | =1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault) |
 | `BB_V2_VSHARP_VERIFY_WATCH` | =1 / chunk (default off, with BB_V2_VSHARP_INPLACE=verify): snapshot V# bytes and shader metadata at bind, print the differing words and shader on a verify mismatch, and arm a store-only hardware watchpoint on the changed bytes (=chunk: only ranges crossing a 64-KiB boundary) |
 | `BB_V2_WAVE` | =32 / 64 / stage=size,... (diagnostic): force the subgroup size the v2 modules and pipelines are built for, on the stages whose driver accepts a required size (vertex, tess_control, tess_eval, geometry, fragment, compute; a plain number applies to every stage). Empty: no override, a duplicate stage keeps its first value |
+| `BB_V2_WAVE64_COMPUTE` | =<hash,...> (diagnostic): build the listed compute programs' modules and pipelines for a 64-lane subgroup even when the profile (or BB_V2_WAVE) says 32; each item is a program hash in hex, with or without 0x. Empty: no override; a program the driver cannot force 64 for stays on the stage's size |
 | `BB_VERTEX_IN_PLACE` | =1: vertex data bound in place per frame, by why it has no VRAM copy, and what draws read of it (log lines) |
 | `BB_VK_MARKERS` | =1: the game's debug labels as Vulkan markers |
 | `BB_VK_VALIDATION` | =1: Vulkan validation layers |

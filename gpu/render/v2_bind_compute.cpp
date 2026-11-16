@@ -714,7 +714,7 @@ std::shared_ptr<const CachedPlan> DiscoverPlan(const Shader::Info& info,
         }
         GcnV2::Translation translation =
             GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                             instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute), &base,
+                             instance.ComputeSubgroupSize(info.pgm_hash), &base,
                              ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr,
                              nullptr, 0, false, true, nullptr, nullptr, false, false, false,
                              nullptr, info.pgm_hash);
@@ -824,7 +824,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         }
     }
     u64 state = HashCombine(u64(compute.user_data_dwords),
-                            u64(instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute)));
+                            u64(instance.ComputeSubgroupSize(info->pgm_hash)));
     for (u32 i = 0; i < 3; ++i) {
         state = HashCombine(state, u64(compute.num_thread[i]) |
                                        (u64(compute.tgid_enable[i]) << 32));
@@ -878,7 +878,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.pgm = info->pgm_hash;
     std::string reason;
     const u32 threads = compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2];
-    const u32 wave_scratch_bytes = instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute) == 32
+    const u32 wave_scratch_bytes = instance.ComputeSubgroupSize(info->pgm_hash) == 32
         ? (((threads + 63) & ~63u) + (threads > 32 ? (threads + 63) / 64 : 0)) * 4 : 0;
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
     // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
@@ -897,7 +897,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     GcnV2::Translation translation;
     if (reason.empty()) {
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                                       instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute), &compute,
+                                       instance.ComputeSubgroupSize(info->pgm_hash), &compute,
                                        ShaderV2::UserDataBindingFragment, &fetch, nullptr,
                                        nullptr, nullptr, 0, false, true, nullptr, nullptr,
                                        false, false, false, nullptr, info->pgm_hash);
