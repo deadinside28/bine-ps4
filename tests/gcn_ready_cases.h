@@ -55,8 +55,8 @@ void TestReadyVertexPull() {
         return;
     }
     Expect(Validate(words), "pulled Ready vertex module validates for Vulkan 1.1");
-    ExpectEq(CountOpcode(words, spv::Op::OpFunction), 3,
-             "pulled module: main, the page-table reader and one fetch decoder");
+    ExpectEq(CountOpcode(words, spv::Op::OpFunction), 5,
+             "pulled module: main, page reader, typed layout, typed element and one fetch decoder");
     Expect(HasBuiltIn(words, spv::BuiltIn::VertexIndex), "per-vertex data uses gl_VertexIndex");
     Expect(HasBuiltIn(words, spv::BuiltIn::BaseInstance),
            "per-instance data over a step rate starts at the first instance");
@@ -68,6 +68,97 @@ void TestReadyVertexPull() {
     const bool built = Generate(insts, Spirv::Stage::Vertex, plain, refusal, nullptr, nullptr, 64,
                                 nullptr, nullptr, true, nullptr, &vertex);
     Expect(!built && refusal.reason == "vertex_pull_mode", "pulled attributes need Ready");
+}
+
+void TestReadyTypedLoads() {
+    // BB_V2_READY_TYPED: TBUFFER_LOAD_FORMAT_* carries dfmt/nfmt in the instruction, so one
+    // Ready module decodes every format at run time (the decoder shared with the vertex pull).
+    // Every format the v2 buffer path lowers must generate and validate; a typed store, a
+    // V#-format read and a format outside the decoder stay refusals.
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    struct Env {
+        Env() { ::setenv("BB_V2_READY_TYPED", "1", 1); }
+        ~Env() { ::unsetenv("BB_V2_READY_TYPED"); }
+    };
+    const auto generate = [&](u32 dfmt, u32 nfmt, bool store, std::string_view refusal,
+                              bool tfe = false) {
+        GcnInst buffer = Make(store ? "TBUFFER_STORE_FORMAT_XYZW" : "TBUFFER_LOAD_FORMAT_XYZW",
+                              Encoding::MTBUF, InstCategory::VectorMemory);
+        buffer.control.mtbuf.count = 4;
+        buffer.control.mtbuf.dfmt = u16(dfmt);
+        buffer.control.mtbuf.nfmt = u16(nfmt);
+        buffer.control.mtbuf.tfe = tfe ? 1 : 0;
+        Src(buffer, 0, OperandField::VectorGPR, 0);
+        Src(buffer, 1, OperandField::VectorGPR, 4);
+        Src(buffer, 2, OperandField::ScalarGPR, 1); // s4..s7
+        if (!store) {
+            Dst(buffer, 0, OperandField::VectorGPR, 4); // the result base VGPR (vdata)
+        }
+        GcnInst exp = MakeExp(12, 0xF);
+        for (u32 i = 0; i < 4; ++i) {
+            Src(exp, i, OperandField::VectorGPR, 4 + i);
+        }
+        const std::vector<GcnInst> insts{buffer, exp, end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode{16};
+        const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, !refusal.empty(), nullptr, nullptr, nullptr,
+                                 false, nullptr, nullptr, false, 0, &mode);
+        const std::string label = "typed dfmt=" + std::to_string(dfmt) + " nfmt=" +
+                                  std::to_string(nfmt) + (store ? " store" : "");
+        if (!refusal.empty()) {
+            Expect(!ok && error.reason == refusal, label + ": refuses " + std::string(refusal));
+            return;
+        }
+        if (!ok) {
+            Expect(false, label + ": generates: " + error.reason + " " + error.detail);
+            return;
+        }
+        const std::string ok_label = label + ": ";
+        Expect(Validate(words), ok_label + "module validates for Vulkan 1.1");
+        Expect(!error.uses_flat_ud, ok_label + "does not read flattened user data");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 4,
+                 ok_label + "main, page reader, layout and element decoders");
+        ExpectEq(CountStorageBufferVariables(words), 1,
+                 ok_label + "binds only the page table");
+        Expect(CountOpcode(words, spv::Op::OpFunctionCall) != 0,
+               ok_label + "reads through the page table");
+    };
+    {
+        Env env;
+        // The full product of the instruction's dfmt (1..14) and its 3-bit nfmt: every pair the
+        // shared decoder accepts must generate and validate, every other pair must be refused
+        // before the emitter. The explicit list pins the formats the corpus scan uses.
+        for (u32 dfmt = 1; dfmt < 16; ++dfmt) {
+            for (u32 nfmt = 0; nfmt < 8; ++nfmt) {
+                const Plan::BufferFormat format = Plan::FormatOfInstruction(u16(dfmt), u16(nfmt));
+                if (format.valid && Spirv::ReadyTypedFormatDecodable(format)) {
+                    generate(dfmt, nfmt, false, {});
+                } else {
+                    generate(dfmt, nfmt, false, "ready_resource");
+                }
+            }
+        }
+        const std::pair<u32, u32> formats[] = {
+            {1, 7}, {2, 7}, {4, 0}, {4, 3}, {6, 7}, {7, 7},
+            {8, 0}, {9, 1}, {10, 4}, {12, 7}, {13, 4}, {14, 7},
+        };
+        for (const auto& [dfmt, nfmt] : formats) {
+            generate(dfmt, nfmt, false, {});
+        }
+        generate(1, 0, true, "ready_resource");   // a typed store is a write
+        generate(3, 7, false, "ready_resource");  // 8_8 has no float form
+        generate(10, 7, false, "ready_resource"); // 8_8_8_8 has no float form
+        generate(6, 0, false, "ready_resource");  // 10_11_11 is float only
+        generate(2, 6, false, "ready_resource");  // SnormNz needs a conversion the decoder lacks
+        generate(4, 6, false, "ready_resource");  // SnormNz on 32-bit (no conversion, still not)
+        generate(4, 1, false, "ready_resource");  // 32-bit snorm is not lowered
+        generate(1, 0, false, "ready_resource", true); // TFE status word has no Ready lowering
+    }
+    // Without the flag the same typed read keeps the old path.
+    generate(1, 0, false, "ready_resource");
 }
 
 void TestReadyModules() {
@@ -103,6 +194,7 @@ void TestReadyModules() {
     };
     TestReadyCeTracker();
     TestReadyVertexPull();
+    TestReadyTypedLoads();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
     scalar.control.smrd.imm = 1;
     scalar.control.smrd.count = 4;
