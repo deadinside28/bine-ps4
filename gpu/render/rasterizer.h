@@ -177,6 +177,10 @@ public:
     /// A CPU write over guest memory the GPU may still read in place (stage B or stage A after a
     /// drain; BB_SUBM_CONSTS invariant S2): waits for the newest tick that read them.
     void WaitForInPlaceReadsOf(VAddr bine_address, u64 bine_size);
+    /// Stage A: waits for `tick` (submitted first when it still records) for a reader the caller
+    /// resolved itself (BB_V2_READY_CE_RANGE: the Ready range table's tick for a constant RAM
+    /// dump), counted as a ConstRam GPU wait.
+    void WaitForInPlaceTick(u64 bine_tick);
     /// BB_V2_READY: the same for the Ready draws, whose shaders read guest memory through the GPU
     /// page table: waits for the newest queued Ready draw whose reads overlap the write
     /// (render/v2_ready_reads.cpp; BB_V2_READY_WRITE_WAIT=0: Finish()).
@@ -188,6 +192,12 @@ public:
     /// skipping the wait would let the write land under the queued reads. A long watchdog only
     /// prints diagnostics. Nothing to wait for when no queued Ready draw reads the range.
     void WaitForReadyReadsOfNoSubmit(VAddr bine_address, u64 bine_size);
+    /// BB_V2_READY_TRAP_STATS (diagnostic): the newest queued tick whose Ready reads overlap the
+    /// write's 64 KiB chunk, the 4 KiB pages it spans and its exact range, plus the recording and
+    /// GPU-done ticks (the queue depth a table trap's wait works against).
+    void ReadyReadAttribution(VAddr bine_address, u64 bine_size, u64* bine_chunk_tick,
+                              u64* bine_page_tick, u64* bine_exact_tick, u64* bine_recording,
+                              u64* bine_done);
     /// NoteCommandWrite for a write made on stage A: handed to the recording thread in order (a copy
     /// of the bytes) instead of draining it first.
     void NoteCommandWriteInOrder(VAddr bine_addr, const void* bine_data, u64 bine_size);
@@ -1461,6 +1471,9 @@ private:
     VAddr copies_begin = ~VAddr{0}, copies_end = 0;
     void SyncProgramWrites(VAddr bine_address, u64 bine_size);
     u64 untracked_reads_packet = 0; ///< newest packet reading guest memory it does not list
+    /// BB_V2_READY_CE_RANGE: newest packet with a Ready stage, whose constant reads are resolved
+    /// per range by the Ready table instead (a dump waits for the recorder to log them first).
+    u64 ready_reads_packet = 0;
     /// Newest ordered task reading guest memory (RunInOrder): read on the recording thread when it
     /// runs, so a dump over it waits for the recording thread only, never for the GPU (the frame's
     /// OnSubmit task made every later dump wait for the GPU: Deck 12 % of stage A, laptop 35 %).
