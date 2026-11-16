@@ -215,29 +215,45 @@ void DmaDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // frees objects whose labels an earlier fence still writes. Recorded as a GPU fill or copy it
     // lands after the submission goes out, after those: no wait.
     const bool cpu_dst = dma.DstIsMemory() && rasterizer.DmaMayWriteOnCpu(dma.DstAddress(), dma.Bytes());
-    const bool cpu_fill = cpu_dst && dma.Src() == DmaData::Immediate;
-    const bool cpu_copy = cpu_dst && dma.SrcIsMemory() &&
-                          rasterizer.DmaMayCopyOnCpu(dma.DstAddress(), dma.SrcAddress(), dma.Bytes());
     if (Vulkan::DrawPipe::InPassWorker()) {
         // A pass worker runs a DMA in place only on the GPU path (PassTasks::RunsInPass); the
         // range became the CPU's since. A CPU store now would land ahead of the draws already
         // queued in its pass, and waiting for them would hold its segment: store it after the
-        // pass, as WRITE_DATA does.
+        // pass, as WRITE_DATA does. A draw queued after the DMA in that pass then reads the old
+        // bytes; the late store is the price of never writing before an earlier draw's read, and
+        // the cache notes of FillBuffer/CopyBuffer (an asset write, the write log) are not
+        // repeated here, as in the WRITE_DATA deferral.
+        const bool cpu_fill = cpu_dst && dma.Src() == DmaData::Immediate;
+        const bool cpu_copy =
+            cpu_dst && dma.SrcIsMemory() &&
+            rasterizer.DmaMayCopyOnCpu(dma.DstAddress(), dma.SrcAddress(), dma.Bytes());
         if (cpu_fill || cpu_copy) {
+            static std::atomic<u32> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+                std::printf("Pass tasks: DMA_DATA %#llx+%u went to the CPU on a worker: stored "
+                            "after the pass\n",
+                            (unsigned long long)dma.DstAddress(), dma.Bytes());
+            }
             const VAddr dst = dma.DstAddress();
             if (cpu_fill) {
                 std::vector<u32> words(dma.Bytes() / sizeof(u32), dma.FillValue());
                 rasterizer.SignalAfterGpu([dst, words = std::move(words)] {
+                    // As the CPU path: BB_GAME_ASYNC publishers see the store and its chunk
+                    // counters as one in-flight GPU-side write.
+                    BbGameAsync::BeginGpuMemWrite();
                     std::memcpy(reinterpret_cast<void*>(dst), words.data(),
                                 words.size() * sizeof(u32));
                     BbMem::ChunkEpoch::Bump(dst, words.size() * sizeof(u32));
+                    BbGameAsync::EndGpuMemWrite();
                 });
             } else {
                 std::vector<u8> copy(dma.Bytes());
                 std::memcpy(copy.data(), reinterpret_cast<const void*>(dma.SrcAddress()), copy.size());
                 rasterizer.SignalAfterGpu([dst, copy = std::move(copy)] {
+                    BbGameAsync::BeginGpuMemWrite();
                     std::memcpy(reinterpret_cast<void*>(dst), copy.data(), copy.size());
                     BbMem::ChunkEpoch::Bump(dst, copy.size());
+                    BbGameAsync::EndGpuMemWrite();
                 });
             }
             return;
