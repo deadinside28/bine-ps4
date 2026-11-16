@@ -77,7 +77,9 @@ void LiftChunk(VAddr base) noexcept {
 /// recorded reads touch the chunk must have run. On the GPU side threads and its helper threads
 /// (Vulkan recording, guest copy: the submissions wait for them) the write's own ordering waited
 /// already, and waiting there could hold the GPU that must run those draws. A speculative reader
-/// recovers at its own jump point instead of waiting.
+/// recovers at its own jump point instead of waiting. A guest thread must not submit the draws
+/// itself (its Record would race stage B's chunk): it asks the producer for the submission and
+/// waits for it without a timeout (v2_ready_reads.cpp).
 void WaitReads(Rasterizer& rasterizer, VAddr base) noexcept {
     if (rasterizer.IsGpuSideThread() || BbThreads::gpu_side_helper || BbCopy::OnCopyThread() ||
         runtime_fault_recover != nullptr) {
@@ -85,7 +87,7 @@ void WaitReads(Rasterizer& rasterizer, VAddr base) noexcept {
         return;
     }
     const u64 start = __rdtsc();
-    rasterizer.WaitForReadyReadsOf(base, kChunk);
+    rasterizer.WaitForReadyReadsOfNoSubmit(base, kChunk);
     g_wait_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
     g_waits.fetch_add(1, std::memory_order_relaxed);
 }

@@ -1245,8 +1245,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     info.AddSignal(work_semaphore.Handle(), tick);
     QueueSubmit({cmdbufs.data(), count}, info);
-    submitted_tick.store(tick, std::memory_order_release);
-    submitted_tick.notify_all();
+    NoteSubmitted(tick);
     // No semaphore query here (an ioctl per submission): PopPendingOperations asks when an
     // operation waits, the GPU signal thread on every fence.
     AllocateWorkerCommandBuffers();
@@ -1315,8 +1314,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
             QueueSubmit({cmdbufs.data(), count}, info);
         }
         BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
-        submitted_tick.store(tick, std::memory_order_release);
-        submitted_tick.notify_all();
+        NoteSubmitted(tick);
         std::scoped_lock lk{recorder_mutex};
         free_batches.push_back(submitted);
     });
