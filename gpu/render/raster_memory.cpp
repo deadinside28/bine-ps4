@@ -29,7 +29,8 @@ static bool GpuHolds(VideoCore::BufferCache& cache, VAddr address, u64 size) {
            VideoCore::BufferCache::LayerMirrored(address, size);
 }
 
-void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds,
+                            bool wait_ready) {
     DrainDrawPipe();
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -43,7 +44,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         }
         if (!GpuHolds(buffer_cache, address, num_bytes)) {
             // Ready reads are not enumerated in the legacy in-place range tracker.
-            WaitForReadyReadsOf(address, num_bytes);
+            if (wait_ready) {
+                WaitForReadyReadsOf(address, num_bytes);
+            }
             BbFreeCheck::Check(address, num_bytes, &value, BbFreeCheck::DmaFill);
             // BB_GAME_ASYNC publishers read these tables from the game's threads: the fill and
             // its chunk counters become visible as one write they can check against.
@@ -75,14 +78,18 @@ bool Rasterizer::DmaMayWriteOnCpu(VAddr dst, u32 num_bytes) {
     return !GpuHolds(buffer_cache, dst, num_bytes);
 }
 
+bool Rasterizer::DmaMayCopyOnCpu(VAddr dst, VAddr src, u32 num_bytes) {
+    // CopyBuffer's test: on the CPU when neither side is the GPU's: the source not newer in VRAM
+    // (BB_LAYER_MEMORY) nor an image's memory.
+    return !GpuHolds(buffer_cache, dst, num_bytes) &&
+           !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
+           !VideoCore::BufferCache::LayerMirrored(src, num_bytes) &&
+           !texture_cache.FindImageFromRange(src, num_bytes);
+}
+
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     DrainDrawPipe();
-    // On the CPU when neither side is the GPU's: the source not newer in VRAM (BB_LAYER_MEMORY)
-    // nor an image's memory.
-    if (!dst_gds && !src_gds && !GpuHolds(buffer_cache, dst, num_bytes) &&
-        !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
-        !VideoCore::BufferCache::LayerMirrored(src, num_bytes) &&
-        !texture_cache.FindImageFromRange(src, num_bytes)) {
+    if (!dst_gds && !src_gds && DmaMayCopyOnCpu(dst, src, num_bytes)) {
         WaitForReadyReadsOf(dst, num_bytes);
         BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
         // Same as FillBuffer: the copy and the counters of the chunks it covers are published
