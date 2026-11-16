@@ -6,6 +6,7 @@
 #include "render/bindless.h"
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
+#include "render/v2_vertex_pull.h"
 #include "shader/info.h"
 #include <algorithm>
 #include <bit>
@@ -48,7 +49,9 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
                               summary.pending_read_bytes) ||
             !StageRootsBacked(pipeline.ReadyRootMask(st), stage->UserData(),
                               pipeline.ReadyRootBytes(st)) ||
-            !StageInlineBuffersBacked(pipeline.V2Descriptors(st), stage->UserData())) {
+            !StageInlineBuffersBacked(pipeline.V2Descriptors(st), stage->UserData()) ||
+            (stage->sw_stage == Shader::SwStage::Vertex &&
+             !V2VertexPull::DataBacked(pipeline, stage->UserData()))) {
             return fail("unbacked");
         }
         if (pipeline.StageHasReadyResources(st) &&

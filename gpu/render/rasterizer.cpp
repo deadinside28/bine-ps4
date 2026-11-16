@@ -686,6 +686,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             {bine_v.bindings.data(), bine_v.bindings.size()}, first_vertex);
     }
     if (vertex_pulled) {
+        V2VertexPull::NoteDraw();
         V2VertexPull::EnsureVertexInput(scheduler, instance.IsVertexInputDynamicState());
     } else {
         EmitVertexBuffers(ctx);

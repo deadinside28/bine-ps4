@@ -3,12 +3,14 @@
 #include "render/v2_vertex_pull.h"
 
 #include <array>
+#include <cstdio>
 
 #include "render/multi_draw.h"
 #include "render/pipeline.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
+#include "render/v2_ready.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
@@ -39,6 +41,11 @@ bool Decodable(u32 dfmt, u32 nfmt) {
 VAddr TablePointer(std::span<const u32> ud, u32 sgpr_base) {
     return u64(ud[sgpr_base]) | (u64(ud[sgpr_base + 1] & 0xFFFFu) << 32);
 }
+
+/// Each guest range the pulled module of `pipeline` reads for this user data; stops at the
+/// first `visit` returning false. False also when a range cannot be bounded.
+bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
+                  const std::function<bool(VAddr, u64)>& visit);
 } // namespace
 
 bool Wanted() {
@@ -84,6 +91,26 @@ bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
     if (!pipeline.VertexPulled() || pipeline.IsCompute()) {
         return true;
     }
+    return ForEachRange(pipeline, vs_ud, [&](VAddr base, u64 bytes) {
+        note(base, bytes);
+        return true;
+    });
+}
+
+bool DataBacked(const Pipeline& pipeline, std::span<const u32> vs_ud) {
+    if (!pipeline.VertexPulled() || pipeline.IsCompute()) {
+        return true;
+    }
+    // As StageInlineBuffersBacked for a storage V#: the module reads the data through the
+    // guest page table, so every range must be mapped there, or the draw takes the old path.
+    return ForEachRange(pipeline, vs_ud, [](VAddr base, u64 bytes) {
+        return V2Ready::IsReadyRangeBacked(base, bytes);
+    });
+}
+
+namespace {
+bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
+                  const std::function<bool(VAddr, u64)>& visit) {
     const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
     if (!fetch.has_value()) {
         return false;
@@ -109,10 +136,13 @@ bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
         if (span > (256ull << 20)) {
             return false;
         }
-        note(base, span);
+        if (!visit(base, span)) {
+            return false;
+        }
     }
     return true;
 }
+} // namespace
 
 void EnsureVertexInput(Scheduler& scheduler, bool dynamic_input) {
     if (!dynamic_input) {
@@ -129,4 +159,13 @@ void EnsureVertexInput(Scheduler& scheduler, bool dynamic_input) {
     scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.setVertexInputEXT({}, {}); });
 }
 
+} // namespace Vulkan::V2VertexPull
+
+namespace Vulkan::V2VertexPull {
+void NoteDraw() {
+    static u64 draws = 0; // the recording thread only
+    if ((++draws & 0xFFFFu) == 0) {
+        std::printf("V2 vertex pull: %llu draws recorded pulled\n", (unsigned long long)draws);
+    }
+}
 } // namespace Vulkan::V2VertexPull
