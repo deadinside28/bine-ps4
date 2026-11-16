@@ -28,10 +28,29 @@ inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo Wave32{
 /// fragment, compute, task and mesh only: its vertex-class stages keep the device default).
 inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* WaveSize(
     const Instance& bine_instance, vk::ShaderStageFlagBits bine_stage) {
+    switch (bine_instance.ForcedWaveSize(bine_stage)) {
+    case 32:
+        return &Wave32;
+    case 64:
+        return &Wave64;
+    default:
+        break;
+    }
     if (bine_instance.EmulatesNvidiaLimits()) {
         return bine_instance.IsSubgroupSize32Supported(bine_stage) ? &Wave32 : nullptr;
     }
     return bine_instance.IsSubgroupSize64Supported(bine_stage) ? &Wave64 : nullptr;
+}
+
+/// The required subgroup size of one compute program. BB_V2_WAVE64_COMPUTE can force 64 for a
+/// listed program; otherwise it is the compute stage's usual choice. The module that pairs with
+/// this pipeline asks Instance::ComputeSubgroupSize with the same hash, so the two agree.
+inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* ComputeWaveSize(
+    const Instance& bine_instance, u64 bine_program_hash) {
+    if (bine_instance.ForcesComputeWave64(bine_program_hash)) {
+        return &Wave64;
+    }
+    return WaveSize(bine_instance, vk::ShaderStageFlagBits::eCompute);
 }
 
 /// A cached pipeline the driver rejects is a damaged cache entry: the cache is rebuilt
