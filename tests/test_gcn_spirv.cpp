@@ -4009,6 +4009,88 @@ void TestComputeImageExec() {
     }
 }
 
+void TestComputeSharedStoreExec() {
+    // Reduction tails keep stale addresses in lanes outside EXEC. A store must have a
+    // real conditional edge even when split compute flattens the surrounding lane region.
+    const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
+    Src(cmp, 0, OperandField::VectorGPR, 0);
+    Src(cmp, 1, OperandField::LiteralConst, 18);
+    auto save = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(save, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+    Dst(save, 0, OperandField::ScalarGPR, 40, ScalarType::Uint64);
+    for (const u32 kind : {0u, 1u, 2u}) {
+        const bool dual = kind == 2;
+        auto store = MakeDs(dual ? "DS_WRITE2_B32" : kind == 1 ? "DS_WRITE_B64" : "DS_WRITE_B32",
+                            kind == 1 ? 8 : 4);
+        store.control.ds.dual = dual;
+        store.control.ds.offset1 = dual ? 1 : 0;
+        Src(store, 0, OperandField::VectorGPR, 0);
+        Src(store, 1, OperandField::VectorGPR, 2);
+        if (dual) Src(store, 2, OperandField::VectorGPR, 3);
+        for (const bool loop : {false, true}) {
+            const std::vector<GcnInst> insts = loop
+                ? std::vector<GcnInst>{cmp, save, store, Branch("S_CBRANCH_SCC0", -2), end}
+                : std::vector<GcnInst>{cmp, save, Branch("S_CBRANCH_EXECZ", 1), store, end};
+            Cfg::Program cfg;
+            Cfg::Dominators dom;
+            Cfg::Tree tree;
+            Ir::Program ir;
+            if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
+            for (const auto& mem : ir.mem) {
+                if (mem.kind == Ir::MemKind::SharedStore)
+                    Expect(mem.exec_arg != Ir::NoArg, "LDS EXEC: store carries EXEC");
+            }
+            const auto plan = Plan::BuildPlan(ir);
+            for (const auto shape : {std::array<u32, 3>{64, 1, 1},
+                                      std::array<u32, 3>{32, 18, 1}}) {
+                Spirv::ComputeInfo info;
+                info.num_thread = shape;
+                info.lds_size = 4096;
+                for (const u32 width : {32u, 64u}) {
+                    std::vector<u32> words;
+                    Spirv::Error error;
+                    const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                                                    words, &error, nullptr, width, &info);
+                    if (!ok) std::printf("LDS EXEC: %s %s\n", error.reason.c_str(), error.detail.c_str());
+                    Expect(ok && Validate(words), "LDS EXEC: partial-mask module validates");
+                    if (!ok) continue;
+                    u32 lds = 0;
+                    for (const auto& op : FindOps(words, spv::Op::OpName)) {
+                        if (std::strcmp(reinterpret_cast<const char*>(op.operands + 1), "lds") == 0)
+                            lds = op.operands[0];
+                    }
+                    std::vector<u32> pointers;
+                    for (const auto& op : FindOps(words, spv::Op::OpAccessChain)) {
+                        if (op.operands[2] == lds) pointers.push_back(op.operands[1]);
+                    }
+                    u32 label = 0;
+                    u32 stores = 0;
+                    for (size_t at = 5; at < words.size(); at += words[at] >> 16) {
+                        const auto opcode = spv::Op(words[at] & 0xffff);
+                        if (opcode == spv::Op::OpLabel) label = words[at + 1];
+                        if (opcode != spv::Op::OpStore ||
+                            std::ranges::find(pointers, words[at + 1]) == pointers.end()) continue;
+                        ++stores;
+                        bool guarded = false;
+                        for (const auto& branch : FindOps(words, spv::Op::OpBranchConditional)) {
+                            if (branch.operands[1] != label) continue;
+                            for (size_t next = at; next < words.size(); next += words[next] >> 16) {
+                                const auto next_op = spv::Op(words[next] & 0xffff);
+                                if (next_op == spv::Op::OpLabel) break;
+                                if (next_op == spv::Op::OpBranch && words[next + 1] == branch.operands[2])
+                                    guarded = true;
+                            }
+                        }
+                        Expect(guarded, "LDS EXEC: inactive edge bypasses every store word");
+                    }
+                    ExpectEq(stores, kind == 0 ? 1 : 2, "LDS EXEC: every store word is present");
+                }
+            }
+        }
+    }
+}
+
 void TestSharedExitMerge() {
     // Two selections both end at the virtual exit; the second gets the split merge. Its arms
     // are S_ENDPGM blocks, which have no successor and must still leave the construct through
@@ -5875,6 +5957,7 @@ int main() {
     TestComputePagedBuffer();
     TestComputeStorageImageAtomic();
     TestComputeImageExec();
+    TestComputeSharedStoreExec();
     TestBufferAtomics();
     TestAtomicExecGuard();
     TestLaneRegionImplicitCarry();
