@@ -188,7 +188,7 @@ struct PrepareCallCounters {
     std::atomic<u64> will_begin[u32(PrepareSite::Count)]{};
     std::atomic<u64> pending[u32(PrepareSite::Count)]{};
     std::atomic<u64> epoch[u32(PrepareSite::Count)]{};
-    std::atomic<u64> pending_bits[5]{};
+    std::atomic<u64> pending_bits[6]{};
     std::atomic<u64> layer_updated{0};
     std::atomic<u64> published_slots{0};
     std::atomic<u64> flush_work{0};
@@ -896,6 +896,9 @@ u32 PendingWorkMask() noexcept {
     if (s.modified_images_pending.load(std::memory_order_acquire)) {
         mask |= PendingModifiedImages;
     }
+    if (s.written_targets_pending.load(std::memory_order_acquire)) {
+        mask |= PendingWrittenTargets;
+    }
     if (s.runtime != nullptr && s.runtime->HasPendingWrites()) {
         mask |= PendingRuntimeWrites;
     }
@@ -903,6 +906,10 @@ u32 PendingWorkMask() noexcept {
         mask |= PendingPageTable;
     }
     return mask;
+}
+
+bool HasWrittenTargets() noexcept {
+    return Available() && state->written_targets_pending.load(std::memory_order_acquire);
 }
 
 bool HasPublishWork() noexcept {
@@ -1129,6 +1136,9 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = ++s.reg_seq;
     }
+    // HasTableFlushWork() reads only the atomic flag: a sequence left here without it would
+    // survive a STEP_GATE flush step and delay the published sequence (review 4.6).
+    UpdatePendingFlushFlagLocked(s);
 }
 
 void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
@@ -1145,6 +1155,7 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = ++s.reg_seq;
     }
+    UpdatePendingFlushFlagLocked(s);
 }
 
 bool FlushDirtyTables(bool inside_pass) {
@@ -1708,7 +1719,7 @@ void NotePrepareCall(PrepareSite site, u32 reasons, u32 pending_masks, bool ende
     if ((reasons & CallEpoch) != 0) {
         prepare_counters.epoch[index].fetch_add(1, std::memory_order_relaxed);
     }
-    for (u32 bit = 0; bit < 5; ++bit) {
+    for (u32 bit = 0; bit < 6; ++bit) {
         if ((pending_masks & (1u << bit)) != 0) {
             prepare_counters.pending_bits[bit].fetch_add(1, std::memory_order_relaxed);
         }
@@ -1736,7 +1747,7 @@ void PrintPrepareCounters() {
         pending[i] = take(prepare_counters.pending[i]);
         epoch[i] = take(prepare_counters.epoch[i]);
     }
-    std::array<u64, 5> bits{};
+    std::array<u64, 6> bits{};
     for (u32 i = 0; i < bits.size(); ++i) {
         bits[i] = take(prepare_counters.pending_bits[i]);
     }
@@ -1774,7 +1785,8 @@ void PrintPrepareCounters() {
                 (unsigned long long)calls[0], (unsigned long long)calls[1],
                 (unsigned long long)calls[2]);
     std::printf("  reasons begin nr/wb/pend/epoch %llu/%llu/%llu/%llu; gate %llu/%llu/%llu/%llu; "
-                "frame %llu/%llu/%llu/%llu; pending bits dirty/adm/mod/writes/pt %llu/%llu/%llu/%llu/%llu\n",
+                "frame %llu/%llu/%llu/%llu; pending bits dirty/adm/mod/writes/pt/wtarget "
+                "%llu/%llu/%llu/%llu/%llu/%llu\n",
                 (unsigned long long)not_rendering[0], (unsigned long long)will_begin[0],
                 (unsigned long long)pending[0], (unsigned long long)epoch[0],
                 (unsigned long long)not_rendering[1], (unsigned long long)will_begin[1],
@@ -1783,7 +1795,7 @@ void PrintPrepareCounters() {
                 (unsigned long long)pending[2], (unsigned long long)epoch[2],
                 (unsigned long long)bits[0], (unsigned long long)bits[1],
                 (unsigned long long)bits[2], (unsigned long long)bits[3],
-                (unsigned long long)bits[4]);
+                (unsigned long long)bits[4], (unsigned long long)bits[5]);
     std::printf("  work: layer updated %llu, published slots %llu, flush %llu, barrier %llu, "
                 "idle %llu; steps layer/publish/flush %llu/%llu/%llu calls; ns/call layer %.0f "
                 "publish %.0f flush %.0f barrier %.0f\n",
@@ -1847,6 +1859,10 @@ void OnFrameBoundary(Rasterizer& rasterizer) {
     if (ShaderV2::ReadyVerifyWanted()) {
         (void)HarvestVerifyMisses();
     }
+    // The mip-bias flag also gates the selection of new Ready pipelines (PipelineAllowed); with
+    // BB_V2_READY_B_SKIP_IDLE no PreparePass may run for a whole frame, so refresh it once here.
+    // RecordAllowed's per-draw refresh in the gate covers a change inside the frame.
+    rasterizer.UpdateReadyMipBias();
     if (HasPendingWork()) {
         const bool ended = state->scheduler != nullptr && state->scheduler->IsRendering();
         if (ended) {

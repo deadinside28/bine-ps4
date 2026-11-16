@@ -88,6 +88,11 @@ void Shutdown() noexcept;
 [[nodiscard]] bool ContextUnavailable() noexcept;
 [[nodiscard]] bool HasPendingAdmissions() noexcept;
 [[nodiscard]] bool HasPendingWork() noexcept;
+/// A render target was written since the last publish: a Ready-image draw needs the image table
+/// entry of a target it samples republished before its own commands. Kept out of
+/// HasPendingWork() so that the gate does not end an open pass for a republish the draw's
+/// BeginDraw can do instead; the BB_V2_READY_B_SKIP_IDLE call site adds it for Ready-image draws.
+[[nodiscard]] bool HasWrittenTargets() noexcept;
 [[nodiscard]] bool NeedsEpochSync() noexcept;
 [[nodiscard]] bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq) noexcept;
 [[nodiscard]] bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
@@ -152,13 +157,16 @@ void OnFrameBoundary(Rasterizer& rasterizer);
 
 /// BB_V2_READY_B_COUNTERS: where PreparePass was called and what it found.
 enum class PrepareSite : u32 { BeginDraw = 0, Gate, Frame, Count };
-/// Bits of PendingWorkMask(), the per-source breakdown of HasPendingWork().
+/// Bits of PendingWorkMask(): the work pending when the site called PreparePass, including
+/// sources that site did not act on (e.g. written targets at the gate). For the SKIP_IDLE
+/// BeginDraw site the pending condition also contains HasWrittenTargets() for Ready-image draws.
 enum PendingWorkBits : u32 {
     PendingDirtyFlush = 1u << 0,
     PendingAdmissions = 1u << 1,
     PendingModifiedImages = 1u << 2,
     PendingRuntimeWrites = 1u << 3,
     PendingPageTable = 1u << 4,
+    PendingWrittenTargets = 1u << 5, ///< a written render target must be republished
 };
 /// Reasons recorded with a call: the three conditions of the call sites, as bits.
 enum PrepareCallReason : u32 {
