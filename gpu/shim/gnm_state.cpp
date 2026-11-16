@@ -2316,8 +2316,11 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             continue;
         }
         PassEvent pass_event;
-        if (executed && ClassifyPassEvent(reinterpret_cast<const u32*>(read_at(at)), op, words - 2,
-                                          pass_event)) {
+        // The classification parses the packet; a capture-only run (no pass consumer) must not
+        // pay it. The draw sink needs no such guard: PublishPassDraw returns before filling.
+        if (executed && pass_event_sink.load(std::memory_order_relaxed) != nullptr &&
+            ClassifyPassEvent(reinterpret_cast<const u32*>(read_at(at)), op, words - 2,
+                              pass_event)) {
             pass_event.packet = at;
             pass_event.stamp = stamp;
             pass_event.op = op;

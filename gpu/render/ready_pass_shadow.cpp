@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
+#include <cstddef>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
@@ -47,7 +48,7 @@ constexpr u32 kRingSlots = 1u << 16;
 constexpr u32 kRingMask = kRingSlots - 1;
 constexpr u32 kPipelineKeys = 1u << 14;
 constexpr u32 kTaskKinds = 8;
-constexpr u64 kReportEvery = 1u << 16;
+constexpr u64 kReportEvery = 1u << 18;
 
 /// The fields of a draw the pipeline analysis uses: what the record holds about the draw.
 struct DrawFields {
@@ -111,6 +112,8 @@ struct StageBDraw {
     u64 pass_start = 0;
     u64 vs = 0;
     u64 ps = 0;
+    u64 vs_reg = 0; ///< the program address in the draw's registers (the pipeline may cache another)
+    u64 ps_reg = 0;
     u64 vs_hash = 0;
     u64 ps_hash = 0;
     u64 vs_state = 0;
@@ -121,6 +124,7 @@ struct StageBDraw {
     u8 reason = 0;
     u8 ready = 0;
     u8 task_kind = 0xFF;
+    u8 flags = 0; ///< 1 VertexPulled, 2 UsesTable, 4 UsesReadyImages, 8 the VS stage is absent
 };
 
 struct Slot {
@@ -167,6 +171,10 @@ struct Counters {
     u64 pgm_ps_equal = 0;
     u64 pgm_vs_diff = 0;
     u64 pgm_ps_diff = 0;
+    u64 pgm_vs_reg_equal = 0;
+    u64 pgm_ps_reg_equal = 0;
+    u64 pgm_vs_reg_diff = 0;
+    u64 pgm_ps_reg_diff = 0;
     u64 pass_r_starts = 0;
     u64 pass_b_starts = 0;
     u64 pass_len_equal = 0;
@@ -181,6 +189,7 @@ struct Counters {
     u64 r_cycles = 0;
     u64 b_cycles = 0;
     u64 samples = 0;
+    u64 pgm_samples = 0;
     u64 addr_conflicts = 0;
     std::array<u64, 256> r_task_ops{};
     std::array<u64, kTaskKinds> b_task_counts{};
@@ -201,7 +210,7 @@ struct PipelineStat {
 };
 
 struct PipelineTotals {
-    u64 keys = 0;
+    u64 lookups = 0;
     u64 keys_multi = 0;
     u64 draws_multi = 0;
     u64 hash_diff = 0;
@@ -258,7 +267,7 @@ PipelineVariant VariantOf(const StageBDraw& b) {
 
 void AddPipelineKey(std::unordered_map<u64, PipelineStat>& map, PipelineTotals& totals, u64 key,
                     const StageBDraw& b) {
-    ++totals.keys;
+    ++totals.lookups;
     const auto found = map.find(key);
     if (found == map.end() && map.size() >= kPipelineKeys) {
         ++totals.overflow;
@@ -368,6 +377,22 @@ void SampleDrawMismatch(const Slot& slot) {
                 slot.b.ready);
 }
 
+void SampleProgramMismatch(const Slot& slot) {
+    if (counters.pgm_samples >= 8) {
+        return;
+    }
+    ++counters.pgm_samples;
+    std::printf("Ready pass shadow program sample: draw %#llx stamp %llu, pgm %#llx/%#llx vs "
+                "%#llx/%#llx (registers %#llx/%#llx, hash %016llx/%016llx), ready %u/%u, "
+                "pipeline %#llx flags %#x\n",
+                (unsigned long long)slot.packet, (unsigned long long)slot.stamp,
+                (unsigned long long)slot.r.vs, (unsigned long long)slot.r.ps,
+                (unsigned long long)slot.b.vs, (unsigned long long)slot.b.ps,
+                (unsigned long long)slot.b.vs_reg, (unsigned long long)slot.b.ps_reg,
+                (unsigned long long)slot.b.vs_hash, (unsigned long long)slot.b.ps_hash,
+                slot.r.ready, slot.b.ready, (unsigned long long)slot.b.pipeline, slot.b.flags);
+}
+
 u32 TaskIndex(const void* task) {
     for (u32 i = 0; i < num_task_ptrs; ++i) {
         if (task_ptrs[i] == task) {
@@ -401,6 +426,19 @@ void CompareLocked(Slot& slot) {
         ++counters.pgm_ps_equal;
     } else {
         ++counters.pgm_ps_diff;
+    }
+    if (r.vs != b.vs || r.ps != b.ps) {
+        SampleProgramMismatch(slot);
+    }
+    if (r.vs == b.vs_reg) {
+        ++counters.pgm_vs_reg_equal;
+    } else {
+        ++counters.pgm_vs_reg_diff;
+    }
+    if (r.ps == b.ps_reg) {
+        ++counters.pgm_ps_reg_equal;
+    } else {
+        ++counters.pgm_ps_reg_diff;
     }
     if (r.ready && b.ready) {
         ++counters.ready_both;
@@ -606,12 +644,13 @@ void SweepOrphansLocked() {
     }
 }
 
-void ReportPipeline(const char* what, const PipelineTotals& totals) {
-    std::printf("  %s: %llu keys, %llu with more than one pipeline (%.2f%% of their draws); "
-                "first second variant differs by program hash %llu, ready state %llu, other %llu; "
-                "max %u variants%s\n",
-                what, (unsigned long long)totals.keys, (unsigned long long)totals.keys_multi,
-                totals.keys ? 100.0 * double(totals.draws_multi) / double(totals.keys) : 0.0,
+void ReportPipeline(const char* what, const PipelineTotals& totals, std::size_t keys) {
+    std::printf("  %s: %llu draws over %zu keys, %llu keys with more than one pipeline (%.2f%% "
+                "of the draws used one); first second variant differs by program hash %llu, "
+                "ready state %llu, other %llu; max %u variants%s\n",
+                what, (unsigned long long)totals.lookups, keys,
+                (unsigned long long)totals.keys_multi,
+                totals.lookups ? 100.0 * double(totals.draws_multi) / double(totals.lookups) : 0.0,
                 (unsigned long long)totals.hash_diff, (unsigned long long)totals.state_diff,
                 (unsigned long long)totals.other_diff, totals.max_variants,
                 totals.overflow ? " (key table overflow; shares are a sample)" : "");
@@ -650,12 +689,16 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         const Shader::Info* ps = stages[u32(Shader::SwStage::Fragment)];
         entry.vs = vs != nullptr ? vs->pgm_base : 0;
         entry.ps = ps != nullptr ? ps->pgm_base : 0;
+        entry.vs_reg = reinterpret_cast<u64>(regs.vs_program.Address());
+        entry.ps_reg = reinterpret_cast<u64>(regs.ps_program.Address());
         entry.vs_hash = vs != nullptr ? vs->pgm_hash : 0;
         entry.ps_hash = ps != nullptr ? ps->pgm_hash : 0;
         entry.vs_state = graphics->ReadyStageState(u32(Shader::SwStage::Vertex));
         entry.ps_state = graphics->ReadyStageState(u32(Shader::SwStage::Fragment));
         entry.pipeline = reinterpret_cast<u64>(graphics);
         entry.ready = graphics->UsesReady() ? 1 : 0;
+        entry.flags = (graphics->VertexPulled() ? 1 : 0) | (graphics->UsesTable() ? 2 : 0) |
+                      (graphics->UsesReadyImages() ? 4 : 0) | (vs == nullptr ? 8 : 0);
     } else {
         entry.pipeline = reinterpret_cast<u64>(pipeline);
         entry.ready = 0;
@@ -688,8 +731,8 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         entry.pass_start = cut.pass_start;
         stage_b_stamp = std::max(stage_b_stamp, stamp);
 
+        ++counters.b_draws;
         if (packet == 0) {
-            ++counters.b_draws;
             ++counters.b_only_no_key;
         } else {
             Slot& slot = SlotFor(packet, stamp);
@@ -738,26 +781,30 @@ void Report() {
     if (!Enabled()) {
         return;
     }
-    static u64 last_report_cycles = 0;
+    static u64 start_cycles = 0;
+    static bool started = false;
     std::lock_guard lock{ring_mutex};
     SweepOrphansLocked();
     const u64 now = __rdtsc();
     const double hz = double(runtime_tsc_frequency());
-    const double seconds = hz > 0.0 && last_report_cycles != 0
-                               ? double(now - last_report_cycles) / hz
-                               : 0.0;
-    last_report_cycles = now;
+    if (!started) {
+        start_cycles = now;
+        started = true;
+    }
+    const double seconds = hz > 0.0 ? double(now - start_cycles) / hz : 0.0;
     const u64 joined = counters.joined;
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };
-    std::printf("Ready pass shadow (%.1f s): recorded %llu draws, stage B %llu, joined %llu "
-                "(%.1f%% of stage B); signatures equal %.2f%%, pass starts equal %.2f%%, order "
-                "inversions %llu\n",
+    const u64 joined_starts =
+        counters.begin_both + counters.begin_r_only + counters.begin_b_only;
+    std::printf("Ready pass shadow (%.1f s since start): recorded %llu draws, stage B %llu, "
+                "joined %llu (%.1f%% of stage B); signatures equal %.2f%%, pass starts agree "
+                "%.2f%% of joined starts, order inversions %llu\n",
                 seconds, (unsigned long long)counters.r_draws,
                 (unsigned long long)counters.b_draws, (unsigned long long)joined,
                 pct(joined, counters.b_draws), pct(counters.sig_equal, joined),
-                pct(counters.begin_both, counters.pass_r_starts), 
+                pct(counters.begin_both, joined_starts),
                 (unsigned long long)counters.order_inversions);
     std::printf("  boundaries: both %llu, recorded only %llu (task %llu, signature %llu), stage B "
                 "only %llu (task %llu, signature %llu); full signature splits only %llu; passes "
@@ -781,17 +828,18 @@ void Report() {
                 (unsigned long long)counters.r_only_no_key,
                 (unsigned long long)counters.b_only_no_key, (unsigned long long)counters.r_evicted,
                 (unsigned long long)counters.b_evicted);
-    std::printf("  programs: vertex address equal %.2f%%, pixel equal %.2f%%; Ready flag agree "
-                "%.2f%% (both %llu, recorded only %llu, stage B only %llu, neither %llu); address "
-                "with two hashes: %llu\n",
+    std::printf("  programs: pipeline base vertex %.2f%%, pixel %.2f%%; registers vertex %.2f%%, "
+                "pixel %.2f%%; Ready flag agree %.2f%% (both %llu, recorded only %llu, stage B only "
+                "%llu, neither %llu); address with two hashes: %llu\n",
                 pct(counters.pgm_vs_equal, joined), pct(counters.pgm_ps_equal, joined),
+                pct(counters.pgm_vs_reg_equal, joined), pct(counters.pgm_ps_reg_equal, joined),
                 pct(counters.ready_both + counters.ready_neither, joined),
                 (unsigned long long)counters.ready_both, (unsigned long long)counters.ready_r_only,
                 (unsigned long long)counters.ready_b_only, (unsigned long long)counters.ready_neither,
                 (unsigned long long)counters.addr_conflicts);
-    ReportPipeline("recorded programs", prog_totals);
-    ReportPipeline("programs and fixed-function state", format_totals);
-    ReportPipeline("the whole recording", full_totals);
+    ReportPipeline("recorded programs", prog_totals, prog_keys.size());
+    ReportPipeline("programs and fixed-function state", format_totals, format_keys.size());
+    ReportPipeline("the whole recording", full_totals, full_keys.size());
     std::printf("  stage B tasks (which closed a pass) by pointer:");
     for (u32 i = 0; i < num_task_ptrs; ++i) {
         const char* name = TaskName(task_ptrs[i]);
@@ -821,17 +869,6 @@ void Report() {
                     ? double(counters.b_cycles) / double(counters.b_draws) / hz * 1e9
                     : 0.0);
     std::fflush(stdout);
-    counters.b_task_counts.fill(0);
-    counters = Counters{};
-    prog_keys.clear();
-    format_keys.clear();
-    full_keys.clear();
-    prog_totals = PipelineTotals{};
-    format_totals = PipelineTotals{};
-    full_totals = PipelineTotals{};
-    last_joined_b_seq = 0;
-    last_joined_r_seq = 0;
-    have_joined = false;
 }
 
 } // namespace Vulkan::ReadyPassShadow
