@@ -89,9 +89,11 @@ void Shutdown() noexcept;
 [[nodiscard]] bool HasPendingAdmissions() noexcept;
 [[nodiscard]] bool HasPendingWork() noexcept;
 [[nodiscard]] bool NeedsEpochSync() noexcept;
-[[nodiscard]] bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq) noexcept;
+[[nodiscard]] bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq,
+                                 std::string_view* out_reason = nullptr) noexcept;
 [[nodiscard]] bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
-                                 u64 ready_req_seq) noexcept;
+                                 u64 ready_req_seq,
+                                 std::string_view* out_reason = nullptr) noexcept;
 
 [[nodiscard]] ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp,
                                                        u32 spec_key);

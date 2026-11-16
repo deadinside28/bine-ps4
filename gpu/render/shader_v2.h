@@ -101,6 +101,46 @@ enum class BindlessMiss : u8 {
     Count
 };
 
+/// BB_V2_READY_CENSUS: why a draw's selected graphics pipeline is not Ready. One class per
+/// pipeline, set where the pair gate decides (TryV2Stages/ReadyModule); draw counts come from
+/// the record phase, so the table is per draw, not per compiled pair. `None` = Ready.
+enum class ReadyRefusal : u8 {
+    None = 0,
+    Unknown,          ///< no reason recorded (preloaded pipeline, worker path, or a miss)
+    NotV2,            ///< the draw's pair never entered the v2 translator
+    StageMode,        ///< LsHs/EsGs/other stage configuration (tessellation, geometry)
+    MissingStage,     ///< no VS or PS program for the draw state
+    VsState,          ///< ModuleStageState refused the vertex stage
+    FsState,          ///< ModuleStageState refused the fragment stage
+    Motion,           ///< object motion vectors: no plain Ready VS/PS
+    Indirect,         ///< indirect draw (arguments in memory)
+    Injection,        ///< BB_SHADER_V2 mod injection
+    Table,            ///< BB_V2_TABLE pair (row-addressed modules)
+    RowTessellation,  ///< RectList/QuadList: generated tessellation
+    ReadyUnavailable, ///< BB_V2_READY unavailable
+    NotAllowed,       ///< program not in the v2 allowlist
+    KnownBad,         ///< program on the known-bad list
+    NoModule,         ///< no translated module for the key (not compiled / cache miss)
+    ReadyMode,        ///< ready_mode: not a plain VS/PS or an invalid page shift
+    ReadyResource,    ///< ready_resource: writable/formatted/typed resource or bad sharp source
+    ReadyMemory,      ///< ready_memory: memory operation outside the read-only subset
+    ReadyDynamic,     ///< ready_dynamic: untraced V#/T#/S#
+    ReadySharpSource, ///< ready_sharp_source: a sharp source is not UD/immediate
+    Invalid,          ///< invalid: the generated module failed validation
+    ModuleOther,      ///< another translator refusal
+    GateCe,           ///< published, but PipelineAllowed: ce_touches
+    GateUnbacked,     ///< published, but PipelineAllowed: unbacked
+    GateGnm,          ///< published, but PipelineAllowed: gnm_unadmitted
+    GateImages,       ///< published, but PipelineAllowed: images disabled/unavailable
+    GateSceneMipBias, ///< published, but PipelineAllowed: scene_mip_bias
+    GatePending,      ///< a Ready pipeline existed, but at record its resources were not published
+    GateRecordUnready, ///< a Ready pipeline existed, but a stage program is on the unready list
+    GateContext,      ///< a Ready pipeline existed, but bindless/context was unavailable
+    PublishedImageless, ///< a Ready variant exists, but it has no T#/S# (CP skips it)
+    NotAttempted,     ///< no Ready attempt reached the program registry
+    Count
+};
+
 /// The part of BindlessRefusal a stage alone decides (the program, its stage and the run's
 /// toggles). A `None` result still needs the plan check: the caller's descriptors say whether
 /// the module found images it could put in the arrays.

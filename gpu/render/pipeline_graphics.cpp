@@ -30,6 +30,7 @@
 #include "render/driver_pcache.h"
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready_census.h"
 #include "render/v2_table.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
@@ -291,10 +292,13 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_, bool table_draw_id_,
     std::array<u64, MaxShaderStages> ready_stage_states_, bool uses_ready_images_,
     std::array<u16, MaxShaderStages> ready_root_masks_,
-    std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_)
+    std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_,
+    ShaderV2::ReadyRefusal ready_refusal_, u32 ready_refusal_stage_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
       fetch_shader{std::move(initial_fetch)} {
     v2_stages = key.v2_stages;
+    ready_refusal = ready_refusal_;
+    ready_refusal_stage = u8(ready_refusal_stage_);
     uses_table = (v2_stages & Shader::AbiV2::TableStageBit) != 0;
     table_draw_id = uses_table && table_draw_id_;
     has_mod_push = mod_push;
@@ -319,6 +323,14 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
     std::ranges::copy(stage_infos, stages.begin());
+    V2ReadyCensus::NotePipelineBuilt(
+        v2_stages, ready_refusal, ready_refusal_stage,
+        stages[u32(Shader::SwStage::Vertex)] != nullptr
+            ? stages[u32(Shader::SwStage::Vertex)]->pgm_hash
+            : 0,
+        stages[u32(Shader::SwStage::Fragment)] != nullptr
+            ? stages[u32(Shader::SwStage::Fragment)]->pgm_hash
+            : 0);
     // BB_VERTEX_REBASE: folding a vertex-buffer offset into firstVertex is invisible only while
     // the vertex stage does not read the id that moves with it. The old motion path also
     // subtracts the draw's own (unshifted) vertex offset from gl_VertexIndex.
