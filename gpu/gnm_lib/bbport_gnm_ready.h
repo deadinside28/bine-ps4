@@ -130,6 +130,15 @@ bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
 void PublishReadyStage(const StagePublishInfo& info) noexcept;
 
+/// True when the last variant published at (pgm_addr, sw_stage) is exactly this one: the module
+/// hash and state, and the fragment stage's MRT mask, which the admission reads but the module
+/// key does not name. Republishing an identical variant writes the same words the admission
+/// reads, so the selection may skip the fetch parse and the resource copy. The check runs under
+/// the publish lock, so a true answer names what the table holds. The fetch spec is not compared:
+/// see the memo's note in bbport_gnm_ready.cpp.
+[[nodiscard]] bool ReadyStagePublished(u64 pgm_addr, u32 sw_stage, u64 pgm_hash, u64 stage_state,
+                                       u32 mrt_mask) noexcept;
+
 /// `keepalive` owns the bytes `dwords` points into (the port's submitted command-buffer copy):
 /// with BB_V2_READY_SCAN_ASYNC the scan runs later on its own thread, so the queue keeps it alive.
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
