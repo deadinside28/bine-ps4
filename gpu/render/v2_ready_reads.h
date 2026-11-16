@@ -34,6 +34,15 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
 /// draw whose ranges cannot be resolved counts as overlapping everything.
 [[nodiscard]] u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size);
 
+/// BB_V2_READY_WRITE_WAIT_TEST=<addr>|<size> (diagnostic, 0 when unset): the same lookup over
+/// that extra guest range, so a scene whose command writes miss every Ready read can still run
+/// the wait branch; `0|0` takes the newest queued Ready draw whatever it reads.
+[[nodiscard]] u64 TestTick(Scheduler& scheduler);
+
+/// A CPU store that reached WaitForReadyReadsOf on a pass worker (it must be deferred instead,
+/// as the command tasks do): counted, never waited, the worker's segment stays open.
+void NoteWorkerStore(VAddr address, u64 size);
+
 /// Statistics for the frame line.
 void NoteWait(u64 cycles);
 void PrintSummary();
