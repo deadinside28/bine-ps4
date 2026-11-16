@@ -38,6 +38,7 @@
 #include "render/pipeline_cache.h"
 #include "render/ready_key_shadow.h"
 #include "shader/abi_v2/bindings.h"
+#include "shader/abi_v2/mod_params.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
 #include "shim/gnm_state.h"
@@ -102,11 +103,7 @@ struct StageBDraw {
     std::uint64_t signature = 0;
     std::uint64_t pipeline = 0;
     std::uint64_t key_hash = 0;
-    std::uint64_t vs_state = 0;
-    std::uint64_t ps_state = 0;
-    std::uint32_t v2_stages = 0;
-    std::uint32_t motion = 0;
-    bool vertex_formats = false;
+    GraphicsPipelineKey key;
     u8 begins = 0;
     u8 reason = ReasonNone;
     bool has = false;
@@ -191,6 +188,16 @@ struct Counters {
     std::uint64_t miss_motion = 0;         ///< ... stage B's key names a motion attachment
     std::uint64_t miss_other_diff = 0;     ///< ... another fixed-function field
     std::uint64_t miss_no_b_key = 0;       ///< search missed, stage B has no key to compare
+    std::array<std::uint64_t, size_t(ReadyKeyShadow::KfCount)> fallback_field{};
+    std::array<std::uint64_t, size_t(ReadyKeyShadow::KfCount)> miss_field{};
+    std::uint64_t fallback_unexplained = 0; ///< no field differs, the hashes still do
+    std::uint64_t miss_unexplained = 0;
+    std::uint64_t fallback_stage_other = 0; ///< a stage hash beyond VS/FS differs
+    std::uint64_t miss_stage_other = 0;
+    std::uint64_t fallback_v2_modpush = 0; ///< v2_stages differ only in the host injection bit
+    std::uint64_t miss_v2_modpush = 0;
+    std::uint64_t fallback_v2_other = 0; ///< v2_stages differ in another bit
+    std::uint64_t miss_v2_other = 0;
     std::uint64_t ring_keys_multi = 0;    ///< stage B keys naming two pipelines in the window
     std::uint64_t ring_multi_draws = 0;
     std::uint64_t excluded_special = 0;
@@ -247,6 +254,105 @@ bool KeyIsReady(const ReadyKeyShadow::RecordKey& key) {
 bool AnyVertexFormat(const GraphicsPipelineKey& key) {
     return std::any_of(key.vertex_buffer_formats.begin(), key.vertex_buffer_formats.end(),
                        [](vk::Format format) { return format != vk::Format::eUndefined; });
+}
+
+template <typename T>
+bool BytesDiffer(const T& a, const T& b) {
+    return std::memcmp(&a, &b, sizeof(T)) != 0;
+}
+
+template <typename T, std::size_t N>
+bool ArrayDiffers(const std::array<T, N>& a, const std::array<T, N>& b) {
+    return std::memcmp(a.data(), b.data(), sizeof(T) * N) != 0;
+}
+
+/// Which bytes of the two keys differ, in ReadyKeyShadow::KeyField bits. Unlike
+/// ReadyKeyShadow::DiffFields this masks nothing: it explains the raw hash the search used.
+u32 KeyFieldDiff(const GraphicsPipelineKey& a, const GraphicsPipelineKey& b) {
+    u32 diff = 0;
+    if (ArrayDiffers(a.stage_hashes, b.stage_hashes)) {
+        diff |= ReadyKeyShadow::KfStageHashes;
+    }
+    if (ArrayDiffers(a.vertex_buffer_formats, b.vertex_buffer_formats)) {
+        diff |= ReadyKeyShadow::KfVertexFormats;
+    }
+    if (a.patch_control_points != b.patch_control_points) {
+        diff |= ReadyKeyShadow::KfPatchPoints;
+    }
+    if (a.num_color_attachments != b.num_color_attachments) {
+        diff |= ReadyKeyShadow::KfColorAttachments;
+    }
+    if (ArrayDiffers(a.color_buffers, b.color_buffers)) {
+        diff |= ReadyKeyShadow::KfColorTargets;
+    }
+    if (ArrayDiffers(a.blend_controls, b.blend_controls)) {
+        diff |= ReadyKeyShadow::KfBlendControls;
+    }
+    if (ArrayDiffers(a.write_masks, b.write_masks)) {
+        diff |= ReadyKeyShadow::KfWriteMasks;
+    }
+    if (BytesDiffer(a.cb_shader_mask, b.cb_shader_mask)) {
+        diff |= ReadyKeyShadow::KfCbShaderMask;
+    }
+    if (a.logic_op != b.logic_op) {
+        diff |= ReadyKeyShadow::KfLogicOp;
+    }
+    if (a.num_samples != b.num_samples || a.depth_samples != b.depth_samples ||
+        ArrayDiffers(a.color_samples, b.color_samples)) {
+        diff |= ReadyKeyShadow::KfSamples;
+    }
+    if (a.mrt_mask != b.mrt_mask) {
+        diff |= ReadyKeyShadow::KfMrtMask;
+    }
+    if (a.motion_vectors != b.motion_vectors) {
+        diff |= ReadyKeyShadow::KfMotionVectors;
+    }
+    if (a.v2_stages != b.v2_stages) {
+        diff |= ReadyKeyShadow::KfV2Stages;
+    }
+    if (a.z_format != b.z_format) {
+        diff |= ReadyKeyShadow::KfZFormat;
+    }
+    if (a.stencil_format != b.stencil_format) {
+        diff |= ReadyKeyShadow::KfStencilFormat;
+    }
+    if (a.depth_clamp_enable != b.depth_clamp_enable) {
+        diff |= ReadyKeyShadow::KfDepthClamp;
+    }
+    if (a.depth_clip_enable != b.depth_clip_enable) {
+        diff |= ReadyKeyShadow::KfDepthClip;
+    }
+    if (a.clip_space != b.clip_space) {
+        diff |= ReadyKeyShadow::KfClipSpace;
+    }
+    if (a.provoking_vtx_last != b.provoking_vtx_last) {
+        diff |= ReadyKeyShadow::KfProvoking;
+    }
+    if (a.prim_type != b.prim_type) {
+        diff |= ReadyKeyShadow::KfPrimType;
+    }
+    if (a.polygon_mode != b.polygon_mode) {
+        diff |= ReadyKeyShadow::KfPolygonMode;
+    }
+    return diff;
+}
+
+/// A stage hash the record could not name at all (beyond the two it admits) differs.
+bool OtherStageHashDiffers(const GraphicsPipelineKey& a, const GraphicsPipelineKey& b) {
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+        if (stage == u32(Shader::SwStage::Vertex) || stage == u32(Shader::SwStage::Fragment)) {
+            continue;
+        }
+        if (a.stage_hashes[stage] != b.stage_hashes[stage]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The v2 bits besides the host-side injection, which the record cannot see.
+u32 V2ExtraBits(u32 a, u32 b) {
+    return (a ^ b) & ~Shader::AbiV2::ModPushStageBit;
 }
 
 /// The class check per stage B pass.
@@ -386,9 +492,8 @@ void NotePortTask(const PassPortTask& task) {
 }
 
 void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t stamp,
-                    std::uint64_t signature, std::uint64_t key_hash, std::uint64_t vs_state,
-                    std::uint64_t ps_state, std::uint32_t v2_stages, bool vertex_formats,
-                    std::uint32_t motion, bool has_key, bool ready, bool begins,
+                    std::uint64_t signature, std::uint64_t key_hash,
+                    const GraphicsPipelineKey& key, bool has_key, bool ready, bool begins,
                     std::uint8_t reason) {
     if (!Enabled()) {
         return;
@@ -399,11 +504,9 @@ void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t 
     entry.signature = signature;
     entry.pipeline = pipeline;
     entry.key_hash = key_hash;
-    entry.vs_state = vs_state;
-    entry.ps_state = ps_state;
-    entry.v2_stages = v2_stages;
-    entry.vertex_formats = vertex_formats;
-    entry.motion = motion;
+    if (has_key) {
+        entry.key = key;
+    }
     entry.has_key = has_key;
     entry.ready = ready;
     entry.begins = begins ? 1 : 0;
@@ -603,11 +706,24 @@ void Report() {
         }
         ++counters.miss_key_diff;
         const auto& record_key = slot->r.key.key;
-        const bool vs_diff =
-            record_key.stage_hashes[u32(Shader::SwStage::Vertex)] != slot->b.vs_state;
-        const bool ps_diff =
-            record_key.stage_hashes[u32(Shader::SwStage::Fragment)] != slot->b.ps_state;
-        const bool flags_diff = record_key.v2_stages != slot->b.v2_stages;
+        const u32 field_diff = KeyFieldDiff(record_key, slot->b.key);
+        for (u32 field = 0; field < u32(ReadyKeyShadow::KfCount); ++field) {
+            if ((field_diff & (1u << field)) != 0) {
+                ++counters.miss_field[field];
+            }
+        }
+        counters.miss_unexplained += field_diff == 0;
+        counters.miss_stage_other += OtherStageHashDiffers(record_key, slot->b.key);
+        if (V2ExtraBits(record_key.v2_stages, slot->b.key.v2_stages) != 0) {
+            ++counters.miss_v2_other;
+        } else if (record_key.v2_stages != slot->b.key.v2_stages) {
+            ++counters.miss_v2_modpush;
+        }
+        const bool vs_diff = record_key.stage_hashes[u32(Shader::SwStage::Vertex)] !=
+                             slot->b.key.stage_hashes[u32(Shader::SwStage::Vertex)];
+        const bool ps_diff = record_key.stage_hashes[u32(Shader::SwStage::Fragment)] !=
+                             slot->b.key.stage_hashes[u32(Shader::SwStage::Fragment)];
+        const bool flags_diff = record_key.v2_stages != slot->b.key.v2_stages;
         if (vs_diff && ps_diff) {
             ++counters.miss_other_diff;
         } else if (vs_diff) {
@@ -616,9 +732,9 @@ void Report() {
             ++counters.miss_ps_diff;
         } else if (flags_diff) {
             ++counters.miss_flags_diff;
-        } else if (slot->b.vertex_formats && !AnyVertexFormat(record_key)) {
+        } else if (AnyVertexFormat(slot->b.key) && !AnyVertexFormat(record_key)) {
             ++counters.miss_formats;
-        } else if (slot->b.motion != 0 && record_key.motion_vectors == 0) {
+        } else if (slot->b.key.motion_vectors != 0 && record_key.motion_vectors == 0) {
             ++counters.miss_motion;
         } else {
             ++counters.miss_other_diff;
@@ -676,13 +792,27 @@ void Report() {
                     } else if (slot->has_b && slot->b.has_key && slot->has_r) {
                         ++counters.fallback_key_diff;
                         const auto& record_key = slot->r.key.key;
+                        const u32 field_diff = KeyFieldDiff(record_key, slot->b.key);
+                        for (u32 field = 0; field < u32(ReadyKeyShadow::KfCount); ++field) {
+                            if ((field_diff & (1u << field)) != 0) {
+                                ++counters.fallback_field[field];
+                            }
+                        }
+                        counters.fallback_unexplained += field_diff == 0;
+                        counters.fallback_stage_other +=
+                            OtherStageHashDiffers(record_key, slot->b.key);
+                        if (V2ExtraBits(record_key.v2_stages, slot->b.key.v2_stages) != 0) {
+                            ++counters.fallback_v2_other;
+                        } else if (record_key.v2_stages != slot->b.key.v2_stages) {
+                            ++counters.fallback_v2_modpush;
+                        }
                         const bool vs_diff =
                             record_key.stage_hashes[u32(Shader::SwStage::Vertex)] !=
-                            slot->b.vs_state;
+                            slot->b.key.stage_hashes[u32(Shader::SwStage::Vertex)];
                         const bool ps_diff =
                             record_key.stage_hashes[u32(Shader::SwStage::Fragment)] !=
-                            slot->b.ps_state;
-                        const bool flags_diff = record_key.v2_stages != slot->b.v2_stages;
+                            slot->b.key.stage_hashes[u32(Shader::SwStage::Fragment)];
+                        const bool flags_diff = record_key.v2_stages != slot->b.key.v2_stages;
                         if (vs_diff && ps_diff) {
                             ++counters.fallback_other_diff;
                         } else if (vs_diff) {
@@ -691,10 +821,10 @@ void Report() {
                             ++counters.fallback_ps_diff;
                         } else if (flags_diff) {
                             ++counters.fallback_flags_diff;
-                        } else if (slot->b.vertex_formats &&
+                        } else if (AnyVertexFormat(slot->b.key) &&
                                    !AnyVertexFormat(record_key)) {
                             ++counters.fallback_formats;
-                        } else if (slot->b.motion != 0 && record_key.motion_vectors == 0) {
+                        } else if (slot->b.key.motion_vectors != 0 && record_key.motion_vectors == 0) {
                             ++counters.fallback_motion;
                         } else {
                             ++counters.fallback_other_diff;
@@ -769,7 +899,8 @@ void Report() {
                 (unsigned long long)counters.class_multi_draws);
     std::printf("  fallback draws: same key, another pipeline %llu; another key %llu "
                 "(vertex state %llu, fragment state %llu, v2 flags %llu, formats/fetch %llu, "
-                "motion %llu, both states or other %llu); "
+                "motion %llu, both states or other %llu); other-stage hash %llu; v2 bits: host "
+                "injection only %llu, other %llu; "
                 "window: %llu stage B keys name two pipelines (%llu draws)\n",
                 (unsigned long long)counters.fallback_key_equal,
                 (unsigned long long)counters.fallback_key_diff,
@@ -779,11 +910,15 @@ void Report() {
                 (unsigned long long)counters.fallback_formats,
                 (unsigned long long)counters.fallback_motion,
                 (unsigned long long)counters.fallback_other_diff,
+                (unsigned long long)counters.fallback_stage_other,
+                (unsigned long long)counters.fallback_v2_modpush,
+                (unsigned long long)counters.fallback_v2_other,
                 (unsigned long long)counters.ring_keys_multi,
                 (unsigned long long)counters.ring_multi_draws);
     std::printf("  search misses still in the ring: same key as stage B %llu; another key %llu "
                 "(vertex state %llu, fragment state %llu, v2 flags %llu, formats/fetch %llu, "
-                "motion %llu, both states or other %llu); no stage B key %llu\n",
+                "motion %llu, both states or other %llu); other-stage hash %llu; v2 bits: host "
+                "injection only %llu, other %llu; no stage B key %llu\n",
                 (unsigned long long)counters.miss_same_key,
                 (unsigned long long)counters.miss_key_diff,
                 (unsigned long long)counters.miss_vs_diff,
@@ -792,7 +927,34 @@ void Report() {
                 (unsigned long long)counters.miss_formats,
                 (unsigned long long)counters.miss_motion,
                 (unsigned long long)counters.miss_other_diff,
+                (unsigned long long)counters.miss_stage_other,
+                (unsigned long long)counters.miss_v2_modpush,
+                (unsigned long long)counters.miss_v2_other,
                 (unsigned long long)counters.miss_no_b_key);
+    const auto print_fields = [](const char* what,
+                                 const std::array<std::uint64_t,
+                                                  size_t(ReadyKeyShadow::KfCount)>& counts,
+                                 std::uint64_t unexplained) {
+        std::printf("  %s by raw key field (draws, fields overlap):", what);
+        bool any = false;
+        for (u32 field = 0; field < u32(ReadyKeyShadow::KfCount); ++field) {
+            if (counts[field] != 0) {
+                std::printf(" %s %llu", ReadyKeyShadow::FieldName(field),
+                            (unsigned long long)counts[field]);
+                any = true;
+            }
+        }
+        if (!any) {
+            std::printf(" none");
+        }
+        if (unexplained != 0) {
+            std::printf("; all fields equal but the hashes differ %llu",
+                        (unsigned long long)unexplained);
+        }
+        std::printf("\n");
+    };
+    print_fields("fallback", counters.fallback_field, counters.fallback_unexplained);
+    print_fields("search misses", counters.miss_field, counters.miss_unexplained);
     std::printf("  excluded passes: special %llu, task start %llu, port task %llu, incomplete "
                 "record %llu, not Ready %llu, not found %llu, begins differ %llu; port tasks "
                 "unresolved %llu; incomplete at window edges %llu\n",

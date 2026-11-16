@@ -22,6 +22,7 @@ struct PassPortTask;
 
 namespace Vulkan {
 class PipelineCache;
+struct GraphicsPipelineKey;
 
 namespace ReadyKeyShadow {
 struct RecordKey;
@@ -42,13 +43,13 @@ void InsertRecorded(const BbGnmShadow::PassDraw& bine_draw,
 void NoteRecordedEvent(const BbGnmShadow::PassEvent& bine_event);
 void NotePortTask(const BbGnmShadow::PassPortTask& bine_task);
 
-/// Stage B thread: the pipeline it picked for the draw and its pass cut.
+/// Stage B thread: the pipeline it picked for the draw and its pass cut. The key is only
+/// meaningful when `bine_hasKey`; it lets the report split a mismatch into its key fields.
 void NoteStageBDraw(std::uint64_t bine_pipeline, std::uint64_t bine_packet,
                     std::uint64_t bine_stamp, std::uint64_t bine_signature,
-                    std::uint64_t bine_keyHash, std::uint64_t bine_vsState,
-                    std::uint64_t bine_psState, std::uint32_t bine_v2Stages,
-                    bool bine_vertexFormats, std::uint32_t bine_motion, bool bine_hasKey,
-                    bool bine_ready, bool bine_begins, std::uint8_t bine_reason);
+                    std::uint64_t bine_keyHash, const GraphicsPipelineKey& bine_key,
+                    bool bine_hasKey, bool bine_ready, bool bine_begins,
+                    std::uint8_t bine_reason);
 void NoteStageBTask(bool bine_boundary);
 void NoteStageBDispatch();
 
