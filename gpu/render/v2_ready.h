@@ -88,6 +88,11 @@ void Shutdown() noexcept;
 [[nodiscard]] bool ContextUnavailable() noexcept;
 [[nodiscard]] bool HasPendingAdmissions() noexcept;
 [[nodiscard]] bool HasPendingWork() noexcept;
+/// A render target was written since the last publish: a Ready-image draw needs the image table
+/// entry of a target it samples republished before its own commands. Kept out of
+/// HasPendingWork() so that the gate does not end an open pass for a republish the draw's
+/// BeginDraw can do instead; the BB_V2_READY_B_SKIP_IDLE call site adds it for Ready-image draws.
+[[nodiscard]] bool HasWrittenTargets() noexcept;
 [[nodiscard]] bool NeedsEpochSync() noexcept;
 [[nodiscard]] bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq,
                                  std::string_view* out_reason = nullptr) noexcept;
@@ -112,7 +117,8 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
 
 /// Uploads dirty GPU table buckets and updates control metadata. Must be called outside an
 /// active Vulkan render pass; `inside_pass = true` defers the copy to the next pass boundary.
-void FlushDirtyTables(bool inside_pass = false);
+/// Returns true when the call recorded an upload or published a sequence.
+bool FlushDirtyTables(bool inside_pass = false);
 
 /// Marks that at least one Ready pipeline draw was recorded in the current pass.
 void MarkBoundThisPass() noexcept;
@@ -150,6 +156,40 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots);
 /// memory barrier was emitted or tables were updated.
 bool PreparePass(Rasterizer& rasterizer);
 void OnFrameBoundary(Rasterizer& rasterizer);
+
+/// BB_V2_READY_B_COUNTERS: where PreparePass was called and what it found.
+enum class PrepareSite : u32 { BeginDraw = 0, Gate, Frame, Count };
+/// Bits of PendingWorkMask(): the work pending when the site called PreparePass, including
+/// sources that site did not act on (e.g. written targets at the gate). For the SKIP_IDLE
+/// BeginDraw site the pending condition also contains HasWrittenTargets() for Ready-image draws.
+enum PendingWorkBits : u32 {
+    PendingDirtyFlush = 1u << 0,
+    PendingAdmissions = 1u << 1,
+    PendingModifiedImages = 1u << 2,
+    PendingRuntimeWrites = 1u << 3,
+    PendingPageTable = 1u << 4,
+    PendingWrittenTargets = 1u << 5, ///< a written render target must be republished
+};
+/// Reasons recorded with a call: the three conditions of the call sites, as bits.
+enum PrepareCallReason : u32 {
+    CallNotRendering = 1u << 0,
+    CallWillBegin = 1u << 1,
+    CallPending = 1u << 2,
+    CallEpoch = 1u << 3,
+};
+[[nodiscard]] u32 PendingWorkMask() noexcept;
+void NotePrepareCall(PrepareSite site, u32 reasons, u32 pending_masks, bool ended_pass) noexcept;
+/// BB_V2_READY_B_COUNTERS is on (call sites avoid the counter work otherwise).
+[[nodiscard]] bool PrepareCountersEnabled() noexcept;
+/// Prints the counters of the window since the last call (BB_SECTIONS; per frame stats window).
+void PrintPrepareCounters();
+/// BB_V2_READY_B_PASS_TRACE: the EndRendering calls between two Ready draws, by caller.
+void NotePassEnd(void* caller) noexcept;
+void PrintPassTrace();
+/// BB_V2_READY_B_STEP_GATE: whether PublishReadyResources has admissions or a modified/written
+/// image to republish, and whether FlushDirtyTables has dirty buckets or an epoch change.
+[[nodiscard]] bool HasPublishWork() noexcept;
+[[nodiscard]] bool HasTableFlushWork() noexcept;
 
 void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] bool SceneMipBiasActive() noexcept;
