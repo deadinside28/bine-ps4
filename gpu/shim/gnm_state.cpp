@@ -13,10 +13,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
@@ -437,6 +447,9 @@ State EffectiveState(const State& in) {
 // The GPU thread compares that record with its own register file at the draw.
 
 std::atomic<bool> capture_enabled{false};
+/// BB_GNM_READY_CAPTURE_ASYNC=1: the submission thread only queues the buffer; a worker folds
+/// the queued submissions in order (the game thread's frame path stays free of the stitch).
+std::atomic<bool> capture_async{false};
 /// 1: value deltas logged per call (the first implementation); 2: written ranges and draw
 /// markers on the game thread, the stream folded on submission.
 std::atomic<u32> capture_version{1};
@@ -573,6 +586,9 @@ thread_local u64 tls_capture_cycles = 0;
 thread_local u32 tls_capture_calls = 0;
 std::atomic<u64> capture_submit_cycles{0};
 std::atomic<u64> capture_submissions{0};
+std::atomic<u64> capture_queue_cycles{0};
+std::atomic<u64> capture_queue_jobs{0};
+std::atomic<u64> capture_wait_timeouts{0};
 std::atomic<u64> capture_submit_misses{0};
 std::atomic<u64> capture_submit_overrun{0};
 std::atomic<u64> capture_resubmits{0};
@@ -1832,13 +1848,11 @@ std::atomic<u64> capture_v2_extra_folds{0};
 std::atomic<u64> capture_v2_ib_folds{0};
 std::atomic<u64> capture_v2_draws{0};
 std::atomic<u64> capture_v2_nomarker{0};
-std::atomic<u64> capture_v2_late{0};
 std::atomic<u64> capture_v2_gen_bad{0};
-std::atomic<u64> capture_v2_fallbacks{0};
+std::atomic<u64> capture_v2_folds{0};
 std::atomic<u64> capture_v2_indirect{0};
 // Diagnostics while the v2 path is being brought up: a few bounded samples of the decisions.
 std::atomic<u64> capture_v2_gen_shown{0};
-std::atomic<u64> capture_v2_submit_shown{0};
 std::atomic<u64> capture_v2_lookup_shown{0};
 std::atomic<u64> capture_v2_miss_shown{0};
 
@@ -1988,7 +2002,8 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
 // ---- v2 capture: the submission folds the call-written stream ---------------------------------
 
 void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
-                      u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth);
+                      u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
+                      const u8* read_base, u64 guest_base);
 
 void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* regs) {
     capture_stat.compared.fetch_add(1, std::memory_order_relaxed);
@@ -2095,7 +2110,14 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, ReadyLooku
 }
 
 void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
-                      u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth) {
+                      u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
+                      const u8* read_base = nullptr, u64 guest_base = 0) {
+    // The words of the submitted buffer may live in the command processor's copy: packet
+    // addresses stay guest addresses, the bytes are read at read_base + (address - guest_base).
+    const auto read_at = [&](u64 at) {
+        return read_base != nullptr ? read_base + (at - guest_base)
+                                    : reinterpret_cast<const u8*>(at);
+    };
     u64 at = begin;
     while (at + 8 <= end) {
         if (at < 0x10000) { // a zero/near-zero block start: the generation never had one
@@ -2112,7 +2134,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                 capture_v2_extra_folds.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        const u32 header = *reinterpret_cast<const u32*>(at);
+        const u32 header = *reinterpret_cast<const u32*>(read_at(at));
         if ((header >> 30) == 2) { // filler dword
             at += 4;
             continue;
@@ -2138,7 +2160,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             // INDIRECT_BUFFER: the command processor executes the called buffer at this stream
             // position. The engine builds its state blocks on worker command buffers this way;
             // without following them the folded context keeps the previous pass's registers.
-            const u32* const packet = reinterpret_cast<const u32*>(at);
+            const u32* const packet = reinterpret_cast<const u32*>(read_at(at));
             const u64 called = (u64(packet[1]) & ~u64(3)) | (u64(packet[2] & 0xFFFF) << 32);
             const u32 called_dwords = packet[3] & 0xFFFFFu;
             if (called >= 0x10000 && called_dwords >= 2 && called_dwords <= (1u << 20)) {
@@ -2153,7 +2175,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             at += u64(words) * 4;
             continue;
         }
-        ApplyPacket(gen.state, reinterpret_cast<const u32*>(at), op, words - 2, true);
+        ApplyPacket(gen.state, reinterpret_cast<const u32*>(read_at(at)), op, words - 2, true);
         if (IsDraw(op) && at >= publish_lo && at < publish_hi) {
             PublishCaptureAt(gen, at, op, stamp, ready_lookup);
         }
@@ -2222,17 +2244,157 @@ SubmissionDraws ScanSubmissionDraws(u64 guest_dcb, u32 dwords, u64 stamp, ReadyL
     return out;
 }
 
-void CaptureObserveSubmissionV2(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
-    if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0 || dwords == 0) {
-        return;
-    }
+// The submitted words are the stream: each submission executes on top of the command
+// processor's context, exactly as the command processor walks it. Generations bound the hook's
+// marker scan but are not consulted for state: a range can be evicted before its submission,
+// and its older state is not the base (see the double-buffered frame note below).
+void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
+                         ReadyLookup ready_lookup) {
     const u64 t0 = __rdtsc();
     capture_submissions.fetch_add(1, std::memory_order_relaxed);
     const u64 lo = guest_dcb;
     const u64 hi = lo + u64(dwords) * 4;
-    CaptureGen* const gen = FindCaptureGenForSubmit(lo, hi);
-    if (gen == nullptr) {
+    if (capture_async.load(std::memory_order_relaxed)) {
+        // Diagnostic only: the generation fields are written by the hooks, not read across
+        // threads by the worker.
+        capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
+    } else if (FindCaptureGenForSubmit(lo, hi) != nullptr) {
+        capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
+    } else {
         capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+    CaptureGen fold;
+    fold.base = lo;
+    fold.lo = lo;
+    fold.hi = hi;
+    fold.cursor = lo;
+    fold.started = true;
+    fold.state = stitched_context;
+    FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0,
+                     reinterpret_cast<const u8*>(words), lo);
+    stitched_context = fold.state;
+    capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
+    capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+}
+
+// ---- BB_GNM_READY_CAPTURE_ASYNC: the submission thread only queues the buffer -----------------
+//
+// The game thread's GXRenderThread is the frame's serial path (the Ready-scan measurements): the
+// stitch moves to one FIFO worker, so the submission side pays the enqueue only. Jobs carry the
+// command processor's copy (BB_COPY_GPU_BUFFERS, the default) as a keepalive; without it the
+// words are snapshotted. The GPU thread waits for a submission's fold before decoding it,
+// because CompareDraw reads the record the fold publishes.
+
+struct FoldJob {
+    std::shared_ptr<const void> keepalive;
+    const u32* words = nullptr;
+    u32 dwords = 0;
+    u64 guest_dcb = 0;
+    u64 stamp = 0;
+    ReadyLookup ready_lookup = nullptr;
+};
+
+struct FoldQueue {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::condition_variable idle;
+    std::deque<FoldJob> jobs;
+    u64 finished = 0; ///< the last stamp folded (guarded by mutex)
+    u64 enqueued = 0; ///< the last stamp queued (guarded by mutex)
+};
+
+std::atomic<FoldQueue*> fold_queue{nullptr};
+
+void FoldWorker() {
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), "bb:GnmFold");
+#endif
+    std::fprintf(stderr, "capture: async fold worker started (bb:GnmFold)\n");
+    FoldQueue& queue = *fold_queue.load(std::memory_order_relaxed);
+    for (;;) {
+        FoldJob job;
+        {
+            std::unique_lock lock{queue.mutex};
+            queue.wake.wait(lock, [&] { return !queue.jobs.empty(); });
+            job = std::move(queue.jobs.front());
+            queue.jobs.pop_front();
+        }
+        FoldSubmissionWords(job.words, job.dwords, job.guest_dcb, job.stamp, job.ready_lookup);
+        {
+            std::scoped_lock lock{queue.mutex};
+            queue.finished = std::max(queue.finished, job.stamp);
+            queue.idle.notify_all();
+        }
+    }
+}
+
+FoldQueue* CaptureFoldQueue() {
+    FoldQueue* queue = fold_queue.load(std::memory_order_acquire);
+    if (queue != nullptr) {
+        return queue;
+    }
+    static std::mutex create_mutex;
+    std::scoped_lock lock{create_mutex};
+    queue = fold_queue.load(std::memory_order_relaxed);
+    if (queue == nullptr) {
+        queue = new FoldQueue; // the worker lives until the process exits
+        fold_queue.store(queue, std::memory_order_release);
+        new std::thread(FoldWorker); // never joined: it has no shutdown path by design
+    }
+    return queue;
+}
+
+void EnqueueFold(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
+                 ReadyLookup ready_lookup, std::shared_ptr<const void> keepalive) {
+    const u64 t0 = __rdtsc();
+    if (!keepalive) {
+        // No command processor copy to hold (BB_COPY_GPU_BUFFERS=0): the game may rewrite the
+        // buffer after SubmitGfx returns, so the job owns a snapshot.
+        auto snapshot = std::make_shared<std::vector<u32>>(words, words + dwords);
+        words = snapshot->data();
+        keepalive = std::move(snapshot);
+    }
+    FoldQueue* const queue = CaptureFoldQueue();
+    {
+        std::scoped_lock lock{queue->mutex};
+        queue->jobs.push_back(
+            FoldJob{std::move(keepalive), words, dwords, guest_dcb, stamp, ready_lookup});
+        queue->enqueued = std::max(queue->enqueued, stamp);
+    }
+    queue->wake.notify_one();
+    capture_queue_jobs.fetch_add(1, std::memory_order_relaxed);
+    capture_queue_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+}
+
+void WaitForFoldedSubmission(u64 stamp) {
+    if (!capture_enabled.load(std::memory_order_relaxed) ||
+        !capture_async.load(std::memory_order_relaxed)) {
+        return;
+    }
+    FoldQueue* const queue = fold_queue.load(std::memory_order_acquire);
+    if (queue == nullptr) {
+        return;
+    }
+    std::unique_lock lock{queue->mutex};
+    if (stamp > queue->enqueued) {
+        return; // submitted before the queue existed: nothing will fold it
+    }
+    if (!queue->idle.wait_for(lock, std::chrono::seconds(2),
+                              [&] { return queue->finished >= stamp; })) {
+        // A diagnostic feature must not park the command processor on a lost job.
+        capture_wait_timeouts.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void CaptureObserveSubmissionV2(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
+                                ReadyLookup ready_lookup, std::shared_ptr<const void> keepalive) {
+    const u64 lo = guest_dcb;
+    const u64 hi = lo + u64(dwords) * 4;
+    if (capture_async.load(std::memory_order_relaxed)) {
+        EnqueueFold(words, dwords, guest_dcb, stamp, ready_lookup, std::move(keepalive));
+        return;
+    }
+    if (FindCaptureGenForSubmit(lo, hi) == nullptr) {
         const u64 mshown = capture_v2_miss_shown.fetch_add(1, std::memory_order_relaxed);
         if ((mshown < 8 || (mshown >= 8000 && mshown < 8008)) && ready_lookup != nullptr) {
             const SubmissionDraws sd = ScanSubmissionDraws(lo, dwords, stamp, ready_lookup);
@@ -2241,72 +2403,8 @@ void CaptureObserveSubmissionV2(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLooku
                          (unsigned long long)lo, dwords, (unsigned long long)sd.draws,
                          (unsigned long long)sd.ready);
         }
-        // No generation covers this buffer: its calls were evicted, or the block was never
-        // hooked. The submitted words are the stream, so fold them in submission order into a
-        // transient context; the global markers still name the draws and their arguments.
-        CaptureGen fallback;
-        fallback.base = lo;
-        fallback.lo = lo;
-        fallback.hi = hi;
-        fallback.cursor = lo;
-        fallback.started = true;
-        fallback.state = stitched_context;
-        FoldCaptureRange(fallback, lo, hi, lo, hi, stamp, ready_lookup, false, 0);
-        stitched_context = fallback.state;
-        capture_v2_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
-        return;
     }
-    capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
-    const u64 shown = capture_v2_submit_shown.fetch_add(1, std::memory_order_relaxed);
-    const u64 cursor_in = gen->cursor;
-    const u64 draws_in = capture_v2_draws.load(std::memory_order_relaxed);
-    const u64 false_in = capture_lookup_false.load(std::memory_order_relaxed);
-    if (!gen->started) {
-        gen->started = true;
-    }
-    // The command processor has one register file: every submission executes its own words on
-    // top of the state the previous submission left. A generation's older state must not be the
-    // base — the other buffer of a double-buffered frame changed the registers since, and the
-    // engine relies on that inheritance (PS inputs, user data, targets, viewport).
-    gen->state = stitched_context;
-    if (gen->cursor > lo) {
-        // The same words were submitted again (or a slice starts inside the last fold): the
-        // command processor executes them again, so fold them again from the submission start.
-        capture_v2_late.fetch_add(1, std::memory_order_relaxed);
-    }
-    gen->cursor = lo;
-    FoldCaptureRange(*gen, lo, hi, lo, hi, stamp, ready_lookup, true, 0);
-    stitched_context = gen->state;
-    gen->hi = std::max(gen->hi, hi);
-    if (shown < 8 || (shown >= 8000 && shown < 8008)) {
-        u32 markers_in = 0;
-        u32 markers_hit = 0;
-        const SubmissionDraws sd = ScanSubmissionDraws(lo, dwords, stamp, ready_lookup);
-        for (const CaptureMarker& marker : capture_marker_ring) {
-            if (marker.packet < lo || marker.packet >= hi) {
-                continue;
-            }
-            ++markers_in;
-            if (ready_lookup != nullptr && ready_lookup(marker.packet, stamp)) {
-                ++markers_hit;
-            }
-        }
-        std::fprintf(stderr,
-                     "capture: v2 submit %#llx +%u dwords gen %llu base %#llx gen range "
-                     "%#llx..%#llx cursor %#llx markers in range %u (Ready %u), folded draws "
-                     "%llu (lookup false %llu), direct scan %llu draws/%llu Ready, lookup %p\n",
-                     (unsigned long long)lo, dwords, (unsigned long long)gen->generation,
-                     (unsigned long long)gen->base, (unsigned long long)gen->lo,
-                     (unsigned long long)gen->hi, (unsigned long long)cursor_in, markers_in,
-                     markers_hit,
-                     (unsigned long long)(capture_v2_draws.load(std::memory_order_relaxed) - draws_in),
-                     (unsigned long long)(capture_lookup_false.load(std::memory_order_relaxed) -
-                                          false_in),
-                     (unsigned long long)sd.draws, (unsigned long long)sd.ready,
-                     reinterpret_cast<const void*>(ready_lookup));
-    }
-    capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+    FoldSubmissionWords(words, dwords, guest_dcb, stamp, ready_lookup);
 }
 
 void ReportCapture(double tsc_hz) {
@@ -2347,7 +2445,7 @@ void ReportCapture(double tsc_hz) {
     if (capture_version.load(std::memory_order_relaxed) == 2) {
         std::printf("  v2: %llu markers, %llu draws without a marker, %llu blocks (%llu evicted, "
                     "%llu bad base), %llu fold stops, %llu prefix skips, %llu extra folds, %llu "
-                    "submissions before the cursor, %llu fallback folds, %llu indirect buffers\n",
+                    "submission folds, %llu indirect buffers\n",
                     (unsigned long long)capture_v2_markers.exchange(0),
                     (unsigned long long)capture_v2_nomarker.exchange(0),
                     (unsigned long long)capture_v2_new_gens.exchange(0),
@@ -2356,8 +2454,7 @@ void ReportCapture(double tsc_hz) {
                     (unsigned long long)capture_v2_fold_stops.exchange(0),
                     (unsigned long long)capture_v2_prefix_skips.exchange(0),
                     (unsigned long long)capture_v2_extra_folds.exchange(0),
-                    (unsigned long long)capture_v2_late.exchange(0),
-                    (unsigned long long)capture_v2_fallbacks.exchange(0),
+                    (unsigned long long)capture_v2_folds.exchange(0),
                     (unsigned long long)capture_v2_indirect.exchange(0));
     } else {
         std::printf("  diag: unmatched submits carried %llu draws (%llu Ready); matched buffers "
@@ -2372,10 +2469,17 @@ void ReportCapture(double tsc_hz) {
                                           : 0.0;
         const double hook_us = draws ? double(hook_cycles) / double(draws) / tsc_hz * 1e6 : 0.0;
         const double submit_us = draws ? double(submit_cycles) / double(draws) / tsc_hz * 1e6 : 0.0;
+        const u64 queue_jobs = capture_queue_jobs.exchange(0);
+        const u64 queue_cycles = capture_queue_cycles.exchange(0);
+        const double queue_ns = queue_jobs ? double(queue_cycles) / double(queue_jobs) / tsc_hz * 1e9
+                                           : 0.0;
+        const double queue_us = draws ? double(queue_cycles) / double(draws) / tsc_hz * 1e6 : 0.0;
         std::printf("  cost: %.1f ns per hooked call (%llu calls), game thread %.3f us/draw, "
-                    "stitch %.3f us/draw, total %.3f us/draw\n",
-                    ns_call, (unsigned long long)hook_calls, hook_us, submit_us,
-                    hook_us + submit_us);
+                    "queue %llu jobs %.1f ns/job (%.3f us/draw), stitch %.3f us/draw, total on the "
+                    "game threads %.3f us/draw, wait timeouts %llu\n",
+                    ns_call, (unsigned long long)hook_calls, hook_us, (unsigned long long)queue_jobs,
+                    queue_ns, queue_us, submit_us, hook_us + queue_us + (queue_jobs ? 0.0 : submit_us),
+                    (unsigned long long)capture_wait_timeouts.load(std::memory_order_relaxed));
     } else {
         std::printf("  cost: not measured yet\n");
     }
@@ -2444,12 +2548,15 @@ bool AnyCaptureMarker(u64 packet) {
     return false;
 }
 
-void CaptureObserveSubmission(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
-    if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0) {
+void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
+                              ReadyLookup ready_lookup, std::shared_ptr<const void> keepalive) {
+    if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0 || dwords == 0 ||
+        words == nullptr) {
         return;
     }
     if (capture_version.load(std::memory_order_relaxed) == 2) {
-        CaptureObserveSubmissionV2(guest_dcb, dwords, stamp, ready_lookup);
+        CaptureObserveSubmissionV2(words, dwords, guest_dcb, stamp, ready_lookup,
+                                   std::move(keepalive));
         return;
     }
     const u64 t0 = __rdtsc();
@@ -2867,6 +2974,7 @@ void Init(unsigned char* image, std::uint64_t size) {
     if (capture_on) {
         capture_version.store(capture_v1 ? 1 : 2, std::memory_order_relaxed);
         capture_enabled.store(true, std::memory_order_relaxed);
+        capture_async.store(bb_env_on("BB_GNM_READY_CAPTURE_ASYNC"), std::memory_order_relaxed);
         ready_records = std::make_unique<ReadyRecord[]>(kCaptureRecordSlots);
         // The words CLEAR_STATE restores come from the command processor's own defaults, not
         // from a second hand-written table.
@@ -2964,12 +3072,18 @@ void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* arg
     RecordCallImpl(offset, cb, args, before, after);
 }
 
-void ObserveSubmission(std::uint64_t guest_dcb, std::uint32_t dwords, std::uint64_t stamp,
-                       ReadyLookup ready_lookup) {
+void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t guest_dcb,
+                       std::uint64_t stamp, ReadyLookup ready_lookup,
+                       std::shared_ptr<const void> keepalive) {
     if (!enabled.load(std::memory_order_relaxed)) {
         return;
     }
-    CaptureObserveSubmission(guest_dcb, dwords, stamp, ready_lookup);
+    CaptureObserveSubmission(static_cast<const std::uint32_t*>(words), dwords, guest_dcb, stamp,
+                             ready_lookup, std::move(keepalive));
+}
+
+void WaitSubmission(std::uint64_t stamp) {
+    WaitForFoldedSubmission(stamp);
 }
 
 void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
