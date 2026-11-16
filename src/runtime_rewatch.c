@@ -265,11 +265,16 @@ static int watch_read_value(uint64_t address, uint64_t *value) {
 }
 static void watch_note(uint64_t rip, const uint64_t *last, unsigned stack_words, pid_t tid, int slot) {
     ++watch_samples;
+    /* Only a printed hit reads the field: the drain runs on a pad read (once a frame), and a
+     * process_vm_readv per sample would add a syscall to every store of a hot field. The summary
+     * and the fault report read it once per drain, which is where a large value must be seen. */
     if (slot >= 0 && slot < watch_addr_count && watch_addr_types[slot] == HW_BREAKPOINT_W &&
         watch_immediate_prints < 400) {
         ++watch_immediate_prints;
         uint64_t value;
-        const int have_value = watch_read_value(watch_addrs[slot], &value);
+        int have_value = watch_read_value(watch_addrs[slot], &value);
+        /* A 4-byte watch reads its neighbour too: keep the field's own bytes only. */
+        if (have_value && watch_addr_lens[slot] == 4) value &= 0xffffffffull;
         printf("RE watch WRITE hit [slot %d addr=%#llx+%u] rip=%#llx%s%#llx",
                slot, (unsigned long long)watch_addrs[slot], watch_addr_lens[slot], (unsigned long long)rip,
                have_value ? " value=" : " value=?", (unsigned long long)value);
@@ -506,10 +511,12 @@ void runtime_re_watch_write_now(uint64_t address) {
     watch_add_slot_locked(address, HW_BREAKPOINT_W, 8);
     pthread_mutex_unlock(&watch_mutex);
 }
-/* BB_RE_WATCH_WRITES=<address>[,<address>...] (reverse engineering): write watchpoints armed
- * before the game's entry, when it is too early for the pad-read trigger of BB_RE_WATCH_ADDR and
- * several fields are wanted at once (up to WATCH_ADDR_MAX, 8 bytes each). Each store prints the
- * instruction after it with its registers and stack words (watch_note). */
+/* BB_RE_WATCH_WRITES=<address>[:<4|8>][,<address>[:<4|8>]...] (reverse engineering): write
+ * watchpoints armed before the game's entry, when it is too early for the pad-read trigger of
+ * BB_RE_WATCH_ADDR and several fields are wanted at once (up to WATCH_ADDR_MAX). The default is
+ * 8 bytes; a 4-byte field that lives beside other hot fields (the queue's ticket next to its index
+ * and capacity) needs ":4", or their stores bury its samples. Each store prints the instruction
+ * after it with its registers and stack words (watch_note). */
 void runtime_re_watch_writes(const char *list) {
     if (!list || !*list) return;
     pthread_mutex_lock(&watch_mutex);
@@ -519,7 +526,13 @@ void runtime_re_watch_writes(const char *list) {
         const uint64_t address=strtoull(at,&end,0);
         if (end==at) break;
         at=end;
-        if (address) watch_add_slot_locked(address, HW_BREAKPOINT_W, 8);
+        uint32_t len=8;
+        if (*at==':') {
+            char *len_end=NULL;
+            const unsigned long parsed=strtoul(at+1,&len_end,0);
+            if (len_end!=at+1 && (parsed==4 || parsed==8)) { len=(uint32_t)parsed; at=len_end; }
+        }
+        if (address) watch_add_slot_locked(address, HW_BREAKPOINT_W, len);
     }
     pthread_mutex_unlock(&watch_mutex);
 }
