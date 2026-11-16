@@ -150,9 +150,11 @@ class Game:
         direct = []
         indirect = []
         strings = []
+        mnemonics = []
         for address, raw, text in instructions:
             body = text.split("#", 1)[0]
             mnemonic = body.split(None, 1)[0] if body else ""
+            mnemonics.append(mnemonic)
             for m in STORE.finditer(body):
                 offset = int(m.group(2) or "0", 16)
                 value = int(m.group(3), 16) if m.group(3).startswith("0x") else None
@@ -185,7 +187,8 @@ class Game:
                 useful.append(value)
         return dict(start=start, size=size, stores=stores, consts=useful,
                     pm4=sorted(set(pm4)), direct=direct, indirect=indirect,
-                    strings=sorted(set(strings)), instruction_count=len(instructions))
+                    strings=sorted(set(strings)), mnemonics=mnemonics,
+                    instruction_count=len(instructions))
 
     def read_string(self, address):
         data = self.image[address:address + 96]
@@ -418,7 +421,8 @@ def best_signature(target, start, size):
     return data_mask, hook
 
 
-def run(reference_title, target_title, needed_path, out_path, report_path, limit):
+def run(reference_title, target_title, needed_path, out_path, report_path, limit,
+        return_state=False):
     reference = Game(reference_title, GAMES_ROOT / reference_title)
     target = reference if target_title == reference_title else Game(
         target_title, GAMES_ROOT / target_title)
@@ -538,7 +542,11 @@ def run(reference_title, target_title, needed_path, out_path, report_path, limit
         pathlib.Path(report_path).write_text(json.dumps(report, indent=2) + "\n")
         print(f"json: {report_path}")
     exact_ok = target is not reference or all(r["exact"] for r in results)
-    return 0 if not limit or (found >= limit and exact_ok) else 1
+    rc = 0 if not limit or (found >= limit and exact_ok) else 1
+    if return_state:
+        return rc, dict(reference=reference, target=target, matches=matches, results=results,
+                        entries=entries)
+    return rc
 
 
 def write_needed_inc(needed_path, out_path):
