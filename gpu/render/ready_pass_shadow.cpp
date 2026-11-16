@@ -28,6 +28,7 @@
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
+#include "render/ready_draw_pool.h"
 #include "render/ready_key_shadow.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
@@ -273,9 +274,10 @@ std::atomic<bool> registered{false};
 bool EnabledOnce() {
     const char* value = bb_env("BB_GNM_READY_CAPTURE_PASS");
     const bool pass = value != nullptr && std::strcmp(value, "shadow") == 0;
-    // BB_GNM_READY_CAPTURE_KEY=shadow compares the pipeline key of the record with stage B's; it
-    // needs the same join, so it turns the pass record on as well.
-    return pass || ReadyKeyShadow::Enabled();
+    // BB_GNM_READY_CAPTURE_KEY=shadow compares the pipeline key of the record with stage B's, and
+    // BB_V2_READY_DRAW_POOL=shadow builds the pool's RecordedPass from the same stream: both need
+    // the same join, so they turn the pass record on as well.
+    return pass || ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled();
 }
 
 PipelineVariant VariantOf(const StageBDraw& b) {
@@ -595,9 +597,10 @@ void InsertRecorded(const PassDraw& draw) {
     entry.reason = reason;
     entry.ready = draw.ready ? 1 : 0;
     entry.last_task_op = cut.last_task_op;
-    if (ReadyKeyShadow::Enabled()) {
+    if (ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled()) {
         // Assembled here, on the fold thread, from the draw's own words and its admission slot:
-        // stage B later compares it with the key of the pipeline it picked.
+        // stage B later compares it with the key of the pipeline it picked (key shadow), and the
+        // draw pool searches that key read-only (2b-2a).
         entry.key = ReadyKeyShadow::Build(draw);
     }
     cut.last_task_op = 0;
@@ -617,6 +620,11 @@ void InsertRecorded(const PassDraw& draw) {
                 CompareLocked(slot);
             }
         }
+    }
+    if (ReadyDrawPool::Enabled()) {
+        // The pool has its own cut and ring; the key was just assembled from the same admission
+        // slot, so it is handed over instead of being rebuilt.
+        ReadyDrawPool::InsertRecorded(draw, entry.key);
     }
     counters.r_cycles += __rdtsc() - t0;
 }
@@ -643,6 +651,9 @@ void NoteRecordedEvent(const PassEvent& event) {
     default:
         break;
     }
+    if (ReadyDrawPool::Enabled()) {
+        ReadyDrawPool::NoteRecordedEvent(event);
+    }
 }
 
 /// BB_GNM_READY_CAPTURE_KEY: an ordered task the port queued itself. It has no packet in the
@@ -660,6 +671,9 @@ void InsertPortTask(const BbGnmShadow::PassPortTask& task) {
         std::lock_guard lock{ring_mutex};
         port_tasks[size_t(port_tasks_seen) % kPortTaskSlots] = task;
         ++port_tasks_seen;
+        if (ReadyDrawPool::Enabled()) {
+            ReadyDrawPool::NotePortTask(task);
+        }
     }
     port_task_calls.fetch_add(1, std::memory_order_relaxed);
     port_task_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
@@ -818,12 +832,17 @@ void Register() {
         return;
     }
     const bool key = ReadyKeyShadow::Enabled();
-    // The port task channel exists for the key comparison; the pass-only mode keeps its old
-    // stream and does not take the ring lock on the command processor's thread.
-    BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent, key ? &InsertPortTask : nullptr, key);
+    const bool pool = ReadyDrawPool::Enabled();
+    // The port task channel exists for the key comparison and the pool's pass class; the
+    // pass-only mode keeps its old stream and does not take the ring lock on the command
+    // processor's thread.
+    const bool extended = key || pool;
+    BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent,
+                             extended ? &InsertPortTask : nullptr, extended);
     std::printf("Ready pass shadow: recording passes from the libGnm fold and stage B "
-                "(BB_GNM_READY_CAPTURE_PASS=shadow); pipeline key comparison %s\n",
-                key ? "on (BB_GNM_READY_CAPTURE_KEY=shadow)" : "off");
+                "(BB_GNM_READY_CAPTURE_PASS=shadow); pipeline key comparison %s; draw pool %s\n",
+                key ? "on (BB_GNM_READY_CAPTURE_KEY=shadow)" : "off",
+                pool ? "shadow (BB_V2_READY_DRAW_POOL)" : "off");
 }
 
 void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::Regs& regs) {
@@ -853,7 +872,7 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         entry.ready = graphics->UsesReady() ? 1 : 0;
         entry.flags = (graphics->VertexPulled() ? 1 : 0) | (graphics->UsesTable() ? 2 : 0) |
                       (graphics->UsesReadyImages() ? 4 : 0) | (vs == nullptr ? 8 : 0);
-        if (ReadyKeyShadow::Enabled()) {
+        if (ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled()) {
             // The key of the pipeline stage B actually picked: the oracle of the comparison.
             entry.key = graphics->GetGraphicsKey();
             entry.has_key = 1;
@@ -905,6 +924,13 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
                 }
             }
         }
+        if (ReadyDrawPool::Enabled()) {
+            const u64 key_hash =
+                entry.has_key != 0 ? std::hash<GraphicsPipelineKey>{}(entry.key) : 0;
+            ReadyDrawPool::NoteStageBDraw(entry.pipeline, packet, stamp, entry.sig, key_hash,
+                                          entry.has_key != 0, entry.ready != 0, begins,
+                                          u8(entry.reason));
+        }
         counters.b_cycles += __rdtsc() - t0;
         const u64 total = b_draws_total.fetch_add(1, std::memory_order_relaxed) + 1;
         report_due = total % kReportEvery == 0;
@@ -926,6 +952,9 @@ void NoteStageBTask(const void* task, bool boundary) {
     stage_b_cut.after_task = true;
     stage_b_cut.last_task_op = u8(TaskIndex(task));
     (void)boundary;
+    if (ReadyDrawPool::Enabled()) {
+        ReadyDrawPool::NoteStageBTask(boundary);
+    }
 }
 
 void NoteStageBDispatch() {
@@ -934,6 +963,9 @@ void NoteStageBDispatch() {
     }
     std::lock_guard lock{ring_mutex};
     // A dispatch between draws of the same targets stays inside their pass (PassPool::NoteDispatch).
+    if (ReadyDrawPool::Enabled()) {
+        ReadyDrawPool::NoteStageBDispatch();
+    }
 }
 
 void Report() {
@@ -1029,6 +1061,9 @@ void Report() {
                     : 0.0);
     ReportPortBoundariesLocked();
     ReadyKeyShadow::Report();
+    if (ReadyDrawPool::Enabled()) {
+        ReadyDrawPool::Report();
+    }
     std::fflush(stdout);
 }
 

@@ -131,7 +131,10 @@ const char* FieldName(u32 index) {
 
 RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     RecordKey out;
-    if (!Enabled() || draw.packet == 0) {
+    // The caller decides when to build: BB_GNM_READY_CAPTURE_KEY=shadow compares the key, the
+    // draw pool's producer (BB_V2_READY_DRAW_POOL=shadow) takes it as the record's draw key.
+    // Both read the same immutable admission slot.
+    if (draw.packet == 0) {
         return out;
     }
     const u64 t0 = __rdtsc();

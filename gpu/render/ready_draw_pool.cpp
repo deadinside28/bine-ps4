@@ -1,0 +1,657 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: BB_V2_READY_DRAW_POOL=shadow, stage 2b-2a: the producer of RecordedPass and the dry
+// run of the pipeline search.
+//
+// The fold thread (the libGnm record, BB_GNM_READY_CAPTURE=shadow) publishes every draw with the
+// admission slot's stages; ReadyKeyShadow::Build turns that into the GraphicsPipelineKey the draw
+// names. This module cuts the recorded stream into passes with the same signature rule as stage B,
+// searches each Ready key in the pipeline cache without compiling or waiting, and stores the draw
+// with its arguments. Stage B publishes the pipeline it actually picked for the same packet and
+// submission stamp; the join checks the signature, the pass boundary, the order, the draw count
+// and the pipeline pointer. Nothing here writes commands: a pass is only counted in the class the
+// pool will record in 2b-2b when every draw of it is a Ready draw from the record with a found
+// pipeline and stage B picked that same pipeline.
+
+#include "render/ready_draw_pool.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <x86intrin.h>
+#endif
+
+#include "common/types.h"
+#include "render/pass_pool.h"
+#include "render/pipeline.h"
+#include "render/pipeline_cache.h"
+#include "render/ready_key_shadow.h"
+#include "shader/abi_v2/bindings.h"
+#include "shader/info.h"
+#include "shim/bb_env.h"
+#include "shim/gnm_state.h"
+
+extern "C" uint64_t runtime_tsc_frequency(void);
+
+namespace Vulkan::ReadyDrawPool {
+namespace {
+
+using BbGnmShadow::PassDraw;
+using BbGnmShadow::PassEvent;
+using BbGnmShadow::PassPortTask;
+
+#if !defined(__x86_64__) && !defined(_M_X64)
+inline std::uint64_t __rdtsc() {
+    return 0;
+}
+#endif
+
+constexpr u32 kRingSlots = 1u << 15;
+constexpr u32 kRingMask = kRingSlots - 1;
+constexpr u32 kTaskSlots = 1u << 11;
+
+enum FoundState : u8 {
+    FoundInvalid = 0,  ///< the record has no key (not Ready, or no admission slot)
+    FoundOk = 1,
+    FoundMissing = 2,
+    FoundBusy = 3,     ///< a writer held the cache lock; not waited for
+    FoundNotReady = 4, ///< found, but the pipeline is not a Ready pipeline
+    FoundNoCache = 5,  ///< the producer ran before the cache was registered
+};
+
+enum Reason : u8 { ReasonNone = 0, ReasonFirst, ReasonTask, ReasonSignature };
+
+struct RecordedDraw {
+    std::uint64_t packet = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t seq = 0; ///< the fold's draw order
+    std::uint64_t signature = 0;
+    std::uint64_t found = 0; ///< PipelineCache::FindGraphicsPipeline result
+    std::uint64_t key_hash = 0;
+    std::uint32_t op = 0;           ///< the draw packet's PM4 opcode
+    std::uint32_t count = 0;        ///< its index/vertex count
+    std::uint32_t index_offset = 0; ///< DRAW_INDEX_OFFSET_2's offset
+    std::uint64_t index_addr = 0;   ///< DRAW_INDEX_2's index buffer address
+    ReadyKeyShadow::RecordKey key;
+    u8 found_state = FoundInvalid;
+    u8 begins = 0;
+    u8 reason = ReasonNone;
+    bool has = false;
+};
+
+struct StageBDraw {
+    std::uint64_t packet = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t seq = 0;
+    std::uint64_t pass = 0;
+    std::uint64_t signature = 0;
+    std::uint64_t pipeline = 0;
+    std::uint64_t key_hash = 0;
+    u8 begins = 0;
+    u8 reason = ReasonNone;
+    bool has = false;
+    bool has_key = false;
+    bool ready = false;
+};
+
+struct Slot {
+    RecordedDraw r;
+    StageBDraw b;
+    bool has_r = false;
+    bool has_b = false;
+};
+
+std::array<Slot, kRingSlots> ring;
+
+struct Cut {
+    bool open = false;
+    bool after_task = false;
+    std::uint64_t signature = 0;
+    std::uint64_t pass = 0;
+    std::uint64_t seq = 0;
+};
+
+Cut recorded_cut;
+Cut stage_b_cut;
+
+struct PortTask {
+    std::uint64_t stamp = 0;
+    std::uint64_t packet = 0;
+    std::uint64_t kind = 0;
+};
+
+std::array<PortTask, kTaskSlots> port_tasks;
+std::uint64_t port_tasks_seen = 0;
+
+struct Counters {
+    // Cumulative (cost and the producer's total).
+    std::uint64_t producer_draws = 0;
+    std::uint64_t producer_cycles = 0;
+    std::uint64_t lookup_calls = 0;
+    std::uint64_t lookup_cycles = 0;
+    // The window (the ring), reset by Report.
+    std::uint64_t stage_b_draws = 0;
+    std::uint64_t joined = 0;
+    std::uint64_t signature_equal = 0;
+    std::uint64_t begins_equal = 0;
+    std::uint64_t order_inversions = 0;
+    std::uint64_t no_record = 0;
+    std::uint64_t no_stage_b = 0;
+    std::uint64_t record_ready = 0;
+    std::uint64_t lookup_hit = 0;
+    std::uint64_t lookup_missing = 0;
+    std::uint64_t lookup_busy = 0;
+    std::uint64_t lookup_not_ready = 0;
+    std::uint64_t lookup_no_cache = 0;
+    std::uint64_t passes_complete = 0;
+    std::uint64_t passes_incomplete_window = 0;
+    std::uint64_t candidate_passes = 0;
+    std::uint64_t candidate_draws = 0;
+    std::uint64_t class_passes = 0;
+    std::uint64_t class_draws = 0;
+    std::uint64_t fallback_passes = 0;
+    std::uint64_t fallback_draws = 0;
+    std::uint64_t class_keys_multi = 0;
+    std::uint64_t class_multi_draws = 0;
+    std::uint64_t class_key_diff = 0;
+    std::uint64_t excluded_special = 0;
+    std::uint64_t excluded_task = 0;
+    std::uint64_t excluded_port_task = 0;
+    std::uint64_t excluded_incomplete = 0;
+    std::uint64_t excluded_not_ready = 0;
+    std::uint64_t excluded_not_found = 0;
+    std::uint64_t excluded_begins = 0;
+    std::uint64_t port_tasks_unresolved = 0;
+    std::uint64_t r_evicted = 0;
+    std::uint64_t b_evicted = 0;
+};
+
+Counters counters;
+std::mutex pool_mutex;
+std::atomic<PipelineCache*> cache{nullptr};
+std::atomic<u64> recorded_stamp{0};
+std::atomic<u64> stage_b_stamp{0};
+
+bool EnabledOnce() {
+    const char* const value = bb_env("BB_V2_READY_DRAW_POOL");
+    return value != nullptr && std::strcmp(value, "shadow") == 0;
+}
+
+std::uint64_t Mix(std::uint64_t a, std::uint64_t b) {
+    return a ^ (b * 0x9E3779B97F4A7C15ull);
+}
+
+Slot& SlotFor(std::uint64_t packet, std::uint64_t stamp) {
+    Slot& slot = ring[size_t(Mix(packet, stamp)) & kRingMask];
+    if ((slot.has_r && slot.r.packet == packet && slot.r.stamp == stamp) ||
+        (slot.has_b && slot.b.packet == packet && slot.b.stamp == stamp)) {
+        return slot;
+    }
+    if (slot.has_r && !slot.has_b) {
+        ++counters.r_evicted;
+    } else if (slot.has_b && !slot.has_r) {
+        ++counters.b_evicted;
+    }
+    slot = Slot{};
+    return slot;
+}
+
+bool KeyIsReady(const ReadyKeyShadow::RecordKey& key) {
+    constexpr u32 kBothStages = (1u << u32(Shader::SwStage::Vertex)) |
+                                (1u << u32(Shader::SwStage::Fragment));
+    return key.valid && (key.admitted & kBothStages) == kBothStages &&
+           (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+}
+
+/// The class check per stage B pass.
+struct PassTotals {
+    std::uint64_t pass = 0;
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+    std::uint64_t draws = 0;
+    std::uint64_t joined = 0;
+    std::uint64_t pointer_equal = 0;
+    std::uint64_t begins_equal = 0;
+    std::uint64_t key_equal = 0;
+    std::uint64_t not_ready = 0;
+    std::uint64_t not_found = 0;
+    std::uint64_t busy = 0;
+    bool all_ready = true;
+    bool all_found = true;
+    bool has_special = false;
+    bool task_start = false;
+    bool port_task = false;
+};
+
+} // namespace
+
+bool Enabled() {
+    static const bool on = EnabledOnce();
+    return on;
+}
+
+void SetCache(PipelineCache* bine_cache) {
+    cache.store(bine_cache, std::memory_order_release);
+}
+
+void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) {
+    if (!Enabled()) {
+        return;
+    }
+    const u64 t0 = __rdtsc();
+    const u64 signature = PassPool::TargetSignatureRecorded(draw.color_mask, draw.color.data(), 11,
+                                                            draw.depth.data());
+    RecordedDraw entry;
+    entry.packet = draw.packet;
+    entry.stamp = draw.stamp;
+    entry.signature = signature;
+    entry.op = draw.op;
+    entry.count = draw.count;
+    entry.index_offset = draw.index_offset;
+    entry.index_addr = draw.index_addr;
+    entry.key = key;
+    entry.key_hash = std::hash<GraphicsPipelineKey>{}(key.key);
+    entry.found_state = FoundInvalid;
+    if (KeyIsReady(key)) {
+        ++counters.record_ready;
+        PipelineCache* const pipeline_cache = cache.load(std::memory_order_acquire);
+        if (pipeline_cache == nullptr) {
+            entry.found_state = FoundNoCache;
+            ++counters.lookup_no_cache;
+        } else {
+            bool busy = false;
+            const u64 t1 = __rdtsc();
+            const GraphicsPipeline* const found =
+                pipeline_cache->FindGraphicsPipeline(key.key, &busy);
+            counters.lookup_cycles += __rdtsc() - t1;
+            ++counters.lookup_calls;
+            if (busy) {
+                entry.found_state = FoundBusy;
+                ++counters.lookup_busy;
+            } else if (found == nullptr) {
+                entry.found_state = FoundMissing;
+                ++counters.lookup_missing;
+            } else if (!found->UsesReady()) {
+                entry.found_state = FoundNotReady;
+                ++counters.lookup_not_ready;
+            } else {
+                entry.found_state = FoundOk;
+                entry.found = reinterpret_cast<std::uint64_t>(found);
+                ++counters.lookup_hit;
+            }
+        }
+    }
+
+    std::lock_guard lock{pool_mutex};
+    Cut& cut = recorded_cut;
+    const bool begins = !cut.open || signature != cut.signature;
+    const u8 reason = !begins ? u8(ReasonNone)
+                     : !cut.open ? (cut.after_task ? u8(ReasonTask) : u8(ReasonFirst))
+                                 : u8(ReasonSignature);
+    if (begins) {
+        ++cut.pass;
+    }
+    cut.signature = signature;
+    cut.open = true;
+    cut.after_task = false;
+    entry.seq = cut.seq++;
+    entry.begins = begins ? 1 : 0;
+    entry.reason = reason;
+    entry.has = true;
+    recorded_stamp.store(draw.stamp, std::memory_order_relaxed);
+    ++counters.producer_draws;
+    if (draw.packet == 0) {
+        // A draw without a packet key (a Special: clear/resolve/copy, present) cannot be joined;
+        // it makes its pass fall out of every class in the report.
+        counters.producer_cycles += __rdtsc() - t0;
+        return;
+    }
+    Slot& slot = SlotFor(draw.packet, draw.stamp);
+    if (slot.has_r) {
+        ++counters.r_evicted;
+    } else {
+        slot.r = entry;
+        slot.has_r = true;
+    }
+    counters.producer_cycles += __rdtsc() - t0;
+}
+
+void NoteRecordedEvent(const PassEvent& event) {
+    if (!Enabled()) {
+        return;
+    }
+    // The recorded cut closes on a task exactly as the pass shadow's does: the event classes
+    // mirror what the command processor turns into task packets.
+    if (event.cls != BbGnmShadow::PassEventTask) {
+        return;
+    }
+    std::lock_guard lock{pool_mutex};
+    recorded_cut.open = false;
+    recorded_cut.after_task = true;
+}
+
+void NotePortTask(const PassPortTask& task) {
+    if (!Enabled()) {
+        return;
+    }
+    std::lock_guard lock{pool_mutex};
+    port_tasks[size_t(port_tasks_seen) % kTaskSlots] = PortTask{task.stamp, task.packet, task.kind};
+    ++port_tasks_seen;
+}
+
+void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t stamp,
+                    std::uint64_t signature, std::uint64_t key_hash, bool has_key, bool ready,
+                    bool begins, std::uint8_t reason) {
+    if (!Enabled()) {
+        return;
+    }
+    StageBDraw entry;
+    entry.packet = packet;
+    entry.stamp = stamp;
+    entry.signature = signature;
+    entry.pipeline = pipeline;
+    entry.key_hash = key_hash;
+    entry.has_key = has_key;
+    entry.ready = ready;
+    entry.begins = begins ? 1 : 0;
+    entry.reason = reason;
+    entry.has = true;
+    std::lock_guard lock{pool_mutex};
+    // The pass shadow's cut is the authoritative one: it already includes the port tasks it sees
+    // as stage B task packets. Here only the numbering and the per-draw fields are kept.
+    if (begins) {
+        ++stage_b_cut.pass;
+        stage_b_cut.open = true;
+        stage_b_cut.after_task = false;
+        stage_b_cut.signature = signature;
+    }
+    entry.pass = stage_b_cut.pass;
+    entry.seq = stage_b_cut.seq++;
+    stage_b_stamp.store(stamp, std::memory_order_relaxed);
+    ++counters.stage_b_draws;
+    if (packet == 0) {
+        return;
+    }
+    Slot& slot = SlotFor(packet, stamp);
+    if (slot.has_b) {
+        ++counters.b_evicted;
+    } else {
+        slot.b = entry;
+        slot.has_b = true;
+    }
+}
+
+void NoteStageBTask(bool boundary) {
+    if (!Enabled()) {
+        return;
+    }
+    (void)boundary;
+    std::lock_guard lock{pool_mutex};
+    stage_b_cut.open = false;
+    stage_b_cut.after_task = true;
+}
+
+void NoteStageBDispatch() {
+    // A dispatch between draws of the same targets stays inside their pass.
+}
+
+void Report() {
+    if (!Enabled()) {
+        return;
+    }
+    std::lock_guard lock{pool_mutex};
+    const u64 hz = runtime_tsc_frequency();
+    const auto pct = [](u64 part, u64 whole) {
+        return whole ? 100.0 * double(part) / double(whole) : 0.0;
+    };
+
+    std::vector<const Slot*> bs;
+    bs.reserve(kRingSlots / 4);
+    for (const Slot& slot : ring) {
+        if (slot.has_b) {
+            bs.push_back(&slot);
+        } else if (slot.has_r) {
+            ++counters.no_stage_b;
+        }
+    }
+    std::sort(bs.begin(), bs.end(),
+              [](const Slot* a, const Slot* b) { return a->b.seq < b->b.seq; });
+
+    u64 joined = 0, sig_equal = 0, begins_equal = 0, inversions = 0;
+    u64 last_b_seq = 0, last_r_seq = 0;
+    bool have_joined = false;
+    for (const Slot* slot : bs) {
+        if (!slot->has_r) {
+            ++counters.no_record;
+            continue;
+        }
+        ++joined;
+        sig_equal += slot->r.signature == slot->b.signature;
+        begins_equal += slot->r.begins == slot->b.begins;
+        if (have_joined && slot->b.seq > last_b_seq && slot->r.seq <= last_r_seq) {
+            ++inversions;
+        }
+        last_b_seq = slot->b.seq;
+        last_r_seq = slot->r.seq;
+        have_joined = true;
+    }
+    counters.joined = joined;
+    counters.signature_equal = sig_equal;
+    counters.begins_equal = begins_equal;
+    counters.order_inversions = inversions;
+
+    struct Pass {
+        PassTotals t;
+        std::vector<const Slot*> slots;
+    };
+    std::vector<Pass> passes;
+    std::unordered_map<u64, std::size_t> pass_index;
+    for (const Slot* slot : bs) {
+        if (passes.empty() || passes.back().t.pass != slot->b.pass) {
+            Pass p;
+            p.t.pass = slot->b.pass;
+            p.t.first_seq = slot->b.seq;
+            passes.push_back(std::move(p));
+        }
+        Pass& p = passes.back();
+        p.t.last_seq = slot->b.seq;
+        ++p.t.draws;
+        p.t.has_special |= slot->b.packet == 0;
+        p.t.task_start |= slot->b.begins != 0 && slot->b.reason == ReasonTask;
+        p.slots.push_back(slot);
+        if (slot->has_r) {
+            ++p.t.joined;
+            const bool ready = KeyIsReady(slot->r.key);
+            p.t.all_ready &= ready;
+            const bool found = slot->r.found_state == FoundOk;
+            p.t.all_found &= found;
+            p.t.not_ready += !ready;
+            p.t.not_found += !found && slot->r.found_state != FoundBusy;
+            p.t.busy += slot->r.found_state == FoundBusy;
+            p.t.pointer_equal += found && slot->r.found == slot->b.pipeline;
+            p.t.begins_equal += slot->r.begins == slot->b.begins;
+            p.t.key_equal += slot->b.has_key && slot->r.key_hash == slot->b.key_hash;
+        }
+        pass_index[p.t.pass] = passes.size() - 1;
+    }
+
+    // The port's ordered tasks: map (stamp, packet) to the stage B draw of that packet; a task
+    // before the submission's first draw (packet 0) belongs to the first pass of the stamp.
+    std::unordered_map<u64, u64> packet_pass;
+    std::unordered_map<u64, u64> first_pass_of_stamp;
+    packet_pass.reserve(bs.size() * 2);
+    for (const Slot* slot : bs) {
+        if (slot->b.packet != 0) {
+            packet_pass.emplace(Mix(slot->b.packet, slot->b.stamp), slot->b.pass);
+        }
+        first_pass_of_stamp.emplace(slot->b.stamp, slot->b.pass);
+    }
+    const u64 task_count = std::min<u64>(port_tasks_seen, kTaskSlots);
+    const u64 task_base = port_tasks_seen > kTaskSlots ? port_tasks_seen - kTaskSlots : 0;
+    for (u64 i = task_base; i < port_tasks_seen; ++i) {
+        const PortTask& task = port_tasks[size_t(i) % kTaskSlots];
+        u64 pass = ~u64(0);
+        if (task.packet != 0) {
+            const auto it = packet_pass.find(Mix(task.packet, task.stamp));
+            if (it != packet_pass.end()) {
+                pass = it->second;
+            }
+        }
+        if (pass == ~u64(0)) {
+            const auto it = first_pass_of_stamp.find(task.stamp);
+            if (it != first_pass_of_stamp.end()) {
+                pass = it->second;
+            }
+        }
+        if (pass == ~u64(0)) {
+            ++counters.port_tasks_unresolved;
+            continue;
+        }
+        const auto pi = pass_index.find(pass);
+        if (pi != pass_index.end()) {
+            passes[pi->second].t.port_task = true;
+        }
+    }
+    (void)task_count;
+
+    const u64 min_seq = bs.empty() ? 0 : bs.front()->b.seq;
+    const u64 max_seq = bs.empty() ? 0 : bs.back()->b.seq;
+    std::unordered_set<u64> class_keys;
+    std::unordered_map<u64, u64> key_pipeline;
+    for (const Pass& p : passes) {
+        const PassTotals& t = p.t;
+        if (t.first_seq == min_seq || t.last_seq == max_seq) {
+            ++counters.passes_incomplete_window;
+            continue;
+        }
+        ++counters.passes_complete;
+        if (t.has_special) {
+            ++counters.excluded_special;
+            continue;
+        }
+        if (t.task_start) {
+            ++counters.excluded_task;
+            continue;
+        }
+        if (t.port_task) {
+            ++counters.excluded_port_task;
+            continue;
+        }
+        if (t.joined != t.draws) {
+            ++counters.excluded_incomplete;
+            continue;
+        }
+        if (!t.all_ready) {
+            ++counters.excluded_not_ready;
+            continue;
+        }
+        if (!t.all_found) {
+            ++counters.excluded_not_found;
+            continue;
+        }
+        if (t.begins_equal != t.joined) {
+            ++counters.excluded_begins;
+            continue;
+        }
+        ++counters.candidate_passes;
+        counters.candidate_draws += t.draws;
+        if (t.pointer_equal != t.joined) {
+            ++counters.fallback_passes;
+            counters.fallback_draws += t.draws - t.pointer_equal;
+            continue;
+        }
+        ++counters.class_passes;
+        counters.class_draws += t.draws;
+        for (const Slot* slot : p.slots) {
+            if (!slot->has_r || !slot->has_b) {
+                continue;
+            }
+            counters.class_key_diff += slot->b.has_key && slot->r.key_hash != slot->b.key_hash;
+            const auto [it, inserted] = key_pipeline.emplace(slot->b.key_hash, slot->b.pipeline);
+            if (!inserted && it->second != slot->b.pipeline &&
+                class_keys.insert(slot->b.key_hash).second) {
+                ++counters.class_keys_multi;
+                counters.class_multi_draws += t.draws;
+            }
+        }
+    }
+
+    const double producer_ns = counters.producer_draws && hz
+                                   ? double(counters.producer_cycles) /
+                                         double(counters.producer_draws) / double(hz) * 1e9
+                                   : 0.0;
+    const double lookup_ns = counters.lookup_calls && hz
+                                 ? double(counters.lookup_cycles) /
+                                       double(counters.lookup_calls) / double(hz) * 1e9
+                                 : 0.0;
+    std::printf("Ready draw pool (shadow window): producer %llu drawings so far, %llu stage B "
+                "draws in window; joined %llu (%.1f%%), signature equal %.2f%%, begins equal "
+                "%.2f%%, order inversions %llu, no record %llu, no stage B %llu\n",
+                (unsigned long long)counters.producer_draws,
+                (unsigned long long)counters.stage_b_draws, (unsigned long long)joined,
+                pct(joined, counters.stage_b_draws), pct(sig_equal, joined),
+                pct(begins_equal, joined), (unsigned long long)inversions,
+                (unsigned long long)counters.no_record,
+                (unsigned long long)counters.no_stage_b);
+    std::printf("  Ready record %llu draws; pipeline search: hit %llu, missing %llu, lock busy "
+                "%llu, not Ready %llu, no cache %llu; cost %.1f ns/draw producer, %.1f ns/draw "
+                "search\n",
+                (unsigned long long)counters.record_ready,
+                (unsigned long long)counters.lookup_hit,
+                (unsigned long long)counters.lookup_missing,
+                (unsigned long long)counters.lookup_busy,
+                (unsigned long long)counters.lookup_not_ready,
+                (unsigned long long)counters.lookup_no_cache, producer_ns, lookup_ns);
+    std::printf("  passes complete %llu: candidate (whole pass Ready from the record + found) %llu "
+                "(%.1f%%), %llu draws; of them whole-pass pointer equal %llu (%.2f%%), %llu "
+                "draws; fallback passes %llu, %llu draws\n",
+                (unsigned long long)counters.passes_complete,
+                (unsigned long long)counters.candidate_passes,
+                pct(counters.candidate_passes, counters.passes_complete),
+                (unsigned long long)counters.candidate_draws,
+                (unsigned long long)counters.class_passes,
+                pct(counters.class_passes, counters.candidate_passes),
+                (unsigned long long)counters.class_draws,
+                (unsigned long long)counters.fallback_passes,
+                (unsigned long long)counters.fallback_draws);
+    std::printf("  in class: key hash differs %llu draws; keys with two stage B pipelines %llu "
+                "(%llu draws)\n",
+                (unsigned long long)counters.class_key_diff,
+                (unsigned long long)counters.class_keys_multi,
+                (unsigned long long)counters.class_multi_draws);
+    std::printf("  excluded passes: special %llu, task start %llu, port task %llu, incomplete "
+                "record %llu, not Ready %llu, not found %llu, begins differ %llu; port tasks "
+                "unresolved %llu; incomplete at window edges %llu\n",
+                (unsigned long long)counters.excluded_special,
+                (unsigned long long)counters.excluded_task,
+                (unsigned long long)counters.excluded_port_task,
+                (unsigned long long)counters.excluded_incomplete,
+                (unsigned long long)counters.excluded_not_ready,
+                (unsigned long long)counters.excluded_not_found,
+                (unsigned long long)counters.excluded_begins,
+                (unsigned long long)counters.port_tasks_unresolved,
+                (unsigned long long)counters.passes_incomplete_window);
+    std::fflush(stdout);
+
+    // The ring is the window; the cumulative cost and the producer's total stay.
+    const u64 pd = counters.producer_draws, pc = counters.producer_cycles;
+    const u64 lc = counters.lookup_calls, ly = counters.lookup_cycles;
+    counters = Counters{};
+    counters.producer_draws = pd;
+    counters.producer_cycles = pc;
+    counters.lookup_calls = lc;
+    counters.lookup_cycles = ly;
+}
+
+} // namespace Vulkan::ReadyDrawPool
