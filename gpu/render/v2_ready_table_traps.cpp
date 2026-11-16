@@ -45,7 +45,6 @@ std::atomic<u64> g_armed{0}, g_already{0}, g_skipped{0}, g_faults{0}, g_announce
 /// guard would not have waited for the newest tick at all.
 struct Attribution {
     std::atomic<u64> calls{0}, chunk_hit{0}, page_hit{0}, exact_hit{0};
-    std::atomic<u64> chunk_cycles{0}, page_cycles{0}, exact_cycles{0};
     std::atomic<u64> depth_ticks{0}, depth_calls{0};
     /// Per guest thread: the wait cost of the trap path (BB_V2_READY_TRAP_STATS only).
     struct Thread {
@@ -72,7 +71,7 @@ Attribution& GetAttribution() {
 void NoteThreadWait(u64 cycles) noexcept {
     Attribution& a = GetAttribution();
     const pthread_t self = pthread_self();
-    u32 count = a.thread_count.load(std::memory_order_relaxed);
+    u32 count = a.thread_count.load(std::memory_order_acquire);
     for (u32 i = 0; i < count; ++i) {
         if (pthread_equal(a.threads[i].id, self)) {
             a.threads[i].calls.fetch_add(1, std::memory_order_relaxed);
@@ -368,7 +367,6 @@ void Report() {
         Attribution& a = GetAttribution();
         struct Last {
             u64 calls = 0, chunk = 0, page = 0, exact = 0, depth_ticks = 0, depth_calls = 0;
-            bool valid = false;
         };
         static Last last;
         const u64 calls = a.calls.load(std::memory_order_relaxed);
@@ -399,7 +397,7 @@ void Report() {
         }
         std::printf("\n");
         last = Last{.calls = calls, .chunk = chunk, .page = page, .exact = exact,
-                    .depth_ticks = depth_ticks, .depth_calls = depth_calls, .valid = true};
+                    .depth_ticks = depth_ticks, .depth_calls = depth_calls};
     }
 }
 
