@@ -34,6 +34,8 @@ struct PostRecord {
     u32 num_stages;
     u32 num_sharp_stages; ///< DrawSharps buffer entries
     u32 attribute_count;  ///< vertex attribute V#s (valid when attributes_info is set)
+    u64 guest_draw_addr;  ///< BB_GNM_READY_CAPTURE_PASS: the draw packet's guest address
+    u64 submit_stamp;     ///< and its submission
     const Shader::Info* attributes_info;
     Gcn::RegDirty dirty;
     std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> cb_extent;
@@ -99,7 +101,8 @@ void Rasterizer::SyncPostRegs(const Gcn::RegDirty& dirty) {
 
 void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
                                  const PreparedDraw* used_prepared, bool is_indexed,
-                                 u32 index_offset, u64 ready_inv_epoch, u64 ready_req_seq) {
+                                 u32 index_offset, u64 ready_inv_epoch, u64 ready_req_seq,
+                                 u64 guest_draw_addr, u64 submit_stamp) {
     BB_SECTION(APostDraw);
     auto& dirty = liverpool->pipe_dirty;
     const auto& regs = liverpool->regs;
@@ -164,6 +167,8 @@ void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
     const bool attributes = sharps && sharps->vertex_attributes.valid;
     record.attributes_info = attributes ? sharps->vertex_attributes.info : nullptr;
     record.attribute_count = attributes ? sharps->vertex_attributes.count : 0;
+    record.guest_draw_addr = guest_draw_addr;
+    record.submit_stamp = submit_stamp;
     record.dirty = dirty;
     record.cb_extent = liverpool->last_cb_extent;
     record.db_extent = liverpool->last_db_extent;
@@ -295,7 +300,8 @@ void Rasterizer::RunPostRecord(void* context, const u8* data, u32) {
     Gcn::RegDirty dirty = record.dirty;
     self.PostDrawOn(regs, dirty, record.cb_extent, record.db_extent, record.pipeline,
                     record.used_prepared, record.is_indexed != 0, record.index_offset, nullptr,
-                    nullptr, record.ready_inv_epoch, record.ready_req_seq);
+                    nullptr, record.ready_inv_epoch, record.ready_req_seq, record.guest_draw_addr,
+                    record.submit_stamp);
     post_cb_extent = nullptr;
     post_db_extent = nullptr;
     stage_regs = nullptr;

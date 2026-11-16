@@ -11,6 +11,7 @@
 #include <x86intrin.h>
 #include "render/multi_draw.h"
 #include "render/pass_pool.h"
+#include "render/ready_pass_shadow.h"
 #include "render/pass_deps.h"
 #include "render/pass_pool_caches_lock.h"
 #include "render/pass_runner.h"
@@ -88,6 +89,8 @@ struct DrawPacket {
     u32 jitter_scene; ///< BB_INF_TAA_JITTER: this draw is a scene draw (its viewport is shifted)
     std::array<float, 2> game_jitter; ///< BB_INF_TAA_JITTER=game: the game's offset, render pixels
     u32 worker; ///< the resolve worker that copied constants for it (~0u: none)
+    u64 guest_draw_addr; ///< BB_GNM_READY_CAPTURE_PASS: the draw's guest packet (join key)
+    u64 submit_stamp;    ///< and its submission
     u64 dyn_state_epoch; ///< Stage A: advances when the packet carries dynamic-state register words
     u64 ring_end; ///< constant ring position after this packet's copies
     u64 worker_ring_end; ///< the same in that worker's ring
@@ -1649,7 +1652,8 @@ void Rasterizer::CollectRingBindings(
 
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
                           bool is_indexed, u32 index_offset, const Gcn::ComputeProgram* cs,
-                          const IndirectDraw* indirect, u64 ready_inv_epoch, u64 ready_req_seq) {
+                          const IndirectDraw* indirect, u64 ready_inv_epoch, u64 ready_req_seq,
+                          u64 guest_draw_addr, u64 submit_stamp) {
     if (post_thread) {
         // Stage A packs this one itself: the post thread's records go first, and its register
         // file follows these blocks as if it had applied them.
@@ -1658,7 +1662,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     PostDrawOn(liverpool->regs, liverpool->pipe_dirty, liverpool->last_cb_extent,
                liverpool->last_db_extent, pipeline, used_prepared, is_indexed, index_offset, cs,
-               indirect, ready_inv_epoch, ready_req_seq);
+               indirect, ready_inv_epoch, ready_req_seq, guest_draw_addr, submit_stamp);
 }
 
 void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
@@ -1666,7 +1670,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                             const Gcn::CbDbExtent& db_extent, const Pipeline* pipeline,
                             const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
                             const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
-                            u64 ready_inv_epoch, u64 ready_req_seq) {
+                            u64 ready_inv_epoch, u64 ready_req_seq, u64 guest_draw_addr,
+                            u64 submit_stamp) {
     BB_SECTION(APostDraw);
     // BB_SECTIONS: TSC ticks of packing a Ready draw's packet. Post runs on the command thread
     // with the draw pipe (nested in A) or on the post thread; the share is printed.
@@ -1987,6 +1992,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     packet.game_jitter = scene_jitter.game_offset;
     packet.worker = ~0u;
     packet.worker_ring_end = 0;
+    packet.guest_draw_addr = guest_draw_addr;
+    packet.submit_stamp = submit_stamp;
     out += sizeof(DrawPacket);
     std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
     out += AlignPacket(num_blocks * sizeof(u16));
@@ -2414,11 +2421,19 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                 self.scheduler.SealStream();
             }
         }
+        // A task packet ends a draw pass for the pass pool; the shadow consumer sees the same
+        // cut and which task (by function pointer) made it, so a stage B-only boundary can be
+        // named: a packet's task or one the port queued itself (RunInOrder).
+        const bool boundary_task = task.task != &BbCp::Tasks::DmaDataTask &&
+                                   task.task != &BbCp::Tasks::ZpassDoneTask &&
+                                   task.task != &BbCp::Tasks::WriteDataTask;
+        if (ReadyPassShadow::Enabled()) {
+            ReadyPassShadow::NoteStageBTask(reinterpret_cast<const void*>(task.task),
+                                            boundary_task);
+        }
         if (PassPool::CensusEnabled()) {
             // GPU-ordered commands stay inside a pass; submissions, fences and new guest work end it.
-            PassPool::NoteTask(task.task != &BbCp::Tasks::DmaDataTask &&
-                               task.task != &BbCp::Tasks::ZpassDoneTask &&
-                               task.task != &BbCp::Tasks::WriteDataTask);
+            PassPool::NoteTask(boundary_task);
         }
         if (BbSections::Enabled()) {
             const u64 t0 = __rdtsc();
@@ -2473,6 +2488,14 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     Shader::Info::num_ud_snapshots = packet.num_stages;
     ++Shader::Info::ud_snapshot_epoch;
+    if (ReadyPassShadow::Enabled()) {
+        if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {
+            ReadyPassShadow::NoteStageBDispatch();
+        } else {
+            ReadyPassShadow::NoteStageBDraw(packet.pipeline, packet.guest_draw_addr,
+                                            packet.submit_stamp, regs);
+        }
+    }
     if (PassPool::CensusEnabled()) {
         if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {
             PassPool::NoteDispatch();
