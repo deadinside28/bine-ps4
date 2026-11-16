@@ -233,6 +233,38 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (ready_draw) {
         ready_cpu.Note(V2Ready::PhA_Slots, slots_ticks);
         ready_cpu.Note(V2Ready::PhA_Pipeline, pipeline_ticks);
+        // BB_V2_READY_TRACE_UNADMITTED (diagnostic, default off): a Ready pipeline whose stages
+        // read admitted images/samplers was selected for a draw the CP did not admit. That is the
+        // gate hole the cached-pipeline paths can leave open.
+        static const bool trace_unadmitted = bb_env_on("BB_V2_READY_TRACE_UNADMITTED");
+        if (trace_unadmitted) {
+            bool needs_admission = false;
+            for (const auto* stage : pipeline->GetStages()) {
+                if (stage != nullptr &&
+                    pipeline->StageHasReadyResources(u32(stage->sw_stage))) {
+                    needs_admission = true;
+                    break;
+                }
+            }
+            if (needs_admission && !BbGnmReady::HasAdmittedDraw()) {
+                static std::atomic<u32> lines{0};
+                if (lines.fetch_add(1, std::memory_order_relaxed) < 200) {
+                    std::printf("V2 trace unadmitted-ready:");
+                    for (const auto* stage : pipeline->GetStages()) {
+                        if (stage == nullptr) {
+                            continue;
+                        }
+                        std::printf(" stage=%u pgm=%016llx state=%016llx res=%u",
+                                    u32(stage->sw_stage),
+                                    static_cast<unsigned long long>(stage->pgm_hash),
+                                    static_cast<unsigned long long>(
+                                        pipeline->ReadyStageState(u32(stage->sw_stage))),
+                                    u32(pipeline->StageHasReadyResources(u32(stage->sw_stage))));
+                    }
+                    std::printf("\n");
+                }
+            }
+        }
     }
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);

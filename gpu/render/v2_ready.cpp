@@ -34,6 +34,7 @@
 #include "shader/abi_v2/ready.h"
 #include "shader/info.h"
 #include "shader/profile.h"
+#include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/staging_pool.h"
 // After the Vulkan headers of the video core (their configuration).
@@ -560,6 +561,91 @@ void UpdateSet4Bindings(vk::Device device, vk::DescriptorSet dst_set,
 
 } // namespace
 
+namespace {
+
+/// BB_V2_READY_TRACE_IMG/SMP: a comma separated list of sharp word0 values, parsed once.
+struct TraceWords {
+    std::vector<u32> words;
+    bool parsed = false;
+};
+
+TraceWords& TraceList(const char* name) noexcept {
+    static TraceWords image;
+    static TraceWords sampler;
+    TraceWords& list = std::strcmp(name, "BB_V2_READY_TRACE_SMP") == 0 ? sampler : image;
+    if (!list.parsed) {
+        list.parsed = true;
+        const char* const env = bb_env(name);
+        if (env != nullptr) {
+            const char* at = env;
+            while (*at != '\0') {
+                char* end = nullptr;
+                const unsigned long value = std::strtoul(at, &end, 0);
+                if (end == at) {
+                    break;
+                }
+                list.words.push_back(u32(value));
+                at = end;
+                while (*at == ',' || *at == ' ') {
+                    ++at;
+                }
+            }
+        }
+    }
+    return list;
+}
+
+bool TraceListHas(const char* name, u32 word0) noexcept {
+    const auto& words = TraceList(name).words;
+    return std::ranges::find(words, word0) != words.end();
+}
+
+void TraceLine(std::atomic<u32>& lines, const char* sharp, const char* where, u64 pgm_hash,
+               u32 sw_stage, u32 plan_slot, const u32* words, u32 count, u32 spec_key,
+               int status) noexcept {
+    // Per sharp kind: a sampler trace must not starve the image trace of a mixed run.
+    if (lines.fetch_add(1, std::memory_order_relaxed) >= 400) {
+        return;
+    }
+    std::printf("V2 trace %s %s: pgm=%016llx stage=%u slot=%u w0=%#x w1=%#x", sharp, where,
+                static_cast<unsigned long long>(pgm_hash), sw_stage, plan_slot, words[0],
+                count > 1 ? words[1] : 0u);
+    for (u32 i = 2; i < count; ++i) {
+        std::printf(" w%u=%#x", i, words[i]);
+    }
+    std::printf(" spec=%#x status=%d\n", spec_key, status);
+}
+
+} // namespace
+
+void TraceImageKey(const char* where, u64 pgm_hash, u32 sw_stage, u32 plan_slot,
+                   const std::array<u32, 8>& tsharp, u32 spec_key, int status) noexcept {
+    if (!TraceListHas("BB_V2_READY_TRACE_IMG", tsharp[0])) {
+        return;
+    }
+    static std::atomic<u32> lines{0};
+    TraceLine(lines, "img", where, pgm_hash, sw_stage, plan_slot, tsharp.data(), 8, spec_key,
+              status);
+}
+
+bool TraceImageWanted() noexcept {
+    return !TraceList("BB_V2_READY_TRACE_IMG").words.empty();
+}
+
+bool TraceSamplerWanted() noexcept {
+    return !TraceList("BB_V2_READY_TRACE_SMP").words.empty();
+}
+
+void TraceSamplerKey(const char* where, u64 pgm_hash, u32 sw_stage, u32 plan_slot,
+                     const std::array<u32, 4>& ssharp, u32 spec_key, int status) noexcept {
+    if (!TraceListHas("BB_V2_READY_TRACE_SMP", ssharp[0])) {
+        return;
+    }
+    static std::atomic<u32> lines{0};
+    TraceLine(lines, "smp", where, pgm_hash, sw_stage, plan_slot, ssharp.data(), 4, spec_key,
+              status);
+}
+
 void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                 VideoCore::BufferCache& buffer_cache) {
     if (state != nullptr) {
@@ -904,6 +990,7 @@ void Shutdown() noexcept {
 }
 
 ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 spec_key) {
+    TraceImageKey("prereg", 0, 0, 0, tsharp, spec_key);
     if (!Available()) {
         return {RegStatus::Missing, 0};
     }
@@ -942,6 +1029,7 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
 }
 
 ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp, u32 spec_key) {
+    TraceSamplerKey("prereg", 0, 0, 0, ssharp, spec_key);
     if (!Available()) {
         return {RegStatus::Missing, 0};
     }
@@ -1022,6 +1110,7 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept {
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id, bool written_target, bool allow_zero) {
+    TraceImageKey("register", 0, 0, 0, tsharp, spec_key, int(bindless_index));
     if (!Available() || (!allow_zero && bindless_index == 0) ||
         ReadyIsNullTSharp(tsharp[0], tsharp[1], tsharp[3])) {
         return;
@@ -1039,6 +1128,7 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
 
 void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
                      bool allow_zero) {
+    TraceSamplerKey("register", 0, 0, 0, ssharp, spec_key, int(bindless_index));
     if (!Available() || (!allow_zero && bindless_index == 0)) {
         return;
     }
@@ -1577,10 +1667,59 @@ ReadyVerifyMiss HarvestVerifyMisses() {
     ReadyControlBuffer ctrl{};
     std::memcpy(&ctrl, s.control_buffer->mapped_data.data(), sizeof(ctrl));
     std::scoped_lock lock{s.mutex};
+    const bool new_miss_key =
+        ctrl.miss_kind != 0 &&
+        (ctrl.miss_kind != last_verify_miss.kind || ctrl.miss_word0 != last_verify_miss.word0 ||
+         ctrl.miss_word1 != last_verify_miss.word1 || ctrl.miss_spec_key != last_verify_miss.spec_key);
     if (u64(ctrl.miss_count) > s.harvested_misses) {
         const u64 delta = u64(ctrl.miss_count) - s.harvested_misses;
         s.harvested_misses = u64(ctrl.miss_count);
         stat_misses.fetch_add(delta, std::memory_order_relaxed);
+    }
+    if (new_miss_key && TraceListHas(ctrl.miss_kind == ReadyMissSampler ? "BB_V2_READY_TRACE_SMP"
+                                                                        : "BB_V2_READY_TRACE_IMG",
+                                     ctrl.miss_word0)) {
+        const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
+        std::printf("V2 trace miss-table: kind=%u w0=%#x w1=%#x spec=%#x count=%llu "
+                    "epoch=%u published=%u image_sets=%u sampler_sets=%u images=%zu samplers=%zu\n",
+                    ctrl.miss_kind, ctrl.miss_word0, ctrl.miss_word1, ctrl.miss_spec_key,
+                    static_cast<unsigned long long>(ctrl.miss_count), cur_epoch,
+                    s.published_epoch.load(std::memory_order_relaxed), s.image_sets,
+                    s.sampler_sets, s.shadow_images.size(), s.shadow_samplers.size());
+        if (ctrl.miss_kind == ReadyMissImage) {
+            u32 shown = 0;
+            for (const auto& e : s.shadow_images) {
+                if ((e.flags & ReadyEntryValid) == 0 || e.tsharp[0] != ctrl.miss_word0) {
+                    continue;
+                }
+                std::printf("  img entry w0=%#x w1=%#x w2=%#x w3=%#x w4=%#x w5=%#x w6=%#x w7=%#x "
+                            "spec=%#x flags=%#x epoch=%u\n",
+                            e.tsharp[0], e.tsharp[1], e.tsharp[2], e.tsharp[3], e.tsharp[4],
+                            e.tsharp[5], e.tsharp[6], e.tsharp[7], e.spec_key, e.flags, e.epoch);
+                if (++shown >= 8) {
+                    break;
+                }
+            }
+            if (shown == 0) {
+                std::printf("  img entry: none with this w0\n");
+            }
+        } else {
+            u32 shown = 0;
+            for (const auto& e : s.shadow_samplers) {
+                if ((e.flags & ReadyEntryValid) == 0 || e.ssharp[0] != ctrl.miss_word0) {
+                    continue;
+                }
+                std::printf("  smp entry w0=%#x w1=%#x w2=%#x w3=%#x spec=%#x flags=%#x epoch=%u\n",
+                            e.ssharp[0], e.ssharp[1], e.ssharp[2], e.ssharp[3], e.spec_key,
+                            e.flags, e.epoch);
+                if (++shown >= 8) {
+                    break;
+                }
+            }
+            if (shown == 0) {
+                std::printf("  smp entry: none with this w0\n");
+            }
+        }
     }
     last_verify_miss = {
         s.harvested_misses,

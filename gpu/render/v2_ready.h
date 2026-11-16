@@ -154,6 +154,16 @@ void OnFrameBoundary(Rasterizer& rasterizer);
 void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] bool SceneMipBiasActive() noexcept;
 
+/// BB_V2_READY_TRACE_IMG / BB_V2_READY_TRACE_SMP: diagnostic only (default off). Lists of T#/S#
+/// word0 values (hex, comma separated) whose registration and record paths are printed. The
+/// first verify miss of a key also dumps the live table entries with that word0.
+void TraceImageKey(const char* where, u64 pgm_hash, u32 sw_stage, u32 plan_slot,
+                   const std::array<u32, 8>& tsharp, u32 spec_key, int status = -1) noexcept;
+void TraceSamplerKey(const char* where, u64 pgm_hash, u32 sw_stage, u32 plan_slot,
+                     const std::array<u32, 4>& ssharp, u32 spec_key, int status = -1) noexcept;
+[[nodiscard]] bool TraceImageWanted() noexcept;
+[[nodiscard]] bool TraceSamplerWanted() noexcept;
+
 [[nodiscard]] ReadyVerifyMiss HarvestVerifyMisses();
 [[nodiscard]] bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets,
                                             bool& out_unavailable);

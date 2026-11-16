@@ -655,6 +655,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     note_reject(RejectReason::Resolve);
                     return;
                 }
+                Vulkan::V2Ready::TraceImageKey("cp", v.pgm_hash, v.sw_stage, slot.plan_slot,
+                                               dwords, spec_key,
+                                               is_null ? -2 : int(slot.expected_spec_key));
                 if (is_null) {
                     continue;
                 }
@@ -679,6 +682,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     note_reject(RejectReason::Resolve);
                     return;
                 }
+                Vulkan::V2Ready::TraceSamplerKey("cp", v.pgm_hash, v.sw_stage, slot.plan_slot,
+                                                 raw4, spec_key,
+                                                 is_null ? -2 : int(slot.expected_spec_key));
                 if (spec_key != slot.expected_spec_key) {
                     note_reject(RejectReason::Resolve);
                     return;
