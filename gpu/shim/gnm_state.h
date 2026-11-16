@@ -101,6 +101,21 @@ struct PassDraw {
     std::uint32_t shader_mask = 0;             ///< CB_SHADER_MASK
     std::uint32_t primitive = 0;               ///< VGT_PRIMITIVE_TYPE
     std::array<std::uint32_t, 6> raster{};     ///< PA_CL_CLIP_CNTL..PA_SC_MODE_CNTL_0
+    // ---- BB_GNM_READY_CAPTURE_KEY=shadow: the rest of the graphics pipeline key ---------------
+    // Filled only when the consumer asked for the extended record (SetPassSink's `extended`);
+    // every word below is already in the fold's register mirror, so the extra cost is the copy.
+    std::uint32_t color_export_format = 0;    ///< SPI_SHADER_COL_FORMAT
+    std::uint32_t depth_render_override = 0;  ///< DB_RENDER_OVERRIDE
+    std::uint32_t stage_enable = 0;           ///< VGT_SHADER_STAGES_EN
+    std::array<std::uint32_t, 8> depth_extra{}; ///< DB_RENDER_CONTROL..VGT_SHADER_STAGES_EN
+    std::array<std::uint32_t, 8> ps_config{};   ///< SPI_VS_OUT_CONFIG..SPI_SHADER_COL_FORMAT
+    std::array<std::uint32_t, 9> vgt{};         ///< VGT_INDX_OFFSET..VGT_INSTANCE_STEP_RATE_1
+    std::uint32_t op = 0;      ///< the draw packet's PM4 opcode
+    std::uint32_t count = 0;   ///< its index/vertex count
+    std::uint32_t index_offset = 0; ///< DRAW_INDEX_OFFSET_2's offset into the bound buffer
+    std::uint64_t index_addr = 0; ///< DRAW_INDEX_2's index buffer address from the packet
+    std::uint32_t mrt_mask = 0; ///< the fragment stage's exports, from the admission slot
+    bool stages_published = false; ///< the admission slot was still readable (BbGnmReady)
     bool ready = false; ///< the fold published a Ready record for this draw
 };
 
@@ -112,12 +127,36 @@ struct PassEvent {
     bool boundary = false;
 };
 
+/// BB_GNM_READY_CAPTURE_PASS: an ordered task the port queued itself (Rasterizer::RunInOrder).
+/// The record's stream has no PM4 packet for it, so the consumer inserts it by position: after
+/// `packet` of `stamp` when `packet != 0`, before the stamp's first packet when it is 0. Stage B
+/// runs the same task as a Task packet and cuts its pass there.
+struct PassPortTask {
+    std::uint64_t stamp = 0;
+    std::uint64_t packet = 0;
+    std::uint64_t kind = 0; ///< the task function pointer (the stage B task name)
+    bool boundary = false;
+};
+
 using PassDrawSink = void (*)(const PassDraw&);
 using PassEventSink = void (*)(const PassEvent&);
+using PassTaskSink = void (*)(const PassPortTask&);
 
 /// BB_GNM_READY_CAPTURE_PASS=shadow (read once). Also turns the capture itself on.
+/// `extended` asks for the BB_GNM_READY_CAPTURE_KEY fields of PassDraw; a null `task` sink
+/// leaves the port's ordered tasks out of the recorded stream.
 bool PassWanted();
-void SetPassSink(PassDrawSink draw, PassEventSink event);
+void SetPassSink(PassDrawSink draw, PassEventSink event, PassTaskSink task = nullptr,
+                 bool extended = false);
+
+/// Submission thread: the position of the PM4 packet being decoded, for the ordered tasks the
+/// port queues while it runs (Rasterizer::RunInOrder). `packet == 0`: before the submission's
+/// first packet. Never carries across submissions: the command processor sets it at each packet.
+void SetPortTaskContext(std::uint64_t stamp, std::uint64_t packet);
+
+/// Submission thread, at RunInOrder: publishes the task with the current context. No-op when
+/// no pass consumer is registered or the caller is outside a submission (no stamp).
+void NotePortTaskEnqueued(const void* task, bool boundary);
 
 /// GPU thread, when the command processor applies a register packet: remembers the packet address
 /// so a mismatch can name the API function that last wrote the register (BB_GNM_OBSERVE).

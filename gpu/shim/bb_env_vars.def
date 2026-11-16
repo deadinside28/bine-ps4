@@ -544,6 +544,7 @@ BB_ENV(BB_GNM_READY_PROBE, DEBUG, "=1: Ready-draw coverage probe: every libGnm c
 BB_ENV(BB_GNM_READY_CAPTURE, DEBUG, "=shadow: record each draw as a delta of its command buffer on the game thread, stitch the deltas in submission order at submit and compare the full record with the PM4 state at every Ready-admitted draw (off by default, no cost)")
 BB_ENV(BB_GNM_READY_CAPTURE_ASYNC, DEBUG, "=1: queue the submission's command buffer and stitch it on the capture's worker thread; the game thread only enqueues (needs BB_GNM_READY_CAPTURE=shadow)")
 BB_ENV(BB_GNM_READY_CAPTURE_PASS, DEBUG, "=shadow: join the recorded draws and stream events with stage B by packet address and submission stamp and report the pass boundaries, pass signatures and pipeline keys both sides would cut (also turns the capture on; off by default)")
+BB_ENV(BB_GNM_READY_CAPTURE_KEY, DEBUG, "=shadow: the Ready record also carries the missing key registers, the draw's arguments, the admitted stages' fetch spec/flags/MRT mask and the port's ordered-task positions; the GraphicsPipelineKey rebuilt from the record is compared with stage B's pipeline key field by field (also turns the pass record on; off by default)")
 BB_ENV(BB_GNM_TRACE, DEBUG, "=offset[:count]: arguments, caller and packets of that Gnm function")
 BB_ENV(BB_GNM_WRITES_TRACE, DEBUG, "=1: recent Gnm builders overlapping a bad submitted buffer")
 BB_ENV(BB_GPU_LOG, DEBUG, "=trace / debug / info / warning / error: GPU layer log level")

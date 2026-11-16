@@ -17,7 +17,9 @@
 
 #include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
+#include "common/hash.h"
 #include "gcn/regs_shader.h"
+#include "gcn/sharps.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_ready_queue.h"
 #include "memory/chunk_epoch.h"
@@ -61,6 +63,9 @@ struct PublishedVariant {
     u16 root_ptr_mask = 0;
     std::array<u32, 16> root_read_bytes{};
     u16 sharp_ud_mask = 0;
+    u32 flags = kStageReady;
+    u32 mrt_mask = 0;
+    FetchSpecDesc fetch{};
     bool force_degamma = false;
     bool has_images = false;
     std::vector<Vulkan::ShaderV2::ReadyResourceSlot> resources;
@@ -84,7 +89,10 @@ struct StageKeyHash {
 struct AdmittedStage {
     u64 pgm_hash = 0;
     u64 stage_state = 0;
+    u64 ready_fetch = 0;
     u32 sw_stage = 0;
+    u32 flags = kStageReady;
+    u32 mrt_mask = 0;
     u32 pad = 0;
 };
 
@@ -158,6 +166,13 @@ std::atomic<u64> g_cp_draws_rejected_untrapped{0};
 std::atomic<u64> g_images_preregistered{0};
 std::atomic<u64> g_samplers_preregistered{0};
 std::atomic<u64> g_stages_published{0};
+// BB_GNM_READY_CAPTURE_KEY: which stages the draw's register header and the admission cover.
+std::atomic<u64> g_cp_have_vs_header{0};
+std::atomic<u64> g_cp_have_ps_header{0};
+std::atomic<u64> g_cp_vs_candidates{0};
+std::atomic<u64> g_cp_ps_candidates{0};
+std::atomic<u64> g_cp_admitted_vs{0};
+std::atomic<u64> g_cp_admitted_ps{0};
 std::atomic<u64> g_verify_checks{0};
 std::atomic<u64> g_verify_mismatch{0};
 std::atomic<u64> g_verify_state_diff{0};
@@ -461,6 +476,73 @@ void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageles
     }
 }
 
+/// BB_GNM_READY_CAPTURE_KEY=shadow (read once): the admission resolves the vertex fetch V#s into
+/// the hash the pipeline selection compares, so a consumer can name the fetch variant of a draw.
+bool CaptureKeyOnce() noexcept {
+    static const bool wanted = [] {
+        const char* value = bb_env("BB_GNM_READY_CAPTURE_KEY");
+        return value != nullptr && std::strcmp(value, "shadow") == 0;
+    }();
+    return wanted;
+}
+
+/// PipelineCache::ReadyFetchSpec's hash from the published attribute list and the draw's user
+/// data: FetchDrawSpec's mix of the parsed attributes, then each attribute's V# word3
+/// (num_records and type) and number format/conversion. Must stay equal to the selection's
+/// formula (pipeline_select_ready.cpp); reimplemented here because the admission has the user
+/// data, not the shared Shader::Info.
+u64 ReadyFetchSpecHash(const FetchSpecDesc& f, const std::array<u32, kUserDataDwords>& ud) noexcept {
+    u64 hash = 0x4645544348444154ull; // "FETCHDAT"
+    if (!f.has_fetch) {
+        return HashCombine(hash, 0x4E4F4E45ull); // "NONE"
+    }
+    hash = HashCombine(hash, u64(f.size));
+    hash = HashCombine(hash,
+                       u64(u8(f.vertex_offset_sgpr)) | (u64(u8(f.instance_offset_sgpr)) << 8));
+    const u32 count = std::min<u32>(f.count, u32(f.attributes.size()));
+    for (u32 i = 0; i < count; ++i) {
+        const auto& a = f.attributes[i];
+        hash = HashCombine(hash, u64(a.semantic) | (u64(a.dest_vgpr) << 8) |
+                                     (u64(a.num_elements) << 16) | (u64(a.sgpr_base) << 24) |
+                                     (u64(a.dword_offset) << 32) |
+                                     (u64(a.instance_data) << 40) | (u64(a.inst_offset) << 48) |
+                                     (u64(a.data_format) << 56));
+        hash = HashCombine(hash, u64(a.num_format));
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const auto& a = f.attributes[i];
+        Gcn::Buffer sharp{};
+        (void)Guarded([&] {
+            const u32* table = ud.data();
+            if (!a.inline_ud) {
+                if (u64(a.sgpr_base) + 1 >= kUserDataDwords) {
+                    return;
+                }
+                const u64 ptr =
+                    (u64(ud[a.sgpr_base]) | (u64(ud[a.sgpr_base + 1]) << 32)) & kAddressMask;
+                if (ptr == 0) {
+                    return;
+                }
+                table = reinterpret_cast<const u32*>(ptr);
+            } else if (u64(a.dword_offset) + sizeof(sharp) / sizeof(u32) > kUserDataDwords) {
+                return;
+            }
+            std::memcpy(&sharp, table + a.dword_offset, sizeof(sharp));
+        });
+        sharp.base_address += a.inst_offset;
+        if (a.data_format != 0) {
+            sharp.data_format = a.data_format;
+            sharp.num_format = a.num_format;
+        }
+        u32 word3 = 0;
+        std::memcpy(&word3, reinterpret_cast<const u8*>(&sharp) + 12, 4);
+        hash = HashCombine(hash, u64(word3));
+        hash = HashCombine(hash,
+                           u64(sharp.GetNumberFmt()) | (u64(sharp.GetNumberConversion()) << 32));
+    }
+    return hash;
+}
+
 enum class Decision : u8 {
     Early = 0,
     NoStageHeader,
@@ -560,6 +642,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     std::array<u32, kUserDataDwords> ps_ud{};
     const bool have_vs = ReadStageHeader(m, kVsBlock, vs_pgm, vs_ud);
     const bool have_ps = ReadStageHeader(m, kPsBlock, ps_pgm, ps_ud);
+    const bool capture_key = count && CaptureKeyOnce();
+    if (capture_key) {
+        if (have_vs) g_cp_have_vs_header.fetch_add(1, std::memory_order_relaxed);
+        if (have_ps) g_cp_have_ps_header.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!have_vs && !have_ps) {
         if (count) {
             Vulkan::V2ReadyCensus::NoteNoStageHeader(vs_pgm, ps_pgm);
@@ -573,13 +660,23 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     // CP then publishes a slot for a draw the Ready selection can already take on its own, so
     // the draw-time retry heuristics and the admission record agree instead of missing it.
     static const bool imageless_cp = bb_env_on("BB_V2_READY_IMAGELESS_CP");
+    // BB_GNM_READY_CAPTURE_KEY: the key names both stages. A vertex stage has no sampled images,
+    // so its published variants are all image-less and the default candidate lookup would drop
+    // them; the record would name only the fragment stage. The capture mode asks for them the
+    // same way BB_V2_READY_IMAGELESS_CP does (the modules stay image-less: no image slot is
+    // registered for them).
+    const bool want_imageless = imageless_cp || capture_key;
     if (have_vs) {
-        LookupPublishedCandidates(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex), imageless_cp,
+        LookupPublishedCandidates(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex), want_imageless,
                                   cand.vs_variants, cand.vs_count);
     }
     if (have_ps) {
         LookupPublishedCandidates(ps_pgm, static_cast<u32>(Shader::SwStage::Fragment),
-                                  imageless_cp, cand.ps_variants, cand.ps_count);
+                                  want_imageless, cand.ps_variants, cand.ps_count);
+    }
+    if (capture_key) {
+        if (cand.vs_count != 0) g_cp_vs_candidates.fetch_add(1, std::memory_order_relaxed);
+        if (cand.ps_count != 0) g_cp_ps_candidates.fetch_add(1, std::memory_order_relaxed);
     }
     if (cand.vs_count == 0 && cand.ps_count == 0) {
         if (count && Vulkan::V2ReadyCensus::Enabled()) {
@@ -867,10 +964,17 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
 
         if (admitted_count < kMaxAdmittedPerDraw) {
+            const u64 ready_fetch =
+                CaptureKeyOnce() && v.sw_stage == u32(Shader::SwStage::Vertex)
+                    ? ReadyFetchSpecHash(v.fetch, vs_ud)
+                    : 0;
             admitted[admitted_count++] = AdmittedStage{
                 .pgm_hash = v.pgm_hash,
                 .stage_state = v.stage_state,
+                .ready_fetch = ready_fetch,
                 .sw_stage = v.sw_stage,
+                .flags = v.flags,
+                .mrt_mask = v.mrt_mask,
                 .pad = 0,
             };
             max_required_seq = std::max(max_required_seq, variant_req_seq);
@@ -940,6 +1044,15 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     }
 
     if (count) {
+        if (capture_key) {
+            bool has_vs = false, has_ps = false;
+            for (u32 i = 0; i < admitted_count; ++i) {
+                has_vs |= admitted[i].sw_stage == u32(Shader::SwStage::Vertex);
+                has_ps |= admitted[i].sw_stage == u32(Shader::SwStage::Fragment);
+            }
+            if (has_vs) g_cp_admitted_vs.fetch_add(1, std::memory_order_relaxed);
+            if (has_ps) g_cp_admitted_ps.fetch_add(1, std::memory_order_relaxed);
+        }
         PublishDrawSlot(guest_draw_addr, submit_stamp, inv_epoch0, gpu_seq0, max_required_seq,
                         draw_chunks, pre_chunk_epoch,
                         std::span<const AdmittedStage>{admitted.data(), admitted_count});
@@ -1396,6 +1509,9 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     var.root_read_bytes = info.root_read_bytes;
     var.sharp_ud_mask = info.sharp_ud_mask;
     var.force_degamma = info.force_degamma;
+    var.flags = info.flags;
+    var.mrt_mask = info.mrt_mask;
+    var.fetch = info.fetch;
     var.has_images = info.has_images && !info.resources.empty();
     var.resources.assign(info.resources.begin(), info.resources.end());
 
@@ -1580,6 +1696,44 @@ bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     return LookupSlot(guest_draw_addr & kAddressMask, submit_stamp, &seq, &mismatch) != nullptr;
 }
 
+bool CaptureKeyWanted() noexcept {
+    return CaptureKeyOnce();
+}
+
+bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
+                         std::span<AdmittedStageInfo> out, u32& count) noexcept {
+    count = 0;
+    if (!Wanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    u64 seq = 0;
+    bool mismatch = false;
+    const DrawSlot* const slot =
+        LookupSlot(guest_draw_addr & kAddressMask, submit_stamp, &seq, &mismatch);
+    if (slot == nullptr) {
+        return false;
+    }
+    const u32 n = std::min<u32>(slot->admitted_count, kMaxAdmittedPerDraw);
+    u32 copied = 0;
+    for (u32 i = 0; i < n && copied < out.size(); ++i) {
+        const AdmittedStage& stage = slot->admitted[i];
+        out[copied++] = AdmittedStageInfo{
+            .pgm_hash = stage.pgm_hash,
+            .stage_state = stage.stage_state,
+            .ready_fetch = stage.ready_fetch,
+            .sw_stage = stage.sw_stage,
+            .flags = stage.flags,
+            .mrt_mask = stage.mrt_mask,
+        };
+    }
+    // The seqlock: a slot reused while it was read is not this draw's record.
+    if (slot->seq.load(std::memory_order_acquire) != seq) {
+        return false;
+    }
+    count = copied;
+    return true;
+}
+
 void EndDraw() noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
@@ -1685,6 +1839,24 @@ void Report() noexcept {
         static_cast<unsigned long long>(s.draws_rejected_mismatch),
         static_cast<unsigned long long>(s.draws_rejected_stage),
         static_cast<unsigned long long>(s.draws_rejected_unready));
+    if (CaptureKeyOnce()) {
+        // BB_GNM_READY_CAPTURE_KEY: the stages the admission record can name, and the ones the
+        // pipeline key compares. A vertex stage missing here is the record's coverage hole.
+        std::printf("BbGnmReady stages: draws with vs header %llu, ps header %llu; candidates vs "
+                    "%llu, ps %llu; admitted draws vs %llu, ps %llu\n",
+                    static_cast<unsigned long long>(
+                        g_cp_have_vs_header.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_have_ps_header.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_vs_candidates.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_ps_candidates.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_admitted_vs.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_cp_admitted_ps.load(std::memory_order_relaxed)));
+    }
     if (BbGnmReadyQueue::Wanted() != BbGnmReadyQueue::Mode::Off) {
         std::printf("BbGnmReady scan: jobs=%llu waits=%llu wait_cycles=%llu backpressure=%llu "
                     "verify(checks=%llu mismatch=%llu state=%llu unsafe=%llu conservative=%llu)\n",
@@ -1745,6 +1917,12 @@ void ResetForTest() noexcept {
     g_lib_set_regs.store(0);
     g_rollover_set_regs.store(0);
     g_cp_draws_admitted.store(0);
+    g_cp_have_vs_header.store(0);
+    g_cp_have_ps_header.store(0);
+    g_cp_vs_candidates.store(0);
+    g_cp_ps_candidates.store(0);
+    g_cp_admitted_vs.store(0);
+    g_cp_admitted_ps.store(0);
     g_cp_draws_rejected_ce.store(0);
     g_cp_draws_rejected_hooks.store(0);
     g_cp_draws_rejected_prov.store(0);
