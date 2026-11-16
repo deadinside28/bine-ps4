@@ -15,6 +15,7 @@
 #include "memory/chunk_epoch.h"
 #include "memory/writer_census.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_table_traps.h"
 
 namespace Vulkan {
 
@@ -165,6 +166,7 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
 }
 
 void Rasterizer::OnCpuWrite(VAddr addr, u64 size) {
+    V2ReadyTableTraps::BeforeAnnouncedWrite(*this, addr, size);
     const u64 census = BbGnmCensus::BeginAccounting();
     BbStats::cpu_write_notes.fetch_add(1, std::memory_order_relaxed);
     BbStats::cpu_write_note_bytes.fetch_add(size, std::memory_order_relaxed);
