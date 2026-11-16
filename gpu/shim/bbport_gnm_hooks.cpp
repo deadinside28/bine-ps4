@@ -157,6 +157,7 @@ bool Rel32(const u8* from_next, const void* to, std::int32_t& rel) {
 bool observe = false;
 bool native_trace_only = false;
 bool shadow = false;
+bool capture_only = false; ///< BB_GNM_READY_CAPTURE: the shadow layer keeps its own record
 bool census_on = false;
 bool hot_consts_census = false;
 u8* exit_thunk = nullptr;
@@ -451,15 +452,20 @@ extern "C" u64 PS4_SYSV_ABI BbGnmLeave() {
                                             std::uint32_t(f.args[2]));
     }
     if (f.shadow) {
+        // `depth` after the pop: a frame still open is the caller of this call; its own
+        // [before, after) covers what this one wrote.
+        const bool nested = depth != 0;
         if (f.timed) {
             const u64 t1 = __rdtsc();
-            BbGnmShadow::RecordCall(LogicalOffset(f.index), f.cb, f.args, f.before, after);
+            BbGnmShadow::RecordCall(LogicalOffset(f.index), f.cb, f.args, f.before, after, nested);
             BbGnmShadow::NoteHookCost(__rdtsc() - t1);
         } else {
-            BbGnmShadow::RecordCall(LogicalOffset(f.index), f.cb, f.args, f.before, after);
+            BbGnmShadow::RecordCall(LogicalOffset(f.index), f.cb, f.args, f.before, after, nested);
         }
     }
-    if (observe || f.shadow) {
+    // The capture records what each call wrote itself; the observe shadow pages (and their
+    // per-packet checksums) are only needed by BB_GNM_OBSERVE.
+    if (observe || (f.shadow && !capture_only)) {
         Mark(f.index, f.before, after, f.cb, f.ret - image_base);
     }
     return f.ret;
@@ -811,6 +817,15 @@ const BuildTable* SelectBuild(const unsigned char* image, std::uint64_t size,
     return best;
 }
 
+const char* FunctionDesc(std::uint64_t offset) {
+    for (std::size_t i = 0; Table != nullptr && i < Count; ++i) {
+        if (LogicalOffset(i) == offset) {
+            return Table[i].pm4 != nullptr ? Table[i].pm4 : "";
+        }
+    }
+    return "";
+}
+
 void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
     image_base = reinterpret_cast<u64>(image);
     BbHotConsts::Init(); // BB_HOT_CONSTS_CENSUS: also before the rasterizer exists
@@ -820,7 +835,10 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
     observe = native_trace_only || (bb_env_on("BB_GNM_OBSERVE"));
     hot_consts_census = BbHotConsts::CensusEnabled();
     const bool race_stacks = bb_env_on("BB_GNM_RACE_STACKS");
-    const bool shadow_requested = bb_env_on("BB_GNM_SHADOW");
+    // BB_GNM_READY_PROBE / BB_GNM_READY_CAPTURE: every libGnm command buffer method is a capture
+    // point; they need the shadow state, initialised once the build table is chosen.
+    const bool shadow_requested = bb_env_on("BB_GNM_SHADOW") || bb_env_on("BB_GNM_READY_PROBE") ||
+                                  bb_env("BB_GNM_READY_CAPTURE") != nullptr;
     if (!observe && !census_on && !shadow_requested && !hot_consts_census && !race_stacks) {
         return;
     }
@@ -833,10 +851,16 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
     }
     Table = selected_build->rows;
     Count = selected_build->count;
+    bool ready_probe = false;
     if (shadow_requested) {
         if (selected_build == &Builds[0]) {
             BbGnmShadow::Init(image, size);
             shadow = BbGnmShadow::Enabled();
+            ready_probe = BbGnmShadow::ReadyProbeEnabled();
+            capture_only = BbGnmShadow::CaptureEnabled();
+            if (ready_probe) {
+                observe = true;
+            }
         } else {
             std::printf("Gnm table: draw state shadow is only checked against the 1.09 table; off\n");
         }
@@ -896,8 +920,11 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
         }
         u8* s = stubs + i * SlotSize;
         u8* counter = counters + i * CounterStride;
+        // The capture needs every command buffer method: the draw packets are emitted by more
+        // methods than the probe knows, and the state setters are the fold points of the buffers
+        // that carry no draw.
         const bool want_shadow = shadow && e.cb_method &&
-                                 BbGnmShadow::WantsOffset(LogicalOffset(i));
+            (ready_probe || capture_only || BbGnmShadow::WantsOffset(LogicalOffset(i)));
         shadow_entry[i] = want_shadow ? 1 : 0;
         // The census needs one command buffer method's exit: the allocation's block address.
         const bool want_census = hot_consts_census && e.offset == selected_build->hot_consts_alloc;
@@ -952,7 +979,9 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
                 patched, selected_build->reference_total, selected_build->name,
                 selected_build->sdk, Count, selected_build->reference_total, mismatched,
                 observe ? "; command buffer methods observed" : "",
-                shadow ? "; draw state shadow on (BB_GNM_SHADOW)" : "");
+                ready_probe ? "; Ready-draw API probe on (BB_GNM_READY_PROBE)"
+                            : capture_only ? "; Ready-draw capture on (BB_GNM_READY_CAPTURE)"
+                            : (shadow ? "; draw state shadow on (BB_GNM_SHADOW)" : ""));
     if (hot_consts_census) {
         BbHotConsts::StartReporter();
     }

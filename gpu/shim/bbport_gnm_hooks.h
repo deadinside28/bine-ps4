@@ -28,6 +28,9 @@ void ReportDriverWrites(std::uintptr_t begin, std::uint64_t bytes);
 /// after that call (an inline fill); useful to attribute shadow-state mismatches.
 std::uint32_t WriterOffset(std::uintptr_t address);
 
+/// The hook table's description of the libGnm function at `offset` (its PM4 effects), or "".
+const char* FunctionDesc(std::uint64_t offset);
+
 /// BB_GNM_OBSERVE: packets our GnmDriver writes into space the game reserved ([commands,
 /// commands + dwords)), marked when the guard goes out of scope.
 struct DriverWrite {

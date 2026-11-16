@@ -490,6 +490,11 @@ void CommandProcessor::Run(std::stop_token stop) {
                 last_decoded = work;
                 BbTimeline::Note(BbTimeline::DecodeBegin, u64(current_queue), decoded_total);
             }
+            if (current_queue == GfxQueueId) {
+                // The capture's records are published by the fold; the decode reads them at the
+                // draws. Waiting here keeps the queue worker off the game thread.
+                BbGnmShadow::WaitSubmission(work->stamp);
+            }
             Status status;
             {
                 BB_SECTION(ADecode);
@@ -697,6 +702,13 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             dcb.data(), dcb.size(),
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
             work->stamp);
+        // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
+        // previous submission left, in this same submission order. With the async flag only the
+        // job is queued here; the command processor's copy keeps the words alive for the worker.
+        BbGnmShadow::ObserveSubmission(
+            dcb.data(), static_cast<std::uint32_t>(dcb.size()),
+            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()), work->stamp,
+            &BbGnmReady::HasPublishedDraw, work->copy);
         std::scoped_lock lock{queue.mutex};
         if (draw_prep) {
             work->seq = gfx_submit_seq++;
