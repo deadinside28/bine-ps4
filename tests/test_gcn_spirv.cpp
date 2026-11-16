@@ -3726,6 +3726,91 @@ void TestComputeStorageImageAtomic() {
            "storage atomic: the image declares R32ui");
 }
 
+void TestComputeImageExec() {
+    // A partial EXEC with an image write must remain predicated when split compute turns
+    // lane regions into selects. Inactive invocations may otherwise overwrite live texels.
+    const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
+    Src(cmp, 0, OperandField::VectorGPR, 0);
+    Src(cmp, 1, OperandField::LiteralConst, 33);
+    auto save = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(save, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+    Dst(save, 0, OperandField::ScalarGPR, 40, ScalarType::Uint64);
+    for (const u32 kind : {0u, 1u, 2u}) {
+        const bool atomic = kind != 0;
+        auto image = MakeImage(atomic ? "IMAGE_ATOMIC_ADD" : "IMAGE_STORE",
+                               MimgModifier::Level0);
+        image.control.mimg.glc = kind == 2; // returning and non-returning atomics
+        for (const bool loop : {false, true}) {
+            const std::vector<GcnInst> insts = loop
+                ? std::vector<GcnInst>{cmp, save, image, Branch("S_CBRANCH_SCC0", -2), end}
+                : std::vector<GcnInst>{cmp, save, Branch("S_CBRANCH_EXECZ", 1), image, end};
+            Cfg::Program cfg;
+            Cfg::Dominators dom;
+            Cfg::Tree tree;
+            Ir::Program ir;
+            if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
+            const auto plan = Plan::BuildPlan(ir);
+            u32 slot = Plan::NoSlot;
+            for (const auto& resource : plan.resources) {
+                if (resource.kind == Plan::ResourceKind::Image) slot = resource.slot;
+            }
+            Expect(slot != Plan::NoSlot, "image EXEC: image resource discovered");
+            for (const auto& mem : ir.mem) {
+                if (mem.kind == Ir::MemKind::ImageStore || mem.kind == Ir::MemKind::ImageAtomic)
+                    Expect(mem.exec_arg != Ir::NoArg, "image EXEC: side effect carries EXEC");
+            }
+            for (const auto format : {Spirv::ImageFormatClass::R32Uint,
+                                      Spirv::ImageFormatClass::R32Sint}) {
+                Spirv::ComputeInfo info;
+                info.num_thread = {64, 1, 1};
+                info.images.push_back({.slot = slot,
+                    .sample = format == Spirv::ImageFormatClass::R32Uint
+                        ? Spirv::ImageSampleClass::UInt : Spirv::ImageSampleClass::SInt,
+                    .format = format});
+                for (const u32 width : {32u, 64u}) {
+                    std::vector<u32> words;
+                    Spirv::Error error;
+                    const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                                                    words, &error, nullptr, width, &info);
+                    if (!ok) std::printf("image EXEC: %s %s\n", error.reason.c_str(), error.detail.c_str());
+                    Expect(ok && Validate(words), "image EXEC: partial-mask module validates");
+                    if (!ok) continue;
+                    // Follow the side effect's block back to its conditional predecessor. Its
+                    // false edge must bypass the access and reach the same merge as its true edge.
+                    std::vector<u32> pointers;
+                    for (const auto& op : FindOps(words, spv::Op::OpImageTexelPointer))
+                        pointers.push_back(op.operands[1]);
+                    u32 label = 0;
+                    u32 effect_block = 0;
+                    for (size_t at = 5; at < words.size(); at += words[at] >> 16) {
+                        const auto opcode = spv::Op(words[at] & 0xffff);
+                        if (opcode == spv::Op::OpLabel) label = words[at + 1];
+                        if (opcode == spv::Op::OpImageWrite ||
+                            (opcode == spv::Op::OpAtomicIAdd &&
+                             std::ranges::find(pointers, words[at + 3]) != pointers.end()))
+                            effect_block = label;
+                    }
+                    bool guarded = false;
+                    for (const auto& branch : FindOps(words, spv::Op::OpBranchConditional)) {
+                        if (branch.operands[1] != effect_block) continue;
+                        bool in_effect = false;
+                        for (size_t at = 5; at < words.size(); at += words[at] >> 16) {
+                            const auto opcode = spv::Op(words[at] & 0xffff);
+                            if (opcode == spv::Op::OpLabel)
+                                in_effect = words[at + 1] == effect_block;
+                            if (in_effect && opcode == spv::Op::OpBranch &&
+                                words[at + 1] == branch.operands[2]) guarded = true;
+                        }
+                    }
+                    Expect(effect_block != 0 && guarded,
+                           "image EXEC: inactive edge bypasses the image side effect");
+                }
+            }
+        }
+    }
+}
+
 void TestSharedExitMerge() {
     // Two selections both end at the virtual exit; the second gets the split merge. Its arms
     // are S_ENDPGM blocks, which have no successor and must still leave the construct through
@@ -5590,6 +5675,7 @@ int main() {
     TestComputeLoopHeaderSelection();
     TestComputePagedBuffer();
     TestComputeStorageImageAtomic();
+    TestComputeImageExec();
     TestBufferAtomics();
     TestAtomicExecGuard();
     TestLaneRegionImplicitCarry();
