@@ -559,16 +559,16 @@ void ApplyPackets(State& state, u64 begin, u64 end) {
             for (u32 k = 0; k < count; ++k) {
                 WriteBanked(state, bank, words[1] + k, words[2 + k]);
             }
-        } else if (op == 0x2A && count >= 1) { // INDEX_TYPE
+        } else if (op == 0x2A) { // INDEX_TYPE: one value, the count field is zero
             WriteContext(state, 0xA29F, words[1]);
-        } else if (op == 0x26 && count >= 2) { // INDEX_BASE
+        } else if (op == 0x26 && count >= 1) { // INDEX_BASE: base low/high
             WriteContext(state, 0xA1FA, words[1]);
             WriteContextBits(state, 0xA1F9, words[2], 0xFFu);
-        } else if (op == 0x2F && count >= 1) { // NUM_INSTANCES
+        } else if (op == 0x2F) { // NUM_INSTANCES: one value
             WriteUconfig(state, 0xC24D, words[1]);
-        } else if (op == 0x13 && count >= 1) { // INDEX_BUFFER_SIZE
+        } else if (op == 0x13) { // INDEX_BUFFER_SIZE: one value
             WriteUconfig(state, 0xC24C, words[1]);
-        } else if (op == 0x27 && count >= 5) { // DRAW_INDEX_2: max size, base, count, initiator
+        } else if (op == 0x27 && count >= 4) { // DRAW_INDEX_2: max size, base lo/hi, count, initiator
             WriteContext(state, 0xA29E, words[1]);
             WriteContext(state, 0xA1FA, words[2]);
             WriteContextBits(state, 0xA1F9, words[3], 0xFFu);
@@ -634,6 +634,7 @@ std::atomic<u64> user_data_applied{0};
 std::atomic<u64> user_data_rejected{0};
 std::atomic<u64> probe_calls{0};
 std::atomic<u64> probe_fold_skipped{0};
+std::atomic<u64> probe_dcb_miss{0};
 
 std::atomic<u64> pm4_draws{0};
 std::atomic<u64> compared{0};
@@ -654,11 +655,15 @@ struct ProbeStat {
     std::atomic<u64> group_complete[PGCount];
     std::atomic<u64> words_ok[PGCount];
     std::atomic<u64> words_inherited[PGCount];
+    std::atomic<u64> words_default[PGCount]; ///< never written; PM4 has the reset value 0
     std::atomic<u64> words_unknown[PGCount];
     std::atomic<u64> words_mismatch[PGCount];
     std::atomic<u64> cause_inline[PGCount];  ///< draws with a word no API call wrote
     std::atomic<u64> cause_changed[PGCount]; ///< draws with a packet changed after the call
     std::atomic<u64> cause_writer[PGCount];  ///< draws with a known hooked writer that disagrees
+    std::atomic<u64> full_without[PGCount];  ///< draws complete except for this one group
+    std::atomic<u64> word_unknown[ITracked];  ///< occurrences per tracked register
+    std::atomic<u64> word_mismatch[ITracked];
 };
 ProbeStat probe_stat;
 
@@ -673,7 +678,7 @@ constexpr ProbeRange kProbeRanges[PGCount][4] = {
     {{IBlend, 8}, {IColorControl, 1}, {IBlendConst, 4}, {0, 0}}, // PGBlend
     {{IDepthControl, 1}, {IDepthExtra, 6}, {0, 0}, {0, 0}},      // PGDepth
     {{IDepthExtra + 6, 2}, {IRaster, 6}, {0, 0}, {0, 0}},        // PGRaster
-    {{IPrimitive, 1}, {IInstances, 1}, {IVgt, 9}, {0, 0}},       // PGVertex
+    {{IPrimitive, 1}, {IInstances, 1}, {IVgt, 5}, {IVgt + 6, 3}}, // PGVertex
     {{IColor, int(kColorTracked)}, {ITargetMask, 1}, {IShaderMask, 1}, {0, 0}}, // PGColorTargets
     {{IDepth, int(kDepthTracked)}, {0, 0}, {0, 0}, {0, 0}},      // PGDepthTarget
     {{IViewport, 6}, {IScissor, 2}, {IScissorExtra, 9}, {0, 0}}, // PGViewportScissor
@@ -928,7 +933,7 @@ struct DcbState {
     State state;
 };
 
-DcbState dcbs[16];
+DcbState dcbs[64];
 
 DcbState* FindDcb(u64 cb) {
     for (DcbState& dcb : dcbs) {
@@ -1005,6 +1010,9 @@ void RecordUserData(DcbState& dcb, u32 slot, u32 offset, const u32* values, u32 
 void RecordCallImpl(u64 offset, u64 cb, const u64* args, u64 before, u64 after) {
     DcbState* dcb = FindDcb(cb);
     if (dcb == nullptr) {
+        if (probe_ready_hooks) {
+            probe_dcb_miss.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
     // A block the game reserved and filled after the call is complete by now.
@@ -1289,6 +1297,8 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
     bool full = true;
     bool full_strict = true;
     bool used_inherited = false;
+    u32 failed_mask = 0;
+    const u32 color_target_mask = regs[TrackedWord(ITargetMask)];
     u32 seen_mask = 0;
     u32 seen_writers[8]{};
     u32 seen_count = 0;
@@ -1306,9 +1316,24 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
         for (const ProbeRange& range : kProbeRanges[group]) {
             for (u32 i = 0; i < range.count; ++i) {
                 const u32 index = range.first + i;
+                if (group == PGColorTargets && index >= IColor && index < IColor + kColorTracked) {
+                    // Only render targets enabled by the draw's target mask affect recording.
+                    const u32 slot = (index - IColor) / kColorRegs;
+                    if (((color_target_mask >> slot) & 1u) == 0) {
+                        continue;
+                    }
+                }
                 const u8 origin = state.origin[index];
                 if (origin == 0) {
+                    if (regs[TrackedWord(index)] == 0) {
+                        // Never written by the API or the stream, and the command processor also
+                        // has the reset value: a recorder can make the same default assumption.
+                        probe_stat.words_default[group].fetch_add(1, std::memory_order_relaxed);
+                        ok_strict = false;
+                        continue;
+                    }
                     probe_stat.words_unknown[group].fetch_add(1, std::memory_order_relaxed);
+                    probe_stat.word_unknown[index].fetch_add(1, std::memory_order_relaxed);
                     NoteProbeWriter(reg_writer[index].load(std::memory_order_relaxed), seen_mask,
                                     seen_writers, seen_count, group_cause);
                     ok = false;
@@ -1317,8 +1342,7 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
                 }
                 if (state.value[index] != regs[TrackedWord(index)]) {
                     probe_stat.words_mismatch[group].fetch_add(1, std::memory_order_relaxed);
-                    NoteProbeWriter(reg_writer[index].load(std::memory_order_relaxed), seen_mask,
-                                    seen_writers, seen_count, group_cause);
+                    probe_stat.word_mismatch[index].fetch_add(1, std::memory_order_relaxed);
                     ok = false;
                     ok_strict = false;
                     continue;
@@ -1335,6 +1359,7 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
             probe_stat.group_complete[group].fetch_add(1, std::memory_order_relaxed);
         } else {
             full = false;
+            failed_mask |= u32(1) << group;
         }
         if (!ok_strict) {
             full_strict = false;
@@ -1351,6 +1376,12 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
     }
     if (full) {
         probe_stat.full.fetch_add(1, std::memory_order_relaxed);
+    } else if ((failed_mask & (failed_mask - 1)) == 0) {
+        // Exactly one group is missing: how much a single new hook or rule would buy.
+        const u32 group = u32(__builtin_ctz(failed_mask));
+        if (group < PGCount) {
+            probe_stat.full_without[group].fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (full_strict) {
         probe_stat.full_strict.fetch_add(1, std::memory_order_relaxed);
@@ -1528,6 +1559,10 @@ void ReportReadyProbe(double tsc_hz) {
     const u64 cycles = hook_cycles.exchange(0);
     const u64 samples = hook_samples.exchange(0);
     const u64 skipped = probe_fold_skipped.exchange(0);
+    const u64 api_stored = api_draws.exchange(0);
+    const u64 api_no_packet = api_draws_no_packet.exchange(0);
+    const u64 api_overwritten = api_draws_never_compared.exchange(0);
+    const u64 pm4 = pm4_draws.exchange(0);
     const auto pct = [&](u64 n) { return draws ? 100.0 * double(n) / double(draws) : 0.0; };
     std::printf("Gnm ready probe: %llu Ready-admitted draws with an API snapshot, %llu full API "
                 "state (%.2f%%), %llu without inheritance (%.2f%%), %llu used inheritance; "
@@ -1536,6 +1571,12 @@ void ReportReadyProbe(double tsc_hz) {
                 (unsigned long long)full_strict, pct(full_strict), (unsigned long long)inherited,
                 (unsigned long long)unmatched, (unsigned long long)calls,
                 (unsigned long long)skipped);
+    std::printf("  snapshots: %llu API draw packets stored, %llu calls without a draw packet, "
+                "%llu overwritten before the GPU thread; %llu direct PM4 draws compared against; "
+                "%llu calls had no command-buffer slot\n",
+                (unsigned long long)api_stored, (unsigned long long)api_no_packet,
+                (unsigned long long)api_overwritten, (unsigned long long)pm4,
+                (unsigned long long)probe_dcb_miss.exchange(0));
     if (samples != 0 && tsc_hz > 0.0) {
         const double ns = double(cycles) / double(samples) / tsc_hz * 1.0e9;
         const double per_ready = draws ? double(cycles) * 16.0 / double(draws) / tsc_hz * 1.0e6
@@ -1548,19 +1589,27 @@ void ReportReadyProbe(double tsc_hz) {
         const u64 complete = probe_stat.group_complete[group].exchange(0);
         const u64 ok = probe_stat.words_ok[group].exchange(0);
         const u64 inh = probe_stat.words_inherited[group].exchange(0);
+        const u64 def = probe_stat.words_default[group].exchange(0);
         const u64 unknown = probe_stat.words_unknown[group].exchange(0);
         const u64 mismatch = probe_stat.words_mismatch[group].exchange(0);
         const u64 c_inline = probe_stat.cause_inline[group].exchange(0);
         const u64 c_changed = probe_stat.cause_changed[group].exchange(0);
         const u64 c_writer = probe_stat.cause_writer[group].exchange(0);
         std::printf("  %-20s complete %llu of %llu (%5.1f%%); words ok %llu, inherited %llu, "
-                    "unknown %llu, differ %llu; draws cut: no API writer %llu, changed after the "
-                    "call %llu, hooked writer differs %llu\n",
+                    "default 0 %llu, unknown %llu, differ %llu; draws cut: no API writer %llu, "
+                    "changed after the call %llu, hooked writer differs %llu\n",
                     ProbeGroupName[group], (unsigned long long)complete,
                     (unsigned long long)draws, pct(complete), (unsigned long long)ok,
-                    (unsigned long long)inh, (unsigned long long)unknown,
-                    (unsigned long long)mismatch, (unsigned long long)c_inline,
-                    (unsigned long long)c_changed, (unsigned long long)c_writer);
+                    (unsigned long long)inh, (unsigned long long)def,
+                    (unsigned long long)unknown, (unsigned long long)mismatch,
+                    (unsigned long long)c_inline, (unsigned long long)c_changed,
+                    (unsigned long long)c_writer);
+    }
+    for (u32 group = 0; group < PGCount; ++group) {
+        if (const u64 n = probe_stat.full_without[group].exchange(0)) {
+            std::printf("  full state if only %s were missing: %llu (%.1f%%)\n",
+                        ProbeGroupName[group], (unsigned long long)n, pct(n));
+        }
     }
     struct CauseRow {
         u32 writer;
@@ -1583,6 +1632,39 @@ void ReportReadyProbe(double tsc_hz) {
         const char* desc = BbGnmHooks::FunctionDesc(rows[i].writer);
         std::printf("    %#07x %-58s %llu draws\n", rows[i].writer, desc ? desc : "",
                     (unsigned long long)rows[i].count);
+    }
+    struct WordRow {
+        u32 index;
+        u64 count;
+    };
+    WordRow unknown_words[ITracked];
+    WordRow differ_words[ITracked];
+    u32 unknown_count = 0;
+    u32 differ_count = 0;
+    for (u32 i = 0; i < ITracked; ++i) {
+        if (const u64 n = probe_stat.word_unknown[i].exchange(0)) {
+            unknown_words[unknown_count++] = {i, n};
+        }
+        if (const u64 n = probe_stat.word_mismatch[i].exchange(0)) {
+            differ_words[differ_count++] = {i, n};
+        }
+    }
+    const auto by_count = [](const WordRow& a, const WordRow& b) { return a.count > b.count; };
+    std::sort(unknown_words, unknown_words + unknown_count, by_count);
+    std::sort(differ_words, differ_words + differ_count, by_count);
+    if (unknown_count != 0) {
+        std::printf("  top words never written by libGnm (occurrences):\n");
+        for (u32 i = 0; i < unknown_count && i < 20; ++i) {
+            std::printf("    reg 0x%03x %llu\n", TrackedWord(unknown_words[i].index),
+                        (unsigned long long)unknown_words[i].count);
+        }
+    }
+    if (differ_count != 0) {
+        std::printf("  top words where the API value differs from PM4 (occurrences):\n");
+        for (u32 i = 0; i < differ_count && i < 20; ++i) {
+            std::printf("    reg 0x%03x %llu\n", TrackedWord(differ_words[i].index),
+                        (unsigned long long)differ_words[i].count);
+        }
     }
     std::printf("  draw args from the call's own packet: count checked %llu, differs %llu; "
                 "address checked %llu, differs %llu; drawIndexOffset calls %llu (count/offset in "
@@ -1835,6 +1917,7 @@ void Reset() {
     }
     probe_calls.store(0);
     probe_fold_skipped.store(0);
+    probe_dcb_miss.store(0);
     probe_stat.draws.store(0);
     probe_stat.full.store(0);
     probe_stat.full_strict.store(0);
@@ -1844,11 +1927,17 @@ void Reset() {
         probe_stat.group_complete[i].store(0);
         probe_stat.words_ok[i].store(0);
         probe_stat.words_inherited[i].store(0);
+        probe_stat.words_default[i].store(0);
         probe_stat.words_unknown[i].store(0);
         probe_stat.words_mismatch[i].store(0);
         probe_stat.cause_inline[i].store(0);
         probe_stat.cause_changed[i].store(0);
         probe_stat.cause_writer[i].store(0);
+        probe_stat.full_without[i].store(0);
+    }
+    for (u32 i = 0; i < ITracked; ++i) {
+        probe_stat.word_unknown[i].store(0);
+        probe_stat.word_mismatch[i].store(0);
     }
     draw_args.count_checked.store(0);
     draw_args.count_bad.store(0);
