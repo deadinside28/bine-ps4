@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -113,13 +114,22 @@ Mode Wanted() {
     }
     static const Mode mode = [] {
         const char* value = bb_env("BB_V2_READY_SCAN_ASYNC");
-        if (value == nullptr || value[0] == '\0' || value[0] == '0') {
+        if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0 ||
+            std::strcmp(value, "off") == 0) {
             return Mode::Off;
         }
-        if (std::strcmp(value, "verify") == 0 || value[0] == '2') {
+        if (std::strcmp(value, "verify") == 0 || std::strcmp(value, "2") == 0) {
             return Mode::Verify;
         }
-        return Mode::Async;
+        if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
+            std::strcmp(value, "true") == 0) {
+            return Mode::Async;
+        }
+        // A typo must not switch the worker on by accident ("off" used to be Async).
+        std::printf("V2 ready scan: unknown BB_V2_READY_SCAN_ASYNC value \"%s\"; the scan stays "
+                    "synchronous\n",
+                    value);
+        return Mode::Off;
     }();
     return mode;
 }

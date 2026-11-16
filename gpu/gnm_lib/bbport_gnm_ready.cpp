@@ -879,21 +879,25 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     }
 
     if (admitted_count == 0) {
-        switch (primary_reject) {
-        case RejectReason::Ce:
-            g_cp_draws_rejected_ce.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::Resolve:
-            g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::Register:
-            g_cp_draws_rejected_register.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::Prov:
-            g_cp_draws_rejected_prov.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::None:
-            break;
+        // The counters describe the admission decisions of the authoritative run only: the
+        // verify copy (publish = false) must not add its identical rejects a second time.
+        if (count) {
+            switch (primary_reject) {
+            case RejectReason::Ce:
+                g_cp_draws_rejected_ce.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::Resolve:
+                g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::Register:
+                g_cp_draws_rejected_register.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::Prov:
+                g_cp_draws_rejected_prov.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::None:
+                break;
+            }
         }
         decision.reason = u8(primary_reject == RejectReason::Ce       ? Decision::Ce
                              : primary_reject == RejectReason::Resolve ? Decision::Resolve
@@ -1404,7 +1408,26 @@ void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb
         return;
     }
     g_submissions.fetch_add(1, std::memory_order_relaxed);
-    const BbGnmReadyQueue::Mode mode = BbGnmReadyQueue::Wanted();
+    BbGnmReadyQueue::Mode mode = BbGnmReadyQueue::Wanted();
+    // BB_V2_READY_TRAP_TABLES: the scan arms a table chunk just before it reads the chunk's
+    // contents, and the trap only helps before the submission returns: the scan is also what
+    // registers the queued draw's reads, so a write between the submit and the scan would find
+    // no trapped chunk and no recorded reader to wait for. Arming the chunks on the submit
+    // thread is not a cheaper fix: the chunk list needs the same packet decode and the global
+    // register mirror the scan maintains (and consuming the lib-set tickets there would blind
+    // the scan's provenance checks). Queued scans therefore stay off for this configuration.
+    if (mode == BbGnmReadyQueue::Mode::Async && Vulkan::V2ReadyTableTraps::Enabled() &&
+        !bb_env_on("BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE")) {
+        static std::atomic<u32> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) == 0) {
+            std::printf("V2 ready scan: BB_V2_READY_SCAN_ASYNC=1 is off with "
+                        "BB_V2_READY_TRAP_TABLES: the traps are armed at scan time and must be "
+                        "armed before the submission returns; the scan runs synchronously. "
+                        "BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE=1 keeps the worker for profiling "
+                        "(a table write in the submit-to-scan window is then untrapped)\n");
+        }
+        mode = BbGnmReadyQueue::Mode::Off;
+    }
     if (mode == BbGnmReadyQueue::Mode::Off) {
         std::scoped_lock lock{g_sub_mutex};
         if (!ScanBuffer(g_mirror, dwords, dword_count, guest_dcb, 0, submit_stamp, nullptr)) {
