@@ -12,7 +12,9 @@
 #include <initializer_list>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <xxhash.h>
 
@@ -26,6 +28,7 @@
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
+#include "render/ready_key_shadow.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
 #include "shim/gnm_state.h"
@@ -98,6 +101,7 @@ struct RecordedDraw {
     u64 key_prog = 0;
     u64 key_format = 0;
     u64 key_full = 0;
+    ReadyKeyShadow::RecordKey key; ///< BB_GNM_READY_CAPTURE_KEY: the key the record names
     u8 begins = 0;
     u8 reason = 0;
     u8 ready = 0;
@@ -119,11 +123,13 @@ struct StageBDraw {
     u64 vs_state = 0;
     u64 ps_state = 0;
     u64 pipeline = 0;
+    GraphicsPipelineKey key; ///< BB_GNM_READY_CAPTURE_KEY: the key of the pipeline picked
     u8 begins = 0;
     u8 full_begins = 0;
     u8 reason = 0;
     u8 ready = 0;
     u8 task_kind = 0xFF;
+    u8 has_key = 0;
     u8 flags = 0; ///< 1 VertexPulled, 2 UsesTable, 4 UsesReadyImages, 8 the VS stage is absent
 };
 
@@ -224,6 +230,14 @@ std::mutex ring_mutex;
 std::array<Slot, kRingSlots> ring;
 Counters counters;
 
+/// BB_GNM_READY_CAPTURE_KEY: the ordered tasks the port queued itself, with the position of the
+/// packet that queued them. They arrive after the fold has published their submission (the fold
+/// runs ahead), so they cannot close the recorded cut as they arrive; the report merges them by
+/// position instead. A ring: only the joins still in `ring` are checked.
+constexpr u32 kPortTaskSlots = 2048;
+std::array<BbGnmShadow::PassPortTask, kPortTaskSlots> port_tasks{};
+u64 port_tasks_seen = 0;
+
 // Both sides' cut state; only touched under ring_mutex (the fold and stage B threads insert).
 CutState recorded_cut;
 CutState stage_b_cut;
@@ -258,7 +272,10 @@ std::atomic<bool> registered{false};
 
 bool EnabledOnce() {
     const char* value = bb_env("BB_GNM_READY_CAPTURE_PASS");
-    return value != nullptr && std::strcmp(value, "shadow") == 0;
+    const bool pass = value != nullptr && std::strcmp(value, "shadow") == 0;
+    // BB_GNM_READY_CAPTURE_KEY=shadow compares the pipeline key of the record with stage B's; it
+    // needs the same join, so it turns the pass record on as well.
+    return pass || ReadyKeyShadow::Enabled();
 }
 
 PipelineVariant VariantOf(const StageBDraw& b) {
@@ -507,6 +524,9 @@ void CompareLocked(Slot& slot) {
     }
 
     AddPipelineKeys(r, b);
+    if (r.key.valid && b.has_key != 0) {
+        ReadyKeyShadow::NoteJoin(r.key, b.key);
+    }
 }
 
 Slot& SlotFor(u64 packet, u64 stamp) {
@@ -573,6 +593,11 @@ void InsertRecorded(const PassDraw& draw) {
     entry.reason = reason;
     entry.ready = draw.ready ? 1 : 0;
     entry.last_task_op = cut.last_task_op;
+    if (ReadyKeyShadow::Enabled()) {
+        // Assembled here, on the fold thread, from the draw's own words and its admission slot:
+        // stage B later compares it with the key of the pipeline it picked.
+        entry.key = ReadyKeyShadow::Build(draw);
+    }
     cut.last_task_op = 0;
     ++counters.r_draws;
     recorded_stamp = std::max(recorded_stamp, draw.stamp);
@@ -618,6 +643,26 @@ void NoteRecordedEvent(const PassEvent& event) {
     }
 }
 
+/// BB_GNM_READY_CAPTURE_KEY: an ordered task the port queued itself. It has no packet in the
+/// folded stream and arrives after the fold published its submission, so it does not touch the
+/// incremental cut; the report places it by (stamp, packet).
+std::atomic<u64> port_task_calls{0};
+std::atomic<u64> port_task_cycles{0};
+
+void InsertPortTask(const BbGnmShadow::PassPortTask& task) {
+    if (!Enabled() || task.stamp == 0) {
+        return;
+    }
+    const u64 t0 = __rdtsc();
+    {
+        std::lock_guard lock{ring_mutex};
+        port_tasks[size_t(port_tasks_seen) % kPortTaskSlots] = task;
+        ++port_tasks_seen;
+    }
+    port_task_calls.fetch_add(1, std::memory_order_relaxed);
+    port_task_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+}
+
 const char* TaskName(const void* task) {
     namespace Tasks = BbCp::Tasks;
     if (task == reinterpret_cast<const void*>(&Tasks::EventWriteEopTask)) return "EOP";
@@ -630,6 +675,109 @@ const char* TaskName(const void* task) {
     if (task == reinterpret_cast<const void*>(&Tasks::GpuClockCopyTask)) return "GPU_CLOCK";
     if (task == reinterpret_cast<const void*>(&Tasks::MemSemaphoreSignalTask)) return "SEMAPHORE";
     return nullptr;
+}
+
+/// The deferred check of the port's ordered tasks: stage B's cut includes every task packet it
+/// runs, the folded stream has no packet for the tasks the port queues itself. Their side channel
+/// carries (stamp, packet); this replays the joined draws in stage B order and cuts the recorded
+/// pass as if each task sat right after the draw of its packet (or before its submission's first
+/// draw when the packet is 0), then compares that with stage B's cut.
+void ReportPortBoundariesLocked() {
+    const u64 count = std::min<u64>(port_tasks_seen, kPortTaskSlots);
+    if (count == 0) {
+        std::printf("  port tasks: none queued inside a submission (the record has no task to "
+                    "place)\n");
+        return;
+    }
+    const u64 base = port_tasks_seen > kPortTaskSlots ? port_tasks_seen - kPortTaskSlots : 0;
+    std::unordered_set<u64> after_packet;
+    std::unordered_map<u64, std::vector<u64>> stamp_packets;
+    std::vector<u64> before_stamp;
+    after_packet.reserve(size_t(count) * 2);
+    for (u64 i = base; i < port_tasks_seen; ++i) {
+        const BbGnmShadow::PassPortTask& task = port_tasks[size_t(i) % kPortTaskSlots];
+        if (task.packet == 0) {
+            before_stamp.push_back(task.stamp);
+        } else {
+            after_packet.insert(task.stamp ^ (task.packet * 0x9E3779B97F4A7C15ull));
+            stamp_packets[task.stamp].push_back(task.packet);
+        }
+    }
+    std::sort(before_stamp.begin(), before_stamp.end());
+    before_stamp.erase(std::unique(before_stamp.begin(), before_stamp.end()), before_stamp.end());
+
+    std::vector<const Slot*> joined;
+    for (const Slot& slot : ring) {
+        if (slot.has_r && slot.has_b) {
+            joined.push_back(&slot);
+        }
+    }
+    std::sort(joined.begin(), joined.end(),
+              [](const Slot* a, const Slot* b) { return a->b.seq < b->b.seq; });
+
+    u64 pairs = 0, equal = 0, closures = 0, missing = 0, extra = 0;
+    u64 window_stamp = ~u64(0);
+    std::unordered_set<u64> stamp_draw_packets;
+    const Slot* prev = nullptr;
+    for (const Slot* slot : joined) {
+        const StageBDraw& b = slot->b;
+        const RecordedDraw& r = slot->r;
+        const u64 stamp = slot->stamp;
+        if (stamp != window_stamp) {
+            window_stamp = stamp;
+            stamp_draw_packets.clear();
+        }
+        if (prev != nullptr) {
+            ++pairs;
+            bool closure = after_packet.contains(prev->stamp ^
+                                                 (prev->packet * 0x9E3779B97F4A7C15ull));
+            if (!closure && !before_stamp.empty()) {
+                const auto it =
+                    std::upper_bound(before_stamp.begin(), before_stamp.end(), prev->stamp);
+                closure = it != before_stamp.end() && *it < stamp;
+                closure |= it != before_stamp.end() && *it == stamp && stamp > prev->stamp;
+            }
+            if (!closure) {
+                const auto tasks = stamp_packets.find(stamp);
+                if (tasks != stamp_packets.end()) {
+                    for (const u64 packet : tasks->second) {
+                        if (stamp_draw_packets.contains(packet)) {
+                            closure = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            const bool final_begins = r.begins != 0 || closure;
+            if (final_begins == (b.begins != 0)) {
+                ++equal;
+            } else if (b.begins) {
+                ++missing;
+            } else {
+                ++extra;
+            }
+            if (closure && r.begins == 0) {
+                ++closures;
+            }
+        }
+        stamp_draw_packets.insert(slot->packet);
+        prev = slot;
+    }
+    const auto pct = [](u64 part, u64 whole) {
+        return whole ? 100.0 * double(part) / double(whole) : 0.0;
+    };
+    const double hz = double(runtime_tsc_frequency());
+    const u64 calls = port_task_calls.load(std::memory_order_relaxed);
+    const double task_ns =
+        calls != 0 && hz > 0.0
+            ? double(port_task_cycles.load(std::memory_order_relaxed)) / double(calls) / hz * 1e9
+            : 0.0;
+    std::printf("  port tasks: %llu queued inside a submission (side channel %.1f ns/task); "
+                "cut including them over %llu joined pairs: agree %.2f%% (needed a task closure "
+                "%llu, stage B only %llu, record only %llu)\n",
+                (unsigned long long)count, task_ns, (unsigned long long)pairs, pct(equal, pairs),
+                (unsigned long long)closures, (unsigned long long)missing,
+                (unsigned long long)extra);
 }
 
 void SweepOrphansLocked() {
@@ -667,9 +815,11 @@ void Register() {
     if (!Enabled() || registered.exchange(true)) {
         return;
     }
-    BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent);
+    const bool key = ReadyKeyShadow::Enabled();
+    BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent, &InsertPortTask, key);
     std::printf("Ready pass shadow: recording passes from the libGnm fold and stage B "
-                "(BB_GNM_READY_CAPTURE_PASS=shadow)\n");
+                "(BB_GNM_READY_CAPTURE_PASS=shadow); pipeline key comparison %s\n",
+                key ? "on (BB_GNM_READY_CAPTURE_KEY=shadow)" : "off");
 }
 
 void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::Regs& regs) {
@@ -699,6 +849,11 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         entry.ready = graphics->UsesReady() ? 1 : 0;
         entry.flags = (graphics->VertexPulled() ? 1 : 0) | (graphics->UsesTable() ? 2 : 0) |
                       (graphics->UsesReadyImages() ? 4 : 0) | (vs == nullptr ? 8 : 0);
+        if (ReadyKeyShadow::Enabled()) {
+            // The key of the pipeline stage B actually picked: the oracle of the comparison.
+            entry.key = graphics->GetGraphicsKey();
+            entry.has_key = 1;
+        }
     } else {
         entry.pipeline = reinterpret_cast<u64>(pipeline);
         entry.ready = 0;
@@ -868,6 +1023,8 @@ void Report() {
                 counters.b_draws && hz > 0.0
                     ? double(counters.b_cycles) / double(counters.b_draws) / hz * 1e9
                     : 0.0);
+    ReportPortBoundariesLocked();
+    ReadyKeyShadow::Report();
     std::fflush(stdout);
 }
 

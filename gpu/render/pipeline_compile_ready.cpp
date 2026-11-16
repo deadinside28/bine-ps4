@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/pipeline_cache.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <string_view>
@@ -12,6 +13,7 @@
 #include "render/v2_vertex_pull.h"
 #include "render/shader_v2.h"
 #include "common/hash.h"
+#include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/v2/spirv/spirv.h"
 
@@ -33,7 +35,7 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     std::span<const u32> code, u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
     const GcnV2::Spirv::FragmentStageInfo* fragment,
     const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key,
-    ShaderV2::ReadyRefusal* out_reason) {
+    ShaderV2::ReadyRefusal* out_reason, bool pulled) {
     if (out_reason != nullptr) {
         *out_reason = ShaderV2::ReadyRefusal::None;
     }
@@ -72,6 +74,35 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         return nullptr;
     }
     if (!worker && info.pgm_base != 0) {
+        // BB_GNM_READY_CAPTURE_KEY: what the pipeline key names besides (hash, state): the module
+        // flags, the fragment stage's exports, and the vertex fetch attributes the admission
+        // resolves into a ReadyFetchSpec. Parsed here, on the GPU thread, from the draw's own
+        // Program::info; the record reads only this immutable publication.
+        BbGnmReady::FetchSpecDesc fetch{};
+        if (info.sw_stage == Shader::SwStage::Vertex) {
+            if (const auto* data = Shader::Gcn::ParseFetchShaderRef(info)) {
+                fetch.has_fetch = true;
+                fetch.size = data->size;
+                fetch.vertex_offset_sgpr = data->vertex_offset_sgpr;
+                fetch.instance_offset_sgpr = data->instance_offset_sgpr;
+                fetch.count = u32(std::min<size_t>(data->attributes.size(), fetch.attributes.size()));
+                for (u32 i = 0; i < fetch.count; ++i) {
+                    const auto& attr = data->attributes[i];
+                    fetch.attributes[i] = {
+                        .semantic = attr.semantic,
+                        .dest_vgpr = attr.dest_vgpr,
+                        .num_elements = attr.num_elements,
+                        .sgpr_base = attr.sgpr_base,
+                        .dword_offset = attr.dword_offset,
+                        .instance_data = attr.instance_data,
+                        .inst_offset = attr.inst_offset,
+                        .data_format = attr.data_format,
+                        .num_format = attr.num_format,
+                        .inline_ud = attr.sgpr_base == Shader::IR::NumScalarRegs,
+                    };
+                }
+            }
+        }
         BbGnmReady::PublishReadyStage({
             .pgm_addr = info.pgm_base,
             .pgm_hash = info.pgm_hash,
@@ -83,6 +114,12 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
             .force_degamma = module->ready_force_degamma,
             .has_images = !module->ready_resources.empty(),
             .ready = true,
+            .flags = BbGnmReady::kStageReady |
+                     (module->uses_flat_ud ? BbGnmReady::kStageFlatUd : 0u) |
+                     (module->table ? BbGnmReady::kStageTable : 0u) |
+                     (pulled ? BbGnmReady::kStageVertexPulled : 0u),
+            .mrt_mask = info.mrt_mask,
+            .fetch = fetch,
             .resources = module->ready_resources,
         });
     }
@@ -133,7 +170,7 @@ const V2ProgramModule* PipelineCache::ReadyVertexModule(const Shader::Info& info
         // the pulled module does not depend on, so this only adds variants, never aliases.
         const u64 pulled_hash = HashCombine(state, ShaderV2::VertexStageHash(pulled_state));
         if (const auto* module = ReadyModule(info, code, pulled_hash, &pulled_state, nullptr,
-                                             modes, worker, key, out_reason)) {
+                                             modes, worker, key, out_reason, true)) {
             pulled = true;
             static std::atomic<u32> told{0};
             if (told.fetch_add(1, std::memory_order_relaxed) < 4) {

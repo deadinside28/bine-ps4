@@ -25,6 +25,40 @@ enum SharpHookBit : u32 {
     kHookSsharpGfx4 = 1u << 9,
 };
 
+/// The fetch shader's attribute list (VertexAttribute without the dependency on the shader
+/// front end): what the admission needs to resolve a draw's V#s from its user data. Published
+/// with the vertex stage; `attributes[0..count)` are valid.
+struct FetchAttrDesc {
+    u8 semantic = 0;
+    u8 dest_vgpr = 0;
+    u8 num_elements = 0;
+    u16 sgpr_base = 0;
+    u8 dword_offset = 0;
+    u8 instance_data = 0;
+    u8 inst_offset = 0;
+    u8 data_format = 0;
+    u8 num_format = 0;
+    bool inline_ud = false; ///< sgpr_base is IR::NumScalarRegs: the V# is in the user data itself
+};
+
+struct FetchSpecDesc {
+    u32 size = 0;
+    s8 vertex_offset_sgpr = -1;
+    s8 instance_offset_sgpr = -1;
+    bool has_fetch = false;
+    u32 count = 0;
+    std::array<FetchAttrDesc, 16> attributes{};
+};
+
+/// The per-stage module capabilities the pipeline key names besides (hash, state): a v2 module
+/// from the translator with flat user data, a pulled vertex module, a table module.
+enum StageFlag : u32 {
+    kStageReady = 1u << 0,
+    kStageFlatUd = 1u << 1,
+    kStageVertexPulled = 1u << 2,
+    kStageTable = 1u << 3,
+};
+
 struct StagePublishInfo {
     u64 pgm_addr = 0;
     u64 pgm_hash = 0;
@@ -36,7 +70,20 @@ struct StagePublishInfo {
     bool force_degamma = false;
     bool has_images = false;
     bool ready = false;
+    u32 flags = kStageReady;   ///< StageFlag
+    u32 mrt_mask = 0;          ///< the fragment stage's exports (a vertex stage publishes 0)
+    FetchSpecDesc fetch{};     ///< the vertex stage's fetch attributes (empty elsewhere)
     std::span<const Vulkan::ShaderV2::ReadyResourceSlot> resources{};
+};
+
+/// One admitted stage of a draw: the program and draw state the admission validated.
+struct AdmittedStageInfo {
+    u64 pgm_hash = 0;
+    u64 stage_state = 0;
+    u64 ready_fetch = 0; ///< ReadyFetchSpec hash from the draw's V#s (a fragment stage: 0)
+    u32 sw_stage = 0;
+    u32 flags = 0;     ///< StageFlag of the published module
+    u32 mrt_mask = 0;  ///< the fragment stage's exports
 };
 
 struct Summary {
@@ -100,6 +147,17 @@ bool ProbeDrawAdmission(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 /// Whether the submission scan published a slot for this draw (BB_GNM_READY_CAPTURE asks right
 /// after ObserveSubmission, to materialize a full record only where one can be compared).
 bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
+
+/// The admission slot of a draw (BB_GNM_READY_CAPTURE_KEY): the stages it admitted, with the
+/// program hash, draw state, Ready fetch spec, stage flags and MR T mask that were published at
+/// compilation. False when the slot is gone or belongs to another submission (the ring reuses
+/// slots). Reads the immutable slot under its seqlock; never the shared Shader::Info.
+bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
+                         std::span<AdmittedStageInfo> out, u32& count) noexcept;
+
+/// BB_GNM_READY_CAPTURE_KEY=shadow (read once): the admission also resolves the vertex fetch
+/// V#s into a ReadyFetchSpec hash and AdmittedStageInfo carries the stage's flags and MR T mask.
+bool CaptureKeyWanted() noexcept;
 
 struct ScopedDraw {
     ScopedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {

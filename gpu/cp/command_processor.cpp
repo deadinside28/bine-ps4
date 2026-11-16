@@ -477,6 +477,9 @@ void CommandProcessor::Run(std::stop_token stop) {
                 work = queue.works.front().get();
             }
             if (!work->started) {
+                // Tasks the port queues before this submission (dead images, new guest work,
+                // Ready publication) come before its first packet in the recorded stream.
+                BbGnmShadow::SetPortTaskContext(work->stamp, 0);
                 if (rasterizer) {
                     rasterizer->ProcessDeadImagesInOrder(); // freed before this was submitted
                     rasterizer->NewGuestWorkInOrder();
@@ -516,6 +519,9 @@ void CommandProcessor::Run(std::stop_token stop) {
                 frame_end = !frame_ends.empty() && frame_ends.front().first <= decoded_total;
                 submit_cv.notify_all();
             }
+            // Tasks queued between submissions (the batch's cache work, frame-end signals) come
+            // after this work's draws and before the next submission's.
+            BbGnmShadow::SetPortTaskContext(work->stamp + 1, 0);
             if (frame_end) {
                 SignalDecodedFrames(); // BB_SUBMIT_LOCK=frame: a frame's last submission decoded
             }
