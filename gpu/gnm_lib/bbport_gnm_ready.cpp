@@ -481,7 +481,14 @@ void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageles
 bool CaptureKeyOnce() noexcept {
     static const bool wanted = [] {
         const char* value = bb_env("BB_GNM_READY_CAPTURE_KEY");
-        return value != nullptr && std::strcmp(value, "shadow") == 0;
+        if (value != nullptr && std::strcmp(value, "shadow") == 0) {
+            return true;
+        }
+        // BB_V2_READY_DRAW_POOL=shadow reads the same admission slot (the key and the exact
+        // admitted variant): the record needs the vertex stage's image-less variants and the
+        // fetch spec exactly as the key capture does.
+        const char* pool = bb_env("BB_V2_READY_DRAW_POOL");
+        return pool != nullptr && std::strcmp(pool, "shadow") == 0;
     }();
     return wanted;
 }

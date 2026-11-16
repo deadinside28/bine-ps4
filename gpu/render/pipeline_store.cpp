@@ -714,7 +714,10 @@ void PipelineCache::DropPreloaded() {
     // Pipeline* of queued draws without a reference, and this frees them; every call today is
     // the startup preload's damaged-cache rebuild (Ready pipelines compile synchronously, no
     // swap in FinishPipeline), so a queue cannot exist yet. Do not call it once draws run.
-    graphics_pipelines.clear();
+    {
+        std::unique_lock lk{graphics_mutex};
+        graphics_pipelines.clear();
+    }
     compute_pipelines.clear();
     ForgetRemembered();
     {
@@ -863,6 +866,7 @@ void PipelineCache::WarmUp() {
         num_damaged += failed.load();
         for (size_t i = 0; i < jobs.size(); ++i) {
             if (made[i]) {
+                std::unique_lock lk{graphics_mutex};
                 graphics_pipelines.try_emplace(jobs[i].first).first.value() = std::move(made[i]);
             }
         }
