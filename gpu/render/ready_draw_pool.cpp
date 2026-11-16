@@ -57,7 +57,11 @@ inline std::uint64_t __rdtsc() {
 }
 #endif
 
-constexpr u32 kRingSlots = 1u << 15;
+// The ring joins the fold's draws with stage B's; both insert, and Report reads what is left.
+// 2^16 slots hold about 36 frames of Bloodborne (1756 draws) even with the fold's lead over
+// stage B, enough for a stable per-frame class share; 2^15 kept only half a window and made the
+// share a sample of a few frames.
+constexpr u32 kRingSlots = 1u << 16;
 constexpr u32 kRingMask = kRingSlots - 1;
 constexpr u32 kTaskSlots = 1u << 11;
 
@@ -98,6 +102,11 @@ struct StageBDraw {
     std::uint64_t signature = 0;
     std::uint64_t pipeline = 0;
     std::uint64_t key_hash = 0;
+    std::uint64_t vs_state = 0;
+    std::uint64_t ps_state = 0;
+    std::uint32_t v2_stages = 0;
+    std::uint32_t motion = 0;
+    bool vertex_formats = false;
     u8 begins = 0;
     u8 reason = ReasonNone;
     bool has = false;
@@ -165,6 +174,25 @@ struct Counters {
     std::uint64_t class_keys_multi = 0;
     std::uint64_t class_multi_draws = 0;
     std::uint64_t class_key_diff = 0;
+    std::uint64_t fallback_key_equal = 0; ///< the same key resolved to another pipeline
+    std::uint64_t fallback_key_diff = 0;  ///< the record named another key
+    std::uint64_t fallback_vs_diff = 0;   ///< ... with another vertex stage state
+    std::uint64_t fallback_ps_diff = 0;   ///< ... with another fragment stage state
+    std::uint64_t fallback_flags_diff = 0; ///< ... same stage states, other v2 stage flags
+    std::uint64_t fallback_formats = 0;    ///< ... stage B's key names vertex formats, the record's not
+    std::uint64_t fallback_motion = 0;     ///< ... stage B's key names a motion attachment
+    std::uint64_t fallback_other_diff = 0; ///< ... neither of the above (another fixed-function field)
+    std::uint64_t miss_same_key = 0;       ///< search missed, but stage B picked the record's key
+    std::uint64_t miss_key_diff = 0;       ///< search missed and the record named another key
+    std::uint64_t miss_vs_diff = 0;        ///< ... with another vertex stage state
+    std::uint64_t miss_ps_diff = 0;        ///< ... with another fragment stage state
+    std::uint64_t miss_flags_diff = 0;     ///< ... same stage states, other v2 stage flags
+    std::uint64_t miss_formats = 0;        ///< ... stage B's key names vertex formats, the record's not
+    std::uint64_t miss_motion = 0;         ///< ... stage B's key names a motion attachment
+    std::uint64_t miss_other_diff = 0;     ///< ... another fixed-function field
+    std::uint64_t miss_no_b_key = 0;       ///< search missed, stage B has no key to compare
+    std::uint64_t ring_keys_multi = 0;    ///< stage B keys naming two pipelines in the window
+    std::uint64_t ring_multi_draws = 0;
     std::uint64_t excluded_special = 0;
     std::uint64_t excluded_task = 0;
     std::uint64_t excluded_port_task = 0;
@@ -212,6 +240,13 @@ bool KeyIsReady(const ReadyKeyShadow::RecordKey& key) {
                                 (1u << u32(Shader::SwStage::Fragment));
     return key.valid && (key.admitted & kBothStages) == kBothStages &&
            (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+}
+
+/// Without dynamic vertex input the pipeline is specialized on the fetch formats; the record has
+/// no V# parse, so it can never name them. Stage B's key does when its pipeline took that path.
+bool AnyVertexFormat(const GraphicsPipelineKey& key) {
+    return std::any_of(key.vertex_buffer_formats.begin(), key.vertex_buffer_formats.end(),
+                       [](vk::Format format) { return format != vk::Format::eUndefined; });
 }
 
 /// The class check per stage B pass.
@@ -351,8 +386,10 @@ void NotePortTask(const PassPortTask& task) {
 }
 
 void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t stamp,
-                    std::uint64_t signature, std::uint64_t key_hash, bool has_key, bool ready,
-                    bool begins, std::uint8_t reason) {
+                    std::uint64_t signature, std::uint64_t key_hash, std::uint64_t vs_state,
+                    std::uint64_t ps_state, std::uint32_t v2_stages, bool vertex_formats,
+                    std::uint32_t motion, bool has_key, bool ready, bool begins,
+                    std::uint8_t reason) {
     if (!Enabled()) {
         return;
     }
@@ -362,6 +399,11 @@ void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t 
     entry.signature = signature;
     entry.pipeline = pipeline;
     entry.key_hash = key_hash;
+    entry.vs_state = vs_state;
+    entry.ps_state = ps_state;
+    entry.v2_stages = v2_stages;
+    entry.vertex_formats = vertex_formats;
+    entry.motion = motion;
     entry.has_key = has_key;
     entry.ready = ready;
     entry.begins = begins ? 1 : 0;
@@ -527,6 +569,61 @@ void Report() {
 
     const u64 min_seq = bs.empty() ? 0 : bs.front()->b.seq;
     const u64 max_seq = bs.empty() ? 0 : bs.back()->b.seq;
+    // The key's multiplicity over every stage B draw of the window, not only the class: a key
+    // that names two pipelines anywhere is a key the pool could not record in 2b-2b.
+    std::unordered_map<u64, u64> ring_key_pipeline;
+    std::unordered_set<u64> ring_multi_keys;
+    for (const Slot* slot : bs) {
+        if (!slot->b.has_key) {
+            continue;
+        }
+        const auto [it, inserted] = ring_key_pipeline.emplace(slot->b.key_hash, slot->b.pipeline);
+        if (!inserted && it->second != slot->b.pipeline) {
+            ring_multi_keys.insert(slot->b.key_hash);
+        }
+    }
+    u64 ring_multi_draws = 0;
+    for (const Slot* slot : bs) {
+        ring_multi_draws += slot->b.has_key && ring_multi_keys.contains(slot->b.key_hash);
+    }
+    // Why the read-only search missed: the pipeline may simply not be compiled yet when the fold
+    // runs ahead of stage B (then stage B picks the record's key), or the record's key names
+    // another variant. The ring holds the window, so these are the misses still joinable.
+    for (const Slot* slot : bs) {
+        if (!slot->has_r || slot->r.found_state != FoundMissing) {
+            continue;
+        }
+        if (!slot->has_b || !slot->b.has_key) {
+            ++counters.miss_no_b_key;
+            continue;
+        }
+        if (slot->r.key_hash == slot->b.key_hash) {
+            ++counters.miss_same_key;
+            continue;
+        }
+        ++counters.miss_key_diff;
+        const auto& record_key = slot->r.key.key;
+        const bool vs_diff =
+            record_key.stage_hashes[u32(Shader::SwStage::Vertex)] != slot->b.vs_state;
+        const bool ps_diff =
+            record_key.stage_hashes[u32(Shader::SwStage::Fragment)] != slot->b.ps_state;
+        const bool flags_diff = record_key.v2_stages != slot->b.v2_stages;
+        if (vs_diff && ps_diff) {
+            ++counters.miss_other_diff;
+        } else if (vs_diff) {
+            ++counters.miss_vs_diff;
+        } else if (ps_diff) {
+            ++counters.miss_ps_diff;
+        } else if (flags_diff) {
+            ++counters.miss_flags_diff;
+        } else if (slot->b.vertex_formats && !AnyVertexFormat(record_key)) {
+            ++counters.miss_formats;
+        } else if (slot->b.motion != 0 && record_key.motion_vectors == 0) {
+            ++counters.miss_motion;
+        } else {
+            ++counters.miss_other_diff;
+        }
+    }
     std::unordered_set<u64> class_keys;
     std::unordered_map<u64, u64> key_pipeline;
     for (const Pass& p : passes) {
@@ -569,6 +666,44 @@ void Report() {
         if (t.pointer_equal != t.joined) {
             ++counters.fallback_passes;
             counters.fallback_draws += t.draws - t.pointer_equal;
+            // Why the pass fell out: the record named another key (the variant problem) or the
+            // same key resolved to another pipeline (what the pool must never accept).
+            for (const Slot* slot : p.slots) {
+                if (!slot->has_r || !slot->has_b || slot->r.found != slot->b.pipeline) {
+                    if (slot->has_b && slot->b.has_key && slot->has_r &&
+                        slot->r.key_hash == slot->b.key_hash) {
+                        ++counters.fallback_key_equal;
+                    } else if (slot->has_b && slot->b.has_key && slot->has_r) {
+                        ++counters.fallback_key_diff;
+                        const auto& record_key = slot->r.key.key;
+                        const bool vs_diff =
+                            record_key.stage_hashes[u32(Shader::SwStage::Vertex)] !=
+                            slot->b.vs_state;
+                        const bool ps_diff =
+                            record_key.stage_hashes[u32(Shader::SwStage::Fragment)] !=
+                            slot->b.ps_state;
+                        const bool flags_diff = record_key.v2_stages != slot->b.v2_stages;
+                        if (vs_diff && ps_diff) {
+                            ++counters.fallback_other_diff;
+                        } else if (vs_diff) {
+                            ++counters.fallback_vs_diff;
+                        } else if (ps_diff) {
+                            ++counters.fallback_ps_diff;
+                        } else if (flags_diff) {
+                            ++counters.fallback_flags_diff;
+                        } else if (slot->b.vertex_formats &&
+                                   !AnyVertexFormat(record_key)) {
+                            ++counters.fallback_formats;
+                        } else if (slot->b.motion != 0 && record_key.motion_vectors == 0) {
+                            ++counters.fallback_motion;
+                        } else {
+                            ++counters.fallback_other_diff;
+                        }
+                    } else {
+                        ++counters.fallback_other_diff;
+                    }
+                }
+            }
             continue;
         }
         ++counters.class_passes;
@@ -587,6 +722,8 @@ void Report() {
         }
     }
 
+    counters.ring_keys_multi = ring_multi_keys.size();
+    counters.ring_multi_draws = ring_multi_draws;
     const double producer_ns = counters.producer_draws && hz
                                    ? double(counters.producer_cycles) /
                                          double(counters.producer_draws) / double(hz) * 1e9
@@ -630,6 +767,32 @@ void Report() {
                 (unsigned long long)counters.class_key_diff,
                 (unsigned long long)counters.class_keys_multi,
                 (unsigned long long)counters.class_multi_draws);
+    std::printf("  fallback draws: same key, another pipeline %llu; another key %llu "
+                "(vertex state %llu, fragment state %llu, v2 flags %llu, formats/fetch %llu, "
+                "motion %llu, both states or other %llu); "
+                "window: %llu stage B keys name two pipelines (%llu draws)\n",
+                (unsigned long long)counters.fallback_key_equal,
+                (unsigned long long)counters.fallback_key_diff,
+                (unsigned long long)counters.fallback_vs_diff,
+                (unsigned long long)counters.fallback_ps_diff,
+                (unsigned long long)counters.fallback_flags_diff,
+                (unsigned long long)counters.fallback_formats,
+                (unsigned long long)counters.fallback_motion,
+                (unsigned long long)counters.fallback_other_diff,
+                (unsigned long long)counters.ring_keys_multi,
+                (unsigned long long)counters.ring_multi_draws);
+    std::printf("  search misses still in the ring: same key as stage B %llu; another key %llu "
+                "(vertex state %llu, fragment state %llu, v2 flags %llu, formats/fetch %llu, "
+                "motion %llu, both states or other %llu); no stage B key %llu\n",
+                (unsigned long long)counters.miss_same_key,
+                (unsigned long long)counters.miss_key_diff,
+                (unsigned long long)counters.miss_vs_diff,
+                (unsigned long long)counters.miss_ps_diff,
+                (unsigned long long)counters.miss_flags_diff,
+                (unsigned long long)counters.miss_formats,
+                (unsigned long long)counters.miss_motion,
+                (unsigned long long)counters.miss_other_diff,
+                (unsigned long long)counters.miss_no_b_key);
     std::printf("  excluded passes: special %llu, task start %llu, port task %llu, incomplete "
                 "record %llu, not Ready %llu, not found %llu, begins differ %llu; port tasks "
                 "unresolved %llu; incomplete at window edges %llu\n",
