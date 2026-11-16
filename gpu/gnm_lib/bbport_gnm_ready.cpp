@@ -120,6 +120,12 @@ struct CpMirror {
 
 std::atomic<int> g_test_wanted{-1};
 std::atomic<u32> g_sharp_hooks_mask{0};
+// The mode the last observed submission actually scanned in (BbGnmReadyQueue::Mode): the env's
+// mode can be Async while the scan falls back to the synchronous path, and the consumer's wait
+// must follow what the submission did, not what the env asked for. The queue mode and the table
+// traps are latched for the process, so one value covers every submission; only the unit test's
+// SetModeForTest changes the mode after a submission.
+std::atomic<int> g_scan_mode{int(BbGnmReadyQueue::Mode::Off)};
 
 std::mutex g_publish_mutex;
 std::unordered_map<StageKey, std::vector<PublishedVariant>, StageKeyHash> g_published_stages;
@@ -1402,32 +1408,45 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+
+/// The mode a submission's scan actually takes. BB_V2_READY_TRAP_TABLES: the scan arms a table
+/// chunk just before it reads the chunk's contents, and the trap only helps before the submission
+/// returns: the scan is also what registers the queued draw's reads, so a write between the submit
+/// and the scan would find no trapped chunk and no recorded reader to wait for. Arming the chunks
+/// on the submit thread is not a cheaper fix: the chunk list needs the same packet decode and the
+/// global register mirror the scan maintains (and consuming the lib-set tickets there would blind
+/// the scan's provenance checks). Queued scans therefore stay off for this configuration, and the
+/// consumer must not wait for a queue stamp that was never queued.
+BbGnmReadyQueue::Mode EffectiveScanMode(BbGnmReadyQueue::Mode mode) noexcept {
+    if (mode != BbGnmReadyQueue::Mode::Async || !Vulkan::V2ReadyTableTraps::Enabled() ||
+        bb_env_on("BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE")) {
+        return mode;
+    }
+    static std::atomic<u32> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) == 0) {
+        std::printf("V2 ready scan: BB_V2_READY_SCAN_ASYNC=1 is off with "
+                    "BB_V2_READY_TRAP_TABLES: the traps are armed at scan time and must be "
+                    "armed before the submission returns; the scan runs synchronously. "
+                    "BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE=1 keeps the worker for profiling "
+                    "(a table write in the submit-to-scan window is then untrapped)\n");
+    }
+    return BbGnmReadyQueue::Mode::Off;
+}
+
+} // namespace
+
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
                        u64 submit_stamp, std::shared_ptr<const void> keepalive) noexcept {
     if (!Wanted() || dwords == nullptr || dword_count == 0) {
         return;
     }
     g_submissions.fetch_add(1, std::memory_order_relaxed);
-    BbGnmReadyQueue::Mode mode = BbGnmReadyQueue::Wanted();
-    // BB_V2_READY_TRAP_TABLES: the scan arms a table chunk just before it reads the chunk's
-    // contents, and the trap only helps before the submission returns: the scan is also what
-    // registers the queued draw's reads, so a write between the submit and the scan would find
-    // no trapped chunk and no recorded reader to wait for. Arming the chunks on the submit
-    // thread is not a cheaper fix: the chunk list needs the same packet decode and the global
-    // register mirror the scan maintains (and consuming the lib-set tickets there would blind
-    // the scan's provenance checks). Queued scans therefore stay off for this configuration.
-    if (mode == BbGnmReadyQueue::Mode::Async && Vulkan::V2ReadyTableTraps::Enabled() &&
-        !bb_env_on("BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE")) {
-        static std::atomic<u32> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) == 0) {
-            std::printf("V2 ready scan: BB_V2_READY_SCAN_ASYNC=1 is off with "
-                        "BB_V2_READY_TRAP_TABLES: the traps are armed at scan time and must be "
-                        "armed before the submission returns; the scan runs synchronously. "
-                        "BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE=1 keeps the worker for profiling "
-                        "(a table write in the submit-to-scan window is then untrapped)\n");
-        }
-        mode = BbGnmReadyQueue::Mode::Off;
-    }
+    const BbGnmReadyQueue::Mode mode = EffectiveScanMode(BbGnmReadyQueue::Wanted());
+    // BeginDraw reads this instead of asking the env: in the TRAP_TABLES fallback the submission
+    // was scanned synchronously and its slots are already published, so there is no stamp to wait
+    // for (the earlier look at the env made every draw wait on a job that was never queued).
+    g_scan_mode.store(int(mode), std::memory_order_release);
     if (mode == BbGnmReadyQueue::Mode::Off) {
         std::scoped_lock lock{g_sub_mutex};
         if (!ScanBuffer(g_mirror, dwords, dword_count, guest_dcb, 0, submit_stamp, nullptr)) {
@@ -1499,8 +1518,9 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
 
     // BB_V2_READY_SCAN_ASYNC: the submission's scan may still be on its worker. The wait is by
     // submission number, on stage A (the draw pipe's decode thread), never on the game's
-    // GXRenderThread; in verify mode the synchronous run already published the slots.
-    if (BbGnmReadyQueue::Wanted() == BbGnmReadyQueue::Mode::Async &&
+    // GXRenderThread; in verify mode, and in the TRAP_TABLES fallback to the synchronous scan,
+    // the scan already published the slots and queued no stamp.
+    if (g_scan_mode.load(std::memory_order_acquire) == int(BbGnmReadyQueue::Mode::Async) &&
         !BbGnmReadyQueue::WaitForStamp(submit_stamp)) {
         g_draws_rejected_no_slot.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -1690,6 +1710,7 @@ void ResetForTest() noexcept {
         b.next_way.store(0, std::memory_order_relaxed);
     }
     g_submissions.store(0);
+    g_scan_mode.store(int(BbGnmReadyQueue::Mode::Off));
     g_draws_seen.store(0);
     g_draws_admitted.store(0);
     g_draws_rejected_no_slot.store(0);
