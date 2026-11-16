@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// BB_V2_READY_VERTEX_PULL, the CPU side: which draws a Ready vertex module may load its fetch
+// attributes for itself (spirv_vertex_pull.cpp), and the guest ranges such a draw reads for the
+// CPU-write tracker (v2_ready_reads.cpp). The draw then binds no vertex buffers and sets no
+// vertex input: the fetch shader's code is all the module needs, not the V#s.
+#pragma once
+
+#include <functional>
+#include <span>
+
+#include "common/types.h"
+#include "shader/v2/spirv/spirv.h"
+
+namespace Shader {
+struct Info;
+}
+
+namespace Vulkan {
+class Pipeline;
+class Scheduler;
+}
+
+namespace Vulkan::V2VertexPull {
+
+/// BB_V2_READY_VERTEX_PULL=1 (default 0) with BB_V2_READY active.
+[[nodiscard]] bool Wanted();
+
+/// The pulled form of a vertex stage state: `in` without vertex inputs, with the fetch shader's
+/// attributes as module loads. False (keep the inputs) when the program has no fetch attributes
+/// or a current V# uses a format the module's decoder does not cover.
+[[nodiscard]] bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
+                              GcnV2::Spirv::VertexStageInfo& out);
+
+/// The V# tables and vertex data a pulled draw reads, from the user data it was recorded with
+/// (the tables are already Ready roots; this adds the data). False when a range is unbounded.
+[[nodiscard]] bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
+                             const std::function<void(VAddr, u64)>& note);
+
+/// Recording thread, a pulled draw: with dynamic vertex input the state must still be set once
+/// in the command buffer; an empty set is recorded only when nothing was set yet (attributes
+/// left by an earlier draw are not consumed by the pulled module).
+void EnsureVertexInput(Scheduler& scheduler, bool dynamic_input);
+
+} // namespace Vulkan::V2VertexPull

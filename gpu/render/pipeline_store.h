@@ -83,7 +83,8 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 // 37: live image-less Ready selection and raw-UD translation mode.
 // 38: Ready Set 2 image/sampler tables + Set 1 NonUniform lookup + verify miss counter.
 // 39: 168-byte ReadyPushData (epoch + packed table masks) + full NonUniform image/sampler chain.
-constexpr u32 ShaderV2ModuleVersion = 39u;
+// 40: BB_V2_READY_VERTEX_PULL: Ready vertex modules may load fetch attributes themselves.
+constexpr u32 ShaderV2ModuleVersion = 40u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();

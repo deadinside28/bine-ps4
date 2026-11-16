@@ -254,6 +254,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     std::string vs_reason;
     GcnV2::Spirv::VertexStageInfo vs_state{};
     u64 vs_state_hash = 0;
+    bool vs_pulled = false; ///< BB_V2_READY_VERTEX_PULL: the Ready vertex module is the pulled one
     GcnV2::Spirv::FloatModes vs_float_modes{};
     const auto vs_code = Gcn::GetParams(regs.vs_program).code;
     // The key half of the stage state, shared with the remembered selection: a v1 permutation
@@ -312,8 +313,9 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             key.prim_type != Gcn::PrimitiveType::RectList &&
             key.prim_type != Gcn::PrimitiveType::QuadList) {
             u64 ready_key = 0;
-            if (const auto* ready = ReadyModule(*vs, vs_code, vs_state_hash, &vs_state, nullptr,
-                                               vs_float_modes, worker, ready_key)) {
+            if (const auto* ready = ReadyVertexModule(*vs, vs_code, vs_state_hash, vs_state,
+                                                      vs_float_modes, worker, ready_key,
+                                                      vs_pulled)) {
                 vs_module = ready;
                 vs_key = ready_key;
             }
@@ -338,6 +340,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             old_hashes[u32(Shader::SwStage::Vertex)];
         key.v2_stages = 1u << u32(Shader::SwStage::Vertex);
         if (vs_module->ready) key.v2_stages |= Shader::AbiV2::ReadyStageBit;
+        if (vs_module->ready && vs_pulled) key.v2_stages |= Shader::AbiV2::VertexPullStageBit;
         if (vs_module->uses_flat_ud) {
             key.v2_stages |= Shader::AbiV2::FlatStageBit(u32(Shader::SwStage::Vertex));
         }
@@ -515,8 +518,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     if (vs_state_ok && fs_state_ok && !selection.motion && !selection.indirect &&
         injection == nullptr && !row_crosses_generated_tessellation) {
         u64 ready_vs_key = 0, ready_fs_key = 0;
-        const auto* ready_vs = ReadyModule(*vs, vs_code, vs_state_hash, &vs_state, nullptr,
-                                           vs_float_modes, worker, ready_vs_key);
+        const auto* ready_vs = ReadyVertexModule(*vs, vs_code, vs_state_hash, vs_state,
+                                                 vs_float_modes, worker, ready_vs_key, vs_pulled);
         const auto* ready_fs = ReadyModule(*fs, fs_code, fs_state_hash, nullptr, &fs_state,
                                            fs_float_modes, worker, ready_fs_key);
         if (ready_vs && ready_fs) {
@@ -585,7 +588,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_mod_params = injection->params;
     }
     key.v2_stages = stages | (table_pair ? Shader::AbiV2::TableStageBit : 0u) |
-                    (ready_pair ? Shader::AbiV2::ReadyStageBit : 0u);
+                    (ready_pair ? Shader::AbiV2::ReadyStageBit : 0u) |
+                    (ready_pair && vs_pulled ? Shader::AbiV2::VertexPullStageBit : 0u);
     selection.v2_table_draw_id = table_pair && table_draw_id;
     if (ready_pair) {
         selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;

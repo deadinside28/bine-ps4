@@ -25,6 +25,51 @@ void TestReadyCeTracker() {
     Expect(!ce.Touches(limit, ~u64{0}), "outside-window roots do not index the bitmap");
 }
 
+void TestReadyVertexPull() {
+    // BB_V2_READY_VERTEX_PULL: a Ready vertex module whose position comes from a pulled
+    // attribute loads it through the page table, with no vertex input, and one decoder.
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    GcnInst position = MakeExp(12, 0xF);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(position, i, OperandField::VectorGPR, 4 + i);
+    }
+    GcnInst param = MakeExp(32, 0xF);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(param, i, OperandField::VectorGPR, 8 + i);
+    }
+    Spirv::VertexStageInfo vertex;
+    vertex.pulled.push_back({.dest_vgpr = 4, .sgpr_base = 2, .dword_offset = 0});
+    vertex.pulled.push_back({.dest_vgpr = 8, .sgpr_base = 2, .dword_offset = 4,
+                             .inst_offset = 12, .instance_data = 1});
+    vertex.num_input_vgprs = 1;
+    vertex.step_rate_0 = 3;
+    const std::vector<GcnInst> insts{position, param, end};
+    std::vector<u32> words;
+    Spirv::Error error;
+    const Spirv::ReadyInfo mode{16};
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, &vertex, nullptr, false, nullptr, nullptr, false, 0,
+                  &mode)) {
+        Expect(false, "pulled Ready vertex module builds: " + error.reason);
+        return;
+    }
+    Expect(Validate(words), "pulled Ready vertex module validates for Vulkan 1.1");
+    ExpectEq(CountOpcode(words, spv::Op::OpFunction), 3,
+             "pulled module: main, the page-table reader and one fetch decoder");
+    Expect(HasBuiltIn(words, spv::BuiltIn::VertexIndex), "per-vertex data uses gl_VertexIndex");
+    Expect(HasBuiltIn(words, spv::BuiltIn::BaseInstance),
+           "per-instance data over a step rate starts at the first instance");
+    ExpectEq(CountStorageBufferVariables(words), 1, "pulled module binds only the page table");
+
+    // Outside Ready there is no page table to read through: refused, never a silent input.
+    std::vector<u32> plain;
+    Spirv::Error refusal;
+    const bool built = Generate(insts, Spirv::Stage::Vertex, plain, refusal, nullptr, nullptr, 64,
+                                nullptr, nullptr, true, nullptr, &vertex);
+    Expect(!built && refusal.reason == "vertex_pull_mode", "pulled attributes need Ready");
+}
+
 void TestReadyModules() {
     using namespace GcnV2;
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
@@ -57,6 +102,7 @@ void TestReadyModules() {
         Expect(CountOpcode(words, spv::Op::OpFunctionCall) != 0, "Ready reads through its helper");
     };
     TestReadyCeTracker();
+    TestReadyVertexPull();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
     scalar.control.smrd.imm = 1;
     scalar.control.smrd.count = 4;

@@ -953,6 +953,20 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                                               result.ready_root_bytes, result.reason)) {
         return result;
     }
+    if (ready != nullptr && vertex_info != nullptr && !vertex_info->pulled.empty()) {
+        // BB_V2_READY_VERTEX_PULL: the module reads each attribute's V# from the fetch
+        // shader's table at draw time, like an S_LOAD from that root: the same CE, backing,
+        // provenance and CPU-write checks must cover it.
+        for (const auto& a : vertex_info->pulled) {
+            if (a.sgpr_base >= 15) {
+                result.reason = "ready_pull_root";
+                return result;
+            }
+            result.ready_root_mask |= u16(1u << a.sgpr_base);
+            result.ready_root_bytes[a.sgpr_base] =
+                std::max(result.ready_root_bytes[a.sgpr_base], u32(a.dword_offset) * 4u + 16u);
+        }
+    }
     if (!GcnV2::Slice::ProgramCompatible(translation.ir, translation.plan, stage, result.reason)) {
         Note(false, result.reason);
         return result;

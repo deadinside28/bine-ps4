@@ -22,6 +22,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_set_skip.h"
 #include "render/v2_table.h"
+#include "render/v2_vertex_pull.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_series.h"
@@ -636,7 +637,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& state = BeginRendering(pipeline, ctx);
     CutPendingPassBefore(state);
 
-    if (!inputs_resolved) {
+    // BB_V2_READY_VERTEX_PULL: the vertex module loads its attributes itself; no vertex buffer
+    // is resolved, bound or noted for this draw.
+    const bool vertex_pulled = pipeline->VertexPulled();
+    if (vertex_pulled) {
+        ctx.vertex_binds.num_buffers = 0;
+        W().in_place_streams.clear();
+        if (is_indexed && !inputs_resolved) {
+            ResolveIndexBuffer(index_offset, ctx);
+        }
+    } else if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared, ctx);
         if (is_indexed) {
             ResolveIndexBuffer(index_offset, ctx);
@@ -675,7 +685,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             bine_buffers, bine_offsets, bine_sizes, bine_strides,
             {bine_v.bindings.data(), bine_v.bindings.size()}, first_vertex);
     }
-    EmitVertexBuffers(ctx);
+    if (vertex_pulled) {
+        V2VertexPull::EnsureVertexInput(scheduler, instance.IsVertexInputDynamicState());
+    } else {
+        EmitVertexBuffers(ctx);
+    }
     if (is_indexed) {
         EmitIndexBuffer(ctx);
     }

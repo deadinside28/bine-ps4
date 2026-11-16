@@ -367,6 +367,17 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
         hash = HashCombine(hash, info.motion_params_address);
         hash = HashCombine(hash, info.motion_positions_address);
     }
+    // BB_V2_READY_VERTEX_PULL: the fetch layout the module loads itself; a stage without one
+    // keeps its old hash.
+    if (!info.pulled.empty()) {
+        hash = HashCombine(hash, 0x50554C4C00000000ull | info.pulled.size());
+        for (const auto& a : info.pulled) {
+            hash = HashCombine(hash, u64(a.dest_vgpr) | (u64(a.sgpr_base) << 8) |
+                                         (u64(a.dword_offset) << 16) | (u64(a.inst_offset) << 24) |
+                                         (u64(a.instance_data) << 32) | (u64(a.data_format) << 40) |
+                                         (u64(a.num_format) << 48));
+        }
+    }
     return hash;
 }
 

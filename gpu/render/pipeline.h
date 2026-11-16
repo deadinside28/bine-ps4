@@ -203,6 +203,9 @@ public:
     [[nodiscard]] bool UsesReady() const noexcept {
         return (v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
     }
+    [[nodiscard]] bool VertexPulled() const noexcept {
+        return (v2_stages & Shader::AbiV2::VertexPullStageBit) != 0;
+    }
     [[nodiscard]] bool UsesReadyImages() const noexcept {
         return uses_ready_images;
     }
