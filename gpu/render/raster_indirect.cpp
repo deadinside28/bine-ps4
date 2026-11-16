@@ -458,6 +458,13 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                 // tables only need a flush when a pending flag says so. The call sites below
                 // still prepare whenever this draw needs an unpublished sequence.
                 pending = V2Ready::HasPendingWork();
+                // Only a draw with Ready images reads the image table (RecordAllowed and
+                // PipelineAllowed use the same condition). A written target republish is
+                // therefore needed here for those draws, before their commands are recorded;
+                // counting it for every draw would end a pass for a picture that never reads it.
+                if (pipeline->UsesReadyImages()) {
+                    pending = pending || V2Ready::HasWrittenTargets();
+                }
                 epoch = V2Ready::NeedsEpochSync();
                 need = pending || epoch;
             } else {

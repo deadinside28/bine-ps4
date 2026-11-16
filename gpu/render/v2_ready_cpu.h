@@ -175,6 +175,14 @@ struct DrawPhases {
                     phase_samples[phase].fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            // The pulled draw's vertex sub-phases sit inside PhB_Vertex, outside the flat B
+            // range (the fix for the review's 4.3: they were never published and printed 0 ns).
+            for (u32 phase = PhB_VertexSubFirst; phase < PhB_VertexSubEnd; ++phase) {
+                if (ticks[phase] != 0) {
+                    phase_ticks[phase].fetch_add(ticks[phase], std::memory_order_relaxed);
+                    phase_samples[phase].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
         }
         // GetGraphicsPipeline's two halves are inside PhA_Pipeline.
         if (part == CpuA) {

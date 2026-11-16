@@ -502,6 +502,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     V2Ready::DrawPhases::Phase ph_gate{ready_cpu, V2Ready::PhB_Gate};
     if (pipeline->UsesReady()) {
         if (V2Ready::Available()) {
+            // The scene mip bias is upscaler state that RecordAllowed reads to keep a G-buffer
+            // Ready draw off the Ready path while the bias is active. PreparePass used to be its
+            // only updater, and BB_V2_READY_B_SKIP_IDLE may skip it for a whole frame: refresh it
+            // where it decides this draw (review 4.2).
+            if (pipeline->UsesReadyImages() &&
+                std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5) {
+                UpdateReadyMipBias();
+            }
             static const bool gate_defer = bb_env_on("BB_V2_READY_B_GATE_DEFER");
             const bool epoch = V2Ready::NeedsEpochSync();
             const bool pending = V2Ready::HasPendingWork();
