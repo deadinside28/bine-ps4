@@ -969,6 +969,16 @@ const DrawSlot* LookupSlot(u64 addr, u64 stamp, u64* out_seq, bool* out_mismatch
     return &slot;
 }
 
+/// Whether the slot a submission published is still safe to record (the checks BeginDraw does).
+bool SlotStillAdmissible(const DrawSlot& slot, u64 seq) noexcept {
+    return (BbGameAsync::GpuWriteSeq() & 0xFFFFull) == 0 &&
+           ChunksTrappedAndHold(slot.chunks, slot.chunk_count, slot.chunk_epoch) &&
+           slot.invalidation_epoch == Vulkan::V2Ready::InvalidationEpoch() &&
+           !Vulkan::V2Ready::ContextUnavailable() &&
+           Vulkan::V2Ready::IsPublishedSeqCovered(slot.required_seq) &&
+           slot.seq.load(std::memory_order_acquire) == seq;
+}
+
 } // namespace
 
 bool Wanted() noexcept {
@@ -1105,12 +1115,7 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         return false;
     }
 
-    if ((BbGameAsync::GpuWriteSeq() & 0xFFFFull) != 0 ||
-        !ChunksTrappedAndHold(slot->chunks, slot->chunk_count, slot->chunk_epoch) ||
-        slot->invalidation_epoch != Vulkan::V2Ready::InvalidationEpoch() ||
-        Vulkan::V2Ready::ContextUnavailable() ||
-        !Vulkan::V2Ready::IsPublishedSeqCovered(slot->required_seq) ||
-        slot->seq.load(std::memory_order_acquire) != seq) {
+    if (!SlotStillAdmissible(*slot, seq)) {
         g_draws_rejected_unready.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -1120,6 +1125,17 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     tls_req_seq = slot->required_seq;
     g_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool ProbeDrawAdmission(u64 guest_draw_addr, u64 submit_stamp) noexcept {
+    if (!Wanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    u64 seq = 0;
+    bool mismatch = false;
+    const DrawSlot* const slot =
+        LookupSlot(guest_draw_addr & kAddressMask, submit_stamp, &seq, &mismatch);
+    return slot != nullptr && SlotStillAdmissible(*slot, seq);
 }
 
 void EndDraw() noexcept {

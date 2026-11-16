@@ -48,6 +48,18 @@ constexpr u32 kBlendTracked = 8;
 constexpr u32 kScissorTracked = 2;
 constexpr u32 kViewportTracked = 6;
 
+// The rest of the state a Ready draw's recording reads (BB_GNM_READY_PROBE): blend constants,
+// MRT write masks, depth/stencil control, raster/primitive setup, the PS input interface,
+// vertex/index setup and the second viewport-scissor sources.
+constexpr u32 kBlendConstTracked = 4;   // CB_BLEND_RED..ALPHA
+constexpr u32 kShaderMaskTracked = 1;   // CB_SHADER_MASK
+constexpr u32 kDepthExtraTracked = 8;   // DB_RENDER_CONTROL..VGT_SHADER_STAGES_EN
+constexpr u32 kRasterTracked = 6;       // PA_CL_CLIP_CNTL..PA_SC_MODE_CNTL_0
+constexpr u32 kPsConfigTracked = 8;     // SPI_VS_OUT_CONFIG..SPI_SHADER_COL_FORMAT
+constexpr u32 kPsInputTracked = 32;     // SPI_PS_INPUT_CNTL_0..31
+constexpr u32 kVgtTracked = 9;          // VGT_INDX_OFFSET..VGT_INSTANCE_STEP_RATE_1
+constexpr u32 kScissorExtraTracked = 9; // viewport scissor 0, viewport Z, window/generic scissor
+
 // Compact tracked-register indices: the state block stays small enough to copy per draw.
 enum Index : u32 {
     ISh = 0,                                           // 40
@@ -61,7 +73,15 @@ enum Index : u32 {
     IPrimitive = ITargetMask + 1,                      // 1
     IInstances = IPrimitive + 1,                       // 1
     IViewport = IInstances + 1,                        // 6
-    ITracked = IViewport + kViewportTracked,
+    IBlendConst = IViewport + kViewportTracked,        // 4
+    IShaderMask = IBlendConst + kBlendConstTracked,    // 1
+    IDepthExtra = IShaderMask + kShaderMaskTracked,    // 8
+    IRaster = IDepthExtra + kDepthExtraTracked,        // 6
+    IPsConfig = IRaster + kRasterTracked,              // 8
+    IPsInputs = IPsConfig + kPsConfigTracked,          // 32
+    IVgt = IPsInputs + kPsInputTracked,                // 9
+    IScissorExtra = IVgt + kVgtTracked,                // 9
+    ITracked = IScissorExtra + kScissorExtraTracked,
 };
 constexpr u32 kValidWords = (ITracked + 63) / 64;
 
@@ -87,6 +107,28 @@ constexpr const char* GroupName[GCount] = {
     "depth control",  "color control", "screen scissor", "target mask", "primitive type",
     "num instances",  "viewport",      "draw arguments",
 };
+
+// The Ready probe's field groups: what a Ready draw's recording has to know.
+enum ProbeGroup : u32 {
+    PGProgram,
+    PGUserData,
+    PGBlend,
+    PGDepth,
+    PGRaster,
+    PGVertex,
+    PGColorTargets,
+    PGDepthTarget,
+    PGViewportScissor,
+    PGDrawArgs,
+    PGCount,
+};
+
+constexpr const char* ProbeGroupName[PGCount] = {
+    "shader programs",   "user data",        "blend/logic",      "depth/stencil",
+    "raster/primitive",  "vertex/index",     "color targets/MRT", "depth target",
+    "viewport/scissor",  "draw args",
+};
+
 u32 TrackedWord(u32 index) {
     if (index < 20) {
         return kShProgramPs + index;
@@ -126,7 +168,46 @@ u32 TrackedWord(u32 index) {
     if (index == IInstances) {
         return 0xC24D;
     }
-    return 0xA10F + index - IViewport;
+    if (index < IBlendConst) {
+        return 0xA10F + index - IViewport;
+    }
+    if (index < IShaderMask) {
+        return 0xA105 + index - IBlendConst;
+    }
+    if (index == IShaderMask) {
+        return 0xA08F;
+    }
+    if (index < IRaster) {
+        static constexpr u32 Words[kDepthExtraTracked] = {
+            0xA000, 0xA003, 0xA203, 0xA10B, 0xA10C, 0xA10D, 0xA2F8, 0xA2D5,
+        };
+        return Words[index - IDepthExtra];
+    }
+    if (index < IPsConfig) {
+        static constexpr u32 Words[kRasterTracked] = {
+            0xA204, 0xA205, 0xA206, 0xA207, 0xA282, 0xA292,
+        };
+        return Words[index - IRaster];
+    }
+    if (index < IPsInputs) {
+        static constexpr u32 Words[kPsConfigTracked] = {
+            0xA1B1, 0xA1B3, 0xA1B4, 0xA1B6, 0xA1B8, 0xA1C3, 0xA1C4, 0xA1C5,
+        };
+        return Words[index - IPsConfig];
+    }
+    if (index < IVgt) {
+        return 0xA191 + index - IPsInputs;
+    }
+    if (index < IScissorExtra) {
+        static constexpr u32 Words[kVgtTracked] = {
+            0xA102, 0xA103, 0xA1F9, 0xA1FA, 0xA29F, 0xC24C, 0xA2A5, 0xA2A8, 0xA2A9,
+        };
+        return Words[index - IVgt];
+    }
+    static constexpr u32 Words[kScissorExtraTracked] = {
+        0xA094, 0xA095, 0xA0B4, 0xA0B5, 0xA080, 0xA081, 0xA082, 0xA090, 0xA091,
+    };
+    return Words[index - IScissorExtra];
 }
 
 int ShIndex(u32 word) {
@@ -165,11 +246,16 @@ int ContextIndex(u32 word) {
         return int(IColorControl);
     case 0xA08E:
         return int(ITargetMask);
+    case 0xA08F:
+        return int(IShaderMask);
     default:
         break;
     }
     if (word >= 0xA1E0 && word < 0xA1E8) {
         return int(IBlend + word - 0xA1E0);
+    }
+    if (word >= 0xA105 && word < 0xA109) {
+        return int(IBlendConst + word - 0xA105);
     }
     if (word >= 0xA00C && word < 0xA00E) {
         return int(IScissor + word - 0xA00C);
@@ -177,7 +263,91 @@ int ContextIndex(u32 word) {
     if (word >= 0xA10F && word < 0xA10F + kViewportTracked) {
         return int(IViewport + word - 0xA10F);
     }
-    return -1;
+    if (word >= 0xA191 && word < 0xA191 + kPsInputTracked) {
+        return int(IPsInputs + word - 0xA191);
+    }
+    switch (word) {
+    case 0xA000:
+        return int(IDepthExtra + 0);
+    case 0xA003:
+        return int(IDepthExtra + 1);
+    case 0xA203:
+        return int(IDepthExtra + 2);
+    case 0xA10B:
+        return int(IDepthExtra + 3);
+    case 0xA10C:
+        return int(IDepthExtra + 4);
+    case 0xA10D:
+        return int(IDepthExtra + 5);
+    case 0xA2F8:
+        return int(IDepthExtra + 6);
+    case 0xA2D5:
+        return int(IDepthExtra + 7);
+    case 0xA204:
+        return int(IRaster + 0);
+    case 0xA205:
+        return int(IRaster + 1);
+    case 0xA206:
+        return int(IRaster + 2);
+    case 0xA207:
+        return int(IRaster + 3);
+    case 0xA282:
+        return int(IRaster + 4);
+    case 0xA292:
+        return int(IRaster + 5);
+    case 0xA1B1:
+        return int(IPsConfig + 0);
+    case 0xA1B3:
+        return int(IPsConfig + 1);
+    case 0xA1B4:
+        return int(IPsConfig + 2);
+    case 0xA1B6:
+        return int(IPsConfig + 3);
+    case 0xA1B8:
+        return int(IPsConfig + 4);
+    case 0xA1C3:
+        return int(IPsConfig + 5);
+    case 0xA1C4:
+        return int(IPsConfig + 6);
+    case 0xA1C5:
+        return int(IPsConfig + 7);
+    case 0xA102:
+        return int(IVgt + 0);
+    case 0xA103:
+        return int(IVgt + 1);
+    case 0xA1F9:
+        return int(IVgt + 2);
+    case 0xA1FA:
+        return int(IVgt + 3);
+    case 0xA29F:
+        return int(IVgt + 4);
+    case 0xA2A5:
+        return int(IVgt + 6);
+    case 0xA2A8:
+        return int(IVgt + 7);
+    case 0xA2A9:
+        return int(IVgt + 8);
+    case 0xA094:
+        return int(IScissorExtra + 0);
+    case 0xA095:
+        return int(IScissorExtra + 1);
+    case 0xA0B4:
+        return int(IScissorExtra + 2);
+    case 0xA0B5:
+        return int(IScissorExtra + 3);
+    case 0xA080:
+        return int(IScissorExtra + 4);
+    case 0xA081:
+        return int(IScissorExtra + 5);
+    case 0xA082:
+        return int(IScissorExtra + 6);
+    case 0xA090:
+        return int(IScissorExtra + 7);
+    case 0xA091:
+        return int(IScissorExtra + 8);
+    default:
+        return -1;
+    }
 }
 
 /// The tracked word of an absolute register index (the reverse of TrackedWord).
@@ -197,13 +367,19 @@ int TrackedIndex(u32 word) {
     return -1;
 }
 
+std::atomic<bool> ready_probe{false};
+
 struct State {
     std::array<u32, ITracked> value{};
     std::array<u64, kValidWords> valid{};
+    /// Where the value came from: 0 unknown, 1 an API call on this command buffer, 2 the last
+    /// API value of another command buffer (inheritance). Only the Ready probe fills 2.
+    std::array<u8, ITracked> origin{};
 
     void Clear() {
         value.fill(0);
         valid.fill(0);
+        origin.fill(0);
     }
     bool Has(u32 index) const {
         return (valid[index / 64] >> (index % 64)) & 1;
@@ -211,8 +387,34 @@ struct State {
     void Set(u32 index, u32 v) {
         value[index] = v;
         valid[index / 64] |= u64(1) << (index % 64);
+        origin[index] = 1;
     }
 };
+
+/// The last value each tracked register got from a hooked API call, across command buffers: a
+/// draw may legally inherit state the game set in an earlier buffer. Updated only for writes
+/// attributed to a hooked call (kFoldedWriter writes are stream-only).
+std::array<std::atomic<u32>, ITracked> global_value{};
+std::array<std::atomic<u8>, ITracked> global_valid{};
+bool probe_ready_hooks = false; // set once by Init
+
+void NoteGlobal(u32 index, u32 value) {
+    global_value[index].store(value, std::memory_order_relaxed);
+    global_valid[index].store(1, std::memory_order_release);
+}
+
+/// Fills the words this command buffer did not set from the last API value, so the comparison
+/// can tell "inherited" (usable if the recorder keeps a context state) from "never seen".
+State EffectiveState(const State& in) {
+    State out = in;
+    for (u32 i = 0; i < ITracked; ++i) {
+        if (out.origin[i] == 0 && global_valid[i].load(std::memory_order_acquire) != 0) {
+            out.value[i] = global_value[i].load(std::memory_order_relaxed);
+            out.origin[i] = 2;
+        }
+    }
+    return out;
+}
 
 /// Who last wrote each tracked register on the API side (BB_GNM_SHADOW diagnostics): the hooked
 /// call offset, or kFoldedWriter for packets folded from the stream, and the command buffer.
@@ -227,6 +429,9 @@ void WriteSh(State& state, u32 word, u32 value) {
         state.Set(u32(index), value);
         api_writer[index].store(write_origin, std::memory_order_relaxed);
         api_cb[index].store(write_origin_cb, std::memory_order_relaxed);
+        if (probe_ready_hooks && write_origin != kFoldedWriter) {
+            NoteGlobal(u32(index), value);
+        }
     }
 }
 
@@ -235,7 +440,20 @@ void WriteContext(State& state, u32 word, u32 value) {
         state.Set(u32(index), value);
         api_writer[index].store(write_origin, std::memory_order_relaxed);
         api_cb[index].store(write_origin_cb, std::memory_order_relaxed);
+        if (probe_ready_hooks && write_origin != kFoldedWriter) {
+            NoteGlobal(u32(index), value);
+        }
     }
+}
+
+/// A read-modify-write of the low bits of one tracked word (VGT_DMA_BASE_HI).
+void WriteContextBits(State& state, u32 word, u32 value, u32 mask) {
+    const int index = ContextIndex(word);
+    if (index < 0) {
+        return;
+    }
+    const u32 merged = (state.value[index] & ~mask) | (value & mask);
+    WriteContext(state, word, merged);
 }
 
 void WriteUconfig(State& state, u32 word, u32 value) {
@@ -243,10 +461,24 @@ void WriteUconfig(State& state, u32 word, u32 value) {
         state.Set(IPrimitive, value);
         api_writer[IPrimitive].store(write_origin, std::memory_order_relaxed);
         api_cb[IPrimitive].store(write_origin_cb, std::memory_order_relaxed);
+        if (probe_ready_hooks && write_origin != kFoldedWriter) {
+            NoteGlobal(IPrimitive, value);
+        }
     } else if (word == 0xC24D) {
         state.Set(IInstances, value);
         api_writer[IInstances].store(write_origin, std::memory_order_relaxed);
         api_cb[IInstances].store(write_origin_cb, std::memory_order_relaxed);
+        if (probe_ready_hooks && write_origin != kFoldedWriter) {
+            NoteGlobal(IInstances, value);
+        }
+    } else if (word == 0xC24C) {
+        // VGT_NUM_INDICES: the probe's source of the index count for drawIndexOffset.
+        state.Set(IVgt + 5, value);
+        api_writer[IVgt + 5].store(write_origin, std::memory_order_relaxed);
+        api_cb[IVgt + 5].store(write_origin_cb, std::memory_order_relaxed);
+        if (probe_ready_hooks && write_origin != kFoldedWriter) {
+            NoteGlobal(IVgt + 5, value);
+        }
     }
 }
 
@@ -327,13 +559,33 @@ void ApplyPackets(State& state, u64 begin, u64 end) {
             for (u32 k = 0; k < count; ++k) {
                 WriteBanked(state, bank, words[1] + k, words[2 + k]);
             }
+        } else if (op == 0x2A && count >= 1) { // INDEX_TYPE
+            WriteContext(state, 0xA29F, words[1]);
+        } else if (op == 0x26 && count >= 2) { // INDEX_BASE
+            WriteContext(state, 0xA1FA, words[1]);
+            WriteContextBits(state, 0xA1F9, words[2], 0xFFu);
+        } else if (op == 0x2F && count >= 1) { // NUM_INSTANCES
+            WriteUconfig(state, 0xC24D, words[1]);
+        } else if (op == 0x13 && count >= 1) { // INDEX_BUFFER_SIZE
+            WriteUconfig(state, 0xC24C, words[1]);
+        } else if (op == 0x27 && count >= 5) { // DRAW_INDEX_2: max size, base, count, initiator
+            WriteContext(state, 0xA29E, words[1]);
+            WriteContext(state, 0xA1FA, words[2]);
+            WriteContextBits(state, 0xA1F9, words[3], 0xFFu);
+            WriteUconfig(state, 0xC24C, words[4]);
+        } else if (op == 0x2D && count >= 1) { // DRAW_INDEX_AUTO
+            WriteUconfig(state, 0xC24C, words[1]);
+        } else if (op == 0x35 && count >= 3) { // DRAW_INDEX_OFFSET_2
+            WriteUconfig(state, 0xC24C, words[3]);
         }
         at += u64(dwords) * 4;
     }
 }
 
-constexpr u32 kSnapshotCount = 1 << 17;
-constexpr u32 kSnapshotMask = kSnapshotCount - 1;
+constexpr u32 kSnapshotCountShadow = 1 << 17;
+constexpr u32 kSnapshotCountProbe = 1 << 16;
+u32 snapshot_count = kSnapshotCountShadow;
+u32 snapshot_mask = kSnapshotCountShadow - 1;
 constexpr u32 kProbes = 8;
 
 struct Example {
@@ -380,6 +632,8 @@ std::atomic<u64> hook_cycles{0};
 std::atomic<u64> hook_samples{0};
 std::atomic<u64> user_data_applied{0};
 std::atomic<u64> user_data_rejected{0};
+std::atomic<u64> probe_calls{0};
+std::atomic<u64> probe_fold_skipped{0};
 
 std::atomic<u64> pm4_draws{0};
 std::atomic<u64> compared{0};
@@ -390,18 +644,147 @@ std::atomic<u64> unmatched_by_op[256];
 GroupStat group_stats[GCount];
 Example examples[GCount];
 
+// ---- BB_GNM_READY_PROBE: field coverage of the draws BbGnmReady admitted -----------------------
+struct ProbeStat {
+    std::atomic<u64> draws{0};          ///< Ready draws with an API snapshot
+    std::atomic<u64> full{0};           ///< every group known and equal (inheritance allowed)
+    std::atomic<u64> full_strict{0};    ///< every group written on this command buffer
+    std::atomic<u64> inherited{0};      ///< draws that needed a word from another command buffer
+    std::atomic<u64> unmatched{0};      ///< Ready draws with no API snapshot (draw call not hooked)
+    std::atomic<u64> group_complete[PGCount];
+    std::atomic<u64> words_ok[PGCount];
+    std::atomic<u64> words_inherited[PGCount];
+    std::atomic<u64> words_unknown[PGCount];
+    std::atomic<u64> words_mismatch[PGCount];
+    std::atomic<u64> cause_inline[PGCount];  ///< draws with a word no API call wrote
+    std::atomic<u64> cause_changed[PGCount]; ///< draws with a packet changed after the call
+    std::atomic<u64> cause_writer[PGCount];  ///< draws with a known hooked writer that disagrees
+};
+ProbeStat probe_stat;
+
+/// Per group, the tracked words that belong to it (ranges; program and user data interleave).
+struct ProbeRange {
+    u32 first;
+    u32 count;
+};
+constexpr ProbeRange kProbeRanges[PGCount][4] = {
+    {{0, 4}, {20, 4}, {0, 0}, {0, 0}},                     // PGProgram
+    {{4, 16}, {24, 16}, {0, 0}, {0, 0}},                   // PGUserData
+    {{IBlend, 8}, {IColorControl, 1}, {IBlendConst, 4}, {0, 0}}, // PGBlend
+    {{IDepthControl, 1}, {IDepthExtra, 6}, {0, 0}, {0, 0}},      // PGDepth
+    {{IDepthExtra + 6, 2}, {IRaster, 6}, {0, 0}, {0, 0}},        // PGRaster
+    {{IPrimitive, 1}, {IInstances, 1}, {IVgt, 9}, {0, 0}},       // PGVertex
+    {{IColor, int(kColorTracked)}, {ITargetMask, 1}, {IShaderMask, 1}, {0, 0}}, // PGColorTargets
+    {{IDepth, int(kDepthTracked)}, {0, 0}, {0, 0}, {0, 0}},      // PGDepthTarget
+    {{IViewport, 6}, {IScissor, 2}, {IScissorExtra, 9}, {0, 0}}, // PGViewportScissor
+    {{0, 0}, {0, 0}, {0, 0}, {0, 0}},                            // PGDrawArgs (special)
+};
+
+/// The top API writers behind probe words that were missing or wrong (per draw, not per word).
+/// (Defined after CauseStat below.)
+
+constexpr u32 kProbeCauseInline = 1;
+constexpr u32 kProbeCauseChanged = 2;
+constexpr u32 kProbeCauseWriter = 4;
+constexpr u32 kWriterChanged = 0xFFFFFFFFu;
+
+void NoteProbeWriter(u32 writer, u32& seen_mask, u32* seen_writers, u32& seen_count,
+                     u32& group_mask) {
+    if (writer == 0) {
+        seen_mask |= kProbeCauseInline;
+        group_mask |= kProbeCauseInline;
+        return;
+    }
+    if (writer == kWriterChanged) {
+        seen_mask |= kProbeCauseChanged;
+        group_mask |= kProbeCauseChanged;
+        return;
+    }
+    seen_mask |= kProbeCauseWriter;
+    group_mask |= kProbeCauseWriter;
+    for (u32 i = 0; i < seen_count; ++i) {
+        if (seen_writers[i] == writer) {
+            return;
+        }
+    }
+    if (seen_count < 8) {
+        seen_writers[seen_count++] = writer;
+    }
+}
+
+/// The draw packet's own arguments (the hook sees the packet the call wrote): validates the
+/// API arguments where the call carries them, and counts what the call does not expose.
+struct DrawArgStat {
+    std::atomic<u64> count_checked{0};
+    std::atomic<u64> count_bad{0};
+    std::atomic<u64> addr_checked{0};
+    std::atomic<u64> addr_bad{0};
+    std::atomic<u64> offset_calls{0}; ///< drawIndexOffset: the count/offset live in the packet
+};
+DrawArgStat draw_args;
+
+void CheckReadyDrawArgs(const Snapshot& snapshot, const u32* words) {
+    const u32 op = snapshot.op;
+    if (op == 0x2D) { // DRAW_INDEX_AUTO: header, count, initiator
+        if (snapshot.kind == 1) {
+            draw_args.count_checked.fetch_add(1, std::memory_order_relaxed);
+            if (words[1] != snapshot.api_count) {
+                draw_args.count_bad.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return;
+    }
+    if (op == 0x27) { // DRAW_INDEX_2: header, max size, base, address hi, count, initiator
+        draw_args.count_checked.fetch_add(1, std::memory_order_relaxed);
+        if (words[4] != snapshot.api_count) {
+            draw_args.count_bad.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (snapshot.kind == 2) {
+            draw_args.addr_checked.fetch_add(1, std::memory_order_relaxed);
+            const u64 addr = u64(words[2]) | (u64(words[3]) << 32);
+            if ((snapshot.api_addr & ~u64(1)) != addr) {
+                draw_args.addr_bad.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return;
+    }
+    if (op == 0x35) { // DRAW_INDEX_OFFSET_2: header, max size, offset, count, initiator
+        draw_args.offset_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+
 /// The PM4 packet that wrote each tracked register, and the API function behind it (0 when no
 /// hooked call wrote that packet, 0xFFFFFFFF when it was changed after the call).
 std::atomic<u32> reg_writer[ITracked];
 
-constexpr u32 kWriterChanged = 0xFFFFFFFFu;
 constexpr u32 kCauseSlots = 128;
 struct CauseStat {
     std::atomic<u32> writer{0};
     std::atomic<u64> count{0};
 };
 CauseStat causes[GCount][kCauseSlots];
+CauseStat probe_causes[kCauseSlots];
 std::atomic<u64> why[GCount][3]; // 0 not hooked, 1 hooked but the rule differs, 2 inline/CE
+
+void StoreProbeWriter(u32 writer) {
+    u32 slot = (writer * 2654435761u >> 19) & (kCauseSlots - 1);
+    for (u32 probe = 0; probe < 4; ++probe, slot = (slot + 1) & (kCauseSlots - 1)) {
+        CauseStat& cause = probe_causes[slot];
+        u32 known = cause.writer.load(std::memory_order_relaxed);
+        if (known == writer) {
+            cause.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (known == 0 && cause.writer.compare_exchange_strong(known, writer)) {
+            cause.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (probe == 3) {
+            cause.count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
 
 u64 Mix(u64 value) {
     value ^= value >> 33;
@@ -479,12 +862,12 @@ void NoteExample(Group group, u64 packet, u32 op, u32 index, u32 expected, u32 a
 
 void StoreSnapshot(u64 packet, u64 hash, u32 op, u32 kind, u32 api_count, u64 api_addr, u64 cb,
                    const State& state) {
-    u32 slot = u32(Mix(packet)) & kSnapshotMask;
+    u32 slot = u32(Mix(packet)) & snapshot_mask;
     for (u32 probe = 0; probe < kProbes; ++probe) {
         Snapshot& snapshot = snapshots[slot];
         const u32 seq = snapshot.seq.load(std::memory_order_relaxed);
         if (seq & 1) {
-            slot = (slot + 1) & kSnapshotMask;
+            slot = (slot + 1) & snapshot_mask;
             continue;
         }
         if (snapshot.packet != 0 && !snapshot.consumed) {
@@ -508,12 +891,12 @@ void StoreSnapshot(u64 packet, u64 hash, u32 op, u32 kind, u32 api_count, u64 ap
 }
 
 bool FindSnapshot(u64 packet, u64 hash, Snapshot& out) {
-    u32 slot = u32(Mix(packet)) & kSnapshotMask;
+    u32 slot = u32(Mix(packet)) & snapshot_mask;
     for (u32 probe = 0; probe < kProbes; ++probe) {
         Snapshot& snapshot = snapshots[slot];
         const u32 first = snapshot.seq.load(std::memory_order_acquire);
         if (first & 1) {
-            slot = (slot + 1) & kSnapshotMask;
+            slot = (slot + 1) & snapshot_mask;
             continue;
         }
         if (snapshot.packet == packet && snapshot.hash == hash) {
@@ -530,7 +913,7 @@ bool FindSnapshot(u64 packet, u64 hash, Snapshot& out) {
                 return true;
             }
         }
-        slot = (slot + 1) & kSnapshotMask;
+        slot = (slot + 1) & snapshot_mask;
     }
     return false;
 }
@@ -584,7 +967,8 @@ void ScanForDraw(DcbState& dcb, u64 before, u64 after, u32 kind, u32 api_count, 
         const u32 op = (header >> 8) & 0xFF;
         if (IsDraw(op)) {
             StoreSnapshot(at, PacketHash(reinterpret_cast<const u32*>(at), words), op, kind,
-                          api_count, api_addr, dcb.cb, dcb.state);
+                          api_count, api_addr, dcb.cb,
+                          probe_ready_hooks ? EffectiveState(dcb.state) : dcb.state);
             return;
         }
         at += u64(words) * 4;
@@ -638,6 +1022,53 @@ void RecordCallImpl(u64 offset, u64 cb, const u64* args, u64 before, u64 after) 
         write_origin = kFoldedWriter;
         write_origin_cb = cb;
         ApplyPackets(dcb->state, dcb->last_end, before);
+    }
+    if (probe_ready_hooks) {
+        // BB_GNM_READY_PROBE: every hooked command buffer method is a capture point; the packets
+        // the call wrote are the API's own state writes, so fold them verbatim. Draw calls only
+        // publish the snapshot (the draw packet itself is not state a recorder has to replay).
+        write_origin = u32(offset);
+        write_origin_cb = cb;
+        probe_calls.fetch_add(1, std::memory_order_relaxed);
+        switch (offset) {
+        case 0x10760c0: { // allocateFromCommandBuffer: the caller fills the block later
+            const u32 shift = u32(args[2]) & 31;
+            const u64 size = (u64(args[1]) + 3) & ~u64(3);
+            const u64 align = shift <= 16 ? u64(1) << shift : 0;
+            const u64 begin = align != 0 ? (before + 8 + align - 1) & ~(align - 1) : 0;
+            if (begin >= before + 8 && size != 0 && size <= (1u << 16) && begin + size <= after) {
+                dcb->fill_begin = begin;
+                dcb->fill_end = begin + size;
+                dcb->fill_pending = true;
+            }
+            dcb->last_end = after;
+            return;
+        }
+        case 0x10740a0: // drawIndex (indices copied into the command buffer)
+            ScanForDraw(*dcb, before, after, 3, u32(args[1]), 0);
+            dcb->last_end = after;
+            return;
+        case 0x10741b0: // drawIndexAuto
+            ScanForDraw(*dcb, before, after, 1, u32(args[1]), 0);
+            dcb->last_end = after;
+            return;
+        case 0x1074360: // drawIndex
+            ScanForDraw(*dcb, before, after, 2, u32(args[1]), args[2]);
+            dcb->last_end = after;
+            return;
+        case 0x1074420: // drawIndexOffset
+            ScanForDraw(*dcb, before, after, 4, 0, 0);
+            dcb->last_end = after;
+            return;
+        default:
+            if (after > before && after - before <= (1u << 20) && (before & 3) == 0) {
+                ApplyPackets(dcb->state, before, after);
+            } else if (after > before) {
+                probe_fold_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+            dcb->last_end = after;
+            return;
+        }
     }
     write_origin = u32(offset);
     write_origin_cb = cb;
@@ -827,7 +1258,8 @@ void CheckDrawArgs(const Snapshot& snapshot, const u32* words, u64 packet, bool&
     }
     if ((snapshot.kind == 2 || snapshot.kind == 3) && op == 0x27) { // DRAW_INDEX_2
         const u32 expected_count = snapshot.api_count;
-        const u32 actual_count = words[1];
+        // DRAW_INDEX_2: max size, base low, base high, index count, draw initiator.
+        const u32 actual_count = words[4];
         group_stats[GDrawArgs].checks.fetch_add(1, std::memory_order_relaxed);
         if (expected_count != actual_count) {
             group_stats[GDrawArgs].mismatches.fetch_add(1, std::memory_order_relaxed);
@@ -848,17 +1280,110 @@ void CheckDrawArgs(const Snapshot& snapshot, const u32* words, u64 packet, bool&
     }
 }
 
+/// BB_GNM_READY_PROBE: one Ready-admitted draw against its API-time snapshot. Counts per group
+/// how many draws have every word known (this command buffer or inherited) and equal to PM4,
+/// and attributes every unknown or differing word to the last writer of the PM4 packet.
+void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* regs) {
+    const State& state = snapshot.state;
+    probe_stat.draws.fetch_add(1, std::memory_order_relaxed);
+    bool full = true;
+    bool full_strict = true;
+    bool used_inherited = false;
+    u32 seen_mask = 0;
+    u32 seen_writers[8]{};
+    u32 seen_count = 0;
+    for (u32 group = 0; group < PGCount; ++group) {
+        if (group == PGDrawArgs) {
+            // The hook sees the packet the draw call wrote: its arguments are available by
+            // construction. The API-vs-packet agreement is reported separately.
+            probe_stat.group_complete[PGDrawArgs].fetch_add(1, std::memory_order_relaxed);
+            CheckReadyDrawArgs(snapshot, words);
+            continue;
+        }
+        bool ok = true;
+        bool ok_strict = true;
+        u32 group_cause = 0;
+        for (const ProbeRange& range : kProbeRanges[group]) {
+            for (u32 i = 0; i < range.count; ++i) {
+                const u32 index = range.first + i;
+                const u8 origin = state.origin[index];
+                if (origin == 0) {
+                    probe_stat.words_unknown[group].fetch_add(1, std::memory_order_relaxed);
+                    NoteProbeWriter(reg_writer[index].load(std::memory_order_relaxed), seen_mask,
+                                    seen_writers, seen_count, group_cause);
+                    ok = false;
+                    ok_strict = false;
+                    continue;
+                }
+                if (state.value[index] != regs[TrackedWord(index)]) {
+                    probe_stat.words_mismatch[group].fetch_add(1, std::memory_order_relaxed);
+                    NoteProbeWriter(reg_writer[index].load(std::memory_order_relaxed), seen_mask,
+                                    seen_writers, seen_count, group_cause);
+                    ok = false;
+                    ok_strict = false;
+                    continue;
+                }
+                probe_stat.words_ok[group].fetch_add(1, std::memory_order_relaxed);
+                if (origin == 2) {
+                    probe_stat.words_inherited[group].fetch_add(1, std::memory_order_relaxed);
+                    used_inherited = true;
+                    ok_strict = false;
+                }
+            }
+        }
+        if (ok) {
+            probe_stat.group_complete[group].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            full = false;
+        }
+        if (!ok_strict) {
+            full_strict = false;
+        }
+        if ((group_cause & kProbeCauseInline) != 0) {
+            probe_stat.cause_inline[group].fetch_add(1, std::memory_order_relaxed);
+        }
+        if ((group_cause & kProbeCauseChanged) != 0) {
+            probe_stat.cause_changed[group].fetch_add(1, std::memory_order_relaxed);
+        }
+        if ((group_cause & kProbeCauseWriter) != 0) {
+            probe_stat.cause_writer[group].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (full) {
+        probe_stat.full.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (full_strict) {
+        probe_stat.full_strict.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (used_inherited) {
+        probe_stat.inherited.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 i = 0; i < seen_count; ++i) {
+        StoreProbeWriter(seen_writers[i]);
+    }
+}
+
 } // namespace
 
 bool Enabled() {
     return enabled.load(std::memory_order_relaxed);
 }
 
+bool ReadyProbeEnabled() {
+    return ready_probe.load(std::memory_order_relaxed);
+}
+
 void Init(unsigned char* image, std::uint64_t size) {
-    if (!bb_env_on("BB_GNM_SHADOW")) {
+    const bool shadow_on = bb_env_on("BB_GNM_SHADOW");
+    const bool probe_on = bb_env_on("BB_GNM_READY_PROBE");
+    if (!shadow_on && !probe_on) {
         return;
     }
-    snapshots = std::make_unique<Snapshot[]>(kSnapshotCount);
+    ready_probe.store(probe_on, std::memory_order_relaxed);
+    probe_ready_hooks = probe_on;
+    snapshot_count = probe_on ? kSnapshotCountProbe : kSnapshotCountShadow;
+    snapshot_mask = snapshot_count - 1;
+    snapshots = std::make_unique<Snapshot[]>(snapshot_count);
     user_data_valid = false;
     // setPointerInUserData reads a 16-entry u16 table of SPI_SHADER_USER_DATA bases. It is an
     // argument of the API call, not PM4: read its address once from the wrapper's own code.
@@ -920,7 +1445,7 @@ void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* arg
 }
 
 void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
-                 const std::uint32_t* reg_array) {
+                 const std::uint32_t* reg_array, bool ready_admitted) {
     if (!enabled.load(std::memory_order_relaxed) || words == nullptr) {
         return;
     }
@@ -934,6 +1459,15 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
     if (!FindSnapshot(packet, PacketHash(words, count), snapshot)) {
         unmatched_pm4.fetch_add(1, std::memory_order_relaxed);
         unmatched_by_op[op & 0xFF].fetch_add(1, std::memory_order_relaxed);
+        if (ready_probe.load(std::memory_order_relaxed) && ready_admitted) {
+            probe_stat.unmatched.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (probe_ready_hooks) {
+        if (ready_admitted) {
+            CompareReadyProbe(snapshot, words, reg_array);
+        }
         return;
     }
     compared.fetch_add(1, std::memory_order_relaxed);
@@ -984,8 +1518,89 @@ void NoteHookCost(std::uint64_t cycles) {
     hook_samples.fetch_add(1, std::memory_order_relaxed);
 }
 
+void ReportReadyProbe(double tsc_hz) {
+    const u64 draws = probe_stat.draws.exchange(0);
+    const u64 full = probe_stat.full.exchange(0);
+    const u64 full_strict = probe_stat.full_strict.exchange(0);
+    const u64 inherited = probe_stat.inherited.exchange(0);
+    const u64 unmatched = probe_stat.unmatched.exchange(0);
+    const u64 calls = probe_calls.exchange(0);
+    const u64 cycles = hook_cycles.exchange(0);
+    const u64 samples = hook_samples.exchange(0);
+    const u64 skipped = probe_fold_skipped.exchange(0);
+    const auto pct = [&](u64 n) { return draws ? 100.0 * double(n) / double(draws) : 0.0; };
+    std::printf("Gnm ready probe: %llu Ready-admitted draws with an API snapshot, %llu full API "
+                "state (%.2f%%), %llu without inheritance (%.2f%%), %llu used inheritance; "
+                "%llu Ready draws had no API snapshot; %llu hooked calls, %llu ranges not folded\n",
+                (unsigned long long)draws, (unsigned long long)full, pct(full),
+                (unsigned long long)full_strict, pct(full_strict), (unsigned long long)inherited,
+                (unsigned long long)unmatched, (unsigned long long)calls,
+                (unsigned long long)skipped);
+    if (samples != 0 && tsc_hz > 0.0) {
+        const double ns = double(cycles) / double(samples) / tsc_hz * 1.0e9;
+        const double per_ready = draws ? double(cycles) * 16.0 / double(draws) / tsc_hz * 1.0e6
+                                       : 0.0;
+        std::printf("  hook cost: %.1f ns per sampled call (1 in 16; %llu samples), "
+                    "%.3f us per Ready would-be draw\n",
+                    ns, (unsigned long long)samples, per_ready);
+    }
+    for (u32 group = 0; group < PGCount; ++group) {
+        const u64 complete = probe_stat.group_complete[group].exchange(0);
+        const u64 ok = probe_stat.words_ok[group].exchange(0);
+        const u64 inh = probe_stat.words_inherited[group].exchange(0);
+        const u64 unknown = probe_stat.words_unknown[group].exchange(0);
+        const u64 mismatch = probe_stat.words_mismatch[group].exchange(0);
+        const u64 c_inline = probe_stat.cause_inline[group].exchange(0);
+        const u64 c_changed = probe_stat.cause_changed[group].exchange(0);
+        const u64 c_writer = probe_stat.cause_writer[group].exchange(0);
+        std::printf("  %-20s complete %llu of %llu (%5.1f%%); words ok %llu, inherited %llu, "
+                    "unknown %llu, differ %llu; draws cut: no API writer %llu, changed after the "
+                    "call %llu, hooked writer differs %llu\n",
+                    ProbeGroupName[group], (unsigned long long)complete,
+                    (unsigned long long)draws, pct(complete), (unsigned long long)ok,
+                    (unsigned long long)inh, (unsigned long long)unknown,
+                    (unsigned long long)mismatch, (unsigned long long)c_inline,
+                    (unsigned long long)c_changed, (unsigned long long)c_writer);
+    }
+    struct CauseRow {
+        u32 writer;
+        u64 count;
+    };
+    CauseRow rows[kCauseSlots];
+    u32 row_count = 0;
+    for (u32 slot = 0; slot < kCauseSlots; ++slot) {
+        const u64 count = probe_causes[slot].count.exchange(0, std::memory_order_relaxed);
+        if (count != 0) {
+            rows[row_count++] = {probe_causes[slot].writer.load(std::memory_order_relaxed), count};
+        }
+    }
+    std::sort(rows, rows + row_count,
+              [](const CauseRow& a, const CauseRow& b) { return a.count > b.count; });
+    if (row_count != 0) {
+        std::printf("  top writers of words that are missing or differ (draws):\n");
+    }
+    for (u32 i = 0; i < row_count && i < 8; ++i) {
+        const char* desc = BbGnmHooks::FunctionDesc(rows[i].writer);
+        std::printf("    %#07x %-58s %llu draws\n", rows[i].writer, desc ? desc : "",
+                    (unsigned long long)rows[i].count);
+    }
+    std::printf("  draw args from the call's own packet: count checked %llu, differs %llu; "
+                "address checked %llu, differs %llu; drawIndexOffset calls %llu (count/offset in "
+                "the packet)\n",
+                (unsigned long long)draw_args.count_checked.exchange(0),
+                (unsigned long long)draw_args.count_bad.exchange(0),
+                (unsigned long long)draw_args.addr_checked.exchange(0),
+                (unsigned long long)draw_args.addr_bad.exchange(0),
+                (unsigned long long)draw_args.offset_calls.exchange(0));
+    std::fflush(stdout);
+}
+
 void Report(double tsc_hz) {
     if (!enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (probe_ready_hooks) {
+        ReportReadyProbe(tsc_hz);
         return;
     }
     const u64 draws = api_draws.exchange(0);
@@ -1162,7 +1777,11 @@ void Report(double tsc_hz) {
 #if defined(BB_GNM_STATE_TEST)
 namespace Test {
 void Reset() {
-    snapshots = std::make_unique<Snapshot[]>(kSnapshotCount);
+    snapshot_count = kSnapshotCountShadow;
+    snapshot_mask = snapshot_count - 1;
+    ready_probe.store(false);
+    probe_ready_hooks = false;
+    snapshots = std::make_unique<Snapshot[]>(snapshot_count);
     for (DcbState& dcb : dcbs) {
         dcb.used.store(0, std::memory_order_relaxed);
         dcb.cb = 0;
@@ -1207,6 +1826,35 @@ void Reset() {
             count.store(0);
         }
     }
+    for (auto& value : global_valid) {
+        value.store(0);
+    }
+    for (auto& slot : probe_causes) {
+        slot.writer.store(0);
+        slot.count.store(0);
+    }
+    probe_calls.store(0);
+    probe_fold_skipped.store(0);
+    probe_stat.draws.store(0);
+    probe_stat.full.store(0);
+    probe_stat.full_strict.store(0);
+    probe_stat.inherited.store(0);
+    probe_stat.unmatched.store(0);
+    for (u32 i = 0; i < PGCount; ++i) {
+        probe_stat.group_complete[i].store(0);
+        probe_stat.words_ok[i].store(0);
+        probe_stat.words_inherited[i].store(0);
+        probe_stat.words_unknown[i].store(0);
+        probe_stat.words_mismatch[i].store(0);
+        probe_stat.cause_inline[i].store(0);
+        probe_stat.cause_changed[i].store(0);
+        probe_stat.cause_writer[i].store(0);
+    }
+    draw_args.count_checked.store(0);
+    draw_args.count_bad.store(0);
+    draw_args.addr_checked.store(0);
+    draw_args.addr_bad.store(0);
+    draw_args.offset_calls.store(0);
 }
 void SetEnabled(bool value) {
     enabled.store(value);

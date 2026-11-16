@@ -81,6 +81,10 @@ void EndDraw() noexcept;
 bool HasAdmittedDraw() noexcept;
 u64 CurrentRequiredSeq() noexcept;
 
+/// The same admission checks as BeginDraw, without taking the thread-local slot: the Ready probe
+/// asks whether this draw would be admitted, just before the rasterizer records it.
+bool ProbeDrawAdmission(u64 guest_draw_addr, u64 submit_stamp) noexcept;
+
 struct ScopedDraw {
     ScopedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         active = BeginDraw(guest_draw_addr, submit_stamp);
