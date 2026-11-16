@@ -173,6 +173,13 @@ void NotePrepareCall(PrepareSite site, u32 reasons, u32 pending_masks, bool ende
 [[nodiscard]] bool PrepareCountersEnabled() noexcept;
 /// Prints the counters of the window since the last call (BB_SECTIONS; per frame stats window).
 void PrintPrepareCounters();
+/// BB_V2_READY_B_PASS_TRACE: the EndRendering calls between two Ready draws, by caller.
+void NotePassEnd(void* caller) noexcept;
+void PrintPassTrace();
+/// BB_V2_READY_B_STEP_GATE: whether PublishReadyResources has admissions or a modified/written
+/// image to republish, and whether FlushDirtyTables has dirty buckets or an epoch change.
+[[nodiscard]] bool HasPublishWork() noexcept;
+[[nodiscard]] bool HasTableFlushWork() noexcept;
 
 void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] bool SceneMipBiasActive() noexcept;

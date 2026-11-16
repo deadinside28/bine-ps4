@@ -71,12 +71,15 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     V2Ready::NoteReadyDraw(true);
 }
 
+void Rasterizer::UpdateReadyMipBias() {
+    V2Ready::SetSceneMipBiasActive(!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler &&
+                                   upscaler->SceneMipBias() != 0.0f);
+}
+
 u32 Rasterizer::PublishReadyResources() {
     if (!V2Ready::Available()) {
         return 0;
     }
-    V2Ready::SetSceneMipBiasActive(!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler &&
-                                   upscaler->SceneMipBias() != 0.0f);
     thread_local std::vector<V2Ready::PendingImageSlot> pending_images;
     thread_local std::vector<V2Ready::PendingSamplerSlot> pending_samplers;
     thread_local std::vector<V2Ready::PendingImageSlot> modified_images;

@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (311)
+## Tuning (312)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -394,6 +394,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY` | =0/1/verify/measure (default 0, with BB_SHADER_V2=on): experimental read-only VS/PS Ready path; raw user data and GPU guest-VA/Set 2 reads replace stage-A constants and stage-B descriptors; CE, nested/unbounded SRT, formatted/writable resources, indirect draws, game jitter and pass workers retain the old path; verify counts GPU table misses |
 | `BB_V2_READY_B_GATE_DEFER` | =1 (default 0): the Ready gate prepares only for an epoch change or when this draw's required table sequence is not published yet; other pending work (barriers, admissions, modified targets, page-table copies) is left to the dynamic-state PreparePass, which still runs before the draw is recorded |
 | `BB_V2_READY_B_SKIP_IDLE` | =1 (default 0): V2Ready::PreparePass runs at a render-pass start only when the pending-work or epoch flags say there is something to publish, instead of on every new pass |
+| `BB_V2_READY_B_STEP_GATE` | =1 (default 0): each V2Ready::PreparePass step runs only when its own cheap pending flag says it has work: the page table when the layer has pending maps/traps/uploads, Ready publication when a TId/SId admission or a modified/written image waits, the dirty-table flush when a bucket or the epoch changed |
 | `BB_V2_READY_B_VERTEX_TRIM` | =1 (default 0): a pulled Ready vertex draw skips the per-draw in-place-stream list reset (only the in-place diagnostic reads it); the vertex-buffer count is still reset so a stale binding cannot rebase firstVertex |
 | `BB_V2_READY_IMAGES` | =0/1 (default 1 when BB_V2_READY is active): allow admitted pre-registered sampled images/samplers on Ready draws; =0 restricts Ready to the image-less subset |
 | `BB_V2_READY_VERTEX_PULL` | =0/1 (default 0, with BB_V2_READY): a Ready vertex module loads its fetch-shader attributes itself through the guest page table (V# read and data/number format decoded at run time) instead of Vulkan vertex input; the draw resolves and binds no vertex buffers. Only while every V# of the draw uses a decoded format (8..32-bit unorm/snorm/scaled/int, float 16/32, 10_11_11) |
@@ -435,7 +436,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (366)
+## Diagnostics (367)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -781,6 +782,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_MATERIAL_TRACE` | =1 (with BB_V2_COST=1): count the distinct material identities among the material memo's misses, the entries found but invalidated, and the distinct bindless release epochs, to tell a varied scene or a wiped cache from a key that still changes per draw |
 | `BB_V2_MOTION_LOG` | =1: print the v2 motion plan's camera layout, slots and the extracted projection of the first draws that have one, and the instance/bone/procedural flags |
 | `BB_V2_READY_B_COUNTERS` | =1 (diagnostic, default 0): per frame-stats window, why V2Ready::PreparePass was called (pass start/pending/epoch), what its steps changed (page table, admissions, dirty tables, barriers), how many passes it ended, and the ns/call of each step |
+| `BB_V2_READY_B_PASS_TRACE` | =1 (diagnostic, default 0): per frame-stats window, how many render passes ended between two Ready draws and the caller of each EndRendering, to tell the game's own transfers and dispatches from the Ready path |
 | `BB_V2_READY_LOG` | =1: diagnostic log for BB_V2_READY gate, GPU table updates, and fallback reasons |
 | `BB_V2_READY_WRITE_WAIT_TEST` | =<address hex>/<size> (diagnostic, default off): a CPU fallback of an ordered command write resolves that extra guest range too, so the wait branch runs in a scene whose writes miss every Ready read; 0/0 waits for the newest queued Ready draw whatever it reads |
 | `BB_V2_SERIES_CENSUS` | =1 (with BB_V2_TABLE=1): the distribution of runs of table draws a series could merge, and why a run ends |

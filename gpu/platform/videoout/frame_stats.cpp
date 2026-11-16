@@ -561,6 +561,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         last_ready = ready;
         Vulkan::V2Ready::PrintCpuSummary();
         Vulkan::V2Ready::PrintPrepareCounters();
+        Vulkan::V2Ready::PrintPassTrace();
         Vulkan::V2ReadyReads::PrintSummary();
         if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted()) {
             Vulkan::V2Ready::PrintSummary();
