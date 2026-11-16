@@ -213,6 +213,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // the submission thread published for this packet. Hold it once around the whole draw: the
     // selection used to look it up again, and the second lookup ran 15 lines after the first for
     // the same (guest_draw_addr, submit_stamp). Prepared draws have their own flat data.
+    //
+    // The Ready admission epoch is sampled before the slot: a table epoch reset (a bindless view
+    // release off this thread) between the CP's admission and the record must invalidate this
+    // draw. Sampled after selection it could name the new epoch while the draw's T#/S# were only
+    // registered in the old one, and the GPU would look them up in the reset table (verify miss).
+    const u64 ready_epoch_at_draw = V2Ready::InvalidationEpoch();
     std::optional<BbGameAsync::ScopedDraw> game_async_slot;
     std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
     const u64 slots_start = ready_cpu.enabled ? V2Ready::CpuNow() : 0;
@@ -233,6 +239,38 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (ready_draw) {
         ready_cpu.Note(V2Ready::PhA_Slots, slots_ticks);
         ready_cpu.Note(V2Ready::PhA_Pipeline, pipeline_ticks);
+        // BB_V2_READY_TRACE_UNADMITTED (diagnostic, default off): a Ready pipeline whose stages
+        // read admitted images/samplers was selected for a draw the CP did not admit. That is the
+        // gate hole the cached-pipeline paths can leave open.
+        static const bool trace_unadmitted = bb_env_on("BB_V2_READY_TRACE_UNADMITTED");
+        if (trace_unadmitted) {
+            bool needs_admission = false;
+            for (const auto* stage : pipeline->GetStages()) {
+                if (stage != nullptr &&
+                    pipeline->StageHasReadyResources(u32(stage->sw_stage))) {
+                    needs_admission = true;
+                    break;
+                }
+            }
+            if (needs_admission && !BbGnmReady::HasAdmittedDraw()) {
+                static std::atomic<u32> lines{0};
+                if (lines.fetch_add(1, std::memory_order_relaxed) < 200) {
+                    std::printf("V2 trace unadmitted-ready:");
+                    for (const auto* stage : pipeline->GetStages()) {
+                        if (stage == nullptr) {
+                            continue;
+                        }
+                        std::printf(" stage=%u pgm=%016llx state=%016llx res=%u",
+                                    u32(stage->sw_stage),
+                                    static_cast<unsigned long long>(stage->pgm_hash),
+                                    static_cast<unsigned long long>(
+                                        pipeline->ReadyStageState(u32(stage->sw_stage))),
+                                    u32(pipeline->StageHasReadyResources(u32(stage->sw_stage))));
+                    }
+                    std::printf("\n");
+                }
+            }
+        }
     }
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);
@@ -246,7 +284,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
-    const u64 ready_inv_epoch = pipeline->UsesReady() ? V2Ready::InvalidationEpoch() : 0;
+    const u64 ready_inv_epoch = pipeline->UsesReady() ? ready_epoch_at_draw : 0;
     const u64 ready_req_seq =
         (pipeline->UsesReady() && gnm_ready_slot && gnm_ready_slot->active)
             ? BbGnmReady::CurrentRequiredSeq()
