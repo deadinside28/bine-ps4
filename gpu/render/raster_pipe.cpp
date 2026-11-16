@@ -1647,11 +1647,15 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                             const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
                             u64 ready_inv_epoch, u64 ready_req_seq) {
     BB_SECTION(APostDraw);
-    V2Ready::CpuScope ready_cpu{V2Ready::CpuPost,
-        pipeline && pipeline->UsesReady() && PostDrawThread::OnPostThread()};
+    // BB_SECTIONS: TSC ticks of packing a Ready draw's packet. Post runs on the command thread
+    // with the draw pipe (nested in A) or on the post thread; the share is printed.
+    V2Ready::DrawPhases ready_cpu{V2Ready::CpuPost,
+                                  pipeline && pipeline->UsesReady() && V2Ready::CpuEnabled()};
+    ready_cpu.nested = !PostDrawThread::OnPostThread();
     // The packet build touches the rasterizer's PostDraw scratch (post_draw_rings): the command
     // processor's own thread is the only writer.
     ASSERT(OnStageA());
+    V2Ready::DrawPhases::Phase ph_state{ready_cpu, V2Ready::PhPost_State};
     // BB_INF_TAA_JITTER: the packet's camera shift, decided before its constants are copied.
     const auto* graphics =
         pipeline && !pipeline->IsCompute() ? static_cast<const GraphicsPipeline*>(pipeline)
@@ -1675,6 +1679,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     std::array<u16, Gcn::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
     dirty.ForEachBlock([&](size_t block) { blocks[num_blocks++] = static_cast<u16>(block); });
+    ph_state.End();
+    V2Ready::DrawPhases::Phase ph_rings{ready_cpu, V2Ready::PhPost_Rings};
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
@@ -1835,6 +1841,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                     AlignPacket(v2_root_size[num_stages - 1]);
         }
     }
+    ph_rings.End();
+    V2Ready::DrawPhases::Phase ph_packet{ready_cpu, V2Ready::PhPost_Packet};
     if (cs) {
         size += AlignPacket(sizeof(Gcn::ComputeProgram));
         if (Game::BufferCopyShader() != 0 && !stages.empty() && stages[0] &&
@@ -2011,6 +2019,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
         dirty.Clear();
     }
     draw_pipe->Commit(static_cast<u32>(out - start), resolve);
+    ph_packet.End();
+    V2Ready::DrawPhases::Phase ph_tail{ready_cpu, V2Ready::PhPost_Tail};
     PrintPipeStats();
     if (display_pass) {
         EndSceneJitterFrame();

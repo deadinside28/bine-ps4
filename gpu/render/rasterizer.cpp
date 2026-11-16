@@ -185,7 +185,11 @@ bool Rasterizer::InfDisplayOverride(VAddr address, TemporalUpscaler::Display& di
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared,
                       u64 guest_draw_addr, u64 submit_stamp) {
     BB_SECTION(ADraw);
-    V2Ready::CpuScope ready_cpu{V2Ready::CpuA, ShaderV2::ReadyWanted(), false};
+    // BB_SECTIONS: per-phase TSC ticks of a Ready draw; the accumulator publishes nothing unless
+    // the selected pipeline uses the Ready path (DrawPhases::publish below).
+    V2Ready::DrawPhases ready_cpu{V2Ready::CpuA,
+                                  V2Ready::CpuEnabled() && ShaderV2::ReadyWanted(), false};
+    V2Ready::ActivePhases active_phases{ready_cpu};
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
 
     // bbport: with the draw pipeline this thread only selects the pipeline and hands the draw
@@ -210,16 +214,25 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // the same (guest_draw_addr, submit_stamp). Prepared draws have their own flat data.
     std::optional<BbGameAsync::ScopedDraw> game_async_slot;
     std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
+    const u64 slots_start = ready_cpu.enabled ? V2Ready::CpuNow() : 0;
     if (prepared == nullptr) {
         game_async_slot.emplace(guest_draw_addr, submit_stamp);
     }
     if (guest_draw_addr != 0) {
         gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
     }
+    const u64 slots_ticks = slots_start ? V2Ready::CpuNow() - slots_start : 0;
+    const u64 pipeline_start = ready_cpu.enabled ? V2Ready::CpuNow() : 0;
     const GraphicsPipeline* pipeline =
         pipeline_cache.GetGraphicsPipeline({}, prepared, false);
+    const u64 pipeline_ticks = pipeline_start ? V2Ready::CpuNow() - pipeline_start : 0;
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
-    ready_cpu.keep = pipeline && pipeline->UsesReady() && pipelined;
+    const bool ready_draw = pipeline && pipeline->UsesReady() && pipelined;
+    ready_cpu.publish = ready_draw;
+    if (ready_draw) {
+        ready_cpu.Note(V2Ready::PhA_Slots, slots_ticks);
+        ready_cpu.Note(V2Ready::PhA_Pipeline, pipeline_ticks);
+    }
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);
         draw_prep->Count(used_prepared != nullptr,
@@ -258,7 +271,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset, u64 ready_inv_epoch,
                             u64 ready_req_seq) {
-    V2Ready::CpuScope ready_cpu{V2Ready::CpuB, pipeline && pipeline->UsesReady()};
+    // BB_SECTIONS: per-phase TSC ticks of this Ready draw; the total is published unless the
+    // draw falls back off the Ready path below.
+    V2Ready::DrawPhases ready_cpu{V2Ready::CpuB,
+                                  pipeline && pipeline->UsesReady() && V2Ready::CpuEnabled()};
+    V2Ready::ActivePhases active_phases{ready_cpu};
     auto& ctx = W().draw_bindings;
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
@@ -273,23 +290,27 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     };
     phase(1);
-    std::optional<SettledCensus::Draw> settled_census;
-    if (SettledCensus::Enabled()) {
-        settled_census.emplace();
-    }
-    if (PassMt::Enabled()) {
-        PassMt::NoteDraw();
-        // Before this draw's first BindResources: a generation move during it must reject the
-        // pass this draw opens (a pass's slices are captured after binding).
-        PassMt::NotePassStart(PassGeneration());
-    }
-    FlushForIdleGpu();
-    buffer_cache.NewPacket();
-    if (DrawPipe::OnStageB()) {
-        FrameCapture::Poll();
-        scheduler.PopPendingOperations();
+    {
+        V2Ready::DrawPhases::Phase ph{ready_cpu, V2Ready::PhB_Flush};
+        std::optional<SettledCensus::Draw> settled_census;
+        if (SettledCensus::Enabled()) {
+            settled_census.emplace();
+        }
+        if (PassMt::Enabled()) {
+            PassMt::NoteDraw();
+            // Before this draw's first BindResources: a generation move during it must reject the
+            // pass this draw opens (a pass's slices are captured after binding).
+            PassMt::NotePassStart(PassGeneration());
+        }
+        FlushForIdleGpu();
+        buffer_cache.NewPacket();
+        if (DrawPipe::OnStageB()) {
+            FrameCapture::Poll();
+            scheduler.PopPendingOperations();
+        }
     }
     const auto& regs = Regs();
+    V2Ready::DrawPhases::Phase ph_frame{ready_cpu, V2Ready::PhB_Frame};
     ++work_after_early;
     // Frame generation goes after the display pass's draw, so on leaving this function.
     struct AfterDisplayPass {
@@ -451,6 +472,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         });
     }
     const size_t prepared_before = split_verify ? scheduler.CurrentRecordBytes() : 0;
+    ph_frame.End();
+    V2Ready::DrawPhases::Phase ph_prepare{ready_cpu, V2Ready::PhB_Prepare};
     PrepareRenderState(pipeline, ctx);
     // BB_SKIP_EMPTY_DRAWS=1 (experiment): a draw without a pixel shader, colour targets or a depth
     // or stencil test writes nothing here (the game's depth decompress and resummarize passes:
@@ -475,6 +498,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         ctx.bind_prepared = nullptr;
         return;
     }
+    ph_prepare.End();
+    V2Ready::DrawPhases::Phase ph_gate{ready_cpu, V2Ready::PhB_Gate};
     if (pipeline->UsesReady()) {
         if (V2Ready::Available() && (V2Ready::NeedsEpochSync() || V2Ready::HasPendingWork())) {
             if (scheduler.IsRendering()) {
@@ -488,7 +513,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             if (const GraphicsPipeline* fb = pipeline->NonReadyFallback()) {
                 V2Ready::NoteRecordFallback();
                 pipeline = fb;
-                ready_cpu.keep = false;
+                ready_cpu.publish = false;
                 used_prepared = nullptr;
                 ctx.bind_prepared = nullptr;
                 W().motion_draw = pipeline->GetGraphicsKey().motion_vectors;
@@ -535,6 +560,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     NoteUpscalerDraw(pipeline, ctx);
+    ph_gate.End();
+    V2Ready::DrawPhases::Phase ph_bind{ready_cpu, V2Ready::PhB_Bind};
     const PreparedDraw* draw_prepared = ctx.bind_prepared;
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
@@ -563,6 +590,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         read_draw = {};
         return;
     }
+    ph_bind.End();
+    V2Ready::DrawPhases::Phase ph_begin{ready_cpu, V2Ready::PhB_Begin};
     // bbport frame debugger: hide this draw, or isolate one. A display pass always goes through:
     // skipping it would leave the presented image unchanged. The key is computed only while a
     // capture or a filter is on (`WantsDraws` is two relaxed loads otherwise).
@@ -636,6 +665,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     phase(4);
     const auto& state = BeginRendering(pipeline, ctx);
     CutPendingPassBefore(state);
+    ph_begin.End();
+    V2Ready::DrawPhases::Phase ph_vertex{ready_cpu, V2Ready::PhB_Vertex};
 
     // BB_V2_READY_VERTEX_PULL: the vertex module loads its attributes itself; no vertex buffer
     // is resolved, bound or noted for this draw.
@@ -697,6 +728,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (VertexInPlaceDiag() && !W().in_place_streams.empty()) {
         NoteInPlaceVertexReads(pipeline, is_indexed, index_offset);
     }
+    ph_vertex.End();
+    V2Ready::DrawPhases::Phase ph_dynamic{ready_cpu, V2Ready::PhB_Dynamic};
 
     if (ctx.needs_barrier) {
         runtime.FlushBarriers();
@@ -746,6 +779,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 first_instance = instance_offset;
     BeginDraw(pipeline, state, is_indexed,
               regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx);
+    ph_dynamic.End();
+    V2Ready::DrawPhases::Phase ph_census{ready_cpu, V2Ready::PhB_Census};
 
     if (DrawCensus::Enabled()) {
         NoteDrawCensus(pipeline, state, census_pass_begins, is_indexed, vertex_offset,
@@ -754,6 +789,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (V2Series::CensusEnabled()) {
         NoteV2SeriesCensus(pipeline, scheduler.WillBeginRendering(state), ctx);
     }
+    ph_census.End();
+    V2Ready::DrawPhases::Phase ph_draw{ready_cpu, V2Ready::PhB_Draw};
 
     // The handle is taken where the draw is recorded: a deferred compile may still run.
     const Pipeline* const pipe = pipeline;
@@ -863,6 +900,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     // bbport: the game's AO is drawn (either path); VBAO overwrites its target (docs/vbao.md).
+    ph_draw.End();
+    V2Ready::DrawPhases::Phase ph_post{ready_cpu, V2Ready::PhB_Post};
     if (ps_info && Vbao::AoShader(ps_info->pgm_hash)) {
         // The G-buffer normals the game's SSAO reads (its texture 1): the normal-map detail.
         VideoCore::ImageId normals{};
@@ -971,6 +1010,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
 
     BB_SECTION(Kick);
+    ph_post.End();
+    V2Ready::DrawPhases::Phase ph_kick{ready_cpu, V2Ready::PhB_Kick};
     ResetBindings(false, ctx);
     scheduler.KickRecording();
 }

@@ -24,6 +24,7 @@
 #include "render/v2_series.h"
 #include "render/v2_set_skip.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_cpu.h"
 
 namespace Vulkan {
 
@@ -440,16 +441,19 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         draw_jitter = upscaler->Jitter();
     }
     const RenderState& draw_state = state;
-    if (V2Ready::Available() &&
-        (!scheduler.IsRendering() || scheduler.WillBeginRendering(draw_state) ||
-         (pipeline->UsesReady() && (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())))) {
-        if (scheduler.IsRendering()) {
-            scheduler.EndRendering();
+    {
+        V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynPrepare};
+        if (V2Ready::Available() &&
+            (!scheduler.IsRendering() || scheduler.WillBeginRendering(draw_state) ||
+             (pipeline->UsesReady() && (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())))) {
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+            // Vertex/index resolution can publish a new mirror into the page table, and Ready
+            // admissions/modified textures can enqueue barriers or table updates. Prepare outside any
+            // active render pass before deciding the pass's dynamic-state and PendingPassCut boundary.
+            V2Ready::PreparePass(*this);
         }
-        // Vertex/index resolution can publish a new mirror into the page table, and Ready
-        // admissions/modified textures can enqueue barriers or table updates. Prepare outside any
-        // active render pass before deciding the pass's dynamic-state and PendingPassCut boundary.
-        V2Ready::PreparePass(*this);
     }
     // A new render pass sets its viewports and scissors again, even when the state tracker has
     // them already: single frames were drawn with the 960x540 viewport of the passes before (the
@@ -457,27 +461,30 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // BB_DYNAMIC_STATE_ALWAYS=1 (diagnostics): all dynamic state again at every draw.
     static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
     const bool pass_starts = scheduler.WillBeginRendering(draw_state);
-    if (pass_starts && scheduler.PendingPassCut()) {
-        // BB_PASS_MT: the deferred segment cut must happen at the pass boundary but before this
-        // draw's dynamic state is recorded, or the new segment's first draws have none
-        // (validation VUID 04876...). EndRendering first: a cut inside an open pass would end the
-        // command buffer with the pass still open.
-        scheduler.EndRendering();
-        scheduler.CutPendingSegmentBeforePass();
-        // A cut that became pending after the draw's vertex/index commands were recorded leaves
-        // them in the previous segment; record them again in the new one.
-        EmitVertexBuffers(ctx);
-        if (is_indexed) {
-            EmitIndexBuffer(ctx);
+    {
+        V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynState};
+        if (pass_starts && scheduler.PendingPassCut()) {
+            // BB_PASS_MT: the deferred segment cut must happen at the pass boundary but before this
+            // draw's dynamic state is recorded, or the new segment's first draws have none
+            // (validation VUID 04876...). EndRendering first: a cut inside an open pass would end the
+            // command buffer with the pass still open.
+            scheduler.EndRendering();
+            scheduler.CutPendingSegmentBeforePass();
+            // A cut that became pending after the draw's vertex/index commands were recorded leaves
+            // them in the previous segment; record them again in the new one.
+            EmitVertexBuffers(ctx);
+            if (is_indexed) {
+                EmitIndexBuffer(ctx);
+            }
         }
+        if (dynamic_always) {
+            scheduler.GetDynamicState().Invalidate();
+            scheduler.InvalidateCommandDedup();
+        } else if (pass_starts) {
+            scheduler.GetDynamicState().InvalidateViewports();
+        }
+        UpdateDynamicStateForDraw(pipeline, is_indexed, ctx);
     }
-    if (dynamic_always) {
-        scheduler.GetDynamicState().Invalidate();
-        scheduler.InvalidateCommandDedup();
-    } else if (pass_starts) {
-        scheduler.GetDynamicState().InvalidateViewports();
-    }
-    UpdateDynamicStateForDraw(pipeline, is_indexed, ctx);
     // BB_DISPLAY_WATCH=1 (diagnostics): every draw into a display buffer, with its sizes and state.
     static const bool display_watch = bb_env("BB_DISPLAY_WATCH") != nullptr;
     // BB_DISPLAY_WATCH_TARGET=addr: also every draw into that color target.
@@ -518,7 +525,10 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     if (PassMt::Enabled()) {
         PassMt::NoteGeneration(PassGeneration());
     }
-    scheduler.BeginRendering(draw_state);
+    {
+        V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynPass};
+        scheduler.BeginRendering(draw_state);
+    }
     if (pass_begins) {
         // A new render pass resolves its attachments and layouts: a memo captured in the old
         // one must not be replayed into it.
@@ -536,7 +546,10 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // dispatch (OcclusionQueries::Suspend), and the driver keeps one set of push constants for
     // compute and graphics. Its 8 bytes over xoffset/yoffset drew single frames shifted by half the
     // screen (docs/Flicker_2026-10-18.ru.md).
-    RecordDrawBindings(*pipeline, ctx);
+    {
+        V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynPush};
+        RecordDrawBindings(*pipeline, ctx);
+    }
     if (split_verify) {
         CheckDrawSplit(ctx);
     }

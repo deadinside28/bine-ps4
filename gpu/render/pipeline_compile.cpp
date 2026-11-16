@@ -59,6 +59,7 @@ extern char** environ;
 #include "render/shader_capture.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_cpu.h"
 #include "render/v2_float_modes.h"
 #include "render/vk_draw_prep.h"
 #include "shader/info.h"
@@ -178,7 +179,10 @@ void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared,
                                                            bool indirect) {
+    V2Ready::DrawPhases::Phase ph_select{V2Ready::Active(), V2Ready::PhA_Select};
     const GraphicsPipeline* pipeline = GetGraphicsPipelineImpl(params, prepared, indirect);
+    ph_select.End();
+    V2Ready::DrawPhases::Phase ph_fallback{V2Ready::Active(), V2Ready::PhA_Fallback};
     if (pipeline != nullptr && pipeline->UsesReady() && pipeline->NonReadyFallback() == nullptr) {
         EnsureNonReadyFallback(pipeline, params, indirect);
     }

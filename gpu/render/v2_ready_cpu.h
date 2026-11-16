@@ -3,41 +3,213 @@
 #pragma once
 #include <array>
 #include <atomic>
-#include <ctime>
 #include "common/types.h"
 #include "bbport_sections.h"
 
-namespace Vulkan::V2Ready {
-enum CpuPart { CpuA, CpuPost, CpuB, CpuCount };
-inline std::array<std::atomic<u64>, CpuCount> cpu_ns{}, cpu_samples{};
-
-/// Sample thread CPU time only under BB_SECTIONS. Blocking waits are excluded and the two
-/// clock reads are paid once in 64 calls; ordinary FPS runs perform no clock reads.
-struct CpuScope {
-    CpuPart part;
-    bool keep;
-    u64 start = 0;
-    CpuScope(CpuPart part_, bool wanted, bool keep_ = true) : part{part_}, keep{keep_} {
-#ifndef _WIN32
-        static thread_local std::array<u32, CpuCount> serial{};
-        if (wanted && BbSections::Enabled() && (++serial[part] & 63u) == 0) start = Now();
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
 #endif
-    }
-    ~CpuScope() {
-        if (start && keep) {
-            cpu_ns[part].fetch_add(Now() - start, std::memory_order_relaxed);
-            cpu_samples[part].fetch_add(1, std::memory_order_relaxed);
+
+namespace Vulkan::V2Ready {
+/// The three CPU parts of a Ready draw: stage A (Rasterizer::Draw), the packing of its packet
+/// (PostDrawOn, stage A or the post thread), and stage B (Rasterizer::DrawRecord).
+enum CpuPart { CpuA, CpuPost, CpuB, CpuCount };
+
+/// Phases inside those parts, contiguous per part (see PhaseBegin/PhaseEnd).
+enum CpuPhase : u32 {
+    // A: everything before the draw is handed over.
+    PhA_Slots,       ///< BbGameAsync/BbGnmReady ScopedDraw lookups
+    PhA_Pipeline,    ///< PipelineCache::GetGraphicsPipeline (selection, gate, prepared check)
+    // Post: the packet build in PostDrawOn.
+    PhPost_State,    ///< jitter, display pass, dynamic-state epoch, dirty blocks
+    PhPost_Rings,    ///< per-stage constant ring and v2 SRT root collection
+    PhPost_Packet,   ///< Begin and the memcpy of the packet, blocks, stages, V#s
+    PhPost_Tail,     ///< NoteRegsSent, Commit, per-window stats
+    // B: the blocks of DrawRecord.
+    PhB_Flush,       ///< FlushForIdleGpu, NewPacket, Poll, PopPendingOperations
+    PhB_Frame,       ///< display pass and frame boundary, upscaler, prompts, skips
+    PhB_Prepare,     ///< PrepareRenderState and the empty-draw check
+    PhB_Gate,        ///< V2Ready PreparePass/RecordAllowed and the NonReady fallback
+    PhB_Bind,        ///< BindResources (descriptors, textures, constant ring)
+    PhB_Begin,       ///< BeginRendering, CutPendingPassBefore, the debug/TAA checks before them
+    PhB_Vertex,      ///< vertex/index resolve and emit, vertex-pull input
+    PhB_Dynamic,     ///< barriers, ScaleToTarget, motion, BeginDraw (dynamic state, push data)
+    PhB_Census,      ///< DrawCensus and the v2 series census
+    PhB_Draw,        ///< the vkCmdDraw (or the multi-draw merge) and its record call
+    PhB_Post,        ///< VBAO, frame capture, BB_DRAW_WATCH after the draw
+    PhB_Kick,        ///< ResetBindings and KickRecording
+    // Inside PhB_Dynamic (BeginDraw): shown as its own line, not part of B's flat sum.
+    PhB_DynPrepare,  ///< V2Ready::PreparePass at the pass start
+    PhB_DynState,    ///< dynamic state update (viewports, scissors, pipeline bind)
+    PhB_DynPass,     ///< scheduler.BeginRendering of the pass
+    PhB_DynPush,     ///< RecordDrawBindings: V2Ready push data and descriptor writes
+    // Inside PhA_Pipeline (GetGraphicsPipeline): its own line, not part of A's flat sum.
+    PhA_Select,      ///< GetGraphicsPipelineImpl: the key and the pipeline lookup
+    PhA_Fallback,    ///< EnsureNonReadyFallback: building the draw's non-Ready pipeline
+    PhCount,
+};
+
+inline constexpr u32 PhaseBegin[CpuCount] = {PhA_Slots, PhPost_State, PhB_Flush};
+inline constexpr u32 PhaseEnd[CpuCount] = {PhA_Pipeline + 1, PhPost_Tail + 1, PhB_Kick + 1};
+
+inline constexpr const char* CpuPartNames[CpuCount] = {"A", "post", "B"};
+inline constexpr const char* CpuPhaseNames[PhCount] = {
+    "slots",   "pipeline",
+    "state",   "rings",   "packet",  "tail",
+    "flush",   "frame",   "prepare", "gate",  "bind",    "begin",  "vertex",
+    "dynamic", "census",  "draw",    "post",  "kick",
+    "dyn prepare", "dyn state", "dyn pass", "dyn push",
+    "select", "fallback",
+};
+inline constexpr u32 PhB_DynFirst = PhB_DynPrepare;
+inline constexpr u32 PhB_DynEnd = PhB_DynPush + 1;
+inline constexpr u32 PhA_SubFirst = PhA_Select;
+inline constexpr u32 PhA_SubEnd = PhA_Fallback + 1;
+
+/// Raw TSC ticks, published per window by PrintCpuSummary. Only Ready draws of a part are
+/// published: a draw that falls back off the Ready path before it is recorded drops its local
+/// accumulator instead.
+inline std::array<std::atomic<u64>, CpuCount> part_ticks{}, part_samples{}, clock_ticks{},
+    clock_samples{};
+inline std::array<std::atomic<u64>, PhCount> phase_ticks{}, phase_samples{};
+/// Post time spent inside stage A's scope (PostDrawOn ran on the command thread, not on the
+/// post thread), so the A phase table can separate it from the rest.
+inline std::atomic<u64> post_nested_ticks{0};
+
+/// True with BB_SECTIONS=1: the diagnostic costs nothing otherwise. Call sites also check that
+/// the draw uses the Ready path, so an ordinary draw only pays the outer read.
+inline bool CpuEnabled() {
+    return BbSections::Enabled();
+}
+inline u64 CpuNow() {
+    return __rdtsc();
+}
+/// Time stamp counter frequency in Hz, calibrated once (~20 ms of the steady clock).
+u64 TscHz();
+
+/// The CPU cost of one Ready draw on one thread. Phases are added locally (ticks[]) and the
+/// total is published by the destructor; `publish` lets a call site drop a draw that turned out
+/// not to be Ready (stage A) or fell back before it was recorded (stage B).
+struct DrawPhases {
+    struct Phase {
+        DrawPhases* owner = nullptr;
+        u32 id = 0;
+        u64 start = 0;
+        Phase(DrawPhases& owner_, u32 id_) : owner{&owner_}, id{id_} {
+            if (owner->enabled) {
+                start = CpuNow();
+            }
+        }
+        /// A phase of the Ready draw being recorded on this thread, if there is one.
+        Phase(DrawPhases* owner_, u32 id_) : owner{owner_}, id{id_} {
+            if (owner != nullptr && owner->enabled) {
+                start = CpuNow();
+            }
+        }
+        Phase(const Phase&) = delete;
+        Phase& operator=(const Phase&) = delete;
+        void End() {
+            if (start) {
+                owner->ticks[id] += CpuNow() - start;
+                start = 0;
+            }
+        }
+        ~Phase() {
+            End();
+        }
+    };
+
+    CpuPart part;
+    bool enabled;
+    bool publish = true;
+    bool nested = false; ///< Post inside stage A: its ticks are part of A's total too
+    u64 start = 0;
+    std::array<u64, PhCount> ticks; ///< zeroed only when enabled: no per-draw memset otherwise
+
+    DrawPhases(CpuPart part_, bool wanted, bool publish_ = true)
+        : part{part_}, enabled{wanted && CpuEnabled()}, publish{publish_} {
+        if (enabled) {
+            ticks.fill(0);
+            start = CpuNow();
         }
     }
-    static u64 Now() {
-#ifndef _WIN32
-        timespec ts;
-        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-        return u64(ts.tv_sec) * 1000000000u + u64(ts.tv_nsec);
-#else
-        return 0;
-#endif
+    DrawPhases(const DrawPhases&) = delete;
+    DrawPhases& operator=(const DrawPhases&) = delete;
+    void Note(u32 phase, u64 ticks_) {
+        if (enabled && ticks_ != 0) {
+            ticks[phase] += ticks_;
+        }
+    }
+    ~DrawPhases() {
+        if (!enabled) {
+            return;
+        }
+        const u64 total = CpuNow() - start;
+        if (!publish) {
+            return;
+        }
+        part_ticks[part].fetch_add(total, std::memory_order_relaxed);
+        part_samples[part].fetch_add(1, std::memory_order_relaxed);
+        if (nested) {
+            post_nested_ticks.fetch_add(total, std::memory_order_relaxed);
+        }
+        for (u32 phase = PhaseBegin[part]; phase < PhaseEnd[part]; ++phase) {
+            if (ticks[phase] != 0) {
+                phase_ticks[phase].fetch_add(ticks[phase], std::memory_order_relaxed);
+                phase_samples[phase].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        // BeginDraw's blocks are inside PhB_Dynamic: published too, printed on their own line.
+        if (part == CpuB) {
+            for (u32 phase = PhB_DynFirst; phase < PhB_DynEnd; ++phase) {
+                if (ticks[phase] != 0) {
+                    phase_ticks[phase].fetch_add(ticks[phase], std::memory_order_relaxed);
+                    phase_samples[phase].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        // GetGraphicsPipeline's two halves are inside PhA_Pipeline.
+        if (part == CpuA) {
+            for (u32 phase = PhA_SubFirst; phase < PhA_SubEnd; ++phase) {
+                if (ticks[phase] != 0) {
+                    phase_ticks[phase].fetch_add(ticks[phase], std::memory_order_relaxed);
+                    phase_samples[phase].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        // What a pair of reads costs by itself, printed with the samples it is taken from.
+        const u64 first = CpuNow();
+        const u64 second = CpuNow();
+        clock_ticks[part].fetch_add(second - first, std::memory_order_relaxed);
+        clock_samples[part].fetch_add(1, std::memory_order_relaxed);
     }
 };
-void PrintCpuSummary();
+
+/// The Ready draw being recorded on this thread. Set by DrawRecord so code it calls (BeginDraw,
+/// RecordDrawBindings) can time its blocks inside that draw's accumulator.
+inline thread_local DrawPhases* active_phases = nullptr;
+
+struct ActivePhases {
+    DrawPhases* previous = nullptr;
+    explicit ActivePhases(DrawPhases& phases) : previous{active_phases} {
+        if (phases.enabled) {
+            active_phases = &phases;
+        }
+    }
+    ActivePhases(const ActivePhases&) = delete;
+    ActivePhases& operator=(const ActivePhases&) = delete;
+    ~ActivePhases() {
+        if (active_phases != previous) {
+            active_phases = previous;
+        }
+    }
+};
+inline DrawPhases* Active() {
+    return active_phases;
 }
+
+/// ns/Ready draw of each part and phase, with the share of its part and the clock's own cost.
+void PrintCpuSummary();
+} // namespace Vulkan::V2Ready
