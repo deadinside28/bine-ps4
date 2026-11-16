@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdio>
 #include <string_view>
+#include "cp/command_processor.h"
+#include "gcn/regs.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/pipeline_store.h"
 #include "render/v2_ready.h"
@@ -73,55 +75,20 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         }
         return nullptr;
     }
-    if (!worker && info.pgm_base != 0) {
-        // BB_GNM_READY_CAPTURE_KEY: what the pipeline key names besides (hash, state): the module
-        // flags, the fragment stage's exports, and the vertex fetch attributes the admission
-        // resolves into a ReadyFetchSpec. Parsed here, on the GPU thread, from the draw's own
-        // Program::info; the record reads only this immutable publication.
-        BbGnmReady::FetchSpecDesc fetch{};
-        if (info.sw_stage == Shader::SwStage::Vertex) {
-            if (const auto* data = Shader::Gcn::ParseFetchShaderRef(info)) {
-                fetch.has_fetch = true;
-                fetch.size = data->size;
-                fetch.vertex_offset_sgpr = data->vertex_offset_sgpr;
-                fetch.instance_offset_sgpr = data->instance_offset_sgpr;
-                fetch.count = u32(std::min<size_t>(data->attributes.size(), fetch.attributes.size()));
-                for (u32 i = 0; i < fetch.count; ++i) {
-                    const auto& attr = data->attributes[i];
-                    fetch.attributes[i] = {
-                        .semantic = attr.semantic,
-                        .dest_vgpr = attr.dest_vgpr,
-                        .num_elements = attr.num_elements,
-                        .sgpr_base = attr.sgpr_base,
-                        .dword_offset = attr.dword_offset,
-                        .instance_data = attr.instance_data,
-                        .inst_offset = attr.inst_offset,
-                        .data_format = attr.data_format,
-                        .num_format = attr.num_format,
-                        .inline_ud = attr.sgpr_base == Shader::IR::NumScalarRegs,
-                    };
-                }
+    // BB_GNM_READY_CAPTURE_KEY / BB_V2_READY_DRAW_POOL: the admission looks published stages up
+    // by the program address of the draw's registers (ReadStageHeader). The pipeline's
+    // Shader::Info base can lag the register (the same program reused at another address), so the
+    // publication names the register address whenever the program there is this stage's.
+    VAddr publish_addr = info.pgm_base;
+    if (!worker && liverpool != nullptr) {
+        const auto* pgm = liverpool->regs.ProgramForStage(u32(info.hw_stage));
+        const u32* code = pgm != nullptr ? pgm->Address<const u32*>() : nullptr;
+        if (code != nullptr) {
+            const Gcn::BinaryInfo* header = Gcn::DirectBinaryInfo(code);
+            if (header != nullptr && header->shader_hash == info.pgm_hash) {
+                publish_addr = reinterpret_cast<VAddr>(code);
             }
         }
-        BbGnmReady::PublishReadyStage({
-            .pgm_addr = info.pgm_base,
-            .pgm_hash = info.pgm_hash,
-            .sw_stage = u32(info.sw_stage),
-            .stage_state = state,
-            .root_ptr_mask = module->ready_root_mask,
-            .root_read_bytes = module->ready_root_bytes,
-            .sharp_ud_mask = module->ready_sharp_ud_mask,
-            .force_degamma = module->ready_force_degamma,
-            .has_images = !module->ready_resources.empty(),
-            .ready = true,
-            .flags = BbGnmReady::kStageReady |
-                     (module->uses_flat_ud ? BbGnmReady::kStageFlatUd : 0u) |
-                     (module->table ? BbGnmReady::kStageTable : 0u) |
-                     (pulled ? BbGnmReady::kStageVertexPulled : 0u),
-            .mrt_mask = info.mrt_mask,
-            .fetch = fetch,
-            .resources = module->ready_resources,
-        });
     }
     const auto gate = [&](ShaderV2::ReadyRefusal reason, std::string_view text) {
         if (out_reason != nullptr) {
@@ -143,6 +110,68 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         !V2Ready::StageInlineBuffersBacked(module->descriptors, info.UserData())) {
         if (!worker) V2Ready::NoteReadySelection(false, "unbacked");
         return gate(ShaderV2::ReadyRefusal::GateUnbacked, "unbacked");
+    }
+    // The stage passed the module gates: publish this exact variant (the pulled one only when it
+    // is the one ReadyVertexModule will take). Before the admission gate below, because the
+    // admission of the next submission is what lets an image-bearing module through it; a
+    // variant rejected above is never published, so the record cannot name what stage B refuses.
+    // The selection runs again for every draw of the module: when the table already holds this
+    // exact variant (same address, module hash and state, MRT mask), republishing it would write
+    // the same words, so the fetch parse, the resource copy and the publish lock are skipped.
+    const bool publish =
+        !worker && publish_addr != 0 &&
+        !BbGnmReady::ReadyStagePublished(publish_addr, u32(info.sw_stage), info.pgm_hash, state,
+                                         info.mrt_mask);
+    if (publish) {
+        // What the pipeline key names besides (hash, state): the module flags, the fragment
+        // stage's exports, and the vertex fetch attributes the admission resolves into a
+        // ReadyFetchSpec. Parsed here, on the GPU thread, from the draw's own Program::info; the
+        // record reads only this immutable publication.
+        BbGnmReady::FetchSpecDesc fetch{};
+        if (info.sw_stage == Shader::SwStage::Vertex) {
+            if (const auto* data = Shader::Gcn::ParseFetchShaderRef(info)) {
+                fetch.has_fetch = true;
+                fetch.size = data->size;
+                fetch.vertex_offset_sgpr = data->vertex_offset_sgpr;
+                fetch.instance_offset_sgpr = data->instance_offset_sgpr;
+                fetch.count =
+                    u32(std::min<size_t>(data->attributes.size(), fetch.attributes.size()));
+                for (u32 i = 0; i < fetch.count; ++i) {
+                    const auto& attr = data->attributes[i];
+                    fetch.attributes[i] = {
+                        .semantic = attr.semantic,
+                        .dest_vgpr = attr.dest_vgpr,
+                        .num_elements = attr.num_elements,
+                        .sgpr_base = attr.sgpr_base,
+                        .dword_offset = attr.dword_offset,
+                        .instance_data = attr.instance_data,
+                        .inst_offset = attr.inst_offset,
+                        .data_format = attr.data_format,
+                        .num_format = attr.num_format,
+                        .inline_ud = attr.sgpr_base == Shader::IR::NumScalarRegs,
+                    };
+                }
+            }
+        }
+        BbGnmReady::PublishReadyStage({
+            .pgm_addr = publish_addr,
+            .pgm_hash = info.pgm_hash,
+            .sw_stage = u32(info.sw_stage),
+            .stage_state = state,
+            .root_ptr_mask = module->ready_root_mask,
+            .root_read_bytes = module->ready_root_bytes,
+            .sharp_ud_mask = module->ready_sharp_ud_mask,
+            .force_degamma = module->ready_force_degamma,
+            .has_images = !module->ready_resources.empty(),
+            .ready = true,
+            .flags = BbGnmReady::kStageReady |
+                     (module->uses_flat_ud ? BbGnmReady::kStageFlatUd : 0u) |
+                     (module->table ? BbGnmReady::kStageTable : 0u) |
+                     (pulled ? BbGnmReady::kStageVertexPulled : 0u),
+            .mrt_mask = info.mrt_mask,
+            .fetch = fetch,
+            .resources = module->ready_resources,
+        });
     }
     if (!module->ready_resources.empty() &&
         !BbGnmReady::IsStageAdmitted(u32(info.sw_stage), info.pgm_hash, state)) {

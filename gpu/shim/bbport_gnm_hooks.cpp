@@ -836,9 +836,12 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
     hot_consts_census = BbHotConsts::CensusEnabled();
     const bool race_stacks = bb_env_on("BB_GNM_RACE_STACKS");
     // BB_GNM_READY_PROBE / BB_GNM_READY_CAPTURE: every libGnm command buffer method is a capture
-    // point; they need the shadow state, initialised once the build table is chosen.
+    // point; they need the shadow state, initialised once the build table is chosen. The Ready
+    // draw pool (BB_V2_READY_DRAW_POOL=shadow) is fed by the same record, so PassWanted() asks
+    // for the capture too: one flag has to raise the whole path.
     const bool shadow_requested = bb_env_on("BB_GNM_SHADOW") || bb_env_on("BB_GNM_READY_PROBE") ||
-                                  bb_env("BB_GNM_READY_CAPTURE") != nullptr;
+                                  bb_env("BB_GNM_READY_CAPTURE") != nullptr ||
+                                  BbGnmShadow::PassWanted();
     if (!observe && !census_on && !shadow_requested && !hot_consts_census && !race_stacks) {
         return;
     }

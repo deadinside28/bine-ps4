@@ -3167,8 +3167,10 @@ bool PassWanted() {
     static const bool wanted = [] {
         const char* pass = bb_env("BB_GNM_READY_CAPTURE_PASS");
         const char* key = bb_env("BB_GNM_READY_CAPTURE_KEY");
+        const char* pool = bb_env("BB_V2_READY_DRAW_POOL");
         return (pass != nullptr && std::strcmp(pass, "shadow") == 0) ||
-               (key != nullptr && std::strcmp(key, "shadow") == 0); // the key needs the same record
+               (key != nullptr && std::strcmp(key, "shadow") == 0) || // the key needs the same record
+               (pool != nullptr && std::strcmp(pool, "shadow") == 0); // the draw pool cuts them
     }();
     return wanted;
 }

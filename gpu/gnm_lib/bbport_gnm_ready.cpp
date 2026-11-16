@@ -138,6 +138,47 @@ std::atomic<int> g_scan_mode{int(BbGnmReadyQueue::Mode::Off)};
 std::mutex g_publish_mutex;
 std::unordered_map<StageKey, std::vector<PublishedVariant>, StageKeyHash> g_published_stages;
 
+// The last variant written at each (address, stage). PublishReadyStage is idempotent: the same
+// StagePublishInfo writes the same words, so the selection can skip the fetch parse and the
+// resource copy when this memo already names the variant the table holds. The memo is read and
+// written under g_publish_mutex, the lock that orders the table itself: were it a lock of its
+// own, a second publisher could replace the table between its write and the memo's, and a
+// selection in that window would skip a publish the table never saw. A collision (two addresses
+// to one slot) only costs a publish. The MRT mask is here because it is the one field the
+// admission copies that the module key (hash, state) does not name. The fetch spec is not in the
+// key: it is parsed from guest memory behind the program's user data, so two fetch shaders can
+// share (hash, state). The record's `ready_fetch` is captured for a future consumer and nothing
+// reads it yet; when something does, this memo must learn the fetch source first.
+struct LastPublished {
+    u64 pgm_addr = 0;
+    u64 pgm_hash = 0;
+    u64 stage_state = 0;
+    u32 sw_stage = 0;
+    u32 mrt_mask = 0;
+    u32 valid = 0;
+};
+
+constexpr u32 kLastPublishedSlots = 512;
+std::array<LastPublished, kLastPublishedSlots> g_last_published;
+
+std::size_t LastPublishedIndex(u64 pgm_addr, u32 sw_stage) noexcept {
+    const u64 h = (pgm_addr >> 2) * 0x9E3779B97F4A7C15ull ^
+                  u64(sw_stage) * 0xBF58476D1CE4E5B9ull;
+    return std::size_t(h >> 40) & (kLastPublishedSlots - 1);
+}
+
+/// g_publish_mutex is held: the memo and the table move in one critical section.
+void NoteLastPublished(u64 pgm_addr, u32 sw_stage, u64 pgm_hash, u64 stage_state,
+                       u32 mrt_mask) noexcept {
+    LastPublished& last = g_last_published[LastPublishedIndex(pgm_addr, sw_stage)];
+    last.pgm_addr = pgm_addr;
+    last.pgm_hash = pgm_hash;
+    last.stage_state = stage_state;
+    last.sw_stage = sw_stage;
+    last.mrt_mask = mrt_mask;
+    last.valid = 1;
+}
+
 std::mutex g_sub_mutex;
 CpMirror g_mirror;
 
@@ -481,7 +522,14 @@ void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageles
 bool CaptureKeyOnce() noexcept {
     static const bool wanted = [] {
         const char* value = bb_env("BB_GNM_READY_CAPTURE_KEY");
-        return value != nullptr && std::strcmp(value, "shadow") == 0;
+        if (value != nullptr && std::strcmp(value, "shadow") == 0) {
+            return true;
+        }
+        // BB_V2_READY_DRAW_POOL=shadow reads the same admission slot (the key and the exact
+        // admitted variant): the record needs the vertex stage's image-less variants and the
+        // fetch spec exactly as the key capture does.
+        const char* pool = bb_env("BB_V2_READY_DRAW_POOL");
+        return pool != nullptr && std::strcmp(pool, "shadow") == 0;
     }();
     return wanted;
 }
@@ -1524,6 +1572,8 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     for (auto& existing : vec) {
         if (existing.pgm_hash == var.pgm_hash && existing.stage_state == var.stage_state) {
             existing = std::move(var);
+            NoteLastPublished(pgm_addr, info.sw_stage, info.pgm_hash, info.stage_state,
+                              info.mrt_mask);
             return;
         }
     }
@@ -1531,7 +1581,21 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
         vec.erase(vec.begin());
     }
     vec.push_back(std::move(var));
+    NoteLastPublished(pgm_addr, info.sw_stage, info.pgm_hash, info.stage_state, info.mrt_mask);
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ReadyStagePublished(u64 pgm_addr, u32 sw_stage, u64 pgm_hash, u64 stage_state,
+                         u32 mrt_mask) noexcept {
+    const u64 addr = pgm_addr & kAddressMask;
+    if (addr == 0) {
+        return false;
+    }
+    std::scoped_lock lock{g_publish_mutex};
+    const LastPublished& last = g_last_published[LastPublishedIndex(addr, sw_stage)];
+    return last.valid != 0 && last.pgm_addr == addr && last.sw_stage == sw_stage &&
+           last.pgm_hash == pgm_hash && last.stage_state == stage_state &&
+           last.mrt_mask == mrt_mask;
 }
 
 namespace {
@@ -1880,6 +1944,7 @@ void ResetForTest() noexcept {
     {
         std::scoped_lock lock{g_publish_mutex};
         g_published_stages.clear();
+        g_last_published = {};
     }
     {
         std::scoped_lock lock{g_sub_mutex};
