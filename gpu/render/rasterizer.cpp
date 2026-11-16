@@ -213,6 +213,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // the submission thread published for this packet. Hold it once around the whole draw: the
     // selection used to look it up again, and the second lookup ran 15 lines after the first for
     // the same (guest_draw_addr, submit_stamp). Prepared draws have their own flat data.
+    //
+    // The Ready admission epoch is sampled before the slot: a table epoch reset (a bindless view
+    // release off this thread) between the CP's admission and the record must invalidate this
+    // draw. Sampled after selection it could name the new epoch while the draw's T#/S# were only
+    // registered in the old one, and the GPU would look them up in the reset table (verify miss).
+    const u64 ready_epoch_at_draw = V2Ready::InvalidationEpoch();
     std::optional<BbGameAsync::ScopedDraw> game_async_slot;
     std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
     const u64 slots_start = ready_cpu.enabled ? V2Ready::CpuNow() : 0;
@@ -278,7 +284,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
-    const u64 ready_inv_epoch = pipeline->UsesReady() ? V2Ready::InvalidationEpoch() : 0;
+    const u64 ready_inv_epoch = pipeline->UsesReady() ? ready_epoch_at_draw : 0;
     const u64 ready_req_seq =
         (pipeline->UsesReady() && gnm_ready_slot && gnm_ready_slot->active)
             ? BbGnmReady::CurrentRequiredSeq()

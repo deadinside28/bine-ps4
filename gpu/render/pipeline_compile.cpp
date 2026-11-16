@@ -210,6 +210,48 @@ void PipelineCache::EnsureNonReadyFallback(const GraphicsPipeline* pipeline,
     pipeline->SetNonReadyFallback(fallback);
 }
 
+const GraphicsPipeline* PipelineCache::GateReadySelection(const GraphicsPipeline* pipeline,
+                                                          const DrawIndirectParams& params,
+                                                          bool indirect) {
+    if (pipeline == nullptr || !pipeline->UsesReady()) {
+        return pipeline;
+    }
+    std::string_view reason;
+    if (V2Ready::PipelineAllowed(*pipeline, &reason)) {
+        return pipeline;
+    }
+    // BB_V2_READY_TRACE_UNADMITTED (diagnostic, default off): this cached pipeline would have
+    // drawn the current draw on the Ready path without the draw-time gate.
+    static const bool trace_refusal = bb_env_on("BB_V2_READY_TRACE_UNADMITTED");
+    if (trace_refusal) {
+        static std::atomic<u32> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 20000) {
+            std::printf("V2 trace cached-ready-gate: reason=%.*s", int(reason.size()),
+                        reason.data());
+            for (const auto* stage : pipeline->GetStages()) {
+                if (stage == nullptr) {
+                    continue;
+                }
+                std::printf(" stage=%u pgm=%016llx state=%016llx res=%u", u32(stage->sw_stage),
+                            static_cast<unsigned long long>(stage->pgm_hash),
+                            static_cast<unsigned long long>(
+                                pipeline->ReadyStageState(u32(stage->sw_stage))),
+                            u32(pipeline->StageHasReadyResources(u32(stage->sw_stage))));
+            }
+            std::printf("\n");
+        }
+    }
+    // The draw this pipeline was compiled for admitted its resources; this one need not have.
+    // Its non-Ready twin draws the same state through the old path.
+    if (pipeline->NonReadyFallback() == nullptr) {
+        EnsureNonReadyFallback(pipeline, params, indirect);
+    }
+    if (const GraphicsPipeline* fallback = pipeline->NonReadyFallback()) {
+        return fallback;
+    }
+    return pipeline;
+}
+
 const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirectParams params,
                                                                const PreparedDraw* prepared,
                                                                bool indirect) {
@@ -233,6 +275,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
         // enabled on Vs draws we let TryRememberedSelection / full selection handle Ready
         // publication and upgrades first, and reattach `used_prepared` below for non-Ready hits.
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
+            const GraphicsPipeline* gated = GateReadySelection(pipeline, params, indirect);
+            if (gated != pipeline) {
+                return gated;
+            }
             used_prepared = prepared;
             return pipeline;
         }
@@ -272,10 +318,14 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
             std::printf("Pipeline selection check: remembered %p, full selection %p\n",
                         (const void*)fast, (const void*)found->second.get());
         }
+        // A shared pipeline names the draw's stages, not the images/samplers the CP admitted
+        // for this draw: a cache hit must pass the same draw-time gate as a remembered one.
+        // Remember first: building the non-Ready twin recurses into the selection and rewrites
+        // the per-call selection state this memo entry is built from.
         if (remember && !suppress_ready_) {
             RememberSelection(found->second.get());
         }
-        return found->second.get();
+        return GateReadySelection(found->second.get(), params, indirect);
     }
     if (fast && check && remembered_mismatches++ < 16) {
         // The memo's state named a pipeline; the full selection names a key no pipeline was made
@@ -318,7 +368,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
         pending_graphics.erase(sel.graphics_key);
         // An imported pipeline the driver rejected is compiled the usual way below.
         if (job->pipeline || !job->saved) {
-            return FinishPipeline(sel.graphics_key, *job);
+            return GateReadySelection(FinishPipeline(sel.graphics_key, *job), params, indirect);
         }
     }
     if (skippable) {
@@ -365,11 +415,13 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     if (!slot->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
+    // Heap-owned: the gate below may build the non-Ready twin, which inserts into this map.
+    const GraphicsPipeline* made = slot.get();
     if (remember && !suppress_ready_) {
-        RememberSelection(slot.get());
+        RememberSelection(made);
     }
     sel.fetch_shader.reset();
-    return slot.get();
+    return GateReadySelection(made, params, indirect);
 }
 
 void PipelineCache::QueuePreloaded(std::vector<PreloadJob>& jobs) {
