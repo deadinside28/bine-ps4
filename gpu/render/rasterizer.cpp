@@ -17,6 +17,7 @@
 #include "render/pass_runner.h"
 #include "render/raster_internal.h"
 #include "render/ready_pass_shadow.h"
+#include "render/ready_draw_pool.h"
 #include "render/bindless.h"
 #include "render/multi_draw.h"
 #include "memory/writer_census.h"
@@ -118,6 +119,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                     Shader::MaxStageTypes>>();
 
     GpuProfiler::Init(instance, scheduler);
+    ReadyDrawPool::SetCache(&pipeline_cache);
     ReadyPassShadow::Register();
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);

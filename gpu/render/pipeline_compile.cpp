@@ -161,6 +161,24 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
     return it != graphics_pipelines.end() ? it->second.get() : nullptr;
 }
 
+const GraphicsPipeline* PipelineCache::FindGraphicsPipeline(const GraphicsPipelineKey& key,
+                                                            bool* busy) const {
+    if (busy != nullptr) {
+        *busy = false;
+    }
+    // try_to_lock, not shared_lock: the producer (the libGnm fold) must not wait for a compile
+    // that holds the map exclusively; a busy lock is a fallback for that draw.
+    const std::shared_lock lock{graphics_mutex, std::try_to_lock};
+    if (!lock.owns_lock()) {
+        if (busy != nullptr) {
+            *busy = true;
+        }
+        return nullptr;
+    }
+    const auto it = graphics_pipelines.find(key);
+    return it != graphics_pipelines.end() ? it->second.get() : nullptr;
+}
+
 void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
     const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
     const u64 target = DrawTarget(regs);
@@ -393,10 +411,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     GraphicsPipeline::SerializationSupport sdata{};
     // The old permutations behind the v2 stages: the preload restores their Program::info.
     sdata.v2_backing = sel.v2_backing;
-    auto& slot = graphics_pipelines[sel.graphics_key];
     // Deferred: saved once the driver has finished (the serialization data comes from it).
     const auto* deferred = Deferral();
-    slot = std::make_unique<GraphicsPipeline>(
+    auto compiled = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
         sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, deferred,
         [key = sel.graphics_key, pipeline_hash,
@@ -412,11 +429,18 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
         sel.v2_table_draw_id, sel.v2_ready_stage_states, sel.v2_ready_has_images,
         sel.v2_ready_root_masks, sel.v2_ready_root_bytes, sel.ready_refusal,
         sel.ready_refusal_stage, sel.ready_refusal_detail);
-    if (!slot->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
+    if (!compiled->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
-    // Heap-owned: the gate below may build the non-Ready twin, which inserts into this map.
-    const GraphicsPipeline* made = slot.get();
+    // Heap-owned: the gate below may build the non-Ready twin, which inserts into this map. The
+    // map's lock is released before the gate runs (it recurses into GetGraphicsPipeline).
+    const GraphicsPipeline* made = nullptr;
+    {
+        std::unique_lock lk{graphics_mutex};
+        auto& slot = graphics_pipelines[sel.graphics_key];
+        slot = std::move(compiled);
+        made = slot.get();
+    }
     if (remember && !suppress_ready_) {
         RememberSelection(made);
     }
@@ -518,9 +542,14 @@ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey&
     if (!job.saved && (key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(key, std::hash<GraphicsPipelineKey>{}(key), job.sdata);
     }
-    auto& slot = graphics_pipelines[key];
-    slot = std::move(job.pipeline);
-    return slot.get();
+    const GraphicsPipeline* made = nullptr;
+    {
+        std::unique_lock lk{graphics_mutex};
+        auto& slot = graphics_pipelines[key];
+        slot = std::move(job.pipeline);
+        made = slot.get();
+    }
+    return made;
 }
 
 bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indirect) {
