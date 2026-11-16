@@ -330,6 +330,9 @@ void Scheduler::EndRendering() {
     }
     CarrySuspend(true);
     S().is_rendering = false;
+    if (pass_end_observer != nullptr) {
+        pass_end_observer(__builtin_return_address(0));
+    }
     const u32 crumb_id = S().pass_crumb_id;
     S().pass_crumb_id = 0;
     const u32 stream = crumb_stream;

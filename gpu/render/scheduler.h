@@ -158,6 +158,11 @@ public:
     void SetPassEndCaller(void* bine_caller) noexcept {
         S().pass_end_caller = bine_caller;
     }
+    /// BB_V2_READY_B_PASS_TRACE: a diagnostic observer called with the caller of each
+    /// EndRendering that closed a pass (cheap: one null check when unset).
+    static void SetPassEndObserver(void (*bine_observer)(void*)) noexcept {
+        pass_end_observer = bine_observer;
+    }
     /// BB_PASS_BREAK_TRACE=1 (diagnostics): who ended a render pass that began again with the same
     /// state (a break: its attachments stored and loaded again), every 5 s.
     static void TracePassBreak(void* bine_caller, u64 bine_bytes);
@@ -805,6 +810,8 @@ public:
         bool prelude_capture = false; ///< PreludeCapture: Record() goes into `prelude`
     };
     RecordStream main_stream;
+    /// BB_V2_READY_B_PASS_TRACE: EndRendering's caller observer (see SetPassEndObserver).
+    static inline void (*pass_end_observer)(void*) = nullptr;
     static inline thread_local RecordStream* tls_stream = nullptr;
     /// The thread is a pass pool worker lane (set once for the lane thread's life): it may run
     /// the sequencer's deferred operations or end its direct segment at no time, even between

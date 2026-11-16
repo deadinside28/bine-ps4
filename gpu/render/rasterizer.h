@@ -394,6 +394,8 @@ public:
     }
     /// Publishes pending Ready admissions/modified images; returns how many slots it handled.
     u32 PublishReadyResources();
+    /// Recomputes the scene mip-bias flag of the Ready gate (cheap; PublishReadyResources did it).
+    void UpdateReadyMipBias();
     void PublishReadySubmissionInOrder();
 
 private:
