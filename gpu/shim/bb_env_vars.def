@@ -539,6 +539,7 @@ BB_ENV(BB_GNM_NATIVE_ONLY, DEBUG, "=1: native Gnm observers without checksum ana
 BB_ENV(BB_GNM_OBSERVE, DEBUG, "=1: submitted command buffers checked against the hooked API calls' packets")
 BB_ENV(BB_GNM_RACE_STACKS, DEBUG, "=1: call stacks of racing Gnm command buffer writers")
 BB_ENV(BB_GNM_SHADOW, DEBUG, "=1: draw state from hooked libGnm calls, compared with the PM4 register state")
+BB_ENV(BB_GNM_TABLE, DEBUG, "=name: force the libGnm build table whose name contains this text instead of picking it by matching prologues")
 BB_ENV(BB_GNM_TRACE, DEBUG, "=offset[:count]: arguments, caller and packets of that Gnm function")
 BB_ENV(BB_GNM_WRITES_TRACE, DEBUG, "=1: recent Gnm builders overlapping a bad submitted buffer")
 BB_ENV(BB_GPU_LOG, DEBUG, "=trace / debug / info / warning / error: GPU layer log level")

@@ -82,13 +82,45 @@ struct Entry {
     unsigned sites;
     bool cb_method; // calls the command buffer's reserve callback: rdi is the command buffer
     const char* pm4;
+    std::uint32_t reference_offset; // the 1.09 table's key; 0 when this row is that table
 };
-constexpr Entry Table[] = {
+constexpr Entry TableCusa03173[] = {
 #include "bbport_gnm_table.inc"
 };
-constexpr std::size_t Count = sizeof(Table) / sizeof(Table[0]);
-std::array<u8, Count> shadow_entry{};
-std::array<u8, Count> census_entry{}; // BB_HOT_CONSTS_CENSUS: the allocation hook's range
+constexpr Entry TableCusa00004[] = {
+#include "bbport_gnm_table_cusa00004.inc"
+};
+
+/// One statically linked libGnm build: a hook table generated for its image. The runtime picks
+/// the table whose prologues match the loaded image; no game name is involved.
+struct BuildTable {
+    const char* name;
+    std::uint32_t sdk;
+    const Entry* rows;
+    std::size_t count;
+    std::size_t reference_total;
+    u64 hot_consts_alloc; // dcb.allocateFromCommandBuffer in this build
+};
+constexpr std::size_t CountCusa03173 = sizeof(TableCusa03173) / sizeof(TableCusa03173[0]);
+constexpr std::size_t CountCusa00004 = sizeof(TableCusa00004) / sizeof(TableCusa00004[0]);
+constexpr std::size_t MaxCount = CountCusa03173 > CountCusa00004 ? CountCusa03173 : CountCusa00004;
+constexpr BuildTable Builds[] = {
+    {"CUSA03173 1.09", 0x02000071u, TableCusa03173, CountCusa03173, 513, 0x10760c0},
+    {"CUSA00004", 0x04008061u, TableCusa00004, CountCusa00004, 513, 0x61ef70},
+};
+constexpr std::size_t BuildCount = sizeof(Builds) / sizeof(Builds[0]);
+static_assert(BuildCount >= 1);
+
+const Entry* Table = TableCusa03173;
+std::size_t Count = CountCusa03173;
+const BuildTable* selected_build = &Builds[0];
+std::array<u8, MaxCount> shadow_entry{};
+std::array<u8, MaxCount> census_entry{}; // BB_HOT_CONSTS_CENSUS: the allocation hook's range
+
+u64 LogicalOffset(std::size_t index) {
+    const Entry& e = Table[index];
+    return e.reference_offset ? e.reference_offset : e.offset;
+}
 
 /// Hook stub per function: `lock inc qword [rip+counter]`, the moved prologue, `jmp` back past it.
 constexpr std::size_t SlotSize = 256; // observing stubs are ~190 bytes
@@ -383,9 +415,14 @@ extern "C" u64 PS4_SYSV_ABI BbGnmLeave() {
     if (f.index == trace_index && trace_left.fetch_sub(1, std::memory_order_relaxed) > 0) {
         const u64 after = cb_method ? *reinterpret_cast<const u64*>(f.cb + 0x10) : f.before;
         char line[4096];
+        char reference[48] = "";
+        if (Table[f.index].reference_offset) {
+            std::snprintf(reference, sizeof(reference), " (ref 0x%07llx)",
+                          (unsigned long long)Table[f.index].reference_offset);
+        }
         int n = std::snprintf(line, sizeof(line),
-                              "Gnm trace 0x%07llx from 0x%llx: args %llx %llx %llx %llx %llx %llx; wrote",
-                              (unsigned long long)Table[f.index].offset,
+                              "Gnm trace 0x%07llx%s from 0x%llx: args %llx %llx %llx %llx %llx %llx; wrote",
+                              (unsigned long long)Table[f.index].offset, reference,
                               (unsigned long long)(f.ret - image_base), (unsigned long long)f.args[1],
                               (unsigned long long)f.args[2], (unsigned long long)f.args[3],
                               (unsigned long long)f.args[4], (unsigned long long)f.args[5], 0ull);
@@ -416,10 +453,10 @@ extern "C" u64 PS4_SYSV_ABI BbGnmLeave() {
     if (f.shadow) {
         if (f.timed) {
             const u64 t1 = __rdtsc();
-            BbGnmShadow::RecordCall(Table[f.index].offset, f.cb, f.args, f.before, after);
+            BbGnmShadow::RecordCall(LogicalOffset(f.index), f.cb, f.args, f.before, after);
             BbGnmShadow::NoteHookCost(__rdtsc() - t1);
         } else {
-            BbGnmShadow::RecordCall(Table[f.index].offset, f.cb, f.args, f.before, after);
+            BbGnmShadow::RecordCall(LogicalOffset(f.index), f.cb, f.args, f.before, after);
         }
     }
     if (observe || f.shadow) {
@@ -616,14 +653,16 @@ void ReportLoop() {
                 }
             }
             std::sort(rates.rbegin(), rates.rend());
-            // BB_GNM_CENSUS_FILE: every function's total calls so far (offset, calls, cb method, PM4).
+            // BB_GNM_CENSUS_FILE: every function's total calls so far
+            // (offset, calls, cb method, PM4, the reference offset when this is a variant build).
             if (const char* path = bb_env("BB_GNM_CENSUS_FILE")) {
                 if (FILE* f = std::fopen(path, "w")) {
                     for (std::size_t i = 0; i < Count; ++i) {
-                        std::fprintf(f, "0x%07llx %llu %d %s\n",
+                        std::fprintf(f, "0x%07llx %llu %d %s 0x%07llx\n",
                                      (unsigned long long)Table[i].offset,
                                      (unsigned long long)last[i], int(Table[i].cb_method),
-                                     Table[i].pm4);
+                                     Table[i].pm4,
+                                     (unsigned long long)Table[i].reference_offset);
                     }
                     std::fclose(f);
                 }
@@ -692,7 +731,8 @@ void CheckSubmission(const std::uint32_t* commands, std::uint64_t dwords) {
             if (writer) {
                 __atomic_store_n(
                     writer + ((va >> 2) & 1023),
-                    index >= 1 && index <= Count ? Table[index - 1].offset : 0u, __ATOMIC_RELAXED);
+                    index >= 1 && index <= Count ? std::uint32_t(LogicalOffset(index - 1)) : 0u,
+                    __ATOMIC_RELAXED);
             }
         }
         if (e) {
@@ -718,24 +758,102 @@ std::uint32_t WriterOffset(std::uintptr_t address) {
     return page ? __atomic_load_n(page + ((address >> 2) & 1023), __ATOMIC_RELAXED) : 0;
 }
 
-void PatchImage(unsigned char* image, std::uint64_t size) {
+std::size_t MatchingPrologues(const BuildTable& build, const unsigned char* image,
+                              std::uint64_t size) {
+    std::size_t matched = 0;
+    for (std::size_t i = 0; i < build.count; ++i) {
+        const Entry& e = build.rows[i];
+        if (e.offset + e.prologue_size <= size &&
+            std::memcmp(image + e.offset, e.prologue, e.prologue_size) == 0) {
+            ++matched;
+        }
+    }
+    return matched;
+}
+
+/// Picks the libGnm build table by its prologues, not by the game: every build has a table and
+/// the table whose rows are present in this image wins. BB_GNM_TABLE=<name substring> forces one.
+const BuildTable* SelectBuild(const unsigned char* image, std::uint64_t size,
+                              std::uint32_t sdk) {
+    const char* requested = bb_env("BB_GNM_TABLE");
+    const BuildTable* best = nullptr;
+    std::size_t best_matches = 0;
+    const BuildTable* forced = nullptr;
+    for (const BuildTable& build : Builds) {
+        const std::size_t matched = MatchingPrologues(build, image, size);
+        std::printf("Gnm table: %s (SDK 0x%08x): %zu of %zu prologues match\n", build.name,
+                    build.sdk, matched, build.count);
+        if (requested && requested[0] && std::strstr(build.name, requested)) {
+            forced = &build;
+        }
+        if (!best || matched > best_matches ||
+            (matched == best_matches && build.sdk == sdk && best->sdk != sdk)) {
+            best = &build;
+            best_matches = matched;
+        }
+    }
+    if (requested && requested[0] && forced == nullptr) {
+        std::printf("Gnm table: BB_GNM_TABLE=%s matches no build name; using the best match\n",
+                    requested);
+    }
+    if (forced) {
+        if (MatchingPrologues(*forced, image, size) * 4 < forced->count) {
+            std::printf("Gnm table: BB_GNM_TABLE=%s was forced but most prologues do not match\n",
+                        requested);
+        }
+        return forced;
+    }
+    if (!best || best_matches * 2 < best->count) {
+        std::printf("Gnm table: no libGnm build table matches this image (%zu best matches; "
+                    "need at least half of a table's rows); hooks off\n", best_matches);
+        return nullptr;
+    }
+    return best;
+}
+
+void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
     image_base = reinterpret_cast<u64>(image);
     BbHotConsts::Init(); // BB_HOT_CONSTS_CENSUS: also before the rasterizer exists
-    if (const char* env = bb_env("BB_GNM_RACE_STACKS"); env && env[0] == '1') {
-        constexpr std::array<u8, 6> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
-        const bool ok = Core::InstallGuestCodeHook(image + 0x26b4ef0, entry, 0x26b4ef0,
-                                                   MainContextUse);
-        std::fprintf(stderr, "Gnm main context observer: %s\n", ok ? "on" : "unavailable");
-    }
     const char* env = bb_env("BB_GNM_CENSUS");
     census_on = env != nullptr && env[0] == '1';
     native_trace_only = bb_env_on("BB_GNM_NATIVE_ONLY");
     observe = native_trace_only || (bb_env_on("BB_GNM_OBSERVE"));
     hot_consts_census = BbHotConsts::CensusEnabled();
-    BbGnmShadow::Init(image, size);
-    shadow = BbGnmShadow::Enabled();
-    if (!observe && !census_on && !shadow && !hot_consts_census) {
+    const bool race_stacks = bb_env_on("BB_GNM_RACE_STACKS");
+    const bool shadow_requested = bb_env_on("BB_GNM_SHADOW");
+    if (!observe && !census_on && !shadow_requested && !hot_consts_census && !race_stacks) {
         return;
+    }
+    selected_build = SelectBuild(image, size, sdk);
+    if (!selected_build) {
+        // No table was hooked, so the submission checks have no shadow to compare against.
+        observe = false;
+        native_trace_only = false;
+        return;
+    }
+    Table = selected_build->rows;
+    Count = selected_build->count;
+    if (shadow_requested) {
+        if (selected_build == &Builds[0]) {
+            BbGnmShadow::Init(image, size);
+            shadow = BbGnmShadow::Enabled();
+        } else {
+            std::printf("Gnm table: draw state shadow is only checked against the 1.09 table; off\n");
+        }
+    }
+    if (race_stacks) {
+        if (selected_build == &Builds[0]) {
+            constexpr std::array<u8, 6> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+            const bool ok = Core::InstallGuestCodeHook(image + 0x26b4ef0, entry, 0x26b4ef0,
+                                                       MainContextUse);
+            std::fprintf(stderr, "Gnm main context observer: %s\n", ok ? "on" : "unavailable");
+        } else {
+            std::fprintf(stderr, "Gnm main context observer: not available for %s\n",
+                         selected_build->name);
+        }
+    }
+    if (!observe && !census_on && !shadow && !hot_consts_census) {
+        return; // BB_GNM_RACE_STACKS alone installs only the guest hook
     }
     const std::size_t stub_bytes = (Count + 1) * SlotSize; // + the shared exit thunk
     const std::size_t page = std::size_t(sysconf(_SC_PAGESIZE));
@@ -747,7 +865,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         int count = 40;
         std::sscanf(t, "%llx:%d", &offset, &count);
         for (std::size_t i = 0; i < Count; ++i) {
-            if (Table[i].offset == offset) {
+            if (Table[i].offset == offset || Table[i].reference_offset == offset) {
                 trace_index = std::uint32_t(i);
             }
         }
@@ -756,6 +874,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     stubs = MapNear(image, size, map_bytes);
     if (!stubs) {
         std::printf("Gnm census: no memory near the image, off\n");
+        observe = false;
+        native_trace_only = false;
         return;
     }
     std::size_t patched = 0, mismatched = 0;
@@ -776,10 +896,11 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         }
         u8* s = stubs + i * SlotSize;
         u8* counter = counters + i * CounterStride;
-        const bool want_shadow = shadow && e.cb_method && BbGnmShadow::WantsOffset(e.offset);
+        const bool want_shadow = shadow && e.cb_method &&
+                                 BbGnmShadow::WantsOffset(LogicalOffset(i));
         shadow_entry[i] = want_shadow ? 1 : 0;
         // The census needs one command buffer method's exit: the allocation's block address.
-        const bool want_census = hot_consts_census && e.offset == 0x10760c0;
+        const bool want_census = hot_consts_census && e.offset == selected_build->hot_consts_alloc;
         census_entry[i] = want_census ? 1 : 0;
         std::int32_t rel;
         u8* body;
@@ -826,8 +947,11 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         ++patched;
     }
     mprotect(stubs, code_bytes, PROT_READ | PROT_EXEC);
-    std::printf("Gnm census: %zu of %zu libGnm entry points hooked (%zu do not match the 1.09 eboot)%s%s\n",
-                patched, Count, mismatched, observe ? "; command buffer methods observed" : "",
+    std::printf("Gnm census: %zu of %zu libGnm entry points hooked (build %s, SDK 0x%08x: "
+                "%zu of %zu reference functions located; %zu rows do not match)%s%s\n",
+                patched, selected_build->reference_total, selected_build->name,
+                selected_build->sdk, Count, selected_build->reference_total, mismatched,
+                observe ? "; command buffer methods observed" : "",
                 shadow ? "; draw state shadow on (BB_GNM_SHADOW)" : "");
     if (hot_consts_census) {
         BbHotConsts::StartReporter();
