@@ -431,7 +431,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (371)
+## Diagnostics (374)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -672,6 +672,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PIPE_VERIFY` | =N: verify the draw pipe's results every Nth frame |
 | `BB_PM4_SELFTEST` | =1: tests of command processor packets Bloodborne never sends |
 | `BB_PM4_SELFTEST_STEPS` | =mask: the self test steps to run |
+| `BB_POLL_FIELDS` | =addr[,addr...]: a sampling thread prints every change of those guest qwords with the time since its start (no watchpoint, so no timing change) |
+| `BB_POLL_US` | =N: the BB_POLL_FIELDS sampling interval in microseconds (default 200) |
 | `BB_POOL_WATCH` | =1: watch of the game's pool corruption (#32) |
 | `BB_POST_THREAD_OPS` | =1 (with BB_POST_THREAD): every 5 s, the command processor packets that made stage A wait for the post thread, by opcode |
 | `BB_PRESENT_DUMP_COUNT` | =N: BB_PRESENT_DUMP_TRIGGER saves N consecutive frames |
@@ -804,6 +806,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITER_CENSUS_PAGES` | =N: pages protected per writer-census sample (default 64, at most 128) |
 | `BB_WRITER_CENSUS_PERIOD` | =frames: the writer census samples a new set of pages every N frames (default 30) |
 | `BB_WRITE_LOG` | =1: GPU writes to guest memory near a fault |
+| `BB_WRITE_LOG_RANGE` | =addr[:size]: with BB_WRITE_LOG=1, the writes into that guest range are printed the moment they happen (default size 0x400), and its content at a fault |
 | `BB_WRITE_SHADOWS` | =1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured) |
 | `BB_WRITE_SHADOW_TRACE` | =1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines) |
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |

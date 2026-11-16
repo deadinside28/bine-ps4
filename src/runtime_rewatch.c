@@ -266,7 +266,7 @@ static int watch_read_value(uint64_t address, uint64_t *value) {
 static void watch_note(uint64_t rip, const uint64_t *last, unsigned stack_words, pid_t tid, int slot) {
     ++watch_samples;
     if (slot >= 0 && slot < watch_addr_count && watch_addr_types[slot] == HW_BREAKPOINT_W &&
-        watch_immediate_prints < 24) {
+        watch_immediate_prints < 400) {
         ++watch_immediate_prints;
         uint64_t value;
         const int have_value = watch_read_value(watch_addrs[slot], &value);
@@ -559,4 +559,85 @@ void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) {
         pthread_mutex_unlock(&watch_mutex);
     }
 }
+#endif
+
+/* BB_POLL_FIELDS=<addr>[,<addr>...] (diagnostics, off by default): a sampling thread prints every
+ * change of those guest qwords with the time since it started. A field whose writer must be known
+ * but which is read much later (or in a run that does not fault at all) gets a timeline this way
+ * without hardware watchpoints, whose events change the timing they would explain.
+ * BB_POLL_US=N: the interval (default 200 microseconds). */
+#ifndef _WIN32
+#define POLL_FIELDS_MAX 16
+static uint64_t poll_addresses[POLL_FIELDS_MAX];
+static int poll_count;
+
+static double poll_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+
+static void *poll_fields_thread(void *unused) {
+    (void)unused;
+    const double t0 = poll_seconds();
+    long interval_us = 200;
+    {
+        const char *e = bb_env("BB_POLL_US");
+        if (e && *e) interval_us = atol(e);
+        if (interval_us < 20) interval_us = 20;
+    }
+    uint64_t last[POLL_FIELDS_MAX];
+    uint64_t changes[POLL_FIELDS_MAX] = {0};
+    for (int i = 0; i < poll_count; ++i) {
+        last[i] = __atomic_load_n((const uint64_t *)(uintptr_t)poll_addresses[i], __ATOMIC_RELAXED);
+        printf("Poll: [%d] %#llx = %#llx at start\n", i, (unsigned long long)poll_addresses[i],
+               (unsigned long long)last[i]);
+    }
+    fflush(stdout);
+    const struct timespec pause = {0, interval_us * 1000};
+    for (;;) {
+        nanosleep(&pause, NULL);
+        for (int i = 0; i < poll_count; ++i) {
+            const uint64_t value =
+                __atomic_load_n((const uint64_t *)(uintptr_t)poll_addresses[i], __ATOMIC_RELAXED);
+            if (value == last[i]) continue;
+            last[i] = value;
+            if (changes[i] < 4096) {
+                printf("Poll: [%d] %#llx = %#llx after %.3f ms (change %llu)\n", i,
+                       (unsigned long long)poll_addresses[i], (unsigned long long)value,
+                       (poll_seconds() - t0) * 1e3, (unsigned long long)++changes[i]);
+                fflush(stdout);
+            }
+        }
+    }
+    return NULL;
+}
+
+void runtime_poll_fields(const char *list) {
+    if (!list || !*list) return;
+    for (const char *at = list; *at && poll_count < POLL_FIELDS_MAX;) {
+        while (*at == ',' || *at == ' ') ++at;
+        char *end = NULL;
+        const uint64_t address = strtoull(at, &end, 0);
+        if (end == at) break;
+        at = end;
+        if (!address) continue;
+        struct iovec local, remote;
+        uint64_t probe = 0;
+        local.iov_base = &probe;
+        local.iov_len = sizeof probe;
+        remote.iov_base = (void *)(uintptr_t)address;
+        remote.iov_len = sizeof probe;
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof probe) {
+            printf("Poll: %#llx is not readable, not polled\n", (unsigned long long)address);
+            continue;
+        }
+        poll_addresses[poll_count++] = address;
+    }
+    if (!poll_count) return;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, poll_fields_thread, NULL) == 0) pthread_detach(thread);
+}
+#else
+void runtime_poll_fields(const char *list) { (void)list; }
 #endif
