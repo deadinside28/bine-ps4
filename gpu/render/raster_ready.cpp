@@ -10,6 +10,7 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_reads.h"
 #include "render/v2_bind_tables.h"
+#include "render/shader_v2.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/v2/plan/plan.h"
 #include "shim/bbport_toggles.h"
@@ -64,6 +65,45 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.zero_bda_hi = u32(zero >> 32);
     push.table_epoch = V2Ready::PublishedEpoch();
     push.table_masks = V2Ready::PublishedTableMasks();
+    if (V2Ready::TraceImageWanted() || V2Ready::TraceSamplerWanted()) {
+        // BB_V2_READY_TRACE_*: resolve the same T#/S# the module will look up, from the pushed
+        // user data, so a miss can be tied to the recording draw and its program.
+        for (const auto* stage : pipeline.GetStages()) {
+            if (stage == nullptr) {
+                continue;
+            }
+            const auto ud = stage->UserData();
+            u32 index = 0;
+            for (const auto& desc : pipeline.V2Descriptors(u32(stage->sw_stage))) {
+                std::array<u32, 8> words{};
+                if (!V2BindTables::Resolve(desc, ud, words)) {
+                    ++index;
+                    continue;
+                }
+                if (desc.kind == ShaderV2::DescriptorKind::SampledImage) {
+                    u32 spec_key = 0;
+                    u8 bindless_kind = 0;
+                    bool is_null = false;
+                    if (ShaderV2::MatchReadyImageSlot(std::span<const u32, 8>{words}, desc.usage,
+                                                      false, spec_key, bindless_kind, is_null)) {
+                        V2Ready::TraceImageKey("record", stage->pgm_hash, u32(stage->sw_stage),
+                                               index, words, spec_key, is_null ? -2 : 0);
+                    }
+                } else if (desc.kind == ShaderV2::DescriptorKind::Sampler) {
+                    const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
+                    u32 spec_key = 0;
+                    bool is_null = false;
+                    if (ShaderV2::MatchReadySamplerSlot(s4, desc.usage, desc.sampler_edits,
+                                                        spec_key, is_null)) {
+                        V2Ready::TraceSamplerKey("record", stage->pgm_hash,
+                                                 u32(stage->sw_stage), index, s4, spec_key,
+                                                 is_null ? -2 : 0);
+                    }
+                }
+                ++index;
+            }
+        }
+    }
     V2Ready::MarkBoundThisPass();
     V2Ready::RecordPushes(scheduler, push);
     V2ReadyReads::NoteDraw(pipeline, push.vs_ud, push.ps_ud, scheduler.CurrentTick());
