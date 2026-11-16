@@ -148,6 +148,11 @@ extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     return address >= guest_begin && address + size <= guest_end;
 }
 
+extern "C" const uint64_t* runtime_memory_generation() {
+    static const uint64_t generation = 0;
+    return &generation;
+}
+
 int main() {
     guest_begin = reinterpret_cast<std::uintptr_t>(guest.data());
     guest_end = guest_begin + guest.size() * sizeof(u32);

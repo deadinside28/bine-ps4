@@ -696,7 +696,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         BbGnmReady::ObserveSubmission(
             dcb.data(), dcb.size(),
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
-            work->stamp);
+            work->stamp, work->copy);
         std::scoped_lock lock{queue.mutex};
         if (draw_prep) {
             work->seq = gfx_submit_seq++;

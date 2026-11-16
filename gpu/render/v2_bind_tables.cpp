@@ -33,22 +33,45 @@ namespace Vulkan::V2BindTables {
 
 // The runtime's map of guest memory: a stale table pointer must not fault the render thread.
 extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+extern "C" const uint64_t* runtime_memory_generation(void);
 
 namespace {
 
 inline bool IsMappedFast(u64 lo, u32 bytes) {
-    static thread_local uintptr_t cached_page = ~uintptr_t(0);
-    const uintptr_t page = lo & ~uintptr_t(0xFFF);
-    const uintptr_t end_page = (lo + bytes - 1) & ~uintptr_t(0xFFF);
-    if (page == cached_page && end_page == page) [[likely]] {
+    if (bytes == 0) {
         return true;
     }
-    if (!runtime_memory_is_mapped(lo, bytes)) [[unlikely]] {
+    const uintptr_t page = lo & ~uintptr_t(0xFFF);
+    const uintptr_t end_page = (lo + bytes - 1) & ~uintptr_t(0xFFF);
+    if (end_page != page) {
+        return runtime_memory_is_mapped(lo, bytes) != 0;
+    }
+    // The same SRT table is read for many draws, but consecutive descriptors come from different
+    // pages: one cached page thrashed. The runtime bumps the mapping generation on every change,
+    // so four generation-checked pages are safe to keep.
+    struct PageCache {
+        u64 generation = 1; // odd: invalid
+        uintptr_t pages[4] = {~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0)};
+    };
+    static thread_local PageCache cache;
+    const u64 generation = __atomic_load_n(runtime_memory_generation(), __ATOMIC_ACQUIRE);
+    if (generation != cache.generation || (generation & 1) != 0) {
+        cache.generation = generation;
+        for (auto& cached : cache.pages) {
+            cached = ~uintptr_t(0);
+        }
+        if ((generation & 1) != 0) {
+            return runtime_memory_is_mapped(lo, bytes) != 0; // being changed: no caching
+        }
+    }
+    const unsigned slot = unsigned((page >> 12) & 3u);
+    if (cache.pages[slot] == page) {
+        return true;
+    }
+    if (!runtime_memory_is_mapped(lo, bytes)) {
         return false;
     }
-    if (end_page == page) {
-        cached_page = page;
-    }
+    cache.pages[slot] = page;
     return true;
 }
 

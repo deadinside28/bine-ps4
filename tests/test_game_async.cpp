@@ -8,6 +8,7 @@
 // address a miss; =0 publishes nothing.
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/bbport_gnm_ready_queue.h"
 
 #include "gcn/formats.h"
 #include "gcn/sharps.h"
@@ -1205,6 +1206,35 @@ int main() {
             Check(Vulkan::V2Ready::InvalidationEpoch() != unmap_epoch &&
                       !Vulkan::V2Ready::RecordAllowed(unmap_epoch, 0),
                   "NotePageTableUnmapped did not invalidate previous invalidation_epoch");
+        }
+
+        // 3d) BB_V2_READY_SCAN_ASYNC: the scan runs on the queue's worker and the consumer waits
+        // for the submission's number before it looks the slot up.
+        {
+            BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Async);
+            std::vector<u32> async_sub;
+            PutPacket(async_sub, 0x12, &clear_body, 1);
+            const size_t vs_a = async_sub.size();
+            PutShader(async_sub, 0x48, kVsBase, vs_ud);
+            const size_t ps_a = async_sub.size();
+            PutShader(async_sub, 0x08, kPsBase, ready_ps_ud);
+            const size_t draw_a = async_sub.size();
+            PutDrawIndex2(async_sub);
+            const u64 async_base = reinterpret_cast<u64>(async_sub.data());
+            BbGnmReady::NoteLibSetReg(async_base + vs_a * sizeof(u32));
+            BbGnmReady::NoteLibSetReg(async_base + ps_a * sizeof(u32));
+            BbGnmReady::ObserveSubmission(async_sub.data(), async_sub.size(), async_base, 108);
+            Check(BbGnmReadyQueue::WaitForStamp(108), "async scan: submission was not queued");
+            const auto async_sum = BbGnmReady::GetSummary();
+            Check(async_sum.scan_jobs >= 1, "async scan: the worker ran no job");
+            // Headless PreRegister stays dirty; the real gate commits on the GPU side. Commit the
+            // scan's sequence before the draw-time check, as the other cases do.
+            Vulkan::V2Ready::CommitPublishedSeq(max_seq + 1000000u);
+            const u64 async_draw_addr = async_base + draw_a * sizeof(u32);
+            Check(BbGnmReady::BeginDraw(async_draw_addr, 108),
+                  "async scan: admitted draw not found after the scan");
+            BbGnmReady::EndDraw();
+            BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Off);
         }
 
         // 4) Turning Ready off disables admission.
