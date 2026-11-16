@@ -65,6 +65,7 @@ inline std::uint64_t __rdtsc() {
 constexpr u32 kRingSlots = 1u << 16;
 constexpr u32 kRingMask = kRingSlots - 1;
 constexpr u32 kTaskSlots = 1u << 11;
+constexpr u32 kSpecialSlots = 1u << 11;
 
 enum FoundState : u8 {
     FoundInvalid = 0,  ///< the record has no key (not Ready, or no admission slot)
@@ -109,6 +110,7 @@ struct StageBDraw {
     bool has = false;
     bool has_key = false;
     bool ready = false;
+    bool special = false; ///< a packet-less draw is in this draw's pass
 };
 
 struct Slot {
@@ -118,11 +120,14 @@ struct Slot {
     bool has_b = false;
 };
 
-std::array<Slot, kRingSlots> ring;
+// Allocated on the first Enabled(), not a static array: the pool is a diagnostic, and 2^16 slots
+// are ~54 MiB of BSS whose zero-initialization ran on every start, flag or not.
+Slot* g_ring = nullptr;
 
 struct Cut {
     bool open = false;
     bool after_task = false;
+    bool special = false; ///< a packet-less draw is in the open pass
     std::uint64_t signature = 0;
     std::uint64_t pass = 0;
     std::uint64_t seq = 0;
@@ -139,6 +144,14 @@ struct PortTask {
 
 std::array<PortTask, kTaskSlots> port_tasks;
 std::uint64_t port_tasks_seen = 0;
+
+// Stage B draws without a guest packet key (a Special: clear/resolve/copy, present) have no
+// recorded draw to join: the fold only ever sees addresses >= 0x10000. They still belong to a
+// stage B pass, and a pass containing one can never be replayed from the record, so its number is
+// kept in a ring for the report. The ring spans the process like the slot ring; the pass numbers
+// only grow, so a stale entry cannot alias a later pass.
+std::array<std::uint64_t, kSpecialSlots> special_passes{};
+std::uint64_t special_passes_seen = 0;
 
 struct Counters {
     // Cumulative (cost and the producer's total).
@@ -214,11 +227,17 @@ struct Counters {
     std::uint64_t excluded_not_found = 0;
     std::uint64_t excluded_begins = 0;
     std::uint64_t port_tasks_unresolved = 0;
+    std::uint64_t special_draws = 0; ///< stage B draws without a packet key
     std::uint64_t r_evicted = 0;
     std::uint64_t b_evicted = 0;
 };
 
 Counters counters;
+// Every call into this module is made with ReadyPassShadow's ring_mutex held (the fold inserts,
+// the stage B thread inserts, and Report runs under the same lock). pool_mutex is therefore never
+// contended between the two sides: it only guards the state should a future caller forget that
+// contract, and the counters below are serialized by the outer lock even where an increment comes
+// before pool_mutex is taken.
 std::mutex pool_mutex;
 std::atomic<PipelineCache*> cache{nullptr};
 std::atomic<u64> recorded_stamp{0};
@@ -234,16 +253,15 @@ std::uint64_t Mix(std::uint64_t a, std::uint64_t b) {
 }
 
 Slot& SlotFor(std::uint64_t packet, std::uint64_t stamp) {
-    Slot& slot = ring[size_t(Mix(packet, stamp)) & kRingMask];
+    Slot& slot = g_ring[size_t(Mix(packet, stamp)) & kRingMask];
     if ((slot.has_r && slot.r.packet == packet && slot.r.stamp == stamp) ||
         (slot.has_b && slot.b.packet == packet && slot.b.stamp == stamp)) {
         return slot;
     }
-    if (slot.has_r && !slot.has_b) {
-        ++counters.r_evicted;
-    } else if (slot.has_b && !slot.has_r) {
-        ++counters.b_evicted;
-    }
+    // Neither side matched: whatever the slot held is lost. Both sides can be present and belong
+    // to other draws; count each one, so a collision that drops both is not invisible.
+    counters.r_evicted += slot.has_r ? 1 : 0;
+    counters.b_evicted += slot.has_b ? 1 : 0;
     slot = Slot{};
     return slot;
 }
@@ -410,7 +428,13 @@ struct PassTotals {
 } // namespace
 
 bool Enabled() {
-    static const bool on = EnabledOnce();
+    static const bool on = [] {
+        const bool enabled = EnabledOnce();
+        if (enabled) {
+            g_ring = new Slot[kRingSlots]();
+        }
+        return enabled;
+    }();
     return on;
 }
 
@@ -485,8 +509,8 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) 
     recorded_stamp.store(draw.stamp, std::memory_order_relaxed);
     ++counters.producer_draws;
     if (draw.packet == 0) {
-        // A draw without a packet key (a Special: clear/resolve/copy, present) cannot be joined;
-        // it makes its pass fall out of every class in the report.
+        // The fold never emits one (its addresses start at 0x10000), but a record without a
+        // packet key still cannot be joined; a stage B Special marks its pass in the report.
         counters.producer_cycles += __rdtsc() - t0;
         return;
     }
@@ -551,13 +575,22 @@ void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t 
         ++stage_b_cut.pass;
         stage_b_cut.open = true;
         stage_b_cut.after_task = false;
+        stage_b_cut.special = false;
         stage_b_cut.signature = signature;
     }
     entry.pass = stage_b_cut.pass;
+    entry.special = stage_b_cut.special;
     entry.seq = stage_b_cut.seq++;
     stage_b_stamp.store(stamp, std::memory_order_relaxed);
     ++counters.stage_b_draws;
     if (packet == 0) {
+        // A Special sits in the pass the cut just named (it may have begun it); the record has no
+        // draw for it, so the pass cannot be a pool candidate. The flag carries to the slots
+        // inserted after it in the same pass; earlier slots are covered by the pass-number ring.
+        stage_b_cut.special = true;
+        special_passes[size_t(special_passes_seen) % kSpecialSlots] = entry.pass;
+        ++special_passes_seen;
+        ++counters.special_draws;
         return;
     }
     Slot& slot = SlotFor(packet, stamp);
@@ -595,7 +628,8 @@ void Report() {
 
     std::vector<const Slot*> bs;
     bs.reserve(kRingSlots / 4);
-    for (const Slot& slot : ring) {
+    for (u32 i = 0; i < kRingSlots; ++i) {
+        const Slot& slot = g_ring[i];
         if (slot.has_b) {
             bs.push_back(&slot);
         } else if (slot.has_r) {
@@ -632,6 +666,14 @@ void Report() {
         PassTotals t;
         std::vector<const Slot*> slots;
     };
+    const u64 special_count = std::min<u64>(special_passes_seen, kSpecialSlots);
+    const u64 special_base =
+        special_passes_seen > kSpecialSlots ? special_passes_seen - kSpecialSlots : 0;
+    std::unordered_set<u64> special_pass_set;
+    special_pass_set.reserve(special_count);
+    for (u64 i = special_base; i < special_passes_seen; ++i) {
+        special_pass_set.insert(special_passes[size_t(i) % kSpecialSlots]);
+    }
     std::vector<Pass> passes;
     std::unordered_map<u64, std::size_t> pass_index;
     for (const Slot* slot : bs) {
@@ -644,7 +686,7 @@ void Report() {
         Pass& p = passes.back();
         p.t.last_seq = slot->b.seq;
         ++p.t.draws;
-        p.t.has_special |= slot->b.packet == 0;
+        p.t.has_special |= slot->b.special || special_pass_set.contains(slot->b.pass);
         p.t.task_start |= slot->b.begins != 0 && slot->b.reason == ReasonTask;
         p.slots.push_back(slot);
         if (slot->has_r) {
@@ -661,6 +703,26 @@ void Report() {
             p.t.key_equal += slot->b.has_key && slot->r.key_hash == slot->b.key_hash;
         }
         pass_index[p.t.pass] = passes.size() - 1;
+    }
+
+    // A Special marks the pass it sits in, but only passes with a joined slot reach the class
+    // checks. The slot ring keeps the last draws of the process, not a window, so a retained
+    // special pass is either inside that span (and then it has no slot at all: the port's own
+    // draws, a presentation blit) or older than it; the counts separate the two, and the special
+    // draw count below is the window's.
+    const u64 slot_first_pass = passes.empty() ? 0 : passes.front().t.pass;
+    u64 special_passes_retained = 0;
+    u64 special_passes_no_slot = 0;
+    u64 special_passes_older = 0;
+    for (const u64 pass : special_pass_set) {
+        ++special_passes_retained;
+        if (!pass_index.contains(pass)) {
+            if (pass < slot_first_pass) {
+                ++special_passes_older;
+            } else {
+                ++special_passes_no_slot;
+            }
+        }
     }
 
     // The port's ordered tasks: map (stamp, packet) to the stage B draw of that packet; a task
@@ -927,13 +989,15 @@ void Report() {
                 (unsigned long long)counters.no_stage_b);
     std::printf("  Ready record %llu draws; pipeline search: hit %llu, missing %llu, lock busy "
                 "%llu, not Ready %llu, no cache %llu; cost %.1f ns/draw producer, %.1f ns/draw "
-                "search\n",
+                "search; slot ring evictions %llu record, %llu stage B\n",
                 (unsigned long long)counters.record_ready,
                 (unsigned long long)counters.lookup_hit,
                 (unsigned long long)counters.lookup_missing,
                 (unsigned long long)counters.lookup_busy,
                 (unsigned long long)counters.lookup_not_ready,
-                (unsigned long long)counters.lookup_no_cache, producer_ns, lookup_ns);
+                (unsigned long long)counters.lookup_no_cache, producer_ns, lookup_ns,
+                (unsigned long long)counters.r_evicted,
+                (unsigned long long)counters.b_evicted);
     std::printf("  passes complete %llu: candidate (whole pass Ready from the record + found) %llu "
                 "(%.1f%%), %llu draws; of them whole-pass pointer equal %llu (%.2f%%), %llu "
                 "draws; fallback passes %llu, %llu draws\n",
@@ -1033,10 +1097,18 @@ void Report() {
                 (unsigned long long)counters.fallback_b_not_ready,
                 (unsigned long long)counters.miss_b_ready,
                 (unsigned long long)counters.miss_b_not_ready);
-    std::printf("  excluded passes: special %llu, task start %llu, port task %llu, incomplete "
+    std::printf("  excluded passes: special %llu of %llu retained special passes (%llu older "
+                "than the slot ring, %llu in its span without a slot; %llu special draws in "
+                "window), task start "
+                "%llu, port task "
+                "%llu, incomplete "
                 "record %llu, not Ready %llu, not found %llu, begins differ %llu; port tasks "
                 "unresolved %llu; incomplete at window edges %llu\n",
                 (unsigned long long)counters.excluded_special,
+                (unsigned long long)special_passes_retained,
+                (unsigned long long)special_passes_older,
+                (unsigned long long)special_passes_no_slot,
+                (unsigned long long)counters.special_draws,
                 (unsigned long long)counters.excluded_task,
                 (unsigned long long)counters.excluded_port_task,
                 (unsigned long long)counters.excluded_incomplete,
