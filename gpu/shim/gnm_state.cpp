@@ -7,6 +7,7 @@
 #include "gnm_state.h"
 
 #include "bbport_gnm_hooks.h"
+#include "gcn/regs.h"
 #include "shim/bb_env.h"
 
 #include <algorithm>
@@ -426,6 +427,119 @@ State EffectiveState(const State& in) {
     return out;
 }
 
+// ---- BB_GNM_READY_CAPTURE=shadow: Ready-draw recording from the libGnm calls -----------------
+//
+// The hook side appends every tracked register write (API call or stream packet folded in stream
+// order) to a per-command-buffer delta log, and marks the log position of every draw packet a
+// draw call wrote. Nothing is resolved on the game's thread: no full state copies per draw.
+// On submission the deltas are applied to the context the previous submitted buffer left (not to
+// "the last value the API wrote") and a full record is published for each draw Ready admitted.
+// The GPU thread compares that record with its own register file at the draw.
+
+std::atomic<bool> capture_enabled{false};
+
+constexpr u32 kCaptureLogEntries = 12288;
+constexpr u32 kCaptureDraws = 1024;
+constexpr u32 kCaptureRecordSlots = 4096;
+constexpr u32 kCaptureRecordProbes = 8;
+constexpr u32 kCaptureEntryWrite = 0xFFFFu; ///< log entry: the low 32 bits are the value
+constexpr u32 kCaptureEntryClear = 0xFFFEu; ///< log entry: CLEAR_STATE (the hardware defaults)
+
+struct CaptureDraw {
+    u64 packet = 0;  ///< guest address of the draw packet the call wrote
+    u64 addr = 0;    ///< the call's index address argument (drawIndex), else 0
+    u32 count = 0;   ///< the call's index count argument (0 where the call has none)
+    u32 log_pos = 0; ///< log entries applied before this draw
+    u16 op = 0;
+    u8 kind = 0; ///< 1 drawIndexAuto, 2 drawIndex, 3 drawIndex (copied), 4 drawIndexOffset
+    u8 pad = 0;
+};
+
+struct CaptureState {
+    u64 base = 0;  ///< the command buffer's begin pointer (Dcb::beginptr)
+    u64 next = 0;  ///< the write pointer after the latest folded call
+    u64 generation = 0;
+    u64 submitted_stamp = 0;
+    u32 log_count = 0;
+    u32 draw_count = 0;
+    std::atomic<bool> submitted{false}; ///< read by the game thread when the buffer is reused
+    std::atomic<bool> overflow{false};
+    std::array<u64, kCaptureLogEntries> log{};
+    std::array<CaptureDraw, kCaptureDraws> draws{};
+};
+
+/// A fresh generation of a capture slot, without clearing the (large) log buffers.
+void ResetCapture(CaptureState& cap) {
+    cap.base = 0;
+    cap.next = 0;
+    cap.generation = 0;
+    cap.submitted_stamp = 0;
+    cap.log_count = 0;
+    cap.draw_count = 0;
+    cap.submitted.store(false, std::memory_order_relaxed);
+    cap.overflow.store(false, std::memory_order_relaxed);
+}
+
+/// The command buffer whose writes the current hook thread is folding (null outside a call).
+thread_local CaptureState* capture_sink = nullptr;
+/// The tracked words' CLEAR_STATE values, from the command processor's own defaults.
+std::array<u32, ITracked> capture_defaults{};
+
+std::atomic<u64> capture_hook_cycles{0};
+std::atomic<u64> capture_hook_calls{0};
+thread_local u64 tls_capture_cycles = 0;
+thread_local u32 tls_capture_calls = 0;
+std::atomic<u64> capture_submit_cycles{0};
+std::atomic<u64> capture_submissions{0};
+std::atomic<u64> capture_submit_misses{0};
+std::atomic<u64> capture_submit_overrun{0};
+std::atomic<u64> capture_resubmits{0};
+std::atomic<u64> capture_overflow_cbs{0};
+std::atomic<u64> capture_ranges_skipped{0};
+std::atomic<u64> capture_draws{0};
+std::atomic<u64> capture_published{0};
+std::atomic<u64> capture_publish_full{0};
+
+inline void CaptureNoteWrite(u32 index, u32 value) {
+    CaptureState* const cap = capture_sink;
+    if (cap == nullptr || cap->overflow.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (cap->log_count >= kCaptureLogEntries) {
+        cap->overflow.store(true, std::memory_order_relaxed);
+        return;
+    }
+    cap->log[cap->log_count++] = (u64(index) << 32) | value;
+}
+
+inline void CaptureNoteClear() {
+    CaptureState* const cap = capture_sink;
+    if (cap == nullptr || cap->overflow.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (cap->log_count >= kCaptureLogEntries) {
+        cap->overflow.store(true, std::memory_order_relaxed);
+        return;
+    }
+    cap->log[cap->log_count++] = u64(kCaptureEntryClear) << 32;
+}
+
+/// The draw-call kind for a hooked function offset (0: not a direct draw call).
+u32 CaptureDrawKind(u64 offset) {
+    switch (offset) {
+    case 0x10741b0:
+        return 1; // drawIndexAuto
+    case 0x1074360:
+        return 2; // drawIndex
+    case 0x10740a0:
+        return 3; // drawIndex (indices copied into the command buffer)
+    case 0x1074420:
+        return 4; // drawIndexOffset
+    default:
+        return 0;
+    }
+}
+
 /// Who last wrote each tracked register on the API side (BB_GNM_SHADOW diagnostics): the hooked
 /// call offset, or kFoldedWriter for packets folded from the stream, and the command buffer.
 constexpr u32 kFoldedWriter = 0xFFFFFFFEu;
@@ -437,6 +551,7 @@ thread_local u64 write_origin_cb = 0;
 void WriteSh(State& state, u32 word, u32 value) {
     if (const int index = ShIndex(word); index >= 0) {
         state.Set(u32(index), value);
+        CaptureNoteWrite(u32(index), value);
         api_writer[index].store(write_origin, std::memory_order_relaxed);
         api_cb[index].store(write_origin_cb, std::memory_order_relaxed);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
@@ -448,6 +563,7 @@ void WriteSh(State& state, u32 word, u32 value) {
 void WriteContext(State& state, u32 word, u32 value) {
     if (const int index = ContextIndex(word); index >= 0) {
         state.Set(u32(index), value);
+        CaptureNoteWrite(u32(index), value);
         api_writer[index].store(write_origin, std::memory_order_relaxed);
         api_cb[index].store(write_origin_cb, std::memory_order_relaxed);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
@@ -469,6 +585,7 @@ void WriteContextBits(State& state, u32 word, u32 value, u32 mask) {
 void WriteUconfig(State& state, u32 word, u32 value) {
     if (word == 0xC242) {
         state.Set(IPrimitive, value);
+        CaptureNoteWrite(IPrimitive, value);
         api_writer[IPrimitive].store(write_origin, std::memory_order_relaxed);
         api_cb[IPrimitive].store(write_origin_cb, std::memory_order_relaxed);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
@@ -476,6 +593,7 @@ void WriteUconfig(State& state, u32 word, u32 value) {
         }
     } else if (word == 0xC24D) {
         state.Set(IInstances, value);
+        CaptureNoteWrite(IInstances, value);
         api_writer[IInstances].store(write_origin, std::memory_order_relaxed);
         api_cb[IInstances].store(write_origin_cb, std::memory_order_relaxed);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
@@ -484,6 +602,7 @@ void WriteUconfig(State& state, u32 word, u32 value) {
     } else if (word == 0xC24C) {
         // VGT_NUM_INDICES: the probe's source of the index count for drawIndexOffset.
         state.Set(IVgt + 5, value);
+        CaptureNoteWrite(IVgt + 5, value);
         api_writer[IVgt + 5].store(write_origin, std::memory_order_relaxed);
         api_cb[IVgt + 5].store(write_origin_cb, std::memory_order_relaxed);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
@@ -538,6 +657,7 @@ void NoteFoldStop(u32 reason, u32 header) {
 /// whether or not the header is predicated.
 void ApplyPacket(State& state, const u32* words, u32 op, u32 count) {
     if (op == 0x12) { // CLEAR_STATE: the command processor resets every register.
+        CaptureNoteClear();
         state.Clear();
     } else if (op == 0x76 || op == 0x69 || op == 0x79) {
         const u32 bank = op == 0x76 ? 0x2C00 : op == 0x69 ? 0xA000 : 0xC000;
@@ -975,6 +1095,7 @@ struct DcbState {
     u64 fill_end{};
     bool fill_pending{};
     State state;
+    CaptureState capture; ///< BB_GNM_READY_CAPTURE: the buffer's delta log and draw markers
 };
 
 DcbState dcbs[64];
@@ -992,6 +1113,7 @@ DcbState* FindDcb(u64 cb) {
             dcb.last_end = 0;
             dcb.fill_pending = false;
             dcb.state = State{}; // a fresh buffer may inherit the previous one's state
+            ResetCapture(dcb.capture);
             return &dcb;
         }
     }
@@ -1071,12 +1193,117 @@ void RecordUserData(DcbState& dcb, u32 slot, u32 offset, const u32* values, u32 
     }
 }
 
+std::atomic<u64> capture_base_bad{0};
+
+/// Starts (or continues) the delta log of the buffer this hooked call writes to. `fresh` means
+/// the call is the first of a new generation: its command buffer preamble has to be folded first.
+CaptureState* CaptureBegin(DcbState& dcb, u64 cb, u64 before, bool& fresh) {
+    fresh = false;
+    u64 base = 0;
+    // Gnm::CommandBuffer: +0x00 beginptr, +0x08 endptr, +0x10 cmdptr (SDK 1.75..4.00).
+    std::memcpy(&base, reinterpret_cast<const void*>(cb), sizeof(base));
+    if (base == 0 || before < base || before - base > (1u << 26)) {
+        capture_base_bad.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    CaptureState& cap = dcb.capture;
+    if (cap.base != base || cap.submitted || before < cap.next) {
+        // A new generation: the buffer was reset or is now written again after its submission.
+        cap.base = base;
+        cap.next = before;
+        cap.log_count = 0;
+        cap.draw_count = 0;
+        cap.overflow.store(false, std::memory_order_relaxed);
+        cap.submitted = false;
+        ++cap.generation;
+        dcb.fill_pending = false; // a block of the previous generation is not this buffer's
+        dcb.last_end = 0;         // the preamble is folded explicitly, not as a gap
+        fresh = true;
+    }
+    return &cap;
+}
+
+/// Folds a hooked call's own written range and marks the draw packets it wrote. Capture mode
+/// folds every call, so the API setters need no hand-written cases: their packets are the state.
+void RecordCallCapture(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64 before, u64 after) {
+    bool fresh = false;
+    CaptureState* const cap = CaptureBegin(dcb, cb, before, fresh);
+    capture_sink = cap;
+    write_origin = kFoldedWriter;
+    write_origin_cb = cb;
+    if (fresh && before > cap->base) {
+        // The packets the game wrote before its first hooked call: scissor and window setup live
+        // in the preamble, and no call reports them.
+        ApplyPackets(dcb.state, cap->base, before);
+    }
+    if (dcb.fill_pending) {
+        const u64 begin = dcb.fill_begin;
+        const u64 end = dcb.fill_end;
+        dcb.fill_pending = false;
+        ApplyPackets(dcb.state, begin, end);
+    }
+    if (dcb.last_end != 0 && before >= dcb.last_end && before - dcb.last_end <= (1u << 20)) {
+        // Packets between two hooked calls (an inline setter, a prebuilt block): the stream is
+        // the authority, so fold them in stream order before the call's own packets.
+        ApplyPackets(dcb.state, dcb.last_end, before);
+    }
+    const u32 kind = CaptureDrawKind(offset);
+    u32 api_count = 0;
+    u64 api_addr = 0;
+    if (kind == 1 || kind == 2 || kind == 3) {
+        api_count = u32(args[1]);
+    }
+    if (kind == 2) {
+        api_addr = args[2];
+    }
+    if (after > before && after - before <= (1u << 20) && (before & 3) == 0) {
+        for (u64 at = before; at + 8 <= after;) {
+            const u32 header = *reinterpret_cast<const u32*>(at);
+            if ((header >> 30) != 3) {
+                break;
+            }
+            const u32 words = ((header >> 16) & 0x3FFF) + 2;
+            if (words < 2 || at + u64(words) * 4 > after) {
+                break;
+            }
+            const u32 op = (header >> 8) & 0xFF;
+            ApplyPacket(dcb.state, reinterpret_cast<const u32*>(at), op, words - 2);
+            if (cap != nullptr && kind != 0 && IsDraw(op) && at >= cap->base &&
+                at - cap->base <= (1u << 26)) {
+                if (cap->draw_count < kCaptureDraws) {
+                    CaptureDraw& draw = cap->draws[cap->draw_count++];
+                    draw.packet = at;
+                    draw.addr = api_addr;
+                    draw.count = api_count;
+                    draw.log_pos = cap->log_count; // the packet's own writes are included
+                    draw.op = u16(op);
+                    draw.kind = u8(kind);
+                } else {
+                    cap->overflow.store(true, std::memory_order_relaxed);
+                }
+            }
+            at += u64(words) * 4;
+        }
+    } else if (after > before) {
+        capture_ranges_skipped.fetch_add(1, std::memory_order_relaxed);
+    }
+    dcb.last_end = after;
+    if (cap != nullptr && after > cap->next) {
+        cap->next = after;
+    }
+    capture_sink = nullptr;
+}
+
 void RecordCallImpl(u64 offset, u64 cb, const u64* args, u64 before, u64 after) {
     DcbState* dcb = FindDcb(cb);
     if (dcb == nullptr) {
         if (probe_ready_hooks) {
             probe_dcb_miss.fetch_add(1, std::memory_order_relaxed);
         }
+        return;
+    }
+    if (capture_enabled.load(std::memory_order_relaxed)) {
+        RecordCallCapture(*dcb, cb, offset, args, before, after);
         return;
     }
     // A block the game reserved and filled after the call is complete by now.
@@ -1288,6 +1515,406 @@ void RecordCallImpl(u64 offset, u64 cb, const u64* args, u64 before, u64 after) 
     dcb->last_end = after;
 }
 
+// ---- capture: submission stitching, the record table and the comparison ----------------------
+
+/// One published full record: the stitched state at a Ready-admitted draw (seqlock per slot).
+struct ReadyRecord {
+    std::atomic<u32> seq{0};
+    u64 packet = 0;
+    u64 stamp = 0;
+    u64 addr = 0;
+    u32 count = 0;
+    u32 kind = 0;
+    u32 op = 0;
+    u32 consumed = 0;
+    State state;
+};
+
+std::unique_ptr<ReadyRecord[]> ready_records;
+/// The state the previous submitted command buffer left (submission order, not API order).
+State stitched_context;
+
+struct CaptureStat {
+    std::atomic<u64> ready_draws{0}; ///< Ready-admitted draws that reached the GPU thread
+    std::atomic<u64> compared{0};    ///< ... with a capture record
+    std::atomic<u64> no_record{0};   ///< ... whose packet no hooked draw call wrote
+    std::atomic<u64> full{0};        ///< every field equal (a never-written word may be 0)
+    std::atomic<u64> full_strict{0}; ///< every field equal and known (no default-0 assumption)
+    std::atomic<u64> group_complete[PGCount];
+    std::atomic<u64> words_ok[PGCount];
+    std::atomic<u64> words_default[PGCount];
+    std::atomic<u64> words_unknown[PGCount];
+    std::atomic<u64> words_mismatch[PGCount];
+    std::atomic<u64> word_unknown[ITracked];
+    std::atomic<u64> word_mismatch[ITracked];
+    std::atomic<u64> args_checked{0};
+    std::atomic<u64> args_bad{0};
+};
+CaptureStat capture_stat;
+
+std::atomic<u64> capture_records_overwritten{0};
+
+void ApplyCaptureEntry(State& state, u64 entry) {
+    const u32 index = u32(entry >> 32);
+    if (index == kCaptureEntryClear) {
+        // CLEAR_STATE: the command processor reloads its own defaults, not zeros.
+        for (u32 i = 0; i < ITracked; ++i) {
+            state.value[i] = capture_defaults[i];
+            state.valid[i / 64] |= u64(1) << (i % 64);
+            state.origin[i] = 1;
+        }
+        return;
+    }
+    if (index >= ITracked) {
+        return;
+    }
+    state.value[index] = u32(entry);
+    state.valid[index / 64] |= u64(1) << (index % 64);
+    state.origin[index] = 1;
+}
+
+void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const State& state) {
+    if (!ready_records) {
+        return;
+    }
+    u32 slot = u32(Mix(packet ^ (stamp * 0x9E3779B97F4A7C15ull))) & (kCaptureRecordSlots - 1);
+    for (u32 probe = 0; probe < kCaptureRecordProbes; ++probe) {
+        ReadyRecord& record = ready_records[slot];
+        const u32 seq = record.seq.load(std::memory_order_relaxed);
+        if ((seq & 1) == 0 && record.packet != 0 && record.consumed == 0 &&
+            (record.packet != packet || record.stamp != stamp)) {
+            capture_records_overwritten.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (seq & 1) {
+            slot = (slot + 1) & (kCaptureRecordSlots - 1);
+            continue;
+        }
+        record.seq.store(seq + 1, std::memory_order_relaxed);
+        record.packet = packet;
+        record.stamp = stamp;
+        record.addr = draw.addr;
+        record.count = draw.count;
+        record.kind = draw.kind;
+        record.op = draw.op;
+        record.consumed = 0;
+        record.state = state;
+        record.seq.store(seq + 2, std::memory_order_release);
+        capture_published.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    capture_publish_full.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool FindCaptureRecord(u64 packet, u64 stamp, ReadyRecord& out) {
+    if (!ready_records) {
+        return false;
+    }
+    u32 slot = u32(Mix(packet ^ (stamp * 0x9E3779B97F4A7C15ull))) & (kCaptureRecordSlots - 1);
+    for (u32 probe = 0; probe < kCaptureRecordProbes; ++probe) {
+        ReadyRecord& record = ready_records[slot];
+        const u32 first = record.seq.load(std::memory_order_acquire);
+        if (first & 1) {
+            slot = (slot + 1) & (kCaptureRecordSlots - 1);
+            continue;
+        }
+        if (record.packet == packet && record.stamp == stamp) {
+            out.packet = record.packet;
+            out.stamp = record.stamp;
+            out.addr = record.addr;
+            out.count = record.count;
+            out.kind = record.kind;
+            out.op = record.op;
+            out.state = record.state;
+            if (record.seq.load(std::memory_order_acquire) == first) {
+                record.consumed = 1;
+                return true;
+            }
+        }
+        slot = (slot + 1) & (kCaptureRecordSlots - 1);
+    }
+    return false;
+}
+
+/// One word of a capture record against the command processor's register file. A word no
+/// submission ever wrote is unknown: it counts as a match only where the hardware also has the
+/// reset value 0 (`strict` stays false), the same default rule the stage 0 probe used.
+bool CheckCaptureWord(const State& state, u32 index, const u32* regs, u32 group, bool& ok,
+                      bool& strict) {
+    const u32 actual = regs[TrackedWord(index)];
+    if (!state.Has(index)) {
+        if (actual == 0) {
+            capture_stat.words_default[group].fetch_add(1, std::memory_order_relaxed);
+            strict = false;
+            return true;
+        }
+        capture_stat.words_unknown[group].fetch_add(1, std::memory_order_relaxed);
+        capture_stat.word_unknown[index].fetch_add(1, std::memory_order_relaxed);
+        ok = false;
+        strict = false;
+        return false;
+    }
+    if (state.value[index] != actual) {
+        capture_stat.words_mismatch[group].fetch_add(1, std::memory_order_relaxed);
+        capture_stat.word_mismatch[index].fetch_add(1, std::memory_order_relaxed);
+        ok = false;
+        strict = false;
+        return false;
+    }
+    capture_stat.words_ok[group].fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* regs) {
+    capture_stat.compared.fetch_add(1, std::memory_order_relaxed);
+    const State& state = record.state;
+    bool full = true;
+    bool strict = true;
+    const u32 color_target_mask = regs[TrackedWord(ITargetMask)];
+    for (u32 group = 0; group < PGCount; ++group) {
+        if (group == PGDrawArgs) {
+            bool ok = true;
+            bool ok_strict = true;
+            capture_stat.args_checked.fetch_add(1, std::memory_order_relaxed);
+            if (record.kind == 1 && record.op == 0x2D &&
+                record.count != words[1]) { // DRAW_INDEX_AUTO: count
+                ok = false;
+            }
+            if (record.kind == 2 && record.op == 0x27) { // drawIndex: count and address
+                if (record.count != words[4]) {
+                    ok = false;
+                }
+                if ((record.addr & ~u64(1)) != (u64(words[2]) | (u64(words[3]) << 32))) {
+                    ok = false;
+                }
+            }
+            if (record.kind == 3 && record.op == 0x27 && record.count != words[4]) {
+                ok = false; // drawIndex with copied indices: the count the call passed
+            }
+            // VGT_NUM_INDICES as the folded stream has it against the command processor's word.
+            CheckCaptureWord(state, IVgt + 5, regs, PGDrawArgs, ok, ok_strict);
+            if (!ok) {
+                capture_stat.args_bad.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!ok || !ok_strict) {
+                strict = false;
+            }
+            if (!ok) {
+                full = false;
+            } else {
+                capture_stat.group_complete[PGDrawArgs].fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+        }
+        bool ok = true;
+        bool ok_strict = true;
+        for (const ProbeRange& range : kProbeRanges[group]) {
+            for (u32 i = 0; i < range.count; ++i) {
+                const u32 index = range.first + i;
+                if (group == PGColorTargets && index >= IColor && index < IColor + kColorTracked) {
+                    // Only targets enabled by the draw's target mask affect the recording.
+                    const u32 slot = (index - IColor) / kColorRegs;
+                    if (((color_target_mask >> slot) & 1u) == 0) {
+                        continue;
+                    }
+                }
+                CheckCaptureWord(state, index, regs, group, ok, ok_strict);
+            }
+        }
+        if (ok) {
+            capture_stat.group_complete[group].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            full = false;
+        }
+        if (!ok_strict) {
+            strict = false;
+        }
+    }
+    if (full) {
+        capture_stat.full.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (strict) {
+        capture_stat.full_strict.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void ReportCapture(double tsc_hz) {
+    const u64 ready = capture_stat.ready_draws.exchange(0);
+    const u64 compared = capture_stat.compared.exchange(0);
+    const u64 no_record = capture_stat.no_record.exchange(0);
+    const u64 full = capture_stat.full.exchange(0);
+    const u64 full_strict = capture_stat.full_strict.exchange(0);
+    const u64 draws = capture_draws.exchange(0);
+    const u64 submissions = capture_submissions.exchange(0);
+    const u64 hook_calls = capture_hook_calls.exchange(0);
+    const u64 hook_cycles = capture_hook_cycles.exchange(0);
+    const u64 submit_cycles = capture_submit_cycles.exchange(0);
+    const u64 misses = capture_submit_misses.exchange(0);
+    const u64 overrun = capture_submit_overrun.exchange(0);
+    const u64 resubmits = capture_resubmits.exchange(0);
+    const u64 overflow = capture_overflow_cbs.exchange(0);
+    const u64 base_bad = capture_base_bad.exchange(0);
+    const u64 publish_full = capture_publish_full.exchange(0);
+    const u64 overwritten = capture_records_overwritten.exchange(0);
+    const auto pct = [&](u64 n) { return ready ? 100.0 * double(n) / double(ready) : 0.0; };
+    std::printf("Gnm Ready capture: %llu submissions, %llu draws recorded, %llu Ready draws at the "
+                "GPU thread: %llu compared (%.1f%% with a record), %llu full state (%.1f%%), "
+                "%llu all known (%.1f%%), %llu without a capture record\n",
+                (unsigned long long)submissions, (unsigned long long)draws,
+                (unsigned long long)ready, (unsigned long long)compared, pct(compared),
+                (unsigned long long)full, pct(full), (unsigned long long)full_strict,
+                pct(full_strict), (unsigned long long)no_record);
+    if (tsc_hz > 0.0) {
+        const double ns_call = hook_calls ? double(hook_cycles) / double(hook_calls) / tsc_hz * 1e9
+                                          : 0.0;
+        const double hook_us = draws ? double(hook_cycles) / double(draws) / tsc_hz * 1e6 : 0.0;
+        const double submit_us = draws ? double(submit_cycles) / double(draws) / tsc_hz * 1e6 : 0.0;
+        std::printf("  cost: %.1f ns per hooked call (%llu calls), game thread %.3f us/draw, "
+                    "stitch %.3f us/draw, total %.3f us/draw\n",
+                    ns_call, (unsigned long long)hook_calls, hook_us, submit_us,
+                    hook_us + submit_us);
+    } else {
+        std::printf("  cost: not measured yet\n");
+    }
+    std::printf("  chain: %llu submissions without a record, %llu resubmitted, %llu records past "
+                "the buffer end, %llu overflowed buffers, %llu begin-pointer reads failed, "
+                "%llu records published past the table, %llu overwritten unread, %llu call ranges "
+                "not folded\n",
+                (unsigned long long)misses, (unsigned long long)resubmits,
+                (unsigned long long)overrun, (unsigned long long)overflow,
+                (unsigned long long)base_bad, (unsigned long long)publish_full,
+                (unsigned long long)overwritten,
+                (unsigned long long)capture_ranges_skipped.exchange(0));
+    const u64 args_checked = capture_stat.args_checked.exchange(0);
+    const u64 args_bad = capture_stat.args_bad.exchange(0);
+    std::printf("  draw args: %llu draws checked against the packet and VGT_NUM_INDICES, %llu differ\n",
+                (unsigned long long)args_checked, (unsigned long long)args_bad);
+    for (u32 group = 0; group < PGCount; ++group) {
+        const u64 complete = capture_stat.group_complete[group].exchange(0);
+        const u64 ok = capture_stat.words_ok[group].exchange(0);
+        const u64 def = capture_stat.words_default[group].exchange(0);
+        const u64 unknown = capture_stat.words_unknown[group].exchange(0);
+        const u64 mismatch = capture_stat.words_mismatch[group].exchange(0);
+        std::printf("  %-20s complete %llu of %llu (%5.1f%%); words ok %llu, default 0 %llu, "
+                    "unknown %llu, differ %llu\n",
+                    ProbeGroupName[group], (unsigned long long)complete,
+                    (unsigned long long)ready, pct(complete), (unsigned long long)ok,
+                    (unsigned long long)def, (unsigned long long)unknown,
+                    (unsigned long long)mismatch);
+    }
+    struct WordRow {
+        u32 index;
+        u64 unknown;
+        u64 differ;
+    };
+    const auto words = std::make_unique<WordRow[]>(ITracked);
+    u32 word_count = 0;
+    for (u32 i = 0; i < ITracked; ++i) {
+        const u64 unknown = capture_stat.word_unknown[i].exchange(0);
+        const u64 differ = capture_stat.word_mismatch[i].exchange(0);
+        if (unknown != 0 || differ != 0) {
+            words[word_count++] = {i, unknown, differ};
+        }
+    }
+    std::sort(words.get(), words.get() + word_count, [](const WordRow& a, const WordRow& b) {
+        return a.unknown + a.differ > b.unknown + b.differ;
+    });
+    for (u32 i = 0; i < word_count && i < 10; ++i) {
+        std::printf("    reg 0x%03x unknown %llu, differ %llu\n", TrackedWord(words[i].index),
+                    (unsigned long long)words[i].unknown, (unsigned long long)words[i].differ);
+    }
+    std::fflush(stdout);
+}
+
+void CaptureObserveSubmission(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
+    if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0) {
+        return;
+    }
+    const u64 t0 = __rdtsc();
+    capture_submissions.fetch_add(1, std::memory_order_relaxed);
+    const u64 bytes = u64(dwords) * 4;
+    CaptureState* found = nullptr;
+    u64 best_generation = 0;
+    for (DcbState& dcb : dcbs) {
+        if (dcb.used.load(std::memory_order_acquire) == 0) {
+            continue;
+        }
+        CaptureState& cap = dcb.capture;
+        if (cap.base != guest_dcb || (cap.log_count == 0 && cap.draw_count == 0)) {
+            continue;
+        }
+        if (found == nullptr || cap.generation > best_generation) {
+            found = &cap;
+            best_generation = cap.generation;
+        }
+    }
+    if (found == nullptr) {
+        capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
+        capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+        return;
+    }
+    if (found->submitted) {
+        capture_resubmits.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (found->overflow) {
+        capture_overflow_cbs.fetch_add(1, std::memory_order_relaxed);
+        found->submitted = true;
+        found->submitted_stamp = stamp;
+        capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+        return;
+    }
+    if (found->next > guest_dcb + bytes) {
+        capture_submit_overrun.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u32 log_count = found->log_count;
+    const u32 draw_count = found->draw_count;
+    State ctx = stitched_context;
+    u32 pos = 0;
+    for (u32 d = 0; d < draw_count; ++d) {
+        const CaptureDraw& draw = found->draws[d];
+        const u32 upto = draw.log_pos <= log_count ? draw.log_pos : log_count;
+        for (; pos < upto; ++pos) {
+            ApplyCaptureEntry(ctx, found->log[pos]);
+        }
+        const u64 packet = guest_dcb + (draw.packet - found->base);
+        capture_draws.fetch_add(1, std::memory_order_relaxed);
+        // Only draws the Ready admission published can ever be compared; materializing the
+        // others would copy a full state per draw for nothing.
+        if (ready_lookup != nullptr && ready_lookup(packet, stamp)) {
+            PublishCaptureRecord(draw, packet, stamp, ctx);
+        }
+    }
+    for (; pos < log_count; ++pos) {
+        ApplyCaptureEntry(ctx, found->log[pos]);
+    }
+    // The packets after the last hooked call: no draw follows them, but the next submission
+    // inherits the state they leave. Folding them into the stitched context only.
+    const u64 end = guest_dcb + bytes;
+    if (found->base == guest_dcb && found->next < end && !found->overflow.load(
+            std::memory_order_relaxed)) {
+        capture_sink = found;
+        write_origin = kFoldedWriter;
+        write_origin_cb = guest_dcb;
+        for (u64 at = found->next; at + 8 <= end;) {
+            const u32 header = *reinterpret_cast<const u32*>(at);
+            if ((header >> 30) != 3) {
+                break;
+            }
+            const u32 words = ((header >> 16) & 0x3FFF) + 2;
+            if (words < 2 || at + u64(words) * 4 > end) {
+                break;
+            }
+            ApplyPacket(ctx, reinterpret_cast<const u32*>(at), (header >> 8) & 0xFF, words - 2);
+            at += u64(words) * 4;
+        }
+        capture_sink = nullptr;
+        found->next = end;
+    }
+    stitched_context = ctx;
+    found->submitted = true;
+    found->submitted_stamp = stamp;
+    capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+}
+
 void CheckIndex(Group group, const State& state, u32 index, const u32* regs, u64 packet, u32 op,
                 bool& all) {
     if (!state.Has(index)) {
@@ -1493,11 +2120,33 @@ bool ReadyProbeEnabled() {
     return ready_probe.load(std::memory_order_relaxed);
 }
 
+bool CaptureEnabled() {
+    return capture_enabled.load(std::memory_order_relaxed);
+}
+
+bool NeedsAdmission() {
+    return ready_probe.load(std::memory_order_relaxed) ||
+           capture_enabled.load(std::memory_order_relaxed);
+}
+
 void Init(unsigned char* image, std::uint64_t size) {
     const bool shadow_on = bb_env_on("BB_GNM_SHADOW");
     const bool probe_on = bb_env_on("BB_GNM_READY_PROBE");
-    if (!shadow_on && !probe_on) {
+    const char* capture_value = bb_env("BB_GNM_READY_CAPTURE");
+    const bool capture_on = capture_value != nullptr && std::strcmp(capture_value, "shadow") == 0;
+    if (!shadow_on && !probe_on && !capture_on) {
         return;
+    }
+    if (capture_on) {
+        capture_enabled.store(true, std::memory_order_relaxed);
+        ready_records = std::make_unique<ReadyRecord[]>(kCaptureRecordSlots);
+        // The words CLEAR_STATE restores come from the command processor's own defaults, not
+        // from a second hand-written table.
+        const auto defaults = std::make_unique<Gcn::Regs>();
+        defaults->SetDefaults();
+        for (u32 i = 0; i < ITracked; ++i) {
+            capture_defaults[i] = defaults->reg_array[TrackedWord(i)];
+        }
     }
     ready_probe.store(probe_on, std::memory_order_relaxed);
     probe_ready_hooks = probe_on;
@@ -1557,15 +2206,42 @@ bool WantsOffset(std::uint64_t offset) {
 }
 
 void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* args,
-                std::uint64_t before, std::uint64_t after) {
+                std::uint64_t before, std::uint64_t after, bool nested) {
     if (!enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (capture_enabled.load(std::memory_order_relaxed)) {
+        if (nested) {
+            // The enclosing call's [before, after) covers everything a nested call wrote; folding
+            // it here would duplicate the log and its write pointer would look like a rewind.
+            return;
+        }
+        // The capture's own price, measured on every call: TLS accumulation, one atomic flush
+        // per thread every 256 calls (a contended fetch_add per call would pollute the number).
+        const u64 t0 = __rdtsc();
+        RecordCallImpl(offset, cb, args, before, after);
+        tls_capture_cycles += __rdtsc() - t0;
+        if (++tls_capture_calls >= 256) {
+            capture_hook_cycles.fetch_add(tls_capture_cycles, std::memory_order_relaxed);
+            capture_hook_calls.fetch_add(tls_capture_calls, std::memory_order_relaxed);
+            tls_capture_cycles = 0;
+            tls_capture_calls = 0;
+        }
         return;
     }
     RecordCallImpl(offset, cb, args, before, after);
 }
 
+void ObserveSubmission(std::uint64_t guest_dcb, std::uint32_t dwords, std::uint64_t stamp,
+                       ReadyLookup ready_lookup) {
+    if (!enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    CaptureObserveSubmission(guest_dcb, dwords, stamp, ready_lookup);
+}
+
 void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
-                 const std::uint32_t* reg_array, bool ready_admitted) {
+                 const std::uint32_t* reg_array, bool ready_admitted, std::uint64_t submit_stamp) {
     if (!enabled.load(std::memory_order_relaxed) || words == nullptr) {
         return;
     }
@@ -1575,6 +2251,19 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
     }
     const u32 count = ((header >> 16) & 0x3FFF) + 2;
     pm4_draws.fetch_add(1, std::memory_order_relaxed);
+    if (capture_enabled.load(std::memory_order_relaxed)) {
+        if (!ready_admitted) {
+            return;
+        }
+        capture_stat.ready_draws.fetch_add(1, std::memory_order_relaxed);
+        ReadyRecord record;
+        if (FindCaptureRecord(packet, submit_stamp, record)) {
+            CompareCaptureDraw(record, words, reg_array);
+        } else {
+            capture_stat.no_record.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
     Snapshot snapshot;
     if (!FindSnapshot(packet, PacketHash(words, count), snapshot)) {
         unmatched_pm4.fetch_add(1, std::memory_order_relaxed);
@@ -1621,7 +2310,9 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
 }
 
 void NoteRegisterPacket(std::uint32_t first_reg, std::uint32_t count, std::uint64_t packet) {
-    if (!enabled.load(std::memory_order_relaxed)) {
+    if (!enabled.load(std::memory_order_relaxed) ||
+        capture_enabled.load(std::memory_order_relaxed)) {
+        // The capture does not attribute PM4 packets to API calls; its own log is the record.
         return;
     }
     const u32 writer = BbGnmHooks::WriterOffset(packet);
@@ -1843,6 +2534,10 @@ void Report(double tsc_hz) {
     if (!enabled.load(std::memory_order_relaxed)) {
         return;
     }
+    if (capture_enabled.load(std::memory_order_relaxed)) {
+        ReportCapture(tsc_hz);
+        return;
+    }
     if (probe_ready_hooks) {
         ReportReadyProbe(tsc_hz);
         return;
@@ -2026,12 +2721,16 @@ void Reset() {
     ready_probe.store(false);
     probe_ready_hooks = false;
     snapshots = std::make_unique<Snapshot[]>(snapshot_count);
+    capture_enabled.store(false, std::memory_order_relaxed);
+    ready_records.reset();
+    stitched_context = State{};
     for (DcbState& dcb : dcbs) {
         dcb.used.store(0, std::memory_order_relaxed);
         dcb.cb = 0;
         dcb.last_end = 0;
         dcb.fill_pending = false;
         dcb.state.Clear();
+        ResetCapture(dcb.capture);
     }
     for (u32 i = 0; i < 16; ++i) {
         user_data_base[i] = 0x2C08;

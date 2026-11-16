@@ -1075,12 +1075,12 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         if (BbGnmShadow::Enabled()) {
             const u32* guest = level.guest_begin + (packet - level.begin);
             bool ready_admitted = false;
-            if (BbGnmShadow::ReadyProbeEnabled() && BbGnmReady::Wanted()) {
+            if (BbGnmShadow::NeedsAdmission() && BbGnmReady::Wanted()) {
                 ready_admitted = BbGnmReady::ProbeDrawAdmission(
                     reinterpret_cast<u64>(guest), submit_stamp);
             }
             BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
-                                     regs.reg_array.data(), ready_admitted);
+                                     regs.reg_array.data(), ready_admitted, submit_stamp);
         }
         switch (op) {
         case Op::DrawIndex2:

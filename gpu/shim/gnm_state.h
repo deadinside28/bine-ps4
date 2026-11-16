@@ -19,6 +19,15 @@ bool Enabled();
 /// BB_GNM_SHADOW (which keeps its hand-written setters and all-draw comparison).
 bool ReadyProbeEnabled();
 
+/// BB_GNM_READY_CAPTURE=shadow: record every draw from the libGnm call as a delta of its command
+/// buffer, stitch the deltas in submission order and compare the resulting full record with the
+/// command processor's state at the draw. Off by default; every entry point is then a no-op.
+bool CaptureEnabled();
+
+/// Whether a draw needs the BbGnmReady admission check on the GPU thread: the Ready probe and the
+/// capture both compare only admitted draws.
+bool NeedsAdmission();
+
 /// Once, from PatchImage, before any game code runs (the image is still writable).
 void Init(unsigned char* image, std::uint64_t size);
 
@@ -29,14 +38,27 @@ bool WantsOffset(std::uint64_t offset);
 /// the call wrote into its command buffer. Copies the arguments into the buffer's shadow state;
 /// a draw call also stores a state snapshot under the address of the draw packet it wrote.
 void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* args,
-                std::uint64_t before, std::uint64_t after);
+                std::uint64_t before, std::uint64_t after, bool nested = false);
 
 /// GPU thread, at a direct draw: finds the snapshot by the draw packet's guest address and reads
 /// the command processor's register file (`Gcn::Regs::reg_array`). Counts matches per field.
 /// `ready_admitted` marks a draw BbGnmReady admitted; the Ready probe then counts its field
 /// coverage, other draws are ignored by the probe (the BB_GNM_SHADOW comparison is unchanged).
+/// `submit_stamp` identifies the submission a capture record belongs to (BB_GNM_READY_CAPTURE).
 void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
-                 const std::uint32_t* reg_array, bool ready_admitted = false);
+                 const std::uint32_t* reg_array, bool ready_admitted = false,
+                 std::uint64_t submit_stamp = 0);
+
+/// Whether a draw at `draw` (the submitted packet's guest address) was published for `stamp` by
+/// the Ready admission scan. Passed in by the command processor: this file does not link against
+/// the libGnm layer (the shadow test builds it alone).
+using ReadyLookup = bool (*)(std::uint64_t draw, std::uint64_t stamp);
+
+/// Submission thread, in submission order after BbGnmReady::ObserveSubmission: applies the
+/// command buffer's recorded deltas to the context left by the previous submission and publishes
+/// full records for the draws BbGnmReady admitted (BB_GNM_READY_CAPTURE=shadow).
+void ObserveSubmission(std::uint64_t guest_dcb, std::uint32_t dwords, std::uint64_t stamp,
+                       ReadyLookup ready_lookup = nullptr);
 
 /// GPU thread, when the command processor applies a register packet: remembers the packet address
 /// so a mismatch can name the API function that last wrote the register (BB_GNM_OBSERVE).

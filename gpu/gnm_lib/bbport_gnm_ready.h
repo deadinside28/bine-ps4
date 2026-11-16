@@ -85,6 +85,10 @@ u64 CurrentRequiredSeq() noexcept;
 /// asks whether this draw would be admitted, just before the rasterizer records it.
 bool ProbeDrawAdmission(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 
+/// Whether the submission scan published a slot for this draw (BB_GNM_READY_CAPTURE asks right
+/// after ObserveSubmission, to materialize a full record only where one can be compared).
+bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
+
 struct ScopedDraw {
     ScopedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         active = BeginDraw(guest_draw_addr, submit_stamp);

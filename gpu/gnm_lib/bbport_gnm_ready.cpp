@@ -1138,6 +1138,15 @@ bool ProbeDrawAdmission(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     return slot != nullptr && SlotStillAdmissible(*slot, seq);
 }
 
+bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
+    if (!Wanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    u64 seq = 0;
+    bool mismatch = false;
+    return LookupSlot(guest_draw_addr & kAddressMask, submit_stamp, &seq, &mismatch) != nullptr;
+}
+
 void EndDraw() noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
