@@ -662,8 +662,19 @@ struct ProbeStat {
     std::atomic<u64> cause_changed[PGCount]; ///< draws with a packet changed after the call
     std::atomic<u64> cause_writer[PGCount];  ///< draws with a known hooked writer that disagrees
     std::atomic<u64> full_without[PGCount];  ///< draws complete except for this one group
+    /// Differing words by where the API value came from: hooked call on this buffer, another
+    /// buffer (inheritance), a stream packet folded between calls.
+    std::atomic<u64> mismatch_api[PGCount];
+    std::atomic<u64> mismatch_inherited[PGCount];
+    std::atomic<u64> mismatch_stream[PGCount];
+    /// Differing words by who wrote the final PM4 value: no hooked writer (inline packet) or one.
+    std::atomic<u64> mismatch_pm4_inline[PGCount];
+    std::atomic<u64> mismatch_pm4_fn[PGCount];
     std::atomic<u64> word_unknown[ITracked];  ///< occurrences per tracked register
     std::atomic<u64> word_mismatch[ITracked];
+    std::atomic<u64> word_unknown_pm4[ITracked][2];   ///< [inline, hooked function]
+    std::atomic<u64> word_mismatch_origin[ITracked][3]; ///< [API call, inherited, stream]
+    std::atomic<u64> word_mismatch_pm4[ITracked][2];    ///< [inline, hooked function]
 };
 ProbeStat probe_stat;
 
@@ -684,6 +695,18 @@ constexpr ProbeRange kProbeRanges[PGCount][4] = {
     {{IViewport, 6}, {IScissor, 2}, {IScissorExtra, 9}, {0, 0}}, // PGViewportScissor
     {{0, 0}, {0, 0}, {0, 0}, {0, 0}},                            // PGDrawArgs (special)
 };
+
+/// The probe group a tracked index belongs to (-1 for none).
+int ProbeGroupOf(u32 index) {
+    for (u32 group = 0; group < PGCount; ++group) {
+        for (const ProbeRange& range : kProbeRanges[group]) {
+            if (range.count != 0 && index >= range.first && index < range.first + range.count) {
+                return int(group);
+            }
+        }
+    }
+    return -1;
+}
 
 /// The top API writers behind probe words that were missing or wrong (per draw, not per word).
 /// (Defined after CauseStat below.)
@@ -1334,7 +1357,10 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
                     }
                     probe_stat.words_unknown[group].fetch_add(1, std::memory_order_relaxed);
                     probe_stat.word_unknown[index].fetch_add(1, std::memory_order_relaxed);
-                    NoteProbeWriter(reg_writer[index].load(std::memory_order_relaxed), seen_mask,
+                    const u32 unknown_writer = reg_writer[index].load(std::memory_order_relaxed);
+                    probe_stat.word_unknown_pm4[index][unknown_writer == 0 ? 0 : 1].fetch_add(
+                        1, std::memory_order_relaxed);
+                    NoteProbeWriter(unknown_writer, seen_mask,
                                     seen_writers, seen_count, group_cause);
                     ok = false;
                     ok_strict = false;
@@ -1343,6 +1369,27 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
                 if (state.value[index] != regs[TrackedWord(index)]) {
                     probe_stat.words_mismatch[group].fetch_add(1, std::memory_order_relaxed);
                     probe_stat.word_mismatch[index].fetch_add(1, std::memory_order_relaxed);
+                    // Split the loss by knowledge source: a recorder keeps per-context state (so
+                    // an inherited value is usable), while a stream-folded one is not an API
+                    // answer at all. The PM4 writer says whether the final value came from a
+                    // hooked function or an inline packet.
+                    const u32 api_w = api_writer[index].load(std::memory_order_relaxed);
+                    const u32 pm4_w = reg_writer[index].load(std::memory_order_relaxed);
+                    const u32 api_class = origin == 2 ? 1u : api_w == kFoldedWriter ? 2u : 0u;
+                    probe_stat.word_mismatch_origin[index][api_class].fetch_add(
+                        1, std::memory_order_relaxed);
+                    std::atomic<u64>& by_origin =
+                        api_class == 1 ? probe_stat.mismatch_inherited[group]
+                                       : api_class == 2 ? probe_stat.mismatch_stream[group]
+                                                        : probe_stat.mismatch_api[group];
+                    by_origin.fetch_add(1, std::memory_order_relaxed);
+                    const u32 pm4_class = pm4_w == 0 ? 0u : 1u;
+                    probe_stat.word_mismatch_pm4[index][pm4_class].fetch_add(
+                        1, std::memory_order_relaxed);
+                    std::atomic<u64>& by_pm4 =
+                        pm4_class == 0 ? probe_stat.mismatch_pm4_inline[group]
+                                       : probe_stat.mismatch_pm4_fn[group];
+                    by_pm4.fetch_add(1, std::memory_order_relaxed);
                     ok = false;
                     ok_strict = false;
                     continue;
@@ -1635,35 +1682,104 @@ void ReportReadyProbe(double tsc_hz) {
     }
     struct WordRow {
         u32 index;
-        u64 count;
+        u64 unknown;
+        u64 differ;
+        u64 unknown_pm4[2]; ///< the PM4 writer of a never-written word: inline, hooked function
+        u64 origin[3];      ///< the API value's source: hooked call, inherited, stream fold
+        u64 pm4[2];         ///< the final PM4 writer of a differing word: inline, hooked function
     };
-    WordRow unknown_words[ITracked];
-    WordRow differ_words[ITracked];
-    u32 unknown_count = 0;
-    u32 differ_count = 0;
+    const auto words = std::make_unique<WordRow[]>(ITracked);
+    const auto order = std::make_unique<u32[]>(ITracked);
+    u32 word_count = 0;
     for (u32 i = 0; i < ITracked; ++i) {
-        if (const u64 n = probe_stat.word_unknown[i].exchange(0)) {
-            unknown_words[unknown_count++] = {i, n};
+        WordRow& row = words[word_count];
+        row = WordRow{};
+        row.index = i;
+        row.unknown = probe_stat.word_unknown[i].exchange(0);
+        row.differ = probe_stat.word_mismatch[i].exchange(0);
+        if (row.unknown == 0 && row.differ == 0) {
+            continue;
         }
-        if (const u64 n = probe_stat.word_mismatch[i].exchange(0)) {
-            differ_words[differ_count++] = {i, n};
+        for (u32 k = 0; k < 2; ++k) {
+            row.unknown_pm4[k] = probe_stat.word_unknown_pm4[i][k].exchange(0);
+            row.pm4[k] = probe_stat.word_mismatch_pm4[i][k].exchange(0);
         }
+        for (u32 k = 0; k < 3; ++k) {
+            row.origin[k] = probe_stat.word_mismatch_origin[i][k].exchange(0);
+        }
+        order[word_count] = word_count;
+        ++word_count;
     }
-    const auto by_count = [](const WordRow& a, const WordRow& b) { return a.count > b.count; };
-    std::sort(unknown_words, unknown_words + unknown_count, by_count);
-    std::sort(differ_words, differ_words + differ_count, by_count);
+    // "User data 7" is what the dispatcher places in SPI_SHADER_USER_DATA_xS_7.
+    const auto label = [](u32 word) -> const char* {
+        static char text[32];
+        if (word >= 0x2C0C && word <= 0x2C1B) {
+            std::snprintf(text, sizeof(text), " (PS user data %u)", word - 0x2C0C);
+            return text;
+        }
+        if (word >= 0x2C4C && word <= 0x2C5B) {
+            std::snprintf(text, sizeof(text), " (VS user data %u)", word - 0x2C4C);
+            return text;
+        }
+        return "";
+    };
+    const auto print_word = [&](u32 at, bool extended) {
+        const WordRow& row = words[at];
+        std::printf("    reg 0x%03x%s unknown %llu", TrackedWord(row.index), label(TrackedWord(row.index)),
+                    (unsigned long long)row.unknown);
+        if (extended) {
+            std::printf(" (PM4 inline %llu, hooked %llu)", (unsigned long long)row.unknown_pm4[0],
+                        (unsigned long long)row.unknown_pm4[1]);
+        }
+        std::printf(" differ %llu", (unsigned long long)row.differ);
+        if (extended) {
+            std::printf(" (API %llu, inherited %llu, stream %llu; PM4 inline %llu, hooked %llu)",
+                        (unsigned long long)row.origin[0], (unsigned long long)row.origin[1],
+                        (unsigned long long)row.origin[2], (unsigned long long)row.pm4[0],
+                        (unsigned long long)row.pm4[1]);
+        }
+        std::printf("\n");
+    };
+    std::sort(order.get(), order.get() + word_count, [&](u32 a, u32 b) {
+        return words[a].unknown > words[b].unknown;
+    });
+    const u32 unknown_count = u32(std::count_if(order.get(), order.get() + word_count,
+                                               [&](u32 at) { return words[at].unknown != 0; }));
     if (unknown_count != 0) {
         std::printf("  top words never written by libGnm (occurrences):\n");
         for (u32 i = 0; i < unknown_count && i < 20; ++i) {
-            std::printf("    reg 0x%03x %llu\n", TrackedWord(unknown_words[i].index),
-                        (unsigned long long)unknown_words[i].count);
+            print_word(order[i], true);
         }
     }
+    std::sort(order.get(), order.get() + word_count, [&](u32 a, u32 b) {
+        return words[a].differ > words[b].differ;
+    });
+    const u32 differ_count = u32(std::count_if(order.get(), order.get() + word_count,
+                                               [&](u32 at) { return words[at].differ != 0; }));
     if (differ_count != 0) {
         std::printf("  top words where the API value differs from PM4 (occurrences):\n");
         for (u32 i = 0; i < differ_count && i < 20; ++i) {
-            std::printf("    reg 0x%03x %llu\n", TrackedWord(differ_words[i].index),
-                        (unsigned long long)differ_words[i].count);
+            print_word(order[i], true);
+        }
+    }
+    // The groups that decide whether a Ready draw can be recorded from the API alone.
+    for (const u32 detail_group : {PGUserData, PGColorTargets, PGVertex, PGViewportScissor}) {
+        u32 detail_count = 0;
+        for (u32 i = 0; i < word_count; ++i) {
+            if (ProbeGroupOf(words[i].index) == int(detail_group)) {
+                order[detail_count++] = i;
+            }
+        }
+        if (detail_count == 0) {
+            continue;
+        }
+        std::sort(order.get(), order.get() + detail_count, [&](u32 a, u32 b) {
+            return words[a].unknown + words[a].differ > words[b].unknown + words[b].differ;
+        });
+        std::printf("  %s: top words (occurrences; never written / differs from PM4):\n",
+                    ProbeGroupName[detail_group]);
+        for (u32 i = 0; i < detail_count && i < 8; ++i) {
+            print_word(order[i], true);
         }
     }
     std::printf("  draw args from the call's own packet: count checked %llu, differs %llu; "
@@ -1934,10 +2050,22 @@ void Reset() {
         probe_stat.cause_changed[i].store(0);
         probe_stat.cause_writer[i].store(0);
         probe_stat.full_without[i].store(0);
+        probe_stat.mismatch_api[i].store(0);
+        probe_stat.mismatch_inherited[i].store(0);
+        probe_stat.mismatch_stream[i].store(0);
+        probe_stat.mismatch_pm4_inline[i].store(0);
+        probe_stat.mismatch_pm4_fn[i].store(0);
     }
     for (u32 i = 0; i < ITracked; ++i) {
         probe_stat.word_unknown[i].store(0);
         probe_stat.word_mismatch[i].store(0);
+        for (u32 k = 0; k < 2; ++k) {
+            probe_stat.word_unknown_pm4[i][k].store(0);
+            probe_stat.word_mismatch_pm4[i][k].store(0);
+        }
+        for (u32 k = 0; k < 3; ++k) {
+            probe_stat.word_mismatch_origin[i][k].store(0);
+        }
     }
     draw_args.count_checked.store(0);
     draw_args.count_bad.store(0);
