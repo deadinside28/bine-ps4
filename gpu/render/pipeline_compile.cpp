@@ -55,6 +55,8 @@ extern char** environ;
 #include "render/pipeline_cache.h"
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
+#include "render/ready_draw_pool.h"
+#include "render/ready_key_shadow.h"
 #include "render/scheduler.h"
 #include "render/skip_census.h"
 #include "render/shader_capture.h"
@@ -122,6 +124,14 @@ u64 DrawTarget(const Gcn::Regs& regs) {
         }
     }
     return regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0;
+}
+
+/// The pair gate's answer is written into the draw's admission slot for the draw pool's join
+/// (the step 3 oracle); with both flags off this is one cached-bool branch per draw and nothing
+/// else — the Ready path, the admission and the key shadow's fold-time record do not read it.
+bool PairOracleWanted() {
+    static const bool on = ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled();
+    return on;
 }
 } // namespace
 
@@ -232,12 +242,29 @@ void PipelineCache::EnsureNonReadyFallback(const GraphicsPipeline* pipeline,
 const GraphicsPipeline* PipelineCache::GateReadySelection(const GraphicsPipeline* pipeline,
                                                           const DrawIndirectParams& params,
                                                           bool indirect) {
-    if (pipeline == nullptr || !pipeline->UsesReady()) {
+    if (pipeline == nullptr) {
+        return pipeline;
+    }
+    // A draw that does not draw a Ready pipeline (the selection built a plain pair, or none):
+    // publish that answer too, so the record does not fall back to the admission's Ready guess.
+    // The fallback twin's own gating (EnsureNonReadyFallback) is not this draw's answer.
+    if (!pipeline->UsesReady()) {
+        if (!suppress_ready_ && PairOracleWanted()) {
+            PublishPairReady(false);
+        }
         return pipeline;
     }
     std::string_view reason;
     if (V2Ready::PipelineAllowed(*pipeline, &reason)) {
+        if (PairOracleWanted()) {
+            PublishPairReady(true);
+        }
         return pipeline;
+    }
+    // The draw takes the non-Ready twin. The answer lands in this draw's admission slot, so the
+    // pool reads it next to the stages stage B draws (no last-variant memo).
+    if (PairOracleWanted()) {
+        PublishPairReady(false);
     }
     // BB_V2_READY_TRACE_UNADMITTED (diagnostic, default off): this cached pipeline would have
     // drawn the current draw on the Ready path without the draw-time gate.

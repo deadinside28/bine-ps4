@@ -17,10 +17,13 @@
 
 #include "bbport_sections.h"
 #include "common/hash.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
 #include "render/pipeline_store.h"
+#include "render/ready_draw_pool.h"
+#include "render/ready_key_shadow.h"
 #include "render/shader_v2.h"
 #include "render/shader_v2_input.h"
 #include "render/v2_float_modes.h"
@@ -234,6 +237,78 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     const auto& regs = *selection.regs;
     const auto* vs = selection.infos[u32(Shader::SwStage::Vertex)];
     const auto* fs = selection.infos[u32(Shader::SwStage::Fragment)];
+    // The record's key (ReadyKeyShadow::Build) names the variant this gate actually picked, per
+    // (program address, stage, draw conditions). The admission table keeps publishing only Ready
+    // variants; this side table is the record's read-only oracle and changes nothing here. The
+    // memo inside the publication skips a repeated choice of the same variant.
+    const auto publish_chosen = [&](const GraphicsPipelineKey& chosen, const V2ProgramModule* vs_mod,
+                                    const V2ProgramModule* fs_mod, bool ready, bool table_pair,
+                                    bool pulled, bool mod_push, u64 vs_state,
+                                    u64 fs_state) {
+        if (!ReadyKeyShadow::Enabled() && !ReadyDrawPool::Enabled()) {
+            return;
+        }
+        const u32 conditions = (u32(chosen.prim_type) & 0x1Fu) |
+                               (fs != nullptr ? BbGnmReady::kChosenHasPs : 0u) |
+                               (selection.indirect ? BbGnmReady::kChosenIndirect : 0u) |
+                               (selection.motion ? BbGnmReady::kChosenMotion : 0u);
+        const auto publish_stage = [&](u32 stage, const V2ProgramModule* mod, u64 state,
+                                       bool stage_pulled, bool stage_mod_push) {
+            if (chosen.stage_hashes[stage] == 0) {
+                return;
+            }
+            u32 flags = 0;
+            u32 bits = 0;
+            if (mod != nullptr) {
+                bits |= 1u << stage;
+                if (mod->ready) {
+                    flags |= BbGnmReady::kStageReady;
+                }
+                if (mod->table) {
+                    flags |= BbGnmReady::kStageTable;
+                }
+                if (stage_pulled) {
+                    flags |= BbGnmReady::kStageVertexPulled;
+                }
+                if (mod->uses_flat_ud) {
+                    flags |= BbGnmReady::kStageFlatUd;
+                    bits |= Shader::AbiV2::FlatStageBit(stage);
+                }
+            }
+            if (ready) {
+                bits |= Shader::AbiV2::ReadyStageBit;
+            }
+            if (ready && stage_pulled) {
+                bits |= Shader::AbiV2::VertexPullStageBit;
+            }
+            if (table_pair) {
+                bits |= Shader::AbiV2::TableStageBit;
+            }
+            if (mod_push) {
+                bits |= Shader::AbiV2::ModPushStageBit;
+            }
+            const u64 address =
+                stage == u32(Shader::SwStage::Vertex)
+                    ? reinterpret_cast<u64>(regs.vs_program.Address())
+                    : reinterpret_cast<u64>(regs.ps_program.Address());
+            BbGnmReady::ChosenStageInfo info{
+                .pgm_addr = address,
+                .pgm_hash = stage == u32(Shader::SwStage::Vertex)
+                                ? (vs != nullptr ? vs->pgm_hash : 0)
+                                : (fs != nullptr ? fs->pgm_hash : 0),
+                .stage_state = mod != nullptr ? mod->stage_state : state,
+                .stage_hash = u64(chosen.stage_hashes[stage]),
+                .sw_stage = stage,
+                .flags = flags,
+                .v2_bits = bits,
+                .conditions = conditions,
+                .valid = true,
+            };
+            BbGnmReady::PublishChosenStage(info);
+        };
+        publish_stage(u32(Shader::SwStage::Vertex), vs_mod, vs_state, pulled, mod_push);
+        publish_stage(u32(Shader::SwStage::Fragment), fs_mod, fs_state, false, false);
+    };
     using Vgt = Gcn::ShaderStageEnable::VgtStages;
     if (regs.stage_enable.raw != Vgt::Vs) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::StageMode;
@@ -400,6 +475,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             key.v2_stages |= Shader::AbiV2::ModPushStageBit;
             selection.v2_mod_push = true;
             selection.v2_mod_params = injection->params;
+        }
+        if (!worker) {
+            publish_chosen(key, vs_module, nullptr, vs_module->ready, false, vs_pulled,
+                           injection != nullptr, vs_state_hash, 0);
         }
         selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = &vs_module->descriptors;
         selection.v2_motion[u32(Shader::SwStage::Vertex)] = &vs_module->motion;
@@ -681,6 +760,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     key.v2_stages = stages | (table_pair ? Shader::AbiV2::TableStageBit : 0u) |
                     (ready_pair ? Shader::AbiV2::ReadyStageBit : 0u) |
                     (ready_pair && vs_pulled ? Shader::AbiV2::VertexPullStageBit : 0u);
+    if (!worker) {
+        publish_chosen(key, vs_module, fs_module, ready_pair, table_pair, vs_pulled,
+                       injection != nullptr && vs_module != nullptr, vs_state_hash, fs_state_hash);
+    }
     selection.v2_table_draw_id = table_pair && table_draw_id;
     if (ready_pair) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::None;
