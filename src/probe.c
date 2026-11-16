@@ -264,6 +264,9 @@ void bb_fault_wait(const char *what) {
 #endif
 }
 static void fault(int sig, siginfo_t *info, void *context) {
+    /* BB_WRITE_TRAP: a store into the watched guest range, made writable for one instruction. */
+    { int runtime_write_trap_fault(int, siginfo_t *, void *);
+      if (runtime_write_trap_fault(sig, info, context)) return; }
     /* SSE4a on a CPU without it: the instruction is emulated and RIP moved past it. */
     if (sig == SIGILL && bbgpu_handle_illegal_instruction(context)) return;
     /* GPU page tracking (write-protected guest pages) is resolved first. */
@@ -1006,6 +1009,9 @@ int main(int argc, char **argv) {
     /* BB_RE_WATCH_WRITES: write watchpoints from the game's first instruction (runtime_rewatch.c). */
     { const char *watch=bb_env("BB_RE_WATCH_WRITES");
       if (watch && *watch) { void runtime_re_watch_writes(const char *); runtime_re_watch_writes(watch); } }
+    /* BB_WRITE_TRAP: page protection on a guest range from the first instruction too. */
+    { const char *trap=bb_env("BB_WRITE_TRAP");
+      if (trap && *trap) { void runtime_write_trap_arm(const char *); runtime_write_trap_arm(trap); } }
     /* BB_POLL_FIELDS: a sampling thread for guest qwords, from the first instruction too (a field
      * written during the game's init and read much later). */
     { const char *poll=bb_env("BB_POLL_FIELDS");

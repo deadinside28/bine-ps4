@@ -468,6 +468,8 @@ BB_ENV(BB_EXP_CPU_READS_GPU_WAIT, DEBUG, "set (experiment): CPU-side reads also 
 BB_ENV(BB_EXP_DMA_UNTRACKED, DEBUG, "set (experiment): stages reading memory through pointers count as unlisted reads")
 BB_ENV(BB_WRITE_SHADOWS, DEBUG, "=1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured)")
 BB_ENV(BB_WRITE_SHADOW_TRACE, DEBUG, "=1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines)")
+BB_ENV(BB_WRITE_TRAP, DEBUG, "=addr[:size]: page protection instead of a hardware watchpoint on that guest range (default 4 bytes): each storing instruction is named once with registers and the game's call chain, and a store that leaves a large value there prints it; other threads keep running")
+BB_ENV(BB_WRITE_TRAP_DUMP, DEBUG, "=reg+offset,...: with BB_WRITE_TRAP, a qword at each place (e.g. rbx+0xa0,rbx+0x90) printed for every first store and every large value")
 BB_ENV(BB_HOT_VERTEX_COPY, TUNING, "=1: vertex data bound in place copied into VRAM once per submission (no reads over the bus per pass)")
 BB_ENV(BB_RING_DEDUP, TUNING, "=1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more")
 BB_ENV(BB_RING_MEMO, TUNING, "=1/0: force on/off (default: on discrete GPUs, off integrated): a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy")
