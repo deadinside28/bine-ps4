@@ -285,6 +285,137 @@ void Instance::ReadProperties() {
              fmt::join(available_extensions, ", "));
 }
 
+namespace {
+
+/// BB_V2_WAVE64_COMPUTE=<hash,...>: the programs listed, parsed once. Each item is a program
+/// hash in hex, with or without 0x; unparsable items are printed and ignored.
+bool ListedComputeWave64(u64 program_hash) {
+    static const std::vector<u64> bine_listed = [] {
+        std::vector<u64> out;
+        const char* bine_env = bb_env("BB_V2_WAVE64_COMPUTE");
+        if (bine_env == nullptr || bine_env[0] == '\0') {
+            return out;
+        }
+        std::string_view rest{bine_env};
+        while (!rest.empty()) {
+            const size_t comma = rest.find(',');
+            std::string_view item = rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            if (item.starts_with("0x") || item.starts_with("0X")) {
+                item.remove_prefix(2);
+            }
+            const std::string text{item};
+            char* bine_end = nullptr;
+            const unsigned long long hash = std::strtoull(text.c_str(), &bine_end, 16);
+            if (bine_end == text.c_str() || *bine_end != '\0') {
+                std::printf("GPU: BB_V2_WAVE64_COMPUTE: ignoring '%s' (expected a hex hash)\n",
+                            std::string(item).c_str());
+                continue;
+            }
+            out.push_back(u64(hash));
+        }
+        if (!out.empty()) {
+            std::printf("GPU: BB_V2_WAVE64_COMPUTE=%s (diagnostic) forces a 64-lane subgroup for "
+                        "%zu compute program(s)\n", bine_env, out.size());
+        }
+        return out;
+    }();
+    return std::ranges::contains(bine_listed, program_hash);
+}
+
+} // namespace
+
+bool Instance::ForcesComputeWave64(u64 program_hash) const {
+    return ListedComputeWave64(program_hash) &&
+           IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eCompute);
+}
+
+u32 Instance::ComputeSubgroupSize(u64 program_hash) const {
+    if (ForcesComputeWave64(program_hash)) {
+        return 64;
+    }
+    return SubgroupSize(vk::ShaderStageFlagBits::eCompute);
+}
+
+u32 Instance::ForcedWaveSize(vk::ShaderStageFlagBits stage) const {
+    struct Forced {
+        vk::ShaderStageFlagBits stage;
+        u32 size;
+    };
+    static const std::vector<Forced> bine_forced = [] {
+        std::vector<Forced> out;
+        const char* bine_env = bb_env("BB_V2_WAVE");
+        if (bine_env == nullptr || bine_env[0] == '\0') {
+            return out;
+        }
+        // "32"/"64" for every stage, or `stage=size` items: vertex, tess_control, tess_eval,
+        // geometry, fragment, compute.
+        std::string_view rest{bine_env};
+        while (!rest.empty()) {
+            const size_t comma = rest.find(',');
+            std::string_view item = rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            const size_t equals = item.find('=');
+            const std::string_view name = equals == std::string_view::npos
+                                              ? std::string_view{"*"}
+                                              : item.substr(0, equals);
+            const std::string_view number = equals == std::string_view::npos
+                                                ? item
+                                                : item.substr(equals + 1);
+            const std::string text{number};
+            char* bine_end = nullptr;
+            const u32 size = u32(std::strtoul(text.c_str(), &bine_end, 10));
+            if (bine_end == text.c_str() || *bine_end != '\0' || (size != 32 && size != 64)) {
+                std::printf("GPU: BB_V2_WAVE: ignoring '%s' (expected 32 or 64)\n",
+                            std::string(item).c_str());
+                continue;
+            }
+            const auto add = [&out, size](vk::ShaderStageFlagBits forced_stage) {
+                out.push_back({forced_stage, size});
+            };
+            if (name == "*") {
+                for (const vk::ShaderStageFlagBits forced_stage :
+                     {vk::ShaderStageFlagBits::eVertex,
+                      vk::ShaderStageFlagBits::eTessellationControl,
+                      vk::ShaderStageFlagBits::eTessellationEvaluation,
+                      vk::ShaderStageFlagBits::eGeometry,
+                      vk::ShaderStageFlagBits::eFragment,
+                      vk::ShaderStageFlagBits::eCompute}) {
+                    add(forced_stage);
+                }
+            } else if (name == "vertex") {
+                add(vk::ShaderStageFlagBits::eVertex);
+            } else if (name == "tess_control" || name == "tcs") {
+                add(vk::ShaderStageFlagBits::eTessellationControl);
+            } else if (name == "tess_eval" || name == "tes") {
+                add(vk::ShaderStageFlagBits::eTessellationEvaluation);
+            } else if (name == "geometry" || name == "gs") {
+                add(vk::ShaderStageFlagBits::eGeometry);
+            } else if (name == "fragment" || name == "fs") {
+                add(vk::ShaderStageFlagBits::eFragment);
+            } else if (name == "compute" || name == "cs") {
+                add(vk::ShaderStageFlagBits::eCompute);
+            }
+        }
+        if (!out.empty()) {
+            std::printf("GPU: BB_V2_WAVE=%s (diagnostic) forces the subgroup size of the stages "
+                        "whose driver accepts it\n",
+                        bine_env);
+        }
+        return out;
+    }();
+    for (const Forced& bine_choice : bine_forced) {
+        if (bine_choice.stage != stage) {
+            continue;
+        }
+        if ((bine_choice.size == 32 && IsSubgroupSize32Supported(stage)) ||
+            (bine_choice.size == 64 && IsSubgroupSize64Supported(stage))) {
+            return bine_choice.size;
+        }
+    }
+    return 0;
+}
+
 std::string Instance::RequiredSubgroupStagesString() const {
     std::string bine_names;
     const auto bine_add = [&](vk::ShaderStageFlagBits bine_stage, const char* bine_name) {
