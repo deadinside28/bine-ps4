@@ -111,4 +111,25 @@
       <Line Type="bytes" Address="0x005F2EB7" Value="C687F80EDF0000"/>
     </PatchList>
   </Metadata>
+  <!-- Report 2026-11-16_1603_bine_inf-load-race §6.5: the second sender 0x16dd50 takes the
+       packet count from [[pass+0xf0]+0x28]; when the command slot has been overwritten by a
+       4x4 transform, that dword is a float bit pattern (huge/negative) and the queue's lock
+       xadd wraps its ring index. The first sender already clamps its ticket to the queue's
+       capacity (0x16df30, signed, so a negative count still slips past it); this guard covers the
+       second one with the capacity as an immediate (comparison above 0x7d0 unsigned, which also
+       rejects a negative float bit pattern) -> submit nothing, return 0. The drop is silent: there
+       is no free guest code to print from. The call site
+       0x3f3fe2 is redirected into the 12 NOP bytes before the function (a call/ret pair is
+       preserved); the valid path jumps back to the original entry, the reject path sits in
+       the 8 NOP bytes after the function. Enabled by this game's profile (game.env). -->
+  <Metadata Title="inFAMOUS Second Son" Name="Submit clamp (test)" isEnabled="false" Note="Drops a command submission whose packet count is not a sane count: the second sender (image +0x16dd50) now compares the count with the queue's capacity as an immediate (0x7d0; the constructor stores it at +0x158) and returns 0 instead of submitting when the count is above it or negative (a float bit pattern left in the command slot). The drop is silent (no free guest code to print from). The first sender keeps its own signed clamp of the ticket at 0x16df30, which a negative count can still slip past; this guard covers the one direct call to the second sender (image +0x3f3fe2). Enabled by the game's profile (game.env); a BB_GAME_PATCHES without this name runs without it." Author="bine" PatchVer="1.0" AppVer="01.07" AppElf="eboot.bin">
+    <PatchList>
+      <!-- caller image +0x3f3fe2: call 0x16dd50 -> call the guard in the padding before it -->
+      <Line Type="bytes" Address="0x007F3FE2" Value="E85D9DD7FF"/>
+      <!-- image +0x16dd44: cmp $0x7d0,%esi; ja reject; jmp 0x16dd50 -->
+      <Line Type="bytes" Address="0x0056DD44" Value="81FED0070000774CEB029090"/>
+      <!-- image +0x16dd98: reject: eax = 0; ret to the caller -->
+      <Line Type="bytes" Address="0x0056DD98" Value="31C0C39090909090"/>
+    </PatchList>
+  </Metadata>
 </Patch>
