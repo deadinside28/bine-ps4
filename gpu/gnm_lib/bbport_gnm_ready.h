@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <span>
 #include "common/types.h"
 
@@ -59,6 +60,15 @@ struct Summary {
     u64 images_preregistered = 0;
     u64 samplers_preregistered = 0;
     u64 stages_published = 0;
+    u64 scan_jobs = 0;
+    u64 scan_waits = 0;
+    u64 scan_wait_cycles = 0;
+    u64 scan_backpressure = 0;
+    u64 verify_checks = 0;
+    u64 verify_mismatch = 0;
+    u64 verify_state_diff = 0;
+    u64 verify_unsafe = 0;
+    u64 verify_conservative = 0;
     u32 sharp_hooks_mask = 0;
 };
 
@@ -73,8 +83,10 @@ bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
 void PublishReadyStage(const StagePublishInfo& info) noexcept;
 
+/// `keepalive` owns the bytes `dwords` points into (the port's submitted command-buffer copy):
+/// with BB_V2_READY_SCAN_ASYNC the scan runs later on its own thread, so the queue keeps it alive.
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
-                       u64 submit_stamp) noexcept;
+                       u64 submit_stamp, std::shared_ptr<const void> keepalive = {}) noexcept;
 
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 void EndDraw() noexcept;
