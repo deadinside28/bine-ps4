@@ -405,7 +405,7 @@ extern "C" void bbgpu_patch_image_ranges(unsigned char* image, uint64_t size,
     static_assert(offsetof(BbGpuImageRange, size) == offsetof(BbGnmLib::ImageRange, size));
     const auto* gnm_ranges = reinterpret_cast<const BbGnmLib::ImageRange*>(ranges);
     BbGnmLib::PatchImage(image, size, sdk_version, gnm_ranges, range_count);
-    BbGnmHooks::PatchImage(image, size);
+    BbGnmHooks::PatchImage(image, size, sdk_version);
     BbGameMenu::PatchImage(image, size);
     BbFrameRate::PatchImage(image, size);
     BbModLua::PatchImage(image, size);
