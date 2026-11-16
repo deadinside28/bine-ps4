@@ -718,6 +718,15 @@ std::uint32_t WriterOffset(std::uintptr_t address) {
     return page ? __atomic_load_n(page + ((address >> 2) & 1023), __ATOMIC_RELAXED) : 0;
 }
 
+const char* FunctionDesc(std::uint64_t offset) {
+    for (const Entry& entry : Table) {
+        if (entry.offset == offset) {
+            return entry.pm4 != nullptr ? entry.pm4 : "";
+        }
+    }
+    return "";
+}
+
 void PatchImage(unsigned char* image, std::uint64_t size) {
     image_base = reinterpret_cast<u64>(image);
     BbHotConsts::Init(); // BB_HOT_CONSTS_CENSUS: also before the rasterizer exists
@@ -734,6 +743,12 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     hot_consts_census = BbHotConsts::CensusEnabled();
     BbGnmShadow::Init(image, size);
     shadow = BbGnmShadow::Enabled();
+    // BB_GNM_READY_PROBE: every libGnm command buffer method is a capture point, and the writer
+    // attribution of the probe needs the submitted-stream coverage (BB_GNM_OBSERVE).
+    const bool ready_probe = BbGnmShadow::ReadyProbeEnabled();
+    if (ready_probe) {
+        observe = true;
+    }
     if (!observe && !census_on && !shadow && !hot_consts_census) {
         return;
     }
@@ -776,7 +791,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         }
         u8* s = stubs + i * SlotSize;
         u8* counter = counters + i * CounterStride;
-        const bool want_shadow = shadow && e.cb_method && BbGnmShadow::WantsOffset(e.offset);
+        const bool want_shadow =
+            shadow && e.cb_method && (ready_probe || BbGnmShadow::WantsOffset(e.offset));
         shadow_entry[i] = want_shadow ? 1 : 0;
         // The census needs one command buffer method's exit: the allocation's block address.
         const bool want_census = hot_consts_census && e.offset == 0x10760c0;
@@ -828,7 +844,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     mprotect(stubs, code_bytes, PROT_READ | PROT_EXEC);
     std::printf("Gnm census: %zu of %zu libGnm entry points hooked (%zu do not match the 1.09 eboot)%s%s\n",
                 patched, Count, mismatched, observe ? "; command buffer methods observed" : "",
-                shadow ? "; draw state shadow on (BB_GNM_SHADOW)" : "");
+                ready_probe ? "; Ready-draw API probe on (BB_GNM_READY_PROBE)"
+                            : (shadow ? "; draw state shadow on (BB_GNM_SHADOW)" : ""));
     if (hot_consts_census) {
         BbHotConsts::StartReporter();
     }

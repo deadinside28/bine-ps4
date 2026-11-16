@@ -32,6 +32,7 @@
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "gnm_lib/bbport_hot_consts.h"
 #include "shim/bbport_contributors.h"
@@ -1073,8 +1074,13 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         }
         if (BbGnmShadow::Enabled()) {
             const u32* guest = level.guest_begin + (packet - level.begin);
+            bool ready_admitted = false;
+            if (BbGnmShadow::ReadyProbeEnabled() && BbGnmReady::Wanted()) {
+                ready_admitted = BbGnmReady::ProbeDrawAdmission(
+                    reinterpret_cast<u64>(guest), submit_stamp);
+            }
             BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
-                                     regs.reg_array.data());
+                                     regs.reg_array.data(), ready_admitted);
         }
         switch (op) {
         case Op::DrawIndex2:

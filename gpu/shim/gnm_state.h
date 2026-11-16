@@ -13,6 +13,12 @@ namespace BbGnmShadow {
 /// BB_GNM_SHADOW=1. False when off; every entry point below then returns immediately.
 bool Enabled();
 
+/// BB_GNM_READY_PROBE=1: the Ready-draw coverage probe. All libGnm command buffer methods are
+/// observed and the packets each call writes are folded into the per-command-buffer state; only
+/// draws BbGnmReady admitted are counted, per field group. Off by default and separate from
+/// BB_GNM_SHADOW (which keeps its hand-written setters and all-draw comparison).
+bool ReadyProbeEnabled();
+
 /// Once, from PatchImage, before any game code runs (the image is still writable).
 void Init(unsigned char* image, std::uint64_t size);
 
@@ -27,8 +33,10 @@ void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* arg
 
 /// GPU thread, at a direct draw: finds the snapshot by the draw packet's guest address and reads
 /// the command processor's register file (`Gcn::Regs::reg_array`). Counts matches per field.
+/// `ready_admitted` marks a draw BbGnmReady admitted; the Ready probe then counts its field
+/// coverage, other draws are ignored by the probe (the BB_GNM_SHADOW comparison is unchanged).
 void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
-                 const std::uint32_t* reg_array);
+                 const std::uint32_t* reg_array, bool ready_admitted = false);
 
 /// GPU thread, when the command processor applies a register packet: remembers the packet address
 /// so a mismatch can name the API function that last wrote the register (BB_GNM_OBSERVE).

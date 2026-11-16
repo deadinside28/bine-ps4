@@ -15,6 +15,9 @@ namespace BbGnmHooks {
 std::uint32_t WriterOffset(std::uintptr_t) {
     return 0;
 }
+const char* FunctionDesc(std::uint64_t) {
+    return "";
+}
 } // namespace BbGnmHooks
 
 namespace {
