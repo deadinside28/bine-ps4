@@ -508,6 +508,9 @@ void CommandProcessor::Run(std::stop_token stop) {
                 continue;
             }
             BbTimeline::Note(BbTimeline::DecodeEnd, u64(current_queue), decoded_total + 1);
+            // pop_front frees the Work below: read the stamp for the context that follows this
+            // submission before that (reading it after was a use-after-free host fault).
+            const u64 after_stamp = work->stamp + 1;
             bool frame_end;
             {
                 std::scoped_lock lock{queue.mutex};
@@ -521,7 +524,7 @@ void CommandProcessor::Run(std::stop_token stop) {
             }
             // Tasks queued between submissions (the batch's cache work, frame-end signals) come
             // after this work's draws and before the next submission's.
-            BbGnmShadow::SetPortTaskContext(work->stamp + 1, 0);
+            BbGnmShadow::SetPortTaskContext(after_stamp, 0);
             if (frame_end) {
                 SignalDecodedFrames(); // BB_SUBMIT_LOCK=frame: a frame's last submission decoded
             }
