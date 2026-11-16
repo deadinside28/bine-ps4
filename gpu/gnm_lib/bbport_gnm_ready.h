@@ -67,6 +67,8 @@ struct Summary {
     u64 verify_checks = 0;
     u64 verify_mismatch = 0;
     u64 verify_state_diff = 0;
+    u64 verify_unsafe = 0;
+    u64 verify_conservative = 0;
     u32 sharp_hooks_mask = 0;
 };
 
