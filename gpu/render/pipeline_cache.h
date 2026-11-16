@@ -347,6 +347,12 @@ private:
                                                     bool bine_indirect);
     void EnsureNonReadyFallback(const GraphicsPipeline* pipeline, const DrawIndirectParams& params,
                                 bool indirect);
+    /// A Ready pipeline returned from a cached/pending selection must still pass the draw-time
+    /// gate of the draw it is about to draw: a pipeline shared by many draws names their stages,
+    /// not which images/samplers the command processor admitted for this one. False admission
+    /// makes the GPU look up T#/S# that the current table epoch does not contain (verify miss).
+    const GraphicsPipeline* GateReadySelection(const GraphicsPipeline* pipeline,
+                                               const DrawIndirectParams& params, bool indirect);
     bool suppress_ready_ = false;
     static constexpr size_t RememberedHeaderWays = 2;
     static constexpr size_t RememberedHeaderSets = 2048;
