@@ -33,6 +33,7 @@ extern "C" int runtime_memory_pool_fd(void);
 #include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_ready_reads.h"
+#include "render/skip_census.h"
 #include "render/vk_breadcrumbs.h"
 #include "memory/fault_sites.h"
 #include "vulkan/instance.h"
@@ -815,6 +816,7 @@ void OnFlipStats() {
         return;
     }
     PrintFrameLine(window, frames, worst_ms);
+    SkipCensus::Report(frames);
     PrintMemoryTraffic(window, frames);
     PrintGuestSide(window, frames);
     // bbport: parallel Vulkan recording (vk_scheduler.h): command buffer segments.

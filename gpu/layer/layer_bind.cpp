@@ -38,6 +38,7 @@
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/v2_vsharp_bind.h"
 #include "textures/texture_cache.h"
 // After the Vulkan headers of the video core (their configuration).
 #include "bblayer_gpu_memory.h"
@@ -412,7 +413,11 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
     }
     // Its blocks of known data go to VRAM at the next submission (as the arena gave VRAM to such
     // blocks when first bound): once per range while the residency is unchanged.
-    if (may_promote) {
+    const bool vsharp_write = is_written && Vulkan::VsharpBind::IsVsharpWriteInPlace();
+    if (vsharp_write) {
+        MarkWritableInPlaceBlocks(first, end);
+    }
+    if (may_promote && !vsharp_write) {
         LayerQueuePromotion(first, end);
     }
     const auto [buffer, offset] = *in_place;
@@ -442,6 +447,36 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
         return vram_copy; // the image tiled in VRAM (SynchronizeMemoryFromImage)
     }
     return in_place;
+}
+
+void BufferCache::MarkWritableInPlaceBlocks(u64 first, u64 end) {
+    if (first >= end) {
+        return;
+    }
+    promote_candidates.Subtract(first, end);
+    dynamic_blocks.Add({first, end});
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    for (u64 block = first; block < end; ++block) {
+        layer_dynamic_second[block] = now;
+    }
+}
+
+void BufferCache::NoteVsharpWritableDirect(VAddr address, u64 size) {
+    if (size == 0) {
+        return;
+    }
+    const auto pool_lock = PoolLock();
+    if (!shadows.empty() || !write_shadows.empty()) {
+        DropShadows(address, size);
+    }
+    const u64 first = address >> block_shift;
+    const u64 end = ((address + size - 1) >> block_shift) + 1;
+    MarkWritableInPlaceBlocks(first, end);
+    BbFreeCheck::NoteGpuWrite(address, size, 0, BbFreeCheck::InPlaceWrite);
+    NoteBindingWriteTick(address, size);
+    BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
+    BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
+    TraceBinding(address, size, true, 0);
 }
 
 bool BufferCache::BindMemoOn() {

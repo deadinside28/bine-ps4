@@ -449,7 +449,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
 
 std::optional<size_t> PipelineCache::AdoptImportedPermutation(std::vector<u8>&& meta,
                                                               std::vector<u32>&& spv,
-                                                              std::vector<u8>&& input) {
+                                                              std::vector<u8>&& input, bool metadata_only) {
     Shader::Info info{};
     Shader::StageSpecialization spec{};
     spec.info = &info;
@@ -472,18 +472,18 @@ std::optional<size_t> PipelineCache::AdoptImportedPermutation(std::vector<u8>&& 
         found != modules.end()) {
         return size_t(std::distance(modules.begin(), found));
     }
-    if (spv.size() < 5 || spv[0] != 0x07230203u) {
-        return std::nullopt;
-    }
-    auto [result, module] = instance.GetDevice().createShaderModule(
-        {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
-    if (result != vk::Result::eSuccess) {
-        return std::nullopt;
+    vk::ShaderModule module{};
+    if (!metadata_only) {
+        if (spv.size() < 5 || spv[0] != 0x07230203u) return std::nullopt;
+        auto [result, made] = instance.GetDevice().createShaderModule(
+            {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
+        if (result != vk::Result::eSuccess) return std::nullopt;
+        module = made;
     }
     // As the game numbers a new permutation (GetProgram): the next index, saved under it.
     const size_t idx = modules.size();
     PipelineStore::SaveShaderMeta(info, spec, HashCombine(info.pgm_hash, idx), idx);
-    PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, idx);
+    if (!metadata_only) PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, idx);
     if (!input.empty()) {
         PipelineStore::SaveShaderInput(std::move(input), info.pgm_hash, idx);
     }
@@ -536,6 +536,8 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
     sel.v2_descriptors.fill(nullptr);
     sel.v2_motion.fill(nullptr);
     sel.v2_upscale.fill({});
+    sel.v2_table_draw_id = false;
+    sel.v2_elided_tcs_factors = 0;
     sel.fetch_shader.reset();
     sel.graphics_key.Deserialize(ar);
     GraphicsPipeline::SerializationSupport sdata{};
@@ -615,6 +617,9 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
             if (v2->table_draw_id) {
                 sel.v2_table_draw_id = true;
             }
+            if (stage == u32(Shader::SwStage::TessellationControl)) {
+                sel.v2_elided_tcs_factors = v2->elided_tcs_factors;
+            }
             continue;
         }
         std::vector<u8> meta;
@@ -673,12 +678,14 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
                        modules = sel.modules, v2_descriptors = sel.v2_descriptors,
                        v2_motion = sel.v2_motion, v2_upscale = sel.v2_upscale,
                        sdata = std::move(sdata),
-                       table_draw_id = sel.v2_table_draw_id]() mutable {
+                       table_draw_id = sel.v2_table_draw_id,
+                       elided_tcs_factors = sel.v2_elided_tcs_factors]() mutable {
                           return std::make_unique<GraphicsPipeline>(
                               instance, scheduler, desc_heap, profile, key, *pipeline_cache,
                               infos, runtime_infos, fetch, modules, sdata, true, nullptr,
                               nullptr, v2_descriptors, v2_motion, false,
-                              std::array<float, 16>{}, v2_upscale, table_draw_id);
+                              std::array<float, 16>{}, v2_upscale, table_draw_id,
+                              elided_tcs_factors);
                       });
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);

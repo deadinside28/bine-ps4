@@ -64,6 +64,7 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 class InfDisplayFsr1;
+class V2JitterShader;
 class V2MaterialBundleCache;
 
 namespace ShaderV2 {
@@ -640,7 +641,9 @@ private:
     /// caller binds it the old way. render/v2_vsharp_inplace.cpp.
     bool CollectVsharpInPlace(u32 bine_index, VAddr bine_address, u64 bine_size, u64 bine_sharpSize,
                               bool bine_isWritten, bool bine_isFormatted,
-                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out);
+                              boost::container::static_vector<RingBinding, MaxRingBindings>& bine_out,
+                              const Shader::Info* bine_stage = nullptr,
+                              const Gcn::Buffer* bine_sharp = nullptr);
     /// Stage A: decides whether the draw being packed writes the scene's camera space: the main
     /// G-buffer's extent, not screen-space (clip disabled), not its RG16F velocity pass and not
     /// the TAA replacement's UI/output target. Such a draw's viewport is shifted by the packet's
@@ -654,6 +657,12 @@ private:
     void ProbeSceneCamera(const Shader::Info& stage, u32 index, bool is_written, VAddr address,
                           u64 size);
     void EndSceneJitterFrame();
+    /// BB_V2_JITTER_SHADER=1: stage-B equivalents (in-order recording thread), leaving stage A
+    /// free of scene/camera probing so v2 stage-A skip/memo paths apply unconditionally.
+    void UpdateStageBSceneJitter(const GraphicsPipeline* bine_pipeline);
+    void ProbeStageBSceneCamera(const Shader::Info& stage, u32 slot, VAddr address, u64 size,
+                                const void* staged_bytes = nullptr);
+    void EndStageBSceneJitterFrame();
     /// Stage A (BB_COPY_SKIP_SAME): the copy shader call being posted, handed to bb:CopyFilter.
     void PostCopyFilterJob(const Shader::Info& bine_cs, u32 bine_groups);
     /// BB_RING_DEDUP: CollectRingBindings' copy of guest bytes, reusing the ring's earlier copy
@@ -906,6 +915,7 @@ private:
     /// Per thread (rasterizer.cpp): pass workers record dispatches at once.
     static thread_local CopyControlOverride copy_control;
     u64 early_frames = 0, early_unsafe = 0;
+    std::unique_ptr<V2JitterShader> v2_jitter_shader;
     std::unique_ptr<ObjectMotion> object_motion;
     bool gbuffer_draw = false;
     /// BB_V2_UNIVERSAL_CAMERA: the draw's vertex program may give the scene camera through its
@@ -954,6 +964,21 @@ private:
     SceneJitterState scene_jitter;
     /// The game module that drives it (inFAMOUS: inf_taa_fsr); null: no game TAA.
     SceneJitterSource* scene_jitter_source = nullptr;
+    /// Stage-B scene jitter state when BB_V2_JITTER_SHADER=1.
+    struct StageBSceneJitter {
+        u32 phase = 0;
+        u32 scene_width = 0;
+        u32 scene_height = 0;
+        u32 shifted_draws = 0;
+        bool scene_pass = false;
+        bool scene_draw = false;
+        bool camera_draw = false;
+        std::array<float, 2> game_offset{};
+        u32 game_frame = ~0u;
+        u64 camera_stage = 0;
+        u32 camera_slot = ~0u;
+        std::array<float, 2> gbuffer_vp_scale{960.0f, -540.0f};
+    } b_scene_jitter{};
     std::unique_ptr<Vbao> vbao; // bbport: GT-VBAO in place of the game's SSAO (docs/vbao.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images

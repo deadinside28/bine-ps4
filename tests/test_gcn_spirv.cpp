@@ -44,7 +44,9 @@
 #include "shader/v2/inject.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
+#include "shader/v2/pipeline.h"
 #include "shader/v2/plan/plan.h"
+#include "shader/v2/plan/upscale_hints.h"
 #include "shader/v2/spirv/spirv.h"
 
 #include <spirv/unified1/GLSL.std.450.h>
@@ -158,10 +160,14 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
         *ir_out = ir;
     }
     const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::UpscaleHints upscale =
+        stage == Spirv::Stage::Vertex
+            ? Plan::AnalyzeUpscale(ir, plan, stage, vertex, fragment)
+            : Plan::UpscaleHints{};
     if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
                          subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
                          false, true, nullptr, injection, bindless, table, table_draw_id,
-                         program_hash, ready)) {
+                         program_hash, ready, upscale.vs_role)) {
         if (refusal_expected) {
             return false;
         }
@@ -1063,7 +1069,7 @@ void TestSampleInterpCapability() {
 
     Spirv::FragmentStageInfo fragment;
     fragment.persp_sample = true;
-    fragment.supports_amd = true;
+    fragment.barycentrics = Spirv::BarycentricMode::Amd;
     fragment.num_inputs = 1;
     fragment.inputs[0].location = 0;
 
@@ -1192,7 +1198,7 @@ void TestInterpQualifierModes() {
         fragment.linear_center = linear_center;
         fragment.persp_centroid = persp_centroid;
         // The P2 source VGPR is an entry value: reading it needs the AMD barycentric builtins.
-        fragment.supports_amd = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Amd;
         return Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
                         nullptr, nullptr, false, nullptr, nullptr, &fragment);
     };
@@ -2847,12 +2853,410 @@ void TestVertexExportMap() {
     }
 }
 
+// Whether a module decorates some variable with a Location.
+bool HasLocation(std::span<const u32> words, u32 location) {
+    for (const SpvOp& deco : FindOps(words, spv::Op::OpDecorate)) {
+        if (deco.count >= 3 && deco.operands[1] == u32(spv::Decoration::Location) &&
+            deco.operands[2] == location) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TestKhrManualInterpolation() {
+    // A Turing-or-later NVIDIA host (and Intel, RADV) has SPV_KHR_fragment_shader_barycentric but
+    // not AMD's explicit vertex parameters: the old frontend interpolates by hand there,
+    // (P1-P0)*I+P0 and (P2-P0)*J+dst (frontend/translate/vector_interpolation.cpp), from one
+    // PerVertexKHR array per input. KHR's barycentrics are three weights, so the GCN I/J pair
+    // reads components 1 and 2 (the AMD builtins carry the two directly).
+    auto generate = [](bool centroid, bool sample, bool nopersp, std::vector<u32>& words,
+                       Spirv::Error& error) {
+        GcnInst p1 = Make("V_INTERP_P1_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p1.control.vintrp.attr = 0;
+        p1.control.vintrp.chan = 1;
+        Src(p1, 0, OperandField::VectorGPR, 0);
+        Dst(p1, 0, OperandField::VectorGPR, 4);
+        GcnInst p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p2.control.vintrp.attr = 0;
+        p2.control.vintrp.chan = 2;
+        Src(p2, 0, OperandField::VectorGPR, 1);
+        Dst(p2, 0, OperandField::VectorGPR, 4);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{p1, p2, end};
+
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = !centroid && !sample && !nopersp;
+        fragment.persp_centroid = centroid;
+        fragment.persp_sample = sample;
+        fragment.linear_center = nopersp;
+        fragment.barycentrics = Spirv::BarycentricMode::Khr;
+        fragment.manual_interpolation = true;
+        return Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                        nullptr, nullptr, false, nullptr, nullptr, &fragment);
+    };
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(false, false, false, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR manual interp: module validates");
+        Expect(HasCapability(words, spv::Capability::FragmentBarycentricKHR),
+               "KHR manual interp: FragmentBarycentricKHR declared");
+        Expect(HasBuiltIn(words, spv::BuiltIn::BaryCoordKHR),
+               "KHR manual interp: BaryCoordKHR read");
+        Expect(HasDecoration(words, spv::Decoration::PerVertexKHR),
+               "KHR manual interp: PerVertexKHR array");
+        Expect(!HasCapability(words, spv::Capability::InterpolationFunction),
+               "KHR manual interp: no interpolation function");
+        ExpectEq(CountOpcode(words, spv::Op::OpFSub), 2,
+                 "KHR manual interp: (P1-P0) and (P2-P0) both subtracted");
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(true, false, false, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR centroid interp: module validates");
+        Expect(HasBuiltIn(words, spv::BuiltIn::BaryCoordKHR),
+               "KHR centroid interp: BaryCoordKHR read");
+        Expect(HasCapability(words, spv::Capability::InterpolationFunction),
+               "KHR centroid interp: InterpolationFunction declared");
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(false, true, false, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR sample interp: module validates");
+        Expect(HasCapability(words, spv::Capability::InterpolationFunction),
+               "KHR sample interp: InterpolationFunction declared");
+        Expect(HasCapability(words, spv::Capability::SampleRateShading),
+               "KHR sample interp: SampleRateShading declared");
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!generate(false, false, true, words, error)) {
+            return;
+        }
+        Expect(Validate(words), "KHR no-perspective interp: module validates");
+        Expect(HasBuiltIn(words, spv::BuiltIn::BaryCoordNoPerspKHR),
+               "KHR no-perspective interp: BaryCoordNoPerspKHR read");
+        Expect(!HasBuiltIn(words, spv::BuiltIn::BaryCoordKHR),
+               "KHR no-perspective interp: no perspective builtin");
+    }
+}
+
+void TestVertexClipDistanceEmulation() {
+    // A host without the clip-distance built-in (NVIDIA): the four distances are one vec4
+    // varying at Location 0 (the old backend's cldist_attr0) and every other output moves one
+    // location up. The fragment module reads the same varying (the next test).
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    Spirv::VertexExportMap map;
+    map.position[1][0] = {Spirv::ExportOutput::ClipDistance, 0};
+    Spirv::VertexStageInfo vertex;
+    vertex.clip_distance_emulation = true;
+    const std::vector<GcnInst> insts{MakeExp(12, 0xF), MakeExp(14, 0x1), MakeExp(32, 0xF), end};
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, &map, 64, nullptr, nullptr,
+                  false, nullptr, &vertex)) {
+        return;
+    }
+    Expect(Validate(words), "emulated clip distances: vertex module validates");
+    Expect(HasLocation(words, 0), "emulated clip distances: the varying at Location 0");
+    Expect(HasLocation(words, 1), "emulated clip distances: the parameter moved up one");
+    Expect(!HasLocation(words, 2), "emulated clip distances: no unshifted parameter output");
+    Expect(!HasCapability(words, spv::Capability::ClipDistance),
+           "emulated clip distances: no ClipDistance built-in");
+}
+
+void TestFragmentClipDistanceEmulation() {
+    // The fragment side of the same host: the input at Location 0 is the four distances, every
+    // interpolant moves one location up (SPI_PS_INPUT_CNTL.OFFSET 2 -> Location 3 here) and an
+    // invocation outside a plane becomes a helper invocation instead of a whole-pipeline kill.
+    GcnInst p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+    p2.control.vintrp.attr = 0;
+    p2.control.vintrp.chan = 1;
+    Src(p2, 0, OperandField::VectorGPR, 0);
+    Dst(p2, 0, OperandField::VectorGPR, 4);
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{p2, end};
+
+    Spirv::FragmentStageInfo fragment;
+    fragment.num_inputs = 1;
+    fragment.inputs[0].location = 2;
+    fragment.persp_center = true;
+    fragment.barycentrics = Spirv::BarycentricMode::Amd;
+    fragment.clip_distance_emulation = true;
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, nullptr, &fragment)) {
+        return;
+    }
+    Expect(Validate(words), "emulated clip distances: fragment module validates");
+    Expect(HasLocation(words, 0), "emulated clip distances: reads the varying at Location 0");
+    Expect(HasLocation(words, 3), "emulated clip distances: offset 2 forms Location 3");
+    Expect(!HasLocation(words, 2), "emulated clip distances: nothing stays at offset 2");
+    Expect(HasCapability(words, spv::Capability::DemoteToHelperInvocation),
+           "emulated clip distances: DemoteToHelperInvocation declared");
+    ExpectEq(CountOpcode(words, spv::Op::OpDemoteToHelperInvocationEXT), 1,
+             "emulated clip distances: one demote for the four planes");
+}
+
+void TestKhrManualMovAndIntegerUse() {
+    // A non-flat V_INTERP_MOV_F32 has no host interpolant: the manual path reads the per-vertex
+    // array (selector 0 is P1, not P0; the old frontend's (source + 1) % 3).
+    {
+        GcnInst mov = Make("V_INTERP_MOV_F32", Encoding::VINTRP,
+                           InstCategory::VectorInterpolation);
+        mov.control.vintrp.attr = 0;
+        mov.control.vintrp.chan = 2;
+        Src(mov, 0, OperandField::VectorGPR, 0);
+        Dst(mov, 0, OperandField::VectorGPR, 4);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{mov, end};
+
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Khr;
+        fragment.manual_interpolation = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                      nullptr, nullptr, false, nullptr, nullptr, &fragment)) {
+            return;
+        }
+        Expect(Validate(words), "KHR manual MOV: module validates");
+        Expect(HasDecoration(words, spv::Decoration::PerVertexKHR),
+               "KHR manual MOV: per-vertex array");
+        ExpectEq(CountOpcode(words, spv::Op::OpFSub), 1, "KHR manual MOV: P1 - P0");
+    }
+    // The interpolated VGPR holds raw uint bits: an integer consumer after the manual
+    // interpolation must still validate. AsU32 can only bitcast when the emitter noted the float
+    // type of its OpFma/OpCompositeExtract result (a Turing NVIDIA host, the reason the game's
+    // own shaders reached OpBitwiseAnd with a float operand before this).
+    {
+        GcnInst p1 = Make("V_INTERP_P1_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p1.control.vintrp.attr = 0;
+        p1.control.vintrp.chan = 1;
+        Src(p1, 0, OperandField::VectorGPR, 0);
+        Dst(p1, 0, OperandField::VectorGPR, 4);
+        GcnInst p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP,
+                          InstCategory::VectorInterpolation);
+        p2.control.vintrp.attr = 0;
+        p2.control.vintrp.chan = 1;
+        Src(p2, 0, OperandField::VectorGPR, 1);
+        Dst(p2, 0, OperandField::VectorGPR, 4);
+        GcnInst and_inst = Make("V_AND_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(and_inst, 0, OperandField::VectorGPR, 4);
+        Src(and_inst, 1, OperandField::LiteralConst, 1);
+        Dst(and_inst, 0, OperandField::VectorGPR, 5);
+        const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{p1, p2, and_inst, end};
+
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Khr;
+        fragment.manual_interpolation = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                      nullptr, nullptr, false, nullptr, nullptr, &fragment)) {
+            return;
+        }
+        Expect(Validate(words), "KHR manual interp: an integer consumer validates");
+        ExpectEq(CountOpcode(words, spv::Op::OpBitwiseAnd), 1,
+                 "KHR manual interp: the integer consumer is an OpBitwiseAnd");
+    }
+}
+
 GcnInst ScalarMask(u32 dst, u32 mask) {
     GcnInst inst = Make("S_AND_B32", Encoding::SOP2, InstCategory::ScalarALU);
     Src(inst, 0, OperandField::ScalarGPR, dst);
     Src(inst, 1, OperandField::LiteralConst, mask);
     Dst(inst, 0, OperandField::ScalarGPR, dst);
     return inst;
+}
+
+void TestIntegerInterpolationFix() {
+    // A host without fragment-shader barycentrics (Pascal) cannot interpolate an integer
+    // attribute exactly: the v2 IR pass scales a truncation of an interpolated input by
+    // 1 + 2^-16 (the old backend's interpolated_integer_pass) before the conversion. The scale
+    // has to sit between the interpolant and the truncation for the module to keep Bloodborne's
+    // instanced objects from flickering. The host interpolates here, so the program's P1 stays a
+    // no-op and only P2 writes the attribute.
+    constexpr u32 EndPgm = 0xBF810000u;
+    constexpr u32 CvtU32F32 = 7;    // VOP1
+    constexpr u32 CvtFlrI32F32 = 13; // VOP1: V_FLOOR_F32 then V_CVT_I32_F32
+    constexpr u32 MovB32 = 1;       // VOP1
+    const auto vintrp = [](u32 opcode, u32 vsrc0, u32 vdst) {
+        return (0x32u << 26) | (opcode << 16) | (vsrc0 & 0xFFu) | ((vdst & 0xFFu) << 18);
+    };
+    const auto vop1 = [](u32 opcode, u32 src0, u32 vdst) {
+        return (0x3Fu << 25) | (opcode << 9) | (src0 & 0x1FFu) | ((vdst & 0xFFu) << 17);
+    };
+    // A VOP1 source's 9-bit field names an SGPR at 0..255 and a VGPR at 256+n; VINTRP's source
+    // is VGPR-only and stays 0..255.
+    const auto vgpr = [](u32 reg) { return 0x100u | (reg & 0xFFu); };
+    const auto translate = [](const std::vector<u32>& code, bool fix, std::vector<u32>& words,
+                              Spirv::Error& error) {
+        Spirv::FragmentStageInfo fragment;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = 0;
+        fragment.persp_center = true;
+        fragment.integer_interpolation_fix = fix;
+        const GcnV2::Translation out = GcnV2::Translate(
+            code, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr, nullptr,
+            &fragment, 0, false, true, nullptr, nullptr, false, false, false, nullptr, 0, false,
+            false);
+        words = out.spirv;
+        if (!out.ok) {
+            error.reason = out.reason;
+            error.detail = out.detail;
+        }
+        return out.ok;
+    };
+
+    // P2 interpolation, then V_CVT_U32_F32: one scale, feeding the conversion.
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: Pascal integer interp: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "Pascal integer interp: module validates");
+        const auto muls = FindOps(words, spv::Op::OpFMul);
+        ExpectEq(u64(muls.size()), 1, "Pascal integer interp: one applied scale");
+        const auto converts = FindOps(words, spv::Op::OpConvertFToU);
+        ExpectEq(u64(converts.size()), 1, "Pascal integer interp: one conversion");
+        if (!muls.empty() && !converts.empty()) {
+            const SpvOp& mul = muls[0];
+            const SpvOp& convert = converts[0];
+            ExpectEq(convert.operands[2], mul.operands[1],
+                     "Pascal integer interp: the conversion truncates the scaled value");
+            ExpectEq(ConstantWord(words, mul.operands[3]), 0x3F800080ull,
+                     "Pascal integer interp: the scale is 1 + 2^-16");
+        }
+    }
+    // The same program without the fix: no scale at all (an AMD host and every non-Pascal host
+    // reuse that module).
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, false, words, error)) {
+            std::printf("FAIL: integer interp off: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp off: module validates");
+        ExpectEq(u64(CountOpcode(words, spv::Op::OpFMul)), 0,
+                 "integer interp off: no scale in the module");
+    }
+    // A V_MOV_B32 between the interpolation and the conversion adds the IR's Copy node; the
+    // scale must still reach the conversion.
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(MovB32, vgpr(4), 4),
+                                    vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp through MOV: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp through MOV: module validates");
+        const auto muls = FindOps(words, spv::Op::OpFMul);
+        ExpectEq(u64(muls.size()), 1, "integer interp through MOV: one applied scale");
+        const auto converts = FindOps(words, spv::Op::OpConvertFToU);
+        if (!muls.empty() && !converts.empty()) {
+            ExpectEq(converts[0].operands[2], muls[0].operands[1],
+                     "integer interp through MOV: scale feeds the conversion");
+        }
+    }
+    // V_CVT_FLR_I32_F32 is V_FLOOR_F32 then V_CVT_I32_F32: the scale goes before the floor, so
+    // 2.9999998 floors to 3 and not to 2.
+    {
+        const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtFlrI32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp floor: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp floor: module validates");
+        const auto muls = FindOps(words, spv::Op::OpFMul);
+        ExpectEq(u64(muls.size()), 1, "integer interp floor: one applied scale");
+        const auto floors = FindOps(words, spv::Op::OpExtInst);
+        const auto converts = FindOps(words, spv::Op::OpConvertFToS);
+        ExpectEq(u64(converts.size()), 1, "integer interp floor: one signed conversion");
+        bool floor_scaled = false;
+        for (const SpvOp& ext : floors) {
+            if (ext.count >= 5 && ext.operands[3] == u32(GLSLstd450Floor) && !muls.empty() &&
+                ext.operands[4] == muls[0].operands[1]) {
+                floor_scaled = true;
+            }
+        }
+        Expect(floor_scaled, "integer interp floor: the floor reads the scaled value");
+        if (!muls.empty() && !converts.empty()) {
+            Expect(converts[0].operands[2] != muls[0].operands[1],
+                   "integer interp floor: the conversion reads the floor, not the scale");
+        }
+    }
+    // V_INTERP_P1_F32 writes nothing when the host interpolates: its destination keeps the
+    // previous value, so a conversion of it must not be scaled. Neither may a value that never
+    // came from an interpolation.
+    {
+        const std::vector<u32> code{vintrp(0, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp P1: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp P1: module validates");
+        ExpectEq(u64(CountOpcode(words, spv::Op::OpFMul)), 0,
+                 "integer interp P1: the untouched P1 destination is not scaled");
+    }
+    {
+        const std::vector<u32> code{vop1(MovB32, 242, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+        std::vector<u32> words;
+        Spirv::Error error;
+        if (!translate(code, true, words, error)) {
+            std::printf("FAIL: integer interp constant: %s: %s\n", error.reason.c_str(),
+                        error.detail.c_str());
+            ++failures;
+            return;
+        }
+        Expect(Validate(words), "integer interp constant: module validates");
+        ExpectEq(u64(CountOpcode(words, spv::Op::OpFMul)), 0,
+                 "integer interp constant: a non-interpolated value is not scaled");
+    }
 }
 
 void TestSamplerEditGate() {
@@ -3113,7 +3517,7 @@ void TestComputeStage() {
     Expect(!no_info && error.reason == "compute_info", "compute: missing state is refused");
     const bool wave32 = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
                                         words, &error, nullptr, 32, &info);
-    Expect(!wave32 && error.reason == "wave_size", "compute: wave32 is refused");
+    Expect(wave32 && Validate(words), "compute: wave32 LDS module validates");
     Spirv::ComputeInfo no_lds = info;
     no_lds.lds_size = 0;
     const bool no_window = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
@@ -3134,6 +3538,199 @@ void TestComputeStage() {
                                           Spirv::Stage::Vertex, words, &error);
     Expect(!graphics && error.reason == "barrier_stage",
            "S_BARRIER outside compute is refused");
+}
+
+void TestSplitComputeWave() {
+    const auto barriers = [](std::span<const u32> code, spv::Scope scope) {
+        u32 count = 0;
+        for (const auto& op : FindOps(code, spv::Op::OpControlBarrier)) {
+            if (op.count >= 3 && ConstantWord(code, op.operands[0]) == u32(scope)) ++count;
+        }
+        return count;
+    };
+    const auto save = [](const std::vector<u32>& code, const std::string& name) {
+        if (const char* dir = std::getenv("BB_TEST_SPIRV_DIR")) {
+            std::filesystem::create_directories(dir);
+            std::ofstream file{std::filesystem::path{dir} / (name + ".spv"), std::ios::binary};
+            file.write(reinterpret_cast<const char*>(code.data()), code.size() * sizeof(u32));
+            Expect(bool(file), "split compute: module export succeeds");
+        }
+    };
+    // Exercise cross-half operations with a multidimensional LocalSize and a partial wave.
+    // Only LocalInvocationId defines the logical lane; subgroup packing must not define it.
+    auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
+    Src(cmp, 0, OperandField::VectorGPR, 0);
+    Src(cmp, 1, OperandField::LiteralConst, 32);
+    auto first = Make("V_READFIRSTLANE_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(first, 0, OperandField::VectorGPR, 0);
+    Dst(first, 0, OperandField::ScalarGPR, 4);
+    auto lane = Make("V_READLANE_B32", Encoding::VOP2, InstCategory::VectorALU);
+    Src(lane, 0, OperandField::VectorGPR, 0);
+    Src(lane, 1, OperandField::LiteralConst, 40);
+    Dst(lane, 0, OperandField::ScalarGPR, 5);
+    const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{cmp, first, lane, end};
+    Cfg::Program cfg;
+    Cfg::Dominators dom;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
+    const auto plan = Plan::BuildPlan(ir);
+    const std::array<std::array<u32, 3>, 7> sizes{{{8, 8, 1}, {3, 11, 2}, {1, 1, 1},
+        {32, 1, 1}, {33, 1, 1}, {96, 1, 1}, {128, 1, 1}}};
+    for (const auto size : sizes) {
+        Spirv::ComputeInfo info;
+        info.num_thread = size;
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                                        words, &error, nullptr, 32, &info);
+        if (!ok) std::printf("split compute refusal: %s %s\n", error.reason.c_str(), error.detail.c_str());
+        Expect(ok, "split compute: ballot and cross-half reads generate");
+        if (ok) {
+            Expect(Validate(words), "split compute: module validates");
+            Expect(HasBuiltIn(words, spv::BuiltIn::LocalInvocationId), "split compute: linear local ID");
+            Expect(!HasBuiltIn(words, spv::BuiltIn::SubgroupLocalInvocationId), "split compute: no subgroup packing dependency");
+            const u32 threads = size[0] * size[1] * size[2];
+            ExpectEq(barriers(words, spv::Scope::Workgroup), threads > 32 ? 1 : 0,
+                     "split compute: only initialisation synchronises all waves");
+            Expect((threads > 32 && CountOpcode(words, spv::Op::OpAtomicLoad) != 0) ||
+                   (threads <= 32 && CountOpcode(words, spv::Op::OpLoopMerge) == 0),
+                   "split compute: pairs wait on their counter, a single subgroup never spins");
+            save(words, "exchange-" + std::to_string(threads));
+        }
+    }
+    std::vector<u32> words;
+    Spirv::Error error;
+    Expect(!Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Vertex,
+                            words, &error, nullptr, 32) && error.reason == "wave32_readlane",
+           "graphics wave32: explicit cross-half read is refused");
+
+    auto init = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(init, 0, OperandField::LiteralConst, 0);
+    Dst(init, 0, OperandField::VectorGPR, 0);
+    auto shrink = Make("S_AND_B64", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(shrink, 0, OperandField::ExecLo, 0);
+    Src(shrink, 1, OperandField::VccLo, 0);
+    Dst(shrink, 0, OperandField::ExecLo, 0);
+    auto add = Make("V_ADD_I32", Encoding::VOP2, InstCategory::VectorALU);
+    Src(add, 0, OperandField::LiteralConst, 1);
+    Src(add, 1, OperandField::VectorGPR, 0);
+    Dst(add, 0, OperandField::VectorGPR, 0);
+    const std::vector<GcnInst> loop{init, cmp, shrink, add, Branch("S_CBRANCH_EXECNZ", -4), end};
+    if (BuildPipeline(loop, cfg, dom, tree, ir)) {
+        const auto loop_plan = Plan::BuildPlan(ir);
+        for (const auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+            Expect(Spirv::Generate(ir, cfg, dom, tree, loop_plan, stage, words, &error, nullptr, 32) && Validate(words),
+                   "graphics32: EXEC and VGPR loop phis stay valid");
+        }
+        Spirv::ComputeInfo loop_info;
+        loop_info.num_thread = {128, 1, 1};
+        const bool loop_ok = Spirv::Generate(ir, cfg, dom, tree, loop_plan, Spirv::Stage::Compute,
+                                             words, &error, nullptr, 32, &loop_info);
+        Expect(loop_ok && Validate(words), "split compute: collective in loop header validates");
+        if (loop_ok) save(words, "loop-128");
+    }
+
+    auto word = Make("S_ANDN2_B32", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(word, 0, OperandField::ExecLo, 0);
+    Src(word, 1, OperandField::VccLo, 0);
+    Dst(word, 0, OperandField::ScalarGPR, 8);
+    // For a partial subgroup VCC=live and EXEC=low32 helpers. The only remaining bits
+    // are absent/helper-only; SCC must not keep the waterfall loop alive for those bits.
+    const std::vector<GcnInst> low_loop{init, cmp, word, Branch("S_CBRANCH_SCC1", -2), end};
+    if (BuildPipeline(low_loop, cfg, dom, tree, ir)) {
+        const auto low_plan = Plan::BuildPlan(ir);
+        Expect(Spirv::Generate(ir, cfg, dom, tree, low_plan, Spirv::Stage::Fragment,
+                               words, &error, nullptr, 32) && Validate(words),
+               "fragment32: B32 saved mask SCC loop validates");
+
+    }
+
+    // VCC can hold scalar data; its high word is not necessarily a wave mask. This
+    // counter must advance on wave32 too, or the loop's zero < 5 never becomes false.
+    auto counter_init = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(counter_init, 0, OperandField::LiteralConst, 0);
+    Dst(counter_init, 0, OperandField::VccHi, 0);
+    auto counter_add = Make("S_ADD_U32", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(counter_add, 0, OperandField::VccHi, 0);
+    Src(counter_add, 1, OperandField::LiteralConst, 1);
+    Dst(counter_add, 0, OperandField::VccHi, 0);
+    auto counter_cmp = Make("S_CMP_LT_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(counter_cmp, 0, OperandField::VccHi, 0);
+    Src(counter_cmp, 1, OperandField::LiteralConst, 5);
+    const std::vector<GcnInst> counter{counter_init, counter_add, counter_cmp,
+                                     Branch("S_CBRANCH_SCC1", -3), end};
+    if (BuildPipeline(counter, cfg, dom, tree, ir)) {
+        const auto counter_plan = Plan::BuildPlan(ir);
+        for (const u32 width : {32u, 64u}) {
+            const bool ok = Spirv::Generate(ir, cfg, dom, tree, counter_plan,
+                                            Spirv::Stage::Fragment, words, &error, nullptr, width);
+            Expect(ok && Validate(words), "scalar VCC counter: loop validates");
+            bool varying_counter = false;
+            if (ok) {
+                for (const auto& op : FindOps(words, spv::Op::OpULessThan)) {
+                    if (ConstantWord(words, op.operands[3]) == 5 &&
+                        ConstantWord(words, op.operands[2]) != 0) varying_counter = true;
+                }
+            }
+            Expect(varying_counter, "scalar VCC counter: high word is not replaced by zero");
+        }
+    }
+
+    // Different waves may take different scalar branches. Exchange waits only for its pair.
+    const std::vector<GcnInst> controlled{Branch("S_CBRANCH_SCC1", 1), cmp, first, end};
+    if (!BuildPipeline(controlled, cfg, dom, tree, ir)) return;
+    const auto controlled_plan = Plan::BuildPlan(ir);
+    Spirv::ComputeInfo info;
+    info.num_thread = {64, 1, 1};
+    Expect(Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 32, &info) && Validate(words),
+           "split compute: one-wave scalar control validates");
+    info.num_thread = {128, 1, 1};
+    Expect(Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 32, &info) && Validate(words),
+           "split compute: multi-wave scalar control validates");
+
+    auto scalar_cmp = Make("S_CMP_LT_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(scalar_cmp, 0, OperandField::ScalarGPR, 4);
+    Src(scalar_cmp, 1, OperandField::LiteralConst, 64);
+    auto other_cmp = cmp;
+    Src(other_cmp, 1, OperandField::LiteralConst, 96);
+    // v0 is local invocation x: wave0 reads 0 into s4, wave1 reads 64. Each branch has
+    // its own ballot and cross-half read, with different numbers of rendezvous.
+    const std::vector<GcnInst> arms{first, scalar_cmp, Branch("S_CBRANCH_SCC1", 3),
+        cmp, first, Branch("S_BRANCH", 2), other_cmp, lane, end};
+    if (!BuildPipeline(arms, cfg, dom, tree, ir)) return;
+    const auto arms_plan = Plan::BuildPlan(ir);
+    for (const u32 threads : {66u, 128u}) {
+        info.num_thread = {threads, 1, 1};
+        const bool ok = Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+                                        words, &error, nullptr, 32, &info);
+        Expect(ok && Validate(words), "split compute: two waves in different collective arms validate");
+        if (ok) {
+            ExpectEq(barriers(words, spv::Scope::Workgroup), 1,
+                     "split compute: divergent waves share only the entry barrier");
+            save(words, "branches-" + std::to_string(threads));
+        }
+    }
+    info.num_thread = {128, 1, 1};
+    Expect(Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 64, &info) && Validate(words),
+           "native64: multi-wave scalar control still validates");
+    ExpectEq(CountOpcode(words, spv::Op::OpAtomicLoad), 0, "native64: no pair counters");
+    // A future lowering must not silently use a varying predicate as scalar wave control.
+    bool changed = false;
+    for (auto& value : ir.values) {
+        if (value.kind == Ir::ValueKind::Inst && value.var == Ir::VariableId(Ir::VarKind::Scc, 0)) {
+            value.uniform = false;
+            changed = true;
+        }
+    }
+    Expect(changed && !Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+                                      words, &error, nullptr, 32, &info) &&
+           error.reason == "wave32_workgroup_control",
+           "split compute: varying scalar control fails closed");
 }
 
 void TestComputeLoopHeaderSelection() {
@@ -3188,6 +3785,15 @@ void TestComputeLoopHeaderSelection() {
              "loop header selection: one loop merge");
     Expect(CountOpcode(words, spv::Op::OpSelectionMerge) >= 1,
            "loop header selection: the split block declares its selection");
+    // Under split compute the Loop node also wants a body label for this header. Both owners
+    // must share one label: a second allocation leaves an OpName-only, undefined label and
+    // spirv-val rejects the module (seen with Bloodborne's 16x1x1 compute program).
+    Spirv::ComputeInfo split_info = info;
+    split_info.num_thread = {16, 1, 1};
+    const bool split_ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+                                          Spirv::Stage::Compute, words, &error, nullptr, 32,
+                                          &split_info);
+    Expect(split_ok && Validate(words), "split compute: loop header selection validates");
 }
 
 void TestComputePagedBuffer() {
@@ -3316,6 +3922,173 @@ void TestComputeStorageImageAtomic() {
     Expect(!images.empty() && images[0].count >= 8 &&
                images[0].operands[7] == u32(spv::ImageFormat::R32ui),
            "storage atomic: the image declares R32ui");
+}
+
+void TestComputeImageExec() {
+    // A partial EXEC with an image write must remain predicated when split compute turns
+    // lane regions into selects. Inactive invocations may otherwise overwrite live texels.
+    const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
+    Src(cmp, 0, OperandField::VectorGPR, 0);
+    Src(cmp, 1, OperandField::LiteralConst, 33);
+    auto save = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(save, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+    Dst(save, 0, OperandField::ScalarGPR, 40, ScalarType::Uint64);
+    for (const u32 kind : {0u, 1u, 2u}) {
+        const bool atomic = kind != 0;
+        auto image = MakeImage(atomic ? "IMAGE_ATOMIC_ADD" : "IMAGE_STORE",
+                               MimgModifier::Level0);
+        image.control.mimg.glc = kind == 2; // returning and non-returning atomics
+        for (const bool loop : {false, true}) {
+            const std::vector<GcnInst> insts = loop
+                ? std::vector<GcnInst>{cmp, save, image, Branch("S_CBRANCH_SCC0", -2), end}
+                : std::vector<GcnInst>{cmp, save, Branch("S_CBRANCH_EXECZ", 1), image, end};
+            Cfg::Program cfg;
+            Cfg::Dominators dom;
+            Cfg::Tree tree;
+            Ir::Program ir;
+            if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
+            const auto plan = Plan::BuildPlan(ir);
+            u32 slot = Plan::NoSlot;
+            for (const auto& resource : plan.resources) {
+                if (resource.kind == Plan::ResourceKind::Image) slot = resource.slot;
+            }
+            Expect(slot != Plan::NoSlot, "image EXEC: image resource discovered");
+            for (const auto& mem : ir.mem) {
+                if (mem.kind == Ir::MemKind::ImageStore || mem.kind == Ir::MemKind::ImageAtomic)
+                    Expect(mem.exec_arg != Ir::NoArg, "image EXEC: side effect carries EXEC");
+            }
+            for (const auto format : {Spirv::ImageFormatClass::R32Uint,
+                                      Spirv::ImageFormatClass::R32Sint}) {
+                Spirv::ComputeInfo info;
+                info.num_thread = {64, 1, 1};
+                info.images.push_back({.slot = slot,
+                    .sample = format == Spirv::ImageFormatClass::R32Uint
+                        ? Spirv::ImageSampleClass::UInt : Spirv::ImageSampleClass::SInt,
+                    .format = format});
+                for (const u32 width : {32u, 64u}) {
+                    std::vector<u32> words;
+                    Spirv::Error error;
+                    const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                                                    words, &error, nullptr, width, &info);
+                    if (!ok) std::printf("image EXEC: %s %s\n", error.reason.c_str(), error.detail.c_str());
+                    Expect(ok && Validate(words), "image EXEC: partial-mask module validates");
+                    if (!ok) continue;
+                    // Follow the side effect's block back to its conditional predecessor. Its
+                    // false edge must bypass the access and reach the same merge as its true edge.
+                    std::vector<u32> pointers;
+                    for (const auto& op : FindOps(words, spv::Op::OpImageTexelPointer))
+                        pointers.push_back(op.operands[1]);
+                    u32 label = 0;
+                    u32 effect_block = 0;
+                    for (size_t at = 5; at < words.size(); at += words[at] >> 16) {
+                        const auto opcode = spv::Op(words[at] & 0xffff);
+                        if (opcode == spv::Op::OpLabel) label = words[at + 1];
+                        if (opcode == spv::Op::OpImageWrite ||
+                            (opcode == spv::Op::OpAtomicIAdd &&
+                             std::ranges::find(pointers, words[at + 3]) != pointers.end()))
+                            effect_block = label;
+                    }
+                    bool guarded = false;
+                    for (const auto& branch : FindOps(words, spv::Op::OpBranchConditional)) {
+                        if (branch.operands[1] != effect_block) continue;
+                        bool in_effect = false;
+                        for (size_t at = 5; at < words.size(); at += words[at] >> 16) {
+                            const auto opcode = spv::Op(words[at] & 0xffff);
+                            if (opcode == spv::Op::OpLabel)
+                                in_effect = words[at + 1] == effect_block;
+                            if (in_effect && opcode == spv::Op::OpBranch &&
+                                words[at + 1] == branch.operands[2]) guarded = true;
+                        }
+                    }
+                    Expect(effect_block != 0 && guarded,
+                           "image EXEC: inactive edge bypasses the image side effect");
+                }
+            }
+        }
+    }
+}
+
+void TestComputeSharedStoreExec() {
+    // Reduction tails keep stale addresses in lanes outside EXEC. A store must have a
+    // real conditional edge even when split compute flattens the surrounding lane region.
+    const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
+    Src(cmp, 0, OperandField::VectorGPR, 0);
+    Src(cmp, 1, OperandField::LiteralConst, 18);
+    auto save = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(save, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+    Dst(save, 0, OperandField::ScalarGPR, 40, ScalarType::Uint64);
+    for (const u32 kind : {0u, 1u, 2u}) {
+        const bool dual = kind == 2;
+        auto store = MakeDs(dual ? "DS_WRITE2_B32" : kind == 1 ? "DS_WRITE_B64" : "DS_WRITE_B32",
+                            kind == 1 ? 8 : 4);
+        store.control.ds.dual = dual;
+        store.control.ds.offset1 = dual ? 1 : 0;
+        Src(store, 0, OperandField::VectorGPR, 0);
+        Src(store, 1, OperandField::VectorGPR, 2);
+        if (dual) Src(store, 2, OperandField::VectorGPR, 3);
+        for (const bool loop : {false, true}) {
+            const std::vector<GcnInst> insts = loop
+                ? std::vector<GcnInst>{cmp, save, store, Branch("S_CBRANCH_SCC0", -2), end}
+                : std::vector<GcnInst>{cmp, save, Branch("S_CBRANCH_EXECZ", 1), store, end};
+            Cfg::Program cfg;
+            Cfg::Dominators dom;
+            Cfg::Tree tree;
+            Ir::Program ir;
+            if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
+            for (const auto& mem : ir.mem) {
+                if (mem.kind == Ir::MemKind::SharedStore)
+                    Expect(mem.exec_arg != Ir::NoArg, "LDS EXEC: store carries EXEC");
+            }
+            const auto plan = Plan::BuildPlan(ir);
+            for (const auto shape : {std::array<u32, 3>{64, 1, 1},
+                                      std::array<u32, 3>{32, 18, 1}}) {
+                Spirv::ComputeInfo info;
+                info.num_thread = shape;
+                info.lds_size = 4096;
+                for (const u32 width : {32u, 64u}) {
+                    std::vector<u32> words;
+                    Spirv::Error error;
+                    const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                                                    words, &error, nullptr, width, &info);
+                    if (!ok) std::printf("LDS EXEC: %s %s\n", error.reason.c_str(), error.detail.c_str());
+                    Expect(ok && Validate(words), "LDS EXEC: partial-mask module validates");
+                    if (!ok) continue;
+                    u32 lds = 0;
+                    for (const auto& op : FindOps(words, spv::Op::OpName)) {
+                        if (std::strcmp(reinterpret_cast<const char*>(op.operands + 1), "lds") == 0)
+                            lds = op.operands[0];
+                    }
+                    std::vector<u32> pointers;
+                    for (const auto& op : FindOps(words, spv::Op::OpAccessChain)) {
+                        if (op.operands[2] == lds) pointers.push_back(op.operands[1]);
+                    }
+                    u32 label = 0;
+                    u32 stores = 0;
+                    for (size_t at = 5; at < words.size(); at += words[at] >> 16) {
+                        const auto opcode = spv::Op(words[at] & 0xffff);
+                        if (opcode == spv::Op::OpLabel) label = words[at + 1];
+                        if (opcode != spv::Op::OpStore ||
+                            std::ranges::find(pointers, words[at + 1]) == pointers.end()) continue;
+                        ++stores;
+                        bool guarded = false;
+                        for (const auto& branch : FindOps(words, spv::Op::OpBranchConditional)) {
+                            if (branch.operands[1] != label) continue;
+                            for (size_t next = at; next < words.size(); next += words[next] >> 16) {
+                                const auto next_op = spv::Op(words[next] & 0xffff);
+                                if (next_op == spv::Op::OpLabel) break;
+                                if (next_op == spv::Op::OpBranch && words[next + 1] == branch.operands[2])
+                                    guarded = true;
+                            }
+                        }
+                        Expect(guarded, "LDS EXEC: inactive edge bypasses every store word");
+                    }
+                    ExpectEq(stores, kind == 0 ? 1 : 2, "LDS EXEC: every store word is present");
+                }
+            }
+        }
+    }
 }
 
 void TestSharedExitMerge() {
@@ -3923,12 +4696,19 @@ void TestDataShareCounter() {
     }
     Expect(bound, "GDS counter: counter buffer is bound at its plan slot");
 
-    // A subgroup other than 64 cannot reproduce the GCN wave. Generate as a vertex stage so
-    // the append-specific check in MemorySupported is the one that refuses, not the general
-    // compute-stage 64-lane gate.
+    // Graphics uses a logical wave32: count and MBCNT agree within the physical subgroup.
     const bool wave32 = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex,
                                         words, &error, nullptr, 32, &info);
-    Expect(!wave32 && error.reason == "wave_size", "GDS counter: wave32 is refused");
+    Expect(wave32 && Validate(words), "GDS counter: graphics wave32 module validates");
+
+    info.num_thread = {64, 1, 1};
+    Expect(Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
+                           words, &error, nullptr, 32, &info) && Validate(words),
+           "GDS counter: split wave64 append/consume validates");
+
+    Expect(!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+                            words, &error, nullptr, 32) && error.reason == "wave32_fragment_gds",
+           "GDS counter: fragment helper election is refused in wave32");
 
     // The ordered form has stronger ordering than the relaxed counter update; it must stay a
     // refusal even though the plain append/consume now lower.
@@ -4489,6 +5269,150 @@ void TestVertexMotion() {
            "vertex motion: no BDA extension without the flag");
 }
 
+void TestVertexSceneJitter() {
+    constexpr u64 JitterAddr = 0x1000'0040ull;
+    // Scene3D vertex program: exports fetch attributes v4..v7 as Pos0 (w is non-constant, z != w).
+    GcnInst exp_scene = MakeExp(12, 0xf);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(exp_scene, i, OperandField::VectorGPR, 4 + i);
+    }
+    GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> scene_insts{exp_scene, end};
+
+    Spirv::VertexStageInfo vertex;
+    vertex.num_input_vgprs = 3;
+    vertex.attributes.push_back({
+        .location = 0,
+        .dest_vgpr = 4,
+        .number_format = ::Gcn::NumberFormat::Float,
+        .number_conversion = ::Gcn::NumberConversion::None,
+        .swizzle = ::Gcn::CompMapping{.r = ::Gcn::CompSwizzle::Red,
+                                      .g = ::Gcn::CompSwizzle::Green,
+                                      .b = ::Gcn::CompSwizzle::Blue,
+                                      .a = ::Gcn::CompSwizzle::Alpha},
+    });
+    vertex.scene_jitter = true;
+    vertex.scene_jitter_address = JitterAddr;
+
+    std::vector<u32> words;
+    Spirv::Error error;
+    if (!Generate(scene_insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, &vertex)) {
+        return;
+    }
+    Expect(Validate(words), "scene jitter: Scene3D module validates");
+    const auto find_u64_ptr_offset = [&](u64 target_addr) -> size_t {
+        u32 u64_type = 0;
+        std::vector<u32> addr_ids;
+        for (size_t at = 5; at < words.size();) {
+            const u32 count = words[at] >> 16;
+            const spv::Op op = spv::Op(words[at] & 0xffffu);
+            if (count == 0 || at + count > words.size()) {
+                break;
+            }
+            if (op == spv::Op::OpTypeInt && count >= 4 && words[at + 2] == 64 &&
+                words[at + 3] == 0) {
+                u64_type = words[at + 1];
+            } else if (op == spv::Op::OpConstant && count >= 5 && words[at + 1] == u64_type) {
+                const u64 val = u64(words[at + 3]) | (u64(words[at + 4]) << 32);
+                if (val == target_addr) {
+                    addr_ids.push_back(words[at + 2]);
+                }
+            } else if (op == spv::Op::OpConvertUToPtr && count >= 4 &&
+                       std::ranges::find(addr_ids, words[at + 3]) != addr_ids.end()) {
+                return at;
+            }
+            at += count;
+        }
+        return size_t(-1);
+    };
+    Expect(find_u64_ptr_offset(JitterAddr) != size_t(-1),
+           "scene jitter: Scene3D loads X offset by BDA");
+    Expect(find_u64_ptr_offset(JitterAddr + 4u) != size_t(-1),
+           "scene jitter: Scene3D loads Y offset by BDA");
+
+    // Combined with object motion: EmitVertexMotion stores unjittered gl_Position before jitter
+    // loads BDA offsets and shifts gl_Position.xy.
+    Spirv::VertexStageInfo combo = vertex;
+    combo.motion_vectors = true;
+    combo.motion_params_address = 0x100000;
+    combo.motion_positions_address = 0x200000;
+    std::vector<u32> combo_words;
+    Spirv::Error combo_error;
+    if (!Generate(scene_insts, Spirv::Stage::Vertex, combo_words, combo_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &combo)) {
+        return;
+    }
+    Expect(Validate(combo_words), "scene jitter: Scene3D + object motion module validates");
+    size_t last_atomic = 0;
+    size_t first_jitter_ptr = size_t(-1);
+    {
+        u32 u64_type = 0;
+        std::vector<u32> addr_ids;
+        for (size_t at = 5; at < combo_words.size();) {
+            const u32 count = combo_words[at] >> 16;
+            const spv::Op op = spv::Op(combo_words[at] & 0xffffu);
+            if (count == 0 || at + count > combo_words.size()) {
+                break;
+            }
+            if (op == spv::Op::OpTypeInt && count >= 4 && combo_words[at + 2] == 64 &&
+                combo_words[at + 3] == 0) {
+                u64_type = combo_words[at + 1];
+            } else if (op == spv::Op::OpConstant && count >= 5 && combo_words[at + 1] == u64_type) {
+                const u64 val = u64(combo_words[at + 3]) | (u64(combo_words[at + 4]) << 32);
+                if (val == JitterAddr) {
+                    addr_ids.push_back(combo_words[at + 2]);
+                }
+            } else if (op == spv::Op::OpAtomicExchange) {
+                last_atomic = at;
+            } else if (first_jitter_ptr == size_t(-1) && op == spv::Op::OpConvertUToPtr &&
+                       count >= 4 &&
+                       std::ranges::find(addr_ids, combo_words[at + 3]) != addr_ids.end()) {
+                first_jitter_ptr = at;
+            }
+            at += count;
+        }
+    }
+    Expect(last_atomic > 0 && first_jitter_ptr != size_t(-1) && last_atomic < first_jitter_ptr,
+           "scene jitter: object motion captures unjittered clip position before jitter shift");
+
+    // FullscreenPass (Pos0.w == 1.0f, no attributes): jitter must NOT be emitted.
+    GcnInst mov_one = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(mov_one, 0, OperandField::LiteralConst, 0x3f800000);
+    Dst(mov_one, 0, OperandField::VectorGPR, 8);
+    GcnInst exp_fs = MakeExp(12, 0xf);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(exp_fs, i, OperandField::VectorGPR, 8);
+    }
+    const std::vector<GcnInst> fs_insts{mov_one, exp_fs, end};
+    Spirv::VertexStageInfo fs_vertex;
+    fs_vertex.num_input_vgprs = 3;
+    fs_vertex.scene_jitter = true;
+    fs_vertex.scene_jitter_address = JitterAddr;
+    std::vector<u32> fs_words;
+    Spirv::Error fs_error;
+    if (!Generate(fs_insts, Spirv::Stage::Vertex, fs_words, fs_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &fs_vertex)) {
+        return;
+    }
+    Expect(Validate(fs_words), "scene jitter: FullscreenPass module validates");
+    Expect(CountOpcode(fs_words, spv::Op::OpConvertUToPtr) == 0,
+           "scene jitter: FullscreenPass emits no jitter BDA load");
+
+    // Clip-disabled Scene3D: jitter must NOT be emitted.
+    Spirv::VertexStageInfo clip_off = vertex;
+    clip_off.clip_disabled = true;
+    std::vector<u32> clip_words;
+    Spirv::Error clip_error;
+    if (!Generate(scene_insts, Spirv::Stage::Vertex, clip_words, clip_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &clip_off)) {
+        return;
+    }
+    Expect(Validate(clip_words), "scene jitter: clip-disabled Scene3D validates");
+    Expect(CountOpcode(clip_words, spv::Op::OpConvertUToPtr) == 0,
+           "scene jitter: clip-disabled Scene3D emits no jitter BDA load");
+}
+
 // A mod injection's `vertex_pos` (docs/mods/injections.md): the first float fetch attribute's xyz
 // through the program's own VGPR path. The module must validate with and without an attribute,
 // and the injection must change the module (one more push-constant block, the position reads).
@@ -4686,11 +5610,13 @@ void TestMultistageSet0Bindings() {
                    "multistage: user-data bindings of the five stages differ");
         }
     }
-    // The push block's offset array: eight buffers of each stage must not share a byte.
+    // The push block's offset array: eight buffers of each stage must not share a byte. The
+    // index is the buffer's ordinal inside its stage (BufferOffsetIndex), so the loop variable
+    // is that ordinal.
     std::array<bool, Shader::NUM_BUFFERS> taken{};
     for (size_t stage = 0; stage < slots.size(); ++stage) {
-        for (u32 slot = 0; slot < Shader::AbiV2::MultistageBufferOffsetSlice; ++slot) {
-            const u32 index = Shader::AbiV2::BufferOffsetIndexForSlot(slots[stage], slot);
+        for (u32 ordinal = 0; ordinal < Shader::AbiV2::MultistageBufferOffsetSlice; ++ordinal) {
+            const u32 index = Shader::AbiV2::BufferOffsetIndex(slots[stage], ordinal);
             Expect(index < Shader::NUM_BUFFERS, "multistage: buffer-offset index in range");
             Expect(!taken[index], "multistage: buffer-offset index used by one stage only");
             taken[index] = true;
@@ -4705,6 +5631,276 @@ void TestMultistageSet0Bindings() {
 }
 
 #include "gcn_ready_cases.h"
+
+void TestTableWritableAndFormattedModule() {
+    // (a) TableCompatible capability flags and dynamic Buffer refusal.
+    {
+        Plan::Plan plan;
+        Plan::Resource r{};
+        r.slot = 0;
+        r.kind = Plan::ResourceKind::Buffer;
+        r.usage = Plan::UsageLoad | Plan::UsageStore;
+        plan.resources.push_back(r);
+        Expect(!Spirv::TableCompatible(plan, false, false),
+               "table compat: writable buffer refused by default");
+        Expect(Spirv::TableCompatible(plan, true, false),
+               "table compat: allow_writable accepts store buffer");
+        plan.dynamic.push_back(Plan::DynamicUse{Plan::ResourceKind::Buffer,
+                                                Plan::DynamicReason::None, 1});
+        Expect(!Spirv::TableCompatible(plan, true, false),
+               "table compat: dynamic Buffer refuses allow_writable");
+    }
+    {
+        Plan::Plan plan;
+        Plan::Resource r{};
+        r.slot = 0;
+        r.kind = Plan::ResourceKind::Buffer;
+        r.usage = Plan::UsageLoad | Plan::UsageAtomic;
+        plan.resources.push_back(r);
+        Expect(!Spirv::TableCompatible(plan, false, false),
+               "table compat: atomic buffer refused by default");
+        Expect(Spirv::TableCompatible(plan, true, false),
+               "table compat: allow_writable accepts atomic buffer");
+    }
+    {
+        Plan::Plan plan;
+        Plan::Resource r{};
+        r.slot = 0;
+        r.kind = Plan::ResourceKind::Buffer;
+        r.usage = Plan::UsageLoad | Plan::UsageFormatted;
+        plan.resources.push_back(r);
+        Expect(!Spirv::TableCompatible(plan, false, false),
+               "table compat: formatted buffer refused by default");
+        Expect(Spirv::TableCompatible(plan, false, true),
+               "table compat: allow_formatted accepts formatted buffer");
+    }
+
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+
+    // (b) V2Table BUFFER_STORE_DWORD, BUFFER_STORE_BYTE, BUFFER_STORE_SHORT.
+    for (const auto& [name, size] : {std::pair{"BUFFER_STORE_DWORD", 4u},
+                                     std::pair{"BUFFER_STORE_BYTE", 1u},
+                                     std::pair{"BUFFER_STORE_SHORT", 2u}}) {
+        const GcnInst store = MakeBufferStore(name, size);
+        const std::vector<GcnInst> insts{store, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/false),
+               std::string(name) + " table: plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        const std::string what = std::string(name) + " table: ";
+        Expect(ok, what + "SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), what + "module validates");
+            Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+                   what + "declares PhysicalStorageBufferAddresses");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::TableSet,
+                                        Shader::AbiV2::TableBinding),
+                   what + "binds V2Table");
+            Expect(!HasDescriptorBinding(words, 0, 0), what + "no set-0 StorageBuffer");
+            Expect(CountOpcode(words, spv::Op::OpSelectionMerge) >= 1,
+                   what + "has bounds guard selection merge");
+            if (size == 1 || size == 2) {
+                Expect(HasCapability(words, size == 1 ? spv::Capability::StorageBuffer8BitAccess
+                                                      : spv::Capability::StorageBuffer16BitAccess),
+                       what + "declares 8/16-bit storage capability");
+            }
+        }
+    }
+
+    // (c) V2Table BUFFER_ATOMIC_ADD with GLC=1.
+    {
+        GcnInst add = Make("BUFFER_ATOMIC_ADD", Encoding::MUBUF, InstCategory::VectorMemory);
+        add.control.mubuf.count = 1;
+        add.control.mubuf.size = 4;
+        add.control.mubuf.glc = 1;
+        Src(add, 0, OperandField::VectorGPR, 0);
+        Src(add, 1, OperandField::VectorGPR, 4);
+        Src(add, 2, OperandField::ScalarGPR, 4);
+        Src(add, 3, OperandField::ScalarGPR, 8);
+        GcnInst use = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(use, 0, OperandField::VectorGPR, 4);
+        Dst(use, 0, OperandField::VectorGPR, 5);
+        const std::vector<GcnInst> insts{add, use, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/false),
+               "table atomic: plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        Expect(ok, "table atomic add: SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), "table atomic add: module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), 1,
+                     "table atomic add: one OpAtomicIAdd");
+            Expect(CountOpcode(words, spv::Op::OpPhi) >= 1,
+                   "table atomic add: OpPhi merges OOB zero");
+            Expect(!HasDescriptorBinding(words, 0, 0), "table atomic add: no set-0 StorageBuffer");
+        }
+    }
+
+    // (d) V2Table formatted load & store (16_16_16_16 unorm and 8_8 unorm).
+    for (const auto& [dfmt, nfmt, label] :
+         {std::tuple{u16(12), u16(0), "16_16_16_16 unorm"},
+          std::tuple{u16(3), u16(0), "8_8 unorm"}}) {
+        GcnInst load = MakeFormatAccess("BUFFER_LOAD_FORMAT_XYZW", 4);
+        Dst(load, 0, OperandField::VectorGPR, 4);
+        const GcnInst store = MakeFormatAccess("BUFFER_STORE_FORMAT_XYZW", 4);
+        const std::vector<GcnInst> insts{load, store, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        Plan::Plan plan = Plan::BuildPlan(ir);
+        const Gcn::Buffer sharp = FormatSharp(dfmt, nfmt);
+        const Plan::BufferFormatFetcher fetch =
+            [&sharp](const Plan::Resource&, Gcn::Buffer& out) {
+                out = sharp;
+                return true;
+            };
+        std::string fmt_err;
+        Expect(Plan::ResolveBufferFormats(plan, fetch, &fmt_err),
+               std::string("table formatted ") + label + ": format resolves");
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/true),
+               std::string("table formatted ") + label + ": plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        const std::string what = std::string("table formatted ") + label + ": ";
+        Expect(ok, what + "SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), what + "module validates");
+            Expect(!HasDescriptorBinding(words, 0, 0), what + "no set-0 StorageBuffer");
+        }
+    }
+
+    // (e) Straight-line vs loop-header store in GcnV2::Translate: fallback to set-0 on loop store.
+    {
+        const std::array<u32, 3> straight{0xE0701000u, 0x80010100u, 0xBF810000u};
+        const GcnV2::Translation out = GcnV2::Translate(
+            straight, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr,
+            nullptr, nullptr, 0xF0u, false, true, nullptr, nullptr, false, /*table=*/true,
+            /*table_draw_id=*/false, nullptr, 0, /*table_writable=*/true, false);
+        Expect(out.ok, "translate straight table store: succeeds");
+        Expect(out.table, "translate straight table store: keeps V2Table");
+        if (out.ok) {
+            Expect(Validate(out.spirv), "translate straight table store: validates");
+        }
+    }
+    {
+        const std::array<u32, 5> loop_store{0xBF060000u, 0xE0701000u, 0x80010100u, 0xBF85FFFDu,
+                                            0xBF810000u};
+        const GcnV2::Translation out = GcnV2::Translate(
+            loop_store, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr,
+            nullptr, nullptr, 0xF0u, false, true, nullptr, nullptr, false, /*table=*/true,
+            /*table_draw_id=*/false, nullptr, 0, /*table_writable=*/true, false);
+        Expect(out.ok, "translate loop table store: fallback succeeds");
+        Expect(!out.table, "translate loop table store: falls back off V2Table");
+        if (out.ok) {
+            Expect(Validate(out.spirv), "translate loop table store: fallback validates");
+            Expect(HasDescriptorBinding(out.spirv, 0, 0),
+                   "translate loop table store: keeps set-0 StorageBuffer");
+        }
+    }
+
+    // (f) V2Table LoadTableSubDword (8/16-bit signed & unsigned loads).
+    for (const auto& [name, size, is_signed, cap] :
+         {std::tuple{"BUFFER_LOAD_UBYTE", 1u, false, spv::Capability::StorageBuffer8BitAccess},
+          std::tuple{"BUFFER_LOAD_SBYTE", 1u, true, spv::Capability::StorageBuffer8BitAccess},
+          std::tuple{"BUFFER_LOAD_USHORT", 2u, false, spv::Capability::StorageBuffer16BitAccess},
+          std::tuple{"BUFFER_LOAD_SSHORT", 2u, true, spv::Capability::StorageBuffer16BitAccess}}) {
+        GcnInst load = Make(name, Encoding::MUBUF, InstCategory::VectorMemory);
+        load.control.mubuf.count = 1;
+        load.control.mubuf.size = size;
+        load.control.mubuf.offset = 0;
+        Src(load, 0, OperandField::VectorGPR, 0);
+        Src(load, 1, OperandField::VectorGPR, 4);
+        Src(load, 2, OperandField::ScalarGPR, 4);
+        Src(load, 3, OperandField::ScalarGPR, 8);
+        Dst(load, 0, OperandField::VectorGPR, 4);
+        (void)is_signed;
+        const std::vector<GcnInst> insts{load, end};
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        Expect(Spirv::TableCompatible(plan, /*allow_writable=*/false, /*allow_formatted=*/false),
+               std::string(name) + " table: plan compatible");
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                            &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
+                            nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
+        const std::string what = std::string(name) + " table: ";
+        Expect(ok, what + "SPIR-V generation succeeds");
+        if (ok) {
+            Expect(Validate(words), what + "module validates");
+            Expect(HasCapability(words, cap), what + "declares 8/16-bit storage capability");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::TableSet,
+                                        Shader::AbiV2::TableBinding),
+                   what + "binds V2Table");
+            Expect(!HasDescriptorBinding(words, 0, 0), what + "no set-0 StorageBuffer");
+        }
+    }
+
+    // (g) Broadened table_writable fallback in GcnV2::Translate: a non-table_loop_store table
+    // failure (here `table_row_location` when location 29 collides with draw-id table row) falls
+    // back to set-0 StorageBuffer instead of failing translation.
+    {
+        Spirv::FragmentStageInfo fragment;
+        fragment.persp_center = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Amd;
+        fragment.num_inputs = 1;
+        fragment.inputs[0].location = Shader::AbiV2::TableRowLocation;
+        const std::array<u32, 4> interp_and_store{0xC8110000u, 0xE0701000u, 0x80010100u,
+                                                  0xBF810000u};
+        const GcnV2::Translation out = GcnV2::Translate(
+            interp_and_store, Spirv::Stage::Fragment, nullptr, 64, nullptr, 65535, nullptr, nullptr,
+            nullptr, &fragment, 0xF0u, false, true, nullptr, nullptr, false, /*table=*/true,
+            /*table_draw_id=*/true, nullptr, 0, /*table_writable=*/true, false);
+        Expect(out.ok, "translate table_writable generic fallback: succeeds");
+        Expect(!out.table, "translate table_writable generic fallback: falls back off V2Table");
+        Expect(!out.table_draw_id,
+               "translate table_writable generic fallback: clears table_draw_id");
+        if (out.ok) {
+            Expect(Validate(out.spirv), "translate table_writable generic fallback: validates");
+            Expect(HasDescriptorBinding(out.spirv, 0, 0),
+                   "translate table_writable generic fallback: keeps set-0 StorageBuffer");
+        }
+    }
+}
 
 int main() {
     TestReadyModules();
@@ -4733,6 +5929,11 @@ int main() {
     TestFlatInterpInput();
     TestFlatMovInterp();
     TestInterpQualifierModes();
+    TestKhrManualInterpolation();
+    TestKhrManualMovAndIntegerUse();
+    TestIntegerInterpolationFix();
+    TestVertexClipDistanceEmulation();
+    TestFragmentClipDistanceEmulation();
     TestTypedBufferFormats();
     TestFormattedBufferFormats();
     TestNullBufferFormat();
@@ -4754,9 +5955,12 @@ int main() {
     TestSamplerEditGate();
     TestSamplerEditsAreKept();
     TestComputeStage();
+    TestSplitComputeWave();
     TestComputeLoopHeaderSelection();
     TestComputePagedBuffer();
     TestComputeStorageImageAtomic();
+    TestComputeImageExec();
+    TestComputeSharedStoreExec();
     TestBufferAtomics();
     TestAtomicExecGuard();
     TestLaneRegionImplicitCarry();
@@ -4768,9 +5972,11 @@ int main() {
     TestDomainStage();
     TestHullStage();
     TestMultistageSet0Bindings();
+    TestTableWritableAndFormattedModule();
     TestVertexStageInputs();
     TestStageInfoCompleteness();
     TestVertexMotion();
+    TestVertexSceneJitter();
     TestInjectionVertexPosition();
     TestGrassTrampleAsset();
     if (failures == 0) {

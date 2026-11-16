@@ -200,6 +200,14 @@ enum class ReadyResourceDetail : u8 {
 /// descriptor-bound module.
 [[nodiscard]] bool TableWanted();
 
+/// BB_V2_VSHARP_WRITABLE=1: writable/atomic V# buffers go through the v2 binding/in-place path
+/// (and store-only TCS hull-factor V# descriptors are elided).
+[[nodiscard]] bool VsharpWritableOn();
+
+/// BB_V2_VSHARP_FMT_NULL=1: formatted V#s (SPIR-V decoded) and null/zero-size V#s bind without
+/// per-draw stream copies.
+[[nodiscard]] bool VsharpFmtNullOn();
+
 /// The v2 module key half of TableWanted: a row-reading module and a descriptor-bound one must
 /// never share a cache entry. `draw_id` also separates the two row-addressing modes.
 [[nodiscard]] u64 TableStageState(u64 stage_state, bool table, bool draw_id = false);
@@ -249,7 +257,7 @@ enum class DescriptorKind : u8 {
 struct DescriptorBinding {
     static constexpr u32 FlatNone = 0xFFFFFFFFu;
     u32 binding = 0;        ///< descriptor binding (Shader::AbiV2::ResourceBinding)
-    u32 offset_index = 0;   ///< PushData::buf_offsets index of a StorageBuffer (stage split)
+    u32 offset_index = 0;   ///< PushData::buf_offsets byte (dense buffer ordinal, stage split)
     DescriptorKind kind = DescriptorKind::StorageBuffer;
     u8 dwords = 0;
     u16 usage = 0; ///< GcnV2::Plan::ResourceUsage bits (arrayed, compare, gather-lz)
@@ -348,14 +356,20 @@ struct Generated {
     /// matrix sources (shader/v2/plan/motion_plan.h). The renderer's universal camera tracker
     /// and instance history read it; empty for a fragment module.
     GcnV2::Plan::MotionPlan motion;
+    /// Store-only Hull (TCS) tess-factor V# descriptors elided by this module (`Stage::Hull`,
+    /// `BB_V2_VSHARP_WRITABLE=1` on set-0 path).
+    u32 elided_tcs_factors = 0;
 };
 
 /// The descriptor of one plan resource, exactly as Generate declares it (without the module's
 /// bindless/surface-uv decisions, which the generated module sets). A stage adapter that needs
 /// the draw's T# before the module exists resolves this descriptor's dwords itself
 /// (V2BindTables::Resolve), which is how the image specializations are found.
+/// `buffer_ordinal` is this Buffer's dense position among the plan's Buffer resources -- the
+/// PushData::buf_offsets byte the module adds (Shader::AbiV2::BufferOffsetIndex); callers that
+/// only read the descriptor's dwords leave it at 0.
 [[nodiscard]] DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource,
-                                               u32 stage_slot);
+                                               u32 stage_slot, u32 buffer_ordinal = 0);
 
 /// Evaluates a resolved runtime T# using the exact same specialization rules as FillImageSpecs.
 /// Returns false with `reason` when the T# has an unsupported MSAA/dimension/format form.
@@ -457,7 +471,8 @@ void NoteRefusal(std::string reason);
                                  const GcnV2::Spirv::TessellationInfo* tess = nullptr,
                                  const GcnV2::Spirv::GeometryInfo* geometry = nullptr,
                                  bool multistage = false,
-                                 const GcnV2::Spirv::ReadyInfo* ready = nullptr);
+                                 const GcnV2::Spirv::ReadyInfo* ready = nullptr,
+                                 std::optional<bool> vsharp_writable_override = std::nullopt);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,
 /// and two v2 programs (or one program with different vertex state) never share a pipeline.
@@ -473,7 +488,8 @@ void NoteRefusal(std::string reason);
 [[nodiscard]] bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                                   const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
                                   std::span<const Shader::PsColorBuffer> fs_key_colors,
-                                  const Shader::Profile& profile, u32 v2_stages,
+                                  const Shader::Profile& profile,
+                                  const Gcn::VsOutputControl& vs_output_control, u32 v2_stages,
                                   const FragmentInterface& v2_fs, std::string& reason);
 
 /// The vertex half of PairCompatible for a draw with no fragment program at all (a depth-only
@@ -488,15 +504,17 @@ void NoteRefusal(std::string reason);
 /// The fragment half of PairCompatible, for a multi-stage pipeline whose vertex-class stage is
 /// an export or local program (a domain stage exports the fragment attributes there too). The
 /// caller passes the program that owns the fragment's varying layout and whether it writes
-/// motion vectors.
+/// motion vectors and the emulated clip-distance varying (see BuildVertexStageInfo: only a plain
+/// vertex program writes it; a domain or copy shader has no such output and the fragment module's
+/// shifted inputs would read undefined values).
 /// The stage's bound images the v2 emitter can lower: no MSAA view, no number conversion and no
 /// sharp post op. A stage that samples anything else keeps its old module, because the v2 image
 /// type would not match the view the draw binds. Shared by the pair gate and BB_V2_MULTISTAGE.
 [[nodiscard]] bool StageImagesCompatible(const Shader::Info& stage, std::string& reason);
 
 [[nodiscard]] bool FragmentStageCompatible(
-    const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime, u64 vs_pgm_hash,
-    bool vs_motion_vectors, std::span<const Shader::PsColorBuffer> fs_key_colors,
+    const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime, bool vs_motion_vectors,
+    bool vs_clip_emulation, std::span<const Shader::PsColorBuffer> fs_key_colors,
     const Shader::Profile& profile, const FragmentInterface& v2_fs, std::string& reason);
 
 /// Statistics: a pair was bound to v2 modules, or refused for `reason` after both modules existed.

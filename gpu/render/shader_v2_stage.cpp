@@ -23,6 +23,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_float_modes.h"
+#include "render/v2_jitter_shader.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -72,6 +73,31 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
 bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
                       std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers,
                       bool& force_degamma);
+
+/// Whether the vertex module writes the emulated clip-distance varying: the user clip planes it
+/// lowers and the ClipDistance slots of the draw's export map, the same two sources
+/// BuildVertexStageInfo fills it from. The pair gate uses this one predicate, so the fragment
+/// stage cannot refuse a producer that does write the varying (or read one that does not).
+bool VertexEmulatesClipDistances(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
+                                 const Gcn::VsOutputControl& output_control) {
+    if (info.hw_stage != Shader::HwStage::Vertex ||
+        info.sw_stage != Shader::SwStage::Vertex) {
+        return false;
+    }
+    if ((runtime.hw.vs.user_clip_plane_mask & 0x3Fu) != 0) {
+        return true;
+    }
+    const GcnV2::Spirv::VertexExportMap exports =
+        GcnV2::Spirv::VertexExportMapFromControl(output_control);
+    for (const auto& position : exports.position) {
+        for (const auto& slot : position) {
+            if (slot.output == GcnV2::Spirv::ExportOutput::ClipDistance) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 } // namespace
 
@@ -126,6 +152,9 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.max_viewport_width = profile.max_viewport_width;
     out.max_viewport_height = profile.max_viewport_height;
     out.motion_vectors = vs.motion_vectors;
+    out.scene_jitter =
+        V2JitterShader::Enabled() && !vs.clip_disable && V2JitterShader::BufferAddress() != 0;
+    out.scene_jitter_address = out.scene_jitter ? V2JitterShader::BufferAddress() : 0;
     if (out.motion_vectors) {
         // The module bakes the session's motion buffers into its buffer device addresses (the
         // old backend's EmitVertexMotion does the same), so a draw with motion selected must
@@ -153,12 +182,24 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     // bakes the raw dwords and the key must carry them; the four words are copied as they are
     // (the emitter reads them back as floats). A plane the draw does not enable stays zero.
     out.user_clip_plane_mask = u8(vs.user_clip_plane_mask & 0x3Fu);
+    // A host without clip distances (NVIDIA) gets them as one vec4 varying at Location 0 (the
+    // old backend's cldist_attr0 and MaxEmulatedClipDistances): four distances, and the rest of
+    // the outputs and inputs move one location up. Only the plain vertex stage emulates; the
+    // hull/export-class stages that forward distances keep the old refusal below.
+    const bool clip_emulation = profile.needs_clip_distance_emulation &&
+                                info.hw_stage == Shader::HwStage::Vertex &&
+                                info.sw_stage == Shader::SwStage::Vertex;
+    out.clip_distance_emulation =
+        profile.needs_clip_distance_emulation &&
+        VertexEmulatesClipDistances(info, runtime, output_control);
     if (out.user_clip_plane_mask != 0) {
-        if (profile.needs_clip_distance_emulation) {
-            // Such a host has no clip distances: the old path lowers the planes to fragment
-            // inputs instead, so the module's built-in would have no reader.
-            reason = "vs_clip_emulation";
-            return false;
+        if (clip_emulation) {
+            if ((out.user_clip_plane_mask >> GcnV2::Spirv::EmulatedClipDistanceCount) != 0) {
+                // The varying holds four distances; a plane beyond the fourth would be written
+                // past it (the old backend writes into the same four-component array).
+                reason = "vs_clip_planes";
+                return false;
+            }
         }
         if (clip_planes.size() < out.user_clip_planes.size()) {
             reason = "vs_clip_planes";
@@ -179,13 +220,27 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.exports = GcnV2::Spirv::VertexExportMapFromControl(output_control);
     if (profile.needs_clip_distance_emulation) {
         // A host without clip distances cannot take the built-in this module would write; the
-        // old path lowers the distances to fragment inputs instead (pipeline_key
-        // NeedsClipDistanceEmulation). Refusing here keeps such a module from being created at
-        // all, rather than only from being paired.
+        // old path lowers the distances to one varying instead (pipeline_key
+        // NeedsClipDistanceEmulation, DistanceOutput). Four of the eight slots fit its vec4;
+        // a cull distance has no emulated form at all (the same four slots hold clip
+        // distances, and the host supports neither built-in).
         for (const auto& position : out.exports.position) {
             for (const auto& slot : position) {
                 if (slot.output == GcnV2::Spirv::ExportOutput::ClipDistance) {
-                    reason = "vs_clip_emulation";
+                    if (!clip_emulation) {
+                        reason = "vs_clip_emulation";
+                        return false;
+                    }
+                    if (slot.index >= GcnV2::Spirv::EmulatedClipDistanceCount) {
+                        reason = "vs_clip_index";
+                        return false;
+                    }
+                } else if (slot.output == GcnV2::Spirv::ExportOutput::CullDistance) {
+                    if (!clip_emulation) {
+                        reason = "vs_clip_emulation";
+                        return false;
+                    }
+                    reason = "vs_cull_emulation";
                     return false;
                 }
             }
@@ -378,6 +433,15 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
                                          (u64(a.num_format) << 48));
         }
     }
+    if (info.scene_jitter) {
+        hash = HashCombine(hash, u64(2));
+        hash = HashCombine(hash, info.scene_jitter_address);
+    }
+    // The emulated clip distances change the module's interface (one varying at Location 0 and
+    // every parameter one location up). A stage that does not emulate keeps its hash.
+    if (info.clip_distance_emulation) {
+        hash = HashCombine(hash, u64(4));
+    }
     return hash;
 }
 
@@ -395,20 +459,10 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     // FrameGeneration::NoteDisplayLut capture in the binder) needs no refusal of its own any
     // more: the LUT is an ImageSpecialization (Dim1D, arrayed) and v2_bind_image.cpp notes it
     // like the old path. BB_V2_EXTENDED_IMAGES=0 keeps the whole class on the old module.
-    if (profile.needs_manual_interpolation) {
-        // The old fragment module interpolates from the per-vertex attributes by hand (the host
-        // has fragment-shader barycentrics but no AMD barycentrics); the v2 module asks the host
-        // for the AMD builtins, so the pair would read different values.
-        reason = "fs_manual_interp";
-        return false;
-    }
-    if (profile.needs_integer_interpolation_fix) {
-        // The old backend nudges truncations of interpolated integers (interpolated_integer_pass)
-        // on hosts without fragment-shader barycentrics; v2 has no equivalent pass yet, so those
-        // hosts keep the old module rather than flicker.
-        reason = "fs_integer_interp";
-        return false;
-    }
+    // A host without fragment-shader barycentrics (Pascal) cannot interpolate an integer
+    // attribute exactly: the IR pass scales its truncations (interpolated_integer_pass in the old
+    // backend). The stage flag is module content, so the hash below separates the two modules.
+    out.integer_interpolation_fix = profile.needs_integer_interpolation_fix;
     const auto& fs = runtime.hw.fs;
     if (fs.addr_flags.pos_fixed_pt_ena) {
         // The old prologue writes nothing for the fixed-point position slot either: a program
@@ -455,7 +509,21 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
         out.inputs[i].is_flat = input.is_flat;
         out.inputs[i].is_passthrough = input.IsPassthrough();
     }
-    out.supports_amd = profile.supports_amd_shader_explicit_vertex_parameter;
+    // The host's barycentric interface decides how the module reads the interpolants and the
+    // per-vertex inputs: AMD's explicit vertex parameters, the KHR fragment barycentrics (Turing
+    // and later NVIDIA, Intel, RADV) or neither (Pascal, kept on the old module below).
+    out.barycentrics = profile.supports_amd_shader_explicit_vertex_parameter
+                           ? GcnV2::Spirv::BarycentricMode::Amd
+                       : profile.supports_fragment_shader_barycentric
+                           ? GcnV2::Spirv::BarycentricMode::Khr
+                           : GcnV2::Spirv::BarycentricMode::None;
+    // A host with barycentrics but no AMD explicit vertex parameters interpolates from the
+    // per-vertex attributes by hand (the old frontend's needs_manual_interpolation). The v2
+    // emitter has that path now (EmitInterp), so the pair no longer keeps the old module.
+    out.manual_interpolation = profile.needs_manual_interpolation;
+    // The vertex stage writes the clip distances as a varying at Location 0 (a host without the
+    // clip-distance builtin); this module reads it, shifts its inputs and demotes.
+    out.clip_distance_emulation = fs.clip_distance_emulation;
     out.motion_vectors = fs.motion_vectors;
     bool force_degamma = false;
     if (!FillSamplerSpecs(info, code, out.samplers, force_degamma)) {
@@ -495,7 +563,20 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
     hash = combine(hash, info.en_ancillary);
     hash = combine(hash, info.en_sample_coverage);
     hash = combine(hash, info.front_face_all_bits);
-    hash = combine(hash, info.supports_amd);
+    hash = HashCombine(hash, u64(u32(info.barycentrics)));
+    // A program that interpolates by hand (a host with KHR barycentrics only) has another
+    // module body and another interface; the same goes for the emulated clip distances and the
+    // truncation scale of a host without barycentrics. Each keeps the hash it had when its flag
+    // is off, so a host that does not need the fix keeps its cached modules.
+    if (info.manual_interpolation) {
+        hash = combine(hash, true);
+    }
+    if (info.integer_interpolation_fix) {
+        hash = HashCombine(hash, u64(5));
+    }
+    if (info.clip_distance_emulation) {
+        hash = HashCombine(hash, u64(3));
+    }
     hash = combine(hash, info.bindless_all);
     hash = HashCombine(hash, u64(info.num_samples) | (u64(info.num_inputs) << 32));
     for (const auto& input : info.inputs) {
@@ -577,6 +658,7 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
     if (info.sw_stage == Shader::SwStage::Fragment) {
         state = BindlessStageState(info, state);
     }
+    state = HashCombine(state, u64(profile.SubgroupSize(u32(info.sw_stage))));
     hash = state;
     reason.clear();
     return true;
@@ -1030,7 +1112,7 @@ bool PairCompatibleVertex(const Shader::Info& vs, const Shader::RuntimeInfo& vs_
 }
 
 bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
-                              u64 vs_pgm_hash, bool vs_motion_vectors,
+                              bool vs_motion_vectors, bool vs_clip_emulation,
                               std::span<const Shader::PsColorBuffer> fs_key_colors,
                               const Shader::Profile& profile,
                               const FragmentInterface& v2_fs_iface, std::string& reason) {
@@ -1046,7 +1128,11 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
         reason = "fs_motion";
         return false;
     }
-    if (f.clip_distance_emulation) {
+    // The emulated clip distances arrive as Location 0 and every other input moves up; the
+    // module is only correct over a producer that writes that varying. Only the plain vertex
+    // stage lowers them (BuildVertexStageInfo); a domain or copy shader does not, and its
+    // unshifted outputs would be read at the wrong locations.
+    if (f.clip_distance_emulation && !vs_clip_emulation) {
         reason = "fs_clip";
         return false;
     }
@@ -1191,7 +1277,8 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
 bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                     const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
                     std::span<const Shader::PsColorBuffer> fs_key_colors,
-                    const Shader::Profile& profile, u32 v2_stages,
+                    const Shader::Profile& profile,
+                    const Gcn::VsOutputControl& vs_output_control, u32 v2_stages,
                     const FragmentInterface& v2_fs_iface, std::string& reason) {
     if (vs.hw_stage != Shader::HwStage::Vertex || fs.hw_stage != Shader::HwStage::Fragment) {
         reason = "stage";
@@ -1213,9 +1300,15 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason.clear();
         return true;
     }
-    return FragmentStageCompatible(fs, fs_runtime, vs.pgm_hash,
-                                   vs_runtime.hw.vs.motion_vectors, fs_key_colors, profile,
-                                   v2_fs_iface, reason);
+    // The fragment module's emulated clip distances need the plain vertex module's varying at
+    // Location 0 and its one-location shift; the fragment state's flag is the draw's (the same
+    // registers both stages read). A hull/export producer never writes it. The same predicate
+    // BuildVertexStageInfo uses keeps the two stages from disagreeing.
+    const bool vs_clip_emulation =
+        profile.needs_clip_distance_emulation &&
+        VertexEmulatesClipDistances(vs, vs_runtime, vs_output_control);
+    return FragmentStageCompatible(fs, fs_runtime, vs_runtime.hw.vs.motion_vectors,
+                                   vs_clip_emulation, fs_key_colors, profile, v2_fs_iface, reason);
 }
 
 } // namespace Vulkan::ShaderV2

@@ -22,6 +22,7 @@
 #include "render/raster_internal.h"
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
+#include "render/skip_census.h"
 #include "render/v2_series.h"
 #include <vk_mem_alloc.h>
 
@@ -37,8 +38,10 @@ void Rasterizer::DispatchDirect() {
     }
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        SkipCensus::NoteDispatch(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
+    SkipCensus::NoteDispatch(SkipCensus::Site::Recorded);
     // BB_DISPATCH_START_LOG=1 (diagnostics, the flicker): dispatches with a nonzero thread
     // group start (COMPUTE_START_X/Y/Z), which the translation does not apply.
     if (static const bool start_log = bb_env("BB_DISPATCH_START_LOG") != nullptr; start_log) {
@@ -745,8 +748,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
+        SkipCensus::NoteDispatch(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
+    SkipCensus::NoteDispatch(SkipCensus::Site::Recorded);
     if (pipelined) {
         const IndirectDraw indirect = {address + offset, 0, size, 1};
         PostDraw(pipeline, nullptr, false, 0, &CsRegs(), &indirect);

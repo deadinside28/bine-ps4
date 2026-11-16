@@ -56,6 +56,7 @@ extern char** environ;
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
+#include "render/skip_census.h"
 #include "render/shader_capture.h"
 #include "render/v2_bind_compute.h"
 #include "render/vk_draw_prep.h"
@@ -505,6 +506,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                             "stage {} program {:#x}: no v2 module for the stage: draw skipped",
                             stage, sel.infos[stage]->pgm_hash);
             }
+            SkipCensus::SetReason(SkipCensus::Reason::NoV2Module);
         }
         return false;
     }
@@ -531,6 +533,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             !LooksLikeProgram(pgm->Address<u32*>(), hw_stage, !sel.worker) ||
             (copy && (!copy->Address<u32*>() ||
                       !LooksLikeProgram(copy->Address<u32*>(), HwStage::Vertex, !sel.worker)))) {
+            if (!pgm || !pgm->Address<u32*>()) {
+                SkipCensus::SetReason(SkipCensus::Reason::NoStageProgram);
+            }
             bad_program |= pgm && pgm->Address<u32*>();
             graphics_key.stage_hashes[out] = 0;
             sel.infos[out] = nullptr;
@@ -613,20 +618,24 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         break;
     default:
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", u32(mode));
+        SkipCensus::SetReason(SkipCensus::Reason::UnsupportedStage);
         return false;
     }
     if (uses_tessellation && !instance.IsTessellationSupported()) {
+        SkipCensus::SetReason(SkipCensus::Reason::UnsupportedStage);
         return false;
     }
     if (uses_geometry) {
         const bool stage_ok = instance.IsGeometryStageSupported();
         if (!stage_ok) {
             LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+            SkipCensus::SetReason(SkipCensus::Reason::UnsupportedStage);
             return false;
         }
         const bool features_ok = !regs.vgt_gs_mode.onchip && !regs.vgt_strmout_config.raw;
         if (!features_ok) {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+            SkipCensus::SetReason(SkipCensus::Reason::UnsupportedStage);
             return false;
         }
     }
@@ -653,8 +662,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                 GcnToVk::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
         }
     }
-    // BB_SHADER_V2=on: replace the pair with v2 modules when the whole draw-state gate agrees;
-    // otherwise the old modules (and their pipeline graphics_key) stay and the refusal is counted.
+    // BB_SHADER_V2=on: replace the pair with v2 modules when the whole draw-state gate agrees.
+    // A refusal leaves the placeholder modules GetProgram bound: there is no old translator to
+    // make one later, so the draw is skipped (pipeline_key.cpp:493-512 counts it).
     TryV2Stages(sel);
     return true;
 }
@@ -665,7 +675,12 @@ bool PipelineCache::RefreshComputeKey() {
     sel.v2_descriptors[u32(SwStage::Compute)] = nullptr;
     Shader::Backend::Bindings bindings{};
     const auto& cs = liverpool->GetCsRegs();
-    if (!cs.Address<u32*>() || !LooksLikeProgram(cs.Address<u32*>(), HwStage::Compute, true)) {
+    if (!cs.Address<u32*>()) {
+        SkipCensus::SetReason(SkipCensus::Reason::NoStageProgram);
+        return false;
+    }
+    if (!LooksLikeProgram(cs.Address<u32*>(), HwStage::Compute, true)) {
+        SkipCensus::SetReason(SkipCensus::Reason::NotWholeProgram);
         return false;
     }
     const auto cs_params = Gcn::GetParams(cs);
@@ -689,6 +704,7 @@ bool PipelineCache::RefreshComputeKey() {
                         "compute program {:#x}: no v2 module for the dispatch: dispatch skipped",
                         cs_params.hash);
         }
+        SkipCensus::SetReason(SkipCensus::Reason::NoV2Module);
         return false;
     }
     return true;

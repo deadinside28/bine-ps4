@@ -403,7 +403,7 @@ void TestReadyModules() {
 
         Spirv::FragmentStageInfo fragment;
         fragment.persp_center = true;
-        fragment.supports_amd = true;
+        fragment.barycentrics = Spirv::BarycentricMode::Amd;
         fragment.num_inputs = 1;
         fragment.inputs[0].location = 0;
 

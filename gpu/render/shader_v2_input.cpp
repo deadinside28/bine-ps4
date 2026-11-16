@@ -30,6 +30,9 @@ u32 FragmentFlags(const GcnV2::Spirv::FragmentStageInfo& in) {
         in.en_pos_y,          in.en_pos_z,         in.en_pos_w,       in.en_front_face,
         in.en_ancillary,      in.en_sample_coverage, in.front_face_all_bits,
         in.dual_source_blending, in.bindless_all,
+        // Appended after the previous fields: records written before the flag existed leave the
+        // bit zero, which is what those hosts built.
+        in.integer_interpolation_fix,
     };
     u32 packed = 0;
     for (size_t i = 0; i < std::size(flags); ++i) {
@@ -47,6 +50,7 @@ void UnpackFragmentFlags(u32 packed, GcnV2::Spirv::FragmentStageInfo& out) {
         &out.en_pos_y,          &out.en_pos_z,         &out.en_pos_w,       &out.en_front_face,
         &out.en_ancillary,      &out.en_sample_coverage, &out.front_face_all_bits,
         &out.dual_source_blending, &out.bindless_all,
+        &out.integer_interpolation_fix,
     };
     for (size_t i = 0; i < std::size(fields); ++i) {
         *fields[i] = (packed & (1u << i)) != 0;
@@ -163,7 +167,8 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
     writer.Write(in.step_rate_0);
     writer.Write(in.step_rate_1);
     u32 flags = u32(in.depth_negative_one_to_one) | (u32(in.clip_disabled) << 1) |
-                (u32(in.subtract_base_vertex) << 2) | (u32(in.subtract_base_instance) << 3);
+                (u32(in.subtract_base_vertex) << 2) | (u32(in.subtract_base_instance) << 3) |
+                (u32(in.clip_distance_emulation) << 4);
     writer.Write(flags);
     writer.Write(in.base_vertex_sgpr);
     writer.Write(in.base_instance_sgpr);
@@ -178,6 +183,8 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
     writer.Write(u32(in.motion_vectors));
     writer.Write(in.motion_params_address);
     writer.Write(in.motion_positions_address);
+    writer.Write(u32(in.scene_jitter));
+    writer.Write(in.scene_jitter_address);
     writer.Write(u32(in.user_clip_plane_mask));
     // The planes are module content only for the enabled bits; the empty case keeps the record
     // short and a zero mask can never select a stale plane.
@@ -231,6 +238,7 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
     out.clip_disabled = (flags & 2u) != 0;
     out.subtract_base_vertex = (flags & 4u) != 0;
     out.subtract_base_instance = (flags & 8u) != 0;
+    out.clip_distance_emulation = (flags & 16u) != 0;
     reader.Read(out.base_vertex_sgpr);
     reader.Read(out.base_instance_sgpr);
     reader.Read(out.max_viewport_width);
@@ -248,6 +256,10 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
     out.motion_vectors = motion != 0;
     reader.Read(out.motion_params_address);
     reader.Read(out.motion_positions_address);
+    u32 scene_jitter = 0;
+    reader.Read(scene_jitter);
+    out.scene_jitter = scene_jitter != 0;
+    reader.Read(out.scene_jitter_address);
     u32 clip_mask = 0;
     reader.Read(clip_mask);
     out.user_clip_plane_mask = u8(clip_mask);
@@ -288,7 +300,11 @@ void WriteFragment(Serialization::Writer& writer, const GcnV2::Spirv::FragmentSt
                     (u32(input.is_passthrough) << 2);
         writer.Write(flags);
     }
-    writer.Write(u32(in.supports_amd));
+    // The host's barycentric interface and the two module-interface switches, in one word: the
+    // module reads different builtins and the clip-distance emulation moves every location.
+    const u32 interpolation = u32(in.barycentrics) | (u32(in.manual_interpolation) << 2) |
+                              (u32(in.clip_distance_emulation) << 3);
+    writer.Write(interpolation);
     writer.Write(u32(in.motion_vectors));
     WriteImages(writer, in.images);
     WriteSamplers(writer, in.samplers);
@@ -309,10 +325,12 @@ void ReadFragment(Serialization::Reader& reader, GcnV2::Spirv::FragmentStageInfo
         input.is_flat = (slot_flags & 2u) != 0;
         input.is_passthrough = (slot_flags & 4u) != 0;
     }
-    u32 supports_amd = 0, motion = 0;
-    reader.Read(supports_amd);
+    u32 interpolation = 0, motion = 0;
+    reader.Read(interpolation);
     reader.Read(motion);
-    out.supports_amd = supports_amd != 0;
+    out.barycentrics = GcnV2::Spirv::BarycentricMode(interpolation & 3u);
+    out.manual_interpolation = (interpolation & 4u) != 0;
+    out.clip_distance_emulation = (interpolation & 8u) != 0;
     out.motion_vectors = motion != 0;
     ReadImages(reader, out.images);
     ReadSamplers(reader, out.samplers);
@@ -405,7 +423,8 @@ bool ParseV2Input(std::span<const u8> bytes, V2Input& out) {
     // `key` is the module key the record was saved under (the version in it is the one of that
     // build): the fields are what translates the module again, and the reader names the module
     // with this build's key (shader_rebuild.cpp), so a v2 module version does not strand it.
-    return out.key != 0;
+    return out.key != 0 && ar.IsEoS() && out.num_user_data <= 16 &&
+           out.fragment.num_inputs <= out.fragment.inputs.size();
 }
 
 void SaveShaderV2Input(const Shader::Info& info, u32 sw_stage, u64 stage_state,
