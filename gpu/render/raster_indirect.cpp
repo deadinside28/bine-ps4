@@ -443,16 +443,65 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     const RenderState& draw_state = state;
     {
         V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynPrepare};
-        if (V2Ready::Available() &&
-            (!scheduler.IsRendering() || scheduler.WillBeginRendering(draw_state) ||
-             (pipeline->UsesReady() && (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())))) {
-            if (scheduler.IsRendering()) {
-                scheduler.EndRendering();
+        if (V2Ready::Available()) {
+            // BB_V2_READY_B_COUNTERS needs the pending flags even when the pass already begins;
+            // otherwise the pass-start short circuit stays as it was.
+            const bool counters = V2Ready::PrepareCountersEnabled();
+            static const bool skip_idle = bb_env_on("BB_V2_READY_B_SKIP_IDLE");
+            const bool not_rendering = !scheduler.IsRendering();
+            const bool will_begin = scheduler.WillBeginRendering(draw_state);
+            bool pending = false;
+            bool epoch = false;
+            bool need = false;
+            if (skip_idle) {
+                // A new pass alone publishes nothing: the page table and the image/sampler
+                // tables only need a flush when a pending flag says so. The call sites below
+                // still prepare whenever this draw needs an unpublished sequence.
+                pending = V2Ready::HasPendingWork();
+                // Only a draw with Ready images reads the image table (RecordAllowed and
+                // PipelineAllowed use the same condition). A written target republish is
+                // therefore needed here for those draws, before their commands are recorded;
+                // counting it for every draw would end a pass for a picture that never reads it.
+                if (pipeline->UsesReadyImages()) {
+                    pending = pending || V2Ready::HasWrittenTargets();
+                }
+                epoch = V2Ready::NeedsEpochSync();
+                need = pending || epoch;
+            } else {
+                need = not_rendering || will_begin;
+                if (pipeline->UsesReady() && (!need || counters)) {
+                    pending = V2Ready::HasPendingWork();
+                    epoch = V2Ready::NeedsEpochSync();
+                    need = need || pending || epoch;
+                }
             }
-            // Vertex/index resolution can publish a new mirror into the page table, and Ready
-            // admissions/modified textures can enqueue barriers or table updates. Prepare outside any
-            // active render pass before deciding the pass's dynamic-state and PendingPassCut boundary.
-            V2Ready::PreparePass(*this);
+            if (need) {
+                u32 reasons = 0;
+                if (not_rendering) {
+                    reasons |= V2Ready::CallNotRendering;
+                }
+                if (will_begin) {
+                    reasons |= V2Ready::CallWillBegin;
+                }
+                if (pending) {
+                    reasons |= V2Ready::CallPending;
+                }
+                if (epoch) {
+                    reasons |= V2Ready::CallEpoch;
+                }
+                const bool ended = scheduler.IsRendering();
+                if (ended) {
+                    scheduler.EndRendering();
+                }
+                if (counters) {
+                    V2Ready::NotePrepareCall(V2Ready::PrepareSite::BeginDraw, reasons,
+                                             V2Ready::PendingWorkMask(), ended);
+                }
+                // Vertex/index resolution can publish a new mirror into the page table, and Ready
+                // admissions/modified textures can enqueue barriers or table updates. Prepare outside any
+                // active render pass before deciding the pass's dynamic-state and PendingPassCut boundary.
+                V2Ready::PreparePass(*this);
+            }
         }
     }
     // A new render pass sets its viewports and scissors again, even when the state tracker has

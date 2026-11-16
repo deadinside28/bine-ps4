@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,9 +32,11 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready_cpu.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/info.h"
 #include "shader/profile.h"
+#include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/staging_pool.h"
 // After the Vulkan headers of the video core (their configuration).
@@ -148,6 +151,7 @@ struct State {
     std::unordered_set<u32> written_targets;
     std::unordered_set<u32> modified_images;
     std::atomic<bool> modified_images_pending{false};
+    std::atomic<bool> written_targets_pending{false};
     std::atomic<u32> registered_image_count{0};
     std::atomic<u64> written_targets_gen{1};
 
@@ -170,6 +174,62 @@ std::atomic<u64> stat_misses{0};
 std::mutex reason_mutex;
 std::map<std::string, u64> fallback_reasons;
 ReadyVerifyMiss last_verify_miss{};
+
+// BB_V2_READY_B_COUNTERS: the cost of PreparePass and why each call happened. The atomics are
+// only touched behind BCounters(); Print exchanges them per frame-stats window.
+bool BCounters() {
+    static const bool on = bb_env_on("BB_V2_READY_B_COUNTERS");
+    return on;
+}
+struct PrepareCallCounters {
+    std::atomic<u64> calls[u32(PrepareSite::Count)]{};
+    std::atomic<u64> ended_pass[u32(PrepareSite::Count)]{};
+    std::atomic<u64> not_rendering[u32(PrepareSite::Count)]{};
+    std::atomic<u64> will_begin[u32(PrepareSite::Count)]{};
+    std::atomic<u64> pending[u32(PrepareSite::Count)]{};
+    std::atomic<u64> epoch[u32(PrepareSite::Count)]{};
+    std::atomic<u64> pending_bits[6]{};
+    std::atomic<u64> layer_updated{0};
+    std::atomic<u64> published_slots{0};
+    std::atomic<u64> flush_work{0};
+    std::atomic<u64> barriers{0};
+    std::atomic<u64> idle_calls{0};
+    std::atomic<u64> layer_calls{0};   ///< calls that ran the page-table step
+    std::atomic<u64> publish_calls{0}; ///< calls that ran PublishReadyResources
+    std::atomic<u64> flush_calls{0};   ///< calls that ran FlushDirtyTables
+    std::atomic<u64> ticks_layer{0};
+    std::atomic<u64> ticks_publish{0};
+    std::atomic<u64> ticks_flush{0};
+    std::atomic<u64> ticks_barrier{0};
+};
+PrepareCallCounters prepare_counters;
+
+void AddTicks(std::atomic<u64>& counter, u64 start, u64 end) noexcept {
+    counter.fetch_add(end - start, std::memory_order_relaxed);
+}
+
+// BB_V2_READY_B_PASS_TRACE: who ends render passes between two Ready draws. The observer runs
+// inside Scheduler::EndRendering on the recording threads; the map covers the gap since the
+// previous Ready draw, so a caller here closed a pass the next Ready draw would have reused.
+bool PassTraceEnabled() {
+    static const bool on = bb_env_on("BB_V2_READY_B_PASS_TRACE");
+    return on;
+}
+std::mutex pass_trace_mutex;
+std::unordered_map<void*, u64> pass_end_gap;
+std::unordered_map<void*, u64> pass_end_window;
+u64 pass_end_gap_calls = 0;
+u64 pass_gap_draws = 0;
+u64 pass_gap_without_end = 0;
+
+void NotePassEndImpl(void* caller) noexcept {
+    if (!PassTraceEnabled()) {
+        return;
+    }
+    std::scoped_lock lock{pass_trace_mutex};
+    ++pass_end_gap[caller];
+    ++pass_end_gap_calls;
+}
 
 void UpdatePendingFlushFlagLocked(State& s) noexcept {
     const bool work = s.dirty_any || s.epoch_dirty || s.mask_dirty || s.table_needs_zero ||
@@ -560,6 +620,10 @@ void UpdateSet4Bindings(vk::Device device, vk::DescriptorSet dst_set,
 
 } // namespace
 
+void NotePassEnd(void* caller) noexcept {
+    NotePassEndImpl(caller);
+}
+
 void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                 VideoCore::BufferCache& buffer_cache) {
     if (state != nullptr) {
@@ -712,6 +776,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     created->backed_memo = std::make_unique<std::atomic<u64>[]>(State::kBackedMemoSlots);
     created->ready = true;
     state = created.release();
+    Scheduler::SetPassEndObserver(+[](void* caller) { NotePassEnd(caller); });
 
     static const bool atexit_reg = [] {
         std::atexit(PrintSummary);
@@ -816,6 +881,47 @@ bool HasPendingWork() noexcept {
     return s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending();
 }
 
+u32 PendingWorkMask() noexcept {
+    if (!Available()) {
+        return 0;
+    }
+    const State& s = *state;
+    u32 mask = 0;
+    if (s.dirty_or_pending_flush.load(std::memory_order_acquire)) {
+        mask |= PendingDirtyFlush;
+    }
+    if (s.has_pending_admissions.load(std::memory_order_acquire)) {
+        mask |= PendingAdmissions;
+    }
+    if (s.modified_images_pending.load(std::memory_order_acquire)) {
+        mask |= PendingModifiedImages;
+    }
+    if (s.written_targets_pending.load(std::memory_order_acquire)) {
+        mask |= PendingWrittenTargets;
+    }
+    if (s.runtime != nullptr && s.runtime->HasPendingWrites()) {
+        mask |= PendingRuntimeWrites;
+    }
+    if (s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending()) {
+        mask |= PendingPageTable;
+    }
+    return mask;
+}
+
+bool HasWrittenTargets() noexcept {
+    return Available() && state->written_targets_pending.load(std::memory_order_acquire);
+}
+
+bool HasPublishWork() noexcept {
+    if (!Available()) {
+        return false;
+    }
+    const State& s = *state;
+    return s.has_pending_admissions.load(std::memory_order_acquire) ||
+           s.modified_images_pending.load(std::memory_order_acquire) ||
+           s.written_targets_pending.load(std::memory_order_acquire);
+}
+
 bool NeedsEpochSync() noexcept {
     if (!Available()) {
         return false;
@@ -827,6 +933,13 @@ bool NeedsEpochSync() noexcept {
     const u32 bindless_ep = u32(Bindless::ReleaseEpoch());
     const u32 expected = bindless_ep + 1u + s.extra_epoch_salt.load(std::memory_order_acquire);
     return expected != s.current_epoch.load(std::memory_order_acquire);
+}
+
+bool HasTableFlushWork() noexcept {
+    if (!Available()) {
+        return false;
+    }
+    return state->dirty_or_pending_flush.load(std::memory_order_acquire) || NeedsEpochSync();
 }
 
 bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq,
@@ -889,6 +1002,7 @@ void Shutdown() noexcept {
     } else if (state->ready) {
         (void)HarvestVerifyMisses();
     }
+    Scheduler::SetPassEndObserver(nullptr);
     std::unique_ptr<State> owned(state);
     state = nullptr;
     std::scoped_lock lock{owned->mutex};
@@ -1035,6 +1149,9 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = ++s.reg_seq;
     }
+    // HasTableFlushWork() reads only the atomic flag: a sequence left here without it would
+    // survive a STEP_GATE flush step and delay the published sequence (review 4.6).
+    UpdatePendingFlushFlagLocked(s);
 }
 
 void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
@@ -1051,11 +1168,12 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = ++s.reg_seq;
     }
+    UpdatePendingFlushFlagLocked(s);
 }
 
-void FlushDirtyTables(bool inside_pass) {
+bool FlushDirtyTables(bool inside_pass) {
     if (!Available() || inside_pass) {
-        return;
+        return false;
     }
     State& s = *state;
     static constexpr u64 ImgBucketBytes = u64(ReadyImageWays) * sizeof(ReadyImageEntry);
@@ -1065,7 +1183,7 @@ void FlushDirtyTables(bool inside_pass) {
     ReclaimRetiredLocked(s);
     EnsureEpochLocked(s);
     if (s.context_unavailable) {
-        return;
+        return false;
     }
     if (!s.dirty_any && !s.epoch_dirty && !s.mask_dirty && !s.table_needs_zero &&
         !s.image_table_needs_realloc && !s.sampler_table_needs_realloc) {
@@ -1075,8 +1193,9 @@ void FlushDirtyTables(bool inside_pass) {
         const u64 commit_seq = std::max(flushed_seq, staged_seq);
         if (commit_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
             CommitPublishedSeq(commit_seq);
+            return true;
         }
-        return;
+        return false;
     }
 
     const u64 image_bytes = u64(s.image_sets) * ImgBucketBytes;
@@ -1093,7 +1212,7 @@ void FlushDirtyTables(bool inside_pass) {
                 s.context_unavailable = true;
                 s.context_unavailable_atomic.store(true, std::memory_order_release);
                 s.invalidation_epoch.fetch_add(1, std::memory_order_release);
-                return;
+                return false;
             }
         }
         if (s.sampler_table_needs_realloc) {
@@ -1104,7 +1223,7 @@ void FlushDirtyTables(bool inside_pass) {
                 s.context_unavailable = true;
                 s.context_unavailable_atomic.store(true, std::memory_order_release);
                 s.invalidation_epoch.fetch_add(1, std::memory_order_release);
-                return;
+                return false;
             }
         }
         const vk::Device device = s.instance->GetDevice();
@@ -1248,6 +1367,7 @@ void FlushDirtyTables(bool inside_pass) {
     if (commit_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
         CommitPublishedSeq(commit_seq);
     }
+    return true;
 }
 
 void MarkBoundThisPass() noexcept {
@@ -1458,6 +1578,9 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {
     }
     std::scoped_lock lock{s.modified_mutex};
     s.written_targets.insert(image_id.index);
+    // BB_V2_READY_B_STEP_GATE: a written target is work for PublishReadyResources even when no
+    // NoteImageModified arrived (this is the common per-draw case).
+    s.written_targets_pending.store(true, std::memory_order_release);
     last_id = image_id.index;
     last_gen = gen;
 }
@@ -1488,6 +1611,7 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
         }
         s.modified_images.clear();
         s.modified_images_pending.store(false, std::memory_order_release);
+        s.written_targets_pending.store(false, std::memory_order_release);
     }
     if (ids.empty()) {
         return;
@@ -1525,15 +1649,214 @@ bool PreparePass(Rasterizer& rasterizer) {
     if (!Available()) {
         return false;
     }
+    const bool counters = BCounters();
+    // BB_V2_READY_B_STEP_GATE: each step runs only when its own cheap flag (an atomic or the
+    // layer's pending bit) says it has work. The flags stay set until the step consumes them, so
+    // a skipped step is retried by the next PreparePass; no work is lost.
+    static const bool step_gate = bb_env_int("BB_V2_READY_B_STEP_GATE", 1) != 0;
+    // The gate's mip-bias flag is per-frame state, not a table step: PublishReadyResources used
+    // to set it on every call, and its steps may now be skipped.
+    rasterizer.UpdateReadyMipBias();
     bool updated = false;
-    state->buffer_cache->LayerPrepareReadyPageTable(&updated);
-    rasterizer.PublishReadyResources();
-    FlushDirtyTables(false);
+    const u64 t0 = counters ? CpuNow() : 0;
+    const bool layer_work = !step_gate || state->buffer_cache->LayerHasReadyPageTablePending();
+    if (layer_work) {
+        state->buffer_cache->LayerPrepareReadyPageTable(&updated);
+    }
+    const u64 t1 = counters ? CpuNow() : 0;
+    const bool publish_work = !step_gate || HasPublishWork();
+    const u32 slots = publish_work ? rasterizer.PublishReadyResources() : 0;
+    const u64 t2 = counters ? CpuNow() : 0;
+    const bool flush_work = !step_gate || HasTableFlushWork();
+    const bool flushed = flush_work ? FlushDirtyTables(false) : false;
+    const u64 t3 = counters ? CpuNow() : 0;
+    // The barrier is the coarse-coherence contract of Ready writes: a page-table upload or a
+    // shader write through the table must be visible before the next draw reads it.
     const bool barrier = updated || state->runtime->HasPendingWrites();
     if (barrier) {
         state->runtime->FlushBarriers();
     }
+    const u64 t4 = counters ? CpuNow() : 0;
+    if (counters) {
+        AddTicks(prepare_counters.ticks_layer, t0, t1);
+        AddTicks(prepare_counters.ticks_publish, t1, t2);
+        AddTicks(prepare_counters.ticks_flush, t2, t3);
+        AddTicks(prepare_counters.ticks_barrier, t3, t4);
+        if (layer_work) {
+            prepare_counters.layer_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (publish_work) {
+            prepare_counters.publish_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (flush_work) {
+            prepare_counters.flush_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (updated) {
+            prepare_counters.layer_updated.fetch_add(1, std::memory_order_relaxed);
+        }
+        prepare_counters.published_slots.fetch_add(slots, std::memory_order_relaxed);
+        if (flushed) {
+            prepare_counters.flush_work.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (barrier) {
+            prepare_counters.barriers.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!updated && slots == 0 && !flushed && !barrier) {
+            prepare_counters.idle_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     return barrier;
+}
+
+void NotePrepareCall(PrepareSite site, u32 reasons, u32 pending_masks, bool ended_pass) noexcept {
+    if (!BCounters()) {
+        return;
+    }
+    const u32 index = u32(site);
+    if (index >= u32(PrepareSite::Count)) {
+        return;
+    }
+    prepare_counters.calls[index].fetch_add(1, std::memory_order_relaxed);
+    if (ended_pass) {
+        prepare_counters.ended_pass[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallNotRendering) != 0) {
+        prepare_counters.not_rendering[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallWillBegin) != 0) {
+        prepare_counters.will_begin[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallPending) != 0) {
+        prepare_counters.pending[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallEpoch) != 0) {
+        prepare_counters.epoch[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 bit = 0; bit < 6; ++bit) {
+        if ((pending_masks & (1u << bit)) != 0) {
+            prepare_counters.pending_bits[bit].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool PrepareCountersEnabled() noexcept {
+    return BCounters();
+}
+
+void PrintPrepareCounters() {
+    if (!BCounters() || !Available()) {
+        return;
+    }
+    const auto take = [](std::atomic<u64>& value) {
+        return value.exchange(0, std::memory_order_relaxed);
+    };
+    std::array<u64, u32(PrepareSite::Count)> calls{}, ended{}, not_rendering{}, will_begin{},
+        pending{}, epoch{};
+    for (u32 i = 0; i < u32(PrepareSite::Count); ++i) {
+        calls[i] = take(prepare_counters.calls[i]);
+        ended[i] = take(prepare_counters.ended_pass[i]);
+        not_rendering[i] = take(prepare_counters.not_rendering[i]);
+        will_begin[i] = take(prepare_counters.will_begin[i]);
+        pending[i] = take(prepare_counters.pending[i]);
+        epoch[i] = take(prepare_counters.epoch[i]);
+    }
+    std::array<u64, 6> bits{};
+    for (u32 i = 0; i < bits.size(); ++i) {
+        bits[i] = take(prepare_counters.pending_bits[i]);
+    }
+    const u64 layer_updated = take(prepare_counters.layer_updated);
+    const u64 published = take(prepare_counters.published_slots);
+    const u64 flush_work = take(prepare_counters.flush_work);
+    const u64 barriers = take(prepare_counters.barriers);
+    const u64 idle = take(prepare_counters.idle_calls);
+    const u64 layer_calls = take(prepare_counters.layer_calls);
+    const u64 publish_calls = take(prepare_counters.publish_calls);
+    const u64 flush_calls = take(prepare_counters.flush_calls);
+    const u64 ticks_layer = take(prepare_counters.ticks_layer);
+    const u64 ticks_publish = take(prepare_counters.ticks_publish);
+    const u64 ticks_flush = take(prepare_counters.ticks_flush);
+    const u64 ticks_barrier = take(prepare_counters.ticks_barrier);
+    static u64 last_ready = 0;
+    const u64 ready = stat_draws_ready.load(std::memory_order_relaxed);
+    const u64 ready_delta = ready - last_ready;
+    last_ready = ready;
+    const u64 total_calls = calls[0] + calls[1] + calls[2];
+    if (total_calls == 0) {
+        return;
+    }
+    const double hz = double(TscHz());
+    // ns per executed step (each step is timed once per PreparePass that ran it).
+    const auto ns_step = [hz](u64 ticks, u64 step_calls) {
+        return hz > 0.0 && step_calls != 0 ? 1e9 * double(ticks) / hz / double(step_calls) : 0.0;
+    };
+    std::printf("Ready B prepare: %llu calls, %llu Ready draws (%.2f per draw); ended pass %llu "
+                "(gate %llu, begin %llu); sites begin/gate/frame %llu/%llu/%llu\n",
+                (unsigned long long)total_calls, (unsigned long long)ready_delta,
+                ready_delta != 0 ? double(total_calls) / double(ready_delta) : 0.0,
+                (unsigned long long)(ended[0] + ended[1] + ended[2]),
+                (unsigned long long)ended[1], (unsigned long long)ended[0],
+                (unsigned long long)calls[0], (unsigned long long)calls[1],
+                (unsigned long long)calls[2]);
+    std::printf("  reasons begin nr/wb/pend/epoch %llu/%llu/%llu/%llu; gate %llu/%llu/%llu/%llu; "
+                "frame %llu/%llu/%llu/%llu; pending bits dirty/adm/mod/writes/pt/wtarget "
+                "%llu/%llu/%llu/%llu/%llu/%llu\n",
+                (unsigned long long)not_rendering[0], (unsigned long long)will_begin[0],
+                (unsigned long long)pending[0], (unsigned long long)epoch[0],
+                (unsigned long long)not_rendering[1], (unsigned long long)will_begin[1],
+                (unsigned long long)pending[1], (unsigned long long)epoch[1],
+                (unsigned long long)not_rendering[2], (unsigned long long)will_begin[2],
+                (unsigned long long)pending[2], (unsigned long long)epoch[2],
+                (unsigned long long)bits[0], (unsigned long long)bits[1],
+                (unsigned long long)bits[2], (unsigned long long)bits[3],
+                (unsigned long long)bits[4], (unsigned long long)bits[5]);
+    std::printf("  work: layer updated %llu, published slots %llu, flush %llu, barrier %llu, "
+                "idle %llu; steps layer/publish/flush %llu/%llu/%llu calls; ns/call layer %.0f "
+                "publish %.0f flush %.0f barrier %.0f\n",
+                (unsigned long long)layer_updated, (unsigned long long)published,
+                (unsigned long long)flush_work, (unsigned long long)barriers,
+                (unsigned long long)idle, (unsigned long long)layer_calls,
+                (unsigned long long)publish_calls, (unsigned long long)flush_calls,
+                ns_step(ticks_layer, layer_calls), ns_step(ticks_publish, publish_calls),
+                ns_step(ticks_flush, flush_calls), ns_step(ticks_barrier, total_calls));
+}
+
+void PrintPassTrace() {
+    if (!PassTraceEnabled()) {
+        return;
+    }
+    std::vector<std::pair<u64, void*>> top;
+    u64 draws = 0;
+    u64 without_end = 0;
+    u64 ends = 0;
+    {
+        std::scoped_lock lock{pass_trace_mutex};
+        draws = std::exchange(pass_gap_draws, 0);
+        without_end = std::exchange(pass_gap_without_end, 0);
+        for (const auto& [caller, count] : pass_end_window) {
+            ends += count;
+            if (count != 0) {
+                top.emplace_back(count, caller);
+            }
+        }
+        pass_end_window.clear();
+    }
+    if (draws == 0) {
+        return;
+    }
+    std::ranges::sort(top, std::greater{});
+    std::printf("Ready pass trace: %llu Ready draws, %llu pass ends between them (%.2f a draw), "
+                "%llu gaps without an end\n",
+                (unsigned long long)draws, (unsigned long long)ends,
+                draws != 0 ? double(ends) / double(draws) : 0.0,
+                (unsigned long long)without_end);
+    for (size_t i = 0; i < std::min<size_t>(top.size(), 8); ++i) {
+        Dl_info info{};
+        dladdr(top[i].second, &info);
+        std::printf("  gap end caller: %llu x %s+0x%lx\n",
+                    (unsigned long long)top[i].first, info.dli_fname ? info.dli_fname : "?",
+                    static_cast<unsigned long>(reinterpret_cast<uintptr_t>(top[i].second) -
+                                               reinterpret_cast<uintptr_t>(info.dli_fbase)));
+    }
 }
 
 void OnFrameBoundary(Rasterizer& rasterizer) {
@@ -1549,9 +1872,17 @@ void OnFrameBoundary(Rasterizer& rasterizer) {
     if (ShaderV2::ReadyVerifyWanted()) {
         (void)HarvestVerifyMisses();
     }
+    // The mip-bias flag also gates the selection of new Ready pipelines (PipelineAllowed); with
+    // BB_V2_READY_B_SKIP_IDLE no PreparePass may run for a whole frame, so refresh it once here.
+    // RecordAllowed's per-draw refresh in the gate covers a change inside the frame.
+    rasterizer.UpdateReadyMipBias();
     if (HasPendingWork()) {
-        if (state->scheduler != nullptr && state->scheduler->IsRendering()) {
+        const bool ended = state->scheduler != nullptr && state->scheduler->IsRendering();
+        if (ended) {
             state->scheduler->EndRendering();
+        }
+        if (BCounters()) {
+            NotePrepareCall(PrepareSite::Frame, CallPending, PendingWorkMask(), ended);
         }
         (void)PreparePass(rasterizer);
     }
@@ -1685,6 +2016,19 @@ void NoteReadySelection(bool ready, std::string_view reason) noexcept {
 void NoteReadyDraw(bool ready) noexcept {
     if (ready) {
         stat_draws_ready.fetch_add(1, std::memory_order_relaxed);
+        if (PassTraceEnabled()) {
+            // Close the gap: the pass ends since the previous Ready draw belong to this pair.
+            std::scoped_lock lock{pass_trace_mutex};
+            ++pass_gap_draws;
+            if (pass_end_gap_calls == 0) {
+                ++pass_gap_without_end;
+            }
+            for (const auto& [caller, count] : pass_end_gap) {
+                pass_end_window[caller] += count;
+            }
+            pass_end_gap.clear();
+            pass_end_gap_calls = 0;
+        }
     } else {
         stat_draws_fallback.fetch_add(1, std::memory_order_relaxed);
     }

@@ -71,12 +71,15 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     V2Ready::NoteReadyDraw(true);
 }
 
-void Rasterizer::PublishReadyResources() {
-    if (!V2Ready::Available()) {
-        return;
-    }
+void Rasterizer::UpdateReadyMipBias() {
     V2Ready::SetSceneMipBiasActive(!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler &&
                                    upscaler->SceneMipBias() != 0.0f);
+}
+
+u32 Rasterizer::PublishReadyResources() {
+    if (!V2Ready::Available()) {
+        return 0;
+    }
     thread_local std::vector<V2Ready::PendingImageSlot> pending_images;
     thread_local std::vector<V2Ready::PendingSamplerSlot> pending_samplers;
     thread_local std::vector<V2Ready::PendingImageSlot> modified_images;
@@ -87,7 +90,7 @@ void Rasterizer::PublishReadyResources() {
     V2Ready::TakePendingAdmissions(pending_images, pending_samplers);
     V2Ready::CollectModifiedRegisteredImages(modified_images);
     if (pending_images.empty() && pending_samplers.empty() && modified_images.empty()) {
-        return;
+        return 0;
     }
 
     const auto associate = [&](VideoCore::ImageId id) {
@@ -270,6 +273,7 @@ void Rasterizer::PublishReadyResources() {
     if (max_reg_seq != 0 && !V2Ready::ContextUnavailable()) {
         V2Ready::StagePublishedSeq(max_reg_seq);
     }
+    return u32(pending_images.size() + pending_samplers.size() + modified_images.size());
 }
 
 void Rasterizer::PublishReadySubmissionInOrder() {

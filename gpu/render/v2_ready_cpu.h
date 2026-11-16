@@ -45,6 +45,10 @@ enum CpuPhase : u32 {
     PhB_DynState,    ///< dynamic state update (viewports, scissors, pipeline bind)
     PhB_DynPass,     ///< scheduler.BeginRendering of the pass
     PhB_DynPush,     ///< RecordDrawBindings: V2Ready push data and descriptor writes
+    // Inside PhB_Vertex (BB_V2_READY_B_COUNTERS): the parts a pulled draw still runs.
+    PhB_VertexIndex, ///< ResolveIndexBuffer of an indexed pulled draw
+    PhB_VertexInput, ///< V2VertexPull::EnsureVertexInput (once per command buffer)
+    PhB_VertexEmit,  ///< EmitIndexBuffer
     // Inside PhA_Pipeline (GetGraphicsPipeline): its own line, not part of A's flat sum.
     PhA_Select,      ///< GetGraphicsPipelineImpl: the key and the pipeline lookup
     PhA_Fallback,    ///< EnsureNonReadyFallback: building the draw's non-Ready pipeline
@@ -60,11 +64,13 @@ inline constexpr const char* CpuPhaseNames[PhCount] = {
     "state",   "rings",   "packet",  "tail",
     "flush",   "frame",   "prepare", "gate",  "bind",    "begin",  "vertex",
     "dynamic", "census",  "draw",    "post",  "kick",
-    "dyn prepare", "dyn state", "dyn pass", "dyn push",
+    "dyn prepare", "dyn state", "dyn pass", "dyn push", "vtx index", "vtx input", "vtx emit",
     "select", "fallback",
 };
 inline constexpr u32 PhB_DynFirst = PhB_DynPrepare;
 inline constexpr u32 PhB_DynEnd = PhB_DynPush + 1;
+inline constexpr u32 PhB_VertexSubFirst = PhB_VertexIndex;
+inline constexpr u32 PhB_VertexSubEnd = PhB_VertexEmit + 1;
 inline constexpr u32 PhA_SubFirst = PhA_Select;
 inline constexpr u32 PhA_SubEnd = PhA_Fallback + 1;
 
@@ -164,6 +170,14 @@ struct DrawPhases {
         // BeginDraw's blocks are inside PhB_Dynamic: published too, printed on their own line.
         if (part == CpuB) {
             for (u32 phase = PhB_DynFirst; phase < PhB_DynEnd; ++phase) {
+                if (ticks[phase] != 0) {
+                    phase_ticks[phase].fetch_add(ticks[phase], std::memory_order_relaxed);
+                    phase_samples[phase].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            // The pulled draw's vertex sub-phases sit inside PhB_Vertex, outside the flat B
+            // range (the fix for the review's 4.3: they were never published and printed 0 ns).
+            for (u32 phase = PhB_VertexSubFirst; phase < PhB_VertexSubEnd; ++phase) {
                 if (ticks[phase] != 0) {
                     phase_ticks[phase].fetch_add(ticks[phase], std::memory_order_relaxed);
                     phase_samples[phase].fetch_add(1, std::memory_order_relaxed);
