@@ -501,11 +501,35 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     ph_prepare.End();
     V2Ready::DrawPhases::Phase ph_gate{ready_cpu, V2Ready::PhB_Gate};
     if (pipeline->UsesReady()) {
-        if (V2Ready::Available() && (V2Ready::NeedsEpochSync() || V2Ready::HasPendingWork())) {
-            if (scheduler.IsRendering()) {
-                scheduler.EndRendering();
+        if (V2Ready::Available()) {
+            static const bool gate_defer = bb_env_on("BB_V2_READY_B_GATE_DEFER");
+            const bool epoch = V2Ready::NeedsEpochSync();
+            const bool pending = V2Ready::HasPendingWork();
+            // What this draw must have published before its own BindResources: the tables its
+            // pipeline requires (RecordAllowed's ready_req_seq) and an epoch the pipeline's
+            // snapshot matches. Everything else (barriers, entries of later draws, modified
+            // targets, page-table copies made by bind/vertex) is published by the dynamic-state
+            // PreparePass in BeginDraw, which runs before this draw is recorded.
+            const bool need = epoch || (pending && (!gate_defer ||
+                                                     !V2Ready::IsPublishedSeqCovered(ready_req_seq)));
+            if (need) {
+                const bool ended = scheduler.IsRendering();
+                if (ended) {
+                    scheduler.EndRendering();
+                }
+                if (V2Ready::PrepareCountersEnabled()) {
+                    u32 reasons = 0;
+                    if (pending) {
+                        reasons |= V2Ready::CallPending;
+                    }
+                    if (epoch) {
+                        reasons |= V2Ready::CallEpoch;
+                    }
+                    V2Ready::NotePrepareCall(V2Ready::PrepareSite::Gate, reasons,
+                                             V2Ready::PendingWorkMask(), ended);
+                }
+                V2Ready::PreparePass(*this);
             }
-            V2Ready::PreparePass(*this);
         }
         const bool ok = V2Ready::Available() &&
                         V2Ready::RecordAllowed(*pipeline, ready_inv_epoch, ready_req_seq);
@@ -667,19 +691,29 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     CutPendingPassBefore(state);
     ph_begin.End();
     V2Ready::DrawPhases::Phase ph_vertex{ready_cpu, V2Ready::PhB_Vertex};
+    // BB_V2_READY_B_COUNTERS: the vertex sub-phases cost nothing in the normal build.
+    V2Ready::DrawPhases* const vtx_cpu =
+        V2Ready::PrepareCountersEnabled() ? &ready_cpu : nullptr;
+    static const bool vertex_trim = bb_env_on("BB_V2_READY_B_VERTEX_TRIM");
 
     // BB_V2_READY_VERTEX_PULL: the vertex module loads its attributes itself; no vertex buffer
     // is resolved, bound or noted for this draw.
     const bool vertex_pulled = pipeline->VertexPulled();
     if (vertex_pulled) {
         ctx.vertex_binds.num_buffers = 0;
-        W().in_place_streams.clear();
+        if (!vertex_trim || VertexInPlaceDiag()) {
+            // Only the in-place diagnostic reads the list; a pulled draw binds no streams, so
+            // without the diagnostic a leftover of the thread's previous draw is not needed.
+            W().in_place_streams.clear();
+        }
         if (is_indexed && !inputs_resolved) {
+            V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexIndex};
             ResolveIndexBuffer(index_offset, ctx);
         }
     } else if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared, ctx);
         if (is_indexed) {
+            V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexIndex};
             ResolveIndexBuffer(index_offset, ctx);
         }
     }
@@ -718,11 +752,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     if (vertex_pulled) {
         V2VertexPull::NoteDraw();
+        V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexInput};
         V2VertexPull::EnsureVertexInput(scheduler, instance.IsVertexInputDynamicState());
     } else {
         EmitVertexBuffers(ctx);
     }
     if (is_indexed) {
+        V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexEmit};
         EmitIndexBuffer(ctx);
     }
     if (VertexInPlaceDiag() && !W().in_place_streams.empty()) {

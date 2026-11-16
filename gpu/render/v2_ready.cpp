@@ -31,9 +31,11 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready_cpu.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/info.h"
 #include "shader/profile.h"
+#include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/staging_pool.h"
 // After the Vulkan headers of the video core (their configuration).
@@ -170,6 +172,36 @@ std::atomic<u64> stat_misses{0};
 std::mutex reason_mutex;
 std::map<std::string, u64> fallback_reasons;
 ReadyVerifyMiss last_verify_miss{};
+
+// BB_V2_READY_B_COUNTERS: the cost of PreparePass and why each call happened. The atomics are
+// only touched behind BCounters(); Print exchanges them per frame-stats window.
+bool BCounters() {
+    static const bool on = bb_env_on("BB_V2_READY_B_COUNTERS");
+    return on;
+}
+struct PrepareCallCounters {
+    std::atomic<u64> calls[u32(PrepareSite::Count)]{};
+    std::atomic<u64> ended_pass[u32(PrepareSite::Count)]{};
+    std::atomic<u64> not_rendering[u32(PrepareSite::Count)]{};
+    std::atomic<u64> will_begin[u32(PrepareSite::Count)]{};
+    std::atomic<u64> pending[u32(PrepareSite::Count)]{};
+    std::atomic<u64> epoch[u32(PrepareSite::Count)]{};
+    std::atomic<u64> pending_bits[5]{};
+    std::atomic<u64> layer_updated{0};
+    std::atomic<u64> published_slots{0};
+    std::atomic<u64> flush_work{0};
+    std::atomic<u64> barriers{0};
+    std::atomic<u64> idle_calls{0};
+    std::atomic<u64> ticks_layer{0};
+    std::atomic<u64> ticks_publish{0};
+    std::atomic<u64> ticks_flush{0};
+    std::atomic<u64> ticks_barrier{0};
+};
+PrepareCallCounters prepare_counters;
+
+void AddTicks(std::atomic<u64>& counter, u64 start) noexcept {
+    counter.fetch_add(CpuNow() - start, std::memory_order_relaxed);
+}
 
 void UpdatePendingFlushFlagLocked(State& s) noexcept {
     const bool work = s.dirty_any || s.epoch_dirty || s.mask_dirty || s.table_needs_zero ||
@@ -816,6 +848,30 @@ bool HasPendingWork() noexcept {
     return s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending();
 }
 
+u32 PendingWorkMask() noexcept {
+    if (!Available()) {
+        return 0;
+    }
+    const State& s = *state;
+    u32 mask = 0;
+    if (s.dirty_or_pending_flush.load(std::memory_order_acquire)) {
+        mask |= PendingDirtyFlush;
+    }
+    if (s.has_pending_admissions.load(std::memory_order_acquire)) {
+        mask |= PendingAdmissions;
+    }
+    if (s.modified_images_pending.load(std::memory_order_acquire)) {
+        mask |= PendingModifiedImages;
+    }
+    if (s.runtime != nullptr && s.runtime->HasPendingWrites()) {
+        mask |= PendingRuntimeWrites;
+    }
+    if (s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending()) {
+        mask |= PendingPageTable;
+    }
+    return mask;
+}
+
 bool NeedsEpochSync() noexcept {
     if (!Available()) {
         return false;
@@ -1040,9 +1096,9 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
     }
 }
 
-void FlushDirtyTables(bool inside_pass) {
+bool FlushDirtyTables(bool inside_pass) {
     if (!Available() || inside_pass) {
-        return;
+        return false;
     }
     State& s = *state;
     static constexpr u64 ImgBucketBytes = u64(ReadyImageWays) * sizeof(ReadyImageEntry);
@@ -1052,7 +1108,7 @@ void FlushDirtyTables(bool inside_pass) {
     ReclaimRetiredLocked(s);
     EnsureEpochLocked(s);
     if (s.context_unavailable) {
-        return;
+        return false;
     }
     if (!s.dirty_any && !s.epoch_dirty && !s.mask_dirty && !s.table_needs_zero &&
         !s.image_table_needs_realloc && !s.sampler_table_needs_realloc) {
@@ -1062,8 +1118,9 @@ void FlushDirtyTables(bool inside_pass) {
         const u64 commit_seq = std::max(flushed_seq, staged_seq);
         if (commit_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
             CommitPublishedSeq(commit_seq);
+            return true;
         }
-        return;
+        return false;
     }
 
     const u64 image_bytes = u64(s.image_sets) * ImgBucketBytes;
@@ -1080,7 +1137,7 @@ void FlushDirtyTables(bool inside_pass) {
                 s.context_unavailable = true;
                 s.context_unavailable_atomic.store(true, std::memory_order_release);
                 s.invalidation_epoch.fetch_add(1, std::memory_order_release);
-                return;
+                return false;
             }
         }
         if (s.sampler_table_needs_realloc) {
@@ -1091,7 +1148,7 @@ void FlushDirtyTables(bool inside_pass) {
                 s.context_unavailable = true;
                 s.context_unavailable_atomic.store(true, std::memory_order_release);
                 s.invalidation_epoch.fetch_add(1, std::memory_order_release);
-                return;
+                return false;
             }
         }
         const vk::Device device = s.instance->GetDevice();
@@ -1235,6 +1292,7 @@ void FlushDirtyTables(bool inside_pass) {
     if (commit_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
         CommitPublishedSeq(commit_seq);
     }
+    return true;
 }
 
 void MarkBoundThisPass() noexcept {
@@ -1512,15 +1570,146 @@ bool PreparePass(Rasterizer& rasterizer) {
     if (!Available()) {
         return false;
     }
+    const bool counters = BCounters();
     bool updated = false;
+    const u64 t0 = counters ? CpuNow() : 0;
     state->buffer_cache->LayerPrepareReadyPageTable(&updated);
-    rasterizer.PublishReadyResources();
-    FlushDirtyTables(false);
+    const u64 t1 = counters ? CpuNow() : 0;
+    const u32 slots = rasterizer.PublishReadyResources();
+    const u64 t2 = counters ? CpuNow() : 0;
+    const bool flushed = FlushDirtyTables(false);
+    const u64 t3 = counters ? CpuNow() : 0;
     const bool barrier = updated || state->runtime->HasPendingWrites();
     if (barrier) {
         state->runtime->FlushBarriers();
     }
+    if (counters) {
+        AddTicks(prepare_counters.ticks_layer, t0);
+        AddTicks(prepare_counters.ticks_publish, t1);
+        AddTicks(prepare_counters.ticks_flush, t2);
+        AddTicks(prepare_counters.ticks_barrier, t3);
+        if (updated) {
+            prepare_counters.layer_updated.fetch_add(1, std::memory_order_relaxed);
+        }
+        prepare_counters.published_slots.fetch_add(slots, std::memory_order_relaxed);
+        if (flushed) {
+            prepare_counters.flush_work.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (barrier) {
+            prepare_counters.barriers.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!updated && slots == 0 && !flushed && !barrier) {
+            prepare_counters.idle_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     return barrier;
+}
+
+void NotePrepareCall(PrepareSite site, u32 reasons, u32 pending_masks, bool ended_pass) noexcept {
+    if (!BCounters()) {
+        return;
+    }
+    const u32 index = u32(site);
+    if (index >= u32(PrepareSite::Count)) {
+        return;
+    }
+    prepare_counters.calls[index].fetch_add(1, std::memory_order_relaxed);
+    if (ended_pass) {
+        prepare_counters.ended_pass[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallNotRendering) != 0) {
+        prepare_counters.not_rendering[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallWillBegin) != 0) {
+        prepare_counters.will_begin[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallPending) != 0) {
+        prepare_counters.pending[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((reasons & CallEpoch) != 0) {
+        prepare_counters.epoch[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    for (u32 bit = 0; bit < 5; ++bit) {
+        if ((pending_masks & (1u << bit)) != 0) {
+            prepare_counters.pending_bits[bit].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool PrepareCountersEnabled() noexcept {
+    return BCounters();
+}
+
+void PrintPrepareCounters() {
+    if (!BCounters() || !Available()) {
+        return;
+    }
+    const auto take = [](std::atomic<u64>& value) {
+        return value.exchange(0, std::memory_order_relaxed);
+    };
+    std::array<u64, u32(PrepareSite::Count)> calls{}, ended{}, not_rendering{}, will_begin{},
+        pending{}, epoch{};
+    for (u32 i = 0; i < u32(PrepareSite::Count); ++i) {
+        calls[i] = take(prepare_counters.calls[i]);
+        ended[i] = take(prepare_counters.ended_pass[i]);
+        not_rendering[i] = take(prepare_counters.not_rendering[i]);
+        will_begin[i] = take(prepare_counters.will_begin[i]);
+        pending[i] = take(prepare_counters.pending[i]);
+        epoch[i] = take(prepare_counters.epoch[i]);
+    }
+    std::array<u64, 5> bits{};
+    for (u32 i = 0; i < bits.size(); ++i) {
+        bits[i] = take(prepare_counters.pending_bits[i]);
+    }
+    const u64 layer_updated = take(prepare_counters.layer_updated);
+    const u64 published = take(prepare_counters.published_slots);
+    const u64 flush_work = take(prepare_counters.flush_work);
+    const u64 barriers = take(prepare_counters.barriers);
+    const u64 idle = take(prepare_counters.idle_calls);
+    const u64 ticks_layer = take(prepare_counters.ticks_layer);
+    const u64 ticks_publish = take(prepare_counters.ticks_publish);
+    const u64 ticks_flush = take(prepare_counters.ticks_flush);
+    const u64 ticks_barrier = take(prepare_counters.ticks_barrier);
+    static u64 last_ready = 0;
+    const u64 ready = stat_draws_ready.load(std::memory_order_relaxed);
+    const u64 ready_delta = ready - last_ready;
+    last_ready = ready;
+    const u64 total_calls = calls[0] + calls[1] + calls[2];
+    if (total_calls == 0) {
+        return;
+    }
+    const double hz = double(TscHz());
+    // ns/call of each step: the tick sums cover every call (each step timed once per call).
+    const auto ns_step = [hz](u64 ticks) {
+        return hz > 0.0 ? 1e9 * double(ticks) / hz : 0.0;
+    };
+    std::printf("Ready B prepare: %llu calls, %llu Ready draws (%.2f per draw); ended pass %llu "
+                "(gate %llu, begin %llu); sites begin/gate/frame %llu/%llu/%llu\n",
+                (unsigned long long)total_calls, (unsigned long long)ready_delta,
+                ready_delta != 0 ? double(total_calls) / double(ready_delta) : 0.0,
+                (unsigned long long)(ended[0] + ended[1] + ended[2]),
+                (unsigned long long)ended[1], (unsigned long long)ended[0],
+                (unsigned long long)calls[0], (unsigned long long)calls[1],
+                (unsigned long long)calls[2]);
+    std::printf("  reasons begin nr/wb/pend/epoch %llu/%llu/%llu/%llu; gate %llu/%llu/%llu/%llu; "
+                "frame %llu/%llu/%llu/%llu; pending bits dirty/adm/mod/writes/pt %llu/%llu/%llu/%llu/%llu\n",
+                (unsigned long long)not_rendering[0], (unsigned long long)will_begin[0],
+                (unsigned long long)pending[0], (unsigned long long)epoch[0],
+                (unsigned long long)not_rendering[1], (unsigned long long)will_begin[1],
+                (unsigned long long)pending[1], (unsigned long long)epoch[1],
+                (unsigned long long)not_rendering[2], (unsigned long long)will_begin[2],
+                (unsigned long long)pending[2], (unsigned long long)epoch[2],
+                (unsigned long long)bits[0], (unsigned long long)bits[1],
+                (unsigned long long)bits[2], (unsigned long long)bits[3],
+                (unsigned long long)bits[4]);
+    std::printf("  work: layer updated %llu, published slots %llu, flush %llu, barrier %llu, "
+                "idle %llu; ns/call layer %.0f publish %.0f flush %.0f barrier %.0f\n",
+                (unsigned long long)layer_updated, (unsigned long long)published,
+                (unsigned long long)flush_work, (unsigned long long)barriers,
+                (unsigned long long)idle, ns_step(ticks_layer) / double(total_calls),
+                ns_step(ticks_publish) / double(total_calls),
+                ns_step(ticks_flush) / double(total_calls),
+                ns_step(ticks_barrier) / double(total_calls));
 }
 
 void OnFrameBoundary(Rasterizer& rasterizer) {
@@ -1537,8 +1726,12 @@ void OnFrameBoundary(Rasterizer& rasterizer) {
         (void)HarvestVerifyMisses();
     }
     if (HasPendingWork()) {
-        if (state->scheduler != nullptr && state->scheduler->IsRendering()) {
+        const bool ended = state->scheduler != nullptr && state->scheduler->IsRendering();
+        if (ended) {
             state->scheduler->EndRendering();
+        }
+        if (BCounters()) {
+            NotePrepareCall(PrepareSite::Frame, CallPending, PendingWorkMask(), ended);
         }
         (void)PreparePass(rasterizer);
     }

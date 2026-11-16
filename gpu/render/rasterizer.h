@@ -392,7 +392,8 @@ public:
     [[nodiscard]] bool PostQueued() const {
         return post_thread && !post_thread->Idle();
     }
-    void PublishReadyResources();
+    /// Publishes pending Ready admissions/modified images; returns how many slots it handled.
+    u32 PublishReadyResources();
     void PublishReadySubmissionInOrder();
 
 private:

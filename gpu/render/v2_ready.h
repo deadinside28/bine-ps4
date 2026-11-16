@@ -110,7 +110,8 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
 
 /// Uploads dirty GPU table buckets and updates control metadata. Must be called outside an
 /// active Vulkan render pass; `inside_pass = true` defers the copy to the next pass boundary.
-void FlushDirtyTables(bool inside_pass = false);
+/// Returns true when the call recorded an upload or published a sequence.
+bool FlushDirtyTables(bool inside_pass = false);
 
 /// Marks that at least one Ready pipeline draw was recorded in the current pass.
 void MarkBoundThisPass() noexcept;
@@ -148,6 +149,30 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots);
 /// memory barrier was emitted or tables were updated.
 bool PreparePass(Rasterizer& rasterizer);
 void OnFrameBoundary(Rasterizer& rasterizer);
+
+/// BB_V2_READY_B_COUNTERS: where PreparePass was called and what it found.
+enum class PrepareSite : u32 { BeginDraw = 0, Gate, Frame, Count };
+/// Bits of PendingWorkMask(), the per-source breakdown of HasPendingWork().
+enum PendingWorkBits : u32 {
+    PendingDirtyFlush = 1u << 0,
+    PendingAdmissions = 1u << 1,
+    PendingModifiedImages = 1u << 2,
+    PendingRuntimeWrites = 1u << 3,
+    PendingPageTable = 1u << 4,
+};
+/// Reasons recorded with a call: the three conditions of the call sites, as bits.
+enum PrepareCallReason : u32 {
+    CallNotRendering = 1u << 0,
+    CallWillBegin = 1u << 1,
+    CallPending = 1u << 2,
+    CallEpoch = 1u << 3,
+};
+[[nodiscard]] u32 PendingWorkMask() noexcept;
+void NotePrepareCall(PrepareSite site, u32 reasons, u32 pending_masks, bool ended_pass) noexcept;
+/// BB_V2_READY_B_COUNTERS is on (call sites avoid the counter work otherwise).
+[[nodiscard]] bool PrepareCountersEnabled() noexcept;
+/// Prints the counters of the window since the last call (BB_SECTIONS; per frame stats window).
+void PrintPrepareCounters();
 
 void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] bool SceneMipBiasActive() noexcept;

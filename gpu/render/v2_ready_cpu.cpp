@@ -105,5 +105,21 @@ void PrintCpuSummary() {
         std::printf(" other %.0fns %.1f%%\n", ns(other) / double(samples[CpuB]),
                     total > 0.0 ? 100.0 * double(other) / total : 0.0);
     }
+    // The pulled draw's remaining vertex work: its index resolve/emit and the empty vertex
+    // input (BB_V2_READY_B_COUNTERS; the sub-phases are not collected otherwise).
+    if (samples[CpuB] != 0 && ticks[PhB_Vertex] != 0) {
+        const double total = double(ticks[PhB_Vertex]);
+        u64 children = 0;
+        std::printf("Ready CPU B vertex");
+        for (u32 phase = PhB_VertexSubFirst; phase < PhB_VertexSubEnd; ++phase) {
+            const double share = total > 0.0 ? 100.0 * double(ticks[phase]) / total : 0.0;
+            std::printf(" %s %.0fns %.1f%% |", CpuPhaseNames[phase],
+                        ns(ticks[phase]) / double(samples[CpuB]), share);
+            children += ticks[phase];
+        }
+        const u64 other = ticks[PhB_Vertex] > children ? ticks[PhB_Vertex] - children : 0;
+        std::printf(" other %.0fns %.1f%%\n", ns(other) / double(samples[CpuB]),
+                    total > 0.0 ? 100.0 * double(other) / total : 0.0);
+    }
 }
 } // namespace Vulkan::V2Ready
