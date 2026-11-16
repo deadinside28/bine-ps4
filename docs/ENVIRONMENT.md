@@ -439,7 +439,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (371)
+## Diagnostics (372)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -587,6 +587,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_OBSERVE` | =1: submitted command buffers checked against the hooked API calls' packets |
 | `BB_GNM_RACE_STACKS` | =1: call stacks of racing Gnm command buffer writers |
 | `BB_GNM_SHADOW` | =1: draw state from hooked libGnm calls, compared with the PM4 register state |
+| `BB_GNM_TABLE` | =name: force the libGnm build table whose name contains this text instead of picking it by matching prologues |
 | `BB_GNM_TRACE` | =offset[:count]: arguments, caller and packets of that Gnm function |
 | `BB_GNM_WRITES_TRACE` | =1: recent Gnm builders overlapping a bad submitted buffer |
 | `BB_GPU_LOG` | =trace / debug / info / warning / error: GPU layer log level |

@@ -11,8 +11,9 @@
 
 namespace BbGnmHooks {
 /// Patches the image (the loader calls it once, before any game code runs, while the image is
-/// still writable). Each entry is checked byte for byte against the 1.09 eboot.
-void PatchImage(unsigned char* image, std::uint64_t size);
+/// still writable). Picks the libGnm build table whose prologues match the image and checks
+/// every entry byte for byte.
+void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk);
 
 /// BB_GNM_OBSERVE=1: checks a submitted command buffer against the packets the hooked API calls
 /// wrote (the submitting thread; statistics in the census report).
