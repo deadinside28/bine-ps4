@@ -810,7 +810,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITE_SHADOWS` | =1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured) |
 | `BB_WRITE_SHADOW_TRACE` | =1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines) |
 | `BB_WRITE_TRAP` | =addr[:size]: page protection instead of a hardware watchpoint on that guest range (default 4 bytes): each storing instruction is named once with registers and the game's call chain, and a store that leaves a large value there prints it; other threads keep running |
-| `BB_WRITE_TRAP_DUMP` | =reg+offset,...: with BB_WRITE_TRAP, a qword at each place (e.g. rbx+0xa0,rbx+0x90) printed for every first store and every large value |
+| `BB_WRITE_TRAP_DUMP` | =reg+offset[@{+/-}offset],...: with BB_WRITE_TRAP, a qword at each place (e.g. rbx+0xa0, r15+0xf0@+0x28 for one indirection) printed for every first store and every large value; a page the CPU cannot touch then is read through the guest backing copy |
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |
 | `BB_ZERO_SCAN` | =seconds: that long after the first mapping, how much direct memory is zero |
 
