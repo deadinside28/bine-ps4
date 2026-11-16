@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (322)
+## Tuning (323)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -398,6 +398,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_B_STEP_GATE` | =0 (default 1): disable it. Default on: each V2Ready::PreparePass step runs only when its own cheap pending flag says it has work: the page table when the layer has pending maps/traps/uploads, Ready publication when a TId/SId admission or a modified/written image waits, the dirty-table flush when a bucket or the epoch changed |
 | `BB_V2_READY_B_VERTEX_TRIM` | =0 (default 1): disable it. Default on: a pulled Ready vertex draw skips the per-draw in-place-stream list reset (only the in-place diagnostic reads it); the vertex-buffer count is still reset so a stale binding cannot rebase firstVertex |
 | `BB_V2_READY_CE_RANGE` | =1 (default 0, with BB_V2_READY, only while the Ready range table is live - BB_V2_READY_WRITE_WAIT=1 and no BB_PASS_POOL=stream; otherwise ignored, the old whole-packet wait stays): a constant RAM dump waits for the newest queued Ready draw whose recorded read ranges (SRT roots, constants, V# buffers, vertex pulls) overlap the dumped bytes, not for the tick of the newest packet with a Ready stage; an unresolved read still waits for that whole packet |
+| `BB_V2_READY_DRAW_POOL` | =shadow (default off): dry run of the Ready draw pool (stage 2b-2a); the libGnm record builds a RecordedPass per pass (signature, start, ordered draws with the GraphicsPipelineKey of the admission slot and the draw arguments), a read-only PipelineCache lookup resolves each key without compiling or waiting, and stage B's pipeline pointer is joined per packet/submission stamp; reports the share of whole passes in the pool's future class, the pipeline-pointer match and the producer/search cost; writes no commands (also turns the Ready pass/key capture on) |
 | `BB_V2_READY_IMAGELESS_CP` | =1 (default 0, with BB_V2_READY): image-less Ready variants are candidates in the command-processor scan as well; the scan checks their SRT roots and publishes the draw slot that the image-less Ready selection already uses |
 | `BB_V2_READY_IMAGES` | =0/1 (default 1 when BB_V2_READY is active): allow admitted pre-registered sampled images/samplers on Ready draws; =0 restricts Ready to the image-less subset |
 | `BB_V2_READY_SCAN_ASYNC` | =1/on/true (=2 or verify also accepted; default 0, with BB_V2_READY): the command processor's Ready admission scan runs on its own worker thread; the game's submission thread only queues the submission's command buffer (kept alive by the port's per-submission copy) and stage A waits by submission number. =verify: the old synchronous scan stays authoritative and a second, record-only scan on the worker compares the admission decisions; mismatches are counted and printed. With BB_V2_READY_TRAP_TABLES the plain =1 falls back to the synchronous scan: the traps must be armed before the submission returns |

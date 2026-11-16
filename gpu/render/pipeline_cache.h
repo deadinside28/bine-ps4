@@ -228,6 +228,13 @@ public:
                                                 const PreparedDraw* bine_prepared = nullptr,
                                                 bool bine_indirect = false);
 
+    /// BB_V2_READY_DRAW_POOL=shadow: a read-only lookup of a pipeline by key, for a producer that
+    /// must not compile and must not wait for a compile. Takes the graphics map's shared lock
+    /// without blocking; null when the key is not in the map (or `busy` when a writer holds the
+    /// lock: the caller counts a fallback for that draw).
+    [[nodiscard]] const GraphicsPipeline* FindGraphicsPipeline(const GraphicsPipelineKey& bine_key,
+                                                               bool* bine_busy = nullptr) const;
+
     /// Worker side of draw preparation: selects the pipeline key for `sel.regs` without
     /// creating anything. False when a program or permutation does not exist yet.
     bool PrepareGraphicsPipeline(PipelineSelection& bine_sel);
@@ -478,6 +485,9 @@ private:
     tsl::robin_map<ComputePipelineKey,
                    std::unique_ptr<ComputePipeline, std::default_delete<ComputePipeline>>>
         compute_pipelines;
+    /// Writers (compile, preload, clear) take it exclusively; BB_V2_READY_DRAW_POOL's producer
+    /// reads under a shared, non-blocking lock so a compile never stalls the fold thread.
+    mutable std::shared_mutex graphics_mutex;
     tsl::robin_map<GraphicsPipelineKey,
                    std::unique_ptr<GraphicsPipeline, std::default_delete<GraphicsPipeline>>>
         graphics_pipelines;

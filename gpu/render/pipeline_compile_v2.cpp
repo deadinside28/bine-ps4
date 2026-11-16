@@ -17,7 +17,6 @@
 
 #include "bbport_sections.h"
 #include "common/hash.h"
-#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
@@ -182,21 +181,9 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.ready_force_degamma = generated.ready_force_degamma;
     compiled.ready_resources = std::move(generated.ready_resources);
     compiled.elided_tcs_factors = generated.elided_tcs_factors;
-    if (ready && info.pgm_base != 0) {
-        BbGnmReady::PublishReadyStage({
-            .pgm_addr = info.pgm_base,
-            .pgm_hash = info.pgm_hash,
-            .sw_stage = u32(info.sw_stage),
-            .stage_state = stage_state,
-            .root_ptr_mask = compiled.ready_root_mask,
-            .root_read_bytes = compiled.ready_root_bytes,
-            .sharp_ud_mask = compiled.ready_sharp_ud_mask,
-            .force_degamma = compiled.ready_force_degamma,
-            .has_images = !compiled.ready_resources.empty(),
-            .ready = true,
-            .resources = compiled.ready_resources,
-        });
-    }
+    // BB_GNM_READY_CAPTURE_KEY / BB_V2_READY_DRAW_POOL: publication is not here. Translation
+    // happens before the draw-time gates, and a variant published here could name a pulled stage
+    // the gates then refuse. PipelineCache::ReadyModule publishes the variant that passed them.
     std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, std::move(compiled));
 }
