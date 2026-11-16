@@ -1237,6 +1237,39 @@ int main() {
             BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Off);
         }
 
+        // 3e) The TRAP_TABLES fallback scans the submission synchronously while the env still
+        // says Async. The draw must not wait for a queue stamp that was never queued: the gate
+        // follows the mode the submission actually took.
+        {
+            const u64 jobs_before = BbGnmReady::GetSummary().scan_jobs;
+            BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Off);
+            std::vector<u32> fallback_sub;
+            PutPacket(fallback_sub, 0x12, &clear_body, 1);
+            const size_t vs_f = fallback_sub.size();
+            PutShader(fallback_sub, 0x48, kVsBase, vs_ud);
+            const size_t ps_f = fallback_sub.size();
+            PutShader(fallback_sub, 0x08, kPsBase, ready_ps_ud);
+            const size_t draw_f = fallback_sub.size();
+            PutDrawIndex2(fallback_sub);
+            const u64 fallback_base = reinterpret_cast<u64>(fallback_sub.data());
+            BbGnmReady::NoteLibSetReg(fallback_base + vs_f * sizeof(u32));
+            BbGnmReady::NoteLibSetReg(fallback_base + ps_f * sizeof(u32));
+            BbGnmReady::ObserveSubmission(fallback_sub.data(), fallback_sub.size(), fallback_base,
+                                          109);
+            Check(BbGnmReady::GetSummary().scan_jobs == jobs_before,
+                  "fallback scan queued a job");
+            // The stamp itself was never queued: this is what a wait would hang on (here it
+            // returns false at once, which the old gate turned into a rejected draw).
+            Check(!BbGnmReadyQueue::WaitForStamp(109), "fallback scan queued the stamp");
+            // The env's mode, not the submission's: this is what the gate must not trust.
+            BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Async);
+            Vulkan::V2Ready::CommitPublishedSeq(max_seq + 2000000u);
+            Check(BbGnmReady::BeginDraw(fallback_base + draw_f * sizeof(u32), 109),
+                  "fallback scan: the draw waited for a stamp that was never queued");
+            BbGnmReady::EndDraw();
+            BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Off);
+        }
+
         // 4) Turning Ready off disables admission.
         BbGnmReady::SetWantedForTest(0);
         BbGnmReady::ResetForTest();
