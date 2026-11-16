@@ -443,7 +443,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (378)
+## Diagnostics (379)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -592,6 +592,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_RACE_STACKS` | =1: call stacks of racing Gnm command buffer writers |
 | `BB_GNM_READY_CAPTURE` | =shadow: record each draw as a delta of its command buffer on the game thread, stitch the deltas in submission order at submit and compare the full record with the PM4 state at every Ready-admitted draw (off by default, no cost) |
 | `BB_GNM_READY_CAPTURE_ASYNC` | =1: queue the submission's command buffer and stitch it on the capture's worker thread; the game thread only enqueues (needs BB_GNM_READY_CAPTURE=shadow) |
+| `BB_GNM_READY_CAPTURE_PASS` | =shadow: join the recorded draws and stream events with stage B by packet address and submission stamp and report the pass boundaries, pass signatures and pipeline keys both sides would cut (also turns the capture on; off by default) |
 | `BB_GNM_READY_PROBE` | =1: Ready-draw coverage probe: every libGnm command buffer method is captured, only draws BbGnmReady admitted are counted, per field group (programs, user data, blend, depth, raster, vertex/index, targets, viewport/scissor, draw args) |
 | `BB_GNM_SHADOW` | =1: draw state from hooked libGnm calls, compared with the PM4 register state |
 | `BB_GNM_TABLE` | =name: force the libGnm build table whose name contains this text instead of picking it by matching prologues |

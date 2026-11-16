@@ -6,6 +6,7 @@
 // that block with its own registers at each direct draw and reports the differences.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 
@@ -67,6 +68,56 @@ void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t gu
 /// GPU thread, before decoding a submission: waits until the queue has folded it (no-op when the
 /// capture is off or synchronous; bounded so a missed job cannot park the command processor).
 void WaitSubmission(std::uint64_t stamp);
+
+// ---- BB_GNM_READY_CAPTURE_PASS=shadow: the recorded pass stream ---------------------------------
+//
+// The fold hands the consumer (gpu/render/ready_pass_shadow.cpp) the draws and the ordered stream
+// events of every submission, with the target registers a pass cut is made from. The render side
+// registers the sinks; the shadow test and every run without the flag leave them null, and the
+// fold costs one relaxed load per packet.
+
+/// The classes of the packets that are not draws. A task packet ends the pass stage B counts (the
+/// pool's NoteTask); a boundary task also ends the pool's segment; the others only name the
+/// stream position (`barrier`: an ordered memory operation the recording does not fold).
+enum PassEventClass : std::uint32_t {
+    PassEventTask = 1,     ///< a packet the command processor turns into a task (any kind)
+    PassEventClear = 2,    ///< CLEAR_STATE: registers only, no task
+    PassEventBarrier = 3,  ///< an ordered memory packet with no draw-pipe task (ACQUIRE/WAIT/...)
+    PassEventLabel = 4,    ///< a guest marker, no task
+    PassEventDispatch = 5, ///< a dispatch, no task
+    PassEventZpass = 6,    ///< ZPASS_DONE: a task only while the port translates occlusion queries
+};
+
+struct PassDraw {
+    std::uint64_t packet = 0; ///< guest address of the draw packet (the stage B join key)
+    std::uint64_t stamp = 0;  ///< the submission
+    std::uint64_t vs_pgm = 0; ///< PGM address of the vertex program (from the recorded registers)
+    std::uint64_t ps_pgm = 0;
+    std::uint32_t color_mask = 0;
+    std::array<std::uint32_t, 8 * 11> color{}; ///< CB_COLORn_BASE..FMASK_SLICE, 11 a target
+    std::array<std::uint32_t, 8> depth{};      ///< DB_Z_INFO..DB_DEPTH_SLICE
+    std::array<std::uint32_t, 8> blend{};      ///< CB_BLEND0_CONTROL..7
+    std::uint32_t color_control = 0;           ///< CB_COLOR_CONTROL
+    std::uint32_t shader_mask = 0;             ///< CB_SHADER_MASK
+    std::uint32_t primitive = 0;               ///< VGT_PRIMITIVE_TYPE
+    std::array<std::uint32_t, 6> raster{};     ///< PA_CL_CLIP_CNTL..PA_SC_MODE_CNTL_0
+    bool ready = false; ///< the fold published a Ready record for this draw
+};
+
+struct PassEvent {
+    std::uint64_t packet = 0;
+    std::uint64_t stamp = 0;
+    std::uint32_t op = 0;
+    std::uint32_t cls = 0;      ///< PassEventClass
+    bool boundary = false;
+};
+
+using PassDrawSink = void (*)(const PassDraw&);
+using PassEventSink = void (*)(const PassEvent&);
+
+/// BB_GNM_READY_CAPTURE_PASS=shadow (read once). Also turns the capture itself on.
+bool PassWanted();
+void SetPassSink(PassDrawSink draw, PassEventSink event);
 
 /// GPU thread, when the command processor applies a register packet: remembers the packet address
 /// so a mismatch can name the API function that last wrote the register (BB_GNM_OBSERVE).
