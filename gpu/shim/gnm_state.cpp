@@ -490,8 +490,8 @@ void ResetCapture(CaptureState& cap) {
 // submission folds the call-written ranges in stream order (the command processor's order) and
 // materializes a record only where Ready admitted the draw.
 
-constexpr u32 kCaptureGens = 3;
-constexpr u32 kCaptureMarkers = 2048;
+constexpr u32 kCaptureGens = 8;
+constexpr u32 kCaptureMarkerSlots = 1u << 16;
 constexpr u32 kCaptureExtras = 16;
 
 struct CaptureMarker {
@@ -501,6 +501,46 @@ struct CaptureMarker {
     u16 op = 0;
     u8 kind = 0;
 };
+
+/// Draw packets the hooked calls wrote, keyed by their guest address. A generation can be
+/// evicted long before its block is submitted; the arguments of a draw must survive that, and
+/// a global table also serves the fallback fold of a submission no generation covers.
+std::array<CaptureMarker, kCaptureMarkerSlots> capture_marker_ring{};
+std::array<std::atomic<u32>, kCaptureMarkerSlots> capture_marker_index{};
+std::atomic<u32> capture_marker_serial{0};
+
+inline u32 MarkerHash(u64 packet) {
+    return u32((packet >> 2) * 0x9E3779B1u >> 16) & (kCaptureMarkerSlots - 1);
+}
+
+void MarkDrawPacket(u64 packet, u32 op, u32 kind, u32 count, u64 addr) {
+    const u32 slot = capture_marker_serial.fetch_add(1, std::memory_order_relaxed) &
+                     (kCaptureMarkerSlots - 1);
+    CaptureMarker& marker = capture_marker_ring[slot];
+    marker.packet = packet;
+    marker.op = u16(op);
+    marker.kind = u8(kind);
+    marker.count = count;
+    marker.addr = addr;
+    capture_marker_index[MarkerHash(packet)].store(slot + 1, std::memory_order_release);
+}
+
+const CaptureMarker* FindMarker(u64 packet) {
+    const u32 base = MarkerHash(packet);
+    for (u32 probe = 0; probe < 4; ++probe) {
+        const u32 packed = capture_marker_index[(base + probe) &
+                                                (kCaptureMarkerSlots - 1)]
+                               .load(std::memory_order_acquire);
+        if (packed == 0) {
+            return nullptr;
+        }
+        const CaptureMarker& marker = capture_marker_ring[packed - 1];
+        if (marker.packet == packet) {
+            return &marker;
+        }
+    }
+    return nullptr;
+}
 
 struct CaptureExtra {
     u64 at = 0; ///< fold this block when the stream reaches this address (allocateFromCommandBuffer)
@@ -514,13 +554,11 @@ struct CaptureGen {
     u64 hi = 0;     ///< end of the last address a hooked call wrote
     u64 cursor = 0; ///< folded up to here
     u64 generation = 0;
-    u32 marker_count = 0;
     u32 extra_count = 0;
     u32 extra_pos = 0;
     std::atomic<bool> used{false}; ///< release after the fields are initialized; acquire to read
     bool started = false;
     State state;
-    CaptureMarker markers[kCaptureMarkers];
     CaptureExtra extras[kCaptureExtras];
 };
 
@@ -1198,7 +1236,6 @@ DcbState* FindDcb(u64 cb) {
             ResetCapture(dcb.capture);
             for (CaptureGen& gen : dcb.v2) {
                 gen.used.store(false, std::memory_order_relaxed);
-                gen.marker_count = 0;
                 gen.extra_count = 0;
                 gen.extra_pos = 0;
                 gen.started = false;
@@ -1797,23 +1834,13 @@ std::atomic<u64> capture_v2_draws{0};
 std::atomic<u64> capture_v2_nomarker{0};
 std::atomic<u64> capture_v2_late{0};
 std::atomic<u64> capture_v2_gen_bad{0};
-
-const CaptureMarker* FindMarker(const CaptureGen& gen, u64 packet) {
-    u32 lo = 0;
-    u32 hi = gen.marker_count;
-    while (lo < hi) {
-        const u32 mid = (lo + hi) / 2;
-        if (gen.markers[mid].packet < packet) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if (lo < gen.marker_count && gen.markers[lo].packet == packet) {
-        return &gen.markers[lo];
-    }
-    return nullptr;
-}
+std::atomic<u64> capture_v2_fallbacks{0};
+std::atomic<u64> capture_v2_indirect{0};
+// Diagnostics while the v2 path is being brought up: a few bounded samples of the decisions.
+std::atomic<u64> capture_v2_gen_shown{0};
+std::atomic<u64> capture_v2_submit_shown{0};
+std::atomic<u64> capture_v2_lookup_shown{0};
+std::atomic<u64> capture_v2_miss_shown{0};
 
 /// The block a call wrote. The header's begin (+0x00) is the block start while it is current;
 /// when the engine has already reserved the next 256-KiB block it points ahead of the write
@@ -1854,7 +1881,6 @@ CaptureGen* FindCaptureGen(DcbState& dcb, u64 before, u64 after, u64 hdr) {
         capture_v2_evicted.fetch_add(1, std::memory_order_relaxed);
     }
     gen->used.store(false, std::memory_order_relaxed);
-    gen->marker_count = 0;
     gen->extra_count = 0;
     gen->extra_pos = 0;
     gen->started = false;
@@ -1878,11 +1904,27 @@ CaptureGen* FindCaptureGen(DcbState& dcb, u64 before, u64 after, u64 hdr) {
     gen->cursor = base;
     gen->used.store(true, std::memory_order_release);
     capture_v2_new_gens.fetch_add(1, std::memory_order_relaxed);
+    if (capture_v2_gen_shown.fetch_add(1, std::memory_order_relaxed) < 24) {
+        std::fprintf(stderr,
+                     "capture: v2 gen %llu hdr %#llx before %#llx after %#llx base %#llx "
+                     "range %#llx..%#llx evicted %d\n",
+                     (unsigned long long)gen->generation, (unsigned long long)hdr,
+                     (unsigned long long)before, (unsigned long long)after,
+                     (unsigned long long)base, (unsigned long long)gen->lo,
+                     (unsigned long long)gen->hi, int(best != nullptr));
+    }
     return gen;
 }
 
 void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64 before,
                          u64 after) {
+    if (before < 0x10000) {
+        // The call initialised the command buffer (its cmdptr was unset) or the read failed:
+        // there is no written stream to fold, and a block starting at zero would make the
+        // submission fold read address zero. The next call starts the block.
+        capture_v2_no_gen.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     u64 hdr = 0;
     if (cb != 0) {
         std::memcpy(&hdr, reinterpret_cast<const void*>(cb), sizeof(hdr));
@@ -1898,12 +1940,10 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
     if (after > gen->hi) {
         gen->hi = after;
     }
+    // Every hooked call may have written a draw packet: the game emits draws from methods the
+    // probe's offset list does not know, and a state setter can carry one inside its range. The
+    // call's own offset only supplies the arguments of the four draws the SDK names.
     const u32 kind = CaptureDrawKind(offset);
-    if (kind == 0) {
-        return;
-    }
-    // The call's own range carries its draw packet (a draw call may also put INDEX_TYPE/INDEX_BASE
-    // beside it; both are the draw's state and are folded with the stream).
     u32 api_count = 0;
     u64 api_addr = 0;
     if (kind == 1 || kind == 2 || kind == 3) {
@@ -1923,17 +1963,9 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
         }
         const u32 op = (header >> 8) & 0xFF;
         if (IsDraw(op)) {
-            if (gen->marker_count < kCaptureMarkers) {
-                CaptureMarker& marker = gen->markers[gen->marker_count++];
-                marker.packet = at;
-                marker.op = u16(op);
-                marker.kind = u8(kind);
-                marker.count = api_count;
-                marker.addr = api_addr;
-                capture_v2_markers.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                gen->marker_count = kCaptureMarkers; // full: the rest are marker-less draws
-            }
+            // The marker is global: the generation may be evicted before its block is submitted.
+            MarkDrawPacket(at, op, kind, api_count, api_addr);
+            capture_v2_markers.fetch_add(1, std::memory_order_relaxed);
             break;
         }
         at += u64(words) * 4;
@@ -2035,7 +2067,7 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, ReadyLooku
     CaptureDraw draw;
     draw.packet = packet;
     draw.op = u16(op);
-    if (const CaptureMarker* marker = FindMarker(gen, packet)) {
+    if (const CaptureMarker* marker = FindMarker(packet)) {
         draw.addr = marker->addr;
         draw.count = marker->count;
         draw.kind = marker->kind;
@@ -2048,6 +2080,17 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, ReadyLooku
         PublishCaptureRecord(draw, packet, stamp, gen.state);
     } else {
         capture_lookup_false.fetch_add(1, std::memory_order_relaxed);
+        const u64 lshown = capture_v2_lookup_shown.fetch_add(1, std::memory_order_relaxed);
+        if (lshown < 8 || (lshown >= 20000 && lshown < 20008)) {
+            std::fprintf(stderr,
+                         "capture: v2 lookup false at %#llx op %#x stamp %llu no-stamp %d marker "
+                         "%d gen %llu range %#llx..%#llx cursor %#llx\n",
+                         (unsigned long long)packet, (unsigned)op, (unsigned long long)stamp,
+                         ready_lookup != nullptr ? int(ready_lookup(packet, 0)) : -1,
+                         int(FindMarker(packet) != nullptr),
+                         (unsigned long long)gen.generation, (unsigned long long)gen.lo,
+                         (unsigned long long)gen.hi, (unsigned long long)gen.cursor);
+        }
     }
 }
 
@@ -2055,6 +2098,10 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth) {
     u64 at = begin;
     while (at + 8 <= end) {
+        if (at < 0x10000) { // a zero/near-zero block start: the generation never had one
+            capture_v2_gen_bad.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
         if (depth < 2) {
             // A block the game reserved with allocateFromCommandBuffer and filled later is part
             // of the stream at the call that reserved it, not at its own address.
@@ -2087,6 +2134,25 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             break;
         }
         const u32 op = (header >> 8) & 0xFF;
+        if (op == 0x3F && depth < 6 && words >= 4) {
+            // INDIRECT_BUFFER: the command processor executes the called buffer at this stream
+            // position. The engine builds its state blocks on worker command buffers this way;
+            // without following them the folded context keeps the previous pass's registers.
+            const u32* const packet = reinterpret_cast<const u32*>(at);
+            const u64 called = (u64(packet[1]) & ~u64(3)) | (u64(packet[2] & 0xFFFF) << 32);
+            const u32 called_dwords = packet[3] & 0xFFFFFu;
+            if (called >= 0x10000 && called_dwords >= 2 && called_dwords <= (1u << 20)) {
+                const u64 called_end = called + u64(called_dwords) * 4;
+                FoldCaptureRange(gen, called, called_end, called, called_end, stamp, ready_lookup,
+                                 false, depth + 1);
+                capture_v2_indirect.fetch_add(1, std::memory_order_relaxed);
+            }
+            if ((packet[3] & (1u << 20)) != 0) { // chain: the rest of this buffer never runs
+                break;
+            }
+            at += u64(words) * 4;
+            continue;
+        }
         ApplyPacket(gen.state, reinterpret_cast<const u32*>(at), op, words - 2, true);
         if (IsDraw(op) && at >= publish_lo && at < publish_hi) {
             PublishCaptureAt(gen, at, op, stamp, ready_lookup);
@@ -2119,6 +2185,43 @@ CaptureGen* FindCaptureGenForSubmit(u64 lo, u64 hi) {
     return best;
 }
 
+struct SubmissionDraws {
+    u64 draws = 0;
+    u64 ready = 0;
+};
+
+/// Diagnostics only: direct draw packets of a submitted buffer against the Ready admission.
+SubmissionDraws ScanSubmissionDraws(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
+    SubmissionDraws out;
+    if (guest_dcb == 0 || dwords == 0 || ready_lookup == nullptr) {
+        return out;
+    }
+    const auto* words = reinterpret_cast<const u32*>(guest_dcb);
+    for (u32 at = 0; at + 2 <= dwords;) {
+        const u32 header = words[at];
+        if ((header >> 30) == 2) {
+            ++at;
+            continue;
+        }
+        if ((header >> 30) != 3) {
+            break;
+        }
+        const u32 n = ((header >> 16) & 0x3FFF) + 2;
+        if (at + n > dwords) {
+            break;
+        }
+        const u32 op = (header >> 8) & 0xFF;
+        if (op == 0x27 || op == 0x2D || op == 0x35) {
+            ++out.draws;
+            if (ready_lookup(guest_dcb + u64(at) * 4, stamp)) {
+                ++out.ready;
+            }
+        }
+        at += n;
+    }
+    return out;
+}
+
 void CaptureObserveSubmissionV2(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
     if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0 || dwords == 0) {
         return;
@@ -2130,22 +2233,79 @@ void CaptureObserveSubmissionV2(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLooku
     CaptureGen* const gen = FindCaptureGenForSubmit(lo, hi);
     if (gen == nullptr) {
         capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
+        const u64 mshown = capture_v2_miss_shown.fetch_add(1, std::memory_order_relaxed);
+        if ((mshown < 8 || (mshown >= 8000 && mshown < 8008)) && ready_lookup != nullptr) {
+            const SubmissionDraws sd = ScanSubmissionDraws(lo, dwords, stamp, ready_lookup);
+            std::fprintf(stderr,
+                         "capture: v2 unmatched %#llx +%u dwords: %llu draws, %llu Ready\n",
+                         (unsigned long long)lo, dwords, (unsigned long long)sd.draws,
+                         (unsigned long long)sd.ready);
+        }
+        // No generation covers this buffer: its calls were evicted, or the block was never
+        // hooked. The submitted words are the stream, so fold them in submission order into a
+        // transient context; the global markers still name the draws and their arguments.
+        CaptureGen fallback;
+        fallback.base = lo;
+        fallback.lo = lo;
+        fallback.hi = hi;
+        fallback.cursor = lo;
+        fallback.started = true;
+        fallback.state = stitched_context;
+        FoldCaptureRange(fallback, lo, hi, lo, hi, stamp, ready_lookup, false, 0);
+        stitched_context = fallback.state;
+        capture_v2_fallbacks.fetch_add(1, std::memory_order_relaxed);
         capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
         return;
     }
     capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
+    const u64 shown = capture_v2_submit_shown.fetch_add(1, std::memory_order_relaxed);
+    const u64 cursor_in = gen->cursor;
+    const u64 draws_in = capture_v2_draws.load(std::memory_order_relaxed);
+    const u64 false_in = capture_lookup_false.load(std::memory_order_relaxed);
     if (!gen->started) {
-        gen->state = stitched_context;
         gen->started = true;
     }
+    // The command processor has one register file: every submission executes its own words on
+    // top of the state the previous submission left. A generation's older state must not be the
+    // base — the other buffer of a double-buffered frame changed the registers since, and the
+    // engine relies on that inheritance (PS inputs, user data, targets, viewport).
+    gen->state = stitched_context;
     if (gen->cursor > lo) {
-        // The submission starts before the folded prefix: fold the bytes as submitted.
-        gen->cursor = lo;
+        // The same words were submitted again (or a slice starts inside the last fold): the
+        // command processor executes them again, so fold them again from the submission start.
         capture_v2_late.fetch_add(1, std::memory_order_relaxed);
     }
-    FoldCaptureRange(*gen, gen->cursor, hi, lo, hi, stamp, ready_lookup, true, 0);
+    gen->cursor = lo;
+    FoldCaptureRange(*gen, lo, hi, lo, hi, stamp, ready_lookup, true, 0);
     stitched_context = gen->state;
     gen->hi = std::max(gen->hi, hi);
+    if (shown < 8 || (shown >= 8000 && shown < 8008)) {
+        u32 markers_in = 0;
+        u32 markers_hit = 0;
+        const SubmissionDraws sd = ScanSubmissionDraws(lo, dwords, stamp, ready_lookup);
+        for (const CaptureMarker& marker : capture_marker_ring) {
+            if (marker.packet < lo || marker.packet >= hi) {
+                continue;
+            }
+            ++markers_in;
+            if (ready_lookup != nullptr && ready_lookup(marker.packet, stamp)) {
+                ++markers_hit;
+            }
+        }
+        std::fprintf(stderr,
+                     "capture: v2 submit %#llx +%u dwords gen %llu base %#llx gen range "
+                     "%#llx..%#llx cursor %#llx markers in range %u (Ready %u), folded draws "
+                     "%llu (lookup false %llu), direct scan %llu draws/%llu Ready, lookup %p\n",
+                     (unsigned long long)lo, dwords, (unsigned long long)gen->generation,
+                     (unsigned long long)gen->base, (unsigned long long)gen->lo,
+                     (unsigned long long)gen->hi, (unsigned long long)cursor_in, markers_in,
+                     markers_hit,
+                     (unsigned long long)(capture_v2_draws.load(std::memory_order_relaxed) - draws_in),
+                     (unsigned long long)(capture_lookup_false.load(std::memory_order_relaxed) -
+                                          false_in),
+                     (unsigned long long)sd.draws, (unsigned long long)sd.ready,
+                     reinterpret_cast<const void*>(ready_lookup));
+    }
     capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
 }
 
@@ -2187,7 +2347,7 @@ void ReportCapture(double tsc_hz) {
     if (capture_version.load(std::memory_order_relaxed) == 2) {
         std::printf("  v2: %llu markers, %llu draws without a marker, %llu blocks (%llu evicted, "
                     "%llu bad base), %llu fold stops, %llu prefix skips, %llu extra folds, %llu "
-                    "submissions before the cursor\n",
+                    "submissions before the cursor, %llu fallback folds, %llu indirect buffers\n",
                     (unsigned long long)capture_v2_markers.exchange(0),
                     (unsigned long long)capture_v2_nomarker.exchange(0),
                     (unsigned long long)capture_v2_new_gens.exchange(0),
@@ -2196,7 +2356,9 @@ void ReportCapture(double tsc_hz) {
                     (unsigned long long)capture_v2_fold_stops.exchange(0),
                     (unsigned long long)capture_v2_prefix_skips.exchange(0),
                     (unsigned long long)capture_v2_extra_folds.exchange(0),
-                    (unsigned long long)capture_v2_late.exchange(0));
+                    (unsigned long long)capture_v2_late.exchange(0),
+                    (unsigned long long)capture_v2_fallbacks.exchange(0),
+                    (unsigned long long)capture_v2_indirect.exchange(0));
     } else {
         std::printf("  diag: unmatched submits carried %llu draws (%llu Ready); matched buffers "
                     "had %llu Ready draws in the stream, %llu published from markers\n",
@@ -2265,43 +2427,6 @@ void ReportCapture(double tsc_hz) {
                     (unsigned long long)words[i].unknown, (unsigned long long)words[i].differ);
     }
     std::fflush(stdout);
-}
-
-struct SubmissionDraws {
-    u64 draws = 0;
-    u64 ready = 0;
-};
-
-/// Diagnostics only: direct draw packets of a submitted buffer against the Ready admission.
-SubmissionDraws ScanSubmissionDraws(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
-    SubmissionDraws out;
-    if (guest_dcb == 0 || dwords == 0 || ready_lookup == nullptr) {
-        return out;
-    }
-    const auto* words = reinterpret_cast<const u32*>(guest_dcb);
-    for (u32 at = 0; at + 2 <= dwords;) {
-        const u32 header = words[at];
-        if ((header >> 30) == 2) {
-            ++at;
-            continue;
-        }
-        if ((header >> 30) != 3) {
-            break;
-        }
-        const u32 n = ((header >> 16) & 0x3FFF) + 2;
-        if (at + n > dwords) {
-            break;
-        }
-        const u32 op = (header >> 8) & 0xFF;
-        if (op == 0x27 || op == 0x2D || op == 0x35) {
-            ++out.draws;
-            if (ready_lookup(guest_dcb + u64(at) * 4, stamp)) {
-                ++out.ready;
-            }
-        }
-        at += n;
-    }
-    return out;
 }
 
 bool AnyCaptureMarker(u64 packet) {
