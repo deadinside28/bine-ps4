@@ -77,6 +77,13 @@ struct Counters {
     u64 motion = 0;
     u64 stage_b_ready = 0; ///< stage B's key carries the Ready bit (the class 2b would take)
     u64 stage_b_ready_equal = 0;
+    // The class the draw pool selects on: the record names a Ready pair. The comparison above is
+    // conditioned on stage B instead, so these counters bridge the two denominators.
+    u64 record_ready = 0;
+    u64 record_ready_equal = 0;
+    u64 record_ready_b_ready = 0;
+    u64 record_ready_b_not_ready = 0;
+    u64 record_ready_b_ready_equal = 0;
     std::array<u64, KfCount> compared_ready{};
     std::array<u64, KfCount> differ_ready{};
     std::array<u64, KfCount> compared{};
@@ -151,11 +158,11 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     // One variant per stage. The admission can name several (a state or a pulled/plain pair);
     // stage B's ReadyVertexModule takes the pulled variant when there is one, so prefer it here
     // instead of letting the last published entry win.
-    std::array<u32, 8> chosen{};
-    std::array<bool, 8> has_chosen{};
+    std::array<u32, MaxShaderStages> chosen{};
+    std::array<bool, MaxShaderStages> has_chosen{};
     for (u32 i = 0; i < stage_count; ++i) {
         const u32 sw_stage = stages[i].sw_stage;
-        if (sw_stage >= 8) {
+        if (sw_stage >= MaxShaderStages) {
             continue;
         }
         const bool pulled = (stages[i].flags & BbGnmReady::kStageVertexPulled) != 0;
@@ -167,7 +174,7 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
             has_chosen[sw_stage] = true;
         }
     }
-    for (u32 sw_stage = 0; sw_stage < 8; ++sw_stage) {
+    for (u32 sw_stage = 0; sw_stage < MaxShaderStages; ++sw_stage) {
         if (!has_chosen[sw_stage]) {
             continue;
         }
@@ -353,7 +360,9 @@ u32 DiffFields(const RecordKey& record, const GraphicsPipelineKey& stage_b, u32&
 
     u32 diff = 0;
     if ((known & KfStageHashes) != 0) {
-        for (u32 stage = 0; stage < 8; ++stage) {
+        // stage_hashes has MaxShaderStages entries; walking further reads the next key fields as
+        // hashes (and would flag every draw whose vertex formats are specialised).
+        for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
             if ((record.admitted & (1u << stage)) == 0) {
                 // The pipeline key names a stage the record does not: the key cannot be equal.
                 if (stage_b.stage_hashes[stage] != 0) {
@@ -450,7 +459,7 @@ void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
         ++counters.no_record;
         // A stage the pipeline names without an admission slot is a Ready-capture coverage hole,
         // not a key mismatch: counted separately.
-        for (u32 stage = 0; stage < 8; ++stage) {
+        for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
             if (stage_b.stage_hashes[stage] != 0) {
                 ++counters.stage_no_slot[stage];
             }
@@ -464,13 +473,27 @@ void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
     const u32 diff = DiffFields(record, stage_b, known);
     // The record is valid but may still omit a stage the key names; DiffFields counts that as a
     // mismatch, and the stage table gets the coverage hole.
-    for (u32 stage = 0; stage < 8; ++stage) {
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         if (stage_b.stage_hashes[stage] != 0 && (record.admitted & (1u << stage)) == 0) {
             ++counters.stage_no_slot[stage];
         }
     }
     if (b_ready && diff == 0) {
         ++counters.stage_b_ready_equal;
+    }
+    constexpr u32 kBothStages = (1u << u32(Shader::SwStage::Vertex)) |
+                                (1u << u32(Shader::SwStage::Fragment));
+    const bool r_ready = (record.admitted & kBothStages) == kBothStages &&
+                         (record.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+    if (r_ready) {
+        ++counters.record_ready;
+        counters.record_ready_equal += diff == 0;
+        if (b_ready) {
+            ++counters.record_ready_b_ready;
+            counters.record_ready_b_ready_equal += diff == 0;
+        } else {
+            ++counters.record_ready_b_not_ready;
+        }
     }
     for (u32 field = 0; field < KfCount; ++field) {
         if ((known & (1u << field)) == 0) {
@@ -487,7 +510,7 @@ void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
             }
         }
     }
-    for (u32 stage = 0; stage < 8; ++stage) {
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         if ((record.admitted & (1u << stage)) == 0) {
             continue;
         }
@@ -530,6 +553,13 @@ void Report() {
                 pct(counters.stage_b_ready_equal, counters.stage_b_ready),
                 (unsigned long long)counters.stage_b_ready,
                 (unsigned long long)counters.stage_b_ready_equal);
+    std::printf("  record Ready keys %llu: equal %.2f%%; stage B Ready %llu (equal %.2f%%), "
+                "stage B not Ready %llu\n",
+                (unsigned long long)counters.record_ready,
+                pct(counters.record_ready_equal, counters.record_ready),
+                (unsigned long long)counters.record_ready_b_ready,
+                pct(counters.record_ready_b_ready_equal, counters.record_ready_b_ready),
+                (unsigned long long)counters.record_ready_b_not_ready);
     std::printf("  per field (compared/differ):");
     for (u32 field = 0; field < KfCount; ++field) {
         if (counters.compared[field] == 0) {

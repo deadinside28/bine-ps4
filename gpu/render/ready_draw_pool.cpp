@@ -198,6 +198,12 @@ struct Counters {
     std::uint64_t miss_v2_modpush = 0;
     std::uint64_t fallback_v2_other = 0; ///< v2_stages differ in another bit
     std::uint64_t miss_v2_other = 0;
+    std::array<std::uint64_t, 32> fallback_v2_bit{}; ///< per differing v2_stages bit
+    std::array<std::uint64_t, 32> miss_v2_bit{};
+    std::uint64_t fallback_b_ready = 0; ///< key differs and stage B's key is Ready
+    std::uint64_t fallback_b_not_ready = 0;
+    std::uint64_t miss_b_ready = 0;
+    std::uint64_t miss_b_not_ready = 0;
     std::uint64_t ring_keys_multi = 0;    ///< stage B keys naming two pipelines in the window
     std::uint64_t ring_multi_draws = 0;
     std::uint64_t excluded_special = 0;
@@ -353,6 +359,32 @@ bool OtherStageHashDiffers(const GraphicsPipelineKey& a, const GraphicsPipelineK
 /// The v2 bits besides the host-side injection, which the record cannot see.
 u32 V2ExtraBits(u32 a, u32 b) {
     return (a ^ b) & ~Shader::AbiV2::ModPushStageBit;
+}
+
+/// A v2_stages bit for the report: the low bits name the stage, the flat-user-data bits follow,
+/// the top four are the module flags.
+const char* V2BitName(u32 bit) {
+    static constexpr const char* kStageNames[] = {"stage-fs", "stage-tcs", "stage-tes",
+                                                  "stage-vs", "stage-gs",  "stage-cs"};
+    if (bit < 6) {
+        return kStageNames[bit];
+    }
+    if (bit >= Shader::AbiV2::FlatStageShift &&
+        bit < Shader::AbiV2::FlatStageShift + MaxShaderStages) {
+        return "flat";
+    }
+    switch (bit) {
+    case 28:
+        return "pulled";
+    case 29:
+        return "ready";
+    case 30:
+        return "table";
+    case 31:
+        return "modpush";
+    default:
+        return "?";
+    }
 }
 
 /// The class check per stage B pass.
@@ -719,6 +751,17 @@ void Report() {
         } else if (record_key.v2_stages != slot->b.key.v2_stages) {
             ++counters.miss_v2_modpush;
         }
+        const u32 v2_xor = record_key.v2_stages ^ slot->b.key.v2_stages;
+        for (u32 bit = 0; bit < 32; ++bit) {
+            if ((v2_xor & (1u << bit)) != 0) {
+                ++counters.miss_v2_bit[bit];
+            }
+        }
+        if ((slot->b.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0) {
+            ++counters.miss_b_ready;
+        } else {
+            ++counters.miss_b_not_ready;
+        }
         const bool vs_diff = record_key.stage_hashes[u32(Shader::SwStage::Vertex)] !=
                              slot->b.key.stage_hashes[u32(Shader::SwStage::Vertex)];
         const bool ps_diff = record_key.stage_hashes[u32(Shader::SwStage::Fragment)] !=
@@ -805,6 +848,17 @@ void Report() {
                             ++counters.fallback_v2_other;
                         } else if (record_key.v2_stages != slot->b.key.v2_stages) {
                             ++counters.fallback_v2_modpush;
+                        }
+                        const u32 v2_xor = record_key.v2_stages ^ slot->b.key.v2_stages;
+                        for (u32 bit = 0; bit < 32; ++bit) {
+                            if ((v2_xor & (1u << bit)) != 0) {
+                                ++counters.fallback_v2_bit[bit];
+                            }
+                        }
+                        if ((slot->b.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0) {
+                            ++counters.fallback_b_ready;
+                        } else {
+                            ++counters.fallback_b_not_ready;
                         }
                         const bool vs_diff =
                             record_key.stage_hashes[u32(Shader::SwStage::Vertex)] !=
@@ -955,6 +1009,30 @@ void Report() {
     };
     print_fields("fallback", counters.fallback_field, counters.fallback_unexplained);
     print_fields("search misses", counters.miss_field, counters.miss_unexplained);
+    const auto print_v2_bits = [](const char* what,
+                                  const std::array<std::uint64_t, 32>& counts) {
+        std::printf("  %s by v2_stages bit (draws):", what);
+        bool any = false;
+        for (u32 bit = 0; bit < 32; ++bit) {
+            if (counts[bit] != 0) {
+                std::printf(" %s(%u) %llu", V2BitName(bit), bit,
+                            (unsigned long long)counts[bit]);
+                any = true;
+            }
+        }
+        if (!any) {
+            std::printf(" none");
+        }
+        std::printf("\n");
+    };
+    print_v2_bits("fallback", counters.fallback_v2_bit);
+    print_v2_bits("search misses", counters.miss_v2_bit);
+    std::printf("  stage B key in a key mismatch: fallback Ready %llu, not Ready %llu; misses "
+                "Ready %llu, not Ready %llu\n",
+                (unsigned long long)counters.fallback_b_ready,
+                (unsigned long long)counters.fallback_b_not_ready,
+                (unsigned long long)counters.miss_b_ready,
+                (unsigned long long)counters.miss_b_not_ready);
     std::printf("  excluded passes: special %llu, task start %llu, port task %llu, incomplete "
                 "record %llu, not Ready %llu, not found %llu, begins differ %llu; port tasks "
                 "unresolved %llu; incomplete at window edges %llu\n",
