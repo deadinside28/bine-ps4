@@ -14,6 +14,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_table.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
 #include "render/v2_set_skip.h"
@@ -22,6 +23,7 @@
 #include "upscale/motion_history.h"
 #include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/chunk_epoch.h"
 #include "render/pass_mt.h"
@@ -653,6 +655,9 @@ std::atomic<u64> Rasterizer::split_prepare_records{0};
 void Rasterizer::RecordDrawBindings(const Pipeline& bine_pipeline, DrawBindingContext& bine_ctx) {
     BB_SECTION(PipelineBind);
     V2Cost::Draw();
+    if (V2ReadyCensus::Enabled()) {
+        V2ReadyCensus::NoteNonReadyDraw(bine_pipeline, BbGnmReady::HasAdmittedDraw());
+    }
     if (bine_pipeline.UsesReady()) {
         RecordReadyBindings(bine_pipeline, bine_ctx);
         return;
