@@ -25,13 +25,15 @@
 #include "../gpu/shim/bb_env.h"
 
 #ifndef _WIN32
+#include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <ucontext.h>
 
-#define TRAP_UNIQUE 64
+#define TRAP_UNIQUE 256
 #define TRAP_STEPS 256
 #define TRAP_BIG_LOGS 16
 #define TRAP_DUMPS 8
@@ -52,10 +54,13 @@ static greg_t reg_get(const struct Regsnap *r, int index) {
 
 static uintptr_t trap_lo, trap_hi, trap_addr;
 static size_t trap_size;
-static int trap_armed;
+static _Atomic(int) trap_armed;
+static _Atomic(int) arm_retrying;
+static int page_mode; /* BB_WRITE_TRAP_PAGE: name every store site in the page, not only the range */
 static struct sigaction trap_previous;
 static long page_bytes;
 static uint64_t arm_ms;
+#define TRAP_ARM_WAIT_MS 120000 /* the game maps its GPU rings a second or two into the run */
 
 struct Site {
     _Atomic(uintptr_t) rip;
@@ -63,6 +68,7 @@ struct Site {
 };
 static struct Site sites[TRAP_UNIQUE];
 static _Atomic(uint64_t) site_slots;
+static _Atomic(int) site_full_logged;
 static _Atomic(uint64_t) big_logs;
 static _Atomic(uint64_t) watched_stores;
 static _Atomic(uint64_t) page_stores;
@@ -70,7 +76,9 @@ static _Atomic(uint64_t) page_stores;
 struct Step {
     _Atomic(pid_t) tid;
     uintptr_t rip;
+    uintptr_t store_address;
     uint32_t before;
+    int site_new;
     struct Regsnap pre;
 };
 static struct Step steps[TRAP_STEPS];
@@ -234,7 +242,13 @@ static void on_step_trap(int sig, siginfo_t *info, void *context) {
     for (int i = 0; i < TRAP_STEPS; ++i) {
         if (__atomic_load_n(&steps[i].tid, __ATOMIC_ACQUIRE) != tid) continue;
         ucontext_t *uc = context;
+        /* The slot is released below and another thread may claim it at once: take every field
+         * this log needs first. */
         const uintptr_t rip = steps[i].rip;
+        const uintptr_t store_address = steps[i].store_address;
+        const int site_new = steps[i].site_new;
+        const uint32_t before = steps[i].before;
+        const struct Regsnap pre = steps[i].pre;
         uc->uc_mcontext.gregs[REG_EFL] &= ~0x100;
         mprotect((void *)trap_lo, (size_t)(trap_hi - trap_lo), PROT_READ);
         __atomic_store_n(&steps[i].tid, 0, __ATOMIC_RELEASE);
@@ -243,13 +257,13 @@ static void on_step_trap(int sig, siginfo_t *info, void *context) {
             field = *(volatile uint64_t *)(uintptr_t)trap_addr;
         else
             field = *(volatile uint32_t *)(uintptr_t)trap_addr;
-        if (field >= 0x1000 &&
+        if (field >= 0x1000 && !page_mode &&
             __atomic_fetch_add(&big_logs, 1, __ATOMIC_RELAXED) < TRAP_BIG_LOGS) {
             char line[320];
             snprintf(line, sizeof(line),
                      "Write trap: BIG value %#llx (was %#x) at %#llx, stored by rip %#llx "
                      "(guest+%#llx) at %llu ms (watched %llu, page %llu stores)",
-                     (unsigned long long)field, steps[i].before,
+                     (unsigned long long)field, before,
                      (unsigned long long)trap_addr, (unsigned long long)rip,
                      (unsigned long long)(rip - GUEST_BASE),
                      (unsigned long long)(now_ms() - arm_ms),
@@ -258,8 +272,25 @@ static void on_step_trap(int sig, siginfo_t *info, void *context) {
             say(line);
             say_thread(tid);
             say("\n");
-            say_dump(&steps[i].pre);
-            say_calls((uintptr_t)steps[i].pre.rbp);
+            say_dump(&pre);
+            say_calls((uintptr_t)pre.rbp);
+        }
+        if (page_mode && site_new) {
+            /* The store has run; the page is read-only again, so read the bytes it left at the
+             * store address (bounded to this page, and '?' if they cannot be read). */
+            uint64_t stored = 0;
+            char value[32] = "?";
+            const size_t room = (size_t)(trap_hi - store_address);
+            if (room >= 8 && safe_qword(store_address, &stored)) snprintf(value, sizeof value, "%#llx", (unsigned long long)stored);
+            char line[256];
+            snprintf(line, sizeof(line),
+                     "Write trap: page store at %#llx = %s by rip %#llx (guest+%#llx) at %llu ms",
+                     (unsigned long long)store_address, value,
+                     (unsigned long long)rip, (unsigned long long)(rip - GUEST_BASE),
+                     (unsigned long long)(now_ms() - arm_ms));
+            say(line);
+            say_thread(tid);
+            say("\n");
         }
         return;
     }
@@ -320,8 +351,40 @@ static void parse_dumps(const char *spec) {
     }
 }
 
+/* The arm can come before the game maps its GPU rings (the trap address is a heap slot that does
+ * not exist at start): keep the handler installed and retry the protection until the page appears. */
+static void *arm_retry_thread(void *unused) {
+    (void)unused;
+    for (;;) {
+        struct timespec pause = {0, 2 * 1000 * 1000};
+        nanosleep(&pause, NULL);
+        /* Publish the arm before the page turns read-only: a store that faults right after
+         * mprotect must be handled as ours, never as an ordinary guest fault. */
+        __atomic_store_n(&trap_armed, 1, __ATOMIC_RELEASE);
+        if (mprotect((void *)trap_lo, (size_t)(trap_hi - trap_lo), PROT_READ) == 0) {
+            printf("Write trap: %#llx+%zu armed after %llu ms (pages %#llx..%#llx)\n",
+                   (unsigned long long)trap_addr, trap_size,
+                   (unsigned long long)(now_ms() - arm_ms), (unsigned long long)trap_lo,
+                   (unsigned long long)trap_hi);
+            fflush(stdout);
+            return NULL;
+        }
+        __atomic_store_n(&trap_armed, 0, __ATOMIC_RELEASE);
+        if (now_ms() - arm_ms > TRAP_ARM_WAIT_MS) {
+            printf("Write trap: %#llx never became mapped, giving up\n",
+                   (unsigned long long)trap_addr);
+            fflush(stdout);
+            sigaction(SIGTRAP, &trap_previous, NULL);
+            __atomic_store_n(&arm_retrying, 0, __ATOMIC_RELEASE);
+            return NULL;
+        }
+    }
+}
+
 void runtime_write_trap_arm(const char *spec) {
-    if (!spec || !*spec || trap_armed) return;
+    if (!spec || !*spec || __atomic_load_n(&trap_armed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&arm_retrying, __ATOMIC_ACQUIRE))
+        return;
     char *end = NULL;
     const uintptr_t address = (uintptr_t)strtoull(spec, &end, 0);
     uint64_t size = (end && *end == ':') ? strtoull(end + 1, NULL, 0) : 4;
@@ -330,6 +393,10 @@ void runtime_write_trap_arm(const char *spec) {
     if (size > 8) size = 8;
     const char *dump = bb_env("BB_WRITE_TRAP_DUMP");
     if (dump && *dump) parse_dumps(dump);
+    {
+        const char *page_env = bb_env("BB_WRITE_TRAP_PAGE");
+        page_mode = page_env && *page_env && strcmp(page_env, "0") != 0;
+    }
     page_bytes = page_size_now();
     trap_lo = address & ~(uintptr_t)(page_bytes - 1);
     trap_hi = (address + size + (uintptr_t)page_bytes - 1) & ~(uintptr_t)(page_bytes - 1);
@@ -342,11 +409,23 @@ void runtime_write_trap_arm(const char *spec) {
     action.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTRAP, &action, NULL)) return;
+    __atomic_store_n(&trap_armed, 1, __ATOMIC_RELEASE);
     if (mprotect((void *)trap_lo, (size_t)(trap_hi - trap_lo), PROT_READ)) {
-        sigaction(SIGTRAP, &trap_previous, NULL);
+        __atomic_store_n(&trap_armed, 0, __ATOMIC_RELEASE);
+        printf("Write trap: %#llx+%zu not mapped yet (%s), retrying\n",
+               (unsigned long long)address, (size_t)size, strerror(errno));
+        fflush(stdout);
+        if (!__atomic_exchange_n(&arm_retrying, 1, __ATOMIC_ACQ_REL)) {
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, arm_retry_thread, NULL) == 0) {
+                pthread_detach(thread);
+            } else {
+                __atomic_store_n(&arm_retrying, 0, __ATOMIC_RELEASE);
+            }
+        }
         return;
     }
-    trap_armed = 1;
+    __atomic_store_n(&trap_armed, 1, __ATOMIC_RELEASE);
     printf("Write trap: %#llx+%zu (pages %#llx..%#llx)\n", (unsigned long long)address, trap_size,
            (unsigned long long)trap_lo, (unsigned long long)trap_hi);
     fflush(stdout);
@@ -360,6 +439,10 @@ int runtime_write_trap_fault(int sig, siginfo_t *info, void *context) {
     const uintptr_t address = (uintptr_t)info->si_addr;
     if (address < trap_lo || address >= trap_hi) return 0;
     if (!(uc->uc_mcontext.gregs[REG_ERR] & 2)) return 0; /* a read: the page stays readable */
+    /* trap_armed is published before mprotect (a store right after the protection must be ours).
+     * That leaves a window where the page is still unmapped and an ordinary guest fault lands here:
+     * a successful PROT_READ means the page exists; if it does not, this is not our trap. */
+    if (mprotect((void *)trap_lo, (size_t)(trap_hi - trap_lo), PROT_READ)) return 0;
     const pid_t tid = (pid_t)syscall(SYS_gettid);
     const int slot = claim_step(tid);
     if (slot < 0) return 0; /* too many threads in a step: let the fault be fatal */
@@ -367,7 +450,8 @@ int runtime_write_trap_fault(int sig, siginfo_t *info, void *context) {
     const greg_t *g = uc->uc_mcontext.gregs;
     const int in_guest = rip >= GUEST_BASE && rip < GUEST_BASE + 0x10000000ull;
     const int watched =
-        address < trap_addr + trap_size && address + 1 > trap_addr;
+        page_mode || (address < trap_addr + trap_size && address + 1 > trap_addr);
+    int new_site = 0;
     if (watched) {
         __atomic_fetch_add(&watched_stores, 1, __ATOMIC_RELAXED);
         int known = 0;
@@ -381,6 +465,7 @@ int runtime_write_trap_fault(int sig, siginfo_t *info, void *context) {
         if (!known) {
             const uint64_t index = __atomic_fetch_add(&site_slots, 1, __ATOMIC_RELAXED);
             if (index < TRAP_UNIQUE) {
+                new_site = 1;
                 __atomic_store_n(&sites[index].rip, rip, __ATOMIC_RELEASE);
                 __atomic_store_n(&sites[index].count, 1, __ATOMIC_RELAXED);
                 char line[512];
@@ -407,6 +492,11 @@ int runtime_write_trap_fault(int sig, siginfo_t *info, void *context) {
                                       g[REG_R15]};
                 say_dump(&pre);
                 if (in_guest) say_calls((uintptr_t)g[REG_RBP]);
+            } else if (!__atomic_exchange_n(&site_full_logged, 1, __ATOMIC_ACQ_REL)) {
+                char line[96];
+                snprintf(line, sizeof(line), "Write trap: site table full (%d), no new sites named\n",
+                         TRAP_UNIQUE);
+                say(line);
             }
         }
     } else {
@@ -414,6 +504,8 @@ int runtime_write_trap_fault(int sig, siginfo_t *info, void *context) {
     }
     struct Step *step = &steps[slot];
     step->rip = rip;
+    step->store_address = address;
+    step->site_new = new_site;
     step->before = *(volatile uint32_t *)(uintptr_t)trap_addr;
     step->pre.rax = g[REG_RAX];
     step->pre.rbx = g[REG_RBX];
@@ -428,7 +520,10 @@ int runtime_write_trap_fault(int sig, siginfo_t *info, void *context) {
     step->pre.r13 = g[REG_R13];
     step->pre.r14 = g[REG_R14];
     step->pre.r15 = g[REG_R15];
-    mprotect((void *)trap_lo, (size_t)(trap_hi - trap_lo), PROT_READ | PROT_WRITE);
+    if (mprotect((void *)trap_lo, (size_t)(trap_hi - trap_lo), PROT_READ | PROT_WRITE)) {
+        __atomic_store_n(&steps[slot].tid, 0, __ATOMIC_RELEASE);
+        return 0; /* the page went away: let the ordinary guest fault handling take it */
+    }
     uc->uc_mcontext.gregs[REG_EFL] |= 0x100; /* trap flag: protect the page again after the store */
     return 1;
 }

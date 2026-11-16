@@ -431,7 +431,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (376)
+## Diagnostics (377)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -809,8 +809,9 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITE_LOG_RANGE` | =addr[:size]: the runtime's own copies (libc, file reads) into that guest range are printed the moment they happen, with or without BB_WRITE_LOG; with BB_WRITE_LOG=1 the GPU-side writes into it are printed too and its content is dumped at a fault (default size 0x400) |
 | `BB_WRITE_SHADOWS` | =1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured) |
 | `BB_WRITE_SHADOW_TRACE` | =1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines) |
-| `BB_WRITE_TRAP` | =addr[:size]: page protection instead of a hardware watchpoint on that guest range (default 4 bytes): each storing instruction is named once with registers and the game's call chain, and a store that leaves a large value there prints it; other threads keep running |
+| `BB_WRITE_TRAP` | =addr[:size]: page protection instead of a hardware watchpoint on that guest range (default 4 bytes): each storing instruction is named once with registers and the game's call chain, and a store that leaves a large value there prints it; other threads keep running; a range not mapped at start (a GPU ring slot in the game's heap) is armed when its page appears, retried every 2 ms for up to 120 s; stores made before the retry notices a newly mapped page (up to 2 ms) and stores after a later remap are not seen (the trap is not re-armed) |
 | `BB_WRITE_TRAP_DUMP` | =reg+offset[@{+/-}offset],...: with BB_WRITE_TRAP, a qword at each place (e.g. rbx+0xa0, r15+0xf0@+0x28 for one indirection) printed for every first store and every large value; a page the CPU cannot touch then is read through the guest backing copy |
+| `BB_WRITE_TRAP_PAGE` | =1 with BB_WRITE_TRAP: name every distinct store site in the protected page (address, stored value, rip, thread, time), not only the watched bytes, up to 256 sites (then a 'site table full' line); the big-value log is off in this mode; a store that lands while a trapping thread is in its one-instruction step window is not seen |
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |
 | `BB_ZERO_SCAN` | =seconds: that long after the first mapping, how much direct memory is zero |
 
