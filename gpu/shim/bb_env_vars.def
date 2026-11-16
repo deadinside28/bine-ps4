@@ -541,6 +541,7 @@ BB_ENV(BB_GNM_RACE_STACKS, DEBUG, "=1: call stacks of racing Gnm command buffer 
 BB_ENV(BB_GNM_SHADOW, DEBUG, "=1: draw state from hooked libGnm calls, compared with the PM4 register state")
 BB_ENV(BB_GNM_READY_PROBE, DEBUG, "=1: Ready-draw coverage probe: every libGnm command buffer method is captured, only draws BbGnmReady admitted are counted, per field group (programs, user data, blend, depth, raster, vertex/index, targets, viewport/scissor, draw args)")
 BB_ENV(BB_GNM_READY_CAPTURE, DEBUG, "=shadow: record each draw as a delta of its command buffer on the game thread, stitch the deltas in submission order at submit and compare the full record with the PM4 state at every Ready-admitted draw (off by default, no cost)")
+BB_ENV(BB_GNM_READY_CAPTURE_ASYNC, DEBUG, "=1: queue the submission's command buffer and stitch it on the capture's worker thread; the game thread only enqueues (needs BB_GNM_READY_CAPTURE=shadow)")
 BB_ENV(BB_GNM_TRACE, DEBUG, "=offset[:count]: arguments, caller and packets of that Gnm function")
 BB_ENV(BB_GNM_WRITES_TRACE, DEBUG, "=1: recent Gnm builders overlapping a bad submitted buffer")
 BB_ENV(BB_GPU_LOG, DEBUG, "=trace / debug / info / warning / error: GPU layer log level")
