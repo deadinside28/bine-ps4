@@ -78,9 +78,16 @@ static struct Step steps[TRAP_STEPS];
 struct Dump {
     int reg; /* -1: an absolute address */
     long offset;
+    long offset2; /* a qword read at reg+offset is the base of the second read */
+    int indirect;
 };
 static struct Dump dumps[TRAP_DUMPS];
 static int dump_count;
+
+/* The runtime's view of guest memory: the host backing copy (the same path the GPU layer's own
+ * ReadGuest uses), for pages the CPU may not touch at this moment (GPU-tracked, PROT_NONE). */
+int runtime_memory_vma_info(uintptr_t address, int *prot, int *type, uintptr_t *end);
+void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size);
 
 /* Signal-safe: a fixed buffer and write(2). */
 static void say(const char *text) {
@@ -113,27 +120,44 @@ static void say_thread(pid_t tid) {
 }
 
 /* A qword at a place the trapped store's registers point to, read safely (a broken value cannot
- * fault the handler). */
+ * fault the handler). 1: a direct read, 2: through the guest backing copy, 0: nowhere. */
 static int safe_qword(uintptr_t address, uint64_t *value) {
     struct iovec local = {value, sizeof(*value)}, remote = {(void *)address, sizeof(*value)};
-    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof(*value);
+    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof(*value)) return 1;
+    int prot = 0, type = 0;
+    uintptr_t end = 0;
+    if (!runtime_memory_vma_info(address, &prot, &type, &end) || end < address + sizeof(*value))
+        return 0;
+    runtime_memory_read_backing(address, value, sizeof(*value));
+    return 2;
 }
 
 static void say_dump(const struct Regsnap *regs) {
     if (!dump_count) return;
     char line[512];
     size_t at = (size_t)snprintf(line, sizeof(line), "Write trap: dump");
-    for (int i = 0; i < dump_count && at + 40 < sizeof(line); ++i) {
+    for (int i = 0; i < dump_count && at + 48 < sizeof(line); ++i) {
         const uintptr_t base =
             dumps[i].reg < 0 ? 0 : (uintptr_t)reg_get(regs, dumps[i].reg);
         const uintptr_t address = base + (uintptr_t)dumps[i].offset;
         uint64_t value = 0;
-        if (safe_qword(address, &value))
-            at += (size_t)snprintf(line + at, sizeof(line) - at, " %#llx=%#llx",
-                                   (unsigned long long)address, (unsigned long long)value);
-        else
+        const int how = safe_qword(address, &value);
+        if (!how)
             at += (size_t)snprintf(line + at, sizeof(line) - at, " %#llx=?",
                                    (unsigned long long)address);
+        else if (!dumps[i].indirect)
+            at += (size_t)snprintf(line + at, sizeof(line) - at, " %#llx%c%#llx",
+                                   (unsigned long long)address, how == 1 ? '=' : '~',
+                                   (unsigned long long)value);
+        else {
+            const uintptr_t second = (uintptr_t)value + (uintptr_t)dumps[i].offset2;
+            uint64_t final = 0;
+            const int how2 = safe_qword(second, &final);
+            at += (size_t)snprintf(line + at, sizeof(line) - at, " %#llx%c%#llx->%#llx%c%#llx",
+                                   (unsigned long long)address, how == 1 ? '=' : '~',
+                                   (unsigned long long)value, (unsigned long long)second,
+                                   how2 == 1 ? '=' : '~', (unsigned long long)final);
+        }
     }
     snprintf(line + at, sizeof(line) - at, "\n");
     say(line);
@@ -248,7 +272,8 @@ static long page_size_now(void) {
     return size ? size : 4096;
 }
 
-/* "rbx+0xa0,r12+0x98,0x800e180e4": a register plus an offset, or an absolute address. */
+/* "rbx+0xa0,r12+0x98,0x800e180e4,r15+0xf0@+0x28": a register plus an offset, or an absolute
+ * address; "@+off" reads a qword at that place and then a qword at the value+off. */
 static void parse_dumps(const char *spec) {
     const char *p = spec;
     while (p && *p && dump_count < TRAP_DUMPS) {
@@ -256,11 +281,14 @@ static void parse_dumps(const char *spec) {
         if (!*p) break;
         const char *end = p;
         while (*end && *end != ',') ++end;
-        const char *plus = NULL;
-        for (const char *q = p; q < end; ++q)
-            if (*q == '+' || *q == '-') plus = q;
+        const char *at_sign = NULL, *plus = NULL;
+        for (const char *q = p; q < end; ++q) {
+            if (*q == '@') at_sign = q;
+            else if ((*q == '+' || *q == '-') && !(at_sign && q > at_sign)) plus = q;
+        }
+        const char *first_end = at_sign ? at_sign : end;
         int reg = -1;
-        long offset = 0;
+        long offset = 0, offset2 = 0;
         if (plus) {
             const size_t len = (size_t)(plus - p);
             for (int i = 0; i < 13; ++i)
@@ -269,15 +297,18 @@ static void parse_dumps(const char *spec) {
         }
         if (reg < 0) {
             char text[32];
-            const size_t len = (size_t)(end - p);
+            const size_t len = (size_t)(first_end - p);
             if (len >= sizeof(text)) return;
             memcpy(text, p, len);
             text[len] = 0;
             offset = (long)strtoll(text, NULL, 0);
         }
+        if (at_sign) offset2 = (long)strtoll(at_sign + 1, NULL, 0);
         if (reg >= 0 || offset) {
             dumps[dump_count].reg = reg;
             dumps[dump_count].offset = offset;
+            dumps[dump_count].offset2 = offset2;
+            dumps[dump_count].indirect = at_sign != NULL;
             ++dump_count;
         }
         p = end;
@@ -301,7 +332,7 @@ void runtime_write_trap_arm(const char *spec) {
     if (dump && *dump) parse_dumps(dump);
     page_bytes = page_size_now();
     trap_lo = address & ~(uintptr_t)(page_bytes - 1);
-    trap_hi = (address + size + (uintptr_t)page_bytes - 1) & ~(uintptr_t)page_bytes;
+    trap_hi = (address + size + (uintptr_t)page_bytes - 1) & ~(uintptr_t)(page_bytes - 1);
     trap_addr = address;
     trap_size = (size_t)size;
     arm_ms = now_ms();
