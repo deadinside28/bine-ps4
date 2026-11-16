@@ -172,14 +172,13 @@ u32 PipelineCache::LoadShaderV2Modules() {
                 SetObjectName(instance.GetDevice(), module,
                               fmt::format("v2_{:#018x}", loaded.key));
                 std::unique_lock lk{v2_mutex};
-                v2_modules.emplace(loaded.key, V2ProgramModule{module,
-                                                               std::move(loaded.descriptors),
-                                                               loaded.interp, loaded.motion,
-                                                               loaded.table,
-                                                               loaded.uses_flat_ud,
-                                                               loaded.upscale,
-                                                               loaded.table_draw_id,
-                                                               loaded.elided_tcs_factors});
+                // By name, not position: the Ready fields sit between table_draw_id and
+                // elided_tcs_factors, so a tenth positional value would land in `ready`.
+                V2ProgramModule cached{module, std::move(loaded.descriptors), loaded.interp,
+                                       loaded.motion, loaded.table, loaded.uses_flat_ud,
+                                       loaded.upscale, loaded.table_draw_id};
+                cached.elided_tcs_factors = loaded.elided_tcs_factors;
+                v2_modules.emplace(loaded.key, std::move(cached));
                 v2_checked.insert(loaded.key);
                 ++num_v2_modules;
             } catch (const std::exception& e) {
