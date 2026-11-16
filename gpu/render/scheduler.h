@@ -126,6 +126,13 @@ public:
     /// Submits and waits until the GPU has run it.
     void Finish();
 
+    /// BB_V2_READY_SUBMIT_DEPTH=N: before creating the next tick, wait until at most N ticks are
+    /// in flight on the GPU. With a high Ready share a guest table write waits for a queued draw,
+    /// and the recorder's run-ahead sets how far back that draw is: the cap turns those stalls
+    /// into one bounded producer wait (no ordering change, only the next tick's creation is
+    /// delayed).
+    void PaceSubmitDepth();
+
     /// Waits for the GPU to complete the submissions before the current one, which is
     /// not sent: for callers that keep recording into it (the upscaler between CommandBuffer()
     /// and the end of its pass) and free resources only earlier submissions used.

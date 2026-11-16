@@ -1022,6 +1022,26 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
 void Scheduler::Flush(SubmitInfo& info) {
     SubmitExecution(info);
 }
+void Scheduler::PaceSubmitDepth() {
+    static const u64 depth = [] {
+        const int value = bb_env_int("BB_V2_READY_SUBMIT_DEPTH", 0);
+        return value > 0 ? u64(value) : 0;
+    }();
+    if (depth == 0) {
+        return;
+    }
+    auto& semaphore = work_semaphore;
+    semaphore.Refresh();
+    const u64 newest = semaphore.CurrentTick() > 0 ? semaphore.CurrentTick() - 1 : 0;
+    if (newest <= semaphore.KnownGpuTick() + depth) {
+        return;
+    }
+    {
+        BbWaitTrace::Scope trace;
+        BbStats::WaitTimer timer{BbStats::tick_wait_ns};
+        semaphore.Wait(newest - depth);
+    }
+}
 
 void Scheduler::Flush() {
     SubmitInfo info{};
@@ -1185,6 +1205,7 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    PaceSubmitDepth();
     if (tls_stream != nullptr) {
         static std::atomic<bool> reported{false};
         if (!reported.exchange(true)) {

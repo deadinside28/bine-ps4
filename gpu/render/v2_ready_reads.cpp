@@ -556,6 +556,32 @@ void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
     V2ReadyReads::NoteWait(__rdtsc() - start);
 }
 
+void Rasterizer::ReadyReadAttribution(VAddr address, u64 size, u64* chunk_tick, u64* page_tick,
+                                      u64* exact_tick, u64* recording, u64* done) {
+    *chunk_tick = *page_tick = *exact_tick = 0;
+    *recording = scheduler.CurrentTick();
+    auto* semaphore = scheduler.GetWorkSemaphore();
+    semaphore->Refresh();
+    *done = semaphore->KnownGpuTick();
+    if (!V2Ready::Available() || size == 0 || !V2ReadyReads::RangesWanted()) {
+        return;
+    }
+    const VAddr end = address + size;
+    // The same lookup the writer side does, at three granularities (the live table's granules:
+    // 256 B up to 64 KiB, 64 KiB above).
+    for (u64 c = address >> 16; c <= (end - 1) >> 16; ++c) {
+        const VAddr lo = std::max<VAddr>(address, c << 16);
+        const VAddr hi = std::min<VAddr>(end, (c + 1) << 16);
+        *chunk_tick = std::max(*chunk_tick, V2ReadyReads::NewestOver(scheduler, c << 16, 64_KB));
+        for (u64 p = lo >> 12; p <= (hi - 1) >> 12; ++p) {
+            const VAddr plo = std::max<VAddr>(lo, p << 12);
+            const VAddr phi = std::min<VAddr>(hi, (p + 1) << 12);
+            *page_tick = std::max(*page_tick, V2ReadyReads::NewestOver(scheduler, plo, phi - plo));
+        }
+    }
+    *exact_tick = V2ReadyReads::NewestOver(scheduler, address, size);
+}
+
 void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
     if (!V2Ready::Available() || size == 0) {
         return;
