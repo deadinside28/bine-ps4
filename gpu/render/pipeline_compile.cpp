@@ -56,6 +56,7 @@ extern char** environ;
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
+#include "render/skip_census.h"
 #include "render/shader_capture.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
@@ -274,6 +275,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
                                                                const PreparedDraw* prepared,
                                                                bool indirect) {
     BB_SECTION(APipeline);
+    SkipCensus::SetReason(SkipCensus::Reason::None);
     if (!suppress_ready_ && Shader::DrawSharpsEnabled()) {
         Shader::CurrentDrawSharps().Reset();
     }
@@ -374,6 +376,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
             if (!job->done) {
                 if (skippable) {
                     ++async_skipped;
+                    SkipCensus::SetReason(SkipCensus::Reason::AsyncPending);
                     return nullptr; // drawn from the frame its pipeline is ready
                 }
                 // A pass that is not drawn every frame needs it now: the wait is compile time.
@@ -426,9 +429,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
             PipelineStore::SaveGraphics(key, pipeline_hash, copy);
         },
         sel.v2_descriptors, sel.v2_motion, sel.v2_mod_push, sel.v2_mod_params, sel.v2_upscale,
-        sel.v2_table_draw_id, sel.v2_ready_stage_states, sel.v2_ready_has_images,
-        sel.v2_ready_root_masks, sel.v2_ready_root_bytes, sel.ready_refusal,
-        sel.ready_refusal_stage, sel.ready_refusal_detail);
+        sel.v2_table_draw_id, sel.v2_elided_tcs_factors, sel.v2_ready_stage_states,
+        sel.v2_ready_has_images, sel.v2_ready_root_masks, sel.v2_ready_root_bytes,
+        sel.ready_refusal, sel.ready_refusal_stage, sel.ready_refusal_detail);
     if (!compiled->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
@@ -515,16 +518,17 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
                       ready_root_bytes = selection.v2_ready_root_bytes,
                       ready_refusal = selection.ready_refusal,
                       ready_refusal_stage = selection.ready_refusal_stage,
-                      ready_refusal_detail = selection.ready_refusal_detail]() mutable {
+                      ready_refusal_detail = selection.ready_refusal_detail,
+                      elided_tcs_factors = selection.v2_elided_tcs_factors]() mutable {
         const auto start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
         sdata.v2_backing = v2_backing;
         auto pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
             fetch, modules, sdata, false, nullptr, nullptr, v2_descriptors, v2_motion, mod_push,
-            mod_params, v2_upscale, table_draw_id, ready_stage_states, ready_has_images,
-            ready_root_masks, ready_root_bytes, ready_refusal, ready_refusal_stage,
-            ready_refusal_detail);
+            mod_params, v2_upscale, table_draw_id, elided_tcs_factors, ready_stage_states,
+            ready_has_images, ready_root_masks, ready_root_bytes, ready_refusal,
+            ready_refusal_stage, ready_refusal_detail);
         BbCompileLog::Record(BbCompileLog::Kind::Background, std::hash<GraphicsPipelineKey>{}(key),
                              start);
         std::scoped_lock lk{job->mutex};
@@ -534,6 +538,7 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
         job->cv.notify_all();
     });
     sel.fetch_shader.reset();
+    SkipCensus::SetReason(SkipCensus::Reason::AsyncPending);
     return nullptr;
 }
 
@@ -600,6 +605,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    SkipCensus::SetReason(SkipCensus::Reason::None);
     if (Shader::DrawSharpsEnabled()) {
         Shader::CurrentDrawSharps().Reset();
     }

@@ -13,6 +13,7 @@
 #include "common/types.h"
 #include "games/game_profile.h"
 #include "render/pipeline.h"
+#include "render/shader_v2.h"
 
 namespace Shader {
 struct Info;
@@ -35,6 +36,8 @@ constexpr u32 ShaderBinaryVersionSpecConst = ShaderBinaryVersion | 0x40000000u;
 /// first run with the switch would take the other rules' modules from the disk cache.
 constexpr u32 ShaderBinaryVersionGcnNanBit = 0x20000000u;
 constexpr u32 ShaderBinaryVersionGcnNan = ShaderBinaryVersion | ShaderBinaryVersionGcnNanBit;
+// Also bump when resource discovery/flattening semantics change: native recipes may reuse
+// Info/SRT metadata across module-only translator changes.
 constexpr u32 ShaderMetaVersion = 8u;    // the object motion buffer addresses
 constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fragment motion vectors on by default; 7: GraphicsPipelineKey::v2_stages; 8: v2_backing; 9: v2_stages TableStageBit; 10: v2_stages FlatStageBit; 11: BB_SHADER_V2 on by default; 12: v2 fragment motion vectors; 13: refuse non-2D/LUT images and table image modifiers in v2; 14: refuse fs_motion by default and skybox pair b28f5a56/dda49e89
 /// BB_SHADER_V2 module layout in the cache (descriptors, SPIR-V and the key's fields): bump when
@@ -84,7 +87,15 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 // 38: Ready Set 2 image/sampler tables + Set 1 NonUniform lookup + verify miss counter.
 // 39: 168-byte ReadyPushData (epoch + packed table masks) + full NonUniform image/sampler chain.
 // 40: BB_V2_READY_VERTEX_PULL: Ready vertex modules may load fetch attributes themselves.
-constexpr u32 ShaderV2ModuleVersion = 40u;
+// 41: the lane branch's module changes: BB_V2_JITTER_SHADER adds a per-pass BDA scene-jitter shift
+//     after object motion in vertex modules; BB_V2_VSHARP_WRITABLE/FMT_NULL let writable and
+//     atomic v2 V# buffers bind in place (BB_V2_TABLE range-guarded stores/atomics; a store the
+//     guard cannot wrap falls back to set-0), formatted V# skips the texel stream copy, and
+//     null/zero-size V# reads zeros. A module record also stores the exact `elided_tcs_factors`
+//     count, and PushData::buf_offsets is indexed by the buffer's dense ordinal among the plan's
+//     Buffer resources, not by its plan slot (images/samplers advance a slot past NUM_BUFFERS,
+//     which refused or aliased those programs on a host whose storage alignment needs offsets).
+constexpr u32 ShaderV2ModuleVersion = 41u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -98,7 +109,9 @@ constexpr u32 ShaderV2ModuleVersion = 40u;
     // profile: Game::V2DeferLaneSelect, Game::V2LaneRegions). Asked each time: the profile is
     // chosen at start, a cached answer from before it would name modules wrongly.
     const u64 codegen = (Game::V2DeferLaneSelect() ? 0x300000000ull : 0) ^
-                        (Game::V2LaneRegions() ? 0x400000000ull : 0);
+                        (Game::V2LaneRegions() ? 0x400000000ull : 0) ^
+                        (ShaderV2::VsharpWritableOn() ? 0x500000000ull : 0) ^
+                        (ShaderV2::VsharpFmtNullOn() ? 0x600000000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }
@@ -115,6 +128,7 @@ struct V2Module {
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (a flat varying in the
     /// fragment stage). A module of the other row-addressing mode must not be reused.
     bool table_draw_id = false;
+    u32 elided_tcs_factors = 0;
     GcnV2::Plan::UpscaleHints upscale;
 };
 
@@ -139,7 +153,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         const GcnV2::Plan::MotionPlan& motion, bool table = false,
                         bool uses_flat_ud = false,
                         const GcnV2::Plan::UpscaleHints& upscale = {},
-                        bool table_draw_id = false);
+                        bool table_draw_id = false,
+                        u32 elided_tcs_factors = 0);
 /// Reads one cache entry (WarmUp). False: another module version (the modules are translated
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
 [[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);
@@ -150,6 +165,7 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     const Shader::Info& info, u32 sw_stage, u64 stage_state, const std::vector<u32>& spirv,
     const std::vector<ShaderV2::DescriptorBinding>& descriptors,
     const ShaderV2::FragmentInterface& interp, const GcnV2::Plan::MotionPlan& motion, bool table,
-    bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id = false);
+    bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id = false,
+    u32 elided_tcs_factors = 0);
 
 } // namespace Vulkan::PipelineStore

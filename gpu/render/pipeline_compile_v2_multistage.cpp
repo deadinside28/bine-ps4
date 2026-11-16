@@ -407,6 +407,7 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                           const GcnV2::Spirv::FragmentStageInfo* fragment, bool bindless) {
         const Shader::Info& info = *selection.infos[u32(sw)];
         u64 hash = stage_state(info, code, state, pipeline_state);
+        hash = HashCombine(hash, u64(profile.SubgroupSize(u32(sw))));
         if (bindless) {
             hash = ShaderV2::BindlessStageState(info, hash);
         }
@@ -460,19 +461,18 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
     // the domain program; for EsGs the copy shader (the VS program the geometry stage hands its
     // ring to) names where each varying lands.
     if (fs != nullptr) {
-        const u64 producer_hash =
-            tess_mode ? ds->pgm_hash
-                      : selection.runtime_infos[u32(Shader::SwStage::Geometry)].hw.gs.vs_copy_hash;
         std::string reason;
         for (u32 index = 0; index < planned_count; ++index) {
             const auto& stage = planned[index];
             if (stage.sw != Shader::SwStage::Fragment) {
                 continue;
             }
+            // A multi-stage pipeline's producer is a domain or copy shader, which never writes
+            // the emulated clip-distance varying: the fragment module cannot read it there.
             if (!ShaderV2::FragmentStageCompatible(
-                    *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)], producer_hash,
-                    /*vs_motion_vectors=*/false, key.color_buffers, profile, stage.module->interp,
-                    reason)) {
+                    *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)],
+                    /*vs_motion_vectors=*/false, /*vs_clip_emulation=*/false, key.color_buffers,
+                    profile, stage.module->interp, reason)) {
                 refuse(std::move(reason));
                 return;
             }
@@ -490,6 +490,9 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
         selection.v2_descriptors[slot] = &stage.module->descriptors;
         selection.v2_motion[slot] = &stage.module->motion;
         selection.v2_upscale[slot] = stage.module->upscale;
+        if (stage.sw == Shader::SwStage::TessellationControl) {
+            selection.v2_elided_tcs_factors = stage.module->elided_tcs_factors;
+        }
         stages |= 1u << slot;
         if (stage.module->uses_flat_ud) {
             stages |= Shader::AbiV2::FlatStageBit(slot);

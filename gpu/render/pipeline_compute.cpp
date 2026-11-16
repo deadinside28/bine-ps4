@@ -88,10 +88,7 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
             .flags = BbShaderStats::PipelineFlags(),
             .stage =
                 {
-                    .pNext = this->instance.IsSubgroupSize64Supported(
-                                 vk::ShaderStageFlagBits::eCompute)
-                                 ? &Pipelines::Wave64
-                                 : nullptr,
+                    .pNext = Pipelines::ComputeWaveSize(this->instance, program_hash),
                     .stage = vk::ShaderStageFlagBits::eCompute,
                     .module = shader_module,
                     .pName = "main",

@@ -12,6 +12,7 @@
 #include "render/subm_consts_shadow.h"
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
+#include "render/v2_jitter_shader.h"
 #include "render/v2_table.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_cost.h"
@@ -787,8 +788,15 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& bine_desc, const 
         BbGnmObjects::CountVsharp(bine_address, u32(bine_vsharp.GetDataFmt()), bine_vsharp.GetStride(),
                                   bine_vsharp.num_records);
     }
-    if (bine_vsharp.GetSize() == 864 && gbuffer_draw && memory->IsValidGpuMapping(bine_address, 0)) {
+    if (bine_vsharp.GetSize() == 864 && gbuffer_draw &&
+        (!V2JitterShader::Enabled() ||
+         (!camera_motion->HasPassCamera() && !camera_motion->IsSidePass())) &&
+        memory->IsValidGpuMapping(bine_address, 0)) {
         camera_motion->OnConstants(reinterpret_cast<const float*>(bine_address)); // the main camera
+    }
+    if (bine_vsharp.GetSize() == 240 && V2JitterShader::Enabled() && b_scene_jitter.camera_draw &&
+        bine_address != 0 && InOrder()) {
+        ProbeStageBSceneCamera(bine_stage, (1u << 16) | bine_slot, bine_address, 240, nullptr);
     }
     // BB_INF_CAM_LOG: inFAMOUS's 240-byte camera buffer when it is not in the constant ring. The
     // size is checked first: with the switch off this costs the other bindings a compare.
@@ -1020,8 +1028,21 @@ void Rasterizer::BindBuffers(const Shader::Info& bine_stage, const PreparedStage
             const u64 bine_adjust = bine_ring->direct != nullptr ? bine_ring->direct_offset - bine_offsetAligned : 0;
             if (!bine_desc.IsSpecial()) {
                 if (bine_ring->size == 864 && gbuffer_draw &&
+                    (!V2JitterShader::Enabled() ||
+                     (!camera_motion->HasPassCamera() && !camera_motion->IsSidePass())) &&
                     memory->IsValidGpuMapping(bine_ring->address, 0)) {
                     camera_motion->OnConstants(reinterpret_cast<const float*>(bine_ring->address));
+                }
+                if (bine_ring->size == 240 && V2JitterShader::Enabled() &&
+                    b_scene_jitter.camera_draw && InOrder()) {
+                    const void* bine_staged =
+                        bine_ring->direct != nullptr
+                            ? nullptr
+                            : (bine_ring->ring == 0
+                                   ? constant_ring->Data(bine_ring->offset)
+                                   : worker_rings[bine_ring->ring - 1]->Data(bine_ring->offset));
+                    ProbeStageBSceneCamera(bine_stage, (1u << 16) | bine_slot, bine_ring->address,
+                                           bine_ring->size, bine_staged);
                 }
                 // BB_INF_CAM_LOG: the ring's copy is what the GPU reads (the game may overwrite
                 // the guest bytes before this thread reaches the draw); the worker's ring for a

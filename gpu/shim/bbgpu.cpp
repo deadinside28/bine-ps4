@@ -46,6 +46,7 @@
 #include "sdl_window.h"
 #include "render/rasterizer.h"
 #include "render/driver_pcache.h"
+#include "render/v2_vsharp_inplace.h"
 #include "games/game_profile.h"
 
 extern "C" {
@@ -344,6 +345,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         LOG_INFO(Frontend, "Window closed by user");
         // _Exit runs no destructors: the driver's pipeline cache is saved here.
         Vulkan::DriverPcache::SaveOnExit();
+        Vulkan::VsharpInPlace::Report(true);
         std::fflush(stdout);
         std::_Exit(0);
     });

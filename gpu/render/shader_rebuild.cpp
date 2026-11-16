@@ -9,6 +9,8 @@
 // depend on the compiler's output) and preload as usual; the driver compiles the pipelines at
 // start, not in the middle of a fight.
 #include "render/shader_rebuild.h"
+#include "render/shader_recipes_v2.h"
+#include "render/v2_jitter_shader.h"
 #include "shader/spirv_opt.h"
 #include "shim/bb_env.h"
 
@@ -683,6 +685,7 @@ int RebuildCaches() {
 
 
 int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_path) {
+    if (const int rc = ExportRecipesV2(cache_dir, game_dir, out_path); rc >= 0) return rc;
     const fs::path dir{cache_dir};
     GameShaders game;
     game.ScanAll(game_dir);
@@ -915,19 +918,23 @@ bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile
     // and the record keeps them (shader_v2_stage.cpp fills them the same way).
     Shader::MotionVectors::params_address = record.vertex.motion_params_address;
     Shader::MotionVectors::positions_address = record.vertex.motion_positions_address;
+    if (record.has_vertex && record.vertex.scene_jitter &&
+        Vulkan::V2JitterShader::BufferAddress() != 0) {
+        record.vertex.scene_jitter_address = Vulkan::V2JitterShader::BufferAddress();
+    }
     auto generated = Vulkan::ShaderV2::Generate(
         info, code, Vulkan::ShaderV2::UserDataBinding(record.sw_stage),
         record.has_vertex ? &record.vertex : nullptr,
         record.has_fragment ? &record.fragment : nullptr, profile.needs_buffer_offsets,
         &record.float_modes, nullptr, record.table, record.table_draw_id, record.bindless,
-        profile.subgroup_size);
+        profile.SubgroupSize(u32(info.sw_stage)));
     if (!generated.ok) {
         return false; // not_allowed without BB_SHADER_V2=on: tried again in such a run
     }
     auto bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
         info, record.sw_stage, record.stage_state, generated.spirv, generated.descriptors,
         generated.interp, generated.motion, generated.table, generated.uses_flat_ud,
-        generated.upscale, generated.table_draw_id);
+        generated.upscale, generated.table_draw_id, generated.elided_tcs_factors);
     // The module key covers the v2 module version: a record of an earlier one is filed under the
     // key this build names, so the next start finds it there.
     if (!WriteFile(out / (HexName(out_key) + ".v2"), bytes)) {
@@ -1271,6 +1278,7 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
                   u64 motion_params, u64 motion_positions) {
     const auto start = std::chrono::steady_clock::now();
     const fs::path dir{cache_dir};
+    if (bb_env_on("BB_SHADER_RECIPES_V2")) Game::Select(dir.filename().string().c_str());
     // Where the shipped pack's programs are in the game's own files (ExportRecipes), if listed.
     std::error_code index_ec;
     const std::string pack_path = pack != nullptr ? pack : "";
@@ -1288,8 +1296,14 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     // The cache of an older build, its metadata and pipeline keys kept by BlobStore::Clear: added
     // to the pack where an input gives each permutation (MergeMetas, as for another player's
     // cache), once; the merged pack is imported instead of the shipped one.
-    const bool has_pack = pack != nullptr && *pack != '\0' && std::strcmp(pack, "-") != 0 &&
+    bool has_pack = pack != nullptr && *pack != '\0' && std::strcmp(pack, "-") != 0 &&
                           fs::exists(pack, ec);
+    bool native_pack = false;
+    if (has_pack) {
+        const int rc = PrepareRecipesV2(pack, game_dir, dir, profile);
+        if (rc > 0) return rc;
+        if (rc == 0) { native_pack = true; has_pack = false; }
+    }
     const fs::path previous = dir / "previous", merged = dir / "previous.bin";
     fs::remove(merged, ec);
     if (has_pack && fs::is_directory(previous, ec)) {
@@ -1324,9 +1338,11 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     // `.v2in` records still rebuild what an update cleared.
     if (has_pack && !ReadPack(pack, programs, keys)) {
         std::printf("Shader recipes: %s is not for this build\n", pack);
-        return 1;
+        if (!bb_env_on("BB_SHADER_RECIPES_V2")) return 1;
+        programs.clear();
+        keys.clear();
     }
-    if (!has_pack) {
+    if (!has_pack && !native_pack) {
         std::printf("Shader recipes: no pack, translating the cache's own records\n");
     }
 #ifdef _WIN32
@@ -1375,7 +1391,7 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     // A key with v2_stages only loads when its module is in the cache: rebuild the cleared ones
     // from their records in the same worklist.
     AddV2Tasks(dir, {}, tasks);
-    if (tasks.empty()) {
+    if (tasks.empty() && !native_pack) {
         return 0;
     }
     // The translation needs guest addresses free: only in its own process, before the game
@@ -1445,10 +1461,19 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
             const auto ext = entry.path().extension();
             cache_files += (ext == ".spv" || ext == ".v2") ? 1 : 0;
         }
-        if (cache_files == 0) {
+        if (cache_files == 0 && !native_pack) {
             fs::remove_all(staging, ec);
             return 0;
         }
+    }
+    if (native_pack) {
+        for (const auto& entry : fs::directory_iterator{dir / "recipes.pending", ec}) {
+            fs::rename(entry.path(), staging / entry.path().filename(), ec);
+            if (ec) return 1;
+        }
+        fs::remove_all(dir / "recipes.pending", ec);
+        const std::array<u8, 1> marker{1};
+        if (!WriteFile(staging / "recipes.v2", marker)) return 1;
     }
     u32 spv_written = 0;
     for (const auto& entry : fs::directory_iterator{staging, ec}) {

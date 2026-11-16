@@ -23,6 +23,7 @@
 #include <functional>
 
 #include "common/types.h"
+#include "render/v2_vsharp_verify_diag.h"
 
 namespace Core {
 class MemoryManager;
@@ -63,6 +64,16 @@ enum class Refusal : std::uint8_t {
 };
 void NoteRefusal(Refusal refusal);
 
+enum class ClassKind : std::uint8_t {
+    Writable = 0,
+    Formatted = 1,
+    Null = 2,
+};
+/// Per-class outcome: `in_place` = bound in guest memory (or zeroed without copy for Null);
+/// `vram_mirror` = served from VRAM mirror or detiled image copy without stream copy.
+void NoteClassOutcome(ClassKind kind, bool in_place, bool vram_mirror = false);
+void NoteTcsFactorElided(u32 count = 1);
+
 /// Stage A: [address, address + size) is whole in one imported guest chunk the GPU may read, and
 /// nothing of ours (a VRAM copy, a queued write) is newer. Fills `buffer`/`offset` (chunk
 /// relative) when true; counts the refusal otherwise. `alignment` is what the descriptor's offset
@@ -81,7 +92,8 @@ void NoteRefusal(Refusal refusal);
 /// on. A lower bound, not a proof: a read whose packet lands in a later tick than `tick` can be
 /// hashed before the GPU reads it and then counts as verified.
 void NoteRead(Core::MemoryManager& memory, VAddr address, u64 size, u64 tick,
-              const std::function<void(std::function<void()>)>& signal_after_gpu);
+              const std::function<void(std::function<void()>)>& signal_after_gpu,
+              const Diag::BindMeta& meta = {});
 
 /// The bindings' outcome so far (its own 5 s window; `force` prints the final line at exit).
 void Report(bool force = false);

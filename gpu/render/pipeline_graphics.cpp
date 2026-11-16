@@ -290,6 +290,7 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion_,
     bool mod_push, const std::array<float, 16>& mod_params_,
     std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> v2_upscale_, bool table_draw_id_,
+    u32 v2_elided_tcs_factors_,
     std::array<u64, MaxShaderStages> ready_stage_states_, bool uses_ready_images_,
     std::array<u16, MaxShaderStages> ready_root_masks_,
     std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_,
@@ -303,6 +304,7 @@ GraphicsPipeline::GraphicsPipeline(
     ready_refusal_detail = ready_refusal_detail_;
     uses_table = (v2_stages & Shader::AbiV2::TableStageBit) != 0;
     table_draw_id = uses_table && table_draw_id_;
+    v2_elided_tcs_factors = v2_elided_tcs_factors_;
     has_mod_push = mod_push;
     mod_params = mod_params_;
     uses_ready_images = UsesReady() && uses_ready_images_;
@@ -451,7 +453,7 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module,
                                const vk::SpecializationInfo* specialization = nullptr) {
         shaders.push_back({
-            .pNext = instance.IsSubgroupSize64Supported(stage) ? &Pipelines::Wave64 : nullptr,
+            .pNext = Pipelines::WaveSize(instance, stage),
             .stage = stage,
             .module = module,
             .pName = "main",
@@ -604,7 +606,7 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
             return;
         }
         shaders.push_back({
-            .pNext = instance.IsSubgroupSize64Supported(stage) ? &Pipelines::Wave64 : nullptr,
+            .pNext = Pipelines::WaveSize(instance, stage),
             .stage = stage,
             .module = module,
             .pName = "main",

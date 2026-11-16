@@ -111,6 +111,7 @@ struct V2ProgramModule {
     u16 ready_sharp_ud_mask = 0;
     bool ready_force_degamma = false;
     std::vector<ShaderV2::ReadyResourceSlot> ready_resources;
+    u32 elided_tcs_factors = 0; ///< store-only Hull tess-factor V# descriptors elided
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.
@@ -144,6 +145,7 @@ struct PipelineSelection {
     std::array<u16, MaxShaderStages> v2_ready_root_masks{};
     std::array<std::array<u32, 16>, MaxShaderStages> v2_ready_root_bytes{};
     bool v2_ready_has_images = false;
+    u32 v2_elided_tcs_factors = 0;
     std::array<float, 16> v2_mod_params{};
     /// BB_V2_READY_CENSUS: why the pair gate did not produce a Ready pipeline (set by
     /// TryV2Stages; copied to the GraphicsPipeline at construction).
@@ -550,13 +552,14 @@ private:
     void MergeImportedProgram(ShaderImport& bine_state, size_t bine_index);
     void AdoptImportedProgram(ShaderImport& bine_state, u64 bine_hash, std::span<const size_t> bine_perms);
     void MergeImportedKey(ShaderImport& bine_state, std::vector<u8>&& bine_bytes);
+    void MergeImportedRecipeMeta(ShaderImport& state, const std::filesystem::path& path);
     void MergeImportedV2(ShaderImport& bine_state, size_t bine_index);
     void QueueImportedCompute(ShaderImport& bine_state, Serialization::Archive& bine_ar);
     void QueueImportedGraphics(ShaderImport& bine_state, Serialization::Archive& bine_ar);
     /// An imported permutation of a program the game translated meanwhile (programs_mutex held):
     /// its index there, the one with its specialization or a new one appended (saved under it).
     std::optional<size_t> AdoptImportedPermutation(std::vector<u8>&& bine_meta, std::vector<u32>&& bine_spv,
-                                                   std::vector<u8>&& bine_input);
+                                                   std::vector<u8>&& bine_input, bool metadata_only = false);
     std::atomic<bool> import_ready{false};
     std::unique_ptr<ShaderImport> import; ///< destroyed after the compiler (its jobs done)
 

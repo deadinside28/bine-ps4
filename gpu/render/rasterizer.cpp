@@ -22,6 +22,8 @@
 #include "render/multi_draw.h"
 #include "memory/writer_census.h"
 #include "render/shader_v2.h"
+#include "render/skip_census.h"
+#include "render/v2_jitter_shader.h"
 #include "render/v2_set_skip.h"
 #include "render/v2_table.h"
 #include "render/v2_vertex_pull.h"
@@ -88,7 +90,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         Finish();
     });
     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
-    // Object motion first: it fixes the buffer addresses the motion shader variants embed.
+    // V2 jitter shader & object motion first: both fix replayable buffer addresses baked into
+    // cached/generated shader variants.
+    v2_jitter_shader = std::make_unique<V2JitterShader>(instance);
     object_motion = std::make_unique<ObjectMotion>(instance, scheduler);
     pipeline_cache.Preload();
     camera_motion = std::make_unique<CameraMotion>(instance, scheduler, texture_cache, runtime);
@@ -202,6 +206,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     const bool pipelined = UseDrawPipe();
     if (pipelined && !FilterDrawPasses() &&
         !BbToggle::Disabled(BbToggle::PipelinedMemoryWrites)) {
+        SkipCensus::NoteDraw(SkipCensus::Site::PassPacket);
         PostDraw(nullptr, nullptr, false, 0);
         return;
     }
@@ -210,6 +215,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
         if (!FilterDraw()) {
+            SkipCensus::NoteDraw(SkipCensus::Site::PassOperation);
             return;
         }
     }
@@ -286,6 +292,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                              : DrawPreparation::OtherPrograms);
     }
     if (!pipeline) {
+        SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
     const u64 ready_inv_epoch = pipeline->UsesReady() ? ready_epoch_at_draw : 0;
@@ -293,6 +300,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         (pipeline->UsesReady() && gnm_ready_slot && gnm_ready_slot->active)
             ? BbGnmReady::CurrentRequiredSeq()
             : 0;
+    SkipCensus::NoteDraw(SkipCensus::Site::Recorded);
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
@@ -366,7 +374,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     self->inf_taa_fsr->OnDisplayPassDrawn();
                 }
                 // Without the draw pipe stage A is this thread: the frame's phase ends here.
-                if (display_pass && !DrawPipe::OnStageB()) {
+                if (display_pass && V2JitterShader::Enabled()) {
+                    self->EndStageBSceneJitterFrame();
+                } else if (display_pass && !DrawPipe::OnStageB()) {
                     ++self->scene_jitter.phase;
                     self->scene_jitter.copies = 0;
                 }
@@ -653,7 +663,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     ctx.census_guest_index = 0;
     // Without the draw pipe, this thread packs and records the draw: pick the pass's jitter
     // before its constants are copied. With it, PostDraw did so on stage A.
-    if (!DrawPipe::OnStageB()) {
+    if (V2JitterShader::Enabled()) {
+        if (InOrder()) {
+            UpdateStageBSceneJitter(pipeline);
+        }
+    } else if (!DrawPipe::OnStageB()) {
         UpdateJitterPass(pipeline);
     }
     phase(2);
@@ -695,12 +709,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         // The phase its packet carried on stage A: the scene draws of this frame had the same,
         // and so did the camera copies (the count says whether any were actually shifted).
-        const u32 jitter_phase =
-            DrawPipe::OnStageB() ? W().packet_jitter_phase : scene_jitter.phase;
-        const u32 jitter_copies =
-            DrawPipe::OnStageB() ? W().packet_jitter_copies : scene_jitter.copies;
-        const std::array<float, 2> game_jitter =
-            DrawPipe::OnStageB() ? W().packet_game_jitter : scene_jitter.game_offset;
+        const bool stage_b_jitter = V2JitterShader::Enabled();
+        const u32 jitter_phase = stage_b_jitter
+                                     ? b_scene_jitter.phase
+                                     : (DrawPipe::OnStageB() ? W().packet_jitter_phase : scene_jitter.phase);
+        const u32 jitter_copies = stage_b_jitter
+                                      ? b_scene_jitter.shifted_draws
+                                      : (DrawPipe::OnStageB() ? W().packet_jitter_copies
+                                                              : scene_jitter.copies);
+        const std::array<float, 2> game_jitter = stage_b_jitter
+                                                     ? b_scene_jitter.game_offset
+                                                     : (DrawPipe::OnStageB() ? W().packet_game_jitter
+                                                                             : scene_jitter.game_offset);
         // BB_PASS_DUMP=scene-color0,scene-depth: at the display pass the game may already have
         // cleared or reused the scene targets (the native TAA resolve in modes 3/4 does not keep
         // the depth alive the way the FSR replacement does). The TAA resolve draw still has them.

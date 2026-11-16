@@ -29,6 +29,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_table.h"
 #include "render/v2_ready.h"
+#include "render/v2_vsharp_bind.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 #include "bbgpu/shaders/pick_id_frag.h"
@@ -261,16 +262,8 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         has_bindless |= summary.stage_has_bindless;
         const Shader::Info* st = stages[s];
         if (st != nullptr && (v2_stages & (1u << s)) != 0) {
-            bool needs_buffers = std::ranges::any_of(
-                stage_descriptors, [](const auto& descriptor) {
-                    return descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer;
-                });
-            if (!needs_buffers) {
-                needs_buffers = std::ranges::any_of(st->buffers, [](const auto& desc) {
-                    return !desc.IsSpecial() && desc.is_written;
-                });
-            }
-            if (needs_buffers) {
+            if (VsharpBind::StageNeedsStorageBuffers(stage_descriptors, *st,
+                                                     ShaderV2::VsharpWritableOn())) {
                 v2_storage_buffer_stages |= (1u << s);
             }
         }

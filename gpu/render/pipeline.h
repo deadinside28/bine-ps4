@@ -118,6 +118,11 @@ public:
         return v2_storage_buffer_stages;
     }
 
+    /// Number of store-only Hull (TCS) tess-factor V# descriptors elided by this pipeline's v2 HS.
+    [[nodiscard]] u32 V2ElidedTcsFactors() const noexcept {
+        return v2_elided_tcs_factors;
+    }
+
     /// The v2 stages (as a `1 << sw_stage` mask) whose non-aligned V# offsets may be passed in
     /// PushData::buf_offsets: every other stage of the draw is v2 too or binds no guest buffer.
     [[nodiscard]] u32 V2OffsetsExclusiveStages() const noexcept {
@@ -314,6 +319,7 @@ protected:
     bool uses_push_descriptors{};
     u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
     u32 v2_storage_buffer_stages = 0; ///< v2 stages with V# StorageBuffer or written buffers
+    u32 v2_elided_tcs_factors = 0; ///< elided store-only Hull tess-factor V# descriptors
     u32 v2_offsets_exclusive_stages = 0; ///< v2 stages whose buf_offsets slots no old stage shares
     bool has_mod_push = false; ///< v2_stages has AbiV2::ModPushStageBit
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
@@ -463,7 +469,7 @@ public:
                      std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> motion = {},
                      bool mod_push = false, const std::array<float, 16>& mod_params = {},
                      std::array<GcnV2::Plan::UpscaleHints, MaxShaderStages> upscale = {},
-                     bool table_draw_id = false,
+                     bool table_draw_id = false, u32 v2_elided_tcs_factors = 0,
                      std::array<u64, MaxShaderStages> ready_stage_states = {},
                      bool uses_ready_images_ = false,
                      std::array<u16, MaxShaderStages> ready_root_masks_ = {},

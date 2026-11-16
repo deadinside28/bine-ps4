@@ -134,9 +134,35 @@ public:
     u32 MaxComputeSharedMemorySize() const {
         return properties.limits.maxComputeSharedMemorySize;
     }
+    /// The subgroup size the port builds for: the driver's, or 32 under BB_EMULATE_NV_LIMITS
+    /// (NVIDIA's). The shader translators and the pipeline cache's profile take it from here; the
+    /// pipelines' required size is WaveSize(), which asks the driver which stages accept it.
     u32 SubgroupSize() const {
-        return vk11_props.subgroupSize;
+        return subgroup_size;
     }
+    /// Match the requirement actually attached by Pipelines::WaveSize, including stages
+    /// on which the driver only accepts its native default (RADV vertex/tess/geometry).
+    u32 SubgroupSize(vk::ShaderStageFlagBits stage) const {
+        const u32 bine_forced = ForcedWaveSize(stage);
+        if (bine_forced != 0) {
+            return bine_forced;
+        }
+        if (emulates_nv_limits) {
+            return IsSubgroupSize32Supported(stage) ? 32u : vk11_props.subgroupSize;
+        }
+        return IsSubgroupSize64Supported(stage) ? 64u : vk11_props.subgroupSize;
+    }
+    /// BB_V2_WAVE (diagnostic): the subgroup size this stage's pipelines and modules are built
+    /// for, overriding the profile; 0 leaves the profile's choice. A value the driver cannot
+    /// force for this stage is ignored (WaveSize returns null there).
+    u32 ForcedWaveSize(vk::ShaderStageFlagBits stage) const;
+    /// BB_V2_WAVE64_COMPUTE (diagnostic): this program's compute module and pipeline use a
+    /// 64-lane subgroup even where the profile (or BB_V2_WAVE) says 32. False when the driver
+    /// cannot force 64 for compute, so the module and the pipeline stay on the same size.
+    bool ForcesComputeWave64(u64 program_hash) const;
+    /// The compute subgroup size of one program: the per-program override first, then the
+    /// stage's usual choice (profile and BB_V2_WAVE).
+    u32 ComputeSubgroupSize(u64 program_hash) const;
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
     }
@@ -266,6 +292,26 @@ public:
         return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 64 &&
                vk13_props.maxSubgroupSize >= 64 &&
                bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
+    }
+    /// requiredSubgroupSize=32 for BB_EMULATE_NV_LIMITS; the same stage restrictions apply
+    /// (RADV lists fragment, compute, task and mesh, so its vertex-class stages cannot be forced).
+    bool IsSubgroupSize32Supported(vk::ShaderStageFlagBits bine_stage) const {
+        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 32 &&
+               vk13_props.maxSubgroupSize >= 32 &&
+               bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
+    }
+    /// BB_EMULATE_NV_LIMITS: the device is treated as NVIDIA's (see vulkan/nv_emulation.h).
+    bool EmulatesNvidiaLimits() const {
+        return emulates_nv_limits;
+    }
+    /// Stage bit names of VkPhysicalDeviceSubgroupSizeControlProperties::
+    /// requiredSubgroupSizeStages, for the startup line of the emulation.
+    std::string RequiredSubgroupStagesString() const;
+
+    /// True when both robustBufferAccess2 and nullDescriptor are enabled on the device (false
+    /// with BB_ROBUSTNESS=0); set-0 VK_NULL_HANDLE storage-buffer binding relies on this.
+    [[nodiscard]] bool IsRobustBufferAccess2Enabled() const noexcept {
+        return robust_buffer_access2;
     }
 
     // Extensions.
@@ -498,6 +544,8 @@ private:
     vk::PhysicalDeviceVulkan12Properties vk12_props;
     vk::PhysicalDeviceVulkan13Properties vk13_props;
     vk::DriverId driver_id{};
+    u32 subgroup_size = 0;
+    bool emulates_nv_limits = false;
     u32 max_push_descriptors = 0;
     u32 max_multi_draw_count = 0;
     vk::PhysicalDeviceFeatures features;
@@ -517,6 +565,7 @@ private:
     bool subgroup_clock = false;
     bool derivatives_linear = false;
     bool block_texel_view = false;
+    bool robust_buffer_access2 = false;
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
