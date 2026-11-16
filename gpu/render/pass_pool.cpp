@@ -154,4 +154,38 @@ void NoteVulkanPass() {
     ++counters.vulkan_passes;
 }
 
+// The recording keeps the eleven CB_COLORn registers BASE..FMASK_SLICE and the eight DB_Z_INFO..
+// DB_DEPTH_SLICE words; the target structs must hold them in register order, with nothing between.
+static_assert(offsetof(Gcn::ColorBuffer, clear_word0) == 11 * sizeof(u32),
+              "the recorded colour-buffer prefix is not the first 11 register words");
+static_assert(sizeof(Gcn::ColorBuffer) == 15 * sizeof(u32), "CB_COLORn is 15 registers");
+static_assert(sizeof(Gcn::DepthBuffer) == 8 * sizeof(u32), "DB_Z_INFO..DB_DEPTH_SLICE is 8 words");
+
+u64 TargetSignatureRecorded(u32 mask, const u32* color, u32 color_stride, const u32* depth) {
+    constexpr u32 ColorWords = 11;
+    constexpr u32 DepthWords = 8;
+    u8 bytes[sizeof(u32) + Gcn::NUM_COLOR_BUFFERS * ColorWords * sizeof(u32) +
+             DepthWords * sizeof(u32)];
+    size_t size = 0;
+    std::memcpy(bytes, &mask, sizeof(mask));
+    size += sizeof(mask);
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        if (((mask >> (cb * 4)) & 0xFu) == 0) {
+            continue;
+        }
+        std::memcpy(bytes + size, color + size_t(cb) * color_stride, ColorWords * sizeof(u32));
+        size += ColorWords * sizeof(u32);
+    }
+    std::memcpy(bytes + size, depth, DepthWords * sizeof(u32));
+    size += DepthWords * sizeof(u32);
+    return XXH3_64bits(bytes, size);
+}
+
+u64 TargetSignatureRecorded(const Gcn::Regs& regs) {
+    return TargetSignatureRecorded(regs.color_target_mask.raw,
+                                   reinterpret_cast<const u32*>(regs.color_buffers),
+                                   sizeof(regs.color_buffers[0]) / sizeof(u32),
+                                   reinterpret_cast<const u32*>(&regs.depth_buffer));
+}
+
 } // namespace Vulkan::PassPool

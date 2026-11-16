@@ -36,6 +36,15 @@ void EndPass();
 /// buffer and the mask itself. Equal signatures mean the same pass.
 [[nodiscard]] u64 TargetSignature(const Gcn::Regs& regs);
 
+/// The same cut over the words the libGnm recording holds: the target mask, the first 11
+/// registers of every enabled colour buffer (`color_stride` words apart) and the 8 depth-buffer
+/// registers. The recording has no clear words, so its signature hashes 11 of the 15 colour
+/// registers; a pass cut made from a recording is compared with this one on both sides.
+[[nodiscard]] u64 TargetSignatureRecorded(u32 mask, const u32* color, u32 color_stride,
+                                          const u32* depth);
+[[nodiscard]] u64 TargetSignatureRecorded(const Gcn::Regs& regs);
+
+
 /// Stage B, in packet order: a draw with `signature`, a dispatch, an ordered task. A `boundary`
 /// task (a submission, a fence, new guest work, a flip) ends the pass; a GPU-ordered command
 /// (DMA, an occlusion event, a data write) is recorded inside it.
