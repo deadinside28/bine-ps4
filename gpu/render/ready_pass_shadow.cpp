@@ -927,9 +927,16 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         if (ReadyDrawPool::Enabled()) {
             const u64 key_hash =
                 entry.has_key != 0 ? std::hash<GraphicsPipelineKey>{}(entry.key) : 0;
-            ReadyDrawPool::NoteStageBDraw(entry.pipeline, packet, stamp, entry.sig, key_hash,
-                                          entry.has_key != 0, entry.ready != 0, begins,
-                                          u8(entry.reason));
+            const bool vertex_formats =
+                std::any_of(entry.key.vertex_buffer_formats.begin(),
+                            entry.key.vertex_buffer_formats.end(),
+                            [](vk::Format format) { return format != vk::Format::eUndefined; });
+            ReadyDrawPool::NoteStageBDraw(
+                entry.pipeline, packet, stamp, entry.sig, key_hash,
+                entry.key.stage_hashes[u32(Shader::SwStage::Vertex)],
+                entry.key.stage_hashes[u32(Shader::SwStage::Fragment)], entry.key.v2_stages,
+                vertex_formats, entry.key.motion_vectors, entry.has_key != 0,
+                entry.ready != 0, begins, u8(entry.reason));
         }
         counters.b_cycles += __rdtsc() - t0;
         const u64 total = b_draws_total.fetch_add(1, std::memory_order_relaxed) + 1;
