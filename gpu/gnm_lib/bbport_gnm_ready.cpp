@@ -9,6 +9,7 @@
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -18,6 +19,7 @@
 #include "cp/cp_pm4.h"
 #include "gcn/regs_shader.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_ready_queue.h"
 #include "memory/chunk_epoch.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
@@ -118,6 +120,12 @@ struct CpMirror {
 
 std::atomic<int> g_test_wanted{-1};
 std::atomic<u32> g_sharp_hooks_mask{0};
+// The mode the last observed submission actually scanned in (BbGnmReadyQueue::Mode): the env's
+// mode can be Async while the scan falls back to the synchronous path, and the consumer's wait
+// must follow what the submission did, not what the env asked for. The queue mode and the table
+// traps are latched for the process, so one value covers every submission; only the unit test's
+// SetModeForTest changes the mode after a submission.
+std::atomic<int> g_scan_mode{int(BbGnmReadyQueue::Mode::Off)};
 
 std::mutex g_publish_mutex;
 std::unordered_map<StageKey, std::vector<PublishedVariant>, StageKeyHash> g_published_stages;
@@ -150,6 +158,11 @@ std::atomic<u64> g_cp_draws_rejected_untrapped{0};
 std::atomic<u64> g_images_preregistered{0};
 std::atomic<u64> g_samplers_preregistered{0};
 std::atomic<u64> g_stages_published{0};
+std::atomic<u64> g_verify_checks{0};
+std::atomic<u64> g_verify_mismatch{0};
+std::atomic<u64> g_verify_state_diff{0};
+std::atomic<u64> g_verify_unsafe{0};
+std::atomic<u64> g_verify_conservative{0};
 
 thread_local const DrawSlot* tls_slot = nullptr;
 thread_local u64 tls_seq = 0;
@@ -448,13 +461,98 @@ void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageles
     }
 }
 
+enum class Decision : u8 {
+    Early = 0,
+    NoStageHeader,
+    NoCandidate,
+    Hooks,
+    SeqEarly,
+    Resolve,
+    Untrapped,
+    Ce,
+    Register,
+    Prov,
+    SeqLate,
+    Admitted,
+};
+
+struct DrawDecision {
+    u64 cmdptr = 0;
+    // The state the synchronous run saw at this draw; the record-only run uses it for the same
+    // draw so the comparison measures the scan's decisions, not how much later it ran.
+    u64 gpu_seq0 = 0;
+    u64 inv_epoch0 = 0;
+    bool context0 = false;
+    u8 reason = u8(Decision::Early);
+    u8 admitted_count = 0;
+    bool seq_rejected = false;
+    // Moment checks of the authoritative run (traps and the GPU write sequence are shared state
+    // that changes between the two runs); the copy replays them instead of re-reading.
+    bool chunks_trapped0 = false;
+    bool chunks_held0 = false;
+    AdmittedStage admitted[kMaxAdmittedPerDraw]{};
+};
+
+struct LibCall {
+    u64 addr = 0;
+    bool taken = false;
+};
+
+/// One scan's per-draw decisions, used only in the verify mode of BB_V2_READY_SCAN_ASYNC: the
+/// synchronous run's record is compared with a second, record-only run on the worker.
+struct ScanRecord {
+    std::vector<DrawDecision> draws;
+    std::vector<LibCall> lib_calls; ///< every ConsumeLibSetReg call with its result, in call order
+};
+
+struct ScanExecution {
+    ScanRecord* record = nullptr;    ///< where this run writes its decisions (nullptr: no record)
+    ScanRecord* snapshot = nullptr;  ///< the synchronous run's record the copy replays from
+    std::size_t draw_index = 0;
+    std::size_t lib_index = 0;
+    bool replay = false;
+    bool publish = true;
+};
+
+thread_local ScanRecord* tls_consume_log = nullptr;
+thread_local ScanExecution* tls_consume_replay = nullptr;
+
 void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, u64 buf_start,
-                      u64 buf_end) noexcept {
+                      u64 buf_end, ScanExecution* exec) noexcept {
     guest_draw_addr &= kAddressMask;
     if (guest_draw_addr == 0) {
         return;
     }
-    ForgetSlot(guest_draw_addr);
+    ScanRecord* const record = exec != nullptr ? exec->record : nullptr;
+    const DrawDecision* snap = nullptr;
+    if (exec != nullptr) {
+        if (exec->replay && exec->snapshot != nullptr &&
+            exec->draw_index < exec->snapshot->draws.size() &&
+            exec->snapshot->draws[exec->draw_index].cmdptr == guest_draw_addr) {
+            snap = &exec->snapshot->draws[exec->draw_index];
+        }
+        ++exec->draw_index;
+    }
+    DrawDecision decision;
+    decision.cmdptr = guest_draw_addr;
+    if (snap != nullptr) {
+        decision.gpu_seq0 = snap->gpu_seq0;
+        decision.inv_epoch0 = snap->inv_epoch0;
+        decision.context0 = snap->context0;
+    }
+    struct Recorder {
+        ScanRecord* record;
+        DrawDecision& decision;
+        ~Recorder() {
+            if (record != nullptr) {
+                record->draws.push_back(decision);
+            }
+        }
+    } recorder{record, decision};
+    const bool count = exec == nullptr || exec->publish;
+    if (count) {
+        ForgetSlot(guest_draw_addr);
+    }
 
     u64 vs_pgm = 0;
     u64 ps_pgm = 0;
@@ -463,7 +561,10 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     const bool have_vs = ReadStageHeader(m, kVsBlock, vs_pgm, vs_ud);
     const bool have_ps = ReadStageHeader(m, kPsBlock, ps_pgm, ps_ud);
     if (!have_vs && !have_ps) {
-        Vulkan::V2ReadyCensus::NoteNoStageHeader(vs_pgm, ps_pgm);
+        if (count) {
+            Vulkan::V2ReadyCensus::NoteNoStageHeader(vs_pgm, ps_pgm);
+        }
+        decision.reason = u8(Decision::NoStageHeader);
         return;
     }
 
@@ -481,21 +582,33 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                                   imageless_cp, cand.ps_variants, cand.ps_count);
     }
     if (cand.vs_count == 0 && cand.ps_count == 0) {
-        if (Vulkan::V2ReadyCensus::Enabled()) {
+        if (count && Vulkan::V2ReadyCensus::Enabled()) {
             Vulkan::V2ReadyCensus::NoteNoCandidate(vs_pgm, ps_pgm, {}, {});
         }
+        decision.reason = u8(Decision::NoCandidate);
         return;
     }
 
     if ((SharpHooksInstalled() & kHookAllCovered) == 0) {
-        g_cp_draws_rejected_hooks.fetch_add(1, std::memory_order_relaxed);
+        if (count) {
+            g_cp_draws_rejected_hooks.fetch_add(1, std::memory_order_relaxed);
+        }
+        decision.reason = u8(Decision::Hooks);
         return;
     }
 
-    const u64 inv_epoch0 = Vulkan::V2Ready::InvalidationEpoch();
-    const u64 gpu_seq0 = BbGameAsync::GpuWriteSeq();
-    if ((gpu_seq0 & 0xFFFFull) != 0 || Vulkan::V2Ready::ContextUnavailable()) {
-        g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
+    const u64 inv_epoch0 = snap != nullptr ? snap->inv_epoch0
+                                           : Vulkan::V2Ready::InvalidationEpoch();
+    const u64 gpu_seq0 = snap != nullptr ? snap->gpu_seq0 : BbGameAsync::GpuWriteSeq();
+    const bool context0 = snap != nullptr ? snap->context0 : Vulkan::V2Ready::ContextUnavailable();
+    decision.inv_epoch0 = inv_epoch0;
+    decision.gpu_seq0 = gpu_seq0;
+    decision.context0 = context0;
+    if ((gpu_seq0 & 0xFFFFull) != 0 || context0) {
+        if (count) {
+            g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
+        }
+        decision.reason = u8(Decision::SeqEarly);
         return;
     }
 
@@ -565,27 +678,39 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
 
     for (u32 i = 0; i < cand.vs_count; ++i) {
         if (!collect_chunks(cand.vs_variants[i], vs_ud, vs_valid_ud, m.vs_ud_lib_mask)) {
-            g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+            if (count) {
+                g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+            }
+            decision.reason = u8(Decision::Resolve);
             return;
         }
     }
     for (u32 i = 0; i < cand.ps_count; ++i) {
         if (!collect_chunks(cand.ps_variants[i], ps_ud, ps_valid_ud, m.ps_ud_lib_mask)) {
-            g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+            if (count) {
+                g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+            }
+            decision.reason = u8(Decision::Resolve);
             return;
         }
     }
 
-    if (trap_tables) {
+    if (trap_tables && count) {
         for (u32 i = 0; i < lib_chunks.count; ++i) {
             Vulkan::V2ReadyTableTraps::Arm(u64(lib_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift,
                                            u64{1} << BbMem::ChunkEpoch::Shift);
         }
     }
 
-    if (!ChunksAllTrapped(draw_chunks.chunks.data(), draw_chunks.count)) {
-        g_cp_draws_rejected_untrapped.fetch_add(1, std::memory_order_relaxed);
-        if (census) {
+    const bool chunks_all_trapped =
+        snap != nullptr ? snap->chunks_trapped0
+                        : ChunksAllTrapped(draw_chunks.chunks.data(), draw_chunks.count);
+    decision.chunks_trapped0 = chunks_all_trapped;
+    if (!chunks_all_trapped) {
+        if (count) {
+            g_cp_draws_rejected_untrapped.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (census && count) {
             std::array<Vulkan::V2ReadyCensus::UntrappedEntry, kMaxCensusEntries> failing{};
             u32 failing_count = 0;
             for (u32 i = 0; i < census_count && failing_count < kMaxCensusEntries; ++i) {
@@ -614,6 +739,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
             }
             Vulkan::V2ReadyCensus::NoteUntrapped(failing.data(), failing_count);
         }
+        decision.reason = u8(Decision::Untrapped);
         return;
     }
 
@@ -689,7 +815,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     return;
                 }
                 variant_req_seq = std::max(variant_req_seq, res.required_seq);
-                g_images_preregistered.fetch_add(1, std::memory_order_relaxed);
+                if (count) {
+                    g_images_preregistered.fetch_add(1, std::memory_order_relaxed);
+                }
             } else if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::Sampler) {
                 std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
                 u32 spec_key = 0;
@@ -713,7 +841,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     return;
                 }
                 variant_req_seq = std::max(variant_req_seq, res.required_seq);
-                g_samplers_preregistered.fetch_add(1, std::memory_order_relaxed);
+                if (count) {
+                    g_samplers_preregistered.fetch_add(1, std::memory_order_relaxed);
+                }
 
                 if (slot.binding.sampler_edits != 0) {
                     const u32 edited0 =
@@ -728,7 +858,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                             return;
                         }
                         variant_req_seq = std::max(variant_req_seq, edit_res.required_seq);
-                        g_samplers_preregistered.fetch_add(1, std::memory_order_relaxed);
+                        if (count) {
+                            g_samplers_preregistered.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -753,41 +885,70 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     }
 
     if (admitted_count == 0) {
-        switch (primary_reject) {
-        case RejectReason::Ce:
-            g_cp_draws_rejected_ce.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::Resolve:
-            g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::Register:
-            g_cp_draws_rejected_register.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::Prov:
-            g_cp_draws_rejected_prov.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case RejectReason::None:
-            break;
+        // The counters describe the admission decisions of the authoritative run only: the
+        // verify copy (publish = false) must not add its identical rejects a second time.
+        if (count) {
+            switch (primary_reject) {
+            case RejectReason::Ce:
+                g_cp_draws_rejected_ce.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::Resolve:
+                g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::Register:
+                g_cp_draws_rejected_register.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::Prov:
+                g_cp_draws_rejected_prov.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case RejectReason::None:
+                break;
+            }
+        }
+        decision.reason = u8(primary_reject == RejectReason::Ce       ? Decision::Ce
+                             : primary_reject == RejectReason::Resolve ? Decision::Resolve
+                             : primary_reject == RejectReason::Register ? Decision::Register
+                                                                        : Decision::Prov);
+        return;
+    }
+
+    decision.reason = u8(Decision::Admitted);
+    decision.admitted_count = u8(admitted_count);
+    for (u32 i = 0; i < admitted_count; ++i) {
+        decision.admitted[i] = admitted[i];
+    }
+
+    bool seq_late = false;
+    if (snap != nullptr) {
+        // The trap/sequence checks are the authoritative run's moment: the copy replays them.
+        decision.chunks_held0 = snap->chunks_held0;
+        seq_late = snap->seq_rejected;
+    } else {
+        const bool chunks_held =
+            ChunksTrappedAndHold(draw_chunks.chunks.data(), draw_chunks.count, pre_chunk_epoch);
+        decision.chunks_held0 = chunks_held;
+        seq_late = !chunks_held || BbGameAsync::GpuWriteSeq() != gpu_seq0 ||
+                   Vulkan::V2Ready::InvalidationEpoch() != inv_epoch0 ||
+                   Vulkan::V2Ready::ContextUnavailable();
+    }
+    if (seq_late) {
+        decision.seq_rejected = true;
+        if (count) {
+            g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
         }
         return;
     }
 
-    if (!ChunksTrappedAndHold(draw_chunks.chunks.data(), draw_chunks.count, pre_chunk_epoch) ||
-        BbGameAsync::GpuWriteSeq() != gpu_seq0 ||
-        Vulkan::V2Ready::InvalidationEpoch() != inv_epoch0 ||
-        Vulkan::V2Ready::ContextUnavailable()) {
-        g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
-        return;
+    if (count) {
+        PublishDrawSlot(guest_draw_addr, submit_stamp, inv_epoch0, gpu_seq0, max_required_seq,
+                        draw_chunks, pre_chunk_epoch,
+                        std::span<const AdmittedStage>{admitted.data(), admitted_count});
+        g_cp_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     }
-
-    PublishDrawSlot(guest_draw_addr, submit_stamp, inv_epoch0, gpu_seq0, max_required_seq,
-                    draw_chunks, pre_chunk_epoch,
-                    std::span<const AdmittedStage>{admitted.data(), admitted_count});
-    g_cp_draws_admitted.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 guest_dcb,
-                u32 depth, u64 submit_stamp) noexcept {
+                u32 depth, u64 submit_stamp, ScanExecution* exec) noexcept {
     using BbCp::Header;
     using BbCp::Op;
 
@@ -844,7 +1005,9 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
             const bool direct_lib = ConsumeLibSetReg(pkt_guest);
             const bool from_lib = direct_lib || m.lib_nop_pending;
             if (!direct_lib && m.lib_nop_pending && m.from_rollover) {
-                g_rollover_set_regs.fetch_add(1, std::memory_order_relaxed);
+                if (exec == nullptr || exec->publish) {
+                    g_rollover_set_regs.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             clear_nop();
 
@@ -897,7 +1060,8 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
                 bool ok = false;
                 if (!Guarded([&] {
                         ok = ScanBuffer(m, address, ib_dwords,
-                                        reinterpret_cast<u64>(address), depth + 1, submit_stamp);
+                                        reinterpret_cast<u64>(address), depth + 1, submit_stamp,
+                                        exec);
                     }) ||
                     !ok) {
                     return false;
@@ -946,7 +1110,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
         if (op == Op::DrawIndex2 || op == Op::DrawIndexAuto || op == Op::DrawIndexOffset2) {
             const u64 bine_buf_start = guest_dcb & kAddressMask;
             HandleDrawPacket(m, pkt_guest, submit_stamp, bine_buf_start,
-                             bine_buf_start + u64(dword_count) * sizeof(u32));
+                             bine_buf_start + u64(dword_count) * sizeof(u32), exec);
         }
 
         at += 1 + body_words;
@@ -1000,6 +1164,131 @@ bool SlotStillAdmissible(const DrawSlot& slot, u64 seq) noexcept {
            !Vulkan::V2Ready::ContextUnavailable() &&
            Vulkan::V2Ready::IsPublishedSeqCovered(slot.required_seq) &&
            slot.seq.load(std::memory_order_acquire) == seq;
+}
+
+/// BB_V2_READY_SCAN_ASYNC: one queued submission scan. `dwords`/`count` are the port's submitted
+/// command-buffer copy (CommandProcessor keeps it alive through `keepalive`), or a private copy
+/// made here when the port decodes from guest memory (BB_COPY_GPU_BUFFERS=0).
+struct ScanTask {
+    const u32* dwords = nullptr;
+    std::size_t count = 0;
+    u64 guest_dcb = 0;
+    u64 stamp = 0;
+    std::shared_ptr<const void> keepalive;
+    CpMirror mirror{};
+    bool use_global_mirror = true;
+    bool publish = true;
+    bool replay = false;
+    std::shared_ptr<ScanRecord> sync_record;
+    std::shared_ptr<ScanRecord> replay_record;
+
+    void Run() noexcept {
+        ScanExecution exec;
+        exec.record = replay_record.get();
+        exec.snapshot = sync_record.get();
+        exec.replay = replay;
+        exec.publish = publish;
+        tls_consume_log = nullptr;
+        tls_consume_replay = replay ? &exec : nullptr;
+        if (use_global_mirror) {
+            std::scoped_lock lock{g_sub_mutex};
+            if (!ScanBuffer(g_mirror, dwords, count, guest_dcb, 0, stamp, &exec)) {
+                ClearMirror(g_mirror);
+            }
+        } else if (!ScanBuffer(mirror, dwords, count, guest_dcb, 0, stamp, &exec)) {
+            ClearMirror(mirror);
+        }
+        tls_consume_replay = nullptr;
+        if (sync_record != nullptr && replay_record != nullptr) {
+            CompareVerify(*sync_record, *replay_record);
+        }
+    }
+
+    static void CompareVerify(const ScanRecord& sync, const ScanRecord& replay) noexcept;
+};
+
+void ScanTask::CompareVerify(const ScanRecord& sync, const ScanRecord& replay) noexcept {
+    g_verify_checks.fetch_add(1, std::memory_order_relaxed);
+    bool mismatch = sync.draws.size() != replay.draws.size();
+    bool state_diff = false;
+    bool unsafe = false;
+    bool conservative = false;
+    const std::size_t count = std::min(sync.draws.size(), replay.draws.size());
+    std::size_t bad = 0;
+    bool have_bad = mismatch;
+    for (std::size_t i = 0; i < count; ++i) {
+        const DrawDecision& a = sync.draws[i];
+        const DrawDecision& b = replay.draws[i];
+        const bool a_admitted = a.reason == u8(Decision::Admitted) && !a.seq_rejected;
+        const bool b_admitted = b.reason == u8(Decision::Admitted) && !b.seq_rejected;
+        const bool stages_same = [&] {
+            if (a.admitted_count != b.admitted_count) {
+                return false;
+            }
+            for (u32 s = 0; s < a.admitted_count; ++s) {
+                if (a.admitted[s].pgm_hash != b.admitted[s].pgm_hash ||
+                    a.admitted[s].stage_state != b.admitted[s].stage_state ||
+                    a.admitted[s].sw_stage != b.admitted[s].sw_stage) {
+                    return false;
+                }
+            }
+            return true;
+        }();
+        // The moment checks (traps, GPU write sequence) are replayed from the authoritative run;
+        // everything left depends on the input words and the scan code, so it must match.
+        const bool same = a.cmdptr == b.cmdptr && a.reason == b.reason &&
+                          a.seq_rejected == b.seq_rejected && stages_same;
+        if (!same) {
+            if (!have_bad) {
+                bad = i;
+                have_bad = true;
+            }
+            mismatch = true;
+            // A draw the authoritative run rejected but the copy admitted is the direction that
+            // can change the picture; the other one only falls back to the normal path.
+            if (b_admitted && !a_admitted) {
+                unsafe = true;
+            } else if (a_admitted && !b_admitted) {
+                conservative = true;
+            } else if (a_admitted && b_admitted) {
+                unsafe = true;
+            }
+        }
+        if (a.seq_rejected != b.seq_rejected) {
+            state_diff = true;
+        }
+    }
+    if (mismatch) {
+        g_verify_mismatch.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<u32> printed{0};
+        if (printed.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("V2 ready verify: draw #%zu sync %zu draws, replay %zu draws",
+                        bad, sync.draws.size(), replay.draws.size());
+            if (bad < sync.draws.size() && bad < replay.draws.size()) {
+                const DrawDecision& a = sync.draws[bad];
+                const DrawDecision& b = replay.draws[bad];
+                std::printf(", cmdptr %#llx..%#llx reason %u..%u stages %u..%u seq %d..%d",
+                            static_cast<unsigned long long>(a.cmdptr),
+                            static_cast<unsigned long long>(b.cmdptr), u32(a.reason),
+                            u32(b.reason), u32(a.admitted_count), u32(b.admitted_count),
+                            int(a.seq_rejected), int(b.seq_rejected));
+            }
+            std::printf("\n");
+        }
+    }
+    if (state_diff) {
+        g_verify_state_diff.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (unsafe) {
+        g_verify_unsafe.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (conservative) {
+        g_verify_conservative.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void RunScanTask(void* context) noexcept {
+    static_cast<ScanTask*>(context)->Run();
 }
 
 } // namespace
@@ -1056,16 +1345,41 @@ bool ConsumeLibSetReg(u64 guest_write_addr) noexcept {
     if (addr == 0) {
         return false;
     }
+    // BB_V2_READY_SCAN_ASYNC=verify: the record-only run on the worker replays the authoritative
+    // run's calls with their results, in call order. A peek at the live tracker would turn a
+    // call that failed at submission time into a success after a later NoteLibSetReg.
+    if (tls_consume_replay != nullptr) {
+        ScanExecution& replay = *tls_consume_replay;
+        const ScanRecord* const sync = replay.snapshot;
+        if (sync != nullptr && replay.lib_index < sync->lib_calls.size()) {
+            const LibCall& call = sync->lib_calls[replay.lib_index++];
+            if (call.addr == addr) {
+                return call.taken;
+            }
+        }
+        return false; // the copy diverged from the authoritative run's call order
+    }
     LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
+    bool taken = false;
     for (u32 w = 0; w < kLibWays; ++w) {
+        // One consumer at a time (the scan under g_sub_mutex): a relaxed look at the way is enough
+        // to know the compare-exchange will take it. The miss path is then four plain loads
+        // instead of four locked read-modify-writes, which dominated the scan at a high Ready
+        // share.
+        if (bucket.addrs[w].load(std::memory_order_acquire) != addr) {
+            continue;
+        }
         u64 expected = addr;
-        if (bucket.addrs[w].compare_exchange_strong(expected, 0,
-                                                    std::memory_order_acq_rel,
+        if (bucket.addrs[w].compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
                                                     std::memory_order_acquire)) {
-            return true;
+            taken = true;
+            break;
         }
     }
-    return false;
+    if (tls_consume_log != nullptr) {
+        tls_consume_log->lib_calls.push_back(LibCall{addr, taken});
+    }
+    return taken;
 }
 
 void PublishReadyStage(const StagePublishInfo& info) noexcept {
@@ -1104,15 +1418,101 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+
+/// The mode a submission's scan actually takes. BB_V2_READY_TRAP_TABLES: the scan arms a table
+/// chunk just before it reads the chunk's contents, and the trap only helps before the submission
+/// returns: the scan is also what registers the queued draw's reads, so a write between the submit
+/// and the scan would find no trapped chunk and no recorded reader to wait for. Arming the chunks
+/// on the submit thread is not a cheaper fix: the chunk list needs the same packet decode and the
+/// global register mirror the scan maintains (and consuming the lib-set tickets there would blind
+/// the scan's provenance checks). Queued scans therefore stay off for this configuration, and the
+/// consumer must not wait for a queue stamp that was never queued.
+BbGnmReadyQueue::Mode EffectiveScanMode(BbGnmReadyQueue::Mode mode) noexcept {
+    if (mode != BbGnmReadyQueue::Mode::Async || !Vulkan::V2ReadyTableTraps::Enabled() ||
+        bb_env_on("BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE")) {
+        return mode;
+    }
+    static std::atomic<u32> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) == 0) {
+        std::printf("V2 ready scan: BB_V2_READY_SCAN_ASYNC=1 is off with "
+                    "BB_V2_READY_TRAP_TABLES: the traps are armed at scan time and must be "
+                    "armed before the submission returns; the scan runs synchronously. "
+                    "BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE=1 keeps the worker for profiling "
+                    "(a table write in the submit-to-scan window is then untrapped)\n");
+    }
+    return BbGnmReadyQueue::Mode::Off;
+}
+
+} // namespace
+
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
-                       u64 submit_stamp) noexcept {
+                       u64 submit_stamp, std::shared_ptr<const void> keepalive) noexcept {
     if (!Wanted() || dwords == nullptr || dword_count == 0) {
         return;
     }
     g_submissions.fetch_add(1, std::memory_order_relaxed);
-    std::scoped_lock lock{g_sub_mutex};
-    if (!ScanBuffer(g_mirror, dwords, dword_count, guest_dcb, 0, submit_stamp)) {
-        ClearMirror(g_mirror);
+    const BbGnmReadyQueue::Mode mode = EffectiveScanMode(BbGnmReadyQueue::Wanted());
+    // BeginDraw reads this instead of asking the env: in the TRAP_TABLES fallback the submission
+    // was scanned synchronously and its slots are already published, so there is no stamp to wait
+    // for (the earlier look at the env made every draw wait on a job that was never queued).
+    g_scan_mode.store(int(mode), std::memory_order_release);
+    if (mode == BbGnmReadyQueue::Mode::Off) {
+        std::scoped_lock lock{g_sub_mutex};
+        if (!ScanBuffer(g_mirror, dwords, dword_count, guest_dcb, 0, submit_stamp, nullptr)) {
+            ClearMirror(g_mirror);
+        }
+        return;
+    }
+    auto task = std::make_shared<ScanTask>();
+    task->dwords = dwords;
+    task->count = dword_count;
+    task->guest_dcb = guest_dcb;
+    task->stamp = submit_stamp;
+    task->keepalive = std::move(keepalive);
+    if (task->keepalive == nullptr) {
+        // BB_COPY_GPU_BUFFERS=0: the command processor decodes the guest's buffer directly and
+        // the game may reuse it as soon as the submission returns. The async scan needs its own
+        // words then; the default configuration already keeps a per-submission copy, which the
+        // keepalive above extends to the scan thread without another copy.
+        auto owned = std::make_shared<std::vector<u32>>(dwords, dwords + dword_count);
+        task->dwords = owned->data();
+        task->keepalive = std::move(owned);
+    }
+    if (mode == BbGnmReadyQueue::Mode::Verify) {
+        // The old synchronous scan stays the authoritative one. A second, record-only scan of the
+        // same words on the worker starts from the same register mirror and replays the
+        // authoritative run's lib-set calls; the submitter waits for it, so the comparison
+        // measures the copy's decisions rather than how much later it ran.
+        auto sync = std::make_shared<ScanRecord>();
+        sync->draws.reserve(256);
+        sync->lib_calls.reserve(512);
+        task->sync_record = sync;
+        task->replay_record = std::make_shared<ScanRecord>();
+        task->use_global_mirror = false;
+        task->publish = false;
+        task->replay = true;
+        ScanExecution exec;
+        exec.record = sync.get();
+        exec.publish = true;
+        std::scoped_lock lock{g_sub_mutex};
+        task->mirror = g_mirror;
+        tls_consume_log = sync.get();
+        const bool ok =
+            ScanBuffer(g_mirror, task->dwords, dword_count, guest_dcb, 0, submit_stamp, &exec);
+        tls_consume_log = nullptr;
+        if (!ok) {
+            ClearMirror(g_mirror);
+        }
+    }
+    BbGnmReadyQueue::Job job;
+    job.stamp = submit_stamp;
+    job.run = &RunScanTask;
+    job.context = std::move(task);
+    BbGnmReadyQueue::Enqueue(std::move(job));
+    if (mode == BbGnmReadyQueue::Mode::Verify) {
+        // Correctness runs pay for the handoff: the submitter waits for the copy's comparison.
+        (void)BbGnmReadyQueue::WaitForStamp(submit_stamp);
     }
 }
 
@@ -1125,6 +1525,16 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     }
     const u64 addr = guest_draw_addr & kAddressMask;
     g_draws_seen.fetch_add(1, std::memory_order_relaxed);
+
+    // BB_V2_READY_SCAN_ASYNC: the submission's scan may still be on its worker. The wait is by
+    // submission number, on stage A (the draw pipe's decode thread), never on the game's
+    // GXRenderThread; in verify mode, and in the TRAP_TABLES fallback to the synchronous scan,
+    // the scan already published the slots and queued no stamp.
+    if (g_scan_mode.load(std::memory_order_acquire) == int(BbGnmReadyQueue::Mode::Async) &&
+        !BbGnmReadyQueue::WaitForStamp(submit_stamp)) {
+        g_draws_rejected_no_slot.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
 
     u64 seq = 0;
     bool mismatch = false;
@@ -1210,6 +1620,7 @@ bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
 }
 
 Summary GetSummary() noexcept {
+    const BbGnmReadyQueue::Stats queue = BbGnmReadyQueue::GetStats();
     return Summary{
         .submissions = g_submissions.load(std::memory_order_relaxed),
         .draws_seen = g_draws_seen.load(std::memory_order_relaxed),
@@ -1232,6 +1643,15 @@ Summary GetSummary() noexcept {
         .images_preregistered = g_images_preregistered.load(std::memory_order_relaxed),
         .samplers_preregistered = g_samplers_preregistered.load(std::memory_order_relaxed),
         .stages_published = g_stages_published.load(std::memory_order_relaxed),
+        .scan_jobs = queue.jobs,
+        .scan_waits = queue.waits,
+        .scan_wait_cycles = queue.wait_cycles,
+        .scan_backpressure = queue.backpressure,
+        .verify_checks = g_verify_checks.load(std::memory_order_relaxed),
+        .verify_mismatch = g_verify_mismatch.load(std::memory_order_relaxed),
+        .verify_state_diff = g_verify_state_diff.load(std::memory_order_relaxed),
+        .verify_unsafe = g_verify_unsafe.load(std::memory_order_relaxed),
+        .verify_conservative = g_verify_conservative.load(std::memory_order_relaxed),
         .sharp_hooks_mask = g_sharp_hooks_mask.load(std::memory_order_relaxed),
     };
 }
@@ -1265,11 +1685,25 @@ void Report() noexcept {
         static_cast<unsigned long long>(s.draws_rejected_mismatch),
         static_cast<unsigned long long>(s.draws_rejected_stage),
         static_cast<unsigned long long>(s.draws_rejected_unready));
+    if (BbGnmReadyQueue::Wanted() != BbGnmReadyQueue::Mode::Off) {
+        std::printf("BbGnmReady scan: jobs=%llu waits=%llu wait_cycles=%llu backpressure=%llu "
+                    "verify(checks=%llu mismatch=%llu state=%llu unsafe=%llu conservative=%llu)\n",
+                    static_cast<unsigned long long>(s.scan_jobs),
+                    static_cast<unsigned long long>(s.scan_waits),
+                    static_cast<unsigned long long>(s.scan_wait_cycles),
+                    static_cast<unsigned long long>(s.scan_backpressure),
+                    static_cast<unsigned long long>(s.verify_checks),
+                    static_cast<unsigned long long>(s.verify_mismatch),
+                    static_cast<unsigned long long>(s.verify_state_diff),
+                    static_cast<unsigned long long>(s.verify_unsafe),
+                    static_cast<unsigned long long>(s.verify_conservative));
+    }
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();
 }
 
 void ResetForTest() noexcept {
+    BbGnmReadyQueue::DrainForTest();
     EndDraw();
     {
         std::scoped_lock lock{g_publish_mutex};
@@ -1301,6 +1735,7 @@ void ResetForTest() noexcept {
         b.next_way.store(0, std::memory_order_relaxed);
     }
     g_submissions.store(0);
+    g_scan_mode.store(int(BbGnmReadyQueue::Mode::Off));
     g_draws_seen.store(0);
     g_draws_admitted.store(0);
     g_draws_rejected_no_slot.store(0);
@@ -1320,6 +1755,11 @@ void ResetForTest() noexcept {
     g_images_preregistered.store(0);
     g_samplers_preregistered.store(0);
     g_stages_published.store(0);
+    g_verify_checks.store(0);
+    g_verify_mismatch.store(0);
+    g_verify_state_diff.store(0);
+    g_verify_unsafe.store(0);
+    g_verify_conservative.store(0);
     g_sharp_hooks_mask.store(0);
     g_test_wanted.store(-1);
 }

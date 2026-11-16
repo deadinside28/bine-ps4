@@ -701,7 +701,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         BbGnmReady::ObserveSubmission(
             dcb.data(), dcb.size(),
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
-            work->stamp);
+            work->stamp, work->copy);
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
         // previous submission left, in this same submission order. With the async flag only the
         // job is queued here; the command processor's copy keeps the words alive for the worker.
