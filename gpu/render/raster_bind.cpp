@@ -655,7 +655,9 @@ std::atomic<u64> Rasterizer::split_prepare_records{0};
 void Rasterizer::RecordDrawBindings(const Pipeline& bine_pipeline, DrawBindingContext& bine_ctx) {
     BB_SECTION(PipelineBind);
     V2Cost::Draw();
-    V2ReadyCensus::NoteNonReadyDraw(bine_pipeline, BbGnmReady::HasAdmittedDraw());
+    if (V2ReadyCensus::Enabled()) {
+        V2ReadyCensus::NoteNonReadyDraw(bine_pipeline, BbGnmReady::HasAdmittedDraw());
+    }
     if (bine_pipeline.UsesReady()) {
         RecordReadyBindings(bine_pipeline, bine_ctx);
         return;
