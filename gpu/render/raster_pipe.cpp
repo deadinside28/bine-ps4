@@ -35,6 +35,7 @@
 #include "render/stage_sig_census.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
+#include "shim/gnm_state.h"
 
 // The draw pipeline is the main consumer of the v2 constants derived from the contributor
 // table; an edited entry without recomputed digests stops the build here.
@@ -2090,6 +2091,14 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     u8* out = draw_pipe->Begin(total);
     *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, size, task};
     std::memcpy(out + sizeof(TaskPacket), data, size);
+    // BB_GNM_READY_CAPTURE_PASS: the recorded stream has no packet for a task the port queues
+    // itself; publish its position so the consumer cuts its pass where stage B will.
+    if (BbGnmShadow::PassWanted()) {
+        const bool boundary = task != &BbCp::Tasks::DmaDataTask &&
+                              task != &BbCp::Tasks::ZpassDoneTask &&
+                              task != &BbCp::Tasks::WriteDataTask;
+        BbGnmShadow::NotePortTaskEnqueued(reinterpret_cast<const void*>(task), boundary);
+    }
     draw_pipe->Commit(total);
     return true;
 }

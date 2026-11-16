@@ -578,6 +578,10 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         Step step;
         {
             BB_SECTION(CDispatch);
+            // BB_GNM_READY_CAPTURE_PASS: an ordered task the packet's handler queues
+            // (Rasterizer::RunInOrder) belongs after this packet of this submission; the pass
+            // consumer inserts it there.
+            BbGnmShadow::SetPortTaskContext(level.stamp, GuestPacket(level, level.at));
             step = Graphics(work, level, level.at, body_words);
         }
         switch (step) {
