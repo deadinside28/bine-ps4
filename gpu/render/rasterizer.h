@@ -130,11 +130,17 @@ public:
     void ScopedMarkerInsertColor(const std::string_view& bine_str, const u32 bine_color,
                                  bool bine_fromGuest = false);
 
-    void FillBuffer(VAddr bine_address, u32 bine_numBytes, u32 bine_value, bool bine_isGds);
+    /// `bine_waitReady=false`: the caller already resolved the whole range with
+    /// WaitForReadyReadsOf (a fill written word by word, CopyDataTask).
+    void FillBuffer(VAddr bine_address, u32 bine_numBytes, u32 bine_value, bool bine_isGds,
+                    bool bine_waitReady = true);
     void CopyBuffer(VAddr bine_dst, VAddr bine_src, u32 bine_numBytes, bool bine_dstGds, bool bine_srcGds);
     /// bbport: whether FillBuffer/CopyBuffer into guest memory at `dst` may write it on the CPU
     /// now (otherwise the GPU writes it, in stream order).
     [[nodiscard]] bool DmaMayWriteOnCpu(VAddr bine_dst, u32 bine_numBytes);
+    /// DmaMayWriteOnCpu's test for the destination plus CopyBuffer's for the source (not newer
+    /// in VRAM, no image's memory): a DMA copy the CPU would make.
+    [[nodiscard]] bool DmaMayCopyOnCpu(VAddr bine_dst, VAddr bine_src, u32 bine_numBytes);
     bool InvalidateMemory(VAddr bine_addr, u64 bine_size, bool bine_assumeLocks = false);
     /// bbport: data written into GPU memory by a path we hear of (file reads, the game's resource
     /// loaders, DMA on the CPU): invalidated, and an asset for the buffer cache.
