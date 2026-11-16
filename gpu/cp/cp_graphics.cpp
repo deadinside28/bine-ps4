@@ -1125,7 +1125,8 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
     }
     rasterizer->ScopeMarker("gfx:{}:DrawIndirect", fmt::make_format_args(at), [&] {
         rasterizer->DrawIndirect(indexed, indirect_args_addr, draw.DataOffset(), stride, count,
-                                 count_address, draw.BaseVertexLoc(), draw.StartInstanceLoc());
+                                 count_address, draw.BaseVertexLoc(), draw.StartInstanceLoc(),
+                                 GuestPacket(level, packet), level.stamp);
     });
 }
 

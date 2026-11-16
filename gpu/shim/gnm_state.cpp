@@ -7,6 +7,7 @@
 #include "gnm_state.h"
 
 #include "bbport_gnm_hooks.h"
+#include "cp/cp_packets.h"
 #include "gcn/regs.h"
 #include "shim/bb_env.h"
 
@@ -610,6 +611,13 @@ std::atomic<u64> diag_matched_ready_in_buffer{0};
 std::atomic<u64> diag_matched_ready_marked{0};
 std::atomic<u64> diag_unmatched_shown{0};
 std::atomic<u64> diag_matched_shown{0};
+
+// ---- BB_GNM_READY_CAPTURE_PASS: the recorded pass stream (gpu/render/ready_pass_shadow.cpp) ----
+std::atomic<PassDrawSink> pass_draw_sink{nullptr};
+std::atomic<PassEventSink> pass_event_sink{nullptr};
+std::atomic<u64> pass_draws_published{0};
+std::atomic<u64> pass_events_published{0};
+std::atomic<u64> pass_sink_cycles{0};
 
 inline void CaptureNoteWrite(u32 index, u32 value) {
     CaptureState* const cap = capture_sink;
@@ -2005,7 +2013,134 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
 
 void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
-                      const u8* read_base, u64 guest_base);
+                      bool executed, const u8* read_base, u64 guest_base);
+
+/// The register the program address of a stage is built from: SPI_SHADER_PGM_LO/HI, 40 bits of
+/// 256-byte units (the same encoding as Gcn::ShaderProgram::Address).
+u64 RecordedProgramAddress(const State& state, u32 first) {
+    const u64 lo = state.Has(first) ? u64(state.value[first]) : 0;
+    const u64 hi = state.Has(first + 1) ? u64(state.value[first + 1] & 0xFFu) : 0;
+    return (lo | (hi << 32)) << 8;
+}
+
+/// A non-draw packet's part in the recorded pass stream. The task classes mirror what the command
+/// processor turns into task packets (raster_pipe.cpp hands those to the pool's NoteTask): the
+/// fold can only name the raw packet, so the consumer and stage B are compared per draw.
+bool ClassifyPassEvent(const u32* packet, u32 op, u32 count, PassEvent& out) {
+    switch (op) {
+    case 0x10: // NOP: the driver's flip and marker payloads
+        if (count < 1) {
+            return false;
+        }
+        if (packet[1] == BbCp::NopPayload::PatchedFlip) {
+            out.cls = PassEventTask;
+            out.boundary = true;
+            return true;
+        }
+        if (packet[1] == BbCp::NopPayload::MarkerPush ||
+            packet[1] == BbCp::NopPayload::MarkerPop ||
+            packet[1] == BbCp::NopPayload::ColorMarkerPush) {
+            out.cls = PassEventLabel;
+            return true;
+        }
+        return false;
+    case 0x12: // CLEAR_STATE: the hardware defaults, which usually move the target registers
+        out.cls = PassEventClear;
+        return true;
+    case 0x15: // DISPATCH_DIRECT
+    case 0x16: // DISPATCH_INDIRECT
+        out.cls = PassEventDispatch;
+        return true;
+    case 0x46: { // EVENT_WRITE: cp_graphics only queues a task for the occlusion events
+        const auto event = BbCp::EventWrite::From(packet + 1, count);
+        if (event.Type() == BbCp::EventWrite::SoVgtStreamoutFlush ||
+            event.Index() != BbCp::EventWrite::IndexZpassDone ||
+            (event.Type() != BbCp::EventWrite::PixelPipeStatDump &&
+             event.Type() != BbCp::EventWrite::ZpassDone)) {
+            out.cls = PassEventBarrier;
+            return true;
+        }
+        // The task exists only while the port translates occlusion queries; otherwise the
+        // counters are written on the command processor's thread and no packet reaches the
+        // draw pipe. The consumer knows the mode and decides.
+        out.cls = PassEventZpass;
+        return true;
+    }
+    case 0x47: // EVENT_WRITE_EOP
+    case 0x48: // EVENT_WRITE_EOS
+        out.cls = PassEventTask;
+        out.boundary = true;
+        return true;
+    case 0x39: { // MEM_SEMAPHORE: only a signal becomes a task; a wait spins on the CPU
+        const auto semaphore = BbCp::MemSemaphore::From(packet + 1, count);
+        if (!semaphore.Signals()) {
+            return false;
+        }
+        out.cls = PassEventTask;
+        out.boundary = true;
+        return true;
+    }
+    case 0x50: { // DMA_DATA: cp_graphics skips one register destination
+        const auto dma = BbCp::DmaData::From(packet + 1, count);
+        if (dma.DstLow() == 0x3022C) {
+            return false;
+        }
+        out.cls = PassEventTask;
+        return true;
+    }
+    case 0x37: // WRITE_DATA
+    case 0x40: // COPY_DATA
+        out.cls = PassEventTask;
+        return true;
+    case 0x49: // RELEASE_MEM
+    case 0x58: // ACQUIRE_MEM
+    case 0x3C: // WAIT_REG_MEM
+        out.cls = PassEventBarrier;
+        return true;
+    default:
+        return false;
+    }
+}
+
+void PublishPassDraw(const State& state, u64 packet, u64 stamp, bool ready) {
+    PassDrawSink sink = pass_draw_sink.load(std::memory_order_relaxed);
+    if (sink == nullptr) {
+        return;
+    }
+    PassDraw draw;
+    draw.packet = packet;
+    draw.stamp = stamp;
+    draw.ready = ready;
+    draw.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
+    draw.ps_pgm = RecordedProgramAddress(state, ISh);
+    draw.color_mask = state.Has(ITargetMask) ? state.value[ITargetMask] : 0;
+    for (u32 i = 0; i < 8 * 11; ++i) {
+        draw.color[i] = state.Has(IColor + i) ? state.value[IColor + i] : 0;
+    }
+    for (u32 i = 0; i < 8; ++i) {
+        draw.depth[i] = state.Has(IDepth + i) ? state.value[IDepth + i] : 0;
+        draw.blend[i] = state.Has(IBlend + i) ? state.value[IBlend + i] : 0;
+    }
+    draw.color_control = state.Has(IColorControl) ? state.value[IColorControl] : 0;
+    draw.shader_mask = state.Has(IShaderMask) ? state.value[IShaderMask] : 0;
+    draw.primitive = state.Has(IPrimitive) ? state.value[IPrimitive] : 0;
+    for (u32 i = 0; i < 6; ++i) {
+        draw.raster[i] = state.Has(IRaster + i) ? state.value[IRaster + i] : 0;
+    }
+    const u64 t0 = __rdtsc();
+    sink(draw);
+    pass_sink_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+    pass_draws_published.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PublishPassEvent(const PassEvent& event) {
+    PassEventSink sink = pass_event_sink.load(std::memory_order_relaxed);
+    if (sink == nullptr) {
+        return;
+    }
+    sink(event);
+    pass_events_published.fetch_add(1, std::memory_order_relaxed);
+}
 
 void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* regs) {
     capture_stat.compared.fetch_add(1, std::memory_order_relaxed);
@@ -2080,7 +2215,8 @@ void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* 
     }
 }
 
-void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, ReadyLookup ready_lookup) {
+void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready,
+                      ReadyLookup ready_lookup) {
     CaptureDraw draw;
     draw.packet = packet;
     draw.op = u16(op);
@@ -2093,7 +2229,7 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, ReadyLooku
     }
     capture_draws.fetch_add(1, std::memory_order_relaxed);
     capture_v2_draws.fetch_add(1, std::memory_order_relaxed);
-    if (ready_lookup != nullptr && ready_lookup(packet, stamp)) {
+    if (ready) {
         PublishCaptureRecord(draw, packet, stamp, gen.state);
     } else {
         capture_lookup_false.fetch_add(1, std::memory_order_relaxed);
@@ -2113,7 +2249,7 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, ReadyLooku
 
 void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
-                      const u8* read_base = nullptr, u64 guest_base = 0) {
+                      bool executed, const u8* read_base = nullptr, u64 guest_base = 0) {
     // The words of the submitted buffer may live in the command processor's copy: packet
     // addresses stay guest addresses, the bytes are read at read_base + (address - guest_base).
     const auto read_at = [&](u64 at) {
@@ -2132,7 +2268,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             while (gen.extra_pos < gen.extra_count && gen.extras[gen.extra_pos].at <= at) {
                 const CaptureExtra extra = gen.extras[gen.extra_pos++];
                 FoldCaptureRange(gen, extra.begin, extra.end, publish_lo, publish_hi, stamp,
-                                 ready_lookup, false, depth + 1, read_base, guest_base);
+                                 ready_lookup, false, depth + 1, false, read_base, guest_base);
                 capture_v2_extra_folds.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -2170,7 +2306,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             if (called >= 0x10000 && called_dwords >= 2 && called_dwords <= (1u << 20)) {
                 const u64 called_end = called + u64(called_dwords) * 4;
                 FoldCaptureRange(gen, called, called_end, called, called_end, stamp, ready_lookup,
-                                 false, depth + 1);
+                                 false, depth + 1, executed);
                 capture_v2_indirect.fetch_add(1, std::memory_order_relaxed);
             }
             if ((packet[3] & (1u << 20)) != 0) { // chain: the rest of this buffer never runs
@@ -2179,9 +2315,23 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             at += u64(words) * 4;
             continue;
         }
+        PassEvent pass_event;
+        if (executed && ClassifyPassEvent(reinterpret_cast<const u32*>(read_at(at)), op, words - 2,
+                                          pass_event)) {
+            pass_event.packet = at;
+            pass_event.stamp = stamp;
+            pass_event.op = op;
+            PublishPassEvent(pass_event);
+        }
         ApplyPacket(gen.state, reinterpret_cast<const u32*>(read_at(at)), op, words - 2, true);
-        if (IsDraw(op) && at >= publish_lo && at < publish_hi) {
-            PublishCaptureAt(gen, at, op, stamp, ready_lookup);
+        if (IsDraw(op)) {
+            const bool ready = ready_lookup != nullptr && ready_lookup(at, stamp);
+            if (at >= publish_lo && at < publish_hi) {
+                PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup);
+            }
+            if (executed) {
+                PublishPassDraw(gen.state, at, stamp, ready);
+            }
         }
         at += u64(words) * 4;
     }
@@ -2275,7 +2425,7 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     fold.cursor = lo;
     fold.started = true;
     fold.state = stitched_context;
-    FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0,
+    FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0, true,
                      reinterpret_cast<const u8*>(words), lo);
     stitched_context = fold.state;
     capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
@@ -2534,6 +2684,17 @@ void ReportCapture(double tsc_hz) {
     for (u32 i = 0; i < word_count && i < 10; ++i) {
         std::printf("    reg 0x%03x unknown %llu, differ %llu\n", TrackedWord(words[i].index),
                     (unsigned long long)words[i].unknown, (unsigned long long)words[i].differ);
+    }
+    if (pass_draw_sink.load(std::memory_order_relaxed) != nullptr) {
+        const u64 published = pass_draws_published.exchange(0);
+        const u64 events = pass_events_published.exchange(0);
+        const u64 cycles = pass_sink_cycles.exchange(0);
+        const double ns = published != 0 && tsc_hz > 0.0
+                              ? double(cycles) / double(published) / tsc_hz * 1e9
+                              : 0.0;
+        std::printf("  pass shadow: %llu draws and %llu events published to the consumer; "
+                    "sink %.1f ns/draw on the fold thread\n",
+                    (unsigned long long)published, (unsigned long long)events, ns);
     }
     std::fflush(stdout);
 }
@@ -2960,6 +3121,19 @@ bool CaptureEnabled() {
     return capture_enabled.load(std::memory_order_relaxed);
 }
 
+bool PassWanted() {
+    static const bool wanted = [] {
+        const char* value = bb_env("BB_GNM_READY_CAPTURE_PASS");
+        return value != nullptr && std::strcmp(value, "shadow") == 0;
+    }();
+    return wanted;
+}
+
+void SetPassSink(PassDrawSink draw, PassEventSink event) {
+    pass_draw_sink.store(draw, std::memory_order_release);
+    pass_event_sink.store(event, std::memory_order_release);
+}
+
 bool NeedsAdmission() {
     return ready_probe.load(std::memory_order_relaxed) ||
            capture_enabled.load(std::memory_order_relaxed);
@@ -2970,13 +3144,16 @@ void Init(unsigned char* image, std::uint64_t size) {
     const bool probe_on = bb_env_on("BB_GNM_READY_PROBE");
     const char* capture_value = bb_env("BB_GNM_READY_CAPTURE");
     const bool capture_v1 = capture_value != nullptr && std::strcmp(capture_value, "shadow1") == 0;
-    const bool capture_on = capture_value != nullptr &&
-                            (capture_v1 || std::strcmp(capture_value, "shadow") == 0 ||
-                             std::strcmp(capture_value, "shadow2") == 0);
+    const bool pass_on = PassWanted();
+    const bool capture_on = (capture_value != nullptr &&
+                             (capture_v1 || std::strcmp(capture_value, "shadow") == 0 ||
+                              std::strcmp(capture_value, "shadow2") == 0)) ||
+                            pass_on;
     if (!shadow_on && !probe_on && !capture_on) {
         return;
     }
     if (capture_on) {
+        // The pass consumer reads the stitched records: it needs the v2 fold, never the v1 log.
         capture_version.store(capture_v1 ? 1 : 2, std::memory_order_relaxed);
         capture_enabled.store(true, std::memory_order_relaxed);
         capture_async.store(bb_env_on("BB_GNM_READY_CAPTURE_ASYNC"), std::memory_order_relaxed);

@@ -110,7 +110,8 @@ public:
         return *draw_prep;
     }
     void DrawIndirect(bool bine_isIndexed, VAddr bine_argAddress, u32 bine_offset, u32 bine_size, u32 bine_maxCount,
-                      VAddr bine_countAddress, u16 bine_vertexSgprOffset, u16 bine_instanceSgprOffset);
+                      VAddr bine_countAddress, u16 bine_vertexSgprOffset, u16 bine_instanceSgprOffset,
+                      u64 bine_guestDrawAddr = 0, u64 bine_submitStamp = 0);
 
     void DispatchDirect();
     void DispatchIndirect(VAddr bine_address, u32 bine_offset, u32 bine_size);
@@ -576,7 +577,8 @@ private:
     void PostDraw(const Pipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared, bool bine_isIndexed,
                   u32 bine_indexOffset, const Gcn::ComputeProgram* bine_cs = nullptr,
                   const IndirectDraw* bine_indirect = nullptr, u64 bine_readyInvEpoch = 0,
-                  u64 bine_readyReqSeq = 0);
+                  u64 bine_readyReqSeq = 0, u64 bine_guestDrawAddr = 0,
+                  u64 bine_submitStamp = 0);
     /// PostDraw on the register file and draw extents it is given (stage A's own, or the post
     /// thread's copy). On the post thread `dirty` is the record's copy and stays as it is.
     void PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
@@ -584,14 +586,15 @@ private:
                     const Gcn::CbDbExtent& db_extent, const Pipeline* pipeline,
                     const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
                     const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
-                    u64 ready_inv_epoch = 0, u64 ready_req_seq = 0);
+                    u64 ready_inv_epoch = 0, u64 ready_req_seq = 0, u64 guest_draw_addr = 0,
+                    u64 submit_stamp = 0);
     /// BB_POST_THREAD (render/raster_post_thread.cpp): whether a direct draw may go to the post
     /// thread, the record of one, running a record, and stage A's wait for the queue to run dry
     /// (before anything else it does on PostDraw's state).
     bool PostThreadTakes() const;
     void EnqueuePostDraw(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                          bool is_indexed, u32 index_offset, u64 ready_inv_epoch = 0,
-                         u64 ready_req_seq = 0);
+                         u64 ready_req_seq = 0, u64 guest_draw_addr = 0, u64 submit_stamp = 0);
     static void RunPostRecord(void* context, const u8* record, u32 size);
     void FlushPost();
     void StartPostThread();

@@ -16,6 +16,7 @@
 #include "render/pass_pool_caches_lock.h"
 #include "render/pass_runner.h"
 #include "render/raster_internal.h"
+#include "render/ready_pass_shadow.h"
 #include "render/bindless.h"
 #include "render/multi_draw.h"
 #include "memory/writer_census.h"
@@ -117,6 +118,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                     Shader::MaxStageTypes>>();
 
     GpuProfiler::Init(instance, scheduler);
+    ReadyPassShadow::Register();
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
@@ -295,11 +297,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (pipelined && FilterDrawPasses()) {
         if (PostThreadTakes()) {
             EnqueuePostDraw(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch,
-                            ready_req_seq);
+                            ready_req_seq, guest_draw_addr, submit_stamp);
             return;
         }
         PostDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr,
-                 ready_inv_epoch, ready_req_seq);
+                 ready_inv_epoch, ready_req_seq, guest_draw_addr, submit_stamp);
         return;
     }
     DrawRecord(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq);
