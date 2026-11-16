@@ -437,6 +437,9 @@ State EffectiveState(const State& in) {
 // The GPU thread compares that record with its own register file at the draw.
 
 std::atomic<bool> capture_enabled{false};
+/// 1: value deltas logged per call (the first implementation); 2: written ranges and draw
+/// markers on the game thread, the stream folded on submission.
+std::atomic<u32> capture_version{1};
 
 constexpr u32 kCaptureLogEntries = 12288;
 constexpr u32 kCaptureDraws = 1024;
@@ -480,6 +483,47 @@ void ResetCapture(CaptureState& cap) {
     cap.overflow.store(false, std::memory_order_relaxed);
 }
 
+// ---- v2: ranges and draw markers on the game thread, the stream folded on submission --------
+//
+// The hook must stay O(1): it only learns which block of guest memory the call wrote and marks
+// the draw packet the call emitted. The register deltas are the packets themselves, so the
+// submission folds the call-written ranges in stream order (the command processor's order) and
+// materializes a record only where Ready admitted the draw.
+
+constexpr u32 kCaptureGens = 3;
+constexpr u32 kCaptureMarkers = 2048;
+constexpr u32 kCaptureExtras = 16;
+
+struct CaptureMarker {
+    u64 packet = 0;
+    u64 addr = 0;
+    u32 count = 0;
+    u16 op = 0;
+    u8 kind = 0;
+};
+
+struct CaptureExtra {
+    u64 at = 0; ///< fold this block when the stream reaches this address (allocateFromCommandBuffer)
+    u64 begin = 0;
+    u64 end = 0;
+};
+
+struct CaptureGen {
+    u64 base = 0;   ///< first stream address of the block (the command buffer header's begin)
+    u64 lo = 0;     ///< first address a hooked call wrote
+    u64 hi = 0;     ///< end of the last address a hooked call wrote
+    u64 cursor = 0; ///< folded up to here
+    u64 generation = 0;
+    u32 marker_count = 0;
+    u32 extra_count = 0;
+    u32 extra_pos = 0;
+    std::atomic<bool> used{false}; ///< release after the fields are initialized; acquire to read
+    bool started = false;
+    State state;
+    CaptureMarker markers[kCaptureMarkers];
+    CaptureExtra extras[kCaptureExtras];
+};
+
 /// The command buffer whose writes the current hook thread is folding (null outside a call).
 thread_local CaptureState* capture_sink = nullptr;
 /// The tracked words' CLEAR_STATE values, from the command processor's own defaults.
@@ -498,7 +542,20 @@ std::atomic<u64> capture_overflow_cbs{0};
 std::atomic<u64> capture_ranges_skipped{0};
 std::atomic<u64> capture_draws{0};
 std::atomic<u64> capture_published{0};
+std::atomic<u64> capture_nested{0};
+std::atomic<u64> capture_nested_draws{0};
+std::atomic<u64> capture_lookup_false{0};
+std::atomic<u64> capture_no_record_other_stamp{0};
+std::atomic<u64> capture_matched_submissions{0};
 std::atomic<u64> capture_publish_full{0};
+// Diagnostics: do the submissions without a capture buffer carry Ready draws at all, and do
+// the matched ones carry Ready draws the call log has no marker for?
+std::atomic<u64> diag_unmatched_draws{0};
+std::atomic<u64> diag_unmatched_ready{0};
+std::atomic<u64> diag_matched_ready_in_buffer{0};
+std::atomic<u64> diag_matched_ready_marked{0};
+std::atomic<u64> diag_unmatched_shown{0};
+std::atomic<u64> diag_matched_shown{0};
 
 inline void CaptureNoteWrite(u32 index, u32 value) {
     CaptureState* const cap = capture_sink;
@@ -548,12 +605,21 @@ std::atomic<u64> api_cb[ITracked]{};
 thread_local u32 write_origin = 0;
 thread_local u64 write_origin_cb = 0;
 
+/// The probe's per-word writer map. The capture does not use it (the task's price budget: no
+/// per-write stores on the game thread).
+inline void NoteApiWriter(u32 index) {
+    if (capture_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    api_writer[index].store(write_origin, std::memory_order_relaxed);
+    api_cb[index].store(write_origin_cb, std::memory_order_relaxed);
+}
+
 void WriteSh(State& state, u32 word, u32 value) {
     if (const int index = ShIndex(word); index >= 0) {
         state.Set(u32(index), value);
         CaptureNoteWrite(u32(index), value);
-        api_writer[index].store(write_origin, std::memory_order_relaxed);
-        api_cb[index].store(write_origin_cb, std::memory_order_relaxed);
+        NoteApiWriter(u32(index));
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
             NoteGlobal(u32(index), value);
         }
@@ -564,8 +630,7 @@ void WriteContext(State& state, u32 word, u32 value) {
     if (const int index = ContextIndex(word); index >= 0) {
         state.Set(u32(index), value);
         CaptureNoteWrite(u32(index), value);
-        api_writer[index].store(write_origin, std::memory_order_relaxed);
-        api_cb[index].store(write_origin_cb, std::memory_order_relaxed);
+        NoteApiWriter(u32(index));
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
             NoteGlobal(u32(index), value);
         }
@@ -586,16 +651,14 @@ void WriteUconfig(State& state, u32 word, u32 value) {
     if (word == 0xC242) {
         state.Set(IPrimitive, value);
         CaptureNoteWrite(IPrimitive, value);
-        api_writer[IPrimitive].store(write_origin, std::memory_order_relaxed);
-        api_cb[IPrimitive].store(write_origin_cb, std::memory_order_relaxed);
+        NoteApiWriter(IPrimitive);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
             NoteGlobal(IPrimitive, value);
         }
     } else if (word == 0xC24D) {
         state.Set(IInstances, value);
         CaptureNoteWrite(IInstances, value);
-        api_writer[IInstances].store(write_origin, std::memory_order_relaxed);
-        api_cb[IInstances].store(write_origin_cb, std::memory_order_relaxed);
+        NoteApiWriter(IInstances);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
             NoteGlobal(IInstances, value);
         }
@@ -603,8 +666,7 @@ void WriteUconfig(State& state, u32 word, u32 value) {
         // VGT_NUM_INDICES: the probe's source of the index count for drawIndexOffset.
         state.Set(IVgt + 5, value);
         CaptureNoteWrite(IVgt + 5, value);
-        api_writer[IVgt + 5].store(write_origin, std::memory_order_relaxed);
-        api_cb[IVgt + 5].store(write_origin_cb, std::memory_order_relaxed);
+        NoteApiWriter(IVgt + 5);
         if (probe_ready_hooks && write_origin != kFoldedWriter) {
             NoteGlobal(IVgt + 5, value);
         }
@@ -655,8 +717,16 @@ void NoteFoldStop(u32 reason, u32 header) {
 
 /// The register effects of one PM4 packet. The command processor applies a register packet
 /// whether or not the header is predicated.
-void ApplyPacket(State& state, const u32* words, u32 op, u32 count) {
+void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool defaults_on_clear = false) {
     if (op == 0x12) { // CLEAR_STATE: the command processor resets every register.
+        if (defaults_on_clear) {
+            for (u32 i = 0; i < ITracked; ++i) {
+                state.value[i] = capture_defaults[i];
+                state.valid[i / 64] |= u64(1) << (i % 64);
+                state.origin[i] = 1;
+            }
+            return;
+        }
         CaptureNoteClear();
         state.Clear();
     } else if (op == 0x76 || op == 0x69 || op == 0x79) {
@@ -1096,13 +1166,25 @@ struct DcbState {
     bool fill_pending{};
     State state;
     CaptureState capture; ///< BB_GNM_READY_CAPTURE: the buffer's delta log and draw markers
+    CaptureGen v2[kCaptureGens]; ///< BB_GNM_READY_CAPTURE=shadow: call-written blocks and markers
 };
 
 DcbState dcbs[64];
 
+/// The hook thread's last command buffer: the 64-slot scan is the per-call cost the capture
+/// path must not pay.
+thread_local DcbState* tls_dcb = nullptr;
+thread_local u64 tls_dcb_cb = 0;
+
 DcbState* FindDcb(u64 cb) {
+    if (tls_dcb != nullptr && tls_dcb_cb == cb && tls_dcb->used.load(std::memory_order_relaxed) != 0 &&
+        tls_dcb->cb == cb) {
+        return tls_dcb;
+    }
     for (DcbState& dcb : dcbs) {
         if (dcb.used.load(std::memory_order_acquire) != 0 && dcb.cb == cb) {
+            tls_dcb = &dcb;
+            tls_dcb_cb = cb;
             return &dcb;
         }
     }
@@ -1114,6 +1196,16 @@ DcbState* FindDcb(u64 cb) {
             dcb.fill_pending = false;
             dcb.state = State{}; // a fresh buffer may inherit the previous one's state
             ResetCapture(dcb.capture);
+            for (CaptureGen& gen : dcb.v2) {
+                gen.used.store(false, std::memory_order_relaxed);
+                gen.marker_count = 0;
+                gen.extra_count = 0;
+                gen.extra_pos = 0;
+                gen.started = false;
+                gen.state = State{};
+            }
+            tls_dcb = &dcb;
+            tls_dcb_cb = cb;
             return &dcb;
         }
     }
@@ -1197,13 +1289,17 @@ std::atomic<u64> capture_base_bad{0};
 
 /// Starts (or continues) the delta log of the buffer this hooked call writes to. `fresh` means
 /// the call is the first of a new generation: its command buffer preamble has to be folded first.
-CaptureState* CaptureBegin(DcbState& dcb, u64 cb, u64 before, bool& fresh) {
+CaptureState* CaptureBegin(DcbState& dcb, u64 cb, u64 before, bool& fresh, u64 offset) {
     fresh = false;
     u64 base = 0;
     // Gnm::CommandBuffer: +0x00 beginptr, +0x08 endptr, +0x10 cmdptr (SDK 1.75..4.00).
     std::memcpy(&base, reinterpret_cast<const void*>(cb), sizeof(base));
     if (base == 0 || before < base || before - base > (1u << 26)) {
-        capture_base_bad.fetch_add(1, std::memory_order_relaxed);
+        if (capture_base_bad.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::fprintf(stderr, "capture: fn %#07llx cb %#llx begin %#llx cmd %#llx\n",
+                         (unsigned long long)offset, (unsigned long long)cb,
+                         (unsigned long long)base, (unsigned long long)before);
+        }
         return nullptr;
     }
     CaptureState& cap = dcb.capture;
@@ -1227,7 +1323,7 @@ CaptureState* CaptureBegin(DcbState& dcb, u64 cb, u64 before, bool& fresh) {
 /// folds every call, so the API setters need no hand-written cases: their packets are the state.
 void RecordCallCapture(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64 before, u64 after) {
     bool fresh = false;
-    CaptureState* const cap = CaptureBegin(dcb, cb, before, fresh);
+    CaptureState* const cap = CaptureBegin(dcb, cb, before, fresh, offset);
     capture_sink = cap;
     write_origin = kFoldedWriter;
     write_origin_cb = cb;
@@ -1294,6 +1390,9 @@ void RecordCallCapture(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64 b
     capture_sink = nullptr;
 }
 
+void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64 before,
+                         u64 after);
+
 void RecordCallImpl(u64 offset, u64 cb, const u64* args, u64 before, u64 after) {
     DcbState* dcb = FindDcb(cb);
     if (dcb == nullptr) {
@@ -1303,7 +1402,11 @@ void RecordCallImpl(u64 offset, u64 cb, const u64* args, u64 before, u64 after) 
         return;
     }
     if (capture_enabled.load(std::memory_order_relaxed)) {
-        RecordCallCapture(*dcb, cb, offset, args, before, after);
+        if (capture_version.load(std::memory_order_relaxed) == 1) {
+            RecordCallCapture(*dcb, cb, offset, args, before, after);
+        } else {
+            RecordCallCaptureV2(*dcb, cb, offset, args, before, after);
+        }
         return;
     }
     // A block the game reserved and filled after the call is complete by now.
@@ -1605,6 +1708,21 @@ void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const 
     capture_publish_full.fetch_add(1, std::memory_order_relaxed);
 }
 
+/// Diagnostics only: a record with this packet address under any stamp (a key or a re-use
+/// mismatch rather than a missing draw call).
+bool FindCaptureRecordAnyStamp(u64 packet) {
+    if (!ready_records) {
+        return false;
+    }
+    for (u32 slot = 0; slot < kCaptureRecordSlots; ++slot) {
+        const ReadyRecord& record = ready_records[slot];
+        if (record.packet == packet && record.seq.load(std::memory_order_acquire) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool FindCaptureRecord(u64 packet, u64 stamp, ReadyRecord& out) {
     if (!ready_records) {
         return false;
@@ -1663,6 +1781,182 @@ bool CheckCaptureWord(const State& state, u32 index, const u32* regs, u32 group,
     capture_stat.words_ok[group].fetch_add(1, std::memory_order_relaxed);
     return true;
 }
+
+// ---- v2 capture: the hook learns the written block and the draw calls' packets -----------------
+std::atomic<u64> capture_gen_serial{0};
+std::atomic<u64> capture_v2_new_gens{0};
+std::atomic<u64> capture_v2_evicted{0};
+std::atomic<u64> capture_v2_markers{0};
+std::atomic<u64> capture_v2_marker_miss{0};
+std::atomic<u64> capture_v2_no_gen{0};
+std::atomic<u64> capture_v2_fold_stops{0};
+std::atomic<u64> capture_v2_prefix_skips{0};
+std::atomic<u64> capture_v2_extra_folds{0};
+std::atomic<u64> capture_v2_ib_folds{0};
+std::atomic<u64> capture_v2_draws{0};
+std::atomic<u64> capture_v2_nomarker{0};
+std::atomic<u64> capture_v2_late{0};
+std::atomic<u64> capture_v2_gen_bad{0};
+
+const CaptureMarker* FindMarker(const CaptureGen& gen, u64 packet) {
+    u32 lo = 0;
+    u32 hi = gen.marker_count;
+    while (lo < hi) {
+        const u32 mid = (lo + hi) / 2;
+        if (gen.markers[mid].packet < packet) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < gen.marker_count && gen.markers[lo].packet == packet) {
+        return &gen.markers[lo];
+    }
+    return nullptr;
+}
+
+/// The block a call wrote. The header's begin (+0x00) is the block start while it is current;
+/// when the engine has already reserved the next 256-KiB block it points ahead of the write
+/// pointer, and the write still belongs to the previous generation.
+CaptureGen* FindCaptureGen(DcbState& dcb, u64 before, u64 after, u64 hdr) {
+    CaptureGen* best = nullptr;
+    for (CaptureGen& gen : dcb.v2) {
+        if (!gen.used.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (before >= gen.lo && before <= gen.hi + (1u << 20)) {
+            if (best == nullptr || gen.generation > best->generation) {
+                best = &gen;
+            }
+        }
+    }
+    if (best != nullptr) {
+        const bool moved = hdr != 0 && hdr > best->base && before >= hdr &&
+                           hdr - best->base >= (1u << 16);
+        if (!moved) {
+            return best;
+        }
+    }
+    CaptureGen* gen = nullptr;
+    for (CaptureGen& slot : dcb.v2) {
+        if (!slot.used.load(std::memory_order_acquire)) {
+            gen = &slot;
+            break;
+        }
+    }
+    if (gen == nullptr) {
+        gen = &dcb.v2[0];
+        for (CaptureGen& slot : dcb.v2) {
+            if (slot.generation < gen->generation) {
+                gen = &slot;
+            }
+        }
+        capture_v2_evicted.fetch_add(1, std::memory_order_relaxed);
+    }
+    gen->used.store(false, std::memory_order_relaxed);
+    gen->marker_count = 0;
+    gen->extra_count = 0;
+    gen->extra_pos = 0;
+    gen->started = false;
+    gen->state = State{};
+    gen->generation = capture_gen_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+    u64 base = 0;
+    if (hdr != 0 && hdr <= before && before - hdr <= (1u << 24)) {
+        base = hdr;
+    } else {
+        // The header is ahead: the calls write the block below it. The engine's blocks start on
+        // the 256-KiB grid, 0x10 bytes in (observed on every block of this SDK).
+        base = (before & ~u64(0x3FFFF)) | 0x10;
+    }
+    if (base == 0 || base > before) {
+        capture_v2_gen_bad.fetch_add(1, std::memory_order_relaxed);
+        base = before & ~u64(3);
+    }
+    gen->base = base;
+    gen->lo = before;
+    gen->hi = after;
+    gen->cursor = base;
+    gen->used.store(true, std::memory_order_release);
+    capture_v2_new_gens.fetch_add(1, std::memory_order_relaxed);
+    return gen;
+}
+
+void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64 before,
+                         u64 after) {
+    u64 hdr = 0;
+    if (cb != 0) {
+        std::memcpy(&hdr, reinterpret_cast<const void*>(cb), sizeof(hdr));
+    }
+    CaptureGen* const gen = FindCaptureGen(dcb, before, after, hdr);
+    if (gen == nullptr) {
+        capture_v2_no_gen.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (before < gen->lo) {
+        gen->lo = before;
+    }
+    if (after > gen->hi) {
+        gen->hi = after;
+    }
+    const u32 kind = CaptureDrawKind(offset);
+    if (kind == 0) {
+        return;
+    }
+    // The call's own range carries its draw packet (a draw call may also put INDEX_TYPE/INDEX_BASE
+    // beside it; both are the draw's state and are folded with the stream).
+    u32 api_count = 0;
+    u64 api_addr = 0;
+    if (kind == 1 || kind == 2 || kind == 3) {
+        api_count = u32(args[1]);
+    }
+    if (kind == 2) {
+        api_addr = args[2];
+    }
+    for (u64 at = before; at + 8 <= after;) {
+        const u32 header = *reinterpret_cast<const u32*>(at);
+        if ((header >> 30) != 3) {
+            break;
+        }
+        const u32 words = ((header >> 16) & 0x3FFF) + 2;
+        if (words < 2 || at + u64(words) * 4 > after) {
+            break;
+        }
+        const u32 op = (header >> 8) & 0xFF;
+        if (IsDraw(op)) {
+            if (gen->marker_count < kCaptureMarkers) {
+                CaptureMarker& marker = gen->markers[gen->marker_count++];
+                marker.packet = at;
+                marker.op = u16(op);
+                marker.kind = u8(kind);
+                marker.count = api_count;
+                marker.addr = api_addr;
+                capture_v2_markers.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                gen->marker_count = kCaptureMarkers; // full: the rest are marker-less draws
+            }
+            break;
+        }
+        at += u64(words) * 4;
+    }
+    if (offset == 0x10760c0) { // allocateFromCommandBuffer: the caller fills the block later
+        const u32 shift = u32(args[2]) & 31;
+        const u64 size = (u64(args[1]) + 3) & ~u64(3);
+        const u64 align = shift <= 16 ? u64(1) << shift : 0;
+        const u64 begin = align != 0 ? (before + 8 + align - 1) & ~(align - 1) : 0;
+        if (begin >= before + 8 && size != 0 && size <= (1u << 16) && begin + size <= after &&
+            gen->extra_count < kCaptureExtras) {
+            CaptureExtra& extra = gen->extras[gen->extra_count++];
+            extra.at = after;
+            extra.begin = begin;
+            extra.end = begin + size;
+        }
+    }
+}
+
+// ---- v2 capture: the submission folds the call-written stream ---------------------------------
+
+void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
+                      u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth);
 
 void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* regs) {
     capture_stat.compared.fetch_add(1, std::memory_order_relaxed);
@@ -1737,6 +2031,124 @@ void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* 
     }
 }
 
+void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, ReadyLookup ready_lookup) {
+    CaptureDraw draw;
+    draw.packet = packet;
+    draw.op = u16(op);
+    if (const CaptureMarker* marker = FindMarker(gen, packet)) {
+        draw.addr = marker->addr;
+        draw.count = marker->count;
+        draw.kind = marker->kind;
+    } else {
+        capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
+    }
+    capture_draws.fetch_add(1, std::memory_order_relaxed);
+    capture_v2_draws.fetch_add(1, std::memory_order_relaxed);
+    if (ready_lookup != nullptr && ready_lookup(packet, stamp)) {
+        PublishCaptureRecord(draw, packet, stamp, gen.state);
+    } else {
+        capture_lookup_false.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
+                      u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth) {
+    u64 at = begin;
+    while (at + 8 <= end) {
+        if (depth < 2) {
+            // A block the game reserved with allocateFromCommandBuffer and filled later is part
+            // of the stream at the call that reserved it, not at its own address.
+            while (gen.extra_pos < gen.extra_count && gen.extras[gen.extra_pos].at <= at) {
+                const CaptureExtra extra = gen.extras[gen.extra_pos++];
+                FoldCaptureRange(gen, extra.begin, extra.end, publish_lo, publish_hi, stamp,
+                                 ready_lookup, false, depth + 1);
+                capture_v2_extra_folds.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        const u32 header = *reinterpret_cast<const u32*>(at);
+        if ((header >> 30) == 2) { // filler dword
+            at += 4;
+            continue;
+        }
+        if ((header >> 30) != 3) {
+            if (move_cursor && at < publish_lo) {
+                // The block prefix was not written by hooked calls; the submitted bytes are the
+                // authority from here.
+                at = publish_lo & ~u64(3);
+                capture_v2_prefix_skips.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            capture_v2_fold_stops.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        const u32 words = ((header >> 16) & 0x3FFF) + 2;
+        if (words < 2 || at + u64(words) * 4 > end) {
+            capture_v2_fold_stops.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        const u32 op = (header >> 8) & 0xFF;
+        ApplyPacket(gen.state, reinterpret_cast<const u32*>(at), op, words - 2, true);
+        if (IsDraw(op) && at >= publish_lo && at < publish_hi) {
+            PublishCaptureAt(gen, at, op, stamp, ready_lookup);
+        }
+        at += u64(words) * 4;
+    }
+    if (move_cursor) {
+        gen.cursor = at;
+    }
+}
+
+CaptureGen* FindCaptureGenForSubmit(u64 lo, u64 hi) {
+    CaptureGen* best = nullptr;
+    for (DcbState& dcb : dcbs) {
+        if (dcb.used.load(std::memory_order_acquire) == 0) {
+            continue;
+        }
+        for (CaptureGen& gen : dcb.v2) {
+            if (!gen.used || gen.hi < lo || gen.lo > hi) {
+                continue;
+            }
+            if (gen.started && gen.cursor > lo + 8) { // already folded past this buffer's start
+                continue;
+            }
+            if (best == nullptr || gen.generation > best->generation) {
+                best = &gen;
+            }
+        }
+    }
+    return best;
+}
+
+void CaptureObserveSubmissionV2(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
+    if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0 || dwords == 0) {
+        return;
+    }
+    const u64 t0 = __rdtsc();
+    capture_submissions.fetch_add(1, std::memory_order_relaxed);
+    const u64 lo = guest_dcb;
+    const u64 hi = lo + u64(dwords) * 4;
+    CaptureGen* const gen = FindCaptureGenForSubmit(lo, hi);
+    if (gen == nullptr) {
+        capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
+        capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+        return;
+    }
+    capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
+    if (!gen->started) {
+        gen->state = stitched_context;
+        gen->started = true;
+    }
+    if (gen->cursor > lo) {
+        // The submission starts before the folded prefix: fold the bytes as submitted.
+        gen->cursor = lo;
+        capture_v2_late.fetch_add(1, std::memory_order_relaxed);
+    }
+    FoldCaptureRange(*gen, gen->cursor, hi, lo, hi, stamp, ready_lookup, true, 0);
+    stitched_context = gen->state;
+    gen->hi = std::max(gen->hi, hi);
+    capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+}
+
 void ReportCapture(double tsc_hz) {
     const u64 ready = capture_stat.ready_draws.exchange(0);
     const u64 compared = capture_stat.compared.exchange(0);
@@ -1756,13 +2168,43 @@ void ReportCapture(double tsc_hz) {
     const u64 publish_full = capture_publish_full.exchange(0);
     const u64 overwritten = capture_records_overwritten.exchange(0);
     const auto pct = [&](u64 n) { return ready ? 100.0 * double(n) / double(ready) : 0.0; };
-    std::printf("Gnm Ready capture: %llu submissions, %llu draws recorded, %llu Ready draws at the "
-                "GPU thread: %llu compared (%.1f%% with a record), %llu full state (%.1f%%), "
-                "%llu all known (%.1f%%), %llu without a capture record\n",
-                (unsigned long long)submissions, (unsigned long long)draws,
+    std::printf("Gnm Ready capture: %llu submissions (%llu matched), %llu draws recorded, %llu "
+                "published, %llu Ready draws at the GPU thread: %llu compared (%.1f%% with a "
+                "record), %llu full state (%.1f%%), %llu all known (%.1f%%), %llu without a capture "
+                "record (%llu of those had one under another stamp)\n",
+                (unsigned long long)submissions,
+                (unsigned long long)capture_matched_submissions.exchange(0),
+                (unsigned long long)draws, (unsigned long long)capture_published.exchange(0),
                 (unsigned long long)ready, (unsigned long long)compared, pct(compared),
                 (unsigned long long)full, pct(full), (unsigned long long)full_strict,
-                pct(full_strict), (unsigned long long)no_record);
+                pct(full_strict), (unsigned long long)no_record,
+                (unsigned long long)capture_no_record_other_stamp.exchange(0));
+    std::printf("  hook calls: %llu nested skipped (%llu of them draws); submit-time Ready lookup "
+                "false for %llu draws\n",
+                (unsigned long long)capture_nested.exchange(0),
+                (unsigned long long)capture_nested_draws.exchange(0),
+                (unsigned long long)capture_lookup_false.exchange(0));
+    if (capture_version.load(std::memory_order_relaxed) == 2) {
+        std::printf("  v2: %llu markers, %llu draws without a marker, %llu blocks (%llu evicted, "
+                    "%llu bad base), %llu fold stops, %llu prefix skips, %llu extra folds, %llu "
+                    "submissions before the cursor\n",
+                    (unsigned long long)capture_v2_markers.exchange(0),
+                    (unsigned long long)capture_v2_nomarker.exchange(0),
+                    (unsigned long long)capture_v2_new_gens.exchange(0),
+                    (unsigned long long)capture_v2_evicted.exchange(0),
+                    (unsigned long long)capture_v2_gen_bad.exchange(0),
+                    (unsigned long long)capture_v2_fold_stops.exchange(0),
+                    (unsigned long long)capture_v2_prefix_skips.exchange(0),
+                    (unsigned long long)capture_v2_extra_folds.exchange(0),
+                    (unsigned long long)capture_v2_late.exchange(0));
+    } else {
+        std::printf("  diag: unmatched submits carried %llu draws (%llu Ready); matched buffers "
+                    "had %llu Ready draws in the stream, %llu published from markers\n",
+                    (unsigned long long)diag_unmatched_draws.exchange(0),
+                    (unsigned long long)diag_unmatched_ready.exchange(0),
+                    (unsigned long long)diag_matched_ready_in_buffer.exchange(0),
+                    (unsigned long long)diag_matched_ready_marked.exchange(0));
+    }
     if (tsc_hz > 0.0) {
         const double ns_call = hook_calls ? double(hook_cycles) / double(hook_calls) / tsc_hz * 1e9
                                           : 0.0;
@@ -1825,8 +2267,64 @@ void ReportCapture(double tsc_hz) {
     std::fflush(stdout);
 }
 
+struct SubmissionDraws {
+    u64 draws = 0;
+    u64 ready = 0;
+};
+
+/// Diagnostics only: direct draw packets of a submitted buffer against the Ready admission.
+SubmissionDraws ScanSubmissionDraws(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
+    SubmissionDraws out;
+    if (guest_dcb == 0 || dwords == 0 || ready_lookup == nullptr) {
+        return out;
+    }
+    const auto* words = reinterpret_cast<const u32*>(guest_dcb);
+    for (u32 at = 0; at + 2 <= dwords;) {
+        const u32 header = words[at];
+        if ((header >> 30) == 2) {
+            ++at;
+            continue;
+        }
+        if ((header >> 30) != 3) {
+            break;
+        }
+        const u32 n = ((header >> 16) & 0x3FFF) + 2;
+        if (at + n > dwords) {
+            break;
+        }
+        const u32 op = (header >> 8) & 0xFF;
+        if (op == 0x27 || op == 0x2D || op == 0x35) {
+            ++out.draws;
+            if (ready_lookup(guest_dcb + u64(at) * 4, stamp)) {
+                ++out.ready;
+            }
+        }
+        at += n;
+    }
+    return out;
+}
+
+bool AnyCaptureMarker(u64 packet) {
+    for (DcbState& dcb : dcbs) {
+        if (dcb.used.load(std::memory_order_acquire) == 0) {
+            continue;
+        }
+        const CaptureState& cap = dcb.capture;
+        for (u32 d = 0; d < cap.draw_count; ++d) {
+            if (cap.draws[d].packet == packet) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void CaptureObserveSubmission(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup ready_lookup) {
     if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0) {
+        return;
+    }
+    if (capture_version.load(std::memory_order_relaxed) == 2) {
+        CaptureObserveSubmissionV2(guest_dcb, dwords, stamp, ready_lookup);
         return;
     }
     const u64 t0 = __rdtsc();
@@ -1848,10 +2346,67 @@ void CaptureObserveSubmission(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup 
         }
     }
     if (found == nullptr) {
-        capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
+        if (ready_lookup != nullptr) {
+            const SubmissionDraws sd = ScanSubmissionDraws(guest_dcb, dwords, stamp, ready_lookup);
+            diag_unmatched_draws.fetch_add(sd.draws, std::memory_order_relaxed);
+            diag_unmatched_ready.fetch_add(sd.ready, std::memory_order_relaxed);
+            if (diag_unmatched_shown.fetch_add(1, std::memory_order_relaxed) < 8) {
+                std::fprintf(stderr,
+                             "capture: unmatched %#llx +%u dwords, %llu draws, %llu Ready; packets:",
+                             (unsigned long long)guest_dcb, dwords, (unsigned long long)sd.draws,
+                             (unsigned long long)sd.ready);
+                const auto* words = reinterpret_cast<const u32*>(guest_dcb);
+                u32 shown = 0;
+                for (u32 at = 0; at + 2 <= dwords && shown < 6;) {
+                    const u32 header = words[at];
+                    if ((header >> 30) == 2) {
+                        ++at;
+                        continue;
+                    }
+                    if ((header >> 30) != 3) {
+                        break;
+                    }
+                    const u32 n = ((header >> 16) & 0x3FFF) + 2;
+                    if (at + n > dwords) {
+                        break;
+                    }
+                    const u32 op = (header >> 8) & 0xFF;
+                    if (op == 0x27 || op == 0x2D || op == 0x35) {
+                        const u64 packet = guest_dcb + u64(at) * 4;
+                        std::fprintf(stderr, " %#llx%s%s", (unsigned long long)packet,
+                                     ready_lookup(packet, stamp) ? "R" : "-",
+                                     AnyCaptureMarker(packet) ? "M" : "-");
+                        ++shown;
+                    }
+                    at += n;
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
+        if (capture_submit_misses.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::fprintf(stderr, "capture: submit %#llx +%u dwords matched no buffer\n",
+                         (unsigned long long)guest_dcb, dwords);
+            u32 shown = 0;
+            for (DcbState& dcb : dcbs) {
+                if (dcb.used.load(std::memory_order_acquire) == 0 ||
+                    (dcb.capture.log_count == 0 && dcb.capture.draw_count == 0)) {
+                    continue;
+                }
+                std::fprintf(stderr, "  slot cb %#llx base %#llx next %#llx draws %u log %u gen %llu\n",
+                             (unsigned long long)dcb.cb,
+                             (unsigned long long)dcb.capture.base,
+                             (unsigned long long)dcb.capture.next, dcb.capture.draw_count,
+                             dcb.capture.log_count,
+                             (unsigned long long)dcb.capture.generation);
+                if (++shown == 4) {
+                    break;
+                }
+            }
+        }
         capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
         return;
     }
+    capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
     if (found->submitted) {
         capture_resubmits.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1867,20 +2422,64 @@ void CaptureObserveSubmission(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup 
     }
     const u32 log_count = found->log_count;
     const u32 draw_count = found->draw_count;
+    const u64 submitted_end = guest_dcb + bytes;
     State ctx = stitched_context;
     u32 pos = 0;
+    u64 local_published = 0;
+    u64 local_false = 0;
     for (u32 d = 0; d < draw_count; ++d) {
         const CaptureDraw& draw = found->draws[d];
         const u32 upto = draw.log_pos <= log_count ? draw.log_pos : log_count;
         for (; pos < upto; ++pos) {
             ApplyCaptureEntry(ctx, found->log[pos]);
         }
-        const u64 packet = guest_dcb + (draw.packet - found->base);
+        // The hook sees the packet at its guest address. A submitted copy has another range;
+        // then the record's own base (the Dcb begin field) translates it.
+        const u64 packet = (draw.packet >= guest_dcb && draw.packet < submitted_end)
+                               ? draw.packet
+                               : guest_dcb + (draw.packet - found->base);
         capture_draws.fetch_add(1, std::memory_order_relaxed);
         // Only draws the Ready admission published can ever be compared; materializing the
         // others would copy a full state per draw for nothing.
         if (ready_lookup != nullptr && ready_lookup(packet, stamp)) {
             PublishCaptureRecord(draw, packet, stamp, ctx);
+            ++local_published;
+        } else {
+            ++local_false;
+            const u64 failed = capture_lookup_false.fetch_add(1, std::memory_order_relaxed);
+            if (failed < 6) {
+                const u64 translated = guest_dcb + (draw.packet - found->base);
+                std::fprintf(stderr,
+                             "capture: lookup false packet %#llx (raw %#llx, translated %#llx: %d, "
+                             "in range %d) stamp %llu; stamp-1 %d, +1 %d; range %#llx..%#llx base "
+                             "%#llx\n",
+                             (unsigned long long)packet, (unsigned long long)draw.packet,
+                             (unsigned long long)translated,
+                             ready_lookup != nullptr ? int(ready_lookup(translated, stamp)) : -1,
+                             int(draw.packet >= guest_dcb && draw.packet < submitted_end),
+                             (unsigned long long)stamp,
+                             ready_lookup != nullptr ? int(ready_lookup(packet, stamp - 1)) : -1,
+                             ready_lookup != nullptr ? int(ready_lookup(packet, stamp + 1)) : -1,
+                             (unsigned long long)guest_dcb,
+                             (unsigned long long)submitted_end,
+                             (unsigned long long)found->base);
+            }
+        }
+    }
+    if (ready_lookup != nullptr) {
+        const SubmissionDraws sd = ScanSubmissionDraws(guest_dcb, dwords, stamp, ready_lookup);
+        diag_matched_ready_in_buffer.fetch_add(sd.ready, std::memory_order_relaxed);
+        diag_matched_ready_marked.fetch_add(local_published, std::memory_order_relaxed);
+        if (diag_matched_shown.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::fprintf(stderr,
+                         "capture: matched %#llx +%u dwords base %#llx: buffer %llu draws, %llu "
+                         "Ready; capture %u draws, %llu published, %llu not Ready; range "
+                         "%#llx..%#llx\n",
+                         (unsigned long long)guest_dcb, dwords,
+                         (unsigned long long)found->base, (unsigned long long)sd.draws,
+                         (unsigned long long)sd.ready, draw_count,
+                         (unsigned long long)local_published, (unsigned long long)local_false,
+                         (unsigned long long)guest_dcb, (unsigned long long)submitted_end);
         }
     }
     for (; pos < log_count; ++pos) {
@@ -1888,7 +2487,7 @@ void CaptureObserveSubmission(u64 guest_dcb, u32 dwords, u64 stamp, ReadyLookup 
     }
     // The packets after the last hooked call: no draw follows them, but the next submission
     // inherits the state they leave. Folding them into the stitched context only.
-    const u64 end = guest_dcb + bytes;
+    const u64 end = submitted_end;
     if (found->base == guest_dcb && found->next < end && !found->overflow.load(
             std::memory_order_relaxed)) {
         capture_sink = found;
@@ -2133,11 +2732,15 @@ void Init(unsigned char* image, std::uint64_t size) {
     const bool shadow_on = bb_env_on("BB_GNM_SHADOW");
     const bool probe_on = bb_env_on("BB_GNM_READY_PROBE");
     const char* capture_value = bb_env("BB_GNM_READY_CAPTURE");
-    const bool capture_on = capture_value != nullptr && std::strcmp(capture_value, "shadow") == 0;
+    const bool capture_v1 = capture_value != nullptr && std::strcmp(capture_value, "shadow1") == 0;
+    const bool capture_on = capture_value != nullptr &&
+                            (capture_v1 || std::strcmp(capture_value, "shadow") == 0 ||
+                             std::strcmp(capture_value, "shadow2") == 0);
     if (!shadow_on && !probe_on && !capture_on) {
         return;
     }
     if (capture_on) {
+        capture_version.store(capture_v1 ? 1 : 2, std::memory_order_relaxed);
         capture_enabled.store(true, std::memory_order_relaxed);
         ready_records = std::make_unique<ReadyRecord[]>(kCaptureRecordSlots);
         // The words CLEAR_STATE restores come from the command processor's own defaults, not
@@ -2214,6 +2817,10 @@ void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* arg
         if (nested) {
             // The enclosing call's [before, after) covers everything a nested call wrote; folding
             // it here would duplicate the log and its write pointer would look like a rewind.
+            capture_nested.fetch_add(1, std::memory_order_relaxed);
+            if (CaptureDrawKind(offset) != 0) {
+                capture_nested_draws.fetch_add(1, std::memory_order_relaxed);
+            }
             return;
         }
         // The capture's own price, measured on every call: TLS accumulation, one atomic flush
@@ -2261,6 +2868,9 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
             CompareCaptureDraw(record, words, reg_array);
         } else {
             capture_stat.no_record.fetch_add(1, std::memory_order_relaxed);
+            if (FindCaptureRecordAnyStamp(packet)) {
+                capture_no_record_other_stamp.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         return;
     }
