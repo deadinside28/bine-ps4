@@ -181,6 +181,13 @@ public:
     /// page table: waits for the newest queued Ready draw whose reads overlap the write
     /// (render/v2_ready_reads.cpp; BB_V2_READY_WRITE_WAIT=0: Finish()).
     void WaitForReadyReadsOf(VAddr bine_address, u64 bine_size);
+    /// The same wait for a thread that must not submit (a guest thread in a fault handler or a
+    /// libc copy): its Record would go into the sequencer's chunk while stage B records into it.
+    /// The flush goes out from the producer (stage A through the command processor, then the
+    /// recording side; see v2_ready_reads.cpp), and this thread waits for it without a timeout:
+    /// skipping the wait would let the write land under the queued reads. A long watchdog only
+    /// prints diagnostics. Nothing to wait for when no queued Ready draw reads the range.
+    void WaitForReadyReadsOfNoSubmit(VAddr bine_address, u64 bine_size);
     /// NoteCommandWrite for a write made on stage A: handed to the recording thread in order (a copy
     /// of the bytes) instead of draining it first.
     void NoteCommandWriteInOrder(VAddr bine_addr, const void* bine_data, u64 bine_size);

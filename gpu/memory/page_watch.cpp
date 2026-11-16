@@ -28,6 +28,7 @@
 #include "memory/page_lock.h"
 #include "buffers/buffer.h"
 #include "render/rasterizer.h"
+#include "render/v2_ready_table_traps.h"
 
 extern "C" void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch);
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
@@ -303,6 +304,14 @@ bool PageWatch::Impl::OnFault(void* context, void* fault_address) {
     }
     if (reasons & BbLayer::WriteTraps::QueryReads) {
         return rasterizer->OnOcclusionPageAccess(address, rip, write, gpu_thread);
+    }
+    // BB_V2_READY_TRAP_TABLES: the SRT-table chunk's owner. It must come before the image-less
+    // write fallback below, which lets a write through without lifting any reason (a page with
+    // only Table would fault forever).
+    if (write && (reasons & BbLayer::WriteTraps::Table) != 0 &&
+        Vulkan::V2ReadyTableTraps::OnFault(*rasterizer, address)) {
+        FaultSites::Done();
+        return true;
     }
     if (!write) {
         BbStats::read_faults.fetch_add(1, std::memory_order_relaxed);
