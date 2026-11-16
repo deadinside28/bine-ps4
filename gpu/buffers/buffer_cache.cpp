@@ -31,6 +31,7 @@
 #include "gnm_lib/bbport_hot_consts.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
+#include "render/v2_vsharp_bind.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "render/runtime.h"
@@ -256,7 +257,9 @@ BufferCache::BufferCache(const Vulkan::Instance& bine_instance, Vulkan::Schedule
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bine_bdaPagetableSize, 0u);
 }
 
-BufferCache::~BufferCache() = default;
+BufferCache::~BufferCache() {
+    Vulkan::VsharpBind::ReleaseNullVsharp(&instance);
+}
 
 void BufferCache::InvalidateMemory(VAddr bine_deviceAddr, u64 bine_size, bool bine_assumeLocks) {
     if (LayerMode()) {

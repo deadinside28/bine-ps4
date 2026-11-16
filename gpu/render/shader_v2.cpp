@@ -25,6 +25,7 @@
 #include "gcn/regs_raster.h"
 #include "common/hash.h"
 #include "render/bindless.h"
+#include "render/v2_vsharp_bind.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
@@ -338,7 +339,7 @@ void Bootstrap() {
 }
 
 bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
-                  GcnV2::Spirv::Stage stage, std::string& reason) {
+                  GcnV2::Spirv::Stage stage, bool writable_on, std::string& reason) {
     // The draw-time binder rebuilds a sharp from the flattened user data and binds a Vulkan
     // sampled image, sampler or storage buffer (a read V#: the module addresses it from the
     // sharp's base address). A written V# needs the old path's write tracking, a formatted V#
@@ -369,8 +370,12 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
     // BB_V2_REFUSE_TABLE_IMAGE_MODS=1 restores the refusal for an A/B or a rollback.
     bool uses_table_word = false;
     bool has_image_mods = false;
+    u32 num_buffers = 0;
     for (const auto& resource : plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
+        if (resource.kind == ResourceKind::Buffer) {
+            ++num_buffers;
+        }
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a pointer in the user data (a constant table): the binder turns
             // the pointer into a guest buffer and the module reads at the SMRD offset. Only a
@@ -430,23 +435,11 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
             return false;
         }
         has_image_mods |= resource.kind == ResourceKind::Image && resource.image_mods != 0;
-        if (resource.kind == ResourceKind::Buffer && needs_buffer_offsets &&
-            resource.slot >= Shader::NUM_BUFFERS) {
-            // The binder reports the bytes below the storage alignment in
-            // Shader::PushData::buf_offsets, one byte per plan slot below NUM_BUFFERS. A host
-            // whose storage alignment is 4 bytes needs no offsets at all: the module never
-            // reads the array and slots above it bind like any other descriptor.
-            reason = "plan_buffer_offset";
-            return false;
-        }
-        // A hull program's tess-factor V# is store-only, and the emitter turns those stores
-        // into the tessellation level outputs (it refuses any other hull buffer store), so
-        // nothing is written to guest memory.
-        const bool hull_factors =
-            stage == GcnV2::Spirv::Stage::Hull &&
-            (resource.usage & (GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageRead |
-                               GcnV2::Plan::UsageAtomic)) == 0;
-        if (resource.kind == ResourceKind::Buffer && !hull_factors &&
+        // A hull program's tess-factor V# is store-only and unformatted, and the emitter turns
+        // those stores into the tessellation level outputs (it refuses any other hull buffer
+        // store), so nothing is written to guest memory.
+        const bool hull_factors = VsharpBind::IsElidedHullFactorResource(resource, stage);
+        if (resource.kind == ResourceKind::Buffer && !hull_factors && !writable_on &&
             (resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
                                GcnV2::Plan::UsageWrite)) != 0) {
             // A V# the shader writes needs the old path's write tracking and barrier bookkeeping;
@@ -473,6 +466,14 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
         reason = "plan_table_image_mods";
         return false;
     }
+    if (needs_buffer_offsets && num_buffers > Shader::NUM_BUFFERS) {
+        // The binder reports the bytes below the storage alignment in
+        // Shader::PushData::buf_offsets, one byte per buffer of the stage (the dense ordinal,
+        // not the plan slot: images and samplers advance a slot too). A host whose storage
+        // alignment is 4 bytes needs no offsets at all, so its plans are not capped here.
+        reason = "plan_buffer_offset";
+        return false;
+    }
     reason.clear();
     return true;
 }
@@ -485,11 +486,12 @@ u32 FlatIndex(const GcnV2::Plan::DwordSource& source) {
 
 } // namespace
 
-DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, u32 stage_slot) {
+DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, u32 stage_slot,
+                                 u32 buffer_ordinal) {
     using ResourceKind = GcnV2::Plan::ResourceKind;
     DescriptorBinding descriptor{};
     descriptor.binding = Shader::AbiV2::ResourceBindingForSlot(stage_slot, resource.slot);
-    descriptor.offset_index = Shader::AbiV2::BufferOffsetIndexForSlot(stage_slot, resource.slot);
+    descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(stage_slot, buffer_ordinal);
     descriptor.dwords = u8(resource.dwords);
     descriptor.usage = u16(resource.usage);
     descriptor.sampler_edits = resource.sampler_edits;
@@ -765,6 +767,16 @@ bool TableWanted() {
     return V2Table::Requested() && V2Table::Available();
 }
 
+bool VsharpWritableOn() {
+    static const bool enabled = bb_env_on("BB_V2_VSHARP_WRITABLE") != 0;
+    return enabled;
+}
+
+bool VsharpFmtNullOn() {
+    static const bool enabled = bb_env_on("BB_V2_VSHARP_FMT_NULL") != 0;
+    return enabled;
+}
+
 u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
     if (!table) {
         return stage_state;
@@ -827,7 +839,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    std::optional<bool> bindless_override, u32 subgroup_size,
                    const GcnV2::Spirv::TessellationInfo* tess,
                    const GcnV2::Spirv::GeometryInfo* geometry, bool multistage,
-                   const GcnV2::Spirv::ReadyInfo* ready) {
+                   const GcnV2::Spirv::ReadyInfo* ready,
+                   std::optional<bool> vsharp_writable_override) {
+    const bool writable_on = vsharp_writable_override.value_or(VsharpWritableOn());
     Generated result;
     result.user_data_binding = user_data_binding;
     if (!Enabled() || !Allowed(info.pgm_hash)) {
@@ -915,6 +929,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                         buffer.sharp_fetch.offsets[i] != FlatIndex(source)) {
                         continue;
                     }
+                    if (VsharpFmtNullOn()) {
+                        const std::span<const u32> flat = info.FlatUserData();
+                        return !flat.empty() && buffer.sharp_fetch.Fetch(flat.data(), &sharp);
+                    }
                     sharp = buffer.GetSharp(info);
                     return sharp.Valid();
                 }
@@ -929,7 +947,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
             std::memcpy(&sharp, dwords.data(),
                         std::min(sizeof(sharp), size_t(descriptor.dwords) * sizeof(u32)));
-            return sharp.Valid();
+            return VsharpFmtNullOn() || sharp.Valid();
         };
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr,
@@ -937,7 +955,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                          vertex_info, fragment_class ? fragment_info : nullptr,
                          packed_user_data ? info.ud_mask.mask : 0u, vertex_push,
                          buffer_offsets, float_modes, injection, bindless, table,
-                         table_draw_id, tess, info.pgm_hash, ready);
+                         table_draw_id, tess, info.pgm_hash, writable_on,
+                         VsharpFmtNullOn(), ready);
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
@@ -979,7 +998,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
         }
     }
-    if (!BindablePlan(translation.plan, buffer_offsets, stage, result.reason)) {
+    if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason)) {
         Note(false, result.reason);
         return result;
     }
@@ -1013,6 +1032,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     }
     for (const auto& resource : translation.plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
+        // A plan slot is a global resource index (images and samplers advance it too); the
+        // push block's 40 offset bytes and the table row's entries count buffers instead.
+        const u32 ordinal = resource.kind == ResourceKind::Buffer ? buffer_ordinal++ : 0;
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a table pointer in the user data: the module reads the guest range
             // at the SMRD offsets, so the binder needs the pointer's flat index and the extent
@@ -1024,13 +1046,21 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             resource.kind != ResourceKind::Sampler) {
             continue; // refused by BindablePlan
         }
-        DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot);
+        // Hull factor stores lower directly to gl_TessLevelOuter/Inner with no BufferVar or
+        // V2Table access, so the store-only buffer needs no Vulkan StorageBuffer descriptor.
+        if (writable_on && !translation.table &&
+            VsharpBind::IsElidedHullFactorResource(resource, stage)) {
+            ++result.elided_tcs_factors;
+            continue;
+        }
+        DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot, ordinal);
         if (descriptor.kind == DescriptorKind::Sampler && fragment_class) {
             descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
         }
         if (descriptor.kind == DescriptorKind::StorageBuffer) {
-            // BB_V2_TABLE: the shader's dense buffer ordinal, the order of the row's entries.
-            descriptor.table_index = u8(buffer_ordinal++);
+            // BB_V2_TABLE: the shader's dense buffer ordinal, the order of the row's entries
+            // (TableBufferIndex counts the same Buffer resources, elided ones included).
+            descriptor.table_index = u8(ordinal);
         }
         // The translator's own bindless decision: the module of an image or sampler reads the
         // set-1 array, so the layout must not declare its slot and the binder pushes an index.

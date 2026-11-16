@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (319)
+## Tuning (322)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -385,6 +385,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_IMAGE_MODS` | =0 (default 1): refuse v2 programs whose image samples carry coarse derivatives (_CD) or a LOD clamp (_CL); the default lowers them, exactly as the v1 frontend does (Grad for _CD, the clamp VGPR consumed without a MinLod operand) |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
+| `BB_V2_JITTER_SHADER` | Move temporal upscaler scene jitter into the v2 vertex shader (clip.xy += ndc_jitter * clip.w after object motion) via a per-pass BDA uniform buffer and decouple Stage A from per-draw scene/camera probing (=1 on, default 0). |
 | `BB_V2_LANE_REGIONS` | =0 (default 1 for every game; a game profile may turn it off; with BB_V2_DEFER_LANE_SELECT): a stretch's vector-only instructions run inside a structured if on the lane's EXEC bit; its register merges become OpPhi instead of selects. Instructions that need the wave together (barriers, subgroup ballots such as the VOP2 carry and GDS append, cross-lane reads, EXEC writes) end the region and keep the select path |
 | `BB_V2_MATERIAL_MEMO` | =0 (default 1): disable the v2 fragment stage's material bundle cache: the bindless image and sampler indices of a whole stage are reused while its SRT table pointers and their ChunkEpoch or stage A's snapshot, the draw state and the texture cache generations are unchanged |
 | `BB_V2_MULTISTAGE` | =0 (default on, with BB_SHADER_V2=on): the LsHs (local+hull+domain) and EsGs (export+geometry) configurations are translated as a whole v2 pipeline, all stages or none; a motion-vector draw or a mod injection keeps the old modules |
@@ -416,7 +417,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
 | `BB_V2_UNIVERSAL_CAMERA` | =1 (default) / 0 / verify: the scene camera comes from the v2 vertex program's motion plan (the matrix its POS0 is built from) in a game without Bloodborne's 864-byte constants; =verify reads both in Bloodborne's G-buffer draws and prints the reprojection error of a frustum between them (Camera verify:), =0 keeps only the constants |
 | `BB_V2_UPSCALE_HINTS` | =0 (default on, with BB_SHADER_V2=on): the temporal upscaler tells sky, full-screen passes and translucent draws by the v2 programs' roles, not by draw size alone |
+| `BB_V2_VSHARP_FMT_NULL` | =0 (default off): =1 binds formatted v2 V# buffers in place via BDA/RingDirect without texel-buffer stream copies and serves null/zero-size v2 V# descriptors with GCN zero semantics without stream descriptors or aborting BB_V2_TABLE |
 | `BB_V2_VSHARP_INPLACE` | =0 (default off): =1 binds a read-only, unformatted v2 V# where the game's memory is (a RingDirect entry: no constant-ring copy, no ObtainBuffer on stage B, no per-binding BB_GNM_DIRECT_CONSTS proof; only a VRAM copy of the range and our own queued GPU writes keep it copied); =verify also hashes each such range when the draw is recorded and again once the GPU ran its tick (an upper bound where the GPU writes labels itself: the check runs after the guest could see the label and rebuild the range, so its next-frame rewrite counts as changed (98 %+ of the changes on Bloodborne; BB_GPU_LABELS=0 queues the check before the label); also a lower bound: a read whose packet lands in a later tick can be checked early and counts as verified, reads registered after the check are counted as late), prints the ranges that differ by then and returns those to the normal bind/copy path |
+| `BB_V2_VSHARP_WRITABLE` | =0 (default off): =1 binds writable and atomic v2 V# buffers in place in guest memory (via BDA with bounds-guarded stores/atomics in BB_V2_TABLE or set-0 descriptors) and elides phantom TCS tess-factor V# descriptors |
 | `BB_VBAO_BLUR` | =N (default 2, 0: raw): VBAO denoise taps per side |
 | `BB_VBAO_BLUR_DEPTH` | =f (default 0.05): relative depth difference that stops the VBAO blur |
 | `BB_VBAO_BLUR_NORMAL` | =f (default 8, 0 ignores normals): how sharply the VBAO blur stops at normal changes |
@@ -443,7 +446,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (380)
+## Diagnostics (394)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -511,6 +514,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DYNAMIC_STATE_ALWAYS` | =1: all dynamic state set again at every draw |
 | `BB_DYNSTATE_CHECK` | =1: the scissor each command buffer really has, and who set it |
 | `BB_EFFECT_DUMP` | set: the game's effect options objects every 10 s |
+| `BB_EMULATE_NV_LIMITS` | =1 (Pascal, tests on AMD) / =turing (Turing and later): BB_IMITATE_NVIDIA plus NVIDIA's 32-lane subgroups (required where the driver lists the stage) and no VK_AMD_* device extensions except VK_AMD_device_coherent_memory; =turing also keeps VK_KHR_fragment_shader_barycentric |
 | `BB_EXPERIMENT_CYCLE` | =bits,bits,...:seconds: the experiment bits step through the list, over and over (test builds) |
 | `BB_EXP_BARRIER_ALL` | set (experiment): a full memory barrier before every draw and dispatch |
 | `BB_EXP_BARRIER_TARGET` | =hex address (experiment): a full barrier before each draw into that target |
@@ -689,6 +693,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PIPE_VERIFY` | =N: verify the draw pipe's results every Nth frame |
 | `BB_PM4_SELFTEST` | =1: tests of command processor packets Bloodborne never sends |
 | `BB_PM4_SELFTEST_STEPS` | =mask: the self test steps to run |
+| `BB_POLL_FIELDS` | =addr[,addr...]: a sampling thread prints every change of those guest qwords with the time since its start (no watchpoint, so no timing change) |
+| `BB_POLL_US` | =N: the BB_POLL_FIELDS sampling interval in microseconds (default 200) |
 | `BB_POOL_WATCH` | =1: watch of the game's pool corruption (#32) |
 | `BB_POST_THREAD_OPS` | =1 (with BB_POST_THREAD): every 5 s, the command processor packets that made stage A wait for the post thread, by opcode |
 | `BB_PRESENT_DUMP_COUNT` | =N: BB_PRESENT_DUMP_TRIGGER saves N consecutive frames |
@@ -723,6 +729,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RE_WATCH_INDEX` | =N (default 62): virtual input index for BB_RE_WATCH_VIRTUAL |
 | `BB_RE_WATCH_VIRTUAL` | =1: watchpoint on the virtual right stick X |
 | `BB_RE_WATCH_WRITE` | =1: the hardware watchpoint leaves reads alone and samples stores only |
+| `BB_RE_WATCH_WRITES` | =address[:4/8][,address...]: write watchpoints on up to 4 fields armed before the game's first instruction (BB_RE_WATCH_ADDR's pad trigger is too late), 8 bytes by default and ":4" for a 4-byte field; each store prints the instruction after it with registers, stack words and the field's value (the first 400 hits) |
 | `BB_RE_ZERO_VIRTUAL` | =1: virtual inputs fed from the right stick's X get 0 |
 | `BB_RING_MEMO_VERIFY` | =1 with BB_RING_MEMO: every hit compared against a shadow copy in ordinary memory (ranges up to 16 KiB; the first 4096 table slots), mismatches counted and copied again |
 | `BB_RING_REASONS` | set: why small read-only bindings were not copied, per 5 s |
@@ -742,6 +749,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SEQUENCE_DUMP_TRIGGER` | =file: creating it saves the next images shown (frame generation checks) |
 | `BB_SHADER_CAPTURE` | =dir: shader inputs captured there |
 | `BB_SHADER_OPT` | =1: translated SPIR-V optimized with SPIRV-Tools -O (Linux builds with spirv-tools) |
+| `BB_SHADER_RECIPES_V2` | =1 (experiment, off): native input recipes with per-record schemas, current v2 translation and module-key remap; unset to roll back (docs/shader_recipes.md) |
 | `BB_SHADER_STATS` | =file.csv: created pipelines' driver statistics (VK_KHR_pipeline_executable_properties) written there |
 | `BB_SHADER_STATS_KEEP` | =1: bb-probe --shader-stats keeps its temporary cache copy |
 | `BB_SHADER_V2` | default on (unset): v2 modules draw; =0 / =off: the old v1 translator, the reference of every A/B; =on: v2 modules draw |
@@ -789,9 +797,11 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_UPSCALE_BEFORE_CS` | =hex hash: upscale before that compute shader |
 | `BB_V2_BINDLESS` | =1 (with BB_SHADER_V2=on and BB_V2_BINDLESS_ALLOW): sampled images and samplers of an allowed v2 fragment program come from the set-1 descriptor arrays with the per-draw index in the push block |
 | `BB_V2_BINDLESS_ALLOW` | =hash,... / all (with BB_V2_BINDLESS=1): the fragment programs whose plain 2D sampled images and samplers may use the set-1 arrays |
+| `BB_V2_CLIP_EMULATION` | =0 / 1 (diagnostic): force the emulated clip-distance varying on or off; off keeps the host's built-in clip/cull-distance interface instead (a host without that built-in rejects those modules). Empty: no override |
 | `BB_V2_COST` | =1: the recording thread's own time in the v2 draw's prepare, binder, plan resources (buffers, tables, images), flat record and the push/descriptor writes, without BB_SECTIONS' per-section atomics (printed every 5 s) |
 | `BB_V2_DEFER_STATS` | =1: count divergent blocks by whether lane selects can be deferred, an EXEC write prevents it, or a cross-lane operation needs the current values |
 | `BB_V2_FLAT_STATS` | =1: how each v2 stage's flat user-data record reached stage B (the stage-A constant-ring copy, or the stream fallback) and why the ring copy was missing (printed every 5 s) |
+| `BB_V2_INTERP` | =khr / khr-host / amd (diagnostic): force the fragment interpolation interface: KHR barycentrics with the hand-written per-vertex interpolation (khr, the emulated Turing profile), KHR barycentrics with the host interpolating (khr-host), or AMD explicit vertex parameters (amd). Empty: no override |
 | `BB_V2_MATERIAL_TRACE` | =1 (with BB_V2_COST=1): count the distinct material identities among the material memo's misses, the entries found but invalidated, and the distinct bindless release epochs, to tell a varied scene or a wiped cache from a key that still changes per draw |
 | `BB_V2_MOTION_LOG` | =1: print the v2 motion plan's camera layout, slots and the extracted projection of the first draws that have one, and the instance/bone/procedural flags |
 | `BB_V2_READY_B_COUNTERS` | =1 (diagnostic, default 0): per frame-stats window, why V2Ready::PreparePass was called (pass start/pending/epoch), what its steps changed (page table, admissions, dirty tables, barriers), how many passes it ended, and the ns/call of each step |
@@ -810,6 +820,9 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_SET_SKIP` | =1: (default off) an identical descriptor set of a v2 stage (including its T#/S#/V# table words, re-read per draw) reuses its descriptor writes and only the stage's user data and flat record are refreshed |
 | `BB_V2_TABLE` | =1 (with BB_SHADER_V2=on, default off): the push constant is a row index into a set-2 storage buffer of per-draw PushData and V# {address, size}; a table pair needs both stages |
 | `BB_V2_TABLE_LOG` | =1 (with BB_V2_TABLE=1): print the first table rows and any V# entry whose size or address looks wrong (bounded, for diagnosing a GPU fault) |
+| `BB_V2_VSHARP_VERIFY_WATCH` | =1 / chunk (default off, with BB_V2_VSHARP_INPLACE=verify): snapshot V# bytes and shader metadata at bind, print the differing words and shader on a verify mismatch, and arm a store-only hardware watchpoint on the changed bytes (=chunk: only ranges crossing a 64-KiB boundary) |
+| `BB_V2_WAVE` | =32 / 64 / stage=size,... (diagnostic): force the subgroup size the v2 modules and pipelines are built for, on the stages whose driver accepts a required size (vertex, tess_control, tess_eval, geometry, fragment, compute; a plain number applies to every stage). Empty: no override, a duplicate stage keeps its first value |
+| `BB_V2_WAVE64_COMPUTE` | =<hash,...> (diagnostic): build the listed compute programs' modules and pipelines for a 64-lane subgroup even when the profile (or BB_V2_WAVE) says 32; each item is a program hash in hex, with or without 0x. Empty: no override; a program the driver cannot force 64 for stays on the stage's size |
 | `BB_VERTEX_IN_PLACE` | =1: vertex data bound in place per frame, by why it has no VRAM copy, and what draws read of it (log lines) |
 | `BB_VK_MARKERS` | =1: the game's debug labels as Vulkan markers |
 | `BB_VK_VALIDATION` | =1: Vulkan validation layers |
@@ -825,8 +838,12 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITER_CENSUS_PAGES` | =N: pages protected per writer-census sample (default 64, at most 128) |
 | `BB_WRITER_CENSUS_PERIOD` | =frames: the writer census samples a new set of pages every N frames (default 30) |
 | `BB_WRITE_LOG` | =1: GPU writes to guest memory near a fault |
+| `BB_WRITE_LOG_RANGE` | =addr[:size]: the runtime's own copies (libc, file reads) into that guest range are printed the moment they happen, with or without BB_WRITE_LOG; with BB_WRITE_LOG=1 the GPU-side writes into it are printed too and its content is dumped at a fault (default size 0x400) |
 | `BB_WRITE_SHADOWS` | =1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured) |
 | `BB_WRITE_SHADOW_TRACE` | =1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines) |
+| `BB_WRITE_TRAP` | =addr[:size]: page protection instead of a hardware watchpoint on that guest range (default 4 bytes): each storing instruction is named once with registers and the game's call chain, and a store that leaves a large value there prints it; other threads keep running; a range not mapped at start (a GPU ring slot in the game's heap) is armed when its page appears, retried every 2 ms for up to 120 s; stores made before the retry notices a newly mapped page (up to 2 ms) and stores after a later remap are not seen (the trap is not re-armed) |
+| `BB_WRITE_TRAP_DUMP` | =reg+offset[@{+/-}offset],...: with BB_WRITE_TRAP, a qword at each place (e.g. rbx+0xa0, r15+0xf0@+0x28 for one indirection) printed for every first store and every large value; a page the CPU cannot touch then is read through the guest backing copy |
+| `BB_WRITE_TRAP_PAGE` | =1 with BB_WRITE_TRAP: name every distinct store site in the protected page (address, stored value, rip, thread, time), not only the watched bytes, up to 256 sites (then a 'site table full' line); the big-value log is off in this mode; a store that lands while a trapping thread is in its one-instruction step window is not seen |
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |
 | `BB_ZERO_SCAN` | =seconds: that long after the first mapping, how much direct memory is zero |
 

@@ -105,6 +105,14 @@ public:
     /// the camera's aspect ratio (a shadow map is not).
     [[nodiscard]] bool PlausibleSceneDepth(VideoCore::ImageId depth,
                                            const V2Camera::Camera& camera) const;
+    /// Whether the pass in progress already has a camera (constants or universal plan).
+    [[nodiscard]] bool HasPassCamera() const noexcept {
+        return pass_has_camera;
+    }
+    /// Whether the current G-buffer pass is a smaller side view (reflection/proxy).
+    [[nodiscard]] bool IsSidePass() const noexcept {
+        return side_pass;
+    }
     /// A scene constant buffer of 864 bytes has been seen: Bloodborne's camera, which wins over
     /// the plan's.
     [[nodiscard]] bool LegacyCameraSeen() const noexcept {
