@@ -24,6 +24,7 @@
 #include <x86intrin.h>
 #endif
 
+#include "cp/cp_pm4.h"
 #include "gcn/regs.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/pipeline_store.h"
@@ -93,6 +94,12 @@ struct Counters {
     std::array<u64, 8> stage_no_slot{}; ///< stage B named a hash, the record had no admission
     u64 builds = 0;
     u64 build_cycles = 0;
+    // The admission slot named a stage, the pair gate's publication named the variant of this
+    // class: Ready (the pool's candidate class), or a plain/table variant the admission table can
+    // never name.
+    u64 published_stages = 0;
+    u64 published_ready_stages = 0;
+    u64 published_plain_stages = 0;
     // The admission record's shape: how many entries the draw has and which stages they name.
     // A stage the pipeline key names but no entry does is the record's coverage hole.
     std::array<u64, 9> stage_count_hist{};
@@ -125,7 +132,36 @@ bool EnabledOnce() {
     return value != nullptr && std::strcmp(value, "shadow") == 0;
 }
 
+u64 StageAddress(const BbGnmShadow::PassDraw& draw, u32 sw_stage) {
+    if (sw_stage == u32(Shader::SwStage::Vertex)) {
+        return draw.vs_pgm;
+    }
+    if (sw_stage == u32(Shader::SwStage::Fragment)) {
+        return draw.ps_pgm;
+    }
+    return 0;
+}
+
 } // namespace
+
+u32 ConditionsOfDraw(const BbGnmShadow::PassDraw& draw) {
+    u32 conditions = draw.primitive & 0x1Fu;
+    if (draw.ps_pgm != 0) {
+        conditions |= BbGnmReady::kChosenHasPs;
+    }
+    switch (BbCp::Op(draw.op)) {
+    case BbCp::Op::DrawIndirect:
+    case BbCp::Op::DrawIndexIndirect:
+    case BbCp::Op::DrawIndirectMulti:
+    case BbCp::Op::DrawIndexIndirectMulti:
+    case BbCp::Op::DrawIndexIndirectCountMulti:
+        conditions |= BbGnmReady::kChosenIndirect;
+        break;
+    default:
+        break;
+    }
+    return conditions;
+}
 
 bool Enabled() {
     static const bool on = EnabledOnce();
@@ -148,7 +184,7 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     ++counters.builds;
 
     // The admission slot: the stages the draw was admitted with, with the state their module was
-    // compiled for. Only this immutable publication is read, never the shared Shader::Info.
+    // compiled for. Only immutable publications are read here, never the shared program info.
     std::array<BbGnmReady::AdmittedStageInfo, 8> stages{};
     u32 stage_count = 0;
     if (!BbGnmReady::PublishedDrawStages(draw.packet, draw.stamp, stages, stage_count)) {
@@ -174,26 +210,59 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
             has_chosen[sw_stage] = true;
         }
     }
+    const u32 conditions = ConditionsOfDraw(draw);
+    std::array<bool, MaxShaderStages> from_publication{};
     for (u32 sw_stage = 0; sw_stage < MaxShaderStages; ++sw_stage) {
         if (!has_chosen[sw_stage]) {
             continue;
         }
         const auto& stage = stages[chosen[sw_stage]];
-        out.key.stage_hashes[sw_stage] = PipelineStore::ShaderV2ModuleKey(
-            ShaderV2::StageHash(stage.pgm_hash, sw_stage, stage.stage_state));
         out.admitted |= 1u << sw_stage;
         if (sw_stage == u32(Shader::SwStage::Fragment)) {
             out.key.mrt_mask = stage.mrt_mask;
         }
         const u32 stage_bit = 1u << sw_stage;
-        if ((stage.flags & BbGnmReady::kStageVertexPulled) != 0) {
-            out.key.v2_stages |= Shader::AbiV2::VertexPullStageBit;
+        const bool stage_flat = (stage.flags & BbGnmReady::kStageFlatUd) != 0;
+        const bool stage_pulled = (stage.flags & BbGnmReady::kStageVertexPulled) != 0;
+        const bool stage_ready = (stage.flags & BbGnmReady::kStageReady) != 0;
+        // Stage B's pair gate published the variant it actually chose for this program address,
+        // stage, draw conditions and class. The admission slot above is what says the draw was
+        // admitted at all and names its Ready variant; the publication adds the plain/table
+        // variant the gate took instead (or the same Ready variant with its table/modpush share).
+        // A Ready publication names the state the admission slot admitted for this draw: a
+        // different state means the last selection of these conditions named another draw's
+        // state, and the per-draw admission slot is the better name. Without any publication (an
+        // older selection, another process) the admission is the only name the record has.
+        BbGnmReady::ChosenStageInfo published;
+        const bool use_published =
+            BbGnmReady::PublishedChosenStage(StageAddress(draw, sw_stage), sw_stage, conditions,
+                                             stage_ready, published) &&
+            published.pgm_hash == stage.pgm_hash &&
+            (!stage_ready || published.stage_state == stage.stage_state);
+        if (use_published) {
+            from_publication[sw_stage] = true;
+            out.published |= stage_bit;
+            ++counters.published_stages;
+            out.key.stage_hashes[sw_stage] = published.stage_hash;
+            out.key.v2_stages |= published.v2_bits;
+            if (stage_ready) {
+                out.published_ready |= stage_bit;
+                ++counters.published_ready_stages;
+            } else {
+                ++counters.published_plain_stages;
+            }
+            continue;
         }
+        out.key.stage_hashes[sw_stage] = PipelineStore::ShaderV2ModuleKey(
+            ShaderV2::StageHash(stage.pgm_hash, sw_stage, stage.stage_state));
         out.key.v2_stages |= stage_bit;
-        if ((stage.flags & BbGnmReady::kStageReady) != 0) {
+        if (stage_ready) {
             out.key.v2_stages |= Shader::AbiV2::ReadyStageBit;
         }
-        if ((stage.flags & BbGnmReady::kStageFlatUd) != 0) {
+        if (stage_pulled) {
+            out.key.v2_stages |= Shader::AbiV2::VertexPullStageBit;
+        }
+        if (stage_flat) {
             out.key.v2_stages |= Shader::AbiV2::FlatStageBit(sw_stage);
         }
     }
@@ -222,7 +291,11 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     const bool table_ps =
         has_chosen[u32(Shader::SwStage::Fragment)] &&
         (stages[chosen[u32(Shader::SwStage::Fragment)]].flags & BbGnmReady::kStageTable) != 0;
-    if (table_vs && table_ps) {
+    // A publication's v2_bits already carry the pair-wide table bit; only the admission fallback
+    // has to assemble it from the per-stage flags.
+    if ((from_publication[u32(Shader::SwStage::Vertex)] ||
+         from_publication[u32(Shader::SwStage::Fragment)]) == false &&
+        table_vs && table_ps) {
         out.key.v2_stages |= Shader::AbiV2::TableStageBit;
     }
     out.known |= KfStageHashes;
@@ -553,6 +626,12 @@ void Report() {
                 pct(counters.stage_b_ready_equal, counters.stage_b_ready),
                 (unsigned long long)counters.stage_b_ready,
                 (unsigned long long)counters.stage_b_ready_equal);
+    if (counters.published_stages != 0) {
+        std::printf("  stage B variant publication: %llu stages (Ready %llu, plain/table %llu)\n",
+                    (unsigned long long)counters.published_stages,
+                    (unsigned long long)counters.published_ready_stages,
+                    (unsigned long long)counters.published_plain_stages);
+    }
     std::printf("  record Ready keys %llu: equal %.2f%%; stage B Ready %llu (equal %.2f%%), "
                 "stage B not Ready %llu\n",
                 (unsigned long long)counters.record_ready,

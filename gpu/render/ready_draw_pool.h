@@ -49,7 +49,8 @@ void NoteStageBDraw(std::uint64_t bine_pipeline, std::uint64_t bine_packet,
                     std::uint64_t bine_stamp, std::uint64_t bine_signature,
                     std::uint64_t bine_keyHash, const GraphicsPipelineKey& bine_key,
                     bool bine_hasKey, bool bine_ready, bool bine_begins,
-                    std::uint8_t bine_reason);
+                    std::uint8_t bine_reason, std::uint32_t bine_refusal,
+                    std::uint32_t bine_refusalStage);
 void NoteStageBTask(bool bine_boundary);
 void NoteStageBDispatch();
 

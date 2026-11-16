@@ -360,6 +360,11 @@ private:
     /// makes the GPU look up T#/S# that the current table epoch does not contain (verify miss).
     const GraphicsPipeline* GateReadySelection(const GraphicsPipeline* pipeline,
                                                const DrawIndirectParams& params, bool indirect);
+    /// BB_V2_READY_DRAW_POOL / BB_GNM_READY_CAPTURE_KEY: stage B's final answer for this draw,
+    /// published into the draw's admission slot (BbGnmReady::PublishPairReady) for the pool's
+    /// join — the step 3 oracle, replaced there by the admission computed from the record. The
+    /// call is gated by one cached bool at the call site; it changes no selection.
+    void PublishPairReady(bool ready);
     bool suppress_ready_ = false;
     static constexpr size_t RememberedHeaderWays = 2;
     static constexpr size_t RememberedHeaderSets = 2048;

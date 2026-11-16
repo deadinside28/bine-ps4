@@ -50,6 +50,34 @@ struct FetchSpecDesc {
     std::array<FetchAttrDesc, 16> attributes{};
 };
 
+/// BB_GNM_READY_CAPTURE_KEY=shadow / BB_V2_READY_DRAW_POOL=shadow: the draw conditions that
+/// decide which variant stage B's pair gate picks. The record can name the primitive type, the
+/// presence of a fragment program and an indirect draw; motion is stage B's selection and has no
+/// field in the record, so a publication for it is kept apart and a lookup from the record
+/// prefers the non-motion variant.
+enum ChosenCondition : u32 {
+    kChosenHasPs = 1u << 8,
+    kChosenIndirect = 1u << 9,
+    kChosenMotion = 1u << 10,
+};
+
+/// The stage-B variant published for (program address, stage, draw conditions, variant class):
+/// what the pipeline key names for that stage (its `stage_hashes` entry and its share of
+/// `v2_stages`), with the module state and flags that identify it. The admission table above
+/// keeps only Ready variants; this table keeps the last Ready and the last non-Ready variant of
+/// the same conditions apart, so the record can name either without the shared program info.
+struct ChosenStageInfo {
+    u64 pgm_addr = 0;
+    u64 pgm_hash = 0;
+    u64 stage_state = 0; ///< the state the stage hash was built from
+    u64 stage_hash = 0;  ///< GraphicsPipelineKey::stage_hashes[sw_stage]
+    u32 sw_stage = 0;
+    u32 flags = 0;    ///< StageFlag of the chosen module (0: the old module)
+    u32 v2_bits = 0;  ///< this stage's share of GraphicsPipelineKey::v2_stages
+    u32 conditions = 0; ///< ChosenCondition bits | the primitive type
+    bool valid = false;
+};
+
 /// The per-stage module capabilities the pipeline key names besides (hash, state): a v2 module
 /// from the translator with flat user data, a pulled vertex module, a table module.
 enum StageFlag : u32 {
@@ -129,6 +157,35 @@ bool IsLibSetReg(u64 guest_write_addr) noexcept;
 bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
 void PublishReadyStage(const StagePublishInfo& info) noexcept;
+
+/// Stage B thread, when the pair gate has chosen the actual variant for (program address, stage)
+/// under these draw conditions. Only the key shadow and the draw pool consume it; the admission
+/// table and the Ready path stay as they are. The memo is keyed by the variant too, so a repeated
+/// selection of the same variant publishes nothing.
+void PublishChosenStage(const ChosenStageInfo& info) noexcept;
+
+/// Fold thread: the variant stage B chose for (program address, stage) under the conditions the
+/// record can name (`conditions & ~kChosenMotion`), of the requested class (`want_ready`: the
+/// admission named a Ready stage for this draw, or a plain/table one). Exact conditions are
+/// preferred, then the same conditions with kChosenMotion, then any entry whose known condition
+/// bits agree. Reads only this table; no Shader::Info.
+[[nodiscard]] bool PublishedChosenStage(u64 pgm_addr, u32 sw_stage, u32 conditions,
+                                        bool want_ready, ChosenStageInfo& out) noexcept;
+
+/// The pair gate's answer for the draw currently held by BeginDraw: whether the final pipeline
+/// stage B draws for it uses the Ready pair. This is the draw-level *oracle* of the
+/// BB_V2_READY_DRAW_POOL diagnostic: the record's key is built on the fold thread, which runs
+/// ahead of stage B, so it cannot read this; the pool reads it when stage B joins the draw, to
+/// tell a key that guessed wrong from a key that names another variant. Step 3 replaces the
+/// oracle with the admission computed from the record itself.
+///
+/// The selection runs inside the draw's ScopedDraw, and the value lands in that draw's admission
+/// slot, so the pool reads it by (packet, stamp) next to the stages it already names. A draw whose
+/// selection made no Ready pair publishes false; the value is only trusted when the slot's
+/// seqlock still names the draw.
+void PublishPairReady(bool ready) noexcept;
+[[nodiscard]] bool PublishedPairReady(u64 guest_draw_addr, u64 submit_stamp,
+                                      bool& ready) noexcept;
 
 /// True when the last variant published at (pgm_addr, sw_stage) is exactly this one: the module
 /// hash and state, and the fragment stage's MRT mask, which the admission reads but the module
