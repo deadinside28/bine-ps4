@@ -3644,6 +3644,38 @@ void TestSplitComputeWave() {
         Expect(Spirv::Generate(ir, cfg, dom, tree, low_plan, Spirv::Stage::Fragment,
                                words, &error, nullptr, 32) && Validate(words),
                "fragment32: B32 saved mask SCC loop validates");
+
+    }
+
+    // VCC can hold scalar data; its high word is not necessarily a wave mask. This
+    // counter must advance on wave32 too, or the loop's zero < 5 never becomes false.
+    auto counter_init = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(counter_init, 0, OperandField::LiteralConst, 0);
+    Dst(counter_init, 0, OperandField::VccHi, 0);
+    auto counter_add = Make("S_ADD_U32", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(counter_add, 0, OperandField::VccHi, 0);
+    Src(counter_add, 1, OperandField::LiteralConst, 1);
+    Dst(counter_add, 0, OperandField::VccHi, 0);
+    auto counter_cmp = Make("S_CMP_LT_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(counter_cmp, 0, OperandField::VccHi, 0);
+    Src(counter_cmp, 1, OperandField::LiteralConst, 5);
+    const std::vector<GcnInst> counter{counter_init, counter_add, counter_cmp,
+                                     Branch("S_CBRANCH_SCC1", -3), end};
+    if (BuildPipeline(counter, cfg, dom, tree, ir)) {
+        const auto counter_plan = Plan::BuildPlan(ir);
+        for (const u32 width : {32u, 64u}) {
+            const bool ok = Spirv::Generate(ir, cfg, dom, tree, counter_plan,
+                                            Spirv::Stage::Fragment, words, &error, nullptr, width);
+            Expect(ok && Validate(words), "scalar VCC counter: loop validates");
+            bool varying_counter = false;
+            if (ok) {
+                for (const auto& op : FindOps(words, spv::Op::OpULessThan)) {
+                    if (ConstantWord(words, op.operands[3]) == 5 &&
+                        ConstantWord(words, op.operands[2]) != 0) varying_counter = true;
+                }
+            }
+            Expect(varying_counter, "scalar VCC counter: high word is not replaced by zero");
+        }
     }
 
     // Different waves may take different scalar branches. Exchange waits only for its pair.
