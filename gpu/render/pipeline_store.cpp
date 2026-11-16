@@ -710,6 +710,10 @@ void PipelineCache::SaveProfile() {
 void PipelineCache::DropPreloaded() {
     // Modules of a damaged entry may sit in programs that later lookups would reuse: nothing
     // preloaded is kept.
+    // Invariant: only before the first draw. The Ready read ring (V2ReadyReads) keeps raw
+    // Pipeline* of queued draws without a reference, and this frees them; every call today is
+    // the startup preload's damaged-cache rebuild (Ready pipelines compile synchronously, no
+    // swap in FinishPipeline), so a queue cannot exist yet. Do not call it once draws run.
     graphics_pipelines.clear();
     compute_pipelines.clear();
     ForgetRemembered();
