@@ -636,9 +636,13 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
         }
         SetObjectName(instance.GetDevice(), module, fmt::format("v2_{:#018x}", loaded.key));
         std::unique_lock lk{v2_mutex};
-        v2_modules.emplace(loaded.key, V2ProgramModule{module, std::move(loaded.descriptors),
-                                                       loaded.interp, loaded.motion, loaded.table,
-                                                       loaded.uses_flat_ud, loaded.upscale, loaded.table_draw_id, loaded.elided_tcs_factors});
+        // By name, not position: the Ready fields sit between table_draw_id and
+        // elided_tcs_factors, so a tenth positional value would land in `ready`.
+        V2ProgramModule imported{module, std::move(loaded.descriptors), loaded.interp,
+                                 loaded.motion, loaded.table, loaded.uses_flat_ud, loaded.upscale,
+                                 loaded.table_draw_id};
+        imported.elided_tcs_factors = loaded.elided_tcs_factors;
+        v2_modules.emplace(loaded.key, std::move(imported));
         v2_checked.insert(loaded.key);
         ++state.v2_merged;
     } catch (const std::exception&) {
