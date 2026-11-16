@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/pipeline_cache.h"
+#include <atomic>
+#include <cstdio>
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/pipeline_store.h"
 #include "render/v2_ready.h"
@@ -74,6 +76,11 @@ const V2ProgramModule* PipelineCache::ReadyVertexModule(const Shader::Info& info
         if (const auto* module = ReadyModule(info, code, pulled_hash, &pulled_state, nullptr,
                                              modes, worker, key)) {
             pulled = true;
+            static std::atomic<u32> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+                std::printf("V2 vertex pull: program %#llx, %zu attributes pulled\n",
+                            (unsigned long long)info.pgm_hash, pulled_state.pulled.size());
+            }
             return module;
         }
     }

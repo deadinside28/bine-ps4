@@ -37,9 +37,16 @@ namespace Vulkan::V2VertexPull {
 [[nodiscard]] bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
                              const std::function<void(VAddr, u64)>& note);
 
+/// The Ready gate: every vertex range a pulled draw reads is mapped in the guest page table
+/// (true for a pipeline that is not pulled).
+[[nodiscard]] bool DataBacked(const Pipeline& pipeline, std::span<const u32> vs_ud);
+
 /// Recording thread, a pulled draw: with dynamic vertex input the state must still be set once
 /// in the command buffer; an empty set is recorded only when nothing was set yet (attributes
 /// left by an earlier draw are not consumed by the pulled module).
 void EnsureVertexInput(Scheduler& scheduler, bool dynamic_input);
+
+/// Recording thread: counts pulled draws, a summary line every 65536.
+void NoteDraw();
 
 } // namespace Vulkan::V2VertexPull
