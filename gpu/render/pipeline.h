@@ -252,6 +252,10 @@ public:
     [[nodiscard]] u32 ReadyRefusalStage() const noexcept {
         return ready_refusal_stage;
     }
+    /// BB_V2_READY_CENSUS: the ready_resource sub-class (ShaderV2::ReadyResourceDetail).
+    [[nodiscard]] u8 ReadyRefusalDetail() const noexcept {
+        return ready_refusal_detail;
+    }
     /// BB_V2_BINDLESS image census: bit (BindlessMiss - 1) set for every class of sampled image
     /// this pipeline's fragment stage binds through set 0. The draw census counts the first bit.
     [[nodiscard]] u8 BindlessImageMissMask() const noexcept {
@@ -326,6 +330,7 @@ protected:
     ShaderV2::BindlessRefusal bindless_refusal = ShaderV2::BindlessRefusal::None;
     ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
     u8 ready_refusal_stage = 0xFF; ///< a Shader::SwStage value, 0xFF for a pair-wide class
+    u8 ready_refusal_detail = 0;   ///< ShaderV2::ReadyResourceDetail behind a ReadyResource
     u8 bindless_image_miss_mask = 0; ///< BB_V2_BINDLESS census, see BindlessImageMissMask
     std::array<float, 16> mod_params{}; ///< the injection's params[0..3]
     std::array<std::vector<ShaderV2::DescriptorBinding>, Shader::MaxStageTypes> v2_descriptors;
@@ -464,7 +469,7 @@ public:
                      std::array<u16, MaxShaderStages> ready_root_masks_ = {},
                      std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_ = {},
                      ShaderV2::ReadyRefusal ready_refusal_ = ShaderV2::ReadyRefusal::Unknown,
-                     u32 ready_refusal_stage_ = 0xFF);
+                     u32 ready_refusal_stage_ = 0xFF, u8 ready_refusal_detail_ = 0);
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()

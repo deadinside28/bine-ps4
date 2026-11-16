@@ -149,6 +149,8 @@ struct PipelineSelection {
     /// TryV2Stages; copied to the GraphicsPipeline at construction).
     ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
     u8 ready_refusal_stage = 0xFF;
+    /// The ready_resource sub-class behind `ready_refusal` (ReadyResourceDetail; 0 = none).
+    u8 ready_refusal_detail = 0;
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;

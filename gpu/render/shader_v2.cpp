@@ -1230,6 +1230,56 @@ void NoteModuleRefusal(u64 stage_hash, std::string reason) {
     }
 }
 
+ReadyResourceDetail ReadyResourceDetailOf(std::string_view refusal) noexcept {
+    const auto has = [refusal](std::string_view token) {
+        return refusal.find(token) != std::string_view::npos;
+    };
+    if (has("v#-words")) return ReadyResourceDetail::BufferWords;
+    if (has("v#-write")) return ReadyResourceDetail::BufferWrite;
+    if (has("v#-store")) return ReadyResourceDetail::BufferStore;
+    if (has("v#-atomic")) return ReadyResourceDetail::BufferAtomic;
+    if (has("v#-formatted")) return ReadyResourceDetail::BufferFormatted;
+    if (has("v#-typed")) return ReadyResourceDetail::BufferTyped;
+    if (has("kind=shared")) return ReadyResourceDetail::ResourceShared;
+    if (has("kind=gds")) return ReadyResourceDetail::ResourceGds;
+    if (has("kind=image")) return ReadyResourceDetail::ResourceImageOff;
+    if (has("kind=sampler")) return ReadyResourceDetail::ResourceSamplerOff;
+    if (has("kind=")) return ReadyResourceDetail::ResourceOther;
+    if (has("s#-words")) return ReadyResourceDetail::SamplerWords;
+    if (has("t#-words")) return ReadyResourceDetail::ImageWords;
+    if (has("t#-write")) return ReadyResourceDetail::ImageWrite;
+    if (has("t#-store")) return ReadyResourceDetail::ImageStore;
+    if (has("t#-atomic")) return ReadyResourceDetail::ImageAtomic;
+    if (has("t#-storage")) return ReadyResourceDetail::ImageStorage;
+    if (has("t#-bindless")) return ReadyResourceDetail::ImageBindless;
+    return ReadyResourceDetail::None;
+}
+
+const char* ReadyResourceDetailName(ReadyResourceDetail detail) noexcept {
+    switch (detail) {
+    case ReadyResourceDetail::None: return "none";
+    case ReadyResourceDetail::BufferWords: return "v#-words";
+    case ReadyResourceDetail::BufferWrite: return "v#-write";
+    case ReadyResourceDetail::BufferStore: return "v#-store";
+    case ReadyResourceDetail::BufferAtomic: return "v#-atomic";
+    case ReadyResourceDetail::BufferFormatted: return "v#-formatted";
+    case ReadyResourceDetail::BufferTyped: return "v#-typed";
+    case ReadyResourceDetail::ResourceShared: return "kind=shared";
+    case ReadyResourceDetail::ResourceGds: return "kind=gds";
+    case ReadyResourceDetail::ResourceImageOff: return "kind=image";
+    case ReadyResourceDetail::ResourceSamplerOff: return "kind=sampler";
+    case ReadyResourceDetail::ResourceOther: return "kind=other";
+    case ReadyResourceDetail::SamplerWords: return "s#-words";
+    case ReadyResourceDetail::ImageWords: return "t#-words";
+    case ReadyResourceDetail::ImageWrite: return "t#-write";
+    case ReadyResourceDetail::ImageStore: return "t#-store";
+    case ReadyResourceDetail::ImageAtomic: return "t#-atomic";
+    case ReadyResourceDetail::ImageStorage: return "t#-storage";
+    case ReadyResourceDetail::ImageBindless: return "t#-bindless";
+    default: return "?";
+    }
+}
+
 std::string ModuleRefusal(u64 stage_hash) {
     Stats& s = State();
     std::scoped_lock lock{s.mutex};

@@ -293,12 +293,14 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<u64, MaxShaderStages> ready_stage_states_, bool uses_ready_images_,
     std::array<u16, MaxShaderStages> ready_root_masks_,
     std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_,
-    ShaderV2::ReadyRefusal ready_refusal_, u32 ready_refusal_stage_)
+    ShaderV2::ReadyRefusal ready_refusal_, u32 ready_refusal_stage_,
+    u8 ready_refusal_detail_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
       fetch_shader{std::move(initial_fetch)} {
     v2_stages = key.v2_stages;
     ready_refusal = ready_refusal_;
     ready_refusal_stage = u8(ready_refusal_stage_);
+    ready_refusal_detail = ready_refusal_detail_;
     uses_table = (v2_stages & Shader::AbiV2::TableStageBit) != 0;
     table_draw_id = uses_table && table_draw_id_;
     has_mod_push = mod_push;

@@ -127,6 +127,8 @@ std::atomic<u64> g_draws_slot[kReasonCount];
 std::atomic<u64> g_draws_noslot[kReasonCount];
 std::atomic<u64> g_draws_gate[kReasonCount]; ///< draw-level gate refusals, once per draw
 std::atomic<u64> g_pipelines_by_reason[kReasonCount];
+/// The ready_resource sub-class per counted draw (record phase and CP no-candidate).
+std::atomic<u64> g_ready_detail_draws[u32(ShaderV2::ReadyResourceDetail::Count)];
 std::atomic<u64> g_first_frame{~u64{0}};
 
 std::atomic<u64> g_cp_no_stage{0};
@@ -148,7 +150,8 @@ struct RegistryEntry {
     std::atomic<u32> gate{0};
     std::atomic<u32> status{0};
     std::atomic<u32> reason_class{0};
-    char reason[48]{};
+    std::atomic<u32> reason_detail{0}; ///< ReadyResourceDetail parsed from the refusal string
+    char reason[64]{};
 };
 
 RegistryEntry g_registry[kRegistrySets * kRegistryWays];
@@ -164,6 +167,9 @@ struct ProgramDraw {
     std::atomic<u64> draws{0};
     std::atomic<u64> no_slot{0};
     std::atomic<u64> with_slot{0};
+    /// BB_V2_READY_CENSUS: the ready_resource sub-class of each counted draw (only this reason
+    /// fills these; the shares answer which resource property blocks the Ready subset).
+    std::atomic<u64> detail_draws[u32(ShaderV2::ReadyResourceDetail::Count)];
 };
 
 ProgramDraw g_program_draws[kProgramSets * kProgramWays];
@@ -238,25 +244,32 @@ const RegistryEntry* RegistryFind(u64 addr, u32 stage) noexcept {
     return nullptr;
 }
 
-void CountProgramDraw(u64 hash, u64 addr, u32 stage, ReadyRefusal reason, bool no_slot) noexcept {
+void CountProgramDraw(u64 hash, u64 addr, u32 stage, ReadyRefusal reason, bool no_slot,
+                      u32 detail = 0) noexcept {
     const u64 key = ProgramKey(hash, addr, stage, reason);
     const u32 first = u32(Mix64(key, 0x50524F47u) & (kProgramSets - 1)) * kProgramWays;
+    const auto count = [&](ProgramDraw& p) {
+        p.draws.fetch_add(1, std::memory_order_relaxed);
+        (no_slot ? p.no_slot : p.with_slot).fetch_add(1, std::memory_order_relaxed);
+        p.reason.store(u32(reason), std::memory_order_relaxed);
+        if (reason == ReadyRefusal::ReadyResource &&
+            detail < u32(ShaderV2::ReadyResourceDetail::Count)) {
+            p.detail_draws[detail].fetch_add(1, std::memory_order_relaxed);
+            g_ready_detail_draws[detail].fetch_add(1, std::memory_order_relaxed);
+        }
+    };
     for (u32 way = 0; way < kProgramWays; ++way) {
         ProgramDraw& p = g_program_draws[first + way];
         u64 seen = p.key.load(std::memory_order_acquire);
         if (seen == key) {
-            p.draws.fetch_add(1, std::memory_order_relaxed);
-            (no_slot ? p.no_slot : p.with_slot).fetch_add(1, std::memory_order_relaxed);
-            p.reason.store(u32(reason), std::memory_order_relaxed);
+            count(p);
             return;
         }
         if (seen == 0) {
             u64 expected = 0;
             if (!p.key.compare_exchange_strong(expected, key, std::memory_order_acq_rel)) {
                 if (expected == key) {
-                    p.draws.fetch_add(1, std::memory_order_relaxed);
-                    (no_slot ? p.no_slot : p.with_slot).fetch_add(1, std::memory_order_relaxed);
-                    p.reason.store(u32(reason), std::memory_order_relaxed);
+                    count(p);
                     return;
                 }
                 continue;
@@ -264,9 +277,7 @@ void CountProgramDraw(u64 hash, u64 addr, u32 stage, ReadyRefusal reason, bool n
             p.hash.store(hash, std::memory_order_relaxed);
             p.addr.store(addr, std::memory_order_relaxed);
             p.stage.store(stage, std::memory_order_relaxed);
-            p.reason.store(u32(reason), std::memory_order_relaxed);
-            p.draws.fetch_add(1, std::memory_order_relaxed);
-            (no_slot ? p.no_slot : p.with_slot).fetch_add(1, std::memory_order_relaxed);
+            count(p);
             return;
         }
     }
@@ -352,10 +363,14 @@ void NoteProgram(u64 pgm_addr, u64 pgm_hash, u32 sw_stage, ProgramStatus status,
     case ProgramStatus::Refused:
         e->refused.fetch_add(1, std::memory_order_relaxed);
         e->reason_class.store(u32(RefusalFromText(reason)), std::memory_order_relaxed);
+        e->reason_detail.store(u32(ShaderV2::ReadyResourceDetailOf(reason)),
+                               std::memory_order_relaxed);
         break;
     case ProgramStatus::GateRefused:
         e->gate.fetch_add(1, std::memory_order_relaxed);
         e->reason_class.store(u32(RefusalFromText(reason)), std::memory_order_relaxed);
+        e->reason_detail.store(u32(ShaderV2::ReadyResourceDetailOf(reason)),
+                               std::memory_order_relaxed);
         break;
     case ProgramStatus::NotAllowed:
         e->reason_class.store(u32(ReadyRefusal::NotAllowed), std::memory_order_relaxed);
@@ -449,7 +464,10 @@ void NoteNonReadyDraw(const Pipeline& pipeline, bool cp_admitted) {
         }
     }
     if (info != nullptr) {
-        CountProgramDraw(info->pgm_hash, info->pgm_base, u32(info->sw_stage), reason, !cp_admitted);
+        CountProgramDraw(info->pgm_hash, info->pgm_base, u32(info->sw_stage), reason, !cp_admitted,
+                         reason == ReadyRefusal::ReadyResource
+                             ? u32(pipeline.ReadyRefusalDetail())
+                             : 0u);
     }
 
     // The gates are per draw, not per pipeline: a Ready pipeline can exist and still be refused
@@ -556,11 +574,15 @@ void NoteNoCandidate(u64 vs_addr, u64 ps_addr, const StageLookup& vs, const Stag
     };
     if (vs_addr != 0) {
         CountProgramDraw(hash_of(vs_entry, vs), vs_addr, u32(Shader::SwStage::Vertex), vs_pick,
-                         true);
+                         true, vs_entry != nullptr ? vs_entry->reason_detail.load(
+                                                         std::memory_order_relaxed)
+                                                   : 0u);
     }
     if (ps_addr != 0) {
         CountProgramDraw(hash_of(ps_entry, ps), ps_addr, u32(Shader::SwStage::Fragment), ps_pick,
-                         true);
+                         true, ps_entry != nullptr ? ps_entry->reason_detail.load(
+                                                         std::memory_order_relaxed)
+                                                   : 0u);
     }
 }
 
@@ -714,6 +736,32 @@ void Report() {
     }
     std::printf("\n");
 
+    // BB_V2_READY_CENSUS: what inside `ready_resource` refused the Ready subset, per counted
+    // draw. The per-program split below says which hot programs carry each class.
+    u64 detail_total = 0;
+    for (u32 i = 0; i < u32(ShaderV2::ReadyResourceDetail::Count); ++i) {
+        detail_total += g_ready_detail_draws[i].load(std::memory_order_relaxed);
+    }
+    if (detail_total != 0) {
+        std::array<u32, u32(ShaderV2::ReadyResourceDetail::Count)> detail_order{};
+        for (u32 i = 0; i < detail_order.size(); ++i) detail_order[i] = i;
+        std::ranges::sort(detail_order, [](u32 a, u32 b) {
+            return g_ready_detail_draws[a].load(std::memory_order_relaxed) >
+                   g_ready_detail_draws[b].load(std::memory_order_relaxed);
+        });
+        std::printf("BbGnmReadyCensus ready_resource details:");
+        u32 shown_details = 0;
+        for (u32 i : detail_order) {
+            const u64 n = g_ready_detail_draws[i].load(std::memory_order_relaxed);
+            if (n == 0) break;
+            std::printf(" %s %llu (%.1f%%);",
+                        ShaderV2::ReadyResourceDetailName(ShaderV2::ReadyResourceDetail(i)),
+                        (unsigned long long)n, pct(n, detail_total));
+            if (++shown_details >= 10) break;
+        }
+        std::printf("\n");
+    }
+
     std::size_t gate_program_counts[kReasonCount]{};
     {
         std::scoped_lock lock{g_sets_mutex};
@@ -783,6 +831,39 @@ void Report() {
                     e != nullptr ? e->reason : "");
     }
     std::printf("\n");
+
+    // BB_V2_READY_CENSUS: the top programs' ready_resource sub-classes, to decide which
+    // relaxation would move the hot draws. Shares are of the program's counted draws.
+    std::printf("BbGnmReadyCensus top ready_resource details:");
+    bool any_detail = false;
+    for (std::size_t i = 0; i < std::min<std::size_t>(10, top.size()); ++i) {
+        const ProgramDraw& p = *top[i];
+        if (ReadyRefusal(p.reason.load(std::memory_order_relaxed)) != ReadyRefusal::ReadyResource) {
+            continue;
+        }
+        u64 total = 0;
+        for (u32 d = 0; d < u32(ShaderV2::ReadyResourceDetail::Count); ++d) {
+            total += p.detail_draws[d].load(std::memory_order_relaxed);
+        }
+        if (total == 0) {
+            continue;
+        }
+        any_detail = true;
+        std::printf(" %016llx@%llx/%u %llu:",
+                    (unsigned long long)p.hash.load(std::memory_order_relaxed),
+                    (unsigned long long)p.addr.load(std::memory_order_relaxed),
+                    p.stage.load(std::memory_order_relaxed), (unsigned long long)total);
+        for (u32 d = 0; d < u32(ShaderV2::ReadyResourceDetail::Count); ++d) {
+            const u64 n = p.detail_draws[d].load(std::memory_order_relaxed);
+            if (n == 0) continue;
+            std::printf(" %s %llu (%.1f%%);",
+                        ShaderV2::ReadyResourceDetailName(ShaderV2::ReadyResourceDetail(d)),
+                        (unsigned long long)n, pct(n, total));
+        }
+    }
+    if (any_detail) {
+        std::printf("\n");
+    }
 
     const u64 untrap = g_untrap_draws.load(std::memory_order_relaxed);
     const u64 entries = g_untrap_entries.load(std::memory_order_relaxed);
