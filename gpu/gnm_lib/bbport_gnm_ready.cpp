@@ -25,6 +25,7 @@
 #include "render/v2_ready_census.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
+#include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
 
 namespace BbGnmReady {
@@ -411,7 +412,7 @@ struct DrawCandidates {
     u32 ps_count = 0;
 };
 
-void LookupPublishedWithImages(u64 pgm_addr, u32 sw_stage,
+void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageless,
                                std::array<PublishedVariant, 8>& out,
                                u32& out_count) noexcept {
     out_count = 0;
@@ -423,12 +424,25 @@ void LookupPublishedWithImages(u64 pgm_addr, u32 sw_stage,
     if (it == g_published_stages.end()) {
         return;
     }
+    std::array<PublishedVariant, 8> imageless{};
+    u32 imageless_count = 0;
     for (const auto& v : it->second) {
-        if (!v.has_images) {
+        if (v.has_images) {
+            if (out_count < out.size()) {
+                out[out_count++] = v;
+            }
             continue;
         }
-        if (out_count < out.size()) {
-            out[out_count++] = v;
+        // BB_V2_READY_IMAGELESS_CP: kept apart and used only when the stage published no image
+        // variant for this lookup: mixing both would put an image-less variant's SRT roots into
+        // the chunk set of a draw that already has an admitted image candidate.
+        if (include_imageless && imageless_count < imageless.size()) {
+            imageless[imageless_count++] = v;
+        }
+    }
+    if (out_count == 0 && include_imageless) {
+        for (u32 i = 0; i < imageless_count && out_count < out.size(); ++i) {
+            out[out_count++] = imageless[i];
         }
     }
 }
@@ -453,13 +467,17 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     }
 
     DrawCandidates cand;
+    // BB_V2_READY_IMAGELESS_CP (default 0): image-less Ready variants are candidates too. The
+    // CP then publishes a slot for a draw the Ready selection can already take on its own, so
+    // the draw-time retry heuristics and the admission record agree instead of missing it.
+    static const bool imageless_cp = bb_env_on("BB_V2_READY_IMAGELESS_CP");
     if (have_vs) {
-        LookupPublishedWithImages(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex),
+        LookupPublishedCandidates(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex), imageless_cp,
                                   cand.vs_variants, cand.vs_count);
     }
     if (have_ps) {
-        LookupPublishedWithImages(ps_pgm, static_cast<u32>(Shader::SwStage::Fragment),
-                                  cand.ps_variants, cand.ps_count);
+        LookupPublishedCandidates(ps_pgm, static_cast<u32>(Shader::SwStage::Fragment),
+                                  imageless_cp, cand.ps_variants, cand.ps_count);
     }
     if (cand.vs_count == 0 && cand.ps_count == 0) {
         if (Vulkan::V2ReadyCensus::Enabled()) {

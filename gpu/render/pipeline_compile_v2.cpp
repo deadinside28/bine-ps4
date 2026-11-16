@@ -105,7 +105,11 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                         multistage, ready ? &ready_info : nullptr);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
-        ShaderV2::NoteModuleRefusal(key, generated.reason);
+        // BB_V2_READY_CENSUS: keep the detail too - ready_resource has one class per resource
+        // property (V# words/usage, Shared/Gds, T#), and the census counts those per draw.
+        ShaderV2::NoteModuleRefusal(key, generated.detail.empty()
+                                             ? generated.reason
+                                             : generated.reason + ": " + generated.detail);
         // Why the allowlist run took no program: one line per (program, stage, draw state),
         // bounded.
         static std::mutex reason_mutex;
@@ -600,9 +604,13 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         } else if (ready_vs == nullptr) {
             selection.ready_refusal = vs_refusal;
             selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+            selection.ready_refusal_detail = u8(ShaderV2::ReadyResourceDetailOf(
+                ShaderV2::ModuleRefusal(ready_vs_key)));
         } else {
             selection.ready_refusal = fs_refusal;
             selection.ready_refusal_stage = u32(Shader::SwStage::Fragment);
+            selection.ready_refusal_detail = u8(ShaderV2::ReadyResourceDetailOf(
+                ShaderV2::ModuleRefusal(ready_fs_key)));
         }
     } else if (vs_state_ok && fs_state_ok) {
         if (selection.motion) {

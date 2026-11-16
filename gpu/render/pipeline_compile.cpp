@@ -357,7 +357,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
         sel.v2_descriptors, sel.v2_motion, sel.v2_mod_push, sel.v2_mod_params, sel.v2_upscale,
         sel.v2_table_draw_id, sel.v2_ready_stage_states, sel.v2_ready_has_images,
         sel.v2_ready_root_masks, sel.v2_ready_root_bytes, sel.ready_refusal,
-        sel.ready_refusal_stage);
+        sel.ready_refusal_stage, sel.ready_refusal_detail);
     if (!slot->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
@@ -434,7 +434,8 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
                       ready_root_masks = selection.v2_ready_root_masks,
                       ready_root_bytes = selection.v2_ready_root_bytes,
                       ready_refusal = selection.ready_refusal,
-                      ready_refusal_stage = selection.ready_refusal_stage]() mutable {
+                      ready_refusal_stage = selection.ready_refusal_stage,
+                      ready_refusal_detail = selection.ready_refusal_detail]() mutable {
         const auto start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
         sdata.v2_backing = v2_backing;
@@ -442,7 +443,8 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
             fetch, modules, sdata, false, nullptr, nullptr, v2_descriptors, v2_motion, mod_push,
             mod_params, v2_upscale, table_draw_id, ready_stage_states, ready_has_images,
-            ready_root_masks, ready_root_bytes, ready_refusal, ready_refusal_stage);
+            ready_root_masks, ready_root_bytes, ready_refusal, ready_refusal_stage,
+            ready_refusal_detail);
         BbCompileLog::Record(BbCompileLog::Kind::Background, std::hash<GraphicsPipelineKey>{}(key),
                              start);
         std::scoped_lock lk{job->mutex};

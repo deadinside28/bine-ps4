@@ -141,6 +141,36 @@ enum class ReadyRefusal : u8 {
     Count
 };
 
+/// BB_V2_READY_CENSUS: the sub-class of a ReadyResource refusal, parsed from the module refusal
+/// string (`reason: detail`). The detail starts with a stable token (spirv_ready.cpp), so the
+/// census can count per draw which resource and which property refused the Ready subset.
+enum class ReadyResourceDetail : u8 {
+    None = 0,
+    BufferWords,     ///< V# is not four dwords
+    BufferWrite,     ///< V# is written (UsageWrite)
+    BufferStore,     ///< V# is a store target (UsageStore)
+    BufferAtomic,    ///< V# is atomic
+    BufferFormatted, ///< formatted V# (dfmt/nfmt decode)
+    BufferTyped,     ///< typed V# (MTBUF)
+    ResourceShared,  ///< a Shared (LDS) resource
+    ResourceGds,     ///< the 64 KiB GDS window
+    ResourceImageOff,///< an image resource while Ready images are disabled
+    ResourceSamplerOff, ///< a sampler while Ready images are disabled
+    ResourceOther,   ///< another plan resource kind
+    SamplerWords,    ///< S# is not four dwords
+    ImageWords,      ///< T# is not eight dwords
+    ImageWrite,      ///< sampled image is written
+    ImageStore,      ///< sampled image is a store target
+    ImageAtomic,     ///< sampled image is atomic
+    ImageStorage,    ///< storage image
+    ImageBindless,   ///< not bindless-eligible for the sampled arrays
+    Count
+};
+
+/// Parses the refusal string NoteModuleRefusal/ModuleRefusal carry (`ready_resource: v#-...`).
+[[nodiscard]] ReadyResourceDetail ReadyResourceDetailOf(std::string_view refusal) noexcept;
+[[nodiscard]] const char* ReadyResourceDetailName(ReadyResourceDetail detail) noexcept;
+
 /// The part of BindlessRefusal a stage alone decides (the program, its stage and the run's
 /// toggles). A `None` result still needs the plan check: the caller's descriptors say whether
 /// the module found images it could put in the arrays.
