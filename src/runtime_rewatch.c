@@ -91,6 +91,11 @@ static void win_watch_print(int force) {
 }
 void runtime_re_watch_now(uint64_t address) { if (!win_started) win_watch_start(address); }
 void runtime_re_watch_write_now(uint64_t address) { runtime_re_watch_now(address); }
+/* BB_RE_WATCH_WRITES: the Windows aid watches one address; the first one of the list. */
+void runtime_re_watch_writes(const char *list) {
+    if (!list || !*list || win_started) return;
+    win_watch_start(strtoull(list, NULL, 0));
+}
 void runtime_re_watch_report(void) { if (win_started) win_watch_print(1); }
 void runtime_re_watch(uint64_t address) { if (!win_requested) win_requested = address; }
 /* BB_RE_WATCH_FILE=<file>: an address in it (hex) watched from the moment it appears, again for
@@ -181,6 +186,7 @@ void runtime_re_watch_thread(void) {
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 /* BB_RE_WATCH=<offset> (reverse engineering): a hardware read/write watchpoint, on every thread,
  * on the 4 bytes at the game's ScePadData buffer + offset (its pad device keeps the sticks as
@@ -249,13 +255,24 @@ static void watch_print_details(uint64_t rip, const uint64_t *last, unsigned sta
     printf("]");
 }
 
+/* The watched bytes as they are now: process_vm_readv answers EFAULT for an address this process
+ * cannot read, where a plain load would fault (the watched field is not always mapped). */
+static int watch_read_value(uint64_t address, uint64_t *value) {
+    *value = 0;
+    if (!address) return 0;
+    struct iovec local = {value, sizeof *value}, remote = {(void *)(uintptr_t)address, sizeof *value};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof *value;
+}
 static void watch_note(uint64_t rip, const uint64_t *last, unsigned stack_words, pid_t tid, int slot) {
     ++watch_samples;
     if (slot >= 0 && slot < watch_addr_count && watch_addr_types[slot] == HW_BREAKPOINT_W &&
         watch_immediate_prints < 24) {
         ++watch_immediate_prints;
-        printf("RE watch WRITE hit [slot %d addr=%#llx+%u] rip=%#llx",
-               slot, (unsigned long long)watch_addrs[slot], watch_addr_lens[slot], (unsigned long long)rip);
+        uint64_t value;
+        const int have_value = watch_read_value(watch_addrs[slot], &value);
+        printf("RE watch WRITE hit [slot %d addr=%#llx+%u] rip=%#llx%s%#llx",
+               slot, (unsigned long long)watch_addrs[slot], watch_addr_lens[slot], (unsigned long long)rip,
+               have_value ? " value=" : " value=?", (unsigned long long)value);
         watch_print_details(rip, last, stack_words, tid);
         printf("\n");
         fflush(stdout);
@@ -456,6 +473,11 @@ static void watch_drain(int force) {
     printed = now;
     printf("RE watch (slots=%d, slot0=%#llx): %llu samples; by the instruction after the access:",
            watch_addr_count, (unsigned long long)watch_address, (unsigned long long)watch_samples);
+    for (int s = 0; s < watch_addr_count; ++s) {
+        uint64_t value;
+        if (watch_read_value(watch_addrs[s], &value)) printf(" [s%d]=%#llx", s, (unsigned long long)value);
+    }
+    printf(";");
     for (unsigned i = 0; i < WATCH_SLOTS; ++i) {
         if (watch_rip[i]) {
             printf(" [s%u]%#llx:%llu", (unsigned)watch_last_slot[i],
@@ -482,6 +504,23 @@ void runtime_re_watch_write_now(uint64_t address) {
     if (!address) return;
     pthread_mutex_lock(&watch_mutex);
     watch_add_slot_locked(address, HW_BREAKPOINT_W, 8);
+    pthread_mutex_unlock(&watch_mutex);
+}
+/* BB_RE_WATCH_WRITES=<address>[,<address>...] (reverse engineering): write watchpoints armed
+ * before the game's entry, when it is too early for the pad-read trigger of BB_RE_WATCH_ADDR and
+ * several fields are wanted at once (up to WATCH_ADDR_MAX, 8 bytes each). Each store prints the
+ * instruction after it with its registers and stack words (watch_note). */
+void runtime_re_watch_writes(const char *list) {
+    if (!list || !*list) return;
+    pthread_mutex_lock(&watch_mutex);
+    for (const char *at=list; *at && watch_addr_count<WATCH_ADDR_MAX;) {
+        while (*at==',' || *at==' ') ++at;
+        char *end=NULL;
+        const uint64_t address=strtoull(at,&end,0);
+        if (end==at) break;
+        at=end;
+        if (address) watch_add_slot_locked(address, HW_BREAKPOINT_W, 8);
+    }
     pthread_mutex_unlock(&watch_mutex);
 }
 void runtime_re_watch_report(void) {
