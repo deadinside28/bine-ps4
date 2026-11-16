@@ -431,7 +431,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (370)
+## Diagnostics (377)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -672,6 +672,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PIPE_VERIFY` | =N: verify the draw pipe's results every Nth frame |
 | `BB_PM4_SELFTEST` | =1: tests of command processor packets Bloodborne never sends |
 | `BB_PM4_SELFTEST_STEPS` | =mask: the self test steps to run |
+| `BB_POLL_FIELDS` | =addr[,addr...]: a sampling thread prints every change of those guest qwords with the time since its start (no watchpoint, so no timing change) |
+| `BB_POLL_US` | =N: the BB_POLL_FIELDS sampling interval in microseconds (default 200) |
 | `BB_POOL_WATCH` | =1: watch of the game's pool corruption (#32) |
 | `BB_POST_THREAD_OPS` | =1 (with BB_POST_THREAD): every 5 s, the command processor packets that made stage A wait for the post thread, by opcode |
 | `BB_PRESENT_DUMP_COUNT` | =N: BB_PRESENT_DUMP_TRIGGER saves N consecutive frames |
@@ -706,6 +708,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RE_WATCH_INDEX` | =N (default 62): virtual input index for BB_RE_WATCH_VIRTUAL |
 | `BB_RE_WATCH_VIRTUAL` | =1: watchpoint on the virtual right stick X |
 | `BB_RE_WATCH_WRITE` | =1: the hardware watchpoint leaves reads alone and samples stores only |
+| `BB_RE_WATCH_WRITES` | =address[:4/8][,address...]: write watchpoints on up to 4 fields armed before the game's first instruction (BB_RE_WATCH_ADDR's pad trigger is too late), 8 bytes by default and ":4" for a 4-byte field; each store prints the instruction after it with registers, stack words and the field's value (the first 400 hits) |
 | `BB_RE_ZERO_VIRTUAL` | =1: virtual inputs fed from the right stick's X get 0 |
 | `BB_RING_MEMO_VERIFY` | =1 with BB_RING_MEMO: every hit compared against a shadow copy in ordinary memory (ranges up to 16 KiB; the first 4096 table slots), mismatches counted and copied again |
 | `BB_RING_REASONS` | set: why small read-only bindings were not copied, per 5 s |
@@ -803,8 +806,12 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITER_CENSUS_PAGES` | =N: pages protected per writer-census sample (default 64, at most 128) |
 | `BB_WRITER_CENSUS_PERIOD` | =frames: the writer census samples a new set of pages every N frames (default 30) |
 | `BB_WRITE_LOG` | =1: GPU writes to guest memory near a fault |
+| `BB_WRITE_LOG_RANGE` | =addr[:size]: the runtime's own copies (libc, file reads) into that guest range are printed the moment they happen, with or without BB_WRITE_LOG; with BB_WRITE_LOG=1 the GPU-side writes into it are printed too and its content is dumped at a fault (default size 0x400) |
 | `BB_WRITE_SHADOWS` | =1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured) |
 | `BB_WRITE_SHADOW_TRACE` | =1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines) |
+| `BB_WRITE_TRAP` | =addr[:size]: page protection instead of a hardware watchpoint on that guest range (default 4 bytes): each storing instruction is named once with registers and the game's call chain, and a store that leaves a large value there prints it; other threads keep running; a range not mapped at start (a GPU ring slot in the game's heap) is armed when its page appears, retried every 2 ms for up to 120 s; stores made before the retry notices a newly mapped page (up to 2 ms) and stores after a later remap are not seen (the trap is not re-armed) |
+| `BB_WRITE_TRAP_DUMP` | =reg+offset[@{+/-}offset],...: with BB_WRITE_TRAP, a qword at each place (e.g. rbx+0xa0, r15+0xf0@+0x28 for one indirection) printed for every first store and every large value; a page the CPU cannot touch then is read through the guest backing copy |
+| `BB_WRITE_TRAP_PAGE` | =1 with BB_WRITE_TRAP: name every distinct store site in the protected page (address, stored value, rip, thread, time), not only the watched bytes, up to 256 sites (then a 'site table full' line); the big-value log is off in this mode; a store that lands while a trapping thread is in its one-instruction step window is not seen |
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |
 | `BB_ZERO_SCAN` | =seconds: that long after the first mapping, how much direct memory is zero |
 
