@@ -4,12 +4,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
 #include <x86intrin.h>
+#include <pthread.h>
 
 #include "render/vk_draw_pipe.h"
 #include "render/pass_pool.h"
@@ -20,6 +24,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "render/v2_vertex_pull.h"
+#include "cp/command_processor.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
 
@@ -231,6 +236,78 @@ bool RangesWanted() {
     return on;
 }
 
+namespace {
+
+/// A guest thread writing guest memory a queued Ready draw reads must not submit the draws
+/// itself: the submission records into the sequencer's stream, and a Record there beside stage B's
+/// is what corrupted the command chunk (Scheduler's ProducerScope reports it as "CONCURRENT
+/// recording"). It asks the producer instead: stage A (bb:GpuComm, `SendLightCommand`: run between
+/// packets, no drain of the draw pipe) puts one ordered task into the draw pipe after the packets
+/// handed over before it; stage B runs the task, so the draws queued for the table are recorded
+/// and go out in its submission, and the GPU runs them.
+///
+/// Requests are batched by number: one task covers every request issued before the task was
+/// queued. A request issued after that snapshot (served < its number, `queued` cleared) is asked
+/// for again by its waiter.
+struct FlushRequests {
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    u64 issued = 0;         ///< requests handed out; `served` counts those a task covered
+    u64 served = 0;
+    bool queued = false;    ///< the task is asked for and has not run yet
+    u64 requested_tick = 0; ///< newest tick a guest waits for (diagnostics)
+    std::atomic<u64> requests{0};  ///< requests issued (the wait branch was taken)
+    std::atomic<u64> tasks{0};     ///< flush tasks put into the draw pipe
+    std::atomic<u64> flushes{0};   ///< tasks that ran and submitted (or finished)
+    std::atomic<u64> watchdogs{0}; ///< 5 s reports of a wait that did not end
+};
+
+FlushRequests& GetFlushRequests() {
+    static FlushRequests* requests = new FlushRequests;
+    return *requests;
+}
+
+/// How often a guest write's wait for the producer reports what is stuck (diagnostics only: the
+/// wait goes on; a timeout must never let the store through).
+constexpr std::chrono::milliseconds GuestWaitWatchdog{5000};
+
+/// Stage B, an ordered task: submit what the guests asked for after the draws queued before it.
+/// The coarse rule (BB_V2_READY_WRITE_WAIT=0, the pass pool's stream mode) is Finish(), here too.
+void ServeFlushTask(Rasterizer& rasterizer, const u8* data) {
+    u64 target;
+    std::memcpy(&target, data, sizeof(target));
+    if (RangesWanted()) {
+        rasterizer.Flush();
+    } else {
+        rasterizer.Finish();
+    }
+    FlushRequests& requests = GetFlushRequests();
+    requests.flushes.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::scoped_lock lk{requests.mutex};
+        requests.served = std::max(requests.served, target);
+        requests.queued = false;
+        requests.requested_tick = 0;
+    }
+    requests.cv.notify_all();
+}
+
+/// Stage A (a light command): one task for every request issued so far. RunInOrder puts it after
+/// the packets handed over before it (it drains the pipe and runs the task here without one).
+void QueueFlushTask(Rasterizer& rasterizer) {
+    FlushRequests& requests = GetFlushRequests();
+    u64 target;
+    {
+        std::scoped_lock lk{requests.mutex};
+        target = requests.issued;
+    }
+    requests.tasks.fetch_add(1, std::memory_order_relaxed);
+    rasterizer.RunInOrder(&ServeFlushTask, &target, sizeof(target), BbToggle::PipelinedTasks,
+                          false);
+}
+
+} // namespace
+
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick) {
     if (!RangesWanted()) {
@@ -420,15 +497,21 @@ void PrintSummary() {
     const u64 granules = s.ranges.granules.exchange(0, std::memory_order_relaxed);
     const u64 probe_ok = s.probe_ok.exchange(0, std::memory_order_relaxed);
     const u64 probe_bad = s.probe_bad.exchange(0, std::memory_order_relaxed);
+    FlushRequests& requests = GetFlushRequests();
     std::printf("Ready CPU-write waits (%s): %llu checks, %llu waits (%.1f Mcycles, %llu on "
                 "workers); draws resolved %llu, already run %llu, unbounded %llu, lost %llu, "
-                "with V# %llu (%llu granules); self-check %llu ok %llu bad\n",
+                "with V# %llu (%llu granules); self-check %llu ok %llu bad; guest flush requests "
+                "%llu (tasks %llu, flushes %llu, watchdogs %llu)\n",
                 RangesWanted() ? "ranges" : "finish", (unsigned long long)checks,
                 (unsigned long long)waits, double(cycles) / 1e6, (unsigned long long)worker,
                 (unsigned long long)resolved, (unsigned long long)skipped,
                 (unsigned long long)unknown, (unsigned long long)lost, (unsigned long long)vsharp,
                 (unsigned long long)granules, (unsigned long long)probe_ok,
-                (unsigned long long)probe_bad);
+                (unsigned long long)probe_bad,
+                (unsigned long long)requests.requests.load(std::memory_order_relaxed),
+                (unsigned long long)requests.tasks.load(std::memory_order_relaxed),
+                (unsigned long long)requests.flushes.load(std::memory_order_relaxed),
+                (unsigned long long)requests.watchdogs.load(std::memory_order_relaxed));
 }
 
 } // namespace Vulkan::V2ReadyReads
@@ -472,5 +555,131 @@ void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
     scheduler.Wait(tick); // submits the tick first when it is still being recorded
     V2ReadyReads::NoteWait(__rdtsc() - start);
 }
+
+void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
+    if (!V2Ready::Available() || size == 0) {
+        return;
+    }
+    if (DrawPipe::InPassWorker()) {
+        // Its command tasks store after the GPU (the worker's segment must stay open).
+        V2ReadyReads::NoteWorkerStore(address, size);
+        return;
+    }
+    const bool ranges = V2ReadyReads::RangesWanted();
+    u64 tick = 0;
+    if (ranges) {
+        // Stage B logs a draw's reads as it records them. This thread is not stage A: no drain
+        // here (DrainDrawPipe is stage A's). The draws committed but not recorded yet are still
+        // covered: the flush task below goes after them in the draw pipe.
+        tick = V2ReadyReads::TestTick(scheduler);
+        tick = std::max(tick, V2ReadyReads::NewestOver(scheduler, address, size));
+        if (tick == 0 || scheduler.IsFree(tick)) {
+            return;
+        }
+    }
+    // A long wait prints what is stuck; it never lets the write through (the store follows the
+    // fault handler's return, and the queued draws would then read the new bytes).
+    const auto watchdog = [this, tick](const char* what, u64 waited) {
+        V2ReadyReads::FlushRequests& requests = V2ReadyReads::GetFlushRequests();
+        requests.watchdogs.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<u32> reports{0};
+        if (reports.fetch_add(1, std::memory_order_relaxed) >= 16) {
+            return;
+        }
+        char name[32] = "?";
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        auto* semaphore = scheduler.GetWorkSemaphore();
+        semaphore->Refresh();
+        u64 issued, served, requested;
+        bool queued;
+        {
+            std::scoped_lock lk{requests.mutex};
+            issued = requests.issued;
+            served = requests.served;
+            queued = requests.queued;
+            requested = requests.requested_tick;
+        }
+        std::printf("Ready CPU-write: %s on thread %s waits %llu ms for the producer (tick %llu, "
+                    "recording %llu, handed to the queue %llu, GPU finished %llu, draw pipe %s, "
+                    "backlog %llu bytes; requests %llu served %llu queued %d, newest requested "
+                    "tick %llu)\n",
+                    what, name, (unsigned long long)waited, (unsigned long long)tick,
+                    (unsigned long long)scheduler.CurrentTick(),
+                    (unsigned long long)scheduler.SubmittedTick(),
+                    (unsigned long long)semaphore->KnownGpuTick(),
+                    DrawPipeIdle() ? "idle" : "busy",
+                    (unsigned long long)(draw_pipe ? draw_pipe->Backlog() : 0),
+                    (unsigned long long)issued, (unsigned long long)served, int(queued),
+                    (unsigned long long)requested);
+        std::fflush(stdout);
+    };
+    const auto request_flush = [this, tick]() -> u64 {
+        V2ReadyReads::FlushRequests& requests = V2ReadyReads::GetFlushRequests();
+        u64 number;
+        bool send = false;
+        {
+            std::scoped_lock lk{requests.mutex};
+            number = ++requests.issued;
+            requests.requested_tick = std::max(requests.requested_tick, tick);
+            if (!requests.queued) {
+                requests.queued = true;
+                send = true;
+            }
+        }
+        requests.requests.fetch_add(1, std::memory_order_relaxed);
+        if (send) {
+            // Stage A, between packets: one ordered task after the draws queued before it. The
+            // recording side submits; this thread never records nor submits (ProducerScope).
+            liverpool->SendLightCommand([this] { V2ReadyReads::QueueFlushTask(*this); });
+        }
+        return number;
+    };
+    const u64 start = __rdtsc();
+    V2ReadyReads::FlushRequests& requests = V2ReadyReads::GetFlushRequests();
+    // Only a tick still being recorded needs a flush request: a tick below the recording one is
+    // already in a submission on its way to the queue.
+    if (!ranges || (!scheduler.IsSubmitted(tick) && tick >= scheduler.CurrentTick())) {
+        u64 request = 0;
+        for (;;) {
+            if (request == 0) {
+                request = request_flush();
+            }
+            bool covered = false;
+            {
+                std::unique_lock lk{requests.mutex};
+                auto next_report = std::chrono::steady_clock::now() + V2ReadyReads::GuestWaitWatchdog;
+                while (requests.served < request && requests.queued) {
+                    if (requests.cv.wait_until(lk, next_report) == std::cv_status::timeout) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= next_report) {
+                            lk.unlock();
+                            watchdog("a flush request", 5000);
+                            lk.lock();
+                            next_report = std::chrono::steady_clock::now() +
+                                          V2ReadyReads::GuestWaitWatchdog;
+                        }
+                    }
+                }
+                covered = requests.served >= request;
+            }
+            if (covered || (ranges && scheduler.IsSubmitted(tick))) {
+                break; // the flush task ran after the request, or the tick went out meanwhile
+            }
+            // The task's snapshot of the requests was taken before this one: ask once more
+            // (unless a submission covered the tick meanwhile).
+            request = 0;
+        }
+    }
+    if (ranges) {
+        // No timeout: skipping the submission wait would let the store land under the queued
+        // reads. Past a watchdog interval the wait says what is stuck and goes on.
+        scheduler.WaitSubmittedNoSubmit(
+            tick, V2ReadyReads::GuestWaitWatchdog,
+            [&watchdog] { watchdog("a submission handed to the queue", 5000); });
+        scheduler.GetWorkSemaphore()->Wait(tick);
+    }
+    V2ReadyReads::NoteWait(__rdtsc() - start);
+}
+
 
 } // namespace Vulkan

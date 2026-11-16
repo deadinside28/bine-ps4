@@ -45,7 +45,7 @@ struct Summary {
     u64 faults = 0;         ///< write faults handled for the Table reason
     u64 announced = 0;      ///< libc copies that lifted a chunk before their store
     u64 lifts = 0;          ///< chunks lifted (fault or announced)
-    u64 waits = 0;          ///< WaitForReadyReadsOf calls on this owner's paths
+    u64 waits = 0;          ///< waits on this owner's paths (guest writes: producer + GPU)
     u64 wait_skips = 0;     ///< writes on GPU-side/helper threads: no wait (their own ordering)
     u64 wait_cycles = 0;
     u64 lift_cycles = 0;
