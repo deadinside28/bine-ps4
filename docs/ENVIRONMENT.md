@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (315)
+## Tuning (318)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -396,8 +396,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_B_SKIP_IDLE` | =1 (default 0): V2Ready::PreparePass runs at a render-pass start only when the pending-work or epoch flags say there is something to publish, instead of on every new pass |
 | `BB_V2_READY_B_STEP_GATE` | =0 (default 1): disable it. Default on: each V2Ready::PreparePass step runs only when its own cheap pending flag says it has work: the page table when the layer has pending maps/traps/uploads, Ready publication when a TId/SId admission or a modified/written image waits, the dirty-table flush when a bucket or the epoch changed |
 | `BB_V2_READY_B_VERTEX_TRIM` | =0 (default 1): disable it. Default on: a pulled Ready vertex draw skips the per-draw in-place-stream list reset (only the in-place diagnostic reads it); the vertex-buffer count is still reset so a stale binding cannot rebase firstVertex |
+| `BB_V2_READY_CE_RANGE` | =1 (default 0, with BB_V2_READY): a constant RAM dump waits for the newest queued Ready draw whose recorded read ranges (SRT roots, constants, V# buffers, vertex pulls) overlap the dumped bytes, not for the tick of the newest packet with a Ready stage; an unresolved read still waits for that whole packet |
 | `BB_V2_READY_IMAGELESS_CP` | =1 (default 0, with BB_V2_READY): image-less Ready variants are candidates in the command-processor scan as well; the scan checks their SRT roots and publishes the draw slot that the image-less Ready selection already uses |
 | `BB_V2_READY_IMAGES` | =0/1 (default 1 when BB_V2_READY is active): allow admitted pre-registered sampled images/samplers on Ready draws; =0 restricts Ready to the image-less subset |
+| `BB_V2_READY_SUBMIT_DEPTH` | =N (default 0, off): before creating the next submission tick, wait until at most N ticks are in flight on the GPU; with a high Ready share this bounds how far the recorder runs ahead, so a guest write's wait for a queued Ready draw stays short (an experiment with BB_V2_READY) |
+| `BB_V2_READY_TRAP_PAGES` | =0/1 (default 0, with BB_V2_READY_TRAP_TABLES): the trap waits for and lifts the 4 KiB page a write lands on, not the whole 64 KiB chunk (admission still arms every page of the chunk), so a table write the queued draws do not read does not wait |
 | `BB_V2_READY_TRAP_TABLES` | =0/1 (default 0, with BB_V2_READY): a 64 KiB chunk holding the SRT words of a Ready draw (pointed to by intercepted libGnm user data, contents written by the game's own resource cache) is write-trapped under the Table reason; the game's write then waits for the queued Ready draws that read the chunk before it lands, and the next CP scan arms the chunk again, so the draw is admitted instead of cp_rej untrap |
 | `BB_V2_READY_TYPED` | =0/1 (default 0, with BB_V2_READY): a read-only V# whose MTBUF (TBUFFER_LOAD_FORMAT_*) reads carry the data/number format in the instruction becomes Ready; the module decodes dfmt/nfmt/DST_SEL at run time through the guest page table (the decoder shared with BB_V2_READY_VERTEX_PULL). Typed stores/atomics, BUFFER_*_FORMAT_* V#-format reads and formats the v2 path does not lower keep the old path |
 | `BB_V2_READY_VERTEX_PULL` | =0/1 (default 0, with BB_V2_READY): a Ready vertex module loads its fetch-shader attributes itself through the guest page table (V# read and data/number format decoded at run time) instead of Vulkan vertex input; the draw resolves and binds no vertex buffers. Only while every V# of the draw uses a decoded format (8..32-bit unorm/snorm/scaled/int, float 16/32, 10_11_11) |
@@ -439,7 +442,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (371)
+## Diagnostics (373)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -788,9 +791,11 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_READY_B_PASS_TRACE` | =1 (diagnostic, default 0): per frame-stats window, how many render passes ended between two Ready draws and the caller of each EndRendering, to tell the game's own transfers and dispatches from the Ready path |
 | `BB_V2_READY_CENSUS` | =1: a periodic census of why draws are not Ready - per-draw gate and program-generation reasons, top programs by draw, and untrap chunks with their SRT words |
 | `BB_V2_READY_LOG` | =1: diagnostic log for BB_V2_READY gate, GPU table updates, and fallback reasons |
+| `BB_V2_READY_NO_WAIT` | =1 (diagnostic, unsafe, with BB_V2_READY_TRAP_TABLES): a table trap lifts without waiting for the queued Ready draws that read the bytes; measures the upper bound of removing every table wait (frames may be corrupt) |
 | `BB_V2_READY_TRACE_IMG` | =<w0>[,<w0>...] (diagnostic, default off, hex): print every pre-registration, registration, CP resolve and record of a T# whose first word is listed, and dump the live image-table entries with that word at the first verify miss |
 | `BB_V2_READY_TRACE_SMP` | =<w0>[,<w0>...] (diagnostic, default off, hex): the same trace for S# first words |
 | `BB_V2_READY_TRACE_UNADMITTED` | =1 (diagnostic, default off): print the first Ready draws whose stages read registered images/samplers although the command-processor scan did not admit the draw (a cached Ready pipeline chosen without the draw-time gate) |
+| `BB_V2_READY_TRAP_STATS` | =1 (diagnostic, default 0, with BB_V2_READY_TRAP_TABLES): per window, how many trapped-chunk writes have a queued Ready reader over the 64 KiB chunk, over the 4 KiB pages the write spans, and over its exact bytes, the queue depth at those hits, and the trap path's wait cost by guest thread |
 | `BB_V2_READY_WRITE_WAIT_TEST` | =<address hex>/<size> (diagnostic, default off): a CPU fallback of an ordered command write resolves that extra guest range too, so the wait branch runs in a scene whose writes miss every Ready read; 0/0 waits for the newest queued Ready draw whatever it reads |
 | `BB_V2_SERIES_CENSUS` | =1 (with BB_V2_TABLE=1): the distribution of runs of table draws a series could merge, and why a run ends |
 | `BB_V2_SET_CENSUS` | =1: count how often a v2 draw binds the same descriptor set as the previous draw of its stages (T#/S# words, V# with generations, user data), and print a summary every 65536 v2 draws |

@@ -25,6 +25,7 @@
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_reads.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_flat_stats.h"
 #include "render/v2_vsharp_inplace.h"
@@ -323,14 +324,23 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
     // Stage B first: every packet that reads these bytes (noted on stage A) has run, and has
     // noted what it bound in place (gpu_reads) by then.
     const u64 noted = size == 0 ? 0 : pending_reads.Newest(address, size);
-    const u64 packet =
-        size == 0 ? 0 : std::max({untracked_reads_packet, noted, untracked_cpu_reads_packet});
+    static const bool ce_range = bb_env_on("BB_V2_READY_CE_RANGE") != 0;
+    const u64 packet = size == 0 ? 0
+                                 : std::max({untracked_reads_packet, ready_reads_packet, noted,
+                                             untracked_cpu_reads_packet});
     if (!ConstRamPipe() || !UseDrawPipe() || size == 0) {
         DrainDrawPipe(DrawPipe::ReasonConstRam);
     } else if (draw_pipe->ReachedPacket(packet)) {
         ++constram_waits_skipped;
     } else {
         draw_pipe->WaitForPacket(packet, DrawPipe::ReasonConstRam);
+    }
+    // BB_V2_READY_CE_RANGE: the recording thread has logged every draw up to `packet` (it
+    // reached it above), so the Ready range table now covers the dump's prior readers. The
+    // dump waits for those ticks, not for the tick of `packet`.
+    u64 ready_tick = 0;
+    if (ce_range && size != 0 && V2Ready::Available()) {
+        ready_tick = V2ReadyReads::NewestOver(scheduler, address, size);
     }
     const u64 gpu_packet =
         size == 0 ? 0
@@ -339,17 +349,19 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
                                            : noted);
     const u64 gpu_waits_before = constram_gpu_waits;
     WaitForInPlaceReads(cpu_reads_gpu_wait ? packet : gpu_packet);
+    WaitForInPlaceTick(ready_tick);
     // BB_CONSTRAM_WAIT_LOG=1 (diagnostics): dumps that waited for the GPU, sampled.
     static const bool wait_log = bb_env("BB_CONSTRAM_WAIT_LOG") != nullptr;
     if (wait_log && constram_gpu_waits != gpu_waits_before) {
         static u32 logged = 0;
         if (logged++ < 400) {
             std::printf("ConstRam GPU wait: dump %#llx+%llu, newest reading packet %llu (untracked %llu, "
-                        "noted %llu, cpu %llu)\n",
+                        "noted %llu, cpu %llu, Ready tick %llu)\n",
                         (unsigned long long)address, (unsigned long long)size,
                         (unsigned long long)packet, (unsigned long long)untracked_reads_packet,
                         (unsigned long long)pending_reads.Newest(address, size),
-                        (unsigned long long)untracked_cpu_reads_packet);
+                        (unsigned long long)untracked_cpu_reads_packet,
+                        (unsigned long long)ready_tick);
         }
     }
     if (InPlaceReads::Enabled() && size != 0) {
@@ -382,22 +394,12 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
     }
 }
 
-void Rasterizer::WaitForInPlaceReads(u64 packet) {
-    // With the game's memory in place the draw reads these bytes when the GPU runs it, not when
-    // the recording thread binds them (a copy then, with the old model): a dump while it is still
-    // queued on the GPU gave it the next draw's data. Single frames showed another pass's quad:
-    // the finished picture in the top-left quarter, black around it, or the scene shifted by half
-    // the frame, bright around it (docs/Flicker_video_2026-10-17.ru.md). Rare: ~1 of 1000 dumps.
-    // BB_CONSTRAM_GPU_WAIT=0: not waited.
+void Rasterizer::WaitForInPlaceTick(u64 tick) {
+    // BB_CONSTRAM_GPU_WAIT=0: not waited (see WaitForInPlaceReads).
     static const bool enabled = !bb_env_off("BB_CONSTRAM_GPU_WAIT");
-    if (!enabled || packet == 0) {
+    if (!enabled || tick == 0) {
         return;
     }
-    const auto& entry = (*packet_ticks)[packet & 0xFFFF];
-    if (entry.packet.load(std::memory_order_acquire) != packet) {
-        return; // older than the table: long run
-    }
-    const u64 tick = entry.tick.load(std::memory_order_relaxed);
     auto* semaphore = scheduler.GetWorkSemaphore();
     if (semaphore->IsFree(tick)) {
         return;
@@ -426,6 +428,24 @@ void Rasterizer::WaitForInPlaceReads(u64 packet) {
     ++constram_gpu_waits;
     SubmConsts::NoteConstRamWait();
     constram_gpu_wait_cycles += __rdtsc() - start;
+}
+
+void Rasterizer::WaitForInPlaceReads(u64 packet) {
+    // With the game's memory in place the draw reads these bytes when the GPU runs it, not when
+    // the recording thread binds them (a copy then, with the old model): a dump while it is still
+    // queued on the GPU gave it the next draw's data. Single frames showed another pass's quad:
+    // the finished picture in the top-left quarter, black around it, or the scene shifted by half
+    // the frame, bright around it (docs/Flicker_video_2026-10-17.ru.md). Rare: ~1 of 1000 dumps.
+    // BB_CONSTRAM_GPU_WAIT=0: not waited.
+    static const bool enabled = !bb_env_off("BB_CONSTRAM_GPU_WAIT");
+    if (!enabled || packet == 0) {
+        return;
+    }
+    const auto& entry = (*packet_ticks)[packet & 0xFFFF];
+    if (entry.packet.load(std::memory_order_acquire) != packet) {
+        return; // older than the table: long run
+    }
+    WaitForInPlaceTick(entry.tick.load(std::memory_order_relaxed));
 }
 
 void Rasterizer::WaitForInPlaceReadsOf(VAddr address, u64 size) {
@@ -1784,7 +1804,11 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
             if (pipeline && pipeline->UsesReady()) {
                 // Inline V# payloads can alias CE even without a CE table root. Every
                 // dump waits for this packet, including repeat dumps to a known chunk.
-                untracked_reads_packet = draw_pipe->NextPacket();
+                // BB_V2_READY_CE_RANGE: the draw's reads (SRT roots, constant and storage
+                // descriptors, vertex pulls) are in the Ready range table, so the dump waits
+                // per range for the oldest reader it actually has, not for this packet's tick.
+                static const bool ce_range = bb_env_on("BB_V2_READY_CE_RANGE") != 0;
+                (ce_range ? ready_reads_packet : untracked_reads_packet) = draw_pipe->NextPacket();
             } else if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
                 // A v2 stage gets its flat record copied here, so the recording thread only
                 // binds it (the same one copy the old Flatbuf resource takes). A compute stage
