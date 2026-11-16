@@ -32,9 +32,11 @@ const char* const source_names[] = {"backing",          "WriteData",           "
                                     "EOP (decoded)",    "WriteData (decoded)", "EOS (decoded)",
                                     "DmaData",          "GPU mirror copy (queued)"};
 
-/// BB_WRITE_LOG_RANGE=addr[:size] (diagnostics, with BB_WRITE_LOG=1): the guest range whose writes
-/// are printed the moment they happen, not only at a fault — a corrupted field that the guest reads
-/// much later (or in a run that never faults) still names the writer. Default size 0x400.
+/// BB_WRITE_LOG_RANGE=addr[:size] (diagnostics): the guest range whose GPU-side writes (with
+/// BB_WRITE_LOG=1) are printed the moment they happen, not only at a fault — a corrupted field that
+/// the guest reads much later (or in a run that never faults) still names the writer. Default size
+/// 0x400. The runtime's own copies (libc, file reads) into the range are logged by gpu_traps.c
+/// without BB_WRITE_LOG.
 struct WatchedRange {
     std::uint64_t address = 0, size = 0;
 };
@@ -50,6 +52,9 @@ WatchedRange RangeWatch() {
         r.size = (end && *end == ':') ? std::strtoull(end + 1, nullptr, 0) : 0x400;
         if (r.size == 0) {
             r.size = 0x400;
+        }
+        if (r.size > (1ull << 32)) {
+            r.size = 1ull << 32; // a dump of a larger range at a fault would print for minutes
         }
         return r;
     }();
@@ -183,7 +188,9 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
     // BB_WRITE_LOG_RANGE: the watched range's writes (printed live too) and its current content.
     if (const WatchedRange range = RangeWatch(); range.address) {
         DumpRange(range.address, range.size);
-        for (std::uint64_t at = range.address; at < range.address + range.size; at += 8) {
+        int shown = 0;
+        for (std::uint64_t at = range.address;
+             at < range.address + range.size && shown < 256; at += 8, ++shown) {
             std::uint64_t value = 0;
             struct iovec local = {&value, sizeof value}, remote = {(void*)(uintptr_t)at, sizeof value};
             if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof value) {

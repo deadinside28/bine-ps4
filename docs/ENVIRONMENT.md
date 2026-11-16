@@ -708,7 +708,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RE_WATCH_INDEX` | =N (default 62): virtual input index for BB_RE_WATCH_VIRTUAL |
 | `BB_RE_WATCH_VIRTUAL` | =1: watchpoint on the virtual right stick X |
 | `BB_RE_WATCH_WRITE` | =1: the hardware watchpoint leaves reads alone and samples stores only |
-| `BB_RE_WATCH_WRITES` | =address[:4/8][,address...]: write watchpoints on up to 4 fields armed before the game's first instruction (BB_RE_WATCH_ADDR's pad trigger is too late), 8 bytes by default and ":4" for a 4-byte field; each store prints the instruction after it with registers, stack words and the field's value, and one that makes a small field address-sized is printed past the cap |
+| `BB_RE_WATCH_WRITES` | =address[:4/8][,address...]: write watchpoints on up to 4 fields armed before the game's first instruction (BB_RE_WATCH_ADDR's pad trigger is too late), 8 bytes by default and ":4" for a 4-byte field; each store prints the instruction after it with registers, stack words and the field's value (the first 400 hits) |
 | `BB_RE_ZERO_VIRTUAL` | =1: virtual inputs fed from the right stick's X get 0 |
 | `BB_RING_MEMO_VERIFY` | =1 with BB_RING_MEMO: every hit compared against a shadow copy in ordinary memory (ranges up to 16 KiB; the first 4096 table slots), mismatches counted and copied again |
 | `BB_RING_REASONS` | set: why small read-only bindings were not copied, per 5 s |
@@ -806,7 +806,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_WRITER_CENSUS_PAGES` | =N: pages protected per writer-census sample (default 64, at most 128) |
 | `BB_WRITER_CENSUS_PERIOD` | =frames: the writer census samples a new set of pages every N frames (default 30) |
 | `BB_WRITE_LOG` | =1: GPU writes to guest memory near a fault |
-| `BB_WRITE_LOG_RANGE` | =addr[:size]: with BB_WRITE_LOG=1, the GPU-side writes and the runtime's own copies (libc, file reads) into that guest range are printed the moment they happen (default size 0x400), and its content at a fault |
+| `BB_WRITE_LOG_RANGE` | =addr[:size]: the runtime's own copies (libc, file reads) into that guest range are printed the moment they happen, with or without BB_WRITE_LOG; with BB_WRITE_LOG=1 the GPU-side writes into it are printed too and its content is dumped at a fault (default size 0x400) |
 | `BB_WRITE_SHADOWS` | =1: ranges the game's copy shader writes in place copied into VRAM after it, small read-only bindings read there (no gain measured) |
 | `BB_WRITE_SHADOW_TRACE` | =1: why BB_WRITE_SHADOWS lookups miss and who drops the copies (log lines) |
 | `BB_WRITE_VERIFY` | =1: page protection to catch writes nothing announced |

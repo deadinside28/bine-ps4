@@ -530,7 +530,8 @@ void runtime_re_watch_writes(const char *list) {
         if (*at==':') {
             char *len_end=NULL;
             const unsigned long parsed=strtoul(at+1,&len_end,0);
-            if (len_end!=at+1 && (parsed==4 || parsed==8)) { len=(uint32_t)parsed; at=len_end; }
+            if (len_end!=at+1) { if (parsed==4 || parsed==8) len=(uint32_t)parsed; at=len_end; }
+            else ++at; /* a bare colon: skip it instead of stopping the whole list */
         }
         if (address) watch_add_slot_locked(address, HW_BREAKPOINT_W, len);
     }
@@ -607,7 +608,9 @@ static void *poll_fields_thread(void *unused) {
                (unsigned long long)last[i]);
     }
     fflush(stdout);
-    const struct timespec pause = {0, interval_us * 1000};
+    /* tv_nsec must stay below 1e9, or nanosleep returns EINVAL at once and this thread spins. */
+    if (interval_us > 3600L * 1000 * 1000) interval_us = 3600L * 1000 * 1000;
+    const struct timespec pause = {interval_us / 1000000, (interval_us % 1000000) * 1000};
     for (;;) {
         nanosleep(&pause, NULL);
         for (int i = 0; i < poll_count; ++i) {
