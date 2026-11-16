@@ -115,7 +115,14 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     // is the one ReadyVertexModule will take). Before the admission gate below, because the
     // admission of the next submission is what lets an image-bearing module through it; a
     // variant rejected above is never published, so the record cannot name what stage B refuses.
-    if (!worker && publish_addr != 0) {
+    // The selection runs again for every draw of the module: when the table already holds this
+    // exact variant (same address, module hash and state, MRT mask), republishing it would write
+    // the same words, so the fetch parse, the resource copy and the publish lock are skipped.
+    const bool publish =
+        !worker && publish_addr != 0 &&
+        !BbGnmReady::ReadyStagePublished(publish_addr, u32(info.sw_stage), info.pgm_hash, state,
+                                         info.mrt_mask);
+    if (publish) {
         // What the pipeline key names besides (hash, state): the module flags, the fragment
         // stage's exports, and the vertex fetch attributes the admission resolves into a
         // ReadyFetchSpec. Parsed here, on the GPU thread, from the draw's own Program::info; the
