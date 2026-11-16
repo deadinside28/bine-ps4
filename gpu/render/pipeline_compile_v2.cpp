@@ -217,6 +217,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_ready_has_images = false;
     selection.ready_refusal = ShaderV2::ReadyRefusal::NotV2;
     selection.ready_refusal_stage = 0xFF;
+    selection.ready_refusal_detail = 0;
     if (!GcnV2::Inject::Active()) {
         // A one-time look at the mods: which programs carry an injection, while the old path
         // is what runs. Never a per-draw filesystem lookup.
@@ -366,6 +367,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             } else {
                 selection.ready_refusal = ready_refusal;
                 selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+                selection.ready_refusal_detail = u8(ShaderV2::ReadyResourceDetailOf(
+                    ShaderV2::ModuleRefusal(ready_key)));
             }
         }
         if (vs_module == nullptr) {
