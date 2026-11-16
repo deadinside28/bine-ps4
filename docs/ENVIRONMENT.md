@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (314)
+## Tuning (315)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -398,6 +398,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_B_VERTEX_TRIM` | =0 (default 1): disable it. Default on: a pulled Ready vertex draw skips the per-draw in-place-stream list reset (only the in-place diagnostic reads it); the vertex-buffer count is still reset so a stale binding cannot rebase firstVertex |
 | `BB_V2_READY_IMAGELESS_CP` | =1 (default 0, with BB_V2_READY): image-less Ready variants are candidates in the command-processor scan as well; the scan checks their SRT roots and publishes the draw slot that the image-less Ready selection already uses |
 | `BB_V2_READY_IMAGES` | =0/1 (default 1 when BB_V2_READY is active): allow admitted pre-registered sampled images/samplers on Ready draws; =0 restricts Ready to the image-less subset |
+| `BB_V2_READY_TRAP_TABLES` | =0/1 (default 0, with BB_V2_READY): a 64 KiB chunk holding the SRT words of a Ready draw (pointed to by intercepted libGnm user data, contents written by the game's own resource cache) is write-trapped under the Table reason; the game's write then waits for the queued Ready draws that read the chunk before it lands, and the next CP scan arms the chunk again, so the draw is admitted instead of cp_rej untrap |
 | `BB_V2_READY_TYPED` | =0/1 (default 0, with BB_V2_READY): a read-only V# whose MTBUF (TBUFFER_LOAD_FORMAT_*) reads carry the data/number format in the instruction becomes Ready; the module decodes dfmt/nfmt/DST_SEL at run time through the guest page table (the decoder shared with BB_V2_READY_VERTEX_PULL). Typed stores/atomics, BUFFER_*_FORMAT_* V#-format reads and formats the v2 path does not lower keep the old path |
 | `BB_V2_READY_VERTEX_PULL` | =0/1 (default 0, with BB_V2_READY): a Ready vertex module loads its fetch-shader attributes itself through the guest page table (V# read and data/number format decoded at run time) instead of Vulkan vertex input; the draw resolves and binds no vertex buffers. Only while every V# of the draw uses a decoded format (8..32-bit unorm/snorm/scaled/int, float 16/32, 10_11_11) |
 | `BB_V2_READY_WRITE_WAIT` | =0/1 (default 1 when BB_V2_READY is active): a CPU fallback of an ordered command write (DMA fill/copy, WRITE_DATA, GPU clock copy) waits only for the newest queued Ready draw whose SRT roots or raw V# buffers overlap it; =0 finishes the GPU before every such write |

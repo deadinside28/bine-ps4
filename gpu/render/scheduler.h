@@ -11,6 +11,7 @@
 #include "shim/bb_env.h"
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -336,6 +337,32 @@ public:
         while (bine_submitted < bine_tick) {
             submitted_tick.wait(bine_submitted, std::memory_order_acquire);
             bine_submitted = submitted_tick.load(std::memory_order_acquire);
+        }
+    }
+
+    /// WaitSubmitted for a thread that must not submit itself: its Record would go into the
+    /// sequencer's chunk while stage B records into it (reserved for the recording side). Waits
+    /// only for the producer's submission, without a timeout: a timeout would let the caller's
+    /// write land under the queued reads (BB_V2_READY_TRAP_TABLES). `watchdog` runs every
+    /// `interval` while the tick is still not handed to the queue: diagnostics only, the wait
+    /// goes on.
+    template <typename Watchdog>
+    void WaitSubmittedNoSubmit(u64 bine_tick, std::chrono::milliseconds bine_interval,
+                               Watchdog&& bine_watchdog) {
+        auto bine_next_report = std::chrono::steady_clock::now() + bine_interval;
+        std::unique_lock bine_lk{submitted_cv_mutex};
+        while (submitted_tick.load(std::memory_order_acquire) < bine_tick) {
+            if (submitted_cv.wait_for(bine_lk, bine_interval) != std::cv_status::timeout) {
+                continue;
+            }
+            if (submitted_tick.load(std::memory_order_acquire) >= bine_tick) {
+                return;
+            }
+            if (const auto bine_now = std::chrono::steady_clock::now();
+                bine_now >= bine_next_report) {
+                bine_next_report = bine_now + bine_interval;
+                bine_watchdog();
+            }
         }
     }
 
@@ -732,7 +759,18 @@ private:
     bool frame_end_submission = false;
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
+    /// The last tick handed to the queue (WaitSubmitted) and the waiters of WaitSubmittedNoSubmit.
+    void NoteSubmitted(u64 bine_tick) noexcept {
+        {
+            std::scoped_lock lk{submitted_cv_mutex};
+            submitted_tick.store(bine_tick, std::memory_order_release);
+        }
+        submitted_tick.notify_all();
+        submitted_cv.notify_all();
+    }
     std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
+    std::mutex submitted_cv_mutex;      ///< orders the store above with the waiters' predicate
+    std::condition_variable submitted_cv;
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
