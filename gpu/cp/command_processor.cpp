@@ -697,6 +697,12 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             dcb.data(), dcb.size(),
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
             work->stamp);
+        // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
+        // previous submission left, in this same submission order.
+        BbGnmShadow::ObserveSubmission(
+            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
+            static_cast<std::uint32_t>(dcb.size()), work->stamp,
+            &BbGnmReady::HasPublishedDraw);
         std::scoped_lock lock{queue.mutex};
         if (draw_prep) {
             work->seq = gfx_submit_seq++;
