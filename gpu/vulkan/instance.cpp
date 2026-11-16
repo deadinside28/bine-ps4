@@ -285,6 +285,58 @@ void Instance::ReadProperties() {
              fmt::join(available_extensions, ", "));
 }
 
+namespace {
+
+/// BB_V2_WAVE64_COMPUTE=<hash,...>: the programs listed, parsed once. Each item is a program
+/// hash in hex, with or without 0x; unparsable items are printed and ignored.
+bool ListedComputeWave64(u64 program_hash) {
+    static const std::vector<u64> bine_listed = [] {
+        std::vector<u64> out;
+        const char* bine_env = bb_env("BB_V2_WAVE64_COMPUTE");
+        if (bine_env == nullptr || bine_env[0] == '\0') {
+            return out;
+        }
+        std::string_view rest{bine_env};
+        while (!rest.empty()) {
+            const size_t comma = rest.find(',');
+            std::string_view item = rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            if (item.starts_with("0x") || item.starts_with("0X")) {
+                item.remove_prefix(2);
+            }
+            const std::string text{item};
+            char* bine_end = nullptr;
+            const unsigned long long hash = std::strtoull(text.c_str(), &bine_end, 16);
+            if (bine_end == text.c_str() || *bine_end != '\0') {
+                std::printf("GPU: BB_V2_WAVE64_COMPUTE: ignoring '%s' (expected a hex hash)\n",
+                            std::string(item).c_str());
+                continue;
+            }
+            out.push_back(u64(hash));
+        }
+        if (!out.empty()) {
+            std::printf("GPU: BB_V2_WAVE64_COMPUTE=%s (diagnostic) forces a 64-lane subgroup for "
+                        "%zu compute program(s)\n", bine_env, out.size());
+        }
+        return out;
+    }();
+    return std::ranges::contains(bine_listed, program_hash);
+}
+
+} // namespace
+
+bool Instance::ForcesComputeWave64(u64 program_hash) const {
+    return ListedComputeWave64(program_hash) &&
+           IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eCompute);
+}
+
+u32 Instance::ComputeSubgroupSize(u64 program_hash) const {
+    if (ForcesComputeWave64(program_hash)) {
+        return 64;
+    }
+    return SubgroupSize(vk::ShaderStageFlagBits::eCompute);
+}
+
 u32 Instance::ForcedWaveSize(vk::ShaderStageFlagBits stage) const {
     struct Forced {
         vk::ShaderStageFlagBits stage;

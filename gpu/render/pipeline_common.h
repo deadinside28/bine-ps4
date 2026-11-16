@@ -42,6 +42,17 @@ inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* WaveSize(
     return bine_instance.IsSubgroupSize64Supported(bine_stage) ? &Wave64 : nullptr;
 }
 
+/// The required subgroup size of one compute program. BB_V2_WAVE64_COMPUTE can force 64 for a
+/// listed program; otherwise it is the compute stage's usual choice. The module that pairs with
+/// this pipeline asks Instance::ComputeSubgroupSize with the same hash, so the two agree.
+inline const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* ComputeWaveSize(
+    const Instance& bine_instance, u64 bine_program_hash) {
+    if (bine_instance.ForcesComputeWave64(bine_program_hash)) {
+        return &Wave64;
+    }
+    return WaveSize(bine_instance, vk::ShaderStageFlagBits::eCompute);
+}
+
 /// A cached pipeline the driver rejects is a damaged cache entry: the cache is rebuilt
 /// (PipelineCache::WarmUp) instead of stopping the game at every start.
 template <typename Result>

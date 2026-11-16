@@ -156,6 +156,13 @@ public:
     /// for, overriding the profile; 0 leaves the profile's choice. A value the driver cannot
     /// force for this stage is ignored (WaveSize returns null there).
     u32 ForcedWaveSize(vk::ShaderStageFlagBits stage) const;
+    /// BB_V2_WAVE64_COMPUTE (diagnostic): this program's compute module and pipeline use a
+    /// 64-lane subgroup even where the profile (or BB_V2_WAVE) says 32. False when the driver
+    /// cannot force 64 for compute, so the module and the pipeline stay on the same size.
+    bool ForcesComputeWave64(u64 program_hash) const;
+    /// The compute subgroup size of one program: the per-program override first, then the
+    /// stage's usual choice (profile and BB_V2_WAVE).
+    u32 ComputeSubgroupSize(u64 program_hash) const;
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
     }
