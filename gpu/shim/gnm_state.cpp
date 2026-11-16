@@ -1686,7 +1686,9 @@ struct ReadyRecord {
     State state;
 };
 
-std::unique_ptr<ReadyRecord[]> ready_records;
+/// Process-lifetime records: the async fold worker publishes until exit, so the table is never
+/// freed by a static destructor that could race it (BB_GNM_READY_CAPTURE_ASYNC).
+ReadyRecord* ready_records = nullptr;
 /// The state the previous submitted command buffer left (submission order, not API order).
 State stitched_context;
 
@@ -2130,7 +2132,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             while (gen.extra_pos < gen.extra_count && gen.extras[gen.extra_pos].at <= at) {
                 const CaptureExtra extra = gen.extras[gen.extra_pos++];
                 FoldCaptureRange(gen, extra.begin, extra.end, publish_lo, publish_hi, stamp,
-                                 ready_lookup, false, depth + 1);
+                                 ready_lookup, false, depth + 1, read_base, guest_base);
                 capture_v2_extra_folds.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -2161,6 +2163,8 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             // position. The engine builds its state blocks on worker command buffers this way;
             // without following them the folded context keeps the previous pass's registers.
             const u32* const packet = reinterpret_cast<const u32*>(read_at(at));
+            // The called buffer is a separate guest allocation, not part of the command
+            // processor's copy the job holds: it is read from guest memory at fold time.
             const u64 called = (u64(packet[1]) & ~u64(3)) | (u64(packet[2] & 0xFFFF) << 32);
             const u32 called_dwords = packet[3] & 0xFFFFFu;
             if (called >= 0x10000 && called_dwords >= 2 && called_dwords <= (1u << 20)) {
@@ -2256,7 +2260,8 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     const u64 hi = lo + u64(dwords) * 4;
     if (capture_async.load(std::memory_order_relaxed)) {
         // Diagnostic only: the generation fields are written by the hooks, not read across
-        // threads by the worker.
+        // threads by the worker. Every queued submission counts here, so "matched" equals
+        // "submissions" in the report; the fold itself is the submitted words.
         capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
     } else if (FindCaptureGenForSubmit(lo, hi) != nullptr) {
         capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
@@ -2975,7 +2980,8 @@ void Init(unsigned char* image, std::uint64_t size) {
         capture_version.store(capture_v1 ? 1 : 2, std::memory_order_relaxed);
         capture_enabled.store(true, std::memory_order_relaxed);
         capture_async.store(bb_env_on("BB_GNM_READY_CAPTURE_ASYNC"), std::memory_order_relaxed);
-        ready_records = std::make_unique<ReadyRecord[]>(kCaptureRecordSlots);
+        delete[] ready_records;
+        ready_records = new ReadyRecord[kCaptureRecordSlots]();
         // The words CLEAR_STATE restores come from the command processor's own defaults, not
         // from a second hand-written table.
         const auto defaults = std::make_unique<Gcn::Regs>();
@@ -3571,7 +3577,8 @@ void Reset() {
     probe_ready_hooks = false;
     snapshots = std::make_unique<Snapshot[]>(snapshot_count);
     capture_enabled.store(false, std::memory_order_relaxed);
-    ready_records.reset();
+    delete[] ready_records; // tests never start the async worker
+    ready_records = nullptr;
     stitched_context = State{};
     for (DcbState& dcb : dcbs) {
         dcb.used.store(0, std::memory_order_relaxed);
