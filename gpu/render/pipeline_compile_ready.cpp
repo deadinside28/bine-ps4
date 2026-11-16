@@ -5,6 +5,9 @@
 #include "render/pipeline_store.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_gate.h"
+#include "render/v2_vertex_pull.h"
+#include "render/shader_v2.h"
+#include "common/hash.h"
 #include "shader/info.h"
 #include "shader/v2/spirv/spirv.h"
 
@@ -57,5 +60,23 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         return nullptr;
     }
     return module;
+}
+
+const V2ProgramModule* PipelineCache::ReadyVertexModule(const Shader::Info& info,
+    std::span<const u32> code, u64 state, const GcnV2::Spirv::VertexStageInfo& vertex,
+    const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key, bool& pulled) {
+    pulled = false;
+    GcnV2::Spirv::VertexStageInfo pulled_state;
+    if (V2VertexPull::MakePulled(info, vertex, pulled_state)) {
+        // Keyed under the plain state too: the plain state names the current V# formats, which
+        // the pulled module does not depend on, so this only adds variants, never aliases.
+        const u64 pulled_hash = HashCombine(state, ShaderV2::VertexStageHash(pulled_state));
+        if (const auto* module = ReadyModule(info, code, pulled_hash, &pulled_state, nullptr,
+                                             modes, worker, key)) {
+            pulled = true;
+            return module;
+        }
+    }
+    return ReadyModule(info, code, state, &vertex, nullptr, modes, worker, key);
 }
 }

@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/v2_vertex_pull.h"
+
+#include <array>
+
+#include "render/multi_draw.h"
+#include "render/pipeline.h"
+#include "render/scheduler.h"
+#include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
+#include "shader/frontend/fetch_shader.h"
+#include "shader/info.h"
+#include "shim/bb_env.h"
+
+namespace Vulkan::V2VertexPull {
+
+namespace {
+/// The formats spirv_vertex_pull.cpp decodes (raw V# fields, before any Vulkan remap).
+bool Decodable(u32 dfmt, u32 nfmt) {
+    switch (dfmt) {
+    case 1: case 2: case 3: case 4: case 5: case 6: case 9:
+    case 10: case 11: case 12: case 13: case 14:
+        break;
+    default:
+        return false;
+    }
+    if (nfmt <= 5) {
+        return true;
+    }
+    if (nfmt != 7) {
+        return false; // SNORM_NZ, sRGB and the rest keep the vertex input path
+    }
+    // Float data: 32-bit, half, the packed small floats, and the 8-bit "float" passed as uint
+    // (RemapNumberFormat). 8_8, 8_8_8_8 and 2_10_10_10 have no float form.
+    return dfmt != 3 && dfmt != 10 && dfmt != 9;
+}
+
+VAddr TablePointer(std::span<const u32> ud, u32 sgpr_base) {
+    return u64(ud[sgpr_base]) | (u64(ud[sgpr_base + 1] & 0xFFFFu) << 32);
+}
+} // namespace
+
+bool Wanted() {
+    static const bool on = bb_env_on("BB_V2_READY_VERTEX_PULL") && ShaderV2::ReadyWanted();
+    return on;
+}
+
+bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
+                GcnV2::Spirv::VertexStageInfo& out) {
+    if (!Wanted() || !vs.has_fetch_shader || in.motion_vectors) {
+        return false;
+    }
+    const Shader::Gcn::FetchShaderData* fetch = Shader::Gcn::ParseFetchShaderRef(vs);
+    if (fetch == nullptr || fetch->attributes.empty()) {
+        return false;
+    }
+    out = in;
+    out.attributes.clear();
+    out.pulled.clear();
+    for (const auto& attrib : fetch->attributes) {
+        if (attrib.sgpr_base >= 15 || attrib.instance_data > 3) {
+            return false;
+        }
+        const auto sharp = attrib.GetSharp(vs);
+        if (!Decodable(u32(sharp.data_format), u32(sharp.num_format))) {
+            return false;
+        }
+        out.pulled.push_back({
+            .dest_vgpr = attrib.dest_vgpr,
+            .sgpr_base = attrib.sgpr_base,
+            .dword_offset = attrib.dword_offset,
+            .inst_offset = attrib.inst_offset,
+            .instance_data = attrib.instance_data,
+            .data_format = attrib.data_format,
+            .num_format = attrib.num_format,
+        });
+    }
+    return true;
+}
+
+bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
+               const std::function<void(VAddr, u64)>& note) {
+    if (!pipeline.VertexPulled() || pipeline.IsCompute()) {
+        return true;
+    }
+    const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
+    if (!fetch.has_value()) {
+        return false;
+    }
+    for (const auto& attrib : fetch->attributes) {
+        if (u32(attrib.sgpr_base) + 1 >= vs_ud.size()) {
+            return false;
+        }
+        const VAddr table = TablePointer(vs_ud, attrib.sgpr_base);
+        if (table == 0) {
+            continue; // the module reads the zero page
+        }
+        std::array<u32, 4> words{};
+        V2BindTables::Snapshot(table + u64(attrib.dword_offset) * 4, 16, words);
+        const VAddr base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
+        const u64 stride = (words[1] >> 16) & 0x3FFFu;
+        const u64 size = stride == 0 ? u64(words[2]) : u64(words[2]) * stride;
+        if (base == 0 || words[2] == 0) {
+            continue;
+        }
+        // The last element may be wider than the stride; 16 bytes is the widest format.
+        const u64 span = u64(attrib.inst_offset) + size + 16;
+        if (span > (256ull << 20)) {
+            return false;
+        }
+        note(base, span);
+    }
+    return true;
+}
+
+void EnsureVertexInput(Scheduler& scheduler, bool dynamic_input) {
+    if (!dynamic_input) {
+        return;
+    }
+    auto& state = scheduler.GetMultiDrawState();
+    const u64 cb_ep = scheduler.CommandBufferEpoch();
+    if (state.vi_cb_epoch == cb_ep) {
+        return;
+    }
+    state.vi_cb_epoch = cb_ep;
+    state.vi_num_bindings = 0;
+    state.vi_num_attrs = 0;
+    scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.setVertexInputEXT({}, {}); });
+}
+
+} // namespace Vulkan::V2VertexPull

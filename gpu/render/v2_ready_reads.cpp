@@ -18,6 +18,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_vertex_pull.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
 
@@ -186,6 +187,13 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe) {
                 return false;
             }
             ranges.Note(base, size, e.tick);
+        }
+        // BB_V2_READY_VERTEX_PULL: the vertex data the module loads itself (its V# tables are
+        // roots above).
+        if (vertex && !V2VertexPull::NoteReads(*e.pipeline, ud, [&](VAddr address, u64 bytes) {
+                ranges.Note(address, bytes, e.tick);
+            })) {
+            return false;
         }
     }
     return true;

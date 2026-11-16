@@ -325,6 +325,7 @@ GraphicsPipeline::GraphicsPipeline(
     const Shader::RuntimeInfo& vs_runtime = runtime_list[u32(Shader::SwStage::Vertex)];
     can_rebase_first_vertex =
         stages[u32(Shader::SwStage::Vertex)] != nullptr && key.motion_vectors == 0 &&
+        (key.v2_stages & Shader::AbiV2::VertexPullStageBit) == 0 &&
         vs_runtime.sw_stage == Shader::SwStage::Vertex &&
         !VertexIdMovesWithFirstVertex(vs_runtime, fetch_shader);
     NoteDevSemantics(stage_infos, v2_descriptors_, v2_motion_, v2_upscale_);
@@ -361,7 +362,8 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
 
     // Vertex input (static only without dynamic vertex input).
-    if (!preloading && !instance.IsVertexInputDynamicState()) {
+    // A pulled vertex module (BB_V2_READY_VERTEX_PULL) declares no inputs.
+    if (!preloading && !instance.IsVertexInputDynamicState() && !VertexPulled()) {
         VertexInputs<Gcn::Buffer> vertex_sharps;
         const auto& vs_runtime = runtime_infos[u32(Shader::SwStage::Vertex)].sw.vs;
         auto& input_attributes = sdata.vertex_attributes;

@@ -190,6 +190,12 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
     }
     WriteImages(writer, in.images);
     WriteSamplers(writer, in.samplers);
+    writer.Write(u32(in.pulled.size()));
+    for (const auto& a : in.pulled) {
+        writer.Write(u32(a.dest_vgpr) | (u32(a.sgpr_base) << 8) | (u32(a.dword_offset) << 16) |
+                     (u32(a.inst_offset) << 24));
+        writer.Write(u32(a.instance_data) | (u32(a.data_format) << 8) | (u32(a.num_format) << 16));
+    }
 }
 
 void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& out) {
@@ -254,6 +260,21 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
     }
     ReadImages(reader, out.images);
     ReadSamplers(reader, out.samplers);
+    u32 pulled = 0;
+    reader.Read(pulled);
+    if (pulled > 64) {
+        throw Serialization::CorruptData{"v2 input: pulled vertex attributes"};
+    }
+    out.pulled.clear();
+    for (u32 i = 0; i < pulled; ++i) {
+        u32 first = 0, second = 0;
+        reader.Read(first);
+        reader.Read(second);
+        out.pulled.push_back({.dest_vgpr = u8(first), .sgpr_base = u8(first >> 8),
+                              .dword_offset = u8(first >> 16), .inst_offset = u8(first >> 24),
+                              .instance_data = u8(second), .data_format = u8(second >> 8),
+                              .num_format = u8(second >> 16)});
+    }
 }
 
 void WriteFragment(Serialization::Writer& writer, const GcnV2::Spirv::FragmentStageInfo& in) {
