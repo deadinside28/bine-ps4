@@ -91,6 +91,11 @@ static void win_watch_print(int force) {
 }
 void runtime_re_watch_now(uint64_t address) { if (!win_started) win_watch_start(address); }
 void runtime_re_watch_write_now(uint64_t address) { runtime_re_watch_now(address); }
+/* BB_RE_WATCH_WRITES: the Windows aid watches one address; the first one of the list. */
+void runtime_re_watch_writes(const char *list) {
+    if (!list || !*list || win_started) return;
+    win_watch_start(strtoull(list, NULL, 0));
+}
 void runtime_re_watch_report(void) { if (win_started) win_watch_print(1); }
 void runtime_re_watch(uint64_t address) { if (!win_requested) win_requested = address; }
 /* BB_RE_WATCH_FILE=<file>: an address in it (hex) watched from the moment it appears, again for
@@ -181,6 +186,7 @@ void runtime_re_watch_thread(void) {
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 /* BB_RE_WATCH=<offset> (reverse engineering): a hardware read/write watchpoint, on every thread,
  * on the 4 bytes at the game's ScePadData buffer + offset (its pad device keeps the sticks as
@@ -249,13 +255,29 @@ static void watch_print_details(uint64_t rip, const uint64_t *last, unsigned sta
     printf("]");
 }
 
+/* The watched bytes as they are now: process_vm_readv answers EFAULT for an address this process
+ * cannot read, where a plain load would fault (the watched field is not always mapped). */
+static int watch_read_value(uint64_t address, uint64_t *value) {
+    *value = 0;
+    if (!address) return 0;
+    struct iovec local = {value, sizeof *value}, remote = {(void *)(uintptr_t)address, sizeof *value};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof *value;
+}
 static void watch_note(uint64_t rip, const uint64_t *last, unsigned stack_words, pid_t tid, int slot) {
     ++watch_samples;
+    /* Only a printed hit reads the field: the drain runs on a pad read (once a frame), and a
+     * process_vm_readv per sample would add a syscall to every store of a hot field. The summary
+     * and the fault report read it once per drain, which is where a large value must be seen. */
     if (slot >= 0 && slot < watch_addr_count && watch_addr_types[slot] == HW_BREAKPOINT_W &&
-        watch_immediate_prints < 24) {
+        watch_immediate_prints < 400) {
         ++watch_immediate_prints;
-        printf("RE watch WRITE hit [slot %d addr=%#llx+%u] rip=%#llx",
-               slot, (unsigned long long)watch_addrs[slot], watch_addr_lens[slot], (unsigned long long)rip);
+        uint64_t value;
+        int have_value = watch_read_value(watch_addrs[slot], &value);
+        /* A 4-byte watch reads its neighbour too: keep the field's own bytes only. */
+        if (have_value && watch_addr_lens[slot] == 4) value &= 0xffffffffull;
+        printf("RE watch WRITE hit [slot %d addr=%#llx+%u] rip=%#llx%s%#llx",
+               slot, (unsigned long long)watch_addrs[slot], watch_addr_lens[slot], (unsigned long long)rip,
+               have_value ? " value=" : " value=?", (unsigned long long)value);
         watch_print_details(rip, last, stack_words, tid);
         printf("\n");
         fflush(stdout);
@@ -456,6 +478,11 @@ static void watch_drain(int force) {
     printed = now;
     printf("RE watch (slots=%d, slot0=%#llx): %llu samples; by the instruction after the access:",
            watch_addr_count, (unsigned long long)watch_address, (unsigned long long)watch_samples);
+    for (int s = 0; s < watch_addr_count; ++s) {
+        uint64_t value;
+        if (watch_read_value(watch_addrs[s], &value)) printf(" [s%d]=%#llx", s, (unsigned long long)value);
+    }
+    printf(";");
     for (unsigned i = 0; i < WATCH_SLOTS; ++i) {
         if (watch_rip[i]) {
             printf(" [s%u]%#llx:%llu", (unsigned)watch_last_slot[i],
@@ -482,6 +509,32 @@ void runtime_re_watch_write_now(uint64_t address) {
     if (!address) return;
     pthread_mutex_lock(&watch_mutex);
     watch_add_slot_locked(address, HW_BREAKPOINT_W, 8);
+    pthread_mutex_unlock(&watch_mutex);
+}
+/* BB_RE_WATCH_WRITES=<address>[:<4|8>][,<address>[:<4|8>]...] (reverse engineering): write
+ * watchpoints armed before the game's entry, when it is too early for the pad-read trigger of
+ * BB_RE_WATCH_ADDR and several fields are wanted at once (up to WATCH_ADDR_MAX). The default is
+ * 8 bytes; a 4-byte field that lives beside other hot fields (the queue's ticket next to its index
+ * and capacity) needs ":4", or their stores bury its samples. Each store prints the instruction
+ * after it with its registers and stack words (watch_note). */
+void runtime_re_watch_writes(const char *list) {
+    if (!list || !*list) return;
+    pthread_mutex_lock(&watch_mutex);
+    for (const char *at=list; *at && watch_addr_count<WATCH_ADDR_MAX;) {
+        while (*at==',' || *at==' ') ++at;
+        char *end=NULL;
+        const uint64_t address=strtoull(at,&end,0);
+        if (end==at) break;
+        at=end;
+        uint32_t len=8;
+        if (*at==':') {
+            char *len_end=NULL;
+            const unsigned long parsed=strtoul(at+1,&len_end,0);
+            if (len_end!=at+1) { if (parsed==4 || parsed==8) len=(uint32_t)parsed; at=len_end; }
+            else ++at; /* a bare colon: skip it instead of stopping the whole list */
+        }
+        if (address) watch_add_slot_locked(address, HW_BREAKPOINT_W, len);
+    }
     pthread_mutex_unlock(&watch_mutex);
 }
 void runtime_re_watch_report(void) {
@@ -520,4 +573,87 @@ void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) {
         pthread_mutex_unlock(&watch_mutex);
     }
 }
+#endif
+
+/* BB_POLL_FIELDS=<addr>[,<addr>...] (diagnostics, off by default): a sampling thread prints every
+ * change of those guest qwords with the time since it started. A field whose writer must be known
+ * but which is read much later (or in a run that does not fault at all) gets a timeline this way
+ * without hardware watchpoints, whose events change the timing they would explain.
+ * BB_POLL_US=N: the interval (default 200 microseconds). */
+#ifndef _WIN32
+#define POLL_FIELDS_MAX 16
+static uint64_t poll_addresses[POLL_FIELDS_MAX];
+static int poll_count;
+
+static double poll_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+
+static void *poll_fields_thread(void *unused) {
+    (void)unused;
+    const double t0 = poll_seconds();
+    long interval_us = 200;
+    {
+        const char *e = bb_env("BB_POLL_US");
+        if (e && *e) interval_us = atol(e);
+        if (interval_us < 20) interval_us = 20;
+    }
+    uint64_t last[POLL_FIELDS_MAX];
+    uint64_t changes[POLL_FIELDS_MAX] = {0};
+    for (int i = 0; i < poll_count; ++i) {
+        last[i] = __atomic_load_n((const uint64_t *)(uintptr_t)poll_addresses[i], __ATOMIC_RELAXED);
+        printf("Poll: [%d] %#llx = %#llx at start\n", i, (unsigned long long)poll_addresses[i],
+               (unsigned long long)last[i]);
+    }
+    fflush(stdout);
+    /* tv_nsec must stay below 1e9, or nanosleep returns EINVAL at once and this thread spins. */
+    if (interval_us > 3600L * 1000 * 1000) interval_us = 3600L * 1000 * 1000;
+    const struct timespec pause = {interval_us / 1000000, (interval_us % 1000000) * 1000};
+    for (;;) {
+        nanosleep(&pause, NULL);
+        for (int i = 0; i < poll_count; ++i) {
+            const uint64_t value =
+                __atomic_load_n((const uint64_t *)(uintptr_t)poll_addresses[i], __ATOMIC_RELAXED);
+            if (value == last[i]) continue;
+            last[i] = value;
+            if (changes[i] < 4096) {
+                printf("Poll: [%d] %#llx = %#llx after %.3f ms (change %llu)\n", i,
+                       (unsigned long long)poll_addresses[i], (unsigned long long)value,
+                       (poll_seconds() - t0) * 1e3, (unsigned long long)++changes[i]);
+                fflush(stdout);
+            }
+        }
+    }
+    return NULL;
+}
+
+void runtime_poll_fields(const char *list) {
+    if (!list || !*list) return;
+    for (const char *at = list; *at && poll_count < POLL_FIELDS_MAX;) {
+        while (*at == ',' || *at == ' ') ++at;
+        char *end = NULL;
+        const uint64_t address = strtoull(at, &end, 0);
+        if (end == at) break;
+        at = end;
+        if (!address) continue;
+        struct iovec local, remote;
+        uint64_t probe = 0;
+        local.iov_base = &probe;
+        local.iov_len = sizeof probe;
+        remote.iov_base = (void *)(uintptr_t)address;
+        remote.iov_len = sizeof probe;
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof probe) {
+            printf("Poll: %#llx is not readable, not polled\n", (unsigned long long)address);
+            continue;
+        }
+        poll_addresses[poll_count++] = address;
+    }
+    if (!poll_count) return;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, poll_fields_thread, NULL) == 0) pthread_detach(thread);
+}
+#else
+void runtime_poll_fields(const char *list) { (void)list; }
 #endif

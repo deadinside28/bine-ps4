@@ -77,6 +77,29 @@ void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch)
     }
 }
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
+    /* BB_WRITE_LOG_RANGE: the GPU side's writes are logged where they are made; this is the other
+     * half — our own copies into guest memory (libc imports, file reads) that land in the watched
+     * range. Checked before the store's bookkeeping: a wrong destination is caught even when the
+     * page is not GPU-visible and even in a run that never faults. */
+    static const char *range_env; static uint64_t range_address, range_size; static int range_checked, range_printed;
+    if (!range_checked) {
+        range_checked=1;
+        range_env=bb_env("BB_WRITE_LOG_RANGE");
+        if (range_env && *range_env) {
+            char *end=NULL;
+            range_address=strtoull(range_env,&end,0);
+            range_size=(end && *end==':') ? strtoull(end+1,NULL,0) : 0x400;
+            if (!range_size) range_size=0x400;
+        }
+    }
+    if (range_address && size && range_printed<64 && address<range_address+range_size &&
+        range_address<address+size) {
+        uint64_t first=0;
+        memcpy(&first,(const void *)address,(size_t)(size<8 ? size : 8));
+        fprintf(stderr,"Runtime: CPU write into watched range at %#llx +%llu first %#llx\n",
+                (unsigned long long)address,(unsigned long long)size,(unsigned long long)first);
+        ++range_printed;
+    }
     chunk_bump(address,size); /* after the store, unconditionally: guest_memset/memcpy/memmove, file reads */
     if (!write_watch || !size || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
     const uint64_t first=address>>12, last=(address+size-1)>>12;
