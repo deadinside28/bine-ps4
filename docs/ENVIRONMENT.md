@@ -431,7 +431,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (370)
+## Diagnostics (371)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -706,6 +706,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_RE_WATCH_INDEX` | =N (default 62): virtual input index for BB_RE_WATCH_VIRTUAL |
 | `BB_RE_WATCH_VIRTUAL` | =1: watchpoint on the virtual right stick X |
 | `BB_RE_WATCH_WRITE` | =1: the hardware watchpoint leaves reads alone and samples stores only |
+| `BB_RE_WATCH_WRITES` | =address[,address...]: write watchpoints on up to 4 8-byte fields armed before the game's first instruction (BB_RE_WATCH_ADDR's pad trigger is too late); each store prints the instruction after it with registers, stack words and the field's value |
 | `BB_RE_ZERO_VIRTUAL` | =1: virtual inputs fed from the right stick's X get 0 |
 | `BB_RING_MEMO_VERIFY` | =1 with BB_RING_MEMO: every hit compared against a shadow copy in ordinary memory (ranges up to 16 KiB; the first 4096 table slots), mismatches counted and copied again |
 | `BB_RING_REASONS` | set: why small read-only bindings were not copied, per 5 s |

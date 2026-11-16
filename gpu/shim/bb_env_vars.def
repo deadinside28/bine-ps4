@@ -659,6 +659,7 @@ BB_ENV(BB_RE_WATCH_FILE, DEBUG, "=file: watch the hex address written in it once
 BB_ENV(BB_RE_WATCH_FOLLOW, DEBUG, "=N: follow the watched bytes through host copies N times")
 BB_ENV(BB_RE_WATCH_INDEX, DEBUG, "=N (default 62): virtual input index for BB_RE_WATCH_VIRTUAL")
 BB_ENV(BB_RE_WATCH_VIRTUAL, DEBUG, "=1: watchpoint on the virtual right stick X")
+BB_ENV(BB_RE_WATCH_WRITES, DEBUG, "=address[,address...]: write watchpoints on up to 4 8-byte fields armed before the game's first instruction (BB_RE_WATCH_ADDR's pad trigger is too late); each store prints the instruction after it with registers, stack words and the field's value")
 BB_ENV(BB_RE_ZERO_VIRTUAL, DEBUG, "=1: virtual inputs fed from the right stick's X get 0")
 BB_ENV(BB_RING_REASONS, DEBUG, "set: why small read-only bindings were not copied, per 5 s")
 BB_ENV(BB_ROBUSTNESS, DEBUG, "=0 (experiment): buffer and image robustness off")

@@ -1003,6 +1003,9 @@ int main(int argc, char **argv) {
         if (pthread_create(&thread, NULL, emulation_stats_thread, NULL) == 0) pthread_detach(thread);
     }
 #endif
+    /* BB_RE_WATCH_WRITES: write watchpoints from the game's first instruction (runtime_rewatch.c). */
+    { const char *watch=bb_env("BB_RE_WATCH_WRITES");
+      if (watch && *watch) { void runtime_re_watch_writes(const char *); runtime_re_watch_writes(watch); } }
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
