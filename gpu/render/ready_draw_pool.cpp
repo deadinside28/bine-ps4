@@ -33,10 +33,12 @@
 #endif
 
 #include "common/types.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
 #include "render/pipeline_cache.h"
 #include "render/ready_key_shadow.h"
+#include "render/shader_v2.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/mod_params.h"
 #include "shader/info.h"
@@ -85,6 +87,9 @@ struct RecordedDraw {
     std::uint64_t signature = 0;
     std::uint64_t found = 0; ///< PipelineCache::FindGraphicsPipeline result
     std::uint64_t key_hash = 0;
+    std::uint64_t vs_pgm = 0; ///< program addresses the key's stage hashes were named from
+    std::uint64_t ps_pgm = 0;
+    std::uint32_t conditions = 0;   ///< ReadyKeyShadow::ConditionsOfDraw
     std::uint32_t op = 0;           ///< the draw packet's PM4 opcode
     std::uint32_t count = 0;        ///< its index/vertex count
     std::uint32_t index_offset = 0; ///< DRAW_INDEX_OFFSET_2's offset
@@ -105,8 +110,11 @@ struct StageBDraw {
     std::uint64_t pipeline = 0;
     std::uint64_t key_hash = 0;
     GraphicsPipelineKey key;
+    u32 refusal = 0; ///< ShaderV2::ReadyRefusal of the final pipeline
     u8 begins = 0;
     u8 reason = ReasonNone;
+    u8 oracle = 0;       ///< the pair gate's answer: 0 absent, 1 Ready pair, 2 non-Ready twin
+    u8 oracle_match = 0; ///< the record's key with that answer names this draw's key exactly
     bool has = false;
     bool has_key = false;
     bool ready = false;
@@ -177,6 +185,8 @@ struct Counters {
     std::uint64_t passes_incomplete_window = 0;
     std::uint64_t candidate_passes = 0;
     std::uint64_t candidate_draws = 0;
+    std::uint64_t candidate_oracle_passes = 0; ///< every joined draw's key matched with the oracle
+    std::uint64_t candidate_oracle_draws = 0;
     std::uint64_t class_passes = 0;
     std::uint64_t class_draws = 0;
     std::uint64_t fallback_passes = 0;
@@ -230,6 +240,34 @@ struct Counters {
     std::uint64_t special_draws = 0; ///< stage B draws without a packet key
     std::uint64_t r_evicted = 0;
     std::uint64_t b_evicted = 0;
+    // Stage B's actual pair choice, per draw: which Ready-refusal gate kept it off the Ready
+    // pair, and which variant the key names. The refusals are the pipeline's own class
+    // (ShaderV2::ReadyRefusal), so a memo/preloaded pipeline still explains itself.
+    std::array<std::uint64_t, 40> refusal{};
+    std::uint64_t variant_ready = 0;
+    std::uint64_t variant_plain = 0;
+    std::uint64_t variant_table = 0;
+    std::uint64_t variant_pulled = 0;
+    std::uint64_t variant_flat = 0;
+    std::uint64_t variant_modpush = 0;
+    std::uint64_t variant_no_v2 = 0;
+    // The record side of the same class: what the record's key names. `ready` is a Ready pair
+    // from the admission, `plain` a plain/table variant the pair gate published, `admission_plain`
+    // a stage the admission itself named without the Ready flag.
+    std::uint64_t record_class_ready = 0;
+    std::uint64_t record_class_plain = 0;
+    std::uint64_t record_class_admission = 0;
+    // Stage B's answer for the same draw (BbGnmReady::PublishedPairReady, the diagnostic oracle)
+    // and whether the record's key with that answer names stage B's key exactly. Step 3 replaces
+    // the oracle with the admission computed from the record; the residual is what the record
+    // still cannot name (the plain variant's state, a stage mode, a resource gate).
+    std::uint64_t oracle_allowed = 0;
+    std::uint64_t oracle_refused = 0;
+    std::uint64_t oracle_from_slot = 0; ///< the draw's admission slot still named it at the join
+    std::uint64_t oracle_from_entry = 0; ///< else the stage B entry's own Ready flag
+    std::uint64_t oracle_key_equal = 0;
+    std::uint64_t oracle_key_differs = 0;
+    std::array<std::uint64_t, 40> oracle_residual{}; ///< refuses the key could not name
 };
 
 Counters counters;
@@ -271,6 +309,75 @@ bool KeyIsReady(const ReadyKeyShadow::RecordKey& key) {
                                 (1u << u32(Shader::SwStage::Fragment));
     return key.valid && (key.admitted & kBothStages) == kBothStages &&
            (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+}
+
+/// The key the record would name if it knew stage B's answer for this draw: the publication names
+/// the variant of the answered class (a Ready module with the state the pipeline was built from,
+/// or the plain/table one the gate took). Only the stage hashes and `v2_stages` are replaced;
+/// every other field is the record's, so an equal key proves the record named the pair, not just
+/// the class.
+bool OracleKeyEquals(const RecordedDraw& record, const GraphicsPipelineKey& stage_b, u32 conditions,
+                     bool ready) {
+    if (!record.key.valid) {
+        return false;
+    }
+    GraphicsPipelineKey key = record.key.key;
+    u32 bits = 0;
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+        if ((record.key.admitted & (1u << stage)) == 0) {
+            continue;
+        }
+        BbGnmReady::ChosenStageInfo published;
+        const u64 address =
+            stage == u32(Shader::SwStage::Vertex) ? record.vs_pgm : record.ps_pgm;
+        if (!BbGnmReady::PublishedChosenStage(address, stage, conditions, ready, published)) {
+            // Without a publication for this class the record's own field is the only name: for a
+            // Ready answer that is the admission's per-draw variant (the measurement then still
+            // says "differs" if stage B drew an older module state); a non-Ready answer has no
+            // name at all, which is exactly what the residual counts.
+            return ready ? record.key.key == stage_b : false;
+        }
+        key.stage_hashes[stage] = published.stage_hash;
+        bits |= published.v2_bits;
+    }
+    key.v2_stages = bits;
+    return key == stage_b;
+}
+
+/// Stage B thread, at the join: the pair gate's answer for this draw is still in its admission
+/// slot, and the publication names the plain/table variant it took. The record is not changed —
+/// this measures what a record that knew the answer would name.
+void ScoreOracle(Slot& slot) {
+    if (!slot.has_r || !slot.has_b || !slot.r.key.valid || !slot.b.has_key) {
+        return;
+    }
+    bool ready = false;
+    const bool from_slot = BbGnmReady::PublishedPairReady(slot.b.packet, slot.b.stamp, ready);
+    if (from_slot) {
+        ++counters.oracle_from_slot;
+    } else {
+        // The admission slot is recycled under the fold's lead (measured in pool_a4: it named the
+        // draw in 0 of 34 724 joins), so the pool's own stage B entry — the final pipeline's use
+        // of the Ready pair, taken at the draw — carries the same answer. The write-back stays as
+        // the architect's oracle marker and is removed with it in step 3.
+        ready = slot.b.ready;
+        ++counters.oracle_from_entry;
+    }
+    slot.b.oracle = ready ? 1 : 2;
+    ++(ready ? counters.oracle_allowed : counters.oracle_refused);
+    const bool equal =
+        (slot.r.key_hash == slot.b.key_hash) ||
+        (!ready &&
+         (OracleKeyEquals(slot.r, slot.b.key, slot.r.conditions, false) ||
+          OracleKeyEquals(slot.r, slot.b.key, slot.r.conditions | BbGnmReady::kChosenMotion,
+                          false)));
+    if (equal) {
+        slot.b.oracle_match = 1;
+        ++counters.oracle_key_equal;
+    } else {
+        ++counters.oracle_key_differs;
+        ++counters.oracle_residual[std::min<std::uint32_t>(slot.b.refusal, 39u)];
+    }
 }
 
 /// Without dynamic vertex input the pipeline is specialized on the fetch formats; the record has
@@ -418,6 +525,7 @@ struct PassTotals {
     std::uint64_t not_ready = 0;
     std::uint64_t not_found = 0;
     std::uint64_t busy = 0;
+    std::uint64_t oracle_ok = 0;
     bool all_ready = true;
     bool all_found = true;
     bool has_special = false;
@@ -459,7 +567,19 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) 
     entry.index_addr = draw.index_addr;
     entry.key = key;
     entry.key_hash = std::hash<GraphicsPipelineKey>{}(key.key);
+    entry.vs_pgm = draw.vs_pgm;
+    entry.ps_pgm = draw.ps_pgm;
+    entry.conditions = ReadyKeyShadow::ConditionsOfDraw(draw);
     entry.found_state = FoundInvalid;
+    if (key.valid) {
+        if (KeyIsReady(key)) {
+            ++counters.record_class_ready;
+        } else if (key.published != 0) {
+            ++counters.record_class_plain;
+        } else {
+            ++counters.record_class_admission;
+        }
+    }
     if (KeyIsReady(key)) {
         ++counters.record_ready;
         PipelineCache* const pipeline_cache = cache.load(std::memory_order_acquire);
@@ -550,9 +670,32 @@ void NotePortTask(const PassPortTask& task) {
 void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t stamp,
                     std::uint64_t signature, std::uint64_t key_hash,
                     const GraphicsPipelineKey& key, bool has_key, bool ready, bool begins,
-                    std::uint8_t reason) {
+                    std::uint8_t reason, std::uint32_t refusal, std::uint32_t refusal_stage) {
     if (!Enabled()) {
         return;
+    }
+    if (has_key) {
+        constexpr u32 kBothStages = (1u << u32(Shader::SwStage::Vertex)) |
+                                    (1u << u32(Shader::SwStage::Fragment));
+        if (ready) {
+            ++counters.variant_ready;
+        } else if ((key.v2_stages & Shader::AbiV2::TableStageBit) != 0) {
+            ++counters.variant_table;
+        } else {
+            ++counters.variant_plain;
+        }
+        if ((key.v2_stages & Shader::AbiV2::VertexPullStageBit) != 0) {
+            ++counters.variant_pulled;
+        }
+        if ((key.v2_stages & Shader::AbiV2::FlatStageMask) != 0) {
+            ++counters.variant_flat;
+        }
+        if ((key.v2_stages & Shader::AbiV2::ModPushStageBit) != 0) {
+            ++counters.variant_modpush;
+        }
+        if ((key.v2_stages & kBothStages) == 0) {
+            ++counters.variant_no_v2;
+        }
     }
     StageBDraw entry;
     entry.packet = packet;
@@ -567,6 +710,7 @@ void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t 
     entry.ready = ready;
     entry.begins = begins ? 1 : 0;
     entry.reason = reason;
+    entry.refusal = refusal;
     entry.has = true;
     std::lock_guard lock{pool_mutex};
     // The pass shadow's cut is the authoritative one: it already includes the port tasks it sees
@@ -593,12 +737,18 @@ void NoteStageBDraw(std::uint64_t pipeline, std::uint64_t packet, std::uint64_t 
         ++counters.special_draws;
         return;
     }
+    // A Special is not a draw: it names no pipeline and its refusal is the placeholder Unknown.
+    // Counters below this point are the real draws' classes, the same denominator as the pair
+    // choice line above.
+    ++counters.refusal[std::min<std::uint32_t>(refusal, 39u)];
+    (void)refusal_stage;
     Slot& slot = SlotFor(packet, stamp);
     if (slot.has_b) {
         ++counters.b_evicted;
     } else {
         slot.b = entry;
         slot.has_b = true;
+        ScoreOracle(slot);
     }
 }
 
@@ -701,6 +851,7 @@ void Report() {
             p.t.pointer_equal += found && slot->r.found == slot->b.pipeline;
             p.t.begins_equal += slot->r.begins == slot->b.begins;
             p.t.key_equal += slot->b.has_key && slot->r.key_hash == slot->b.key_hash;
+            p.t.oracle_ok += slot->b.oracle_match != 0;
         }
         pass_index[p.t.pass] = passes.size() - 1;
     }
@@ -884,6 +1035,10 @@ void Report() {
         }
         ++counters.candidate_passes;
         counters.candidate_draws += t.draws;
+        counters.candidate_oracle_draws += t.oracle_ok;
+        if (t.oracle_ok == t.joined) {
+            ++counters.candidate_oracle_passes;
+        }
         if (t.pointer_equal != t.joined) {
             ++counters.fallback_passes;
             counters.fallback_draws += t.draws - t.pointer_equal;
@@ -987,6 +1142,125 @@ void Report() {
                 pct(begins_equal, joined), (unsigned long long)inversions,
                 (unsigned long long)counters.no_record,
                 (unsigned long long)counters.no_stage_b);
+    const auto refusal = [&](ShaderV2::ReadyRefusal reason) {
+        return counters.refusal[u32(reason)];
+    };
+    u64 refusal_other = 0;
+    for (u32 i = 0; i < u32(ShaderV2::ReadyRefusal::Count); ++i) {
+        refusal_other += counters.refusal[i];
+    }
+    refusal_other -= refusal(ShaderV2::ReadyRefusal::None) +
+                     refusal(ShaderV2::ReadyRefusal::Unknown) +
+                     refusal(ShaderV2::ReadyRefusal::Motion) +
+                     refusal(ShaderV2::ReadyRefusal::Indirect) +
+                     refusal(ShaderV2::ReadyRefusal::Injection) +
+                     refusal(ShaderV2::ReadyRefusal::RowTessellation) +
+                     refusal(ShaderV2::ReadyRefusal::GateCe) +
+                     refusal(ShaderV2::ReadyRefusal::GateUnbacked) +
+                     refusal(ShaderV2::ReadyRefusal::GateGnm);
+    std::printf("  stage B pair choice: Ready %llu, plain %llu, table %llu (pulled %llu, flat "
+                "%llu, modpush %llu, no v2 stage %llu); Ready gates: motion %llu, indirect %llu, "
+                "injection %llu, rect/quad %llu, ce %llu, unbacked %llu, gnm %llu, none %llu, "
+                "unknown %llu, other %llu\n",
+                (unsigned long long)counters.variant_ready,
+                (unsigned long long)counters.variant_plain,
+                (unsigned long long)counters.variant_table,
+                (unsigned long long)counters.variant_pulled,
+                (unsigned long long)counters.variant_flat,
+                (unsigned long long)counters.variant_modpush,
+                (unsigned long long)counters.variant_no_v2,
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::Motion),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::Indirect),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::Injection),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::RowTessellation),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::GateCe),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::GateUnbacked),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::GateGnm),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::None),
+                (unsigned long long)refusal(ShaderV2::ReadyRefusal::Unknown),
+                (unsigned long long)refusal_other);
+    // The classes `other` above is made of: the refusals the pair-choice line does not name. A
+    // nonzero entry says which gate kept a draw off the Ready pair; an all-zero list would mean
+    // the line's other count is a stale enum, not a class.
+    struct RefusalName {
+        ShaderV2::ReadyRefusal reason;
+        const char* name;
+    };
+    static constexpr RefusalName kOtherRefusals[] = {
+        {ShaderV2::ReadyRefusal::NotV2, "not_v2"},
+        {ShaderV2::ReadyRefusal::StageMode, "stage_mode"},
+        {ShaderV2::ReadyRefusal::MissingStage, "missing_stage"},
+        {ShaderV2::ReadyRefusal::VsState, "vs_state"},
+        {ShaderV2::ReadyRefusal::FsState, "fs_state"},
+        {ShaderV2::ReadyRefusal::Table, "table"},
+        {ShaderV2::ReadyRefusal::ReadyUnavailable, "ready_unavailable"},
+        {ShaderV2::ReadyRefusal::NotAllowed, "not_allowed"},
+        {ShaderV2::ReadyRefusal::KnownBad, "known_bad"},
+        {ShaderV2::ReadyRefusal::NoModule, "no_module"},
+        {ShaderV2::ReadyRefusal::ReadyMode, "ready_mode"},
+        {ShaderV2::ReadyRefusal::ReadyResource, "ready_resource"},
+        {ShaderV2::ReadyRefusal::ReadyMemory, "ready_memory"},
+        {ShaderV2::ReadyRefusal::ReadyDynamic, "ready_dynamic"},
+        {ShaderV2::ReadyRefusal::ReadySharpSource, "ready_sharp_source"},
+        {ShaderV2::ReadyRefusal::Invalid, "invalid"},
+        {ShaderV2::ReadyRefusal::ModuleOther, "module_other"},
+        {ShaderV2::ReadyRefusal::GateImages, "gate_images"},
+        {ShaderV2::ReadyRefusal::GateSceneMipBias, "gate_scene_mip_bias"},
+        {ShaderV2::ReadyRefusal::GatePending, "gate_pending"},
+        {ShaderV2::ReadyRefusal::GateRecordUnready, "gate_record_unready"},
+        {ShaderV2::ReadyRefusal::GateContext, "gate_context"},
+        {ShaderV2::ReadyRefusal::PublishedImageless, "published_imageless"},
+        {ShaderV2::ReadyRefusal::NotAttempted, "not_attempted"},
+    };
+    std::printf("  Ready gates (other):");
+    bool any_other = false;
+    for (const RefusalName& entry : kOtherRefusals) {
+        const u64 value = refusal(entry.reason);
+        if (value != 0) {
+            std::printf(" %s %llu", entry.name, (unsigned long long)value);
+            any_other = true;
+        }
+    }
+    std::printf("%s\n", any_other ? "" : " none");
+    std::printf("  record class: %llu draws (Ready pair %llu, published plain/table %llu, "
+                "admission plain %llu)\n",
+                (unsigned long long)(counters.record_class_ready + counters.record_class_plain +
+                                     counters.record_class_admission),
+                (unsigned long long)counters.record_class_ready,
+                (unsigned long long)counters.record_class_plain,
+                (unsigned long long)counters.record_class_admission);
+    // The oracle: stage B's own answer for the draw, read when the two sides join. `key equal` is
+    // the record's key rebuilt with that answer; the residual is what even the answer cannot name
+    // (the plain variant's state when the publication never held it, a stage mode, a resource gate).
+    std::printf("  stage B oracle (BB_V2_READY_DRAW_POOL, step 3 replaces it): %llu draws "
+                "(Ready pair %llu, non-Ready %llu; answer from the draw slot %llu, from the "
+                "stage B entry %llu); record key with the answer equal %llu, differs %llu "
+                "(%.2f%% equal)\n",
+                (unsigned long long)(counters.oracle_allowed + counters.oracle_refused),
+                (unsigned long long)counters.oracle_allowed,
+                (unsigned long long)counters.oracle_refused,
+                (unsigned long long)counters.oracle_from_slot,
+                (unsigned long long)counters.oracle_from_entry,
+                (unsigned long long)counters.oracle_key_equal,
+                (unsigned long long)counters.oracle_key_differs,
+                pct(counters.oracle_key_equal,
+                    counters.oracle_key_equal + counters.oracle_key_differs));
+    if (counters.oracle_key_differs != 0) {
+        std::printf("  oracle residual by ReadyRefusal:");
+        bool any = false;
+        for (const RefusalName& entry : kOtherRefusals) {
+            const u64 value = counters.oracle_residual[u32(entry.reason)];
+            if (value != 0) {
+                std::printf(" %s %llu", entry.name, (unsigned long long)value);
+                any = true;
+            }
+        }
+        const u64 unknown = counters.oracle_residual[u32(ShaderV2::ReadyRefusal::Unknown)];
+        if (unknown != 0) {
+            std::printf(" unknown %llu", (unsigned long long)unknown);
+        }
+        std::printf("%s\n", any || unknown != 0 ? "" : " none");
+    }
     std::printf("  Ready record %llu draws; pipeline search: hit %llu, missing %llu, lock busy "
                 "%llu, not Ready %llu, no cache %llu; cost %.1f ns/draw producer, %.1f ns/draw "
                 "search; slot ring evictions %llu record, %llu stage B\n",
@@ -1010,6 +1284,12 @@ void Report() {
                 (unsigned long long)counters.class_draws,
                 (unsigned long long)counters.fallback_passes,
                 (unsigned long long)counters.fallback_draws);
+    std::printf("  candidate with the stage B oracle: passes %llu (%.1f%% of candidate), %llu "
+                "draws (%.2f%% of candidate draws); key named stage B exactly\n",
+                (unsigned long long)counters.candidate_oracle_passes,
+                pct(counters.candidate_oracle_passes, counters.candidate_passes),
+                (unsigned long long)counters.candidate_oracle_draws,
+                pct(counters.candidate_oracle_draws, counters.candidate_draws));
     std::printf("  in class: key hash differs %llu draws; keys with two stage B pipelines %llu "
                 "(%llu draws)\n",
                 (unsigned long long)counters.class_key_diff,

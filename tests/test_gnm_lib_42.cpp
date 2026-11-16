@@ -12,6 +12,7 @@
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "platform/gnm/gnm.h"
+#include "shader/abi_v2/bindings.h"
 #include "shim/fast_entry_hook.h"
 
 #include <array>
@@ -355,6 +356,69 @@ int main() {
               "setUserData/Gfx4S# one-shot provenance ticket failed");
     }
     BbGnmReady::ResetForTest();
+
+    // 5. The pair gate's chosen-variant publication (BB_GNM_READY_CAPTURE_KEY / draw pool): the
+    // record looks it up by (program address, stage, draw conditions, class); the Ready and the
+    // non-Ready variant of the same conditions are kept apart (the oracle picks one), a repeated
+    // choice of a class replaces that class only, and motion stays apart from the record's lookup.
+    {
+        constexpr u64 kAddr = 0x1e0010000ull;
+        constexpr u32 kVs = 3; // Shader::SwStage::Vertex (runtime_info.h's table)
+        const u32 cond = 0x01u | BbGnmReady::kChosenHasPs;
+        BbGnmReady::ChosenStageInfo plain{};
+        plain.pgm_addr = kAddr;
+        plain.pgm_hash = 0x1111;
+        plain.stage_state = 0x22;
+        plain.stage_hash = 0x33;
+        plain.sw_stage = kVs;
+        plain.v2_bits = 1u << kVs;
+        plain.conditions = cond;
+        BbGnmReady::PublishChosenStage(plain);
+        BbGnmReady::ChosenStageInfo out{};
+        Check(BbGnmReady::PublishedChosenStage(kAddr, kVs, cond, false, out) &&
+                  out.stage_hash == 0x33 && out.flags == 0,
+              "the plain variant is published for its conditions and class");
+        BbGnmReady::ChosenStageInfo other_conditions{};
+        Check(!BbGnmReady::PublishedChosenStage(kAddr, kVs, 0x02u, false, other_conditions),
+              "the variant is not published for another primitive");
+        Check(!BbGnmReady::PublishedChosenStage(kAddr, kVs, cond, true, other_conditions),
+              "the plain variant is not published as the Ready class");
+        BbGnmReady::ChosenStageInfo ready = plain;
+        ready.stage_hash = 0x44;
+        ready.v2_bits = (1u << kVs) | Shader::AbiV2::ReadyStageBit;
+        ready.flags = BbGnmReady::kStageReady;
+        ready.stage_state = 0x55;
+        BbGnmReady::PublishChosenStage(ready);
+        Check(BbGnmReady::PublishedChosenStage(kAddr, kVs, cond, true, out) &&
+                  out.stage_hash == 0x44 &&
+                  (out.v2_bits & Shader::AbiV2::ReadyStageBit) != 0 && out.stage_state == 0x55,
+              "the Ready variant of the same conditions is published beside the plain one");
+        Check(BbGnmReady::PublishedChosenStage(kAddr, kVs, cond, false, out) &&
+                  out.stage_hash == 0x33,
+              "publishing the Ready class leaves the plain class in place");
+        ready.stage_hash = 0x47;
+        BbGnmReady::PublishChosenStage(ready);
+        Check(BbGnmReady::PublishedChosenStage(kAddr, kVs, cond, true, out) &&
+                  out.stage_hash == 0x47,
+              "a repeated choice of the same class replaces that class");
+        BbGnmReady::ChosenStageInfo motion = ready;
+        motion.stage_hash = 0x66;
+        motion.stage_state = 0x77;
+        motion.v2_bits = 1u << kVs;
+        motion.flags = 0;
+        motion.conditions = cond | BbGnmReady::kChosenMotion;
+        BbGnmReady::PublishChosenStage(motion);
+        Check(BbGnmReady::PublishedChosenStage(kAddr, kVs, cond, true, out) &&
+                  out.stage_hash == 0x47,
+              "the record's non-motion lookup keeps the non-motion variant");
+        Check(BbGnmReady::PublishedChosenStage(kAddr, kVs, cond | BbGnmReady::kChosenMotion, false,
+                                               out) &&
+                  out.stage_hash == 0x66,
+              "the motion variant is published under its own conditions and class");
+        BbGnmReady::ResetForTest();
+        Check(!BbGnmReady::PublishedChosenStage(kAddr, kVs, cond, false, out),
+              "ResetForTest clears the chosen-variant table");
+    }
 
 #if defined(__linux__)
     TlsCheckState tls{};
