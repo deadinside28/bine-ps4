@@ -352,6 +352,10 @@ u32 DiffFields(const RecordKey& record, const GraphicsPipelineKey& stage_b, u32&
     if ((known & KfStageHashes) != 0) {
         for (u32 stage = 0; stage < 8; ++stage) {
             if ((record.admitted & (1u << stage)) == 0) {
+                // The pipeline key names a stage the record does not: the key cannot be equal.
+                if (stage_b.stage_hashes[stage] != 0) {
+                    diff |= KfStageHashes;
+                }
                 continue;
             }
             if (record.key.stage_hashes[stage] != stage_b.stage_hashes[stage]) {
@@ -433,6 +437,12 @@ u32 DiffFields(const RecordKey& record, const GraphicsPipelineKey& stage_b, u32&
 
 void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
     ++counters.joined;
+    // The class 2b denominator is every draw stage B took on the Ready path, including the ones
+    // the record cannot name: a missing record is a miss of the key capture, not an exclusion.
+    const bool b_ready = (stage_b.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+    if (b_ready) {
+        ++counters.stage_b_ready;
+    }
     if (!record.valid) {
         ++counters.no_record;
         // A stage the pipeline names without an admission slot is a Ready-capture coverage hole,
@@ -449,12 +459,15 @@ void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
     }
     u32 known = 0;
     const u32 diff = DiffFields(record, stage_b, known);
-    const bool b_ready = (stage_b.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
-    if (b_ready) {
-        ++counters.stage_b_ready;
-        if (diff == 0) {
-            ++counters.stage_b_ready_equal;
+    // The record is valid but may still omit a stage the key names; DiffFields counts that as a
+    // mismatch, and the stage table gets the coverage hole.
+    for (u32 stage = 0; stage < 8; ++stage) {
+        if (stage_b.stage_hashes[stage] != 0 && (record.admitted & (1u << stage)) == 0) {
+            ++counters.stage_no_slot[stage];
         }
+    }
+    if (b_ready && diff == 0) {
+        ++counters.stage_b_ready_equal;
     }
     for (u32 field = 0; field < KfCount; ++field) {
         if ((known & (1u << field)) == 0) {
@@ -503,15 +516,17 @@ void Report() {
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };
-    std::printf("Ready key shadow: %llu draws joined, %.2f%% with an admission record; full key "
-                "equal %.2f%% of those (draws with motion %llu); among stage B Ready keys %.2f%% "
-                "(%llu joined)\n",
+    std::printf("Ready key shadow: %llu draws joined, %.2f%% with an admission record (%llu "
+                "without); full key equal %.2f%% of those (draws with motion %llu); among stage B "
+                "Ready keys %.2f%% (%llu joined, %llu equal)\n",
                 (unsigned long long)counters.joined,
                 pct(counters.joined - counters.no_record, counters.joined),
+                (unsigned long long)counters.no_record,
                 pct(counters.full_equal, counters.joined - counters.no_record),
                 (unsigned long long)counters.motion,
                 pct(counters.stage_b_ready_equal, counters.stage_b_ready),
-                (unsigned long long)counters.stage_b_ready);
+                (unsigned long long)counters.stage_b_ready,
+                (unsigned long long)counters.stage_b_ready_equal);
     std::printf("  per field (compared/differ):");
     for (u32 field = 0; field < KfCount; ++field) {
         if (counters.compared[field] == 0) {
@@ -521,7 +536,7 @@ void Report() {
                     (unsigned long long)counters.compared[field],
                     (unsigned long long)counters.differ[field]);
     }
-    std::printf("\n  stages (hash equal/differ, stage B named without a record):");
+    std::printf("\n  stages (hash equal/differ, stage B named and the record omitted it):");
     static constexpr const char* kStageNames[] = {"fs", "tcs", "tes", "vs", "gs", "cs", "?", "?"};
     for (u32 stage = 0; stage < 8; ++stage) {
         if (counters.stage_compared[stage] == 0 && counters.stage_no_slot[stage] == 0) {

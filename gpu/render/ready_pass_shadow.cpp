@@ -524,7 +524,9 @@ void CompareLocked(Slot& slot) {
     }
 
     AddPipelineKeys(r, b);
-    if (r.key.valid && b.has_key != 0) {
+    // Every joined draw whose stage B key is known is compared, with or without a record: a
+    // missing record is a miss of the key capture, not a draw to hide from the denominator.
+    if (b.has_key != 0) {
         ReadyKeyShadow::NoteJoin(r.key, b.key);
     }
 }
@@ -816,7 +818,9 @@ void Register() {
         return;
     }
     const bool key = ReadyKeyShadow::Enabled();
-    BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent, &InsertPortTask, key);
+    // The port task channel exists for the key comparison; the pass-only mode keeps its old
+    // stream and does not take the ring lock on the command processor's thread.
+    BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent, key ? &InsertPortTask : nullptr, key);
     std::printf("Ready pass shadow: recording passes from the libGnm fold and stage B "
                 "(BB_GNM_READY_CAPTURE_PASS=shadow); pipeline key comparison %s\n",
                 key ? "on (BB_GNM_READY_CAPTURE_KEY=shadow)" : "off");
