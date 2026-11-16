@@ -17,6 +17,10 @@ namespace BbLayer::WriteTraps {
 enum Reason : unsigned {
     Mirror = 1, ///< a VRAM copy of the page (the layer's memory module)
     Image = 2,  ///< an image made from the page (the texture cache)
+    /// A 64 KiB chunk holding the SRT words of Ready draws (BB_V2_READY_TRAP_TABLES, Ready
+    /// tables in the game's resource cache); its owner waits for the draws that read the chunk
+    /// and lifts it on the first write (render/v2_ready_table_traps.cpp).
+    Table = 4,
     /// The writer census's sampled page (BB_WRITER_CENSUS): read-only, lifted on its first fault.
     WriterCensus = 8,
     /// Reads too: occlusion counters, until the game's first access after an event there

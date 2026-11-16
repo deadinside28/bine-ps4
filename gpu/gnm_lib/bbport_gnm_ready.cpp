@@ -23,6 +23,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
+#include "render/v2_ready_table_traps.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
@@ -499,6 +500,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     }
 
     ChunkList draw_chunks;
+    // BB_V2_READY_TRAP_TABLES: the chunks named by an intercepted UD pair (the draw's SRT words
+    // that came through libGnm); arm them before the admission test, so a write of the game's
+    // own into the table contents faults instead of landing unseen.
+    ChunkList lib_chunks;
+    static const bool trap_tables = Vulkan::V2ReadyTableTraps::Enabled();
     const u16 vs_valid_ud = have_vs ? ValidUdMask(m, kVsBlock + kStageHeaderWords) : 0;
     const u16 ps_valid_ud = have_ps ? ValidUdMask(m, kPsBlock + kStageHeaderWords) : 0;
     const bool census = Vulkan::V2ReadyCensus::Enabled();
@@ -532,10 +538,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     if (!draw_chunks.Add(table, sizeof(u32))) {
                         return false;
                     }
+                    const bool lib = (lib_mask & (3u << src)) == (3u << src);
+                    if (trap_tables && lib) {
+                        // Best-effort: a full list must not refuse a draw.
+                        (void)lib_chunks.Add(table, sizeof(u32));
+                    }
                     // BB_V2_READY_CENSUS: which SRT word each 64 KiB chunk comes from, and
                     // whether the UD pair naming it was written by an intercepted libGnm call.
                     if (census && census_count < kMaxCensusEntries) {
-                        const bool lib = (lib_mask & (3u << src)) == (3u << src);
                         census_entries[census_count++] = Vulkan::V2ReadyCensus::UntrappedEntry{
                             .table_addr = table,
                             .chunk_addr = table & ~u64{0xFFFF},
@@ -563,6 +573,13 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         if (!collect_chunks(cand.ps_variants[i], ps_ud, ps_valid_ud, m.ps_ud_lib_mask)) {
             g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
             return;
+        }
+    }
+
+    if (trap_tables) {
+        for (u32 i = 0; i < lib_chunks.count; ++i) {
+            Vulkan::V2ReadyTableTraps::Arm(u64(lib_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift,
+                                           u64{1} << BbMem::ChunkEpoch::Shift);
         }
     }
 
@@ -1218,6 +1235,7 @@ void Report() noexcept {
         static_cast<unsigned long long>(s.draws_rejected_stage),
         static_cast<unsigned long long>(s.draws_rejected_unready));
     Vulkan::V2ReadyCensus::Report();
+    Vulkan::V2ReadyTableTraps::Report();
 }
 
 void ResetForTest() noexcept {
