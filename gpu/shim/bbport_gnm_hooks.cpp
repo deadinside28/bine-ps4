@@ -798,8 +798,11 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         }
         u8* s = stubs + i * SlotSize;
         u8* counter = counters + i * CounterStride;
+        // The capture needs the draws (their arguments mark the record) and the state setters
+        // that are fold points in state-only buffers; every other packet is folded from the
+        // stream between them.
         const bool want_shadow = shadow && e.cb_method &&
-            (ready_probe || capture_only || BbGnmShadow::WantsOffset(e.offset));
+            (ready_probe || BbGnmShadow::WantsOffset(e.offset));
         shadow_entry[i] = want_shadow ? 1 : 0;
         // The census needs one command buffer method's exit: the allocation's block address.
         const bool want_census = hot_consts_census && e.offset == 0x10760c0;
