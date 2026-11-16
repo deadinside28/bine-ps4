@@ -829,36 +829,49 @@ bool NeedsEpochSync() noexcept {
     return expected != s.current_epoch.load(std::memory_order_acquire);
 }
 
-bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq) noexcept {
-    if (!Available() || ContextUnavailable()) {
+bool RecordAllowed(u64 ready_inv_epoch, u64 ready_req_seq,
+                   std::string_view* out_reason) noexcept {
+    const auto fail = [&](std::string_view reason) {
+        if (out_reason != nullptr) {
+            *out_reason = reason;
+        }
         return false;
+    };
+    if (!Available() || ContextUnavailable()) {
+        return fail("context_unavailable");
     }
     State& s = *state;
     if (ready_inv_epoch == 0 ||
         s.invalidation_epoch.load(std::memory_order_acquire) != ready_inv_epoch) {
-        return false;
+        return fail("epoch");
     }
     if (ready_req_seq != 0 &&
         s.published_seq.load(std::memory_order_acquire) < ready_req_seq) {
-        return false;
+        return fail("sequence");
     }
     return true;
 }
 
 bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
-                   u64 ready_req_seq) noexcept {
-    if (!RecordAllowed(ready_inv_epoch, ready_req_seq)) {
+                   u64 ready_req_seq, std::string_view* out_reason) noexcept {
+    if (!RecordAllowed(ready_inv_epoch, ready_req_seq, out_reason)) {
         return false;
     }
     State& s = *state;
     if (pipeline.UsesReadyImages() &&
         std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0xffu) >= 5 && SceneMipBiasActive()) {
+        if (out_reason != nullptr) {
+            *out_reason = "scene_mip_bias";
+        }
         return false;
     }
     if (s.has_unready_programs.load(std::memory_order_acquire)) {
         std::scoped_lock lock{s.mutex};
         for (const auto* stage : pipeline.GetStages()) {
             if (stage != nullptr && s.unready_programs.contains(stage->pgm_hash)) {
+                if (out_reason != nullptr) {
+                    *out_reason = "program_unready";
+                }
                 return false;
             }
         }

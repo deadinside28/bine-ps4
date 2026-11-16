@@ -145,6 +145,12 @@ struct PipelineSelection {
     std::array<std::array<u32, 16>, MaxShaderStages> v2_ready_root_bytes{};
     bool v2_ready_has_images = false;
     std::array<float, 16> v2_mod_params{};
+    /// BB_V2_READY_CENSUS: why the pair gate did not produce a Ready pipeline (set by
+    /// TryV2Stages; copied to the GraphicsPipeline at construction).
+    ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
+    u8 ready_refusal_stage = 0xFF;
+    /// The ready_resource sub-class behind `ready_refusal` (ReadyResourceDetail; 0 = none).
+    u8 ready_refusal_detail = 0;
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
@@ -407,12 +413,14 @@ private:
     const V2ProgramModule* ReadyModule(const Shader::Info& info, std::span<const u32> code,
         u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
         const GcnV2::Spirv::FragmentStageInfo* fragment,
-        const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key);
+        const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key,
+        ShaderV2::ReadyRefusal* refusal = nullptr);
     /// ReadyModule of a vertex program, as its pulled form first (BB_V2_READY_VERTEX_PULL,
     /// pipeline_compile_ready.cpp); `pulled` says which one was found.
     const V2ProgramModule* ReadyVertexModule(const Shader::Info& info, std::span<const u32> code,
         u64 state, const GcnV2::Spirv::VertexStageInfo& vertex,
-        const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key, bool& pulled);
+        const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key, bool& pulled,
+        ShaderV2::ReadyRefusal* refusal = nullptr);
     /// The pair half of the v2 gate: both modules exist and are compatible with this draw, so
     /// the selection swaps them in and marks the pipeline key. Counts refusals by reason.
     void TryV2Stages(PipelineSelection& bine_sel);

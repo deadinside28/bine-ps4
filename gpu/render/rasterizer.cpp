@@ -24,6 +24,7 @@
 #include "render/v2_table.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_series.h"
 #include "render/pass_mt.h"
@@ -507,9 +508,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
             V2Ready::PreparePass(*this);
         }
+        std::string_view bine_record_reason;
         const bool ok = V2Ready::Available() &&
-                        V2Ready::RecordAllowed(*pipeline, ready_inv_epoch, ready_req_seq);
+                        V2Ready::RecordAllowed(*pipeline, ready_inv_epoch, ready_req_seq,
+                                               &bine_record_reason);
         if (!ok) {
+            V2ReadyCensus::NoteRecordFallback(bine_record_reason);
             if (const GraphicsPipeline* fb = pipeline->NonReadyFallback()) {
                 V2Ready::NoteRecordFallback();
                 pipeline = fb;
