@@ -1640,7 +1640,7 @@ bool PreparePass(Rasterizer& rasterizer) {
     // BB_V2_READY_B_STEP_GATE: each step runs only when its own cheap flag (an atomic or the
     // layer's pending bit) says it has work. The flags stay set until the step consumes them, so
     // a skipped step is retried by the next PreparePass; no work is lost.
-    static const bool step_gate = bb_env_on("BB_V2_READY_B_STEP_GATE");
+    static const bool step_gate = bb_env_int("BB_V2_READY_B_STEP_GATE", 1) != 0;
     // The gate's mip-bias flag is per-frame state, not a table step: PublishReadyResources used
     // to set it on every call, and its steps may now be skipped.
     rasterizer.UpdateReadyMipBias();

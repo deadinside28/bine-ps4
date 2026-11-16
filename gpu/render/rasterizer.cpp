@@ -510,7 +510,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5) {
                 UpdateReadyMipBias();
             }
-            static const bool gate_defer = bb_env_on("BB_V2_READY_B_GATE_DEFER");
+            static const bool gate_defer = bb_env_int("BB_V2_READY_B_GATE_DEFER", 1) != 0;
             const bool epoch = V2Ready::NeedsEpochSync();
             const bool pending = V2Ready::HasPendingWork();
             // What this draw must have published before its own BindResources: the tables its
@@ -702,7 +702,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // BB_V2_READY_B_COUNTERS: the vertex sub-phases cost nothing in the normal build.
     V2Ready::DrawPhases* const vtx_cpu =
         V2Ready::PrepareCountersEnabled() ? &ready_cpu : nullptr;
-    static const bool vertex_trim = bb_env_on("BB_V2_READY_B_VERTEX_TRIM");
+    static const bool vertex_trim = bb_env_int("BB_V2_READY_B_VERTEX_TRIM", 1) != 0;
 
     // BB_V2_READY_VERTEX_PULL: the vertex module loads its attributes itself; no vertex buffer
     // is resolved, bound or noted for this draw.
