@@ -1,0 +1,592 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: BB_GNM_READY_CAPTURE_KEY=shadow, stage 2b-1: the GraphicsPipelineKey from the record.
+//
+// The fold's PassDraw carries the draw's tracked registers (the same words the command processor
+// folds) and the admission slot carries the published stages (program hash, draw state, fetch V#s,
+// module flags, MRT mask). This file rebuilds the key's fixed-function half from those words with
+// the formulas of PipelineCache::RefreshGraphicsKey/FillColorTargets, names the stage hashes from
+// the admission record, and compares the result with the key of the pipeline stage B selected for
+// the same packet. Fields the recording cannot name (the upscaler's motion choice, attribute
+// formats without dynamic vertex input, the mixed-sample device fixup) are left out of the
+// comparison and reported as such.
+
+#include "render/ready_key_shadow.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <x86intrin.h>
+#endif
+
+#include "gcn/regs.h"
+#include "gnm_lib/bbport_gnm_ready.h"
+#include "render/pipeline_store.h"
+#include "render/shader_v2.h"
+#include "shader/abi_v2/bindings.h"
+#include "shader/abi_v2/mod_params.h"
+#include "shader/info.h"
+#include "shim/bb_env.h"
+
+extern "C" uint64_t runtime_tsc_frequency(void);
+
+namespace Vulkan::ReadyKeyShadow {
+namespace {
+
+#if !defined(__x86_64__) && !defined(_M_X64)
+inline std::uint64_t __rdtsc() {
+    return 0;
+}
+#endif
+
+/// The record's words are the register file's raw dwords; a register struct is a bitfield view of
+/// one (CB_COLORn is 15 words, of which the record tracks the first 11).
+template <typename T>
+T FromWord(u32 word) {
+    T out{};
+    static_assert(sizeof(T) == sizeof(word));
+    std::memcpy(&out, &word, sizeof(out));
+    return out;
+}
+
+Gcn::ColorBuffer ColorTarget(const BbGnmShadow::PassDraw& draw, u32 index) {
+    Gcn::ColorBuffer out{};
+    static_assert(sizeof(Gcn::ColorBuffer) == 15 * sizeof(u32),
+                  "CB_COLORn is 15 registers; the record tracks the first 11");
+    std::memcpy(&out, draw.color.data() + index * 11, 11 * sizeof(u32));
+    return out;
+}
+
+Gcn::DepthBuffer DepthTarget(const BbGnmShadow::PassDraw& draw) {
+    Gcn::DepthBuffer out{};
+    static_assert(sizeof(Gcn::DepthBuffer) == 8 * sizeof(u32), "DB_Z_INFO..DB_DEPTH_SLICE");
+    std::memcpy(&out, draw.depth.data(), sizeof(out));
+    return out;
+}
+
+struct Counters {
+    u64 joined = 0;
+    u64 no_record = 0;
+    u64 full_equal = 0;
+    u64 full_diff = 0;
+    u64 motion = 0;
+    u64 stage_b_ready = 0; ///< stage B's key carries the Ready bit (the class 2b would take)
+    u64 stage_b_ready_equal = 0;
+    std::array<u64, KfCount> compared_ready{};
+    std::array<u64, KfCount> differ_ready{};
+    std::array<u64, KfCount> compared{};
+    std::array<u64, KfCount> differ{};
+    std::array<u64, 8> stage_compared{};
+    std::array<u64, 8> stage_differ{};
+    std::array<u64, 8> stage_no_slot{}; ///< stage B named a hash, the record had no admission
+    u64 builds = 0;
+    u64 build_cycles = 0;
+    // The admission record's shape: how many entries the draw has and which stages they name.
+    // A stage the pipeline key names but no entry does is the record's coverage hole.
+    std::array<u64, 9> stage_count_hist{};
+    std::array<u64, 8> stage_present{};
+    std::array<u64, 8> stage_multi{};
+    struct Sample {
+        u32 admitted = 0;
+        u32 record_v2 = 0;
+        u32 stage_b_v2 = 0;
+        std::array<u64, 6> record_hash{};
+        std::array<u64, 6> stage_b_hash{};
+    };
+    std::array<Sample, 3> samples{};
+    u64 sample_count = 0;
+};
+
+Counters counters;
+
+constexpr const char* kFieldNames[KfCount] = {
+    "stage hashes",      "vertex formats", "patch points",     "color targets",
+    "blend controls",    "write masks",    "CB_SHADER_MASK",   "logic op",
+    "sample counts",     "MRT mask",       "motion vectors",   "v2 stages",
+    "Z format",          "stencil format", "depth clamp",      "depth clip",
+    "clip space",        "provoking vtx",  "prim type",        "polygon mode",
+    "color attachments",
+};
+
+bool EnabledOnce() {
+    const char* const value = bb_env("BB_GNM_READY_CAPTURE_KEY");
+    return value != nullptr && std::strcmp(value, "shadow") == 0;
+}
+
+} // namespace
+
+bool Enabled() {
+    static const bool on = EnabledOnce();
+    return on;
+}
+
+const char* FieldName(u32 index) {
+    return index < KfCount ? kFieldNames[index] : "?";
+}
+
+RecordKey Build(const BbGnmShadow::PassDraw& draw) {
+    RecordKey out;
+    if (!Enabled() || draw.packet == 0) {
+        return out;
+    }
+    const u64 t0 = __rdtsc();
+    ++counters.builds;
+
+    // The admission slot: the stages the draw was admitted with, with the state their module was
+    // compiled for. Only this immutable publication is read, never the shared Shader::Info.
+    std::array<BbGnmReady::AdmittedStageInfo, 8> stages{};
+    u32 stage_count = 0;
+    if (!BbGnmReady::PublishedDrawStages(draw.packet, draw.stamp, stages, stage_count)) {
+        counters.build_cycles += __rdtsc() - t0;
+        return out;
+    }
+    // One variant per stage. The admission can name several (a state or a pulled/plain pair);
+    // stage B's ReadyVertexModule takes the pulled variant when there is one, so prefer it here
+    // instead of letting the last published entry win.
+    std::array<u32, 8> chosen{};
+    std::array<bool, 8> has_chosen{};
+    for (u32 i = 0; i < stage_count; ++i) {
+        const u32 sw_stage = stages[i].sw_stage;
+        if (sw_stage >= 8) {
+            continue;
+        }
+        const bool pulled = (stages[i].flags & BbGnmReady::kStageVertexPulled) != 0;
+        const bool chosen_pulled =
+            has_chosen[sw_stage] &&
+            (stages[chosen[sw_stage]].flags & BbGnmReady::kStageVertexPulled) != 0;
+        if (!has_chosen[sw_stage] || (pulled && !chosen_pulled)) {
+            chosen[sw_stage] = i;
+            has_chosen[sw_stage] = true;
+        }
+    }
+    for (u32 sw_stage = 0; sw_stage < 8; ++sw_stage) {
+        if (!has_chosen[sw_stage]) {
+            continue;
+        }
+        const auto& stage = stages[chosen[sw_stage]];
+        out.key.stage_hashes[sw_stage] = PipelineStore::ShaderV2ModuleKey(
+            ShaderV2::StageHash(stage.pgm_hash, sw_stage, stage.stage_state));
+        out.admitted |= 1u << sw_stage;
+        if (sw_stage == u32(Shader::SwStage::Fragment)) {
+            out.key.mrt_mask = stage.mrt_mask;
+        }
+        const u32 stage_bit = 1u << sw_stage;
+        if ((stage.flags & BbGnmReady::kStageVertexPulled) != 0) {
+            out.key.v2_stages |= Shader::AbiV2::VertexPullStageBit;
+        }
+        out.key.v2_stages |= stage_bit;
+        if ((stage.flags & BbGnmReady::kStageReady) != 0) {
+            out.key.v2_stages |= Shader::AbiV2::ReadyStageBit;
+        }
+        if ((stage.flags & BbGnmReady::kStageFlatUd) != 0) {
+            out.key.v2_stages |= Shader::AbiV2::FlatStageBit(sw_stage);
+        }
+    }
+    {
+        std::array<u32, 8> per_stage{};
+        for (u32 i = 0; i < stage_count; ++i) {
+            const u32 sw_stage = stages[i].sw_stage;
+            if (sw_stage < 8) {
+                ++per_stage[sw_stage];
+            }
+        }
+        ++counters.stage_count_hist[std::min<u32>(stage_count, 8)];
+        for (u32 stage = 0; stage < 8; ++stage) {
+            if (per_stage[stage] != 0) {
+                ++counters.stage_present[stage];
+                if (per_stage[stage] > 1) {
+                    ++counters.stage_multi[stage];
+                }
+            }
+        }
+    }
+    // The table pair is named by both modules; the admission publishes it per stage.
+    const bool table_vs =
+        has_chosen[u32(Shader::SwStage::Vertex)] &&
+        (stages[chosen[u32(Shader::SwStage::Vertex)]].flags & BbGnmReady::kStageTable) != 0;
+    const bool table_ps =
+        has_chosen[u32(Shader::SwStage::Fragment)] &&
+        (stages[chosen[u32(Shader::SwStage::Fragment)]].flags & BbGnmReady::kStageTable) != 0;
+    if (table_vs && table_ps) {
+        out.key.v2_stages |= Shader::AbiV2::TableStageBit;
+    }
+    out.known |= KfStageHashes;
+
+    const auto flags = FromWord<Gcn::ShaderStageEnable>(draw.stage_enable);
+    out.key.patch_control_points = 0;
+    out.known |= KfPatchPoints; // no tessellation in the recorded draws of this port so far
+    if (flags.hs_en) {
+        out.known &= ~KfPatchPoints; // LS_HS_CONFIG is not in the tracked state
+    }
+
+    const Gcn::DepthBuffer db = DepthTarget(draw);
+    const bool db_enabled = db.DepthValid() || db.StencilValid();
+    out.key.stencil_format =
+        db.StencilValid() ? db.stencil_info.format : Gcn::DepthBuffer::StencilFormat::Invalid;
+    out.key.z_format = db.DepthValid() ? db.z_info.format : Gcn::DepthBuffer::ZFormat::Invalid;
+    out.key.depth_samples = db_enabled ? db.NumSamples() : 1;
+    out.key.num_samples = out.key.depth_samples;
+    out.known |= KfZFormat | KfStencilFormat;
+
+    const auto depth_override = FromWord<Gcn::DepthRenderOverride>(draw.depth_render_override);
+    const auto clipper = FromWord<Gcn::ClipperControl>(draw.raster[0]);
+    const auto polygon = FromWord<Gcn::PolygonControl>(draw.raster[1]);
+    out.key.depth_clamp_enable = !depth_override.disable_viewport_clamp;
+    out.key.depth_clip_enable = clipper.ZclipEnable();
+    out.key.clip_space = clipper.clip_space;
+    out.key.provoking_vtx_last = polygon.provoking_vtx_last;
+    out.key.polygon_mode = polygon.PolyMode();
+    out.key.prim_type = Gcn::PrimitiveType(draw.primitive);
+    out.known |= KfDepthClamp | KfDepthClip | KfClipSpace | KfProvoking | KfPrimType |
+                 KfPolygonMode;
+
+    const auto color_control = FromWord<Gcn::ColorControl>(draw.color_control);
+    out.key.logic_op = color_control.rop3;
+    out.key.cb_shader_mask = Gcn::ColorBufferMask{draw.shader_mask};
+    out.known |= KfLogicOp | KfCbShaderMask;
+
+    const auto export_format = FromWord<Gcn::ColorExportFormat>(draw.color_export_format);
+    const auto target_mask = Gcn::ColorBufferMask{draw.color_mask};
+    const bool color_disabled =
+        color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const auto bound = [&](u32 cb) {
+        const Gcn::ColorBuffer cbuf = ColorTarget(draw, cb);
+        return !color_disabled && static_cast<bool>(cbuf) && target_mask.GetMask(cb) != 0;
+    };
+    out.key.num_color_attachments = std::bit_width(out.key.mrt_mask);
+    out.known |= KfMrtMask | KfColorAttachments;
+
+    // PipelineCache::FillColorTargets: the formats and the min/max self-scale of every bound
+    // target, before the fragment stage's exports decide which ones are kept.
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        if (!bound(cb)) {
+            continue;
+        }
+        const Gcn::ColorBuffer cbuf = ColorTarget(draw, cb);
+        auto& target = out.key.color_buffers[cb];
+        target.data_format = cbuf.GetDataFmt();
+        target.num_format = cbuf.GetNumberFmt();
+        target.num_conversion = cbuf.GetNumberConversion();
+        target.export_format = export_format.GetFormat(cb);
+        target.swizzle = cbuf.Swizzle();
+        const auto blend = FromWord<Gcn::BlendControl>(draw.blend[cb]);
+        const bool pick_extreme = blend.color_func == Gcn::BlendControl::BlendFunc::Min ||
+                                  blend.color_func == Gcn::BlendControl::BlendFunc::Max;
+        target.blend_self_scale =
+            blend.enable && !cbuf.info.blend_bypass && pick_extreme &&
+            blend.color_src_factor == Gcn::BlendControl::BlendFactor::SrcColor &&
+            blend.color_dst_factor == Gcn::BlendControl::BlendFactor::DstColor;
+    }
+    // ... and the targets the fragment stage does not write are dropped.
+    u8 color_samples = 0;
+    bool uniform_color_samples = true;
+    for (u32 cb = 0; cb < out.key.num_color_attachments; ++cb) {
+        if (!bound(cb)) {
+            continue;
+        }
+        if ((out.key.mrt_mask & (1u << cb)) == 0) {
+            std::memset(&out.key.color_buffers[cb], 0, sizeof(Shader::PsColorBuffer));
+            continue;
+        }
+        const Gcn::ColorBuffer cbuf = ColorTarget(draw, cb);
+        const auto blend = FromWord<Gcn::BlendControl>(draw.blend[cb]);
+        if (blend.enable && !cbuf.info.blend_bypass) {
+            out.key.blend_controls[cb] = blend;
+        }
+        out.key.write_masks[cb] = vk::ColorComponentFlags{
+            out.key.color_buffers[cb].swizzle.ApplyMask(target_mask.GetMask(cb))};
+        const u8 previous = std::exchange(color_samples, u8(cbuf.NumSamples()));
+        if (previous != 0 && previous != color_samples) {
+            uniform_color_samples = false;
+        }
+        out.key.color_samples[cb] = color_samples;
+        out.key.num_samples = std::max(out.key.num_samples, color_samples);
+    }
+    out.known |= KfColorTargets | KfBlendControls | KfWriteMasks;
+    // The mixed-sample device fixup is the one thing in the sample counts the record cannot know:
+    // it applies only when the targets disagree with each other or with the depth buffer.
+    if (color_samples == 0 ||
+        (uniform_color_samples && color_samples == out.key.depth_samples)) {
+        out.known |= KfSamples;
+    }
+    if (color_samples != 0 && !uniform_color_samples) {
+        out.key.color_samples.fill(out.key.depth_samples);
+        out.key.num_samples = out.key.depth_samples;
+    }
+
+    // The motion attachment is the upscaler's selection on stage B (a vertex buffer shape rule),
+    // not a register: neither the mask nor the exports can be named from the record.
+    out.known &= ~KfMotionVectors;
+    out.known |= KfV2Stages; // the injection flag is host-side and masked in the comparison
+    out.valid = true;
+    counters.build_cycles += __rdtsc() - t0;
+    return out;
+}
+
+u32 DiffFields(const RecordKey& record, const GraphicsPipelineKey& stage_b, u32& known) {
+    known = record.known;
+    // A motion draw adds an attachment the record has no register for; its key fields are not
+    // comparable (counted, not hidden).
+    if (stage_b.motion_vectors != 0) {
+        known &= ~(KfMrtMask | KfColorAttachments | KfColorTargets | KfWriteMasks | KfBlendControls |
+                   KfSamples);
+    }
+    // Without dynamic vertex input the pipeline is specialized on the attribute formats: only
+    // knowable from the fetch V#s and the device feature, so it is compared only when stage B
+    // declares none (the dynamic-input path leaves them zero).
+    const bool any_format = std::any_of(stage_b.vertex_buffer_formats.begin(),
+                                        stage_b.vertex_buffer_formats.end(),
+                                        [](vk::Format f) { return f != vk::Format::eUndefined; });
+    if (any_format) {
+        known &= ~KfVertexFormats;
+    } else {
+        known |= KfVertexFormats;
+    }
+
+    u32 diff = 0;
+    if ((known & KfStageHashes) != 0) {
+        for (u32 stage = 0; stage < 8; ++stage) {
+            if ((record.admitted & (1u << stage)) == 0) {
+                // The pipeline key names a stage the record does not: the key cannot be equal.
+                if (stage_b.stage_hashes[stage] != 0) {
+                    diff |= KfStageHashes;
+                }
+                continue;
+            }
+            if (record.key.stage_hashes[stage] != stage_b.stage_hashes[stage]) {
+                diff |= KfStageHashes;
+            }
+        }
+    }
+    if ((known & KfVertexFormats) != 0 &&
+        record.key.vertex_buffer_formats != stage_b.vertex_buffer_formats) {
+        diff |= KfVertexFormats;
+    }
+    if ((known & KfPatchPoints) != 0 &&
+        record.key.patch_control_points != stage_b.patch_control_points) {
+        diff |= KfPatchPoints;
+    }
+    if ((known & KfColorAttachments) != 0 &&
+        record.key.num_color_attachments != stage_b.num_color_attachments) {
+        diff |= KfColorAttachments;
+    }
+    if ((known & KfMrtMask) != 0 && record.key.mrt_mask != stage_b.mrt_mask) {
+        diff |= KfMrtMask;
+    }
+    if ((known & KfColorTargets) != 0 && record.key.color_buffers != stage_b.color_buffers) {
+        diff |= KfColorTargets;
+    }
+    if ((known & KfBlendControls) != 0 &&
+        record.key.blend_controls != stage_b.blend_controls) {
+        diff |= KfBlendControls;
+    }
+    if ((known & KfWriteMasks) != 0 && record.key.write_masks != stage_b.write_masks) {
+        diff |= KfWriteMasks;
+    }
+    if ((known & KfCbShaderMask) != 0 &&
+        record.key.cb_shader_mask.raw != stage_b.cb_shader_mask.raw) {
+        diff |= KfCbShaderMask;
+    }
+    if ((known & KfLogicOp) != 0 && record.key.logic_op != stage_b.logic_op) {
+        diff |= KfLogicOp;
+    }
+    if ((known & KfSamples) != 0 &&
+        (record.key.num_samples != stage_b.num_samples ||
+         record.key.depth_samples != stage_b.depth_samples ||
+         record.key.color_samples != stage_b.color_samples)) {
+        diff |= KfSamples;
+    }
+    if ((known & KfV2Stages) != 0) {
+        constexpr u32 kMask =
+            ~(Shader::AbiV2::ModPushStageBit); // the injection is host-side, unseen by the record
+        if ((record.key.v2_stages & kMask) != (stage_b.v2_stages & kMask)) {
+            diff |= KfV2Stages;
+        }
+    }
+    if ((known & KfZFormat) != 0 && record.key.z_format != stage_b.z_format) {
+        diff |= KfZFormat;
+    }
+    if ((known & KfStencilFormat) != 0 && record.key.stencil_format != stage_b.stencil_format) {
+        diff |= KfStencilFormat;
+    }
+    if ((known & KfDepthClamp) != 0 && record.key.depth_clamp_enable != stage_b.depth_clamp_enable) {
+        diff |= KfDepthClamp;
+    }
+    if ((known & KfDepthClip) != 0 && record.key.depth_clip_enable != stage_b.depth_clip_enable) {
+        diff |= KfDepthClip;
+    }
+    if ((known & KfClipSpace) != 0 && record.key.clip_space != stage_b.clip_space) {
+        diff |= KfClipSpace;
+    }
+    if ((known & KfProvoking) != 0 && record.key.provoking_vtx_last != stage_b.provoking_vtx_last) {
+        diff |= KfProvoking;
+    }
+    if ((known & KfPrimType) != 0 && record.key.prim_type != stage_b.prim_type) {
+        diff |= KfPrimType;
+    }
+    if ((known & KfPolygonMode) != 0 && record.key.polygon_mode != stage_b.polygon_mode) {
+        diff |= KfPolygonMode;
+    }
+    return diff;
+}
+
+void NoteJoin(const RecordKey& record, const GraphicsPipelineKey& stage_b) {
+    ++counters.joined;
+    // The class 2b denominator is every draw stage B took on the Ready path, including the ones
+    // the record cannot name: a missing record is a miss of the key capture, not an exclusion.
+    const bool b_ready = (stage_b.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+    if (b_ready) {
+        ++counters.stage_b_ready;
+    }
+    if (!record.valid) {
+        ++counters.no_record;
+        // A stage the pipeline names without an admission slot is a Ready-capture coverage hole,
+        // not a key mismatch: counted separately.
+        for (u32 stage = 0; stage < 8; ++stage) {
+            if (stage_b.stage_hashes[stage] != 0) {
+                ++counters.stage_no_slot[stage];
+            }
+        }
+        return;
+    }
+    if (stage_b.motion_vectors != 0) {
+        ++counters.motion;
+    }
+    u32 known = 0;
+    const u32 diff = DiffFields(record, stage_b, known);
+    // The record is valid but may still omit a stage the key names; DiffFields counts that as a
+    // mismatch, and the stage table gets the coverage hole.
+    for (u32 stage = 0; stage < 8; ++stage) {
+        if (stage_b.stage_hashes[stage] != 0 && (record.admitted & (1u << stage)) == 0) {
+            ++counters.stage_no_slot[stage];
+        }
+    }
+    if (b_ready && diff == 0) {
+        ++counters.stage_b_ready_equal;
+    }
+    for (u32 field = 0; field < KfCount; ++field) {
+        if ((known & (1u << field)) == 0) {
+            continue;
+        }
+        ++counters.compared[field];
+        if (b_ready) {
+            ++counters.compared_ready[field];
+        }
+        if ((diff & (1u << field)) != 0) {
+            ++counters.differ[field];
+            if (b_ready) {
+                ++counters.differ_ready[field];
+            }
+        }
+    }
+    for (u32 stage = 0; stage < 8; ++stage) {
+        if ((record.admitted & (1u << stage)) == 0) {
+            continue;
+        }
+        ++counters.stage_compared[stage];
+        if (record.key.stage_hashes[stage] != stage_b.stage_hashes[stage]) {
+            ++counters.stage_differ[stage];
+        }
+    }
+    if (diff == 0) {
+        ++counters.full_equal;
+    } else {
+        ++counters.full_diff;
+        if (counters.sample_count < counters.samples.size()) {
+            Counters::Sample& sample = counters.samples[counters.sample_count++];
+            sample.admitted = record.admitted;
+            sample.record_v2 = record.key.v2_stages;
+            sample.stage_b_v2 = stage_b.v2_stages;
+            sample.record_hash = record.key.stage_hashes;
+            sample.stage_b_hash = stage_b.stage_hashes;
+        }
+    }
+}
+
+void Report() {
+    if (!Enabled() || counters.joined == 0) {
+        return;
+    }
+    const double hz = double(runtime_tsc_frequency());
+    const auto pct = [](u64 part, u64 whole) {
+        return whole ? 100.0 * double(part) / double(whole) : 0.0;
+    };
+    std::printf("Ready key shadow: %llu draws joined, %.2f%% with an admission record (%llu "
+                "without); full key equal %.2f%% of those (draws with motion %llu); among stage B "
+                "Ready keys %.2f%% (%llu joined, %llu equal)\n",
+                (unsigned long long)counters.joined,
+                pct(counters.joined - counters.no_record, counters.joined),
+                (unsigned long long)counters.no_record,
+                pct(counters.full_equal, counters.joined - counters.no_record),
+                (unsigned long long)counters.motion,
+                pct(counters.stage_b_ready_equal, counters.stage_b_ready),
+                (unsigned long long)counters.stage_b_ready,
+                (unsigned long long)counters.stage_b_ready_equal);
+    std::printf("  per field (compared/differ):");
+    for (u32 field = 0; field < KfCount; ++field) {
+        if (counters.compared[field] == 0) {
+            continue;
+        }
+        std::printf(" %s %llu/%llu", FieldName(field),
+                    (unsigned long long)counters.compared[field],
+                    (unsigned long long)counters.differ[field]);
+    }
+    std::printf("\n  stages (hash equal/differ, stage B named and the record omitted it):");
+    static constexpr const char* kStageNames[] = {"fs", "tcs", "tes", "vs", "gs", "cs", "?", "?"};
+    for (u32 stage = 0; stage < 8; ++stage) {
+        if (counters.stage_compared[stage] == 0 && counters.stage_no_slot[stage] == 0) {
+            continue;
+        }
+        std::printf(" %s %llu/%llu (%llu)", kStageNames[stage],
+                    (unsigned long long)(counters.stage_compared[stage] -
+                                         counters.stage_differ[stage]),
+                    (unsigned long long)counters.stage_differ[stage],
+                    (unsigned long long)counters.stage_no_slot[stage]);
+    }
+    std::printf("  per field, stage B Ready keys (compared/differ):");
+    for (u32 field = 0; field < KfCount; ++field) {
+        if (counters.compared_ready[field] == 0) {
+            continue;
+        }
+        std::printf(" %s %llu/%llu", FieldName(field),
+                    (unsigned long long)counters.compared_ready[field],
+                    (unsigned long long)counters.differ_ready[field]);
+    }
+    std::printf("\n  admission entries per draw:");
+    for (u32 count = 0; count <= 8; ++count) {
+        if (counters.stage_count_hist[count] != 0) {
+            std::printf(" %u:%llu", count, (unsigned long long)counters.stage_count_hist[count]);
+        }
+    }
+    std::printf("; draws naming a stage:");
+    for (u32 stage = 0; stage < 8; ++stage) {
+        if (counters.stage_present[stage] != 0) {
+            std::printf(" %s %llu (multi %llu)", kStageNames[stage],
+                        (unsigned long long)counters.stage_present[stage],
+                        (unsigned long long)counters.stage_multi[stage]);
+        }
+    }
+    std::printf("\n");
+    for (u64 i = 0; i < counters.sample_count; ++i) {
+        const Counters::Sample& sample = counters.samples[i];
+        std::printf("  sample diff: admitted %#x record v2 %#x stage B v2 %#x; hashes record vs "
+                    "%#llx fs %#llx, stage B vs %#llx fs %#llx\n",
+                    sample.admitted, sample.record_v2, sample.stage_b_v2,
+                    (unsigned long long)sample.record_hash[u32(Shader::SwStage::Vertex)],
+                    (unsigned long long)sample.record_hash[u32(Shader::SwStage::Fragment)],
+                    (unsigned long long)sample.stage_b_hash[u32(Shader::SwStage::Vertex)],
+                    (unsigned long long)sample.stage_b_hash[u32(Shader::SwStage::Fragment)]);
+    }
+    std::printf("\n  cost: key build %.1f ns/draw on the fold thread\n",
+                counters.builds && hz > 0.0
+                    ? double(counters.build_cycles) / double(counters.builds) / hz * 1e9
+                    : 0.0);
+    std::fflush(stdout);
+}
+
+} // namespace Vulkan::ReadyKeyShadow

@@ -615,9 +615,15 @@ std::atomic<u64> diag_matched_shown{0};
 // ---- BB_GNM_READY_CAPTURE_PASS: the recorded pass stream (gpu/render/ready_pass_shadow.cpp) ----
 std::atomic<PassDrawSink> pass_draw_sink{nullptr};
 std::atomic<PassEventSink> pass_event_sink{nullptr};
+std::atomic<PassTaskSink> pass_task_sink{nullptr};
+std::atomic<bool> pass_extended{false};
 std::atomic<u64> pass_draws_published{0};
 std::atomic<u64> pass_events_published{0};
+std::atomic<u64> pass_tasks_published{0};
+std::atomic<u64> pass_tasks_unplaced{0};
 std::atomic<u64> pass_sink_cycles{0};
+thread_local u64 port_task_stamp = 0;
+thread_local u64 port_task_packet = 0;
 
 inline void CaptureNoteWrite(u32 index, u32 value) {
     CaptureState* const cap = capture_sink;
@@ -2102,7 +2108,8 @@ bool ClassifyPassEvent(const u32* packet, u32 op, u32 count, PassEvent& out) {
     }
 }
 
-void PublishPassDraw(const State& state, u64 packet, u64 stamp, bool ready) {
+void PublishPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u32* words,
+                     bool ready) {
     PassDrawSink sink = pass_draw_sink.load(std::memory_order_relaxed);
     if (sink == nullptr) {
         return;
@@ -2126,6 +2133,37 @@ void PublishPassDraw(const State& state, u64 packet, u64 stamp, bool ready) {
     draw.primitive = state.Has(IPrimitive) ? state.value[IPrimitive] : 0;
     for (u32 i = 0; i < 6; ++i) {
         draw.raster[i] = state.Has(IRaster + i) ? state.value[IRaster + i] : 0;
+    }
+    if (pass_extended.load(std::memory_order_relaxed) && words != nullptr) {
+        // BB_GNM_READY_CAPTURE_KEY: the registers the graphics pipeline key names that the pass
+        // cut did not need, and the draw's own arguments from the packet.
+        const auto word = [&](u32 index) { return state.Has(index) ? state.value[index] : 0; };
+        draw.color_export_format = word(IPsConfig + 7); // SPI_SHADER_COL_FORMAT
+        draw.depth_render_override = word(IDepthExtra + 1); // DB_RENDER_OVERRIDE
+        draw.stage_enable = word(IDepthExtra + 7);          // VGT_SHADER_STAGES_EN
+        for (u32 i = 0; i < 8; ++i) {
+            draw.depth_extra[i] = word(IDepthExtra + i);
+            draw.ps_config[i] = word(IPsConfig + i);
+        }
+        for (u32 i = 0; i < 9; ++i) {
+            draw.vgt[i] = word(IVgt + i);
+        }
+        draw.op = op;
+        switch (op) {
+        case 0x27: // DRAW_INDEX_2: max size, base lo, base hi (8 bits), count, initiator
+            draw.index_addr = u64(words[2]) | (u64(words[3] & 0xFF) << 32);
+            draw.count = words[4];
+            break;
+        case 0x2D: // DRAW_INDEX_AUTO: count, initiator
+            draw.count = words[1];
+            break;
+        case 0x35: // DRAW_INDEX_OFFSET_2: max size, index offset, count, initiator
+            draw.index_offset = words[2];
+            draw.count = words[3];
+            break;
+        default:
+            break;
+        }
     }
     const u64 t0 = __rdtsc();
     sink(draw);
@@ -2333,7 +2371,8 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                 PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup);
             }
             if (executed) {
-                PublishPassDraw(gen.state, at, stamp, ready);
+                PublishPassDraw(gen.state, at, stamp, op,
+                                reinterpret_cast<const u32*>(read_at(at)), ready);
             }
         }
         at += u64(words) * 4;
@@ -3126,15 +3165,51 @@ bool CaptureEnabled() {
 
 bool PassWanted() {
     static const bool wanted = [] {
-        const char* value = bb_env("BB_GNM_READY_CAPTURE_PASS");
-        return value != nullptr && std::strcmp(value, "shadow") == 0;
+        const char* pass = bb_env("BB_GNM_READY_CAPTURE_PASS");
+        const char* key = bb_env("BB_GNM_READY_CAPTURE_KEY");
+        return (pass != nullptr && std::strcmp(pass, "shadow") == 0) ||
+               (key != nullptr && std::strcmp(key, "shadow") == 0); // the key needs the same record
     }();
     return wanted;
 }
 
-void SetPassSink(PassDrawSink draw, PassEventSink event) {
-    pass_draw_sink.store(draw, std::memory_order_release);
+/// BB_GNM_READY_CAPTURE_KEY=shadow: the ready-record extension (the record is only published
+/// together with the pass consumer, so the key alone also turns the capture on).
+static const bool key_wanted = [] {
+    const char* value = bb_env("BB_GNM_READY_CAPTURE_KEY");
+    return value != nullptr && std::strcmp(value, "shadow") == 0;
+}();
+
+void SetPassSink(PassDrawSink draw, PassEventSink event, PassTaskSink task, bool extended) {
+    pass_extended.store(extended, std::memory_order_relaxed);
+    pass_task_sink.store(task, std::memory_order_release);
     pass_event_sink.store(event, std::memory_order_release);
+    pass_draw_sink.store(draw, std::memory_order_release);
+}
+
+void SetPortTaskContext(std::uint64_t stamp, std::uint64_t packet) {
+    port_task_stamp = stamp;
+    port_task_packet = packet;
+}
+
+void NotePortTaskEnqueued(const void* task, bool boundary) {
+    PassTaskSink sink = pass_task_sink.load(std::memory_order_relaxed);
+    if (sink == nullptr) {
+        return;
+    }
+    if (port_task_stamp == 0) {
+        // Outside a submission (the cache work threads also queue ordered tasks): the recorded
+        // stream has no stamp to place it in.
+        pass_tasks_unplaced.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    PassPortTask out;
+    out.stamp = port_task_stamp;
+    out.packet = port_task_packet;
+    out.kind = reinterpret_cast<std::uint64_t>(task);
+    out.boundary = boundary;
+    sink(out);
+    pass_tasks_published.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool NeedsAdmission() {
@@ -3151,7 +3226,7 @@ void Init(unsigned char* image, std::uint64_t size) {
     const bool capture_on = (capture_value != nullptr &&
                              (capture_v1 || std::strcmp(capture_value, "shadow") == 0 ||
                               std::strcmp(capture_value, "shadow2") == 0)) ||
-                            pass_on;
+                            pass_on || key_wanted;
     if (!shadow_on && !probe_on && !capture_on) {
         return;
     }
