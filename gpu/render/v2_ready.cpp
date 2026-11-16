@@ -603,8 +603,9 @@ bool TraceListHas(const char* name, u32 word0) noexcept {
 void TraceLine(std::atomic<u32>& lines, const char* sharp, const char* where, u64 pgm_hash,
                u32 sw_stage, u32 plan_slot, const u32* words, u32 count, u32 spec_key,
                int status) noexcept {
-    // Per sharp kind: a sampler trace must not starve the image trace of a mixed run.
-    if (lines.fetch_add(1, std::memory_order_relaxed) >= 400) {
+    // Per sharp kind: a sampler trace must not starve the image trace of a mixed run. The
+    // bound only keeps a pathologically hot sharp from filling the log.
+    if (lines.fetch_add(1, std::memory_order_relaxed) >= 20000) {
         return;
     }
     std::printf("V2 trace %s %s: pgm=%016llx stage=%u slot=%u w0=%#x w1=%#x", sharp, where,
@@ -626,6 +627,20 @@ void TraceImageKey(const char* where, u64 pgm_hash, u32 sw_stage, u32 plan_slot,
     static std::atomic<u32> lines{0};
     TraceLine(lines, "img", where, pgm_hash, sw_stage, plan_slot, tsharp.data(), 8, spec_key,
               status);
+    if (std::strcmp(where, "record") == 0 && state != nullptr) {
+        State& s = *state;
+        std::scoped_lock lock{s.mutex};
+        const u32 epoch = s.current_epoch.load(std::memory_order_relaxed);
+        if (const auto* e = FindImageLocked(s, tsharp, spec_key)) {
+            std::printf("V2 trace img state: found=1 entry_epoch=%u bindless=%u flags=%#x "
+                        "epoch=%u published=%u\n",
+                        e->epoch, e->bindless_index, e->flags, epoch,
+                        s.published_epoch.load(std::memory_order_relaxed));
+        } else {
+            std::printf("V2 trace img state: found=0 epoch=%u published=%u\n", epoch,
+                        s.published_epoch.load(std::memory_order_relaxed));
+        }
+    }
 }
 
 bool TraceImageWanted() noexcept {
@@ -644,6 +659,22 @@ void TraceSamplerKey(const char* where, u64 pgm_hash, u32 sw_stage, u32 plan_slo
     static std::atomic<u32> lines{0};
     TraceLine(lines, "smp", where, pgm_hash, sw_stage, plan_slot, ssharp.data(), 4, spec_key,
               status);
+    if (std::strcmp(where, "record") == 0 && state != nullptr) {
+        // The record-time shadow entry: present here but missing on the GPU (a later epoch's
+        // miss) is a different bug from never having been registered at all.
+        State& s = *state;
+        std::scoped_lock lock{s.mutex};
+        const u32 epoch = s.current_epoch.load(std::memory_order_relaxed);
+        if (const auto* e = FindSamplerLocked(s, ssharp, spec_key)) {
+            std::printf("V2 trace smp state: found=1 entry_epoch=%u bindless=%u flags=%#x "
+                        "epoch=%u published=%u\n",
+                        e->epoch, e->bindless_index, e->flags, epoch,
+                        s.published_epoch.load(std::memory_order_relaxed));
+        } else {
+            std::printf("V2 trace smp state: found=0 epoch=%u published=%u\n", epoch,
+                        s.published_epoch.load(std::memory_order_relaxed));
+        }
+    }
 }
 
 void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
@@ -1680,9 +1711,11 @@ ReadyVerifyMiss HarvestVerifyMisses() {
                                                                         : "BB_V2_READY_TRACE_IMG",
                                      ctrl.miss_word0)) {
         const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
-        std::printf("V2 trace miss-table: kind=%u w0=%#x w1=%#x spec=%#x count=%llu "
-                    "epoch=%u published=%u image_sets=%u sampler_sets=%u images=%zu samplers=%zu\n",
-                    ctrl.miss_kind, ctrl.miss_word0, ctrl.miss_word1, ctrl.miss_spec_key,
+        std::printf("V2 trace miss-table: kind=%u w0=%#x w1=%#x w2=%#x w3=%#x spec=%#x "
+                    "push_epoch=%u count=%llu epoch=%u published=%u image_sets=%u "
+                    "sampler_sets=%u images=%zu samplers=%zu\n",
+                    ctrl.miss_kind, ctrl.miss_word0, ctrl.miss_word1, ctrl.miss_word2,
+                    ctrl.miss_word3, ctrl.miss_spec_key, ctrl.miss_epoch,
                     static_cast<unsigned long long>(ctrl.miss_count), cur_epoch,
                     s.published_epoch.load(std::memory_order_relaxed), s.image_sets,
                     s.sampler_sets, s.shadow_images.size(), s.shadow_samplers.size());
@@ -1727,6 +1760,9 @@ ReadyVerifyMiss HarvestVerifyMisses() {
         ctrl.miss_word0,
         ctrl.miss_word1,
         ctrl.miss_spec_key,
+        ctrl.miss_word2,
+        ctrl.miss_word3,
+        ctrl.miss_epoch,
     };
     return last_verify_miss;
 }
@@ -1870,9 +1906,11 @@ void PrintSummary() {
                 (unsigned long long)stat_selections_fallback.load(std::memory_order_relaxed),
                 (unsigned long long)rec_fb, (unsigned long long)miss);
     if (miss != 0 && last_verify_miss.kind != 0) {
-        std::printf("  V2 ready first miss: kind=%u w0=%#x w1=%#x spec=%#x\n",
+        std::printf("  V2 ready first miss: kind=%u w0=%#x w1=%#x w2=%#x w3=%#x spec=%#x "
+                    "push_epoch=%u\n",
                     last_verify_miss.kind, last_verify_miss.word0, last_verify_miss.word1,
-                    last_verify_miss.spec_key);
+                    last_verify_miss.word2, last_verify_miss.word3, last_verify_miss.spec_key,
+                    last_verify_miss.push_epoch);
     }
     if (ShaderV2::ReadyLog()) {
         std::scoped_lock lock{reason_mutex};

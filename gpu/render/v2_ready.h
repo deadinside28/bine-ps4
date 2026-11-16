@@ -52,6 +52,9 @@ struct ReadyVerifyMiss {
     u32 word0 = 0;
     u32 word1 = 0;
     u32 spec_key = 0;
+    u32 word2 = 0;
+    u32 word3 = 0;
+    u32 push_epoch = 0;
 };
 
 struct PendingImageSlot {
