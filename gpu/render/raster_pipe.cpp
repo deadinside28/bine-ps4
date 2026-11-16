@@ -324,7 +324,8 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
     // Stage B first: every packet that reads these bytes (noted on stage A) has run, and has
     // noted what it bound in place (gpu_reads) by then.
     const u64 noted = size == 0 ? 0 : pending_reads.Newest(address, size);
-    static const bool ce_range = bb_env_on("BB_V2_READY_CE_RANGE") != 0;
+    static const bool ce_range = bb_env_on("BB_V2_READY_CE_RANGE") != 0 &&
+                                 V2ReadyReads::RangesWanted();
     const u64 packet = size == 0 ? 0
                                  : std::max({untracked_reads_packet, ready_reads_packet, noted,
                                              untracked_cpu_reads_packet});
@@ -1807,7 +1808,10 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                 // BB_V2_READY_CE_RANGE: the draw's reads (SRT roots, constant and storage
                 // descriptors, vertex pulls) are in the Ready range table, so the dump waits
                 // per range for the oldest reader it actually has, not for this packet's tick.
-                static const bool ce_range = bb_env_on("BB_V2_READY_CE_RANGE") != 0;
+                // Only when that table is live (BB_V2_READY_WRITE_WAIT on, no stream pass pool):
+                // otherwise there is no range to wait for and the whole packet must be waited.
+                static const bool ce_range = bb_env_on("BB_V2_READY_CE_RANGE") != 0 &&
+                                             V2ReadyReads::RangesWanted();
                 (ce_range ? ready_reads_packet : untracked_reads_packet) = draw_pipe->NextPacket();
             } else if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
                 // A v2 stage gets its flat record copied here, so the recording thread only
