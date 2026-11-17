@@ -88,6 +88,13 @@ void Shutdown() noexcept;
 [[nodiscard]] u64 PublishedSeq() noexcept;
 [[nodiscard]] bool IsPublishedSeqCovered(u64 required_seq) noexcept;
 [[nodiscard]] u64 InvalidationEpoch() noexcept;
+/// I1: a written render target invalidates the by-value registry's registration memo. Bumped in
+/// NoteWrittenTarget when a new image id enters the written set and in
+/// CollectModifiedRegisteredImages (the table is then republished).
+[[nodiscard]] u64 WrittenTargetsGen() noexcept;
+/// The admission/registration sequence: changes whenever a new T#/S# is queued or a dirty
+/// bucket gets its first sequence. A memo recorded at another sequence is not reused.
+[[nodiscard]] u64 RegistrationSeq() noexcept;
 [[nodiscard]] bool ContextUnavailable() noexcept;
 [[nodiscard]] bool HasPendingAdmissions() noexcept;
 [[nodiscard]] bool HasPendingWork() noexcept;
