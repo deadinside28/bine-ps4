@@ -273,8 +273,8 @@ int main() {
                     return r.admit;
                 },
             .note_submission =
-                +[](void* ctx, bool captured, const FoldContext& mirror, const u32*, u32, u64,
-                     u64) noexcept {
+                +[](void* ctx, bool captured, bool, const FoldContext& mirror, const u32*, u32,
+                     u64, u64) noexcept {
                     auto& r = *static_cast<Recorder*>(ctx);
                     r.order[r.count++] = 3;
                     r.saw_captured = captured;

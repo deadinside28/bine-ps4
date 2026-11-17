@@ -28,7 +28,7 @@ struct FoldContext {
 /// One draw's admission inputs, snapshotted by the fold for BB_V2_READY_ADMIT_WORKERS. The fold
 /// thread fills it and hands it off; the marker fields of the compact record are copied here
 /// because the marker ring is written by the game thread. `record` is the fold's publish-range
-/// answer (an indirect-called buffer's draw is admitted but publishes no record).
+/// answer (an indirect-called buffer brings its own range, so its draws publish records too).
 struct FoldDrawJob {
     std::uint64_t packet = 0;
     std::uint64_t stamp = 0;
@@ -50,8 +50,10 @@ struct FoldRecordHooks {
                     const BbResources::RecordedDrawState& draw) noexcept = nullptr;
     /// After the fold, once per submission: `captured` is true when every draw the record
     /// admitted got a record. Captured: the mirror learns the folded context. Not captured: the
-    /// fallback scan walks the same words and publishes this submission's slots.
-    void (*note_submission)(void* ctx, bool captured, const FoldContext& mirror,
+    /// fallback scan walks the same words and publishes this submission's slots. `workers` is the
+    /// fold's own answer to `admit_workers` (which also checks the pass sinks): the policy owner
+    /// of the note and the done signal must see that answer, not a second query of the flag.
+    void (*note_submission)(void* ctx, bool captured, bool workers, const FoldContext& mirror,
                             const std::uint32_t* words, std::uint32_t dwords,
                             std::uint64_t guest_dcb, std::uint64_t stamp) noexcept = nullptr;
     /// BB_V2_READY_ADMIT_WORKERS: the verdicts of this fold go to the worker pool. The fold then

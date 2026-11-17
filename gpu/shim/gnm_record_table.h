@@ -32,6 +32,10 @@ namespace RecordTable {
 /// the whole submission is then uncaptured (the caller must run the scan for it).
 bool Publish(const CaptureRecord& record);
 
+/// BB_V2_READY_ADMIT_WORKERS: more than one thread publishes (the verdict pool). Off, Publish
+/// takes no lock; the caller sets it once, before the pool's first record, and never clears it.
+void SetMultiWriter(bool on);
+
 /// Finds the record for (packet, stamp) and marks it consumed: its slot may then be reused by a
 /// later publish. False when it was never published or its slot was already reused. A record an
 /// earlier execution of the same packet consumed may still be returned until its slot is reused:

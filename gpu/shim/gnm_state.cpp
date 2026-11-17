@@ -2600,6 +2600,10 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                     job.index_addr = marker->addr;
                     job.count = marker->count;
                     job.kind = marker->kind;
+                } else if (job.record) {
+                    // The old path counts a record draw without a marker inside PublishCaptureAt;
+                    // the worker publishes it outside this scope, so the count stays here.
+                    capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
                 }
                 job.draw = RecordedStateOf(gen.state);
                 hooks->enqueue_draw(hooks->ctx, job);
@@ -2797,12 +2801,12 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     const u64 t_note = prof ? __rdtsc() : 0;
     // BB_V2_READY_ADMIT_WORKERS: the draws' verdicts (and with them the per-submission record
     // note) are the pool's; the fold only closes the submission so the pool can settle it in
-    // order. Nothing here waits for a verdict.
+    // order, and it closes it *after* the fallback scan of an incomplete walk: a done signal that
+    // overtook the scan would release waiters whose draws the scan had not published yet. Nothing
+    // here waits for a verdict.
     const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
     const bool admit_workers = AdmitWorkersOn(hooks);
-    if (admit_workers) {
-        hooks->end_submission(hooks->ctx, stamp, complete);
-    } else {
+    if (!admit_workers) {
         RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.ready, 0xFFFFFFFFu)),
                                     u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
                                     published.refused, complete);
@@ -2821,10 +2825,14 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
         const u64 t_mirror = prof ? __rdtsc() : 0;
         hooks->note_submission(hooks->ctx,
                                admit_workers ? complete : RecordTable::SubmissionCaptured(stamp),
-                               FoldContextOf(stitched_context), words, dwords, guest_dcb, stamp);
+                               admit_workers, FoldContextOf(stitched_context), words, dwords,
+                               guest_dcb, stamp);
         if (prof) {
             AddFoldPart(kFoldMirror, __rdtsc() - t_mirror);
         }
+    }
+    if (admit_workers) {
+        hooks->end_submission(hooks->ctx, stamp, complete);
     }
     capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
     capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
@@ -3612,8 +3620,8 @@ bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept {
     // compact record (or the unready note) is published here instead. The slot was published
     // before this call, so a failed record costs the record, never the admission.
     if (!job.record) {
-        // The draw of an indirect-called buffer: the verdict is published, no record (the
-        // decoder joins records by the submitted buffer's packet range).
+        // A draw outside the submission's publish range (no record is owed for it; the verdict
+        // and its slot are already published).
         return false;
     }
     capture_draws.fetch_add(1, std::memory_order_relaxed);

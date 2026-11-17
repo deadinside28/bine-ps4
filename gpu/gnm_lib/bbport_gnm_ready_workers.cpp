@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#if defined(__linux__)
 #include <pthread.h>
+#endif
 #include <thread>
 #include <vector>
 
@@ -117,6 +119,7 @@ void SettleLocked(Pool& pool) noexcept {
         BbGnmShadow::RecordTable::NoteSubmission(head.stamp, u32(std::min<u64>(head.admitted, 0xFFFFFFFFu)),
                                                  u32(std::min<u64>(head.records, 0xFFFFFFFFu)),
                                                  head.refused, head.complete);
+        CountSettledSubmission(!head.refused && head.complete && head.records >= head.admitted);
         // The waiter's done value must move only after the note: a draw that observes done
         // without a decision is a draw the fold never published a verdict for.
         NoteOverlapSubmissionDone(head.stamp);
@@ -173,26 +176,31 @@ void RunJob(const BbGnmShadow::FoldDrawJob& job) noexcept {
 
 void WorkerLoop(unsigned index) {
     Pool& pool = *g_pool;
+#if defined(__linux__)
     char name[24];
     std::snprintf(name, sizeof(name), "bb:ReadyAdmit%u", index);
     // pthread_setname_np through std::thread's native handle keeps the /proc name the reports read.
     if (pthread_t self = pthread_self(); self != 0) {
         pthread_setname_np(self, name);
     }
+#endif
+    std::unique_lock lock{pool.mutex};
     for (;;) {
         BbGnmShadow::FoldDrawJob job;
-        {
-            std::unique_lock lock{pool.mutex};
-            pool.work_cv.wait(lock, [&] { return !pool.jobs.empty(); });
-            job = pool.jobs.front();
-            pool.jobs.pop_front();
-        }
+        pool.work_cv.wait(lock, [&] { return !pool.jobs.empty(); });
+        job = std::move(pool.jobs.front());
+        pool.jobs.pop_front();
+        lock.unlock();
         RunJob(job);
         g_jobs.fetch_add(1, std::memory_order_relaxed);
+        lock.lock();
     }
 }
 
 void EnsurePool(unsigned count) noexcept {
+    // Only the fold calls here (the synchronous submit thread, or the single `bb:GnmFold` worker
+    // when BB_GNM_READY_CAPTURE_ASYNC queues the walk), so `threads` needs no lock to be read;
+    // growing it is serialized by g_create_mutex anyway.
     Pool* const existing = g_pool;
     if (existing != nullptr && existing->threads >= count) {
         return;
@@ -205,6 +213,8 @@ void EnsurePool(unsigned count) noexcept {
         const unsigned index = g_pool->threads++;
         new std::thread(WorkerLoop, index); // never joined: no shutdown path by design
     }
+    // The record table promises a single writer; the pool breaks that promise only with this set.
+    BbGnmShadow::RecordTable::SetMultiWriter(true);
 }
 
 } // namespace
@@ -227,21 +237,23 @@ void SubmitAdmitDraw(const BbGnmShadow::FoldDrawJob& job) noexcept {
     }
     EnsurePool(RequestedWorkers());
     Pool& pool = *g_pool;
-    bool wake = false;
-    {
-        std::scoped_lock lock{pool.mutex};
-        SubmissionJobs* submission = FindSubmission(pool, job.stamp);
-        if (submission == nullptr) {
-            pool.submissions.push_back(SubmissionJobs{.stamp = job.stamp});
-            submission = &pool.submissions.back();
-            g_submitted_submissions.fetch_add(1, std::memory_order_relaxed);
-        }
-        ++submission->submitted;
-        wake = pool.jobs.empty();
-        pool.jobs.push_back(job);
+    std::scoped_lock lock{pool.mutex};
+    SubmissionJobs* submission = FindSubmission(pool, job.stamp);
+    if (submission == nullptr) {
+        pool.submissions.push_back(SubmissionJobs{.stamp = job.stamp});
+        submission = &pool.submissions.back();
+        g_submitted_submissions.fetch_add(1, std::memory_order_relaxed);
     }
+    ++submission->submitted;
+    // One wake per burst, not per draw: the fold queues a submission's draws faster than the pool
+    // drains them (the queue is empty only when the pool has caught up), so a wake here means
+    // "the pool was asleep" and all its threads should look. Waking one worker per push would
+    // either serialise the burst (one notify on the empty->non-empty edge) or put a futex on the
+    // fold's per-draw path.
+    const bool wake = pool.jobs.empty();
+    pool.jobs.push_back(job);
     if (wake) {
-        pool.work_cv.notify_one();
+        pool.work_cv.notify_all();
     }
 }
 

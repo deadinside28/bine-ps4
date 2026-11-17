@@ -548,7 +548,12 @@ void SetValid(CpMirror& m, u32 index) noexcept {
     return true;
 }
 
-void ForgetSlot(u64 cmdptr) noexcept {
+/// Forget the slot an earlier submission published for this packet address, so a refused draw
+/// leaves no stale admission behind. With BB_V2_READY_ADMIT_WORKERS the verdicts of two
+/// submissions run concurrently: a slot that names a *newer* submission than the one forgetting
+/// is that submission's answer and must survive (otherwise the newer draw loses its admission to
+/// an older, refused one).
+void ForgetSlot(u64 cmdptr, u64 stamp) noexcept {
     std::atomic<u32>& bucket = g_index[IndexHash(cmdptr)];
     const u32 packed = bucket.load(std::memory_order_acquire);
     if (packed == 0) {
@@ -556,7 +561,7 @@ void ForgetSlot(u64 cmdptr) noexcept {
     }
     const DrawSlot& slot = g_slots[packed - 1];
     const u64 seq = slot.seq.load(std::memory_order_acquire);
-    if ((seq & 1u) == 0 && slot.cmdptr == cmdptr) {
+    if ((seq & 1u) == 0 && slot.cmdptr == cmdptr && slot.stamp <= stamp) {
         bucket.store(0, std::memory_order_release);
     }
 }
@@ -588,7 +593,21 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
     slot.pair_ready.store(0, std::memory_order_relaxed);
 
     slot.seq.store(odd_seq + 1u, std::memory_order_release);
-    g_index[IndexHash(cmdptr)].store(id + 1u, std::memory_order_release);
+    std::atomic<u32>& bucket = g_index[IndexHash(cmdptr)];
+    // BB_V2_READY_ADMIT_WORKERS: verdicts of two submissions may publish this address
+    // concurrently. An older submission finishing last must not take the index from the newer
+    // slot (its BeginDraw would read a stamp mismatch and fall back to plain): keep the newer.
+    // The check-then-store is best effort (two racing publishers can still lose one): the cost
+    // of a lost race is that draw's admission, never a wrong admission.
+    const u32 existing = bucket.load(std::memory_order_acquire);
+    if (existing != 0) {
+        const DrawSlot& prev = g_slots[existing - 1];
+        const u64 prev_seq = prev.seq.load(std::memory_order_acquire);
+        if ((prev_seq & 1u) == 0 && prev.cmdptr == cmdptr && prev.stamp > stamp) {
+            return;
+        }
+    }
+    bucket.store(id + 1u, std::memory_order_release);
 }
 
 /// BB_V2_READY_ADMIT_RECORD=shadow. The unit test forces it through g_test_admit_record; the
@@ -848,7 +867,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     } recorder{record, decision, exec, submit_stamp};
     const bool count = exec == nullptr || exec->publish;
     if (count) {
-        ForgetSlot(guest_draw_addr);
+        ForgetSlot(guest_draw_addr, submit_stamp);
     }
 
     u64 vs_pgm = 0;
@@ -2097,7 +2116,7 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     const u64 addr = guest_draw_addr & kAddressMask;
     // The scan forgets the address before deciding again: a refused draw must not leave the slot
     // an earlier submission published for the same packet address in the index.
-    ForgetSlot(addr);
+    ForgetSlot(addr, submit_stamp);
     if ((SharpHooksInstalled() & kHookAllCovered) == 0) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_hooks.fetch_add(1, std::memory_order_relaxed);
@@ -2185,7 +2204,7 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     return true;
 }
 
-void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
+void NoteFoldedSubmission(bool captured, bool workers, const BbGnmShadow::FoldContext& mirror,
                           const u32* words, std::size_t dword_count, u64 guest_dcb,
                           u64 submit_stamp) noexcept {
     if (!RecordAdmissionActive()) {
@@ -2193,9 +2212,12 @@ void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
     }
     // BB_V2_READY_ADMIT_WORKERS: the submission's record note and its done signal are the
     // pool's (it settles them in order); the fold still owns the mirror and the fallback scan.
-    const bool workers = AdmitWorkersActive();
+    // `workers` is the fold's answer (AdmitWorkersOn also refuses the pool when a pass sink is
+    // installed), so the synchronous fold in that combination still signals its own done.
     if (captured) {
         if (!workers) {
+            // With the pool the submission's capture is the note's settle (CountSettledSubmission):
+            // `captured` here is only the fold's completeness, not the record's answer.
             g_record_captured_submissions.fetch_add(1, std::memory_order_relaxed);
         }
         std::scoped_lock lock{g_sub_mutex};
@@ -2211,7 +2233,10 @@ void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
     // partial walk): the submission's slots come from the scan, which starts from the mirror the
     // previous submission left. It runs here, on the fold thread, before the command processor
     // waits for this submission and decodes it.
-    g_record_uncaptured_submissions.fetch_add(1, std::memory_order_relaxed);
+    if (!workers) {
+        // Once per submission: the pool's settle counts this one (CountSettledSubmission).
+        g_record_uncaptured_submissions.fetch_add(1, std::memory_order_relaxed);
+    }
     if (words == nullptr || dword_count == 0) {
         if (!workers) {
             NoteOverlapSubmissionDone(submit_stamp);
@@ -2228,6 +2253,17 @@ void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
     // before the overlap mode. The scanned stamps are rare (the measurement counts 0).
     if (!workers) {
         NoteOverlapSubmissionDone(submit_stamp);
+    }
+}
+
+void CountSettledSubmission(bool captured) noexcept {
+    if (!RecordAdmissionActive()) {
+        return;
+    }
+    if (captured) {
+        g_record_captured_submissions.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_record_uncaptured_submissions.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
