@@ -250,6 +250,11 @@ inline std::atomic<std::uint64_t> v2_ready_draws{0};
 /// (a pushed index that disagreed with the hash lookup).
 inline std::atomic<std::uint64_t> v2_ready_index_pushed{0}, v2_ready_index_fallback{0},
     v2_ready_index_mismatch{0};
+/// BB_V2_READY_TSHARP_INDEX fallback reasons: the descriptor's sharp could not be resolved, the
+/// live T#/S# did not reproduce the module's specialization, or the mirror had no entry under the
+/// published epoch. The shader hashes in all three cases; the split tells which path to fix.
+inline std::atomic<std::uint64_t> v2_ready_index_fb_match{0}, v2_ready_index_fb_lookup{0},
+    v2_ready_index_fb_resolve{0};
 /// BB_V2_BINDLESS census: the first refusal reason of a v2 draw whose pipeline does not read
 /// set 1, indexed by Vulkan::ShaderV2::BindlessRefusal. Frame stats prints the window's counts.
 inline std::array<std::atomic<std::uint64_t>, 16> v2_bindless_refusals{};

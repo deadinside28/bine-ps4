@@ -285,6 +285,9 @@ void EnsureEpochLocked(State& s) {
     std::fill(s.shadow_samplers.begin(), s.shadow_samplers.end(), ReadySamplerEntry{});
     std::fill(s.image_tags.begin(), s.image_tags.end(), VideoCore::ImageId{});
     s.image_refs.clear();
+    // BB_V2_READY_TSHARP_INDEX: every mirror entry was resolved under the old epoch; the GPU
+    // table it described is gone, so drop the keys instead of keeping stale ones forever.
+    DropImageIndices();
     s.registered_image_count.store(0, std::memory_order_release);
     std::fill(s.dirty_image_buckets.begin(), s.dirty_image_buckets.end(), u8{0});
     std::fill(s.dirty_sampler_buckets.begin(), s.dirty_sampler_buckets.end(), u8{0});
@@ -1328,9 +1331,12 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
         return;
     }
     // BB_V2_READY_TSHARP_INDEX: the draw's own record path reads this mirror instead of hashing
-    // the sharp again. It is updated under the same lock and epoch as the GPU table entry.
-    NoteImageIndex(tsharp, spec_key, bindless_index,
-                   s.current_epoch.load(std::memory_order_relaxed), image_id);
+    // the sharp again. It is updated under the same lock and epoch as the GPU table entry, and
+    // only while an index module can exist (the flag off costs the publication path nothing).
+    if (IndexUsable()) {
+        NoteImageIndex(tsharp, spec_key, bindless_index,
+                       s.current_epoch.load(std::memory_order_relaxed), image_id);
+    }
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = NextRegSeq(s);
     }
@@ -1351,8 +1357,10 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
     if (!InsertSamplerLocked(s, ssharp, spec_key, bindless_index)) {
         return;
     }
-    NoteSamplerIndex(ssharp, spec_key, bindless_index,
-                     s.current_epoch.load(std::memory_order_relaxed));
+    if (IndexUsable()) {
+        NoteSamplerIndex(ssharp, spec_key, bindless_index,
+                         s.current_epoch.load(std::memory_order_relaxed));
+    }
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = NextRegSeq(s);
     }
@@ -1724,7 +1732,9 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
     s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
     // BB_V2_READY_TSHARP_INDEX: the GPU entries above are cleared without an epoch change, so
     // the host mirror has to drop the same keys (a stale index would name another image).
-    NoteImageIndexDeleted(image_id);
+    if (IndexUsable()) {
+        NoteImageIndexDeleted(image_id);
+    }
     s.dirty_any = true;
     s.warmup_epoch.fetch_add(1, std::memory_order_release);
     s.invalidation_epoch.fetch_add(1, std::memory_order_release);
@@ -2344,13 +2354,20 @@ void PrintSummary() {
     }
     if (IndexRequested()) {
         std::printf("  V2 ready T#/S# index: usable=%d entries=%llu/%llu pushed=%llu "
-                    "hash_fallback=%llu mismatches=%llu\n",
+                    "hash_fallback=%llu (resolve %llu, spec %llu, no entry %llu) "
+                    "mismatches=%llu\n",
                     int(IndexUsable()),
                     (unsigned long long)ImageIndexEntries(),
                     (unsigned long long)SamplerIndexEntries(),
                     (unsigned long long)BbStats::v2_ready_index_pushed.load(
                         std::memory_order_relaxed),
                     (unsigned long long)BbStats::v2_ready_index_fallback.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_fb_resolve.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_fb_match.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_fb_lookup.load(
                         std::memory_order_relaxed),
                     (unsigned long long)BbStats::v2_ready_index_mismatch.load(
                         std::memory_order_relaxed));
