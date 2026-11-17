@@ -10,24 +10,36 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
 #endif
 
 #include "common/types.h"
+#include "gcn/regs.h"
+#include "gnm_lib/bbport_gnm_ready.h"
+#include "render/dynamic_state_epoch.h"
+#include "render/pass_light.h"
 #include "render/pipeline.h"
 #include "render/pipeline_cache.h"
 #include "render/rasterizer.h"
 #include "render/ready_key_shadow.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
+#include "render/v2_ready_index_block.h"
+#include "render/vk_frame_capture.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_toggles.h"
 #include "shim/gnm_state.h"
 
 extern "C" uint64_t runtime_tsc_frequency(void);
@@ -70,7 +82,9 @@ enum Class : u8 {
     ClassOverflow,  ///< the pass has more draws than the record holds
     ClassSpecial,   ///< a packet-less (clear/resolve/copy/present) draw sits in the pass
     ClassPortTask,  ///< the port queued an ordered task inside the pass
+    ClassNotPlain,  ///< not a direct draw FilterDrawPasses takes (indirect, clear, display)
     ClassPassExcluded, ///< the draw is fine, another draw of its pass is not
+    ClassNoSlot,    ///< the admission slot was gone when the fold built the record
     ClassCount
 };
 
@@ -78,7 +92,8 @@ const char* ClassName(u8 cls) {
     static constexpr const char* Names[] = {
         "certified", "no key", "not Ready", "admission refused", "cache lock busy",
         "pipeline not found", "not a Ready pipeline", "no cache", "pass starts after a task",
-        "pass too long", "special draw in pass", "port task in pass", "another draw of the pass",
+        "pass too long", "special draw in pass", "port task in pass", "not a plain draw",
+        "another draw of the pass", "admission slot gone",
     };
     static_assert(std::size(Names) == std::size_t(ClassCount));
     return cls < ClassCount ? Names[cls] : "?";
@@ -90,6 +105,8 @@ struct DrawEntry {
     u64 pipeline = 0; ///< PipelineCache::FindGraphicsPipeline of the record's key
     u64 index_addr = 0;
     u64 key_hash = 0;
+    u64 vs_pgm = 0; ///< the recorded stage's ProgramBase (the replay's snapshot)
+    u64 ps_pgm = 0;
     u64 b_pipeline = 0; ///< stage B's choice, once it joined
     u64 b_key_hash = 0;
     u32 op = 0;
@@ -97,12 +114,21 @@ struct DrawEntry {
     u32 index_offset = 0;
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
+    std::array<u32, 8> index_image{};   ///< Ready push members 12..19
+    std::array<u32, 8> index_sampler{}; ///< Ready push members 20..27
+    u64 ready_req_seq = 0;
+    u64 ready_inv_epoch = 0;
+    u32 index_epoch = 0;
+    u64 index_generation = 0;
+    u32 dyn_begin = 0; ///< offset into PassSlot::dyn_words (stage A, S3)
+    u32 dyn_end = 0;
     u16 vs_valid = 0;
     u16 ps_valid = 0;
     u16 vs_lib = 0;
     u16 ps_lib = 0;
     u8 draw_class = ClassOk; ///< why the record cannot replay this draw (Class before the pass's)
     u8 ready = 0;            ///< the fold's admission verdict
+    u8 index_valid = 0;
     u8 b_joined = 0;
     u8 b_begins = 0;
     u8 b_ready = 0;
@@ -119,12 +145,23 @@ struct PassSlot {
     u32 equal = 0;       ///< of them, the record's pipeline pointer equals stage B's
     u32 key_equal = 0;   ///< of them, both sides' pipeline keys hash equal
     u32 begins_diff = 0;
-    bool closed = false;
-    bool certified = false; ///< the record's verdict before the late marks
+    std::atomic<bool> closed{false};    ///< release: the draw array is readable (stage A)
+    std::atomic<bool> certified{false}; ///< the record's verdict before the late marks
     bool task_start = false;
     bool overflow = false;
-    bool special = false; ///< a special draw was joined to this pass (stage B side)
-    bool port_task = false;
+    std::atomic<bool> special{false}; ///< a special draw was joined to this pass (stage B side)
+    std::atomic<bool> port_task{false};
+    std::atomic<bool> has_clear{false}; ///< CLEAR_STATE inside the pass (S3 does not replay it)
+    // ---- BB_PASS_RECORD_SKIP: the pin and the stage A per-draw register deltas -----------------
+    std::atomic<bool> pinned{false};
+    u32 skip_draws = 0;     ///< draws stage A skipped (skip_mutex)
+    u32 replay_limit = 0;   ///< min(num_draws, the first port task's position)
+    /// Stage A finished this pass (or flushed it at a boundary): the deltas below are final.
+    std::atomic<bool> stage_a_done{false};
+    std::vector<u16> dyn_blocks; ///< stage A's per-draw block delta (skip_mutex)
+    std::vector<u32> dyn_words;
+    std::vector<u32> seen_blocks; ///< block -> last words stage A captured
+    std::vector<u32> seen_words;
     std::array<DrawEntry, kMaxPassDraws> draws{};
 };
 
@@ -136,13 +173,25 @@ struct DrawSlot {
     bool has = false;
 };
 
+/// The stage A view of (packet, stamp) -> pass/draw. The fold writes it without the ring lock
+/// that stage B takes, so every field is atomic and `packet` is the release tag (0 while the
+/// other fields are being written).
+struct SkipDrawSlot {
+    std::atomic<u64> packet{0};
+    std::atomic<u64> stamp{0};
+    std::atomic<u64> pass{0};
+    std::atomic<u32> draw{0};
+};
+
 PassSlot* g_passes = nullptr;
 DrawSlot* g_draws = nullptr;
+SkipDrawSlot* g_skip_draws = nullptr;
 std::atomic<PipelineCache*> cache{nullptr};
 
 struct Cut {
     bool open = false;
     bool after_task = false;
+    bool blocked = false; ///< the ring slot is pinned by a worker: this pass has no record
     u64 signature = 0;
     u64 stamp = 0;
     u64 number = 0;
@@ -152,8 +201,12 @@ Cut cut;
 
 /// The record's draws per (packet, stamp). InsertRecorded owns the slot; stage B and the port
 /// tasks only look theirs up, so a consumer can never evict a producer's unjoined record.
+size_t DrawSlotIndex(u64 packet, u64 stamp) {
+    return size_t(packet ^ (stamp * 0x9E3779B97F4A7C15ull)) & kDrawMask;
+}
+
 DrawSlot& InsertDrawSlot(u64 packet, u64 stamp) {
-    DrawSlot& slot = g_draws[size_t(packet ^ (stamp * 0x9E3779B97F4A7C15ull)) & kDrawMask];
+    DrawSlot& slot = g_draws[DrawSlotIndex(packet, stamp)];
     if (!(slot.has && slot.packet == packet && slot.stamp == stamp)) {
         slot = DrawSlot{};
         slot.packet = packet;
@@ -163,7 +216,7 @@ DrawSlot& InsertDrawSlot(u64 packet, u64 stamp) {
 }
 
 const DrawSlot* FindDrawSlot(u64 packet, u64 stamp) {
-    const DrawSlot& slot = g_draws[size_t(packet ^ (stamp * 0x9E3779B97F4A7C15ull)) & kDrawMask];
+    const DrawSlot& slot = g_draws[DrawSlotIndex(packet, stamp)];
     return slot.has && slot.packet == packet && slot.stamp == stamp ? &slot : nullptr;
 }
 
@@ -203,6 +256,90 @@ bool KeyReady(const ReadyKeyShadow::RecordKey& key) {
            (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
 }
 
+/// The draw opcodes stage A packs as a direct draw (the only ones the record replays).
+bool DirectDrawOp(u32 op) {
+    return op == 0x27 || op == 0x2D || op == 0x35;
+}
+
+/// Why a draw does not go through the record's light replay (S3). Counted per report window:
+/// the census shows which register makes a whole game's draw stream unusable for S3.
+enum PlainRefusal : u8 {
+    PlainOk = 0,
+    PlainOp,        ///< not a direct draw opcode the record's replay can name
+    PlainPrimitive, ///< no primitive type in the folded state
+    PlainMode,      ///< fast-clear/resolve/fmask colour operation
+    PlainDepthCopy, ///< DB_RENDER_OVERRIDE asks for a depth copy (mode Disable)
+    PlainStencilCopy,
+    PlainDisplay,   ///< the draw targets the display buffer (the frame's last pass)
+    PlainMotion,    ///< motion vectors feed the upscaler's history
+    PlainStages,    ///< the resolved pipeline has a stage other than VS/PS
+    PlainRefusalCount
+};
+
+const char* PlainRefusalName(u8 refusal) {
+    static constexpr const char* Names[] = {
+        "ok", "op", "primitive", "mode", "depth copy", "stencil copy", "display", "motion",
+        "stages",
+    };
+    static_assert(std::size(Names) == std::size_t(PlainRefusalCount));
+    return refusal < PlainRefusalCount ? Names[refusal] : "?";
+}
+
+/// The first reason PlainDraw refuses the draw (PlainOk: the light recorder takes it).
+u8 PlainRefusalOf(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) {
+    if (!DirectDrawOp(draw.op)) {
+        return PlainOp;
+    }
+    if (draw.primitive == 0) {
+        return PlainPrimitive;
+    }
+    Gcn::ColorControl control{};
+    std::memcpy(&control, &draw.color_control, sizeof(draw.color_control));
+    const Gcn::ColorControl::OperationMode mode = control.mode;
+    if (mode == Gcn::ColorControl::OperationMode::EliminateFastClear ||
+        mode == Gcn::ColorControl::OperationMode::Resolve ||
+        mode == Gcn::ColorControl::OperationMode::FmaskDecompress) {
+        return PlainMode;
+    }
+    if (mode == Gcn::ColorControl::OperationMode::Disable) {
+        Gcn::DepthRenderOverride force{};
+        std::memcpy(&force, &draw.depth_extra[1], sizeof(force));
+        const bool depth_copy = force.force_z_dirty && force.force_z_valid &&
+                                draw.depth[1] != 0 && draw.depth[4] != 0 &&
+                                draw.depth[2] != draw.depth[4];
+        if (depth_copy) {
+            return PlainDepthCopy;
+        }
+        const bool stencil_copy = force.force_stencil_dirty && force.force_stencil_valid &&
+                                  draw.depth[3] != 0 && draw.depth[5] != 0 &&
+                                  draw.depth[3] != draw.depth[5];
+        if (stencil_copy) {
+            return PlainStencilCopy;
+        }
+    }
+    // The display pass ends the frame (upscaler, frame generation, the jitter phase): stage A
+    // never skips it.
+    if (draw.color[0] != 0 &&
+        FrameCapture::IsDisplayBuffer((u64(draw.color[0]) << 8) & 0xFFFFFFFFFF00ull)) {
+        return PlainDisplay;
+    }
+    // Motion vectors feed the upscaler's history; the pass record's admission does not exclude
+    // them, the light recorder does.
+    return key.key.motion_vectors != 0 ? PlainMotion : PlainOk;
+}
+
+/// The replay installs the recorded user data for the vertex and fragment stages only; a Ready
+/// pipeline with another stage has no record to replay it from.
+bool ReplayableStages(const GraphicsPipeline& pipeline) {
+    for (const Shader::Info* const stage : pipeline.GetStages()) {
+        if (stage != nullptr && stage->sw_stage != Shader::SwStage::Vertex &&
+            stage->sw_stage != Shader::SwStage::Fragment) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Counters {
     u64 draws = 0;          ///< published to the record (fold)
     u64 producer_cycles = 0;
@@ -223,24 +360,165 @@ struct Counters {
     u64 b_double_join = 0;   ///< repeated reports for one (packet, stamp)
 };
 Counters counters;
+/// BB_PASS_RECORD_SKIP (S3): stage A counts under skip_mutex, the worker and the sequencer's
+/// fallback count without it, the report reads and resets from the stage-B thread: atomics.
+struct SkipCounters {
+    std::atomic<u64> passes{0};     ///< certified passes stage A handed to the marker
+    std::atomic<u64> draws{0};      ///< stage A draws that produced no packet
+    std::atomic<u64> refused{0};    ///< a pass looked skip-ready but the pin refused it
+    std::atomic<u64> budget{0};     ///< refused by BB_PASS_RECORD_MAX
+    std::atomic<u64> evicted{0};    ///< the ring slot was still pinned by a worker (not overwritten)
+    std::atomic<u64> replay_worker{0};
+    std::atomic<u64> replay_sequencer{0};
+    std::atomic<u64> replay_fail{0}; ///< replay found the slot gone or not pinned
+};
+SkipCounters skip_counters;
+/// Why the record's draws do not reach the light replay (S3): a per-window census.
+std::array<std::atomic<u64>, PlainRefusalCount> plain_refusals{};
+std::mutex skip_mutex; ///< the pin and stage A's per-draw deltas (fold/stage B use ring_mutex)
+std::condition_variable skip_cv; ///< stage A finished (or flushed) the pass a worker waits for
+
+/// The pass stage A is skipping. The marker pinned it; the worker (or the sequencer's fallback)
+/// replays it and releases the pin. `passes_frame` counts the markers of the current frame.
+struct SkipState {
+    u64 pass = 0;
+    u32 next_draw = 0;
+    u64 epoch = 0;
+    u64 frame = ~0ull;
+    u32 passes_frame = 0;
+};
+SkipState skip_state;
+
+/// The record still says this pass can be replayed in full and stage A is at the draw the record
+/// names. Anything else means the two cuts disagree: the replay must stop at the skipped prefix.
+bool PassReplayable(const PassSlot& pass, u64 pass_number, u64 stamp, u32 draw, u64 packet) {
+    if (pass.number != pass_number || pass.stamp != stamp || draw >= pass.num_draws ||
+        !pass.closed.load(std::memory_order_acquire) ||
+        !pass.certified.load(std::memory_order_acquire) ||
+        pass.special.load(std::memory_order_acquire) ||
+        pass.port_task.load(std::memory_order_acquire) || pass.has_clear || pass.overflow) {
+        return false;
+    }
+    if (pass.task_start && !TasksAllowed()) {
+        return false;
+    }
+    const DrawEntry& entry = pass.draws[draw];
+    if (entry.packet != packet || entry.stamp != stamp || entry.draw_class != ClassOk) {
+        return false;
+    }
+    return draw != 0 || pass.first_packet == packet;
+}
+
+void FlushOpenSkipLocked() {
+    if (skip_state.pass == 0) {
+        return;
+    }
+    if (PassSlot* const pass = PassOf(skip_state.pass)) {
+        if (!pass->stage_a_done.load(std::memory_order_relaxed)) {
+            // The replay keeps the draws stage A skipped; the rest of the pass takes the ordinary
+            // path (its register changes are still in the caller's dirty mask).
+            pass->replay_limit = pass->skip_draws;
+            pass->stage_a_done.store(true, std::memory_order_release);
+            skip_cv.notify_all();
+        }
+    }
+    skip_state.pass = 0;
+    skip_state.next_draw = 0;
+    skip_state.epoch = 0;
+}
+
+u32 SeenBlock(const PassSlot& pass, u16 block) {
+    for (u32 i = 0; i < pass.seen_blocks.size(); ++i) {
+        if (pass.seen_blocks[i] == block) {
+            return i;
+        }
+    }
+    return ~0u;
+}
+
+/// The marker packet carries these blocks itself: they are the replay's starting state.
+void NoteMarkerBlocks(PassSlot& pass, const Gcn::Regs& regs, const Gcn::RegDirty& dirty) {
+    pass.seen_blocks.clear();
+    pass.seen_words.clear();
+    dirty.ForEachBlock([&](size_t block) {
+        pass.seen_blocks.push_back(u16(block));
+        const u32* const words = regs.reg_array.data() + block * Gcn::RegDirty::BlockWords;
+        pass.seen_words.insert(pass.seen_words.end(), words,
+                               words + Gcn::RegDirty::BlockWords);
+    });
+}
+
+/// The blocks this draw changed since the last one stage A captured. The caller's dirty mask is
+/// cumulative (stage A must not clear it: the changes still have to reach the next real packet),
+/// so the values are compared against the last captured words and only real changes are stored.
+void NoteDrawDelta(PassSlot& pass, const Gcn::Regs& regs, const Gcn::RegDirty& dirty,
+                   u32& begin, u32& end) {
+    begin = u32(pass.dyn_blocks.size());
+    dirty.ForEachBlock([&](size_t block) {
+        const u32* const words = regs.reg_array.data() + block * Gcn::RegDirty::BlockWords;
+        const u32 seen = SeenBlock(pass, u16(block));
+        if (seen != ~0u &&
+            std::memcmp(pass.seen_words.data() + size_t(seen) * Gcn::RegDirty::BlockWords, words,
+                        Gcn::RegDirty::BlockWords * sizeof(u32)) == 0) {
+            return;
+        }
+        pass.dyn_blocks.push_back(u16(block));
+        pass.dyn_words.insert(pass.dyn_words.end(), words, words + Gcn::RegDirty::BlockWords);
+        if (seen != ~0u) {
+            std::memcpy(pass.seen_words.data() + size_t(seen) * Gcn::RegDirty::BlockWords, words,
+                        Gcn::RegDirty::BlockWords * sizeof(u32));
+        } else {
+            pass.seen_blocks.push_back(u16(block));
+            pass.seen_words.insert(pass.seen_words.end(), words,
+                                   words + Gcn::RegDirty::BlockWords);
+        }
+    });
+    end = u32(pass.dyn_blocks.size());
+}
+
+bool SkipOnce() {
+    return bb_env_on("BB_PASS_RECORD_SKIP") != 0;
+}
 
 bool EnabledOnce() {
+    if (SkipOnce()) {
+        return true;
+    }
     const char* const value = bb_env("BB_PASS_RECORD_DECIDE");
     return value != nullptr && (std::strcmp(value, "shadow") == 0 || value[0] == '1');
 }
 
 bool ShadowOnce() {
+    if (SkipOnce()) {
+        return false; // BB_PASS_RECORD_SKIP=1 is the authority mode
+    }
     const char* const value = bb_env("BB_PASS_RECORD_DECIDE");
     return value != nullptr && std::strcmp(value, "shadow") == 0;
 }
 
 void StartPass(u64 signature, const PassDraw& draw) {
+    if (cut.blocked && signature == cut.signature) {
+        return; // still the pass whose slot a worker is replaying
+    }
+    cut.blocked = false;
     if (cut.open) {
         // A new signature cuts the pass without a task: the next pass is not a task start.
         cut.open = false;
         if (PassSlot* const previous = PassOf(cut.number)) {
-            previous->closed = true;
+            previous->closed.store(true, std::memory_order_release);
         }
+    }
+    // BB_PASS_RECORD_SKIP: a pinned slot is never overwritten. The new pass has no record;
+    // stage A will not skip it, and the report counts the eviction.
+    const u64 next_number = cut.number + 1;
+    if (g_passes[size_t(next_number) & kPassMask].pinned.load(std::memory_order_acquire)) {
+        skip_counters.evicted.fetch_add(1, std::memory_order_relaxed);
+        cut.open = false;
+        cut.blocked = true;
+        cut.signature = signature;
+        cut.number = next_number;
+        cut.after_task = false;
+        return;
     }
     ++cut.number;
     cut.signature = signature;
@@ -262,10 +540,20 @@ void StartPass(u64 signature, const PassDraw& draw) {
     pass.begins_diff = 0;
     pass.closed = false;
     pass.task_start = cut.after_task;
-    pass.certified = !cut.after_task;
+    pass.certified = !cut.after_task || TasksAllowed();
     pass.overflow = false;
     pass.special = false;
     pass.port_task = false;
+    pass.has_clear = false;
+    pass.pinned.store(false, std::memory_order_relaxed);
+    pass.skip_draws = 0;
+    pass.replay_limit = 0;
+    pass.stage_a_done.store(false, std::memory_order_relaxed);
+    // The vectors keep their capacity: a pass slot is reused every few frames.
+    pass.dyn_blocks.clear();
+    pass.dyn_words.clear();
+    pass.seen_blocks.clear();
+    pass.seen_words.clear();
     cut.after_task = false;
     StampPass& stamp = StampPassFor(draw.stamp);
     if (stamp.first_pass == 0) {
@@ -277,6 +565,7 @@ void StartPass(u64 signature, const PassDraw& draw) {
 /// The fold closes the pass on a task or a new signature; the verdict is final except for the
 /// late marks stage B adds (a special draw, a port task, a cut that differs).
 void ClosePass(bool after_task) {
+    cut.blocked = false;
     if (!cut.open) {
         return;
     }
@@ -286,7 +575,7 @@ void ClosePass(bool after_task) {
     if (pass == nullptr || pass->closed) {
         return;
     }
-    pass->closed = true;
+    pass->closed.store(true, std::memory_order_release);
     ++counters.passes_closed;
     if (pass->certified) {
         ++counters.passes_certified;
@@ -301,6 +590,7 @@ bool Enabled() {
         if (enabled) {
             g_passes = new PassSlot[kPassSlots]();
             g_draws = new DrawSlot[kDrawSlots]();
+            g_skip_draws = new SkipDrawSlot[kDrawSlots]();
         }
         return enabled;
     }();
@@ -310,6 +600,277 @@ bool Enabled() {
 bool Shadow() {
     static const bool shadow = ShadowOnce();
     return shadow;
+}
+
+bool SkipEnabled() {
+    static const bool skip = [] {
+        if (SkipOnce()) {
+            return true;
+        }
+        const char* const value = bb_env("BB_PASS_RECORD_DECIDE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return skip;
+}
+
+u32 MaxPasses() {
+    static const u32 max = [] {
+        const long long value = bb_env_int("BB_PASS_RECORD_MAX", 0);
+        return value > 0 ? u32(value) : 0u;
+    }();
+    return max;
+}
+
+bool TasksAllowed() {
+    static const bool tasks = bb_env_on("BB_PASS_RECORD_TASKS") != 0;
+    return tasks;
+}
+
+SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirty& dirty,
+                      u64 epoch) {
+    SkipDecision decision;
+    if (!SkipEnabled() || packet == 0 || stamp == 0 || g_skip_draws == nullptr) {
+        return decision;
+    }
+    const SkipDrawSlot& slot = g_skip_draws[DrawSlotIndex(packet, stamp)];
+    const bool known = slot.packet.load(std::memory_order_acquire) == packet &&
+                       slot.stamp.load(std::memory_order_relaxed) == stamp;
+    const u64 pass_number = known ? slot.pass.load(std::memory_order_relaxed) : 0;
+    const u32 draw = known ? slot.draw.load(std::memory_order_relaxed) : 0;
+    PassSlot* const pass = PassOf(pass_number);
+    const bool replayable = known && pass != nullptr &&
+                            PassReplayable(*pass, pass_number, stamp, draw, packet);
+
+    std::unique_lock lock{skip_mutex};
+    const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    if (skip_state.frame != frame) {
+        skip_state.frame = frame;
+        skip_state.passes_frame = 0;
+    }
+    if (skip_state.pass != 0) {
+        if (replayable && pass_number == skip_state.pass && draw == skip_state.next_draw &&
+            epoch == skip_state.epoch && !dirty.reset) {
+            // Another draw of the pinned pass: stage A's dirty mask is cumulative (it is never
+            // cleared here, the changes still have to reach the next real packet), so only the
+            // blocks whose words really moved are stored for the replay.
+            u32 begin = 0;
+            u32 end = 0;
+            NoteDrawDelta(*pass, regs, dirty, begin, end);
+            pass->draws[draw].dyn_begin = begin;
+            pass->draws[draw].dyn_end = end;
+            pass->skip_draws = draw + 1;
+            skip_state.next_draw = draw + 1;
+            skip_counters.draws.fetch_add(1, std::memory_order_relaxed);
+            if (draw + 1 >= pass->num_draws) {
+                pass->replay_limit = pass->num_draws;
+                pass->stage_a_done.store(true, std::memory_order_release);
+                skip_cv.notify_all();
+                skip_state.pass = 0;
+                skip_state.next_draw = 0;
+                skip_state.epoch = 0;
+            }
+            decision.action = SkipAction::Draw;
+            decision.pass = pass_number;
+            return decision;
+        }
+        FlushOpenSkipLocked();
+    }
+    if (!replayable || draw != 0) {
+        return decision;
+    }
+    if (MaxPasses() != 0 && skip_state.passes_frame >= MaxPasses()) {
+        skip_counters.budget.fetch_add(1, std::memory_order_relaxed);
+        decision.action = SkipAction::Refused;
+        return decision;
+    }
+    if (pass->pinned.exchange(true, std::memory_order_acquire)) {
+        skip_counters.refused.fetch_add(1, std::memory_order_relaxed);
+        decision.action = SkipAction::Refused;
+        return decision;
+    }
+    pass->skip_draws = 1;
+    pass->dyn_blocks.clear();
+    pass->dyn_words.clear();
+    pass->seen_blocks.clear();
+    pass->seen_words.clear();
+    NoteMarkerBlocks(*pass, regs, dirty);
+    if (pass->num_draws <= 1) {
+        pass->replay_limit = 1;
+        pass->stage_a_done.store(true, std::memory_order_release);
+        skip_state.pass = 0;
+        skip_state.next_draw = 0;
+        skip_state.epoch = 0;
+    } else {
+        pass->replay_limit = 0;
+        pass->stage_a_done.store(false, std::memory_order_relaxed);
+        skip_state.pass = pass_number;
+        skip_state.next_draw = 1;
+        skip_state.epoch = epoch;
+    }
+    skip_counters.passes.fetch_add(1, std::memory_order_relaxed);
+    skip_counters.draws.fetch_add(1, std::memory_order_relaxed);
+    ++skip_state.passes_frame;
+    decision.action = SkipAction::Marker;
+    decision.pass = pass_number;
+    return decision;
+}
+
+void FlushOpenSkip() {
+    if (!SkipEnabled()) {
+        return;
+    }
+    std::scoped_lock lock{skip_mutex};
+    FlushOpenSkipLocked();
+}
+
+u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
+    if (!Enabled()) {
+        return 0;
+    }
+    PassSlot* const pass = PassOf(number);
+    if (pass == nullptr || !pass->pinned.load(std::memory_order_acquire)) {
+        skip_counters.replay_fail.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    // The deltas and the per-draw ranges are written under skip_mutex; the wait is bounded
+    // because stage A may never reach the record's last draw (a predicated or filtered draw).
+    // What it reached is replayed; the rest of the pass takes the ordinary path.
+    thread_local std::vector<u16> tls_blocks;
+    thread_local std::vector<u32> tls_words;
+    u32 limit = 0;
+    {
+        std::unique_lock lock{skip_mutex};
+        if (!pass->stage_a_done.load(std::memory_order_acquire)) {
+            skip_cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
+                return pass->stage_a_done.load(std::memory_order_acquire);
+            });
+        }
+        const bool done = pass->stage_a_done.load(std::memory_order_acquire);
+        limit = pass->replay_limit != 0
+                    ? pass->replay_limit
+                    : (done ? pass->num_draws : pass->skip_draws);
+        limit = std::min(limit, pass->num_draws);
+        if (!done && skip_state.pass == number) {
+            // The record's last draw never came: stage A's cut is not this pass's. Stop stage A
+            // from skipping any more draws here — the draws below are the skipped prefix this
+            // replay records, the rest of the pass takes the ordinary path. Under skip_mutex so
+            // stage A cannot append a delta after the snapshot.
+            pass->replay_limit = limit;
+            skip_state.pass = 0;
+            skip_state.next_draw = 0;
+            skip_state.epoch = 0;
+        }
+        u32 blocks = 0;
+        for (u32 d = 0; d < limit; ++d) {
+            blocks = std::max(blocks, pass->draws[d].dyn_end);
+        }
+        const size_t copied = std::min<size_t>(blocks, pass->dyn_blocks.size());
+        tls_blocks.assign(pass->dyn_blocks.begin(), pass->dyn_blocks.begin() + copied);
+        const size_t words =
+            std::min<size_t>(copied * Gcn::RegDirty::BlockWords, pass->dyn_words.size());
+        tls_words.assign(pass->dyn_words.begin(), pass->dyn_words.begin() + words);
+    }
+    if (limit == 0) {
+        pass->pinned.store(false, std::memory_order_release);
+        skip_counters.replay_fail.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    // The register epoch the dynamic-state cache compares: unique per replay, advanced when the
+    // replayed deltas touch a word UpdateDynamicState reads (the tracker belongs to stage A).
+    static std::atomic<u64> replay_epoch{1ull << 62};
+    u64 dyn_epoch = replay_epoch.fetch_add(1, std::memory_order_relaxed);
+    u32 replayed = 0;
+    for (u32 d = 0; d < limit; ++d) {
+        const DrawEntry& entry = pass->draws[d];
+        const auto* const pipeline = reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+        if (pipeline == nullptr) {
+            break;
+        }
+        bool stages_ok = true;
+        for (const Shader::Info* const stage : pipeline->GetStages()) {
+            if (stage != nullptr && stage->sw_stage != Shader::SwStage::Vertex &&
+                stage->sw_stage != Shader::SwStage::Fragment) {
+                stages_ok = false;
+                break;
+            }
+        }
+        if (!stages_ok) {
+            break;
+        }
+        if (d != 0) {
+            bool watched_changed = false;
+            for (u32 b = entry.dyn_begin; b < entry.dyn_end && b < tls_blocks.size(); ++b) {
+                if ((size_t(b) + 1) * Gcn::RegDirty::BlockWords > tls_words.size()) {
+                    break;
+                }
+                const u16 block = tls_blocks[b];
+                u32* const dst =
+                    regs.reg_array.data() + size_t(block) * Gcn::RegDirty::BlockWords;
+                const u32* const src =
+                    tls_words.data() + size_t(b) * Gcn::RegDirty::BlockWords;
+                if (DynamicStateBlocks().test(block)) {
+                    const size_t first = size_t(block) * Gcn::RegDirty::BlockWords;
+                    for (u32 w = 0; w < Gcn::RegDirty::BlockWords; ++w) {
+                        if (DynamicStateWords().test(first + w) && dst[w] != src[w]) {
+                            watched_changed = true;
+                            break;
+                        }
+                    }
+                }
+                std::memcpy(dst, src, Gcn::RegDirty::BlockWords * sizeof(u32));
+            }
+            if (watched_changed) {
+                ++dyn_epoch;
+            }
+        }
+        regs.num_indices = entry.count;
+        if (entry.op == 0x27) {
+            regs.index_base_address.base_addr_lo = u32(entry.index_addr);
+            regs.index_base_address.base_addr_hi = u8(entry.index_addr >> 32);
+        }
+        std::array<Shader::Info::UdSnapshot, Shader::Info::MaxUdSnapshots> snapshots{};
+        u32 num_stages = 0;
+        for (const Shader::Info* const info : pipeline->GetStages()) {
+            if (info == nullptr) {
+                continue;
+            }
+            const bool vertex = info->sw_stage == Shader::SwStage::Vertex;
+            Shader::Info::UdSnapshot& snapshot = snapshots[num_stages++];
+            snapshot.info = info;
+            snapshot.user_data = vertex ? entry.vs_ud.data() : entry.ps_ud.data();
+            snapshot.user_data_size = 16;
+            snapshot.flat = snapshot.user_data;
+            snapshot.flat_size = 0;
+            snapshot.pgm_base = vertex ? entry.vs_pgm : entry.ps_pgm;
+        }
+        Vulkan::V2Ready::IndexBlock index{};
+        const Vulkan::V2Ready::IndexBlock* index_ptr = nullptr;
+        if (entry.index_valid) {
+            std::memcpy(index.image.data(), entry.index_image.data(), sizeof(index.image));
+            std::memcpy(index.sampler.data(), entry.index_sampler.data(), sizeof(index.sampler));
+            index.epoch = entry.index_epoch;
+            index.generation = entry.index_generation;
+            index.valid = true;
+            index_ptr = &index;
+        }
+        rasterizer.ReplayRecordedDraw(pipeline, snapshots.data(), num_stages, index_ptr,
+                                      entry.op == 0x27 || entry.op == 0x35,
+                                      entry.op == 0x35 ? entry.index_offset : 0,
+                                      entry.ready_inv_epoch, entry.ready_req_seq, dyn_epoch,
+                                      light);
+        ++replayed;
+    }
+    Shader::Info::num_ud_snapshots = 0;
+    ++Shader::Info::ud_snapshot_epoch;
+    pass->pinned.store(false, std::memory_order_release);
+    if (replayed == 0) {
+        skip_counters.replay_fail.fetch_add(1, std::memory_order_relaxed);
+    } else if (light) {
+        skip_counters.replay_worker.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        skip_counters.replay_sequencer.fetch_add(1, std::memory_order_relaxed);
+    }
+    return replayed;
 }
 
 void SetCache(PipelineCache* bine_cache) {
@@ -353,8 +914,26 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
     entry.ps_lib = draw.ps_ud_lib;
     entry.vs_ud = draw.vs_ud;
     entry.ps_ud = draw.ps_ud;
+    entry.vs_pgm = draw.vs_pgm;
+    entry.ps_pgm = draw.ps_pgm;
     if (entry.vs_valid == 0 && entry.ps_valid == 0) {
         ++counters.no_ud;
+    }
+    entry.ready_inv_epoch = V2Ready::InvalidationEpoch();
+    // The fold runs on its own thread and holds no admission slot: read the draw's slot under
+    // its seqlock by (packet, stamp). The required table sequence is the replay's admission key.
+    bool slot_read = false;
+    V2Ready::IndexBlock index{};
+    if (draw.ready && draw.packet != 0) {
+        slot_read =
+            BbGnmReady::ReadSlotForRecord(draw.packet, draw.stamp, entry.ready_req_seq, index);
+    }
+    if (slot_read && index.valid) {
+        std::memcpy(entry.index_image.data(), index.image.data(), sizeof(entry.index_image));
+        std::memcpy(entry.index_sampler.data(), index.sampler.data(), sizeof(entry.index_sampler));
+        entry.index_epoch = index.epoch;
+        entry.index_generation = index.generation;
+        entry.index_valid = 1;
     }
     entry.draw_class = ClassOk;
     if (!key.valid) {
@@ -365,6 +944,15 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
         // The key names a Ready variant, but the record's admission refused this draw: stage A
         // would not have chosen it, so it cannot be replayed from the record.
         entry.draw_class = ClassRefused;
+    } else if (!slot_read) {
+        // The admission the draw names is not readable any more (a reused slot): the replay
+        // would have no table sequence to admit its draws with.
+        entry.draw_class = ClassNoSlot;
+    } else if (const u8 refusal = PlainRefusalOf(draw, key); refusal != PlainOk) {
+        // Indirect/clear/resolve/display/motion: stage A does not hand it to the light recorder,
+        // and the whole pass must stay on the ordinary path.
+        plain_refusals[refusal].fetch_add(1, std::memory_order_relaxed);
+        entry.draw_class = ClassNotPlain;
     } else {
         entry.key_hash = std::hash<GraphicsPipelineKey>{}(key.key);
         PipelineCache* const pipeline_cache = cache.load(std::memory_order_acquire);
@@ -383,6 +971,9 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
                 entry.draw_class = ClassMissing;
             } else if (!found->UsesReady()) {
                 entry.draw_class = ClassNotReadyPipeline;
+            } else if (!ReplayableStages(*found)) {
+                plain_refusals[PlainStages].fetch_add(1, std::memory_order_relaxed);
+                entry.draw_class = ClassNotPlain;
             } else {
                 entry.pipeline = reinterpret_cast<u64>(found);
             }
@@ -401,8 +992,21 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
         slot.stamp = draw.stamp;
         slot.pass = cut.number;
         slot.draw = pass->num_draws;
+        if (g_skip_draws != nullptr) {
+            SkipDrawSlot& stage_a = g_skip_draws[DrawSlotIndex(draw.packet, draw.stamp)];
+            stage_a.packet.store(0, std::memory_order_release);
+            stage_a.stamp.store(draw.stamp, std::memory_order_relaxed);
+            stage_a.pass.store(cut.number, std::memory_order_relaxed);
+            stage_a.draw.store(pass->num_draws, std::memory_order_relaxed);
+            stage_a.packet.store(draw.packet, std::memory_order_release);
+        }
     }
     ++pass->num_draws;
+    if (!DirectDrawOp(draw.op)) {
+        // An indirect or other draw packet the record cannot replay: the pass ends after it, so
+        // the next direct draw cannot be replayed as if the draw were not there.
+        ClosePass(false);
+    }
     counters.producer_cycles += __rdtsc() - t0;
 }
 
@@ -418,6 +1022,19 @@ void NoteRecordedEvent(const PassEvent& event) {
         // Only an occlusion event the port translates becomes a task on stage B.
         if (Rasterizer::OcclusionTranslated()) {
             ClosePass(true);
+        }
+        break;
+    case BbGnmShadow::PassEventDispatch:
+    case BbGnmShadow::PassEventIndirect:
+    case BbGnmShadow::PassEventBarrier:
+        // Stage A would close the pool's pass at this packet (a draw, a dispatch or an ordered
+        // barrier cannot be replayed from a draw-only record); the next draw starts a new one.
+        ClosePass(false);
+        break;
+    case BbGnmShadow::PassEventClear:
+        if (PassSlot* const pass = cut.open ? PassOf(cut.number) : nullptr) {
+            pass->has_clear = true;
+            pass->certified = false;
         }
         break;
     default:
@@ -603,7 +1220,7 @@ void Report() {
             const DrawEntry& entry = pass.draws[d];
             u8 cls = entry.draw_class;
             if (cls == ClassOk) {
-                if (pass.task_start) {
+                if (pass.task_start && !TasksAllowed()) {
                     cls = ClassTaskStart;
                 } else if (pass.overflow) {
                     cls = ClassOverflow;
@@ -670,6 +1287,30 @@ void Report() {
                 (unsigned long long)counters.port_unresolved,
                 (unsigned long long)counters.b_pointer_diff,
                 (unsigned long long)counters.b_double_join);
+    if (SkipEnabled()) {
+        const u64 skip_budget = skip_counters.budget.load(std::memory_order_relaxed);
+        const u64 skip_pin = skip_counters.refused.load(std::memory_order_relaxed);
+        std::printf("  skip: %llu pass markers, %llu stage A draws skipped, %llu refused (%llu "
+                    "budget, %llu pin), %llu ring slots busy; replay %llu worker + %llu "
+                    "sequencer, %llu failed\n",
+                    (unsigned long long)skip_counters.passes.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.draws.load(std::memory_order_relaxed),
+                    (unsigned long long)(skip_budget + skip_pin),
+                    (unsigned long long)skip_budget,
+                    (unsigned long long)skip_pin,
+                    (unsigned long long)skip_counters.evicted.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.replay_worker.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.replay_sequencer.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.replay_fail.load(std::memory_order_relaxed));
+        std::printf("  plain refused:");
+        for (u8 r = PlainOp; r < PlainRefusalCount; ++r) {
+            const u64 n = plain_refusals[r].load(std::memory_order_relaxed);
+            if (n != 0) {
+                std::printf(" %s %llu;", PlainRefusalName(r), (unsigned long long)n);
+            }
+        }
+        std::printf("\n");
+    }
     std::fflush(stdout);
 
     // The cumulative cost stays; the window's tallies reset.
@@ -683,6 +1324,15 @@ void Report() {
     counters.search_cycles = sy;
     counters.join_calls = jc;
     counters.join_cycles = jy;
+    for (auto* const n : {&skip_counters.passes, &skip_counters.draws, &skip_counters.refused,
+                          &skip_counters.budget, &skip_counters.evicted,
+                          &skip_counters.replay_worker, &skip_counters.replay_sequencer,
+                          &skip_counters.replay_fail}) {
+        n->store(0, std::memory_order_relaxed);
+    }
+    for (auto& n : plain_refusals) {
+        n.store(0, std::memory_order_relaxed);
+    }
 }
 
 } // namespace Vulkan::PassRecord

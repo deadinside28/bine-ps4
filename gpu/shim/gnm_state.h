@@ -109,6 +109,7 @@ enum PassEventClass : std::uint32_t {
     PassEventLabel = 4,    ///< a guest marker, no task
     PassEventDispatch = 5, ///< a dispatch, no task
     PassEventZpass = 6,    ///< ZPASS_DONE: a task only while the port translates occlusion queries
+    PassEventIndirect = 7, ///< an indirect draw (S3: the recorded pass cannot replay it)
 };
 
 struct PassDraw {

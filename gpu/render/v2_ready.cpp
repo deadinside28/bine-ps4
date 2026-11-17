@@ -27,6 +27,7 @@
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/bindless.h"
 #include "render/pass_light.h"
+#include "render/pass_record.h"
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
@@ -812,7 +813,8 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         std::printf("V2 ready: disabled (game jitter requires the camera probe)\n");
         return;
     }
-    if (PassPool::WorkerEnabled() && !PassLight::Enabled() && !PassLight::Shadow()) {
+    if (PassPool::WorkerEnabled() && !PassLight::Enabled() && !PassLight::Shadow() &&
+        !PassRecord::SkipEnabled()) {
         std::printf("V2 ready: disabled (pass workers require global-read admission)\n");
         return;
     }

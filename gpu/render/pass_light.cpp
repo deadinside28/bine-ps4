@@ -373,6 +373,32 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
     PassLight::counters.normal_samples.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Rasterizer::ReplayRecordedDraw(const GraphicsPipeline* pipeline,
+                                    const Shader::Info::UdSnapshot* stages, u32 num_stages,
+                                    const Vulkan::V2Ready::IndexBlock* index, bool is_indexed,
+                                    u32 index_offset, u64 ready_inv_epoch, u64 ready_req_seq,
+                                    u64 dyn_epoch, bool light) {
+    ASSERT(num_stages <= Shader::Info::MaxUdSnapshots);
+    for (u32 i = 0; i < num_stages; ++i) {
+        Shader::Info::ud_snapshots[i] = stages[i];
+    }
+    Shader::Info::num_ud_snapshots = num_stages;
+    // The per-draw user data is rewritten every draw: the cached snapshot lookup must see it.
+    ++Shader::Info::ud_snapshot_epoch;
+    // The record carries the draws' user data itself: no ring entries, no V# packets.
+    W().num_ring_stages = 0;
+    W().packet_vsharps = {};
+    W().packet_dyn_state_epoch = dyn_epoch;
+    if (light) {
+        PassLight::NoteDraw(true);
+        DrawLight(pipeline, nullptr, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
+                  index);
+    } else {
+        DrawRecord(pipeline, nullptr, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
+                   index);
+    }
+}
+
 bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx,
                                        const GraphicsPipeline* bine_pipeline, bool bine_targets_resolved) {
     auto& pass = PassLight::tls.pass_state;

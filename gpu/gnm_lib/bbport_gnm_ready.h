@@ -299,6 +299,14 @@ void EndDraw() noexcept;
 bool HasAdmittedDraw() noexcept;
 u64 CurrentRequiredSeq() noexcept;
 
+/// Fold thread, for the pass record (BB_PASS_RECORD_SKIP): the admission slot's required table
+/// sequence and its T#/S# index block for a draw the calling thread does not hold. Reads the
+/// slot under its seqlock and counts nothing (the stage-A counters belong to BeginDraw). False
+/// when the scan published no slot for (address, stamp) or the slot was reused while it was
+/// read; `req_seq` and `out` are then left empty.
+bool ReadSlotForRecord(u64 guest_draw_addr, u64 submit_stamp, u64& req_seq,
+                       Vulkan::V2Ready::IndexBlock& out) noexcept;
+
 /// The same admission checks as BeginDraw, without taking the thread-local slot: the Ready probe
 /// asks whether this draw would be admitted, just before the rasterizer records it.
 bool ProbeDrawAdmission(u64 guest_draw_addr, u64 submit_stamp) noexcept;
