@@ -177,7 +177,10 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept;
 bool IsLibSetReg(u64 guest_write_addr) noexcept;
 bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
-void PublishReadyStage(const StagePublishInfo& info) noexcept;
+/// True when the variant was not in the table (a new address, program hash or stage state); a
+/// republish of one the table already holds writes the same words and answers false. The caller
+/// uses it to move the program's Ready publication generation (BB_V2_READY_PLAIN_UPGRADE).
+bool PublishReadyStage(const StagePublishInfo& info) noexcept;
 
 /// Stage B thread, when the pair gate has chosen the actual variant for (program address, stage)
 /// under these draw conditions. Only the key shadow and the draw pool consume it; the admission
@@ -326,6 +329,15 @@ struct ScopedDraw {
 };
 
 bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept;
+/// The same lookup without the rejected-stage counter: the plain-pipeline upgrade probe asks for
+/// stages that the scan may not have admitted, and its misses are not admission refusals.
+bool ProbeStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept;
+
+/// The identity of the admission slot the calling thread holds (0: none): its ring index and its
+/// seqlock value. Either a new draw's slot or a rewritten one changes it, so (pipeline, this
+/// value) names one set of admitted stages: the plain-pipeline upgrade memoizes its last probe by
+/// it and does not ask again for the same slot.
+[[nodiscard]] u64 AdmittedSlotSeq() noexcept;
 
 Summary GetSummary() noexcept;
 void Report() noexcept;
@@ -337,5 +349,11 @@ void SetAdmitRecordForTest(int wanted) noexcept;
 /// Forces BB_V2_READY_SCAN_OFF_CAPTURED (-1: read the env again).
 void SetScanOffCapturedForTest(int wanted) noexcept;
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept;
+/// Test and bench only: the calling thread holds an admission slot with these stages, so the
+/// probe's lookup can be exercised without a scan. ClearAdmittedStagesForTest (or ResetForTest)
+/// drops it.
+void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
+                              u32 slot_index = 0) noexcept;
+void ClearAdmittedStagesForTest() noexcept;
 
 } // namespace BbGnmReady
