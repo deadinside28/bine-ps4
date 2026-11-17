@@ -18,6 +18,7 @@
 #include <xxhash.h>
 
 #include "render/pass_mt.h"
+#include "render/pass_light.h"
 #include "render/raster_internal.h"
 #include "render/v2_jitter_shader.h"
 #include "render/multi_draw.h"
@@ -475,7 +476,18 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     const RenderState& draw_state = state;
     {
         V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynPrepare};
-        if (V2Ready::Available()) {
+        if (PassLight::Active()) {
+            // The pass was certified before its first draw; vertex/index resolution can still
+            // make the page table pending since then. Then publish as the ordinary path would
+            // (light draws of the pass after it fall back, pass_light.h).
+            if (V2Ready::Available() &&
+                (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())) {
+                if (scheduler.IsRendering()) {
+                    scheduler.EndRendering();
+                }
+                V2Ready::PreparePass(*this);
+            }
+        } else if (V2Ready::Available()) {
             // BB_V2_READY_B_COUNTERS needs the pending flags even when the pass already begins;
             // otherwise the pass-start short circuit stays as it was.
             const bool counters = V2Ready::PrepareCountersEnabled();

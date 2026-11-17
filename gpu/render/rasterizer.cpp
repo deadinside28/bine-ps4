@@ -32,8 +32,10 @@
 #include "render/v2_ready_cpu.h"
 #include "render/v2_series.h"
 #include "render/pass_mt.h"
+#include "render/pass_light.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "upscale/inf_display_fsr1.h"
+#include "upscale/upscaler_hints.h"
 #include <vk_mem_alloc.h>
 
 namespace Vulkan {
@@ -527,7 +529,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const size_t prepared_before = split_verify ? scheduler.CurrentRecordBytes() : 0;
     ph_frame.End();
     V2Ready::DrawPhases::Phase ph_prepare{ready_cpu, V2Ready::PhB_Prepare};
-    PrepareRenderState(pipeline, ctx);
+    // The pass light path: the pool cuts on the target registers, so a certified pass resolves
+    // its targets once and its Ready draws reuse them (pass_light.h).
+    RenderState light_state;
+    bool light_reused = PassLight::Active() && ReusePassLightState(ctx, light_state, pipeline);
+    // The targets whose descriptions this draw resolved itself (the fast pass path copies only
+    // the ids): a capture must not take a description that belongs to another image.
+    bool light_targets_resolved = false;
+    if (!light_reused) {
+        PrepareRenderState(pipeline, ctx);
+        light_targets_resolved = !W().fast_pass_hit;
+    } else {
+        // PrepareRenderState feeds the upscaler's per-draw hints before it resolves targets.
+        UpscalerHints::NoteDraw(pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
+                                pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
+    }
     // BB_SKIP_EMPTY_DRAWS=1 (experiment): a draw without a pixel shader, colour targets or a depth
     // or stencil test writes nothing here (the game's depth decompress and resummarize passes:
     // full-screen, a 16384x16384 area; 1.75 ms a frame on a Steam Deck). Their samples still
@@ -553,7 +569,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     ph_prepare.End();
     V2Ready::DrawPhases::Phase ph_gate{ready_cpu, V2Ready::PhB_Gate};
-    if (pipeline->UsesReady()) {
+    // The light path's pass certified this draw (pass_light.h): its admission, publication and
+    // mip-bias state were checked just before the record, and the capture says the pass began.
+    if (pipeline->UsesReady() && !PassLight::Active()) {
         if (V2Ready::Available()) {
             // The scene mip bias is upscaler state that RecordAllowed reads to keep a G-buffer
             // Ready draw off the Ready path while the bias is active. PreparePass used to be its
@@ -649,8 +667,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     NoteUpscalerDraw(pipeline, ctx);
     ph_gate.End();
-    V2Ready::DrawPhases::Phase ph_bind{ready_cpu, V2Ready::PhB_Bind};
-    const PreparedDraw* draw_prepared = ctx.bind_prepared;
+    V2Ready::DrawPhases::Phase ph_bind{ready_cpu, V2Ready::PhB_Bind};    const PreparedDraw* draw_prepared = ctx.bind_prepared;
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
     ctx.draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
@@ -761,8 +778,31 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     ++work_total;
     phase(4);
-    const auto& state = BeginRendering(pipeline, ctx);
-    CutPendingPassBefore(state);
+    // A light draw that binds one of the pass's own targets (or a target the cache wants rebound)
+    // needs the ordinary beginning: only BindColorAttachments picks the feedback layout and
+    // transitions the image, and a pass reopened with the captured layout would not match it.
+    if (light_reused && PassLight::TargetsNeedOrdinaryBegin(texture_cache)) {
+        light_reused = false;
+    }
+    RenderState begun_state;
+    if (light_reused && scheduler.IsRenderingWith(light_state)) {
+        begun_state = light_state;
+    } else {
+        if (!light_targets_resolved) {
+            // This draw had reused the pass (or the pass ended between the reuse and here): its
+            // targets were not resolved by it. Do what the ordinary path does before beginning.
+            PrepareRenderState(pipeline, ctx);
+            light_targets_resolved = !W().fast_pass_hit;
+        }
+        begun_state = BeginRendering(pipeline, ctx);
+        CutPendingPassBefore(begun_state);
+        // The first draw of a pool pass with the light path on remembers the state the Ready
+        // draws after it will reuse (one capture a pass, pass_light.h).
+        if (!light_reused && PassLight::NeedCapture()) {
+            (void)CapturePassLightState(begun_state, ctx, pipeline, light_targets_resolved);
+        }
+    }
+    const auto& state = begun_state;
     ph_begin.End();
     V2Ready::DrawPhases::Phase ph_vertex{ready_cpu, V2Ready::PhB_Vertex};
     // BB_V2_READY_B_COUNTERS: the vertex sub-phases cost nothing in the normal build.

@@ -67,6 +67,10 @@ class InfDisplayFsr1;
 class V2JitterShader;
 class V2MaterialBundleCache;
 
+namespace PassLight {
+enum class Refusal : std::uint8_t;
+} // namespace PassLight
+
 namespace ShaderV2 {
 } // namespace ShaderV2
 
@@ -555,6 +559,20 @@ private:
     void DrawRecord(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
                     bool bine_isIndexed, u32 bine_indexOffset, u64 bine_readyInvEpoch = 0,
                     u64 bine_readyReqSeq = 0);
+    /// bbport pass light (render/pass_light.h, defined in pass_light.cpp): whether this draw's
+    /// facts let the light path take it (pass_light::Decide), and the record itself (light when
+    /// the verdict is None, the ordinary way otherwise).
+    bool PassLightWants(PassLight::Refusal& bine_refusal, const GraphicsPipeline* bine_pipeline,
+                        u64 bine_readyInvEpoch, u64 bine_readyReqSeq);
+    void DrawLight(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
+                   bool bine_isIndexed, u32 bine_indexOffset, u64 bine_readyInvEpoch,
+                   u64 bine_readyReqSeq);
+    /// bbport pass light (render/pass_light.h): the pool pass's render targets and beginning,
+    /// captured on its first draw and reused by the light Ready draws after it.
+    bool CapturePassLightState(const RenderState& bine_state, const DrawBindingContext& bine_ctx,
+                               const GraphicsPipeline* bine_pipeline, bool bine_targets_resolved);
+    bool ReusePassLightState(DrawBindingContext& bine_ctx, RenderState& bine_state,
+                             const GraphicsPipeline* bine_pipeline);
     /// DrawRecord's object/instance motion: the history anchor, the index range and the v2
     /// instance hashes of the draw (raster_indirect.cpp).
     void PrepareMotion(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx, bool bine_isIndexed,
