@@ -57,6 +57,12 @@ struct Table {
 
 std::atomic<Table*> g_table{nullptr};
 std::mutex g_grow_mutex;
+/// BB_V2_READY_ADMIT_WORKERS: the writers are the pool's threads, not one fold thread. The
+/// seqlock keeps the readers lock-free; this lock keeps two writers from claiming one slot.
+/// Off, the fold is the only writer (the scan runs before the decode), so Publish skips the
+/// lock: an uncontended futex CAS on every admitted draw is not what the old path paid.
+std::mutex g_publish_mutex;
+std::atomic<bool> g_multi_writer{false};
 std::vector<Table*> g_retired; ///< old tables keep their memory: a reader may still hold one
 
 std::atomic<u64> g_decode_stamp{0};
@@ -129,7 +135,8 @@ Table* EnsureTable() {
     return table;
 }
 
-/// The writer is the only caller. The old table is kept alive: a reader that loaded its
+/// The writer is the only caller inside one publish (`g_publish_mutex` makes that true across
+/// the admission pool's threads too). The old table is kept alive: a reader that loaded its
 /// pointer just before the swap still reads frozen slots, and every record it could ask for
 /// was copied to the new table before the release store.
 Table* Grow(Table* old) {
@@ -197,12 +204,20 @@ std::atomic<u64> g_uncaptured{0};
 
 } // namespace
 
+void SetMultiWriter(bool on) {
+    g_multi_writer.store(on, std::memory_order_relaxed);
+}
+
 bool Publish(const CaptureRecord& record) {
     if (record.packet == 0) {
         // Not a draw packet: count it as a refusal so this counter matches the caller's
         // refused-publish counter.
         g_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
+    }
+    std::unique_lock publish_lock{g_publish_mutex, std::defer_lock};
+    if (g_multi_writer.load(std::memory_order_relaxed)) {
+        publish_lock.lock();
     }
     Table* table = EnsureTable();
     for (;;) {
