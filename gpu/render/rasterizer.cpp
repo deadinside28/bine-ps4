@@ -33,6 +33,7 @@
 #include "render/v2_series.h"
 #include "render/pass_mt.h"
 #include "render/pass_light.h"
+#include "render/pass_record.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "upscale/inf_display_fsr1.h"
 #include "upscale/upscaler_hints.h"
@@ -126,6 +127,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     ReadyDrawPool::SetCache(&pipeline_cache);
+    PassRecord::SetCache(&pipeline_cache);
     ReadyPassShadow::Register();
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);

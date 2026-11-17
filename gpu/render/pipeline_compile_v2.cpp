@@ -22,6 +22,7 @@
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
 #include "render/pipeline_store.h"
+#include "render/pass_record.h"
 #include "render/ready_draw_pool.h"
 #include "render/ready_key_shadow.h"
 #include "render/shader_v2.h"
@@ -253,7 +254,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
                                     const V2ProgramModule* fs_mod, bool ready, bool table_pair,
                                     bool pulled, bool mod_push, u64 vs_state,
                                     u64 fs_state) {
-        if (!ReadyKeyShadow::Enabled() && !ReadyDrawPool::Enabled()) {
+        if (!ReadyKeyShadow::Enabled() && !ReadyDrawPool::Enabled() &&
+            !PassRecord::Enabled()) {
             return;
         }
         const u32 conditions = (u32(chosen.prim_type) & 0x1Fu) |
