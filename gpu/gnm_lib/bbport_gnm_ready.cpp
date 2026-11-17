@@ -320,6 +320,9 @@ std::atomic<u64> g_verify_conservative{0};
 thread_local const DrawSlot* tls_slot = nullptr;
 thread_local u64 tls_seq = 0;
 thread_local u64 tls_req_seq = 0;
+/// The ring index of tls_slot (test hooks hold their slots outside the ring, so the pointer
+/// difference cannot name it). AdmittedSlotSeq combines it with tls_seq.
+thread_local u32 tls_slot_index = 0;
 
 template <typename F>
 bool Guarded(F&& body) noexcept {
@@ -2020,6 +2023,7 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
     tls_req_seq = 0;
+    tls_slot_index = 0;
     if (!Wanted() || guest_draw_addr == 0) {
         return false;
     }
@@ -2056,6 +2060,7 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     tls_slot = slot;
     tls_seq = seq;
     tls_req_seq = slot->required_seq;
+    tls_slot_index = static_cast<u32>(slot - g_slots);
     g_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -2195,6 +2200,7 @@ void EndDraw() noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
     tls_req_seq = 0;
+    tls_slot_index = 0;
 }
 
 bool HasAdmittedDraw() noexcept {
@@ -2257,9 +2263,10 @@ u64 AdmittedSlotSeq() noexcept {
     }
     // The seqlock value alone names a publication, not the slot: every ring slot starts at 0 and
     // its first publication gives the same 2, so two different slots would collide and the
-    // upgrade memo would skip one of them. The index names the slot, the seqlock value names the
-    // publication in it; kRingSlots is 2^15, so the low 16 bits never overflow into the value.
-    return (tls_seq << 16) | static_cast<u64>(tls_slot - g_slots);
+    // upgrade memo would skip one of them. The index names the slot (BeginDraw and the test
+    // hook keep it), the seqlock value names the publication in it; kRingSlots is 2^15, so the
+    // low 16 bits never overflow into the value.
+    return (tls_seq << 16) | u64(tls_slot_index);
 }
 
 Summary GetSummary() noexcept {
@@ -2392,6 +2399,7 @@ void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
     slot.seq.store(2, std::memory_order_release);
     tls_slot = &slot;
     tls_seq = 2;
+    tls_slot_index = slot_index & 1u;
 }
 
 void ClearAdmittedStagesForTest() noexcept {
