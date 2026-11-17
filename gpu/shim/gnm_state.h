@@ -27,6 +27,11 @@ bool ReadyProbeEnabled();
 /// then a no-op.
 bool CaptureEnabled();
 
+/// Whether the capture stitches whole submitted buffers (the v2 fold): what the record admission
+/// reads. False for BB_GNM_READY_CAPTURE=shadow1, whose v1 log path folds no submission, so a
+/// consumer that replaces the scan must not take CaptureEnabled() alone.
+bool CaptureFoldsWords();
+
 /// Whether a draw needs the BbGnmReady admission check on the GPU thread: the Ready probe and the
 /// capture both compare only admitted draws.
 bool NeedsAdmission();

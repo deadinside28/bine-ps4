@@ -40,6 +40,7 @@
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
+#include "shim/gnm_state.h"
 
 namespace BbGnmReady {
 
@@ -182,6 +183,7 @@ struct CpMirror {
 };
 
 std::atomic<int> g_test_wanted{-1};
+std::atomic<int> g_test_scan_off{-1};
 std::atomic<u32> g_sharp_hooks_mask{0};
 // The mode the last observed submission actually scanned in (BbGnmReadyQueue::Mode): the env's
 // mode can be Async while the scan falls back to the synchronous path, and the consumer's wait
@@ -305,6 +307,23 @@ std::atomic<u64> g_cp_draws_rejected_untrapped{0};
 std::atomic<u64> g_images_preregistered{0};
 std::atomic<u64> g_samplers_preregistered{0};
 std::atomic<u64> g_stages_published{0};
+// BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1 (see RecordAdmissionWanted).
+std::atomic<u64> g_scan_skipped{0};
+std::atomic<u64> g_scan_fallback{0};
+std::atomic<u64> g_record_draws_admitted{0};
+std::atomic<u64> g_record_draws_refused{0};
+std::atomic<u64> g_record_refused_hooks{0};
+std::atomic<u64> g_record_refused_seq{0};
+std::atomic<u64> g_record_refused_untrapped{0};
+std::atomic<u64> g_record_refused_ce{0};
+std::atomic<u64> g_record_refused_resolve{0};
+std::atomic<u64> g_record_refused_register{0};
+std::atomic<u64> g_record_refused_prov{0};
+std::atomic<u64> g_record_refused_nostage{0};
+std::atomic<u64> g_record_refused_nocandidate{0};
+std::atomic<u64> g_record_captured_submissions{0};
+std::atomic<u64> g_record_uncaptured_submissions{0};
+std::atomic<u64> g_record_mirror_updates{0};
 // BB_GNM_READY_CAPTURE_KEY: which stages the draw's register header and the admission cover.
 std::atomic<u64> g_cp_have_vs_header{0};
 std::atomic<u64> g_cp_have_ps_header{0};
@@ -1975,12 +1994,195 @@ BbGnmReadyQueue::Mode EffectiveScanMode(BbGnmReadyQueue::Mode mode) noexcept {
 
 } // namespace
 
+bool RecordAdmissionWanted() noexcept {
+    const int forced = g_test_scan_off.load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    // Read once: the two flags are a pair. "shadow" alone stays the 3a-2 dry run.
+    static const bool wanted = [] {
+        const char* admit = bb_env("BB_V2_READY_ADMIT_RECORD");
+        const bool publishes = admit != nullptr && admit[0] == '1';
+        return publishes && bb_env_on("BB_V2_READY_SCAN_OFF_CAPTURED");
+    }();
+    return wanted;
+}
+
+bool RecordAdmissionActive() noexcept {
+    if (g_test_scan_off.load(std::memory_order_acquire) > 0) {
+        return true;
+    }
+    // Without the libGnm capture's v2 fold there is no record to publish the verdict from: the
+    // scan must stay (CaptureFoldsWords, not CaptureEnabled: "shadow1" folds no submission).
+    return RecordAdmissionWanted() && BbGnmShadow::CaptureFoldsWords();
+}
+
+namespace {
+
+/// The folded context -> the skipped scan's register mirror. The fold tracks the two stage blocks
+/// (program header + 16 user-data words each) and the libGnm provenance of the user data, i.e.
+/// everything the scan reads from the mirror. A leading-NOP provenance window that straddles two
+/// submissions is not carried over: the fold models its own provenance, and the fallback path only
+/// loses an admission (a conservative refusal), never admits on it.
+void NoteFoldContext(const BbGnmShadow::FoldContext& context) noexcept {
+    g_mirror.sh.fill(0);
+    g_mirror.valid.fill(0);
+    for (u32 i = 0; i < 20; ++i) {
+        if ((context.ps_valid & (1u << i)) != 0) {
+            g_mirror.sh[kPsBlock + i] = context.ps_words[i];
+            SetValid(g_mirror, kPsBlock + i);
+        }
+        if ((context.vs_valid & (1u << i)) != 0) {
+            g_mirror.sh[kVsBlock + i] = context.vs_words[i];
+            SetValid(g_mirror, kVsBlock + i);
+        }
+    }
+    g_mirror.ps_ud_lib_mask = context.ps_lib;
+    g_mirror.vs_ud_lib_mask = context.vs_lib;
+    g_mirror.lib_nop_pending = false;
+    g_mirror.from_rollover = false;
+    g_mirror.cp_rollover_pending = false;
+    g_mirror.nop_dwords = 0;
+    g_record_mirror_updates.fetch_add(1, std::memory_order_relaxed);
+}
+
+} // namespace
+
+bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 guest_draw_addr,
+                              u64 submit_stamp) noexcept {
+    if (!RecordAdmissionActive() || guest_draw_addr == 0) {
+        return false;
+    }
+    const u64 addr = guest_draw_addr & kAddressMask;
+    // The scan forgets the address before deciding again: a refused draw must not leave the slot
+    // an earlier submission published for the same packet address in the index.
+    ForgetSlot(addr);
+    if ((SharpHooksInstalled() & kHookAllCovered) == 0) {
+        g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
+        g_record_refused_hooks.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const u64 inv_epoch = Vulkan::V2Ready::InvalidationEpoch();
+    const u64 gpu_seq = BbGameAsync::GpuWriteSeq();
+    if ((gpu_seq & 0xFFFFull) != 0 || Vulkan::V2Ready::ContextUnavailable()) {
+        g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
+        g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    const BbResources::StageVariantSource source{&VisitRecordedStages};
+    // This is the fold that replaces the scan, so it arms the table chunks as the scan did.
+    const BbResources::AdmissionVerdict verdict = BbResources::Admit(draw, source, true);
+    if (verdict.admitted_count == 0) {
+        g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
+        switch (verdict.reason) {
+        case BbResources::AdmitReason::NoStage:
+            g_record_refused_nostage.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BbResources::AdmitReason::NoCandidate:
+            g_record_refused_nocandidate.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BbResources::AdmitReason::Resolve:
+            g_record_refused_resolve.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BbResources::AdmitReason::Untrapped:
+            g_record_refused_untrapped.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BbResources::AdmitReason::Ce:
+            g_record_refused_ce.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BbResources::AdmitReason::Register:
+            g_record_refused_register.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BbResources::AdmitReason::Prov:
+            g_record_refused_prov.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BbResources::AdmitReason::None:
+            break;
+        }
+        return false;
+    }
+
+    ChunkList chunks;
+    chunks.count = std::min<u32>(verdict.chunk_count, kMaxReadyChunks);
+    for (u32 i = 0; i < chunks.count; ++i) {
+        chunks.chunks[i] = verdict.chunks[i];
+    }
+    // The scan's late check, at the fold's own moment: the trap set and the two counters may have
+    // moved while the verdict ran.
+    if (!ChunksTrappedAndHold(chunks.chunks.data(), chunks.count, verdict.chunk_epoch) ||
+        Vulkan::V2Ready::InvalidationEpoch() != inv_epoch ||
+        BbGameAsync::GpuWriteSeq() != gpu_seq || Vulkan::V2Ready::ContextUnavailable()) {
+        g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
+        g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    std::array<AdmittedStage, kMaxAdmittedPerDraw> stages{};
+    const u32 count = std::min<u32>(verdict.admitted_count, kMaxAdmittedPerDraw);
+    for (u32 i = 0; i < count; ++i) {
+        stages[i] = AdmittedStage{
+            .pgm_hash = verdict.admitted[i].pgm_hash,
+            .stage_state = verdict.admitted[i].stage_state,
+            // The Ready fetch hash is the key capture's field (BB_GNM_READY_CAPTURE_KEY); the
+            // record admission does not derive it, so the key/pool shadow sees 0 here.
+            .ready_fetch = 0,
+            .sw_stage = verdict.admitted[i].sw_stage,
+            .flags = verdict.admitted[i].flags,
+            .mrt_mask = verdict.admitted[i].mrt_mask,
+            .pad = 0,
+        };
+    }
+    PublishDrawSlot(addr, submit_stamp, inv_epoch, gpu_seq, verdict.required_seq, chunks,
+                    verdict.chunk_epoch, std::span<const AdmittedStage>{stages.data(), count});
+    g_record_draws_admitted.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
+                          const u32* words, std::size_t dword_count, u64 guest_dcb,
+                          u64 submit_stamp) noexcept {
+    if (!RecordAdmissionActive()) {
+        return;
+    }
+    if (captured) {
+        g_record_captured_submissions.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{g_sub_mutex};
+        NoteFoldContext(mirror);
+        return;
+    }
+    // The fold could not publish a record for every draw it admitted (a refused publish, a
+    // partial walk): the submission's slots come from the scan, which starts from the mirror the
+    // previous submission left. It runs here, on the fold thread, before the command processor
+    // waits for this submission and decodes it.
+    g_record_uncaptured_submissions.fetch_add(1, std::memory_order_relaxed);
+    if (words == nullptr || dword_count == 0) {
+        return;
+    }
+    g_scan_fallback.fetch_add(1, std::memory_order_relaxed);
+    g_scan_mode.store(int(BbGnmReadyQueue::Mode::Off), std::memory_order_release);
+    std::scoped_lock lock{g_sub_mutex};
+    if (!ScanBuffer(g_mirror, words, dword_count, guest_dcb, 0, submit_stamp, nullptr)) {
+        ClearMirror(g_mirror);
+    }
+}
+
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
                        u64 submit_stamp, std::shared_ptr<const void> keepalive) noexcept {
     if (!Wanted() || dwords == nullptr || dword_count == 0) {
         return;
     }
     g_submissions.fetch_add(1, std::memory_order_relaxed);
+    if (RecordAdmissionActive()) {
+        // BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1: the fold publishes this
+        // submission's admission from the record (gpu/shim/gnm_fold_record.h). Walking the words
+        // here would duplicate that verdict and arm nothing the fold does not arm, so the scan is
+        // skipped for captured submissions; ObserveSubmission just keeps BeginDraw from waiting on
+        // a job that was never queued.
+        g_scan_skipped.fetch_add(1, std::memory_order_relaxed);
+        g_scan_mode.store(int(BbGnmReadyQueue::Mode::Off), std::memory_order_release);
+        return;
+    }
     const BbGnmReadyQueue::Mode mode = EffectiveScanMode(BbGnmReadyQueue::Wanted());
     // BeginDraw reads this instead of asking the env: in the TRAP_TABLES fallback the submission
     // was scanned synchronously and its slots are already published, so there is no stamp to wait
@@ -2292,6 +2494,25 @@ Summary GetSummary() noexcept {
         .verify_state_diff = g_verify_state_diff.load(std::memory_order_relaxed),
         .verify_unsafe = g_verify_unsafe.load(std::memory_order_relaxed),
         .verify_conservative = g_verify_conservative.load(std::memory_order_relaxed),
+        .scan_skipped = g_scan_skipped.load(std::memory_order_relaxed),
+        .scan_fallback = g_scan_fallback.load(std::memory_order_relaxed),
+        .record_draws_admitted = g_record_draws_admitted.load(std::memory_order_relaxed),
+        .record_draws_refused = g_record_draws_refused.load(std::memory_order_relaxed),
+        .record_refused_hooks = g_record_refused_hooks.load(std::memory_order_relaxed),
+        .record_refused_seq = g_record_refused_seq.load(std::memory_order_relaxed),
+        .record_refused_untrapped = g_record_refused_untrapped.load(std::memory_order_relaxed),
+        .record_refused_ce = g_record_refused_ce.load(std::memory_order_relaxed),
+        .record_refused_resolve = g_record_refused_resolve.load(std::memory_order_relaxed),
+        .record_refused_register = g_record_refused_register.load(std::memory_order_relaxed),
+        .record_refused_prov = g_record_refused_prov.load(std::memory_order_relaxed),
+        .record_refused_nostage = g_record_refused_nostage.load(std::memory_order_relaxed),
+        .record_refused_nocandidate =
+            g_record_refused_nocandidate.load(std::memory_order_relaxed),
+        .record_captured_submissions =
+            g_record_captured_submissions.load(std::memory_order_relaxed),
+        .record_uncaptured_submissions =
+            g_record_uncaptured_submissions.load(std::memory_order_relaxed),
+        .record_mirror_updates = g_record_mirror_updates.load(std::memory_order_relaxed),
         .sharp_hooks_mask = g_sharp_hooks_mask.load(std::memory_order_relaxed),
     };
 }
@@ -2355,6 +2576,31 @@ void Report() noexcept {
                     static_cast<unsigned long long>(s.verify_state_diff),
                     static_cast<unsigned long long>(s.verify_unsafe),
                     static_cast<unsigned long long>(s.verify_conservative));
+    }
+    if (RecordAdmissionActive()) {
+        // BB_V2_READY_SCAN_OFF_CAPTURED: the scan's own work is zero for captured submissions;
+        // the verdicts and the mirror come from the fold.
+        std::printf(
+            "BbGnmReady record: scan off, submissions skipped %llu (captured %llu, uncaptured "
+            "%llu, fallback scans %llu); record draws admitted %llu refused %llu "
+            "(hooks %llu seq %llu untrapped %llu ce %llu resolve %llu register %llu prov %llu "
+            "no-stage %llu no-candidate %llu); mirror updates %llu\n",
+            static_cast<unsigned long long>(s.scan_skipped),
+            static_cast<unsigned long long>(s.record_captured_submissions),
+            static_cast<unsigned long long>(s.record_uncaptured_submissions),
+            static_cast<unsigned long long>(s.scan_fallback),
+            static_cast<unsigned long long>(s.record_draws_admitted),
+            static_cast<unsigned long long>(s.record_draws_refused),
+            static_cast<unsigned long long>(s.record_refused_hooks),
+            static_cast<unsigned long long>(s.record_refused_seq),
+            static_cast<unsigned long long>(s.record_refused_untrapped),
+            static_cast<unsigned long long>(s.record_refused_ce),
+            static_cast<unsigned long long>(s.record_refused_resolve),
+            static_cast<unsigned long long>(s.record_refused_register),
+            static_cast<unsigned long long>(s.record_refused_prov),
+            static_cast<unsigned long long>(s.record_refused_nostage),
+            static_cast<unsigned long long>(s.record_refused_nocandidate),
+            static_cast<unsigned long long>(s.record_mirror_updates));
     }
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();
@@ -2447,8 +2693,25 @@ void ResetForTest() noexcept {
     g_verify_state_diff.store(0);
     g_verify_unsafe.store(0);
     g_verify_conservative.store(0);
+    g_scan_skipped.store(0);
+    g_scan_fallback.store(0);
+    g_record_draws_admitted.store(0);
+    g_record_draws_refused.store(0);
+    g_record_refused_hooks.store(0);
+    g_record_refused_seq.store(0);
+    g_record_refused_untrapped.store(0);
+    g_record_refused_ce.store(0);
+    g_record_refused_resolve.store(0);
+    g_record_refused_register.store(0);
+    g_record_refused_prov.store(0);
+    g_record_refused_nostage.store(0);
+    g_record_refused_nocandidate.store(0);
+    g_record_captured_submissions.store(0);
+    g_record_uncaptured_submissions.store(0);
+    g_record_mirror_updates.store(0);
     g_sharp_hooks_mask.store(0);
     g_test_wanted.store(-1);
+    g_test_scan_off.store(-1);
 }
 
 void SetWantedForTest(int wanted) noexcept {
@@ -2457,6 +2720,10 @@ void SetWantedForTest(int wanted) noexcept {
 
 void SetAdmitRecordForTest(int wanted) noexcept {
     g_test_admit_record.store(wanted, std::memory_order_release);
+}
+
+void SetScanOffCapturedForTest(int wanted) noexcept {
+    g_test_scan_off.store(wanted, std::memory_order_release);
 }
 
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept {
