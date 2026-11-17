@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (323)
+## Tuning (324)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -339,6 +339,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_READBACKS` | =0 / 1 / 2: GPU readbacks off / relaxed (default) / precise |
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
+| `BB_READY_VALUE_REGISTRY` | =shadow (default off, with BB_V2_READY): the by-value T#/S# registry runs beside the command-processor admission scan and changes no decision; it derives each T#/S# Ready specialization from the resolved sharp words, caches it (growing, never evicting) together with the GPU registration memo keyed by table epoch/invalidation epoch/written-target generation/registration sequence, registers the CP's CB/DB render targets once per changed register signature, and prints hit rate, derivation mismatches, lookup cost and unique counts per window; off adds one cached-bool check to the scan |
 | `BB_REGS_FULL_RESET` | set: the whole register file reset, as before |
 | `BB_RENDER_RESOURCE_CACHE_MB` | =N (160: the game's own): the game's render resource cache size |
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
