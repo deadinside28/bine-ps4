@@ -314,6 +314,12 @@ bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
                          std::span<AdmittedStageInfo> out, u32& count) noexcept;
 
+/// BB_V2_READY_INDEX_ON_WORKERS: the T#/S# index block of the draw the calling thread holds
+/// (BeginDraw/ScopedDraw), copied under the slot's seqlock. False when there is no slot, the
+/// worker did not build a block (the switch was off at admission), or the slot was reused;
+/// `out` is then an empty block.
+bool CurrentIndexBlock(Vulkan::V2Ready::IndexBlock& out) noexcept;
+
 /// BB_GNM_READY_CAPTURE_KEY=shadow (read once): the admission also resolves the vertex fetch
 /// V#s into a ReadyFetchSpec hash and AdmittedStageInfo carries the stage's flags and MR T mask.
 bool CaptureKeyWanted() noexcept;

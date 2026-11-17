@@ -2423,6 +2423,18 @@ void PrintSummary() {
                     (unsigned long long)BbStats::v2_ready_index_mismatch.load(
                         std::memory_order_relaxed));
     }
+    if (bb_env_on("BB_V2_READY_INDEX_ON_WORKERS") != 0) {
+        std::printf("  V2 ready index on workers: used=%llu no_block=%llu epoch=%llu "
+                    "generation=%llu\n",
+                    (unsigned long long)BbStats::v2_ready_index_worker_used.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_worker_no_block.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_worker_epoch.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_worker_generation.load(
+                        std::memory_order_relaxed));
+    }
     if (ShaderV2::ReadyLog()) {
         std::scoped_lock lock{reason_mutex};
         for (const auto& [r, c] : fallback_reasons) {
