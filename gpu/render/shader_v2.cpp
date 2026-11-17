@@ -821,6 +821,14 @@ bool ReadyPageCacheWanted() {
     return on;
 }
 
+bool ReadyOneWalkWanted() {
+    // The one-walk read reuses the cached page base, so without the cache it has nothing to reuse.
+    static const bool on = [] {
+        return ReadyWanted() && ReadyPageCacheWanted() && bb_env_on("BB_V2_READY_ONE_WALK");
+    }();
+    return on;
+}
+
 bool ReadySrtDirectWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_SRT_DIRECT"); }();
     return on;

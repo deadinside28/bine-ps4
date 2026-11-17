@@ -199,6 +199,64 @@ u32 CountOpcode(std::span<const u32> words, spv::Op opcode) {
     return count;
 }
 
+/// The id of the OpFunction named `name` (via OpName), or 0.
+u32 FunctionIdByName(std::span<const u32> words, std::string_view name) {
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        if ((words[at] & 0xffffu) == u32(spv::Op::OpName) && length >= 3) {
+            const auto* text = reinterpret_cast<const char*>(&words[at + 2]);
+            if (std::string_view(text) == name) {
+                return words[at + 1];
+            }
+        }
+        at += length;
+    }
+    return 0;
+}
+
+/// OpFunctionCall instructions to `fn`.
+u32 CountCallsTo(std::span<const u32> words, u32 fn) {
+    u32 count = 0;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        if ((words[at] & 0xffffu) == u32(spv::Op::OpFunctionCall) && length >= 4 &&
+            words[at + 3] == fn) {
+            ++count;
+        }
+        at += length;
+    }
+    return count;
+}
+
+/// OpSelectionMerge instructions before the `nth` (1-based) OpFunctionCall to `fn`: how deep a
+/// selection the call sits in, since each selection's merge instruction precedes its arms.
+u32 SelectionsBeforeCall(std::span<const u32> words, u32 fn, u32 nth) {
+    u32 selections = 0;
+    u32 calls = 0;
+    for (size_t at = 5; at < words.size();) {
+        const u32 length = words[at] >> 16;
+        if (length == 0 || at + length > words.size()) {
+            break;
+        }
+        const u32 opcode = words[at] & 0xffffu;
+        if (opcode == u32(spv::Op::OpSelectionMerge)) {
+            ++selections;
+        }
+        if (opcode == u32(spv::Op::OpFunctionCall) && length >= 4 && words[at + 3] == fn &&
+            ++calls == nth) {
+            return selections;
+        }
+        at += length;
+    }
+    return selections;
+}
+
 /// Storage-buffer variables the module declares: the user-data record plus one per bound V#.
 u32 CountStorageBufferVariables(std::span<const u32> words) {
     u32 count = 0;
