@@ -87,6 +87,16 @@ inline std::atomic<u64> post_nested_ticks{0};
 /// in FillReadyIndexPush (Resolve + spec match + mirror lookup per image/sampler), per window.
 inline std::atomic<u64> index_push_ticks{0}, index_push_samples{0};
 
+/// The disjoint regions of FillReadyIndexPush, timed when the same switch is on: the SRT resolve,
+/// the spec-key match, the host mirror's lookup (its lock and hash) and the telemetry adds. The
+/// rdtsc pair itself is inside each region's number, so the parts overstate the work evenly.
+enum IndexPart : u32 { IndexResolve, IndexMatch, IndexLookup, IndexStats, IndexPartCount };
+inline constexpr const char* IndexPartNames[IndexPartCount] = {"resolve", "match", "lookup",
+                                                               "stats"};
+inline std::array<std::atomic<u64>, IndexPartCount> index_part_ticks{};
+/// Image/sampler descriptors the walk visited (the parts' cost is per entry).
+inline std::atomic<u64> index_part_entries{0};
+
 /// True with BB_SECTIONS=1: the diagnostic costs nothing otherwise. Call sites also check that
 /// the draw uses the Ready path, so an ordinary draw only pays the outer read.
 inline bool CpuEnabled() {

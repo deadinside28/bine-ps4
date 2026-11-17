@@ -32,6 +32,16 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                           (Shader::AbiV2::ReadyNoIndex << 16));
     push.sampler_index.fill(Shader::AbiV2::ReadyNoIndex |
                             (Shader::AbiV2::ReadyNoIndex << 16));
+    // BB_SECTIONS=1: the walk's split, published once per draw (the parts are disjoint, their
+    // sum plus the fixed setup is the call's own cost).
+    const bool timed = V2Ready::CpuEnabled();
+    std::array<u64, V2Ready::IndexPartCount> parts{};
+    u64 entries = 0;
+    const auto note_part = [&](u32 part, u64 start) {
+        if (timed) {
+            parts[part] += __rdtsc() - start;
+        }
+    };
     for (const auto* stage : pipeline.GetStages()) {
         if (stage == nullptr) {
             continue;
@@ -71,27 +81,40 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             u32 reason = 0; // 0 pushed, 1 resolve failed, 2 spec mismatch, 3 no mirror entry
             bool resolved = false;
             bool matched = false;
-            if (!V2BindTables::Resolve(descriptor, ud, words)) {
+            ++entries;
+            const u64 resolve_start = timed ? __rdtsc() : 0;
+            const bool resolved_words = V2BindTables::Resolve(descriptor, ud, words);
+            note_part(V2Ready::IndexResolve, resolve_start);
+            if (!resolved_words) {
                 reason = 1;
             } else {
                 // A Ready module reads every sampled image and sampler through the set-1 arrays
                 // (its translator runs with bindless off, so DescriptorBinding::bindless says
                 // nothing here); the hash lookup it replaces is exactly what this index avoids.
                 u32 spec_key = 0;
+                const u64 match_start = timed ? __rdtsc() : 0;
                 if (image) {
                     u8 bindless_kind = 0;
                     bool is_null = false;
                     matched = ShaderV2::MatchReadyImageSlot(
                         std::span<const u32, 8>{words}, descriptor.usage, force_degamma,
                         spec_key, bindless_kind, is_null);
-                    resolved = matched && V2Ready::LookupImageIndex(words, spec_key, epoch, index);
                 } else {
                     const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
                     bool is_null = false;
                     matched = ShaderV2::MatchReadySamplerSlot(
                         s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null);
-                    resolved =
-                        matched && V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                }
+                note_part(V2Ready::IndexMatch, match_start);
+                if (matched) {
+                    const u64 lookup_start = timed ? __rdtsc() : 0;
+                    if (image) {
+                        resolved = V2Ready::LookupImageIndex(words, spec_key, epoch, index);
+                    } else {
+                        const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
+                        resolved = V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                    }
+                    note_part(V2Ready::IndexLookup, lookup_start);
                 }
                 if (!resolved) {
                     reason = matched ? 3 : 2;
@@ -100,6 +123,7 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             if (!resolved) {
                 index = Shader::AbiV2::ReadyNoIndex;
             }
+            const u64 stats_start = timed ? __rdtsc() : 0;
             switch (reason) {
             case 0: break;
             case 1:
@@ -116,11 +140,18 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                                                      std::memory_order_relaxed);
             BbStats::v2_ready_index_fallback.fetch_add(resolved ? 0u : 1u,
                                                        std::memory_order_relaxed);
+            note_part(V2Ready::IndexStats, stats_start);
             const u32 entry = base + ordinal;
             u32& word = image ? push.image_index[entry / 2u] : push.sampler_index[entry / 2u];
             const u32 shift = (entry % 2u) * 16u;
             word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
         }
+    }
+    if (timed) {
+        for (u32 i = 0; i < u32(V2Ready::IndexPartCount); ++i) {
+            V2Ready::index_part_ticks[i].fetch_add(parts[i], std::memory_order_relaxed);
+        }
+        V2Ready::index_part_entries.fetch_add(entries, std::memory_order_relaxed);
     }
 }
 } // namespace
