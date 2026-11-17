@@ -265,24 +265,27 @@ int main() {
         } recorder;
 
         const FoldRecordHooks hooks{
-            +[](void* ctx, u64, u64, const BbResources::RecordedDrawState&) noexcept -> bool {
-                auto& r = *static_cast<Recorder*>(ctx);
-                r.order[r.count++] = 1;
-                ++r.publishes;
-                return r.admit;
-            },
-            +[](void* ctx, bool captured, const FoldContext& mirror, const u32*, u32, u64, u64) noexcept {
-                auto& r = *static_cast<Recorder*>(ctx);
-                r.order[r.count++] = 3;
-                r.saw_captured = captured;
-                ++r.notes;
-                if (mirror.ps_valid != 0) {
-                    r.ps_words[0] = mirror.ps_words[0];
-                    r.ps_words[1] = mirror.ps_words[1];
-                }
-                r.ps_valid = mirror.ps_valid;
-            },
-            &recorder,
+            .publish =
+                +[](void* ctx, u64, u64, const BbResources::RecordedDrawState&) noexcept -> bool {
+                    auto& r = *static_cast<Recorder*>(ctx);
+                    r.order[r.count++] = 1;
+                    ++r.publishes;
+                    return r.admit;
+                },
+            .note_submission =
+                +[](void* ctx, bool captured, bool, const FoldContext& mirror, const u32*, u32,
+                     u64, u64) noexcept {
+                    auto& r = *static_cast<Recorder*>(ctx);
+                    r.order[r.count++] = 3;
+                    r.saw_captured = captured;
+                    ++r.notes;
+                    if (mirror.ps_valid != 0) {
+                        r.ps_words[0] = mirror.ps_words[0];
+                        r.ps_words[1] = mirror.ps_words[1];
+                    }
+                    r.ps_valid = mirror.ps_valid;
+                },
+            .ctx = &recorder,
         };
         SetFoldRecordHooks(&hooks);
         SetPassSink(

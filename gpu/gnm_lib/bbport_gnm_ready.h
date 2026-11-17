@@ -285,9 +285,14 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
 /// Fold thread, after a submission: `captured` (every admitted draw of the submission got a
 /// record) updates the fallback scan's mirror from the stitch and runs no scan; otherwise the
 /// fallback scan walks `words` and publishes this submission's slots. No-op when the mode is off.
-void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
+void NoteFoldedSubmission(bool captured, bool workers, const BbGnmShadow::FoldContext& mirror,
                           const u32* words, std::size_t dword_count, u64 guest_dcb,
                           u64 submit_stamp) noexcept;
+
+/// BB_V2_READY_ADMIT_WORKERS: the pool publishes a submission's record note itself, so the
+/// fold-shaped `captured`/`uncaptured` report counters are fed from the settle instead of from
+/// NoteFoldedSubmission (which then only keeps the mirror and the fallback scan).
+void CountSettledSubmission(bool captured) noexcept;
 
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 void EndDraw() noexcept;

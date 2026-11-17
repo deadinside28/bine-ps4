@@ -1908,8 +1908,8 @@ BbResources::RecordedDrawState RecordedStateOf(const State& state) {
 
 /// One compact record per Ready-admitted draw: the admission verdict's inputs and the draw's
 /// own arguments. The full State is not copied (the table holds 262144 slots instead of 4096).
-void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const State& state,
-                          bool& refused) {
+void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp,
+                          const BbResources::RecordedDrawState& admission, bool& refused) {
     const u64 cost0 = __rdtsc();
     CaptureRecord record;
     record.packet = packet;
@@ -1918,7 +1918,7 @@ void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const 
     record.count = draw.count;
     record.op = draw.op;
     record.kind = draw.kind;
-    record.admission = RecordedStateOf(state);
+    record.admission = admission;
     const bool published = RecordTable::Publish(record);
     capture_record_cycles.fetch_add(__rdtsc() - cost0, std::memory_order_relaxed);
     capture_record_calls.fetch_add(1, std::memory_order_relaxed);
@@ -2442,7 +2442,7 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
             ++published->ready;
         }
         bool refused = false;
-        PublishCaptureRecord(draw, packet, stamp, gen.state, refused);
+        PublishCaptureRecord(draw, packet, stamp, RecordedStateOf(gen.state), refused);
         if (published != nullptr) {
             if (refused) {
                 published->refused = true;
@@ -2467,6 +2467,16 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
     }
 }
 
+/// BB_V2_READY_ADMIT_WORKERS: the verdicts of this fold go to the worker pool, so the fold only
+/// snapshots each draw. The pass sinks keep the synchronous path: a pass draw carries the
+/// verdict's `ready`, and the pool writes no pass records.
+bool AdmitWorkersOn(const FoldRecordHooks* hooks) noexcept {
+    return hooks != nullptr && hooks->admit_workers != nullptr &&
+           hooks->enqueue_draw != nullptr && hooks->end_submission != nullptr &&
+           hooks->admit_workers(hooks->ctx) &&
+           pass_draw_sink.load(std::memory_order_relaxed) == nullptr;
+}
+
 bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
@@ -2477,6 +2487,8 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
         return read_base != nullptr ? read_base + (at - guest_base)
                                     : reinterpret_cast<const u8*>(at);
     };
+    const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
+    const bool admit_workers = AdmitWorkersOn(hooks);
     bool complete = true;
     u64 at = begin;
     while (at + 8 <= end) {
@@ -2574,29 +2586,53 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             // BB_V2_READY_SCAN_OFF_CAPTURED: the record is the authority, not the scan this fold
             // used to ask. The verdict is published before the draw's pass record, so the draw's
             // `ready` and the admission slot BeginDraw reads name the same answer.
-            const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
             const u64 t_verdict = prof ? __rdtsc() : 0;
-            const bool ready = hooks != nullptr && hooks->publish != nullptr
-                                   ? hooks->publish(hooks->ctx, at, stamp,
-                                                    RecordedStateOf(gen.state))
-                                   : ready_lookup != nullptr && ready_lookup(at, stamp);
-            if (prof) {
+            if (admit_workers) {
+                // BB_V2_READY_ADMIT_WORKERS: snapshot the draw's admission inputs and hand them
+                // off. The verdict, the slot and the compact record are the pool's; the fold
+                // keeps walking, and the submission's waiters are woken by the pool (in order).
+                FoldDrawJob job;
+                job.packet = at;
+                job.stamp = stamp;
+                job.op = op;
+                job.record = at >= publish_lo && at < publish_hi;
+                if (const CaptureMarker* marker = FindMarker(at)) {
+                    job.index_addr = marker->addr;
+                    job.count = marker->count;
+                    job.kind = marker->kind;
+                } else if (job.record) {
+                    // The old path counts a record draw without a marker inside PublishCaptureAt;
+                    // the worker publishes it outside this scope, so the count stays here.
+                    capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
+                }
+                job.draw = RecordedStateOf(gen.state);
+                hooks->enqueue_draw(hooks->ctx, job);
+            } else {
+                const bool ready = hooks != nullptr && hooks->publish != nullptr
+                                       ? hooks->publish(hooks->ctx, at, stamp,
+                                                        RecordedStateOf(gen.state))
+                                       : ready_lookup != nullptr && ready_lookup(at, stamp);
+                if (prof) {
+                    AddFoldPart(kFoldVerdict, __rdtsc() - t_verdict);
+                }
+                if (at >= publish_lo && at < publish_hi) {
+                    const u64 t_record = prof ? __rdtsc() : 0;
+                    PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup, published);
+                    if (prof) {
+                        AddFoldPart(kFoldRecord, __rdtsc() - t_record);
+                    }
+                }
+                if (executed) {
+                    const u64 t_pass = prof ? __rdtsc() : 0;
+                    PublishPassDraw(gen.state, at, stamp, op,
+                                    reinterpret_cast<const u32*>(read_at(at)), ready);
+                    if (prof) {
+                        AddFoldPart(kFoldPass, __rdtsc() - t_pass);
+                    }
+                }
+            }
+            if (admit_workers && prof) {
                 AddFoldPart(kFoldVerdict, __rdtsc() - t_verdict);
-            }
-            if (at >= publish_lo && at < publish_hi) {
-                const u64 t_record = prof ? __rdtsc() : 0;
-                PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup, published);
-                if (prof) {
-                    AddFoldPart(kFoldRecord, __rdtsc() - t_record);
-                }
-            }
-            if (executed) {
-                const u64 t_pass = prof ? __rdtsc() : 0;
-                PublishPassDraw(gen.state, at, stamp, op,
-                                reinterpret_cast<const u32*>(read_at(at)), ready);
-                if (prof) {
-                    AddFoldPart(kFoldPass, __rdtsc() - t_pass);
-                }
             }
         }
         at += u64(words) * 4;
@@ -2763,24 +2799,40 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
         AddFoldPart(kFoldStateOut, __rdtsc() - t_state_out);
     }
     const u64 t_note = prof ? __rdtsc() : 0;
-    RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.ready, 0xFFFFFFFFu)),
-                                u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
-                                published.refused, complete);
+    // BB_V2_READY_ADMIT_WORKERS: the draws' verdicts (and with them the per-submission record
+    // note) are the pool's; the fold only closes the submission so the pool can settle it in
+    // order, and it closes it *after* the fallback scan of an incomplete walk: a done signal that
+    // overtook the scan would release waiters whose draws the scan had not published yet. Nothing
+    // here waits for a verdict.
+    const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
+    const bool admit_workers = AdmitWorkersOn(hooks);
+    if (!admit_workers) {
+        RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.ready, 0xFFFFFFFFu)),
+                                    u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
+                                    published.refused, complete);
+    }
     if (prof) {
         AddFoldPart(kFoldNote, __rdtsc() - t_note);
     }
     // BB_V2_READY_SCAN_OFF_CAPTURED: the fold knows now whether every draw the record admitted
     // got a record. Captured: the skipped scan's mirror learns the folded context. Not captured
     // (a refused record, a partial walk): the fallback scan walks the same words and publishes
-    // the slots, on this thread, before the command processor decodes the submission.
-    const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
+    // the slots, on this thread, before the command processor decodes the submission. With the
+    // pool the walk's completeness is the fold's answer: a draw whose record publish fails still
+    // has its slot (the worker publishes the slot before the record), so only an unwalked range
+    // needs the scan.
     if (hooks != nullptr && hooks->note_submission != nullptr) {
         const u64 t_mirror = prof ? __rdtsc() : 0;
-        hooks->note_submission(hooks->ctx, RecordTable::SubmissionCaptured(stamp),
-                               FoldContextOf(stitched_context), words, dwords, guest_dcb, stamp);
+        hooks->note_submission(hooks->ctx,
+                               admit_workers ? complete : RecordTable::SubmissionCaptured(stamp),
+                               admit_workers, FoldContextOf(stitched_context), words, dwords,
+                               guest_dcb, stamp);
         if (prof) {
             AddFoldPart(kFoldMirror, __rdtsc() - t_mirror);
         }
+    }
+    if (admit_workers) {
+        hooks->end_submission(hooks->ctx, stamp, complete);
     }
     capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
     capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
@@ -3237,7 +3289,7 @@ void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 s
         // others would copy a full state per draw for nothing.
         if (ready_lookup != nullptr && ready_lookup(packet, stamp)) {
             bool refused = false;
-            PublishCaptureRecord(draw, packet, stamp, ctx, refused);
+            PublishCaptureRecord(draw, packet, stamp, RecordedStateOf(ctx), refused);
             if (refused) {
                 local_refused = true;
             } else {
@@ -3561,6 +3613,33 @@ void SetPassSink(PassDrawSink draw, PassEventSink event, PassTaskSink task, bool
 
 void SetFoldRecordHooks(const FoldRecordHooks* hooks) noexcept {
     fold_record_hooks.store(hooks, std::memory_order_release);
+}
+
+bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept {
+    // BB_V2_READY_ADMIT_WORKERS, worker thread: the fold handed this draw's inputs off, so the
+    // compact record (or the unready note) is published here instead. The slot was published
+    // before this call, so a failed record costs the record, never the admission.
+    if (!job.record) {
+        // A draw outside the submission's publish range (no record is owed for it; the verdict
+        // and its slot are already published).
+        return false;
+    }
+    capture_draws.fetch_add(1, std::memory_order_relaxed);
+    capture_v2_draws.fetch_add(1, std::memory_order_relaxed);
+    if (!admitted) {
+        RecordTable::NoteUnready(job.packet, job.stamp);
+        capture_lookup_false.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    CaptureDraw draw;
+    draw.packet = job.packet;
+    draw.op = u16(job.op);
+    draw.addr = job.index_addr;
+    draw.count = job.count;
+    draw.kind = job.kind;
+    bool refused = false;
+    PublishCaptureRecord(draw, job.packet, job.stamp, job.draw, refused);
+    return !refused;
 }
 
 const FoldRecordHooks* FoldRecordHooksInstalled() noexcept {
