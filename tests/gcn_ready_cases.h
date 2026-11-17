@@ -62,6 +62,26 @@ void TestReadyVertexPull() {
            "per-instance data over a step rate starts at the first instance");
     ExpectEq(CountStorageBufferVariables(words), 1, "pulled module binds only the page table");
 
+    // BB_V2_READY_TYPED_FAST: the pulled element takes the same wide read, so the module carries
+    // the wide reader as one more function and still binds only the page table.
+    Spirv::ReadyInfo fast{};
+    fast.page_shift = 16;
+    fast.typed_fast = true;
+    std::vector<u32> fast_words;
+    Spirv::Error fast_error;
+    if (!Generate(insts, Spirv::Stage::Vertex, fast_words, fast_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &vertex, nullptr, false, nullptr, nullptr,
+                  false, 0, &fast)) {
+        Expect(false, "pulled Ready module with the wide element read builds: " +
+                          fast_error.reason);
+        return;
+    }
+    Expect(Validate(fast_words), "pulled wide-element module validates for Vulkan 1.1");
+    ExpectEq(CountOpcode(fast_words, spv::Op::OpFunction), 6,
+             "pulled wide module: main, page reader, wide reader, layout, element, fetch");
+    ExpectEq(CountStorageBufferVariables(fast_words), 1,
+             "pulled wide module binds only the page table");
+
     // Outside Ready there is no page table to read through: refused, never a silent input.
     std::vector<u32> plain;
     Spirv::Error refusal;
