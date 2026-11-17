@@ -368,12 +368,11 @@ void TestReadyOneWalk() {
                  "without the page cache there is no page-base walk");
     }
 
-    // Only a read of at most 4 bytes can take both dwords through one base; a wider read keeps
-    // the two independent per-dword walks. The bytes>4 arm is reached from the typed/table
-    // lowerings (ReadyLoad), not from an S_LOAD_DWORDX2: a 64-bit scalar load arrives here as two
-    // 4-byte reads, so this test cannot construct it without a typed-resource case.
+    // Only a read of at most 4 bytes can take both dwords through one base. Every current caller
+    // passes 1, 2 or 4 bytes, so the bytes>4 arm is defensive; it cannot be built from a GCN
+    // instruction (an S_LOAD_DWORDX2 arrives as two 4-byte reads).
 
-    // BB_V2_READY_COST != 0 reads zeros and must not reach the page table at all.
+    // BB_V2_READY_COST=1 reads zeros and never sets up the page cache at all.
     std::vector<u32> cost_words;
     Spirv::Error cost_error;
     Spirv::ReadyInfo cost_mode{16};
@@ -386,8 +385,8 @@ void TestReadyOneWalk() {
     Expect(cost_ok, "a cost read generates: " + cost_error.reason + " " + cost_error.detail);
     if (cost_ok) {
         Expect(Validate(cost_words), "a cost read validates");
-        ExpectEq(CountCallsTo(cost_words, FunctionIdByName(cost_words, "ready_page_base")), 0,
-                 "a cost read never calls the page-base walk");
+        ExpectEq(FunctionIdByName(cost_words, "ready_page_base"), 0,
+                 "a cost read declares no page-base walk");
     }
 
     // The spill selection splits an IR block like the cache check does, so a read in a loop
