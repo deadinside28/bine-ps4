@@ -22,8 +22,9 @@ bool Enabled();
 bool ReadyProbeEnabled();
 
 /// BB_GNM_READY_CAPTURE=shadow: record every draw from the libGnm call as a delta of its command
-/// buffer, stitch the deltas in submission order and compare the resulting full record with the
-/// command processor's state at the draw. Off by default; every entry point is then a no-op.
+/// buffer, stitch the deltas in submission order and compare the resulting compact admission
+/// record with the command processor's state at the draw. Off by default; every entry point is
+/// then a no-op.
 bool CaptureEnabled();
 
 /// Whether a draw needs the BbGnmReady admission check on the GPU thread: the Ready probe and the
@@ -63,9 +64,9 @@ using ReadyLookup = bool (*)(std::uint64_t draw, std::uint64_t stamp);
 
 /// Submission thread, in submission order after BbGnmReady::ObserveSubmission: applies the
 /// command buffer's words (read from `words`, whose packets live at `guest_dcb` in guest memory)
-/// to the context left by the previous submission and publishes full records for the draws
-/// BbGnmReady admitted (BB_GNM_READY_CAPTURE=shadow). `keepalive` keeps a command processor's
-/// copy of the buffer alive while a queued job (BB_GNM_READY_CAPTURE_ASYNC) reads it.
+/// to the context left by the previous submission and publishes compact admission records for
+/// the draws BbGnmReady admitted (BB_GNM_READY_CAPTURE=shadow). `keepalive` keeps a command
+/// processor's copy of the buffer alive while a queued job (BB_GNM_READY_CAPTURE_ASYNC) reads it.
 void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t guest_dcb,
                        std::uint64_t stamp, ReadyLookup ready_lookup = nullptr,
                        std::shared_ptr<const void> keepalive = nullptr);
