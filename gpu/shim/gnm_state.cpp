@@ -388,6 +388,10 @@ struct State {
     /// Where the value came from: 0 unknown, 1 an API call on this command buffer, 2 the last
     /// API value of another command buffer (inheritance). Only the Ready probe fills 2.
     std::array<u8, ITracked> origin{};
+    /// BB_V2_READY_ADMIT_RECORD: which user-data words of each stage the libGnm set*InUserData
+    /// hooks named (the scan's lib mask, kept without its one-shot Consume).
+    u16 ps_ud_lib = 0xFFFF;
+    u16 vs_ud_lib = 0xFFFF;
     /// A CLEAR_STATE packet reset the context on this buffer: the hardware now has zeros the
     /// API never saw, so an API-only recorder must not inherit values from another buffer.
     bool cleared{};
@@ -396,6 +400,10 @@ struct State {
         value.fill(0);
         valid.fill(0);
         origin.fill(0);
+        // The scan's ApplyClearState marks both masks as lib: the words are valid again only
+        // when something writes them, and a CLEAR_STATE'd word counts as library-written there.
+        ps_ud_lib = 0xFFFF;
+        vs_ud_lib = 0xFFFF;
         cleared = true;
     }
     bool Has(u32 index) const {
@@ -617,6 +625,7 @@ std::atomic<PassDrawSink> pass_draw_sink{nullptr};
 std::atomic<PassEventSink> pass_event_sink{nullptr};
 std::atomic<PassTaskSink> pass_task_sink{nullptr};
 std::atomic<bool> pass_extended{false};
+std::atomic<bool> pass_admit{false};
 std::atomic<u64> pass_draws_published{0};
 std::atomic<u64> pass_events_published{0};
 std::atomic<u64> pass_tasks_published{0};
@@ -793,10 +802,18 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
                 state.valid[i / 64] |= u64(1) << (i % 64);
                 state.origin[i] = 1;
             }
+            state.ps_ud_lib = 0xFFFF;
+            state.vs_ud_lib = 0xFFFF;
             return;
         }
         CaptureNoteClear();
         state.Clear();
+    } else if (op == 0x77 || op == 0x5F) { // SET_SH_REG_OFFSET / LOAD_SH_REG
+        // The scan's InvalidateSh: the mirror cannot say which registers these write, so the
+        // recorded valid and lib masks must drop to unknown exactly as the scan's do.
+        state.valid.fill(0);
+        state.ps_ud_lib = 0;
+        state.vs_ud_lib = 0;
     } else if (op == 0x76 || op == 0x69 || op == 0x79) {
         const u32 bank = op == 0x76 ? 0x2C00 : op == 0x69 ? 0xA000 : 0xC000;
         for (u32 k = 0; k < count; ++k) {
@@ -819,6 +836,102 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
         WriteUconfig(state, 0xC24C, words[1]);
     } else if (op == 0x35 && count >= 3) { // DRAW_INDEX_OFFSET_2
         WriteUconfig(state, 0xC24C, words[3]);
+    }
+}
+
+// ---- BB_V2_READY_ADMIT_RECORD: the record's libGnm provenance -------------------------------
+//
+// The scan marks a user-data word as library-written when the packet address (or a leading NOP
+// run) was named by a set*InUserData hook; it Consume()s the ticket, so the admission shadow
+// cannot peek at that table. Here the same hook calls insert into a separate, insertion-only set
+// and the fold applies the same direct/NOP-run rule to its recorded user data. The set is only
+// consulted while the flag is on.
+
+constexpr u32 kRecordLibBuckets = 1 << 15;
+constexpr u32 kRecordLibWays = 4;
+
+struct RecordLibBucket {
+    std::atomic<u64> addrs[kRecordLibWays]{};
+    std::atomic<u32> next{0};
+};
+
+RecordLibBucket* RecordLibTable() {
+    static RecordLibBucket* table = new RecordLibBucket[kRecordLibBuckets]();
+    return table;
+}
+
+[[nodiscard]] u32 RecordLibHash(u64 addr) {
+    u64 h = (addr >> 2) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 29;
+    return static_cast<u32>(h >> 32) & (kRecordLibBuckets - 1);
+}
+
+[[nodiscard]] bool RecordLibNoted(u64 guest_write_addr) {
+    const u64 addr = guest_write_addr & 0xFFFFFFFFFFFFull;
+    if (addr == 0) {
+        return false;
+    }
+    const RecordLibBucket& bucket = RecordLibTable()[RecordLibHash(addr)];
+    for (u32 w = 0; w < kRecordLibWays; ++w) {
+        if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+thread_local bool tls_fold_lib_nop = false;
+thread_local u32 tls_fold_lib_nop_dwords = 0;
+
+/// The bank-relative location of a SET_SH_REG word in the Ready scan's 0x200-word mirror: the
+/// two 16-word user-data blocks after each stage's four-word program header.
+void NoteRecordedLibWord(State& state, u32 index, bool from_lib) {
+    if (index >= 0x0C && index < 0x0C + 16) {
+        const u16 bit = static_cast<u16>(1u << (index - 0x0C));
+        state.ps_ud_lib = from_lib ? u16(state.ps_ud_lib | bit)
+                                   : u16(state.ps_ud_lib & ~bit);
+    } else if (index >= 0x4C && index < 0x4C + 16) {
+        const u16 bit = static_cast<u16>(1u << (index - 0x4C));
+        state.vs_ud_lib = from_lib ? u16(state.vs_ud_lib | bit)
+                                   : u16(state.vs_ud_lib & ~bit);
+    }
+}
+
+void NoteFoldedProvenance(State& state, u64 packet, u32 op, const u32* words, u32 count) {
+    if (op == 0x10) { // NOP: the scan's leading-NOP provenance window
+        const u32 dwords = count + 2;
+        if (RecordLibNoted(packet)) {
+            tls_fold_lib_nop = true;
+            tls_fold_lib_nop_dwords = dwords;
+        } else if (tls_fold_lib_nop) {
+            tls_fold_lib_nop_dwords += dwords;
+            if (tls_fold_lib_nop_dwords > 16) {
+                tls_fold_lib_nop = false;
+                tls_fold_lib_nop_dwords = 0;
+            }
+        }
+        return;
+    }
+    if (op == 0x3F) {
+        // INDIRECT_BUFFER: the scan scans the called buffer with the NOP window still open and
+        // does not close it over the caller's packet; the fold followed the same buffer already.
+        return;
+    }
+    const bool from_lib = tls_fold_lib_nop || (op == 0x76 && RecordLibNoted(packet));
+    tls_fold_lib_nop = false;
+    tls_fold_lib_nop_dwords = 0;
+    if (op == 0x76 && count != 0) { // SET_SH_REG
+        const u32 first = words[1] & 0xFFFFu;
+        if (first >= 0x200) {
+            return;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const u32 index = first + i;
+            if (index >= 0x200) {
+                break;
+            }
+            NoteRecordedLibWord(state, index, from_lib);
+        }
     }
 }
 
@@ -2165,6 +2278,25 @@ void PublishPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u3
             break;
         }
     }
+    if (pass_admit.load(std::memory_order_relaxed)) {
+        // BB_V2_READY_ADMIT_RECORD: the verdict reads both stages' user data and provenance. The
+        // valid bit is the fold's own (a hooked call wrote the word on some buffer); the lib bit
+        // is the set*InUserData hook's ticket for the packet that wrote it.
+        draw.ps_ud_valid = 0;
+        draw.vs_ud_valid = 0;
+        for (u32 i = 0; i < 16; ++i) {
+            if (state.Has(ISh + 4 + i)) {
+                draw.ps_ud[i] = state.value[ISh + 4 + i];
+                draw.ps_ud_valid |= static_cast<std::uint16_t>(1u << i);
+            }
+            if (state.Has(ISh + kShBlockWords + 4 + i)) {
+                draw.vs_ud[i] = state.value[ISh + kShBlockWords + 4 + i];
+                draw.vs_ud_valid |= static_cast<std::uint16_t>(1u << i);
+            }
+        }
+        draw.ps_ud_lib = state.ps_ud_lib;
+        draw.vs_ud_lib = state.vs_ud_lib;
+    }
     const u64 t0 = __rdtsc();
     sink(draw);
     pass_sink_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
@@ -2363,6 +2495,10 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             pass_event.stamp = stamp;
             pass_event.op = op;
             PublishPassEvent(pass_event);
+        }
+        if (pass_admit.load(std::memory_order_relaxed)) {
+            NoteFoldedProvenance(gen.state, at, op, reinterpret_cast<const u32*>(read_at(at)),
+                                 words - 2);
         }
         ApplyPacket(gen.state, reinterpret_cast<const u32*>(read_at(at)), op, words - 2, true);
         if (IsDraw(op)) {
@@ -3170,7 +3306,8 @@ bool PassWanted() {
         const char* pool = bb_env("BB_V2_READY_DRAW_POOL");
         return (pass != nullptr && std::strcmp(pass, "shadow") == 0) ||
                (key != nullptr && std::strcmp(key, "shadow") == 0) || // the key needs the same record
-               (pool != nullptr && std::strcmp(pool, "shadow") == 0); // the draw pool cuts them
+               (pool != nullptr && std::strcmp(pool, "shadow") == 0) || // the draw pool cuts them
+               AdmitWanted(); // the record admission shadow reads the same pass record
     }();
     return wanted;
 }
@@ -3182,8 +3319,10 @@ static const bool key_wanted = [] {
     return value != nullptr && std::strcmp(value, "shadow") == 0;
 }();
 
-void SetPassSink(PassDrawSink draw, PassEventSink event, PassTaskSink task, bool extended) {
+void SetPassSink(PassDrawSink draw, PassEventSink event, PassTaskSink task, bool extended,
+                 bool admit) {
     pass_extended.store(extended, std::memory_order_relaxed);
+    pass_admit.store(admit, std::memory_order_relaxed);
     pass_task_sink.store(task, std::memory_order_release);
     pass_event_sink.store(event, std::memory_order_release);
     pass_draw_sink.store(draw, std::memory_order_release);
@@ -3217,6 +3356,32 @@ void NotePortTaskEnqueued(const void* task, bool boundary) {
 bool NeedsAdmission() {
     return ready_probe.load(std::memory_order_relaxed) ||
            capture_enabled.load(std::memory_order_relaxed);
+}
+
+bool AdmitWanted() {
+    static const bool wanted = [] {
+        const char* value = bb_env("BB_V2_READY_ADMIT_RECORD");
+        return value != nullptr && std::strcmp(value, "shadow") == 0;
+    }();
+    return wanted;
+}
+
+void NoteLibSetReg(std::uint64_t guest_write_addr) {
+    if (!AdmitWanted()) {
+        return;
+    }
+    const u64 addr = guest_write_addr & 0xFFFFFFFFFFFFull;
+    if (addr == 0) {
+        return;
+    }
+    RecordLibBucket& bucket = RecordLibTable()[RecordLibHash(addr)];
+    for (u32 w = 0; w < kRecordLibWays; ++w) {
+        if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
+            return;
+        }
+    }
+    const u32 way = bucket.next.fetch_add(1, std::memory_order_relaxed) % kRecordLibWays;
+    bucket.addrs[way].store(addr, std::memory_order_release);
 }
 
 void Init(unsigned char* image, std::uint64_t size) {
