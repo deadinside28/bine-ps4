@@ -65,20 +65,18 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
 }
 
 u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify) {
-    // The page cache, the cost diagnostic, the wide SRT reader, the pushed T#/S# index, the typed
-    // element's wide read and the hoisted repeated SRT read all change the emitted module, so each
-    // is part of the key, like allow_images/verify. cost is two bits (0..3): bits 11..12;
-    // srt_direct is 13, tsharp_index 14, typed_fast 15, uniform_reads 16 and srt_hoist 17.
-    // IndexUsable() also covers the device's push limit, so a run that turns the flag off keeps
-    // the old module shape.
+    // The page cache, the cost diagnostic, the wide SRT reader, the pushed T#/S# index and the typed
+    // element's wide read all change the emitted module, so each is part of the key, like
+    // allow_images/verify. cost is two bits (0..3): bits 11..12; srt_direct is 13, tsharp_index 14
+    // and typed_fast 15, uniform_reads 16. IndexUsable() also covers the device's push limit, so a
+    // run that turns the flag off keeps the old module shape.
     const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9) |
                       (u64(ShaderV2::ReadyPageCacheWanted()) << 10) |
                       (u64(ShaderV2::ReadyCostMode()) << 11) |
                       (u64(ShaderV2::ReadySrtDirectWanted()) << 13) |
                       (u64(IndexUsable()) << 14) |
                       (u64(ShaderV2::ReadyTypedFastWanted()) << 15) |
-                      (u64(ShaderV2::ReadyUniformReadsWanted()) << 16) |
-                      (u64(ShaderV2::ReadySrtHoistWanted()) << 17);
+                      (u64(ShaderV2::ReadyUniformReadsWanted()) << 16);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 
