@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "render/v2_ready_index_block.h"
+#include "resources/ready_bindless_index.h"
 #include "shader/abi_v2/ready.h"
 
 namespace {
@@ -23,10 +24,14 @@ void Check(bool condition, const char* what) {
 
 using Vulkan::V2Ready::IndexBlock;
 using Vulkan::V2Ready::IndexBlockUsable;
+using Vulkan::V2Ready::IndexGeneration;
 using Vulkan::V2Ready::IndexNoEntry;
 using Vulkan::V2Ready::IndexPerStage;
 using Vulkan::V2Ready::IndexWords;
+using Vulkan::V2Ready::NoteImageIndex;
+using Vulkan::V2Ready::NoteSamplerIndex;
 using Vulkan::V2Ready::PutIndex;
+using Vulkan::V2Ready::ResetBindlessIndexForTest;
 
 u32 Entry(const std::array<u32, IndexWords>& words, u32 entry) {
     return (words[entry / 2u] >> ((entry % 2u) * 16u)) & 0xFFFFu;
@@ -94,6 +99,32 @@ int main() {
           "the image half copies into the push block unchanged");
     Check(std::memcmp(push.sampler_index.data(), block.sampler.data(), sizeof(block.sampler)) == 0,
           "the sampler half copies into the push block unchanged");
+
+    // The mirror's generation is the block's validity stamp. The admission path re-registers the
+    // images it already knows on most draws: the same answer must not move the generation, or no
+    // block survives admission; a different answer must.
+    ResetBindlessIndexForTest();
+    std::array<u32, 8> tsharp{};
+    tsharp[0] = 0x12345000;
+    tsharp[3] = 0x00000123;
+    const VideoCore::ImageId image{7};
+    NoteImageIndex(tsharp, 0x11, 5, 3, image);
+    const u64 after_first = IndexGeneration();
+    NoteImageIndex(tsharp, 0x11, 5, 3, image);
+    Check(IndexGeneration() == after_first,
+          "an unchanged image registration does not move the generation");
+    NoteImageIndex(tsharp, 0x11, 6, 3, image);
+    Check(IndexGeneration() != after_first, "a new bindless index moves the generation");
+    const u64 after_change = IndexGeneration();
+    std::array<u32, 4> ssharp{};
+    ssharp[0] = 0x00ABCDEF;
+    NoteSamplerIndex(ssharp, 0x22, 9, 3);
+    Check(IndexGeneration() != after_change, "a new sampler entry moves the generation");
+    const u64 after_sampler = IndexGeneration();
+    NoteSamplerIndex(ssharp, 0x22, 9, 3);
+    Check(IndexGeneration() == after_sampler,
+          "an unchanged sampler registration does not move the generation");
+    ResetBindlessIndexForTest();
 
     if (failures != 0) {
         std::printf("%d ready index block checks failed\n", failures);

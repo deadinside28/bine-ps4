@@ -309,7 +309,8 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
             BbStats::v2_ready_index_worker_no_block.fetch_add(1u, std::memory_order_relaxed);
         } else if (block.epoch != push.table_epoch) {
             BbStats::v2_ready_index_worker_epoch.fetch_add(1u, std::memory_order_relaxed);
-        } else if (block.generation != V2Ready::IndexGeneration()) {
+        } else if (!V2Ready::IndexBlockUsable(block, push.table_epoch,
+                                              V2Ready::IndexGeneration())) {
             BbStats::v2_ready_index_worker_generation.fetch_add(1u, std::memory_order_relaxed);
         } else {
             push.image_index = block.image;
