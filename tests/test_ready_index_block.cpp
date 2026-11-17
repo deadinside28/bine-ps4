@@ -22,6 +22,7 @@ void Check(bool condition, const char* what) {
 using Vulkan::V2Ready::ForgetIndexBlockForTest;
 using Vulkan::V2Ready::IndexBlockAnswer;
 using Vulkan::V2Ready::IndexBlockKey;
+using Vulkan::V2Ready::IndexBlockResult;
 using Vulkan::V2Ready::RecallIndexBlock;
 using Vulkan::V2Ready::RememberIndexBlock;
 
@@ -45,36 +46,42 @@ int main() {
     remembered.scanned = 11;
 
     IndexBlockAnswer answer{};
-    Check(!RecallIndexBlock(kPgm, key, 7, 100, answer), "the block memo starts empty");
+    Check(RecallIndexBlock(kPgm, key, 7, 100, answer) == IndexBlockResult::Miss,
+          "the block memo starts empty");
 
     RememberIndexBlock(kPgm, key, 7, 100, remembered);
     answer = {};
-    Check(RecallIndexBlock(kPgm, key, 7, 100, answer), "a remembered block hits");
+    Check(RecallIndexBlock(kPgm, key, 7, 100, answer) == IndexBlockResult::Hit,
+          "a remembered block hits");
     Check(answer.image == remembered.image && answer.sampler == remembered.sampler,
           "a hit answers exactly the remembered words");
     Check(answer.pushed == 6 && answer.entries == 8 && answer.fb_lookup == 1,
           "a hit carries the counters a walk would have added");
 
-    // Both stamps are the mirror state the indices were taken at: moving either is a miss.
-    Check(!RecallIndexBlock(kPgm, key, 8, 100, answer), "the table epoch is part of the hit");
-    Check(!RecallIndexBlock(kPgm, key, 7, 101, answer),
+    // Both stamps are the mirror state the indices were taken at: moving either is not a hit, and
+    // the recall says which stamp moved so the caller's counters can tell the two apart.
+    Check(RecallIndexBlock(kPgm, key, 8, 100, answer) == IndexBlockResult::StaleEpoch,
+          "the table epoch is part of the hit");
+    Check(RecallIndexBlock(kPgm, key, 7, 101, answer) == IndexBlockResult::StaleGeneration,
           "the mirror generation is part of the hit");
 
     // The stage variant and the words choose the entry: another module must not see this block.
-    Check(!RecallIndexBlock(kPgm ^ 1u, key, 7, 100, answer),
+    Check(RecallIndexBlock(kPgm ^ 1u, key, 7, 100, answer) == IndexBlockResult::Miss,
           "the stage module is part of the key");
     const IndexBlockKey other{.flat_hash = 0x11, .table_hash = 0x23};
-    Check(!RecallIndexBlock(kPgm, other, 7, 100, answer),
+    Check(RecallIndexBlock(kPgm, other, 7, 100, answer) == IndexBlockResult::Miss,
           "the table half is part of the key");
     const IndexBlockKey inline_other{.flat_hash = 0x12, .table_hash = 0x22};
-    Check(!RecallIndexBlock(kPgm, inline_other, 7, 100, answer),
+    Check(RecallIndexBlock(kPgm, inline_other, 7, 100, answer) == IndexBlockResult::Miss,
           "the user-data half is part of the key");
 
     // A value that changed and changed back is the old value again: the memo answers it.
-    Check(RecallIndexBlock(kPgm, key, 7, 100, answer), "an unchanged key still hits");
+    Check(RecallIndexBlock(kPgm, key, 7, 100, answer) == IndexBlockResult::Hit,
+          "an unchanged key still hits");
 
     ForgetIndexBlockForTest();
-    Check(!RecallIndexBlock(kPgm, key, 7, 100, answer), "forget clears this thread's blocks");
+    Check(RecallIndexBlock(kPgm, key, 7, 100, answer) == IndexBlockResult::Miss,
+          "forget clears this thread's blocks");
 
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);
