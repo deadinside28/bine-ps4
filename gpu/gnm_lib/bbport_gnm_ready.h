@@ -212,6 +212,9 @@ struct DrawDecisionInfo {
     DrawDecisionReason reason = DrawDecisionReason::Early;
     u32 admitted_count = 0;
     u64 stage_digest = 0;    ///< XOR of mix(sw_stage, pgm_hash, stage_state) over the set
+    /// The scan reached Admitted but the late trap/sequence check refused the draw; kept apart
+    /// from `reason` because the verify-mode comparison also distinguishes it there.
+    bool seq_rejected = false;
 };
 [[nodiscard]] bool PublishedDrawDecision(u64 guest_draw_addr, u64 submit_stamp,
                                          DrawDecisionInfo& out) noexcept;

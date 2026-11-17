@@ -2109,7 +2109,7 @@ bool PublishedDrawDecision(u64 guest_draw_addr, u64 submit_stamp, DrawDecisionIn
     if (slot.seq.load(std::memory_order_acquire) != seq) {
         return false;
     }
-    out.reason = slot.reason;
+    out.reason = static_cast<DrawDecisionReason>(slot.reason);
     out.admitted_count = slot.admitted_count;
     out.stage_digest = slot.stage_digest;
     out.seq_rejected = slot.seq_rejected;
