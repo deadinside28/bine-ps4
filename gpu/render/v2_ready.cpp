@@ -34,11 +34,13 @@
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready_cpu.h"
+#include "resources/ready_bindless_index.h"
 #include "resources/ready_value_registry.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/info.h"
 #include "shader/profile.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
 #include "vulkan/staging_pool.h"
 // After the Vulkan headers of the video core (their configuration).
@@ -163,6 +165,9 @@ struct State {
     std::atomic<BackingCheckFn> test_backing_fn{nullptr};
 
     u64 harvested_misses = 0;
+    u64 harvested_index_mismatch = 0;
+    /// BB_V2_READY_TSHARP_INDEX: the flag is on and the push limit covers ReadyPushData.
+    bool index_usable = false;
     bool ready = false;
 };
 
@@ -790,10 +795,21 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         std::printf("V2 ready: disabled (paged BDA page table unavailable)\n");
         return;
     }
-    if (instance.MaxPushConstants() < sizeof(ReadyPushData)) {
-        std::printf("V2 ready: disabled (maxPushConstantsSize %u < %zu)\n",
-                    instance.MaxPushConstants(), sizeof(ReadyPushData));
-        return;
+    if (instance.MaxPushConstants() <
+        (IndexRequested() ? sizeof(ReadyPushData) : Shader::AbiV2::ReadyBasePushBytes)) {
+        if (IndexRequested() &&
+            instance.MaxPushConstants() >= Shader::AbiV2::ReadyBasePushBytes) {
+            // The index block alone does not fit: Ready keeps the 168-byte layout and the hash
+            // lookup, and the stage state (bit 10) selects no index module.
+            std::printf("V2 ready: T#/S# index off (maxPushConstantsSize %u < %zu)\n",
+                        instance.MaxPushConstants(), sizeof(ReadyPushData));
+        } else {
+            std::printf("V2 ready: disabled (maxPushConstantsSize %u < %zu)\n",
+                        instance.MaxPushConstants(),
+                        IndexRequested() ? sizeof(ReadyPushData)
+                                         : size_t(Shader::AbiV2::ReadyBasePushBytes));
+            return;
+        }
     }
 
     auto created = std::make_unique<State>();
@@ -801,6 +817,8 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     created->scheduler = &scheduler;
     created->runtime = &runtime;
     created->buffer_cache = &buffer_cache;
+    created->index_usable =
+        IndexRequested() && instance.MaxPushConstants() >= sizeof(ReadyPushData);
 
     VideoCore::Buffer* zero_buf = buffer_cache.GetOrCreateReadyZeroBuffer();
     VideoCore::Buffer* pt_buf = buffer_cache.GetBdaPageTableBuffer();
@@ -855,7 +873,8 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     const vk::PushConstantRange push_range{
         .stageFlags = AllGraphicsStageBits,
         .offset = 0,
-        .size = static_cast<u32>(sizeof(ReadyPushData)),
+        .size = created->index_usable ? u32(sizeof(ReadyPushData))
+                                      : u32(Shader::AbiV2::ReadyBasePushBytes),
     };
     {
         auto [res, pipe_layout] = device.createPipelineLayoutUnique({
@@ -924,14 +943,26 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     (void)atexit_reg;
 
     std::printf("V2 ready: image table %ux%u (%llu KiB), sampler table %ux%u (%llu KiB), "
-                "push %zu B, zero_bda %#llx\n",
+                "push %zu B%s, zero_bda %#llx\n",
                 ReadyImageSets, ReadyImageWays, (unsigned long long)(image_bytes >> 10),
                 ReadySamplerSets, ReadySamplerWays, (unsigned long long)(sampler_bytes >> 10),
-                sizeof(ReadyPushData), (unsigned long long)state->zero_bda);
+                size_t(state->index_usable ? sizeof(ReadyPushData)
+                                           : Shader::AbiV2::ReadyBasePushBytes),
+                state->index_usable ? " (T#/S# index)" : "",
+                (unsigned long long)state->zero_bda);
 }
 
 bool Available() noexcept {
     return state != nullptr && state->ready;
+}
+
+bool IndexRequested() noexcept {
+    static const bool on = bb_env_on("BB_V2_READY_TSHARP_INDEX");
+    return on;
+}
+
+bool IndexUsable() noexcept {
+    return Available() && state->index_usable;
 }
 
 vk::DescriptorSetLayout Layout() noexcept {
@@ -1296,6 +1327,10 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
     if (!InsertImageLocked(s, tsharp, spec_key, bindless_index, image_id, written_target)) {
         return;
     }
+    // BB_V2_READY_TSHARP_INDEX: the draw's own record path reads this mirror instead of hashing
+    // the sharp again. It is updated under the same lock and epoch as the GPU table entry.
+    NoteImageIndex(tsharp, spec_key, bindless_index,
+                   s.current_epoch.load(std::memory_order_relaxed), image_id);
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = NextRegSeq(s);
     }
@@ -1316,6 +1351,8 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
     if (!InsertSamplerLocked(s, ssharp, spec_key, bindless_index)) {
         return;
     }
+    NoteSamplerIndex(ssharp, spec_key, bindless_index,
+                     s.current_epoch.load(std::memory_order_relaxed));
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = NextRegSeq(s);
     }
@@ -1685,6 +1722,9 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
     }
     s.image_refs.erase(found);
     s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
+    // BB_V2_READY_TSHARP_INDEX: the GPU entries above are cleared without an epoch change, so
+    // the host mirror has to drop the same keys (a stale index would name another image).
+    NoteImageIndexDeleted(image_id);
     s.dirty_any = true;
     s.warmup_epoch.fetch_add(1, std::memory_order_release);
     s.invalidation_epoch.fetch_add(1, std::memory_order_release);
@@ -2076,6 +2116,13 @@ ReadyVerifyMiss HarvestVerifyMisses() {
         s.harvested_misses = u64(ctrl.miss_count);
         stat_misses.fetch_add(delta, std::memory_order_relaxed);
     }
+    // BB_V2_READY_TSHARP_INDEX verify oracle: the GPU compared each pushed index with the hash
+    // lookup of the same sharp; the difference is a CPU bug or a stale epoch, never a miss.
+    if (u64(ctrl.index_mismatch) > s.harvested_index_mismatch) {
+        const u64 delta = u64(ctrl.index_mismatch) - s.harvested_index_mismatch;
+        s.harvested_index_mismatch = u64(ctrl.index_mismatch);
+        BbStats::v2_ready_index_mismatch.fetch_add(delta, std::memory_order_relaxed);
+    }
     if (new_miss_key && TraceListHas(ctrl.miss_kind == ReadyMissSampler ? "BB_V2_READY_TRACE_SMP"
                                                                         : "BB_V2_READY_TRACE_IMG",
                                      ctrl.miss_word0)) {
@@ -2294,6 +2341,19 @@ void PrintSummary() {
                     last_verify_miss.kind, last_verify_miss.word0, last_verify_miss.word1,
                     last_verify_miss.word2, last_verify_miss.word3, last_verify_miss.spec_key,
                     last_verify_miss.push_epoch);
+    }
+    if (IndexRequested()) {
+        std::printf("  V2 ready T#/S# index: usable=%d entries=%llu/%llu pushed=%llu "
+                    "hash_fallback=%llu mismatches=%llu\n",
+                    int(IndexUsable()),
+                    (unsigned long long)ImageIndexEntries(),
+                    (unsigned long long)SamplerIndexEntries(),
+                    (unsigned long long)BbStats::v2_ready_index_pushed.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_fallback.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_mismatch.load(
+                        std::memory_order_relaxed));
     }
     if (ShaderV2::ReadyLog()) {
         std::scoped_lock lock{reason_mutex};

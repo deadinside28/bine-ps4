@@ -98,6 +98,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .page_shift = profile.sparse_page_shift,
         .allow_images = ShaderV2::ReadyImagesWanted(),
         .verify = ShaderV2::ReadyVerifyWanted(),
+        .tsharp_index = V2Ready::IndexUsable(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
@@ -211,6 +212,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_ready_stage_states.fill(0);
     selection.v2_ready_root_masks.fill(0);
     selection.v2_ready_root_bytes = {};
+    selection.v2_ready_force_degamma.fill(false);
     selection.v2_ready_has_images = false;
     selection.ready_refusal = ShaderV2::ReadyRefusal::NotV2;
     selection.ready_refusal_stage = 0xFF;
@@ -487,6 +489,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;
             selection.v2_ready_root_masks[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_mask;
             selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
+            selection.v2_ready_force_degamma[u32(Shader::SwStage::Vertex)] =
+                vs_module->ready_force_degamma;
             selection.v2_ready_has_images = !vs_module->ready_resources.empty();
         }
         if (worker) {
@@ -773,6 +777,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_ready_root_masks[u32(Shader::SwStage::Fragment)] = fs_module->ready_root_mask;
         selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
         selection.v2_ready_root_bytes[u32(Shader::SwStage::Fragment)] = fs_module->ready_root_bytes;
+        selection.v2_ready_force_degamma[u32(Shader::SwStage::Vertex)] =
+            vs_module->ready_force_degamma;
+        selection.v2_ready_force_degamma[u32(Shader::SwStage::Fragment)] =
+            fs_module->ready_force_degamma;
         selection.v2_ready_has_images =
             !vs_module->ready_resources.empty() || !fs_module->ready_resources.empty();
     }

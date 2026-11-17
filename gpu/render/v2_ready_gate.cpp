@@ -65,7 +65,11 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
 }
 
 u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify) {
-    const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9);
+    // Bit 10 is BB_V2_READY_TSHARP_INDEX: a module that reads the pushed T#/S# index and one
+    // that hashes the sharp must never share a key. IndexUsable() also covers the device's push
+    // limit, so a run that turns the flag off keeps the old module shape.
+    const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9) |
+                      (u64(IndexUsable()) << 10);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

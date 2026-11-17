@@ -377,6 +377,54 @@ void TestReadyModules() {
     Src(img_store, 2, OperandField::ScalarGPR, 0);
     generate_images({img_store, end}, false, "ready_resource");
 
+    // Part 3: BB_V2_READY_TSHARP_INDEX. The module reads the pushed index and only runs the hash
+    // lookup when the entry is ReadyNoIndex; the pickers are extra functions, and verify adds the
+    // mismatch oracle next to the two miss counters. The flag must be visible in the module, so a
+    // hash-only module has no picker.
+    for (const bool verify : {false, true}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode{16, true, verify, true};
+        const std::vector<GcnInst> indexed{direct_sample, end};
+        const bool ok = Generate(indexed, Spirv::Stage::Fragment, words, error,
+                                 nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                                 nullptr, false, nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "Ready T#/S# index module generates");
+        if (!ok) {
+            continue;
+        }
+        Expect(Validate(words), "Ready T#/S# index module validates for Vulkan 1.1");
+        u32 pickers = 0;
+        for (const auto& op : FindOps(words, spv::Op::OpName)) {
+            if (std::strncmp(reinterpret_cast<const char*>(op.operands + 1), "ready_index_", 12) ==
+                0) {
+                ++pickers;
+            }
+        }
+        ExpectEq(pickers, 2u, "Ready index declares one picker for the T# and one for the S#");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 6u,
+                 "Ready index adds the pickers to the page reader and the two lookups");
+        ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), verify ? 4u : 0u,
+                 verify ? "Ready index verify compares every picked index with the hash"
+                        : "Ready index off-verify emits no atomics");
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode{16, true, false};
+        const std::vector<GcnInst> indexed{direct_sample, end};
+        const bool ok = Generate(indexed, Spirv::Stage::Fragment, words, error,
+                                 nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                                 nullptr, false, nullptr, nullptr, false, 0, &mode);
+        Expect(ok && Validate(words), "Ready hash-only module validates");
+        bool picker = false;
+        for (const auto& op : FindOps(words, spv::Op::OpName)) {
+            picker |= std::strncmp(reinterpret_cast<const char*>(op.operands + 1),
+                                   "ready_index_", 12) == 0;
+        }
+        Expect(!picker, "flag off: no index picker, the hash lookup stays the only path");
+    }
+
     // Dead s_mov_b32 m0, s16 (prim_mask) in a fragment shader must not trigger ready_ud, whereas
     // actually using s16 in an ALU/export must fail with ready_ud.
     {
