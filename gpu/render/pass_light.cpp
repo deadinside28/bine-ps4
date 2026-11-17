@@ -20,6 +20,7 @@
 #include "render/raster_internal.h"
 #include "render/rasterizer.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_cpu.h"
 #include "render/vk_draw_pipe.h"
 #include "shim/bb_env.h"
 #include "textures/texture_cache.h"
@@ -54,6 +55,8 @@ struct Counters {
     std::atomic<u64> whole_passes{0};
     std::atomic<u64> mixed_passes{0};
     std::array<std::atomic<u64>, std::size_t(Refusal::Count)> refusals{};
+    std::atomic<u64> light_ticks{0}, light_samples{0};
+    std::atomic<u64> normal_ticks{0}, normal_samples{0};
     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 };
 
@@ -119,6 +122,18 @@ void Report() {
         if (const u64 count = counters.refusals[i].exchange(0); count != 0) {
             std::printf(" %s %llu;", RefusalNames[i], (unsigned long long)count);
         }
+    }
+    const u64 light_ticks = counters.light_ticks.exchange(0);
+    const u64 light_samples = counters.light_samples.exchange(0);
+    const u64 normal_ticks = counters.normal_ticks.exchange(0);
+    const u64 normal_samples = counters.normal_samples.exchange(0);
+    const double hz = double(V2Ready::TscHz());
+    if (hz > 0.0 && (light_samples != 0 || normal_samples != 0)) {
+        std::printf(" light %.3f us/draw (%llu), ordinary %.3f us/draw (%llu);",
+                    1e6 * double(light_ticks) / hz / double(light_samples ? light_samples : 1),
+                    (unsigned long long)light_samples,
+                    1e6 * double(normal_ticks) / hz / double(normal_samples ? normal_samples : 1),
+                    (unsigned long long)normal_samples);
     }
     std::printf("\n");
     counters.window = now;
@@ -284,12 +299,19 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
         PassLight::tls.active = true;
         ++PassLight::tls.light_draws;
         PassLight::counters.light.fetch_add(1, std::memory_order_relaxed);
+        const u64 started = __rdtsc();
         DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq);
+        PassLight::counters.light_ticks.fetch_add(__rdtsc() - started,
+                                                   std::memory_order_relaxed);
+        PassLight::counters.light_samples.fetch_add(1, std::memory_order_relaxed);
         PassLight::tls.active = false;
         return;
     }
     PassLight::tls.had_normal = true;
+    const u64 started = __rdtsc();
     DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq);
+    PassLight::counters.normal_ticks.fetch_add(__rdtsc() - started, std::memory_order_relaxed);
+    PassLight::counters.normal_samples.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx) {
