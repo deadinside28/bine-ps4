@@ -253,6 +253,15 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
             slot = &header.variants[header.variant_clock++ & (RememberedDrawVariants - 1)];
         }
     }
+    // BB_V2_READY_PLAIN_UPGRADE off: the upgrade fields stay zero, so remembering a variant does
+    // no hash and no atomic load the off path never reads. The flag is process-constant.
+    const bool upgrade = PlainUpgradeWanted();
+    const auto gate_state = [this](u64 raw) {
+        return raw != 0 ? V2Ready::StageState(raw, profile.sparse_page_shift,
+                                              ShaderV2::ReadyImagesWanted(),
+                                              ShaderV2::ReadyVerifyWanted())
+                        : 0;
+    };
     *slot = {.vs_spec = vs_spec,
              .ps_spec = ps_spec,
              .fetch = fetch,
@@ -261,15 +270,9 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .ps_perm = ps_perm,
              .motion = u8(motion),
              .table_formats = table_formats,
-             .vs_gate_state = vs_v2_state != 0
-                 ? V2Ready::StageState(vs_v2_state, profile.sparse_page_shift,
-                                       ShaderV2::ReadyImagesWanted(), ShaderV2::ReadyVerifyWanted())
-                 : 0,
-             .ps_gate_state = ps_v2_state != 0
-                 ? V2Ready::StageState(ps_v2_state, profile.sparse_page_shift,
-                                       ShaderV2::ReadyImagesWanted(), ShaderV2::ReadyVerifyWanted())
-                 : 0,
-             .pub_gen = ReadyPublishGeneration(header.vs, header.ps),
+             .vs_gate_state = upgrade ? gate_state(vs_v2_state) : 0,
+             .ps_gate_state = upgrade ? gate_state(ps_v2_state) : 0,
+             .pub_gen = upgrade ? ReadyPublishGeneration(header.vs, header.ps) : 0,
              .ready_checked = pipeline->UsesReady() || ready_checked,
              .gnm_ready_checked = pipeline->UsesReady() || gnm_ready_checked};
     if (pipeline->UsesReady()) {
@@ -512,6 +515,40 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                                 ShaderV2::TableFormatsState(h.ps->info, ps_params->code));
             }
             have_spec = true;
+            // BB_V2_READY_PLAIN_UPGRADE: a Ready variant and the plain pipeline of the same
+            // selection state are remembered in different ways (RememberDrawVariant keeps the
+            // UsesReady kind apart), so the plain one can come first in the way order. A Ready
+            // match of the key wins before the upgrade probes the plain one; otherwise a plain
+            // copy that was upgraded once would shadow its Ready variant and force a full
+            // selection on every hit. Flag off: not scanned, the loop below is unchanged.
+            if (PlainUpgradeWanted() && !suppress_ready_ && V2Ready::Available()) {
+                for (size_t variant = 0; variant < RememberedDrawVariants; ++variant) {
+                    RememberedVariant& v = h.variants[variant];
+                    if (v.pipeline == nullptr || !v.pipeline->UsesReady() ||
+                        v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
+                        v.fetch != fetch_spec || v.motion != u8(motion) ||
+                        v.table_formats != spec_table_formats) {
+                        continue;
+                    }
+                    if (v.vs_perm >= h.vs->modules.size() ||
+                        (h.ps != nullptr && v.ps_perm >= h.ps->modules.size())) {
+                        continue;
+                    }
+                    if (!V2Ready::PipelineAllowed(*v.pipeline)) {
+                        continue;
+                    }
+                    sel.motion = v.motion != 0;
+                    ++remembered_hits;
+                    ++draw_memo_hits;
+                    BbGameAsync::PublishProgram(h.vs->info.pgm_base, h.vs->info,
+                                                h.vs->modules[v.vs_perm].spec.fetch_shader_data);
+                    if (h.ps != nullptr) {
+                        BbGameAsync::PublishProgram(h.ps->info.pgm_base, h.ps->info,
+                                                    h.ps->modules[v.ps_perm].spec.fetch_shader_data);
+                    }
+                    return v.pipeline;
+                }
+            }
             for (size_t variant = 0; variant < RememberedDrawVariants; ++variant) {
                 RememberedVariant& v = h.variants[variant];
                 // The variant holds one pipeline for one full stage state: the descriptors and
@@ -844,15 +881,17 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         pipeline->UsesReady() || (!motion && V2Ready::Available() && BbGnmReady::HasAdmittedDraw());
     // The upgrade probe asks the admission with the same state the Ready module gated: the gate
     // state is a process-constant transform of the stage state, so the entry remembers it and a
-    // plain hit does not rehash per draw.
+    // plain hit does not rehash per draw. With the flag off the field stays zero and remembering
+    // pays neither the hash nor the publication load.
+    const bool upgrade = PlainUpgradeWanted();
     const auto gate_state = [this](u64 raw) {
         return raw != 0 ? V2Ready::StageState(raw, profile.sparse_page_shift,
                                               ShaderV2::ReadyImagesWanted(),
                                               ShaderV2::ReadyVerifyWanted())
                         : 0;
     };
-    const u64 vs_gate_state = gate_state(vs_v2_state);
-    const u64 ps_gate_state = gate_state(ps_v2_state);
+    const u64 vs_gate_state = upgrade ? gate_state(vs_v2_state) : 0;
+    const u64 ps_gate_state = upgrade ? gate_state(ps_v2_state) : 0;
     if (DrawMemoMode() != 0) {
         // The draw memo's next hit takes these stage states straight to `pipeline`.
         const u64 vs_spec = StageDrawSpec(vs_prog->info, nullptr);
@@ -872,7 +911,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
             e.table_formats == table_formats && e.vs_v2_state == vs_v2_state &&
             e.ps_v2_state == ps_v2_state) {
             e.pipeline = pipeline;
-            e.pub_gen = ReadyPublishGeneration(vs_prog, ps_prog);
+            e.pub_gen = upgrade ? ReadyPublishGeneration(vs_prog, ps_prog) : 0;
             e.admit_asked_seq = 0;
             e.vs_gate_state = vs_gate_state;
             e.ps_gate_state = ps_gate_state;
@@ -895,7 +934,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .vs_gate_state = vs_gate_state,
          .ps_gate_state = ps_gate_state,
          .pipeline = pipeline,
-         .pub_gen = ReadyPublishGeneration(vs_prog, ps_prog),
+         .pub_gen = upgrade ? ReadyPublishGeneration(vs_prog, ps_prog) : 0,
          .ready_checked = ready_checked,
          .gnm_ready_checked = gnm_ready_checked};
 }

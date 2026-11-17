@@ -288,9 +288,10 @@ bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept;
 /// stages that the scan may not have admitted, and its misses are not admission refusals.
 bool ProbeStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept;
 
-/// The seqlock value of the draw the calling thread holds (0: none). A slot is rewritten under a
-/// new value, so (pipeline, this value) names one set of admitted stages: the plain-pipeline
-/// upgrade memoizes its last probe by it and does not ask again for the same slot.
+/// The identity of the admission slot the calling thread holds (0: none): its ring index and its
+/// seqlock value. Either a new draw's slot or a rewritten one changes it, so (pipeline, this
+/// value) names one set of admitted stages: the plain-pipeline upgrade memoizes its last probe by
+/// it and does not ask again for the same slot.
 [[nodiscard]] u64 AdmittedSlotSeq() noexcept;
 
 Summary GetSummary() noexcept;
@@ -304,7 +305,8 @@ void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept;
 /// Test and bench only: the calling thread holds an admission slot with these stages, so the
 /// probe's lookup can be exercised without a scan. ClearAdmittedStagesForTest (or ResetForTest)
 /// drops it.
-void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages) noexcept;
+void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
+                              u32 slot_index = 0) noexcept;
 void ClearAdmittedStagesForTest() noexcept;
 
 } // namespace BbGnmReady
