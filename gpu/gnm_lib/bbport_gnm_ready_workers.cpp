@@ -52,6 +52,12 @@ struct SubmissionJobs {
     bool complete = false;
 };
 
+/// How long a worker looks for the next job before it blocks. The fold produces a submission's
+/// draws in a burst (~1.5 us/draw); a futex wake per burst is paid by the fold, a pause loop is
+/// paid by a core that would otherwise sleep. 4096 pauses (~40 us at 4 GHz) cover the gap
+/// between two bursts of a frame and cost nothing while jobs are flowing.
+constexpr unsigned kSpinRounds = 4096;
+
 struct Pool {
     std::mutex mutex;
     std::condition_variable work_cv;
@@ -59,6 +65,14 @@ struct Pool {
     std::deque<BbGnmShadow::FoldDrawJob> jobs;
     std::deque<SubmissionJobs> submissions;
     unsigned threads = 0;
+    /// Fold-side wake policy: `pending` mirrors jobs.size() so a worker can spin without the
+    /// pool's lock; `waiting` is the number of workers actually blocked in `work_cv`. A push
+    /// notifies one worker only when it has someone to wake, never the whole pool.
+    std::atomic<unsigned> pending{0};
+    unsigned waiting = 0;
+    /// The backlog (in jobs) that wakes one more blocked worker while the queue keeps growing;
+    /// a burst then uses the whole pool without waking every thread on every push.
+    unsigned next_wake = 8;
     /// The highest submission whose note and done signal are published. Atomic: the command
     /// processor asks AdmitPending without taking the pool's lock (the fast path of every
     /// submission), and a plain read there would race the settle that advances it.
@@ -75,6 +89,7 @@ std::atomic<u64> g_jobs{0};
 std::atomic<u64> g_busy_cycles{0};
 std::atomic<u64> g_settles{0};
 std::atomic<u64> g_submitted_submissions{0};
+std::atomic<u64> g_wakes{0};
 
 u64 Now() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -184,16 +199,54 @@ void WorkerLoop(unsigned index) {
         pthread_setname_np(self, name);
     }
 #endif
-    std::unique_lock lock{pool.mutex};
     for (;;) {
         BbGnmShadow::FoldDrawJob job;
-        pool.work_cv.wait(lock, [&] { return !pool.jobs.empty(); });
-        job = std::move(pool.jobs.front());
-        pool.jobs.pop_front();
-        lock.unlock();
+        bool have = false;
+        {
+            std::unique_lock lock{pool.mutex};
+            if (!pool.jobs.empty()) {
+                job = std::move(pool.jobs.front());
+                pool.jobs.pop_front();
+                pool.pending.store(unsigned(pool.jobs.size()), std::memory_order_relaxed);
+                have = true;
+            }
+        }
+        if (!have) {
+            // The fold is usually still producing: spin briefly so its next push needs no futex.
+            bool spun = false;
+            for (unsigned round = 0; round < kSpinRounds; ++round) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+                if (pool.pending.load(std::memory_order_relaxed) == 0) {
+                    continue;
+                }
+                std::unique_lock lock{pool.mutex, std::try_to_lock};
+                if (!lock.owns_lock()) {
+                    continue;
+                }
+                if (!pool.jobs.empty()) {
+                    job = std::move(pool.jobs.front());
+                    pool.jobs.pop_front();
+                    pool.pending.store(unsigned(pool.jobs.size()), std::memory_order_relaxed);
+                    spun = true;
+                    break;
+                }
+                // Another worker took the job between the counter read and the lock: keep
+                // spinning, the next push is usually a few microseconds away.
+            }
+            if (!spun) {
+                std::unique_lock lock{pool.mutex};
+                ++pool.waiting;
+                pool.work_cv.wait(lock, [&] { return !pool.jobs.empty(); });
+                --pool.waiting;
+                job = std::move(pool.jobs.front());
+                pool.jobs.pop_front();
+                pool.pending.store(unsigned(pool.jobs.size()), std::memory_order_relaxed);
+            }
+        }
         RunJob(job);
         g_jobs.fetch_add(1, std::memory_order_relaxed);
-        lock.lock();
     }
 }
 
@@ -245,15 +298,27 @@ void SubmitAdmitDraw(const BbGnmShadow::FoldDrawJob& job) noexcept {
         g_submitted_submissions.fetch_add(1, std::memory_order_relaxed);
     }
     ++submission->submitted;
-    // One wake per burst, not per draw: the fold queues a submission's draws faster than the pool
-    // drains them (the queue is empty only when the pool has caught up), so a wake here means
-    // "the pool was asleep" and all its threads should look. Waking one worker per push would
-    // either serialise the burst (one notify on the empty->non-empty edge) or put a futex on the
-    // fold's per-draw path.
-    const bool wake = pool.jobs.empty();
+    // One wake per burst, and one worker: the pool's workers spin for a while before they block
+    // (kSpinRounds), so in the middle of a frame nobody is waiting and a push costs the fold no
+    // futex at all. When a worker is blocked, notify_one wakes exactly it; the old notify_all
+    // woke every thread per burst and cost the fold ~0.4 us/draw (S5 measurement).
+    const bool was_empty = pool.jobs.empty();
+    if (was_empty) {
+        pool.next_wake = 8;
+    }
     pool.jobs.push_back(job);
+    pool.pending.store(unsigned(pool.jobs.size()), std::memory_order_relaxed);
+    const unsigned queued = unsigned(pool.jobs.size());
+    bool wake = pool.waiting != 0 && (was_empty || queued >= pool.next_wake);
+    if (wake && !was_empty) {
+        pool.next_wake = queued + 8;
+    }
     if (wake) {
-        pool.work_cv.notify_all();
+        g_wakes.fetch_add(1, std::memory_order_relaxed);
+    }
+    // The notify itself is outside the lock: a woken worker would only wait for it.
+    if (wake) {
+        pool.work_cv.notify_one();
     }
 }
 
@@ -327,11 +392,12 @@ void ReportAdmitWorkers() noexcept {
         queued = pool->jobs.size();
     }
     std::printf("BbGnmReady admit workers: %u threads, %llu jobs, %llu submissions, %llu settled, "
-                "%.3f us/job busy across threads (%.1f ms/window), %llu queued\n",
+                "%.3f us/job busy across threads (%.1f ms/window), %llu queued, %llu wakes\n",
                 threads, (unsigned long long)jobs, (unsigned long long)submissions,
                 (unsigned long long)settles,
                 jobs != 0 ? double(cycles) / double(jobs) / hz * 1e6 : 0.0,
-                double(cycles) / hz * 1e3, (unsigned long long)queued);
+                double(cycles) / hz * 1e3, (unsigned long long)queued,
+                (unsigned long long)g_wakes.load(std::memory_order_relaxed));
 }
 
 void ResetAdmitWorkersForTest() noexcept {
@@ -348,6 +414,7 @@ void ResetAdmitWorkersForTest() noexcept {
     g_busy_cycles.store(0, std::memory_order_relaxed);
     g_settles.store(0, std::memory_order_relaxed);
     g_submitted_submissions.store(0, std::memory_order_relaxed);
+    g_wakes.store(0, std::memory_order_relaxed);
 }
 
 void SetAdmitWorkersForTest(int count) noexcept {
