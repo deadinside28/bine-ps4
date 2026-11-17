@@ -432,8 +432,8 @@ void TestConcurrentReads() {
 } // namespace
 
 int main() {
-    // The registry's switch is read once per process. These tests cover the registry itself, and
-    // the I1 bump in V2Ready is gated on the switch, so select shadow before the first read.
+    // The registry's switch is read once per process; select shadow before the first read so these
+    // tests see the registry's own values rather than whatever the host build defaults to.
     setenv("BB_READY_VALUE_REGISTRY", "shadow", 1);
     TestImageDerivation();
     TestSamplerDerivation();

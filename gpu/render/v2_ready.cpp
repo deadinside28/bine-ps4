@@ -256,6 +256,18 @@ void UpdatePendingFlushFlagLocked(State& s) noexcept {
     BbResources::ReadyValues::NoteMemoEpoch();
 }
 
+/// A bucket becomes dirty while the flush flag may already be set for another reason: the memo of a
+/// key in that bucket moves from PublishedEligible to Pending even though the flag does not
+/// transition, so the stamp must move here too. Over-invalidating is safe; leaving a memo keyed on
+/// a stale PublishedEligible is not.
+void NoteBucketDirty(std::vector<u8>& buckets, u32 bucket) noexcept {
+    if (buckets[bucket] != 0) {
+        return;
+    }
+    buckets[bucket] = 1;
+    BbResources::ReadyValues::NoteMemoEpoch();
+}
+
 u64 NextRegSeq(State& s) noexcept {
     const u64 seq = ++s.reg_seq;
     s.reg_seq_published.store(seq, std::memory_order_release);
@@ -411,6 +423,9 @@ bool GrowImageTableLocked(State& s) {
             s.mask_dirty = true;
             s.dirty_any = true;
             s.warmup_epoch.fetch_add(1, std::memory_order_release);
+            // Every key's answer is Pending while the realloc waits for its publish, even where the
+            // bucket flag above cannot tell the memo: the stamp must move with the request.
+            BbResources::ReadyValues::NoteMemoEpoch();
             UpdatePendingFlushFlagLocked(s);
             return true;
         }
@@ -457,6 +472,7 @@ bool GrowSamplerTableLocked(State& s) {
             s.mask_dirty = true;
             s.dirty_any = true;
             s.warmup_epoch.fetch_add(1, std::memory_order_release);
+            BbResources::ReadyValues::NoteMemoEpoch();
             UpdatePendingFlushFlagLocked(s);
             return true;
         }
@@ -491,7 +507,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                 e.bindless_index = bindless_index;
                 e.flags = new_flags;
                 TagImageLocked(s, base + w, image_id);
-                s.dirty_image_buckets[bucket] = 1;
+                NoteBucketDirty(s.dirty_image_buckets, bucket);
                 s.dirty_any = true;
                 UpdatePendingFlushFlagLocked(s);
                 return true;
@@ -508,7 +524,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
             dst.flags = new_flags;
             dst.epoch = cur_epoch;
             TagImageLocked(s, base + free_way, image_id);
-            s.dirty_image_buckets[bucket] = 1;
+            NoteBucketDirty(s.dirty_image_buckets, bucket);
             s.dirty_any = true;
             UpdatePendingFlushFlagLocked(s);
             return true;
@@ -542,7 +558,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
                     return true;
                 }
                 e.bindless_index = bindless_index;
-                s.dirty_sampler_buckets[bucket] = 1;
+                NoteBucketDirty(s.dirty_sampler_buckets, bucket);
                 s.dirty_any = true;
                 UpdatePendingFlushFlagLocked(s);
                 return true;
@@ -558,7 +574,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
             dst.bindless_index = bindless_index;
             dst.flags = ReadyEntryValid;
             dst.epoch = cur_epoch;
-            s.dirty_sampler_buckets[bucket] = 1;
+            NoteBucketDirty(s.dirty_sampler_buckets, bucket);
             s.dirty_any = true;
             UpdatePendingFlushFlagLocked(s);
             return true;
