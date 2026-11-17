@@ -2659,14 +2659,20 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     self.W().pipe_cb_extent = packet.cb_extent;
     self.W().pipe_db_extent = packet.db_extent;
     const auto* const packet_pipeline = static_cast<const GraphicsPipeline*>(packet.pipeline);
+    // The light recorder's facts are only needed when it can record (off: nothing is tracked).
+    const bool pass_light = PassLight::Enabled() || PassLight::Shadow();
     if (packet.kind == PacketKind::Special) {
         // A draw FilterDraw handles (fast clear elimination, resolve, depth copy, skip).
-        PassLight::NoteDraw(false);
+        if (pass_light) {
+            PassLight::NoteDraw(false);
+        }
         FrameCapture::Poll();
         self.scheduler.PopPendingOperations();
         self.FilterDraw();
     } else if (cs) {
-        PassLight::NoteDraw(false);
+        if (pass_light) {
+            PassLight::NoteDraw(false);
+        }
         stage_cs = cs;
         const auto* pipeline = static_cast<const ComputePipeline*>(packet.pipeline);
         if (indirect) {
@@ -2676,13 +2682,15 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         }
         stage_cs = nullptr;
     } else if (indirect) {
-        PassLight::NoteDraw(false);
+        if (pass_light) {
+            PassLight::NoteDraw(false);
+        }
         self.DrawIndirectRecord(packet_pipeline, packet.is_indexed, *indirect);
     } else {
         // The pool's light recorder (pass_light.h): a Ready draw of a certified pass; anything
         // else records as before, inside the same segment.
-        PassLight::NoteDraw(packet_pipeline != nullptr && packet_pipeline->UsesReady());
-        if (PassLight::Enabled() || PassLight::Shadow()) {
+        if (pass_light) {
+            PassLight::NoteDraw(packet_pipeline != nullptr && packet_pipeline->UsesReady());
             self.DrawLight(packet_pipeline, packet.prepared, packet.is_indexed,
                            packet.index_offset, packet.ready_inv_epoch, packet.ready_req_seq);
         } else {
