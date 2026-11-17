@@ -215,6 +215,7 @@ struct DrawDecisionInfo {
     /// The scan reached Admitted but the late trap/sequence check refused the draw; kept apart
     /// from `reason` because the verify-mode comparison also distinguishes it there.
     bool seq_rejected = false;
+    u64 tsc = 0;             ///< when the scan published this answer; the record runs later
 };
 [[nodiscard]] bool PublishedDrawDecision(u64 guest_draw_addr, u64 submit_stamp,
                                          DrawDecisionInfo& out) noexcept;
