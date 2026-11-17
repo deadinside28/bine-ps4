@@ -101,9 +101,12 @@ inline std::atomic<u64> index_part_entries{0};
 inline std::atomic<u64> index_memo_hits{0}, index_memo_stale{0};
 
 /// The parts of FillReadyIndexPush outside the per-descriptor regions: the call's setup (the two
-/// index arrays and the stage list), the per-stage descriptor walk itself (which includes the
-/// parts above), and the publishing tail. Printed on their own line; the call's total
-/// (index_push_ticks) minus these is the per-stage prologue the walk does not cover.
+/// index-array fills before the stage loop), the per-stage descriptor walk (which includes the
+/// parts above), and the publishing tail after it. "other" is the call's total
+/// (index_push_ticks) minus these three: the per-stage prologue the walk does not cover. Every
+/// counter is exchange(0)'d on its own, so a call that lands between two of them is in one part
+/// and not yet in the other: "other" is a bounded estimate (the subtraction saturates), not an
+/// exact residual.
 inline std::atomic<u64> index_setup_ticks{0}, index_walk_ticks{0}, index_finish_ticks{0};
 /// Plan descriptors the walk looked at per draw, image/sampler and skipped alike.
 inline std::atomic<u64> index_scan_entries{0};
