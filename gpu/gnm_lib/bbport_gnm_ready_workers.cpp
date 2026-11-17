@@ -57,7 +57,10 @@ struct Pool {
     std::deque<BbGnmShadow::FoldDrawJob> jobs;
     std::deque<SubmissionJobs> submissions;
     unsigned threads = 0;
-    u64 settled = 0; ///< the highest submission whose note and done signal are published
+    /// The highest submission whose note and done signal are published. Atomic: the command
+    /// processor asks AdmitPending without taking the pool's lock (the fast path of every
+    /// submission), and a plain read there would race the settle that advances it.
+    std::atomic<u64> settled{0};
 };
 
 /// The pool lives until the process exits: its threads are never joined (the same shape as the
@@ -117,7 +120,8 @@ void SettleLocked(Pool& pool) noexcept {
         // The waiter's done value must move only after the note: a draw that observes done
         // without a decision is a draw the fold never published a verdict for.
         NoteOverlapSubmissionDone(head.stamp);
-        pool.settled = std::max(pool.settled, head.stamp);
+        pool.settled.store(std::max(pool.settled.load(std::memory_order_relaxed), head.stamp),
+                           std::memory_order_release);
         g_settles.fetch_add(1, std::memory_order_relaxed);
         pool.submissions.pop_front();
         pool.idle_cv.notify_all();
@@ -242,26 +246,24 @@ void SubmitAdmitDraw(const BbGnmShadow::FoldDrawJob& job) noexcept {
 }
 
 void EndAdmitSubmission(u64 stamp, bool complete) noexcept {
-    if (!AdmitWorkersWanted() || stamp == 0) {
+    if (!AdmitWorkersActive() || stamp == 0) {
         return;
     }
-    Pool* const pool = g_pool;
-    if (pool == nullptr) {
-        // Nothing was enqueued for this submission (no draws walked): the waiters must not park.
-        NoteAdmitSubmissionDone(stamp);
-        return;
-    }
+    // A submission the fold walked may have no draws at all; the pool still owns its note and
+    // done signal, and settling it in order is what releases the waiters behind it.
+    EnsurePool(RequestedWorkers());
+    Pool& pool = *g_pool;
     {
-        std::scoped_lock lock{pool->mutex};
-        SubmissionJobs* submission = FindSubmission(*pool, stamp);
+        std::scoped_lock lock{pool.mutex};
+        SubmissionJobs* submission = FindSubmission(pool, stamp);
         if (submission == nullptr) {
-            pool->submissions.push_back(SubmissionJobs{.stamp = stamp});
-            submission = &pool->submissions.back();
+            pool.submissions.push_back(SubmissionJobs{.stamp = stamp});
+            submission = &pool.submissions.back();
             g_submitted_submissions.fetch_add(1, std::memory_order_relaxed);
         }
         submission->closed = true;
         submission->complete = complete;
-        SettleLocked(*pool);
+        SettleLocked(pool);
     }
 }
 
@@ -273,7 +275,7 @@ bool AdmitPending(u64 stamp) noexcept {
     if (pool == nullptr) {
         return false;
     }
-    if (pool->settled >= stamp) {
+    if (pool->settled.load(std::memory_order_acquire) >= stamp) {
         return false;
     }
     std::scoped_lock lock{pool->mutex};
@@ -282,7 +284,7 @@ bool AdmitPending(u64 stamp) noexcept {
 
 u64 AdmitSettledStamp() noexcept {
     Pool* const pool = g_pool;
-    return pool != nullptr ? pool->settled : 0;
+    return pool != nullptr ? pool->settled.load(std::memory_order_acquire) : 0;
 }
 
 void DrainAdmitWorkers() noexcept {
@@ -306,7 +308,7 @@ void ReportAdmitWorkers() noexcept {
     }
     const double hz = double(std::max<u64>(runtime_tsc_frequency(), 1));
     const unsigned threads = AdmitWorkerCount();
-    const Pool* const pool = g_pool;
+    Pool* const pool = g_pool;
     u64 queued = 0;
     if (pool != nullptr) {
         std::scoped_lock lock{pool->mutex};

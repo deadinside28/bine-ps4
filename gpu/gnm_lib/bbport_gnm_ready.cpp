@@ -27,6 +27,7 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_queue.h"
+#include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "memory/chunk_epoch.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
