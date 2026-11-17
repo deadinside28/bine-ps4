@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "render/multi_draw.h"
+#include "render/pass_light.h"
 #include "render/pipeline.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
@@ -49,7 +50,12 @@ bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
 } // namespace
 
 bool Wanted() {
-    static const bool on = bb_env_on("BB_V2_READY_VERTEX_PULL") && ShaderV2::ReadyWanted();
+    // BB_PASS_LIGHT_VERTEX=pull is the pass-light experiment's way in: the pulled module is the
+    // only draw form that makes a light draw's vertex cost disappear. A pulled pipeline keeps the
+    // kStageVertexPulled flag in the Ready key, not a StageState bit, so the gate sees it as the
+    // module it is.
+    static const bool on =
+        (bb_env_on("BB_V2_READY_VERTEX_PULL") || PassLight::VertexPull()) && ShaderV2::ReadyWanted();
     return on;
 }
 
