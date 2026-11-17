@@ -57,6 +57,10 @@ struct Table {
 
 std::atomic<Table*> g_table{nullptr};
 std::mutex g_grow_mutex;
+/// BB_V2_READY_ADMIT_WORKERS: the writers are the pool's threads, not one fold thread. The
+/// seqlock keeps the readers lock-free; this lock keeps two writers from claiming one slot. The
+/// fold publishes a record only from one thread at a time today, so off it is uncontended.
+std::mutex g_publish_mutex;
 std::vector<Table*> g_retired; ///< old tables keep their memory: a reader may still hold one
 
 std::atomic<u64> g_decode_stamp{0};
@@ -129,7 +133,8 @@ Table* EnsureTable() {
     return table;
 }
 
-/// The writer is the only caller. The old table is kept alive: a reader that loaded its
+/// The writer is the only caller inside one publish (`g_publish_mutex` makes that true across
+/// the admission pool's threads too). The old table is kept alive: a reader that loaded its
 /// pointer just before the swap still reads frozen slots, and every record it could ask for
 /// was copied to the new table before the release store.
 Table* Grow(Table* old) {
@@ -204,6 +209,7 @@ bool Publish(const CaptureRecord& record) {
         g_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    std::scoped_lock publish_lock{g_publish_mutex};
     Table* table = EnsureTable();
     for (;;) {
         const u64 hash = Key(record.packet, record.stamp);

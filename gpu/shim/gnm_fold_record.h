@@ -25,6 +25,21 @@ struct FoldContext {
     std::uint16_t vs_lib = 0;
 };
 
+/// One draw's admission inputs, snapshotted by the fold for BB_V2_READY_ADMIT_WORKERS. The fold
+/// thread fills it and hands it off; the marker fields of the compact record are copied here
+/// because the marker ring is written by the game thread. `record` is the fold's publish-range
+/// answer (an indirect-called buffer's draw is admitted but publishes no record).
+struct FoldDrawJob {
+    std::uint64_t packet = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t index_addr = 0;
+    std::uint32_t count = 0;
+    std::uint32_t op = 0;
+    std::uint32_t kind = 0; ///< the libGnm call kind; 0 when the packet's marker was evicted
+    bool record = false;
+    BbResources::RecordedDrawState draw;
+};
+
 /// The record admission's calls into the fold. Null (the default) keeps the old path: the fold
 /// asks the scan's `ready_lookup` for every draw and publishes no verdict of its own.
 struct FoldRecordHooks {
@@ -39,12 +54,25 @@ struct FoldRecordHooks {
     void (*note_submission)(void* ctx, bool captured, const FoldContext& mirror,
                             const std::uint32_t* words, std::uint32_t dwords,
                             std::uint64_t guest_dcb, std::uint64_t stamp) noexcept = nullptr;
+    /// BB_V2_READY_ADMIT_WORKERS: the verdicts of this fold go to the worker pool. The fold then
+    /// snapshots each draw (`enqueue_draw`), publishes no verdict/record itself and closes the
+    /// submission with `end_submission`.
+    bool (*admit_workers)(void* ctx) noexcept = nullptr;
+    /// Hands one draw's inputs to the workers (instead of `publish`).
+    void (*enqueue_draw)(void* ctx, const FoldDrawJob& job) noexcept = nullptr;
+    /// The walk of `stamp` is over; no more draws will be enqueued (`complete` the walk's answer).
+    void (*end_submission)(void* ctx, std::uint64_t stamp, bool complete) noexcept = nullptr;
     void* ctx = nullptr;
 };
 
 void SetFoldRecordHooks(const FoldRecordHooks* hooks) noexcept;
 
 [[nodiscard]] const FoldRecordHooks* FoldRecordHooksInstalled() noexcept;
+
+/// BB_V2_READY_ADMIT_WORKERS, worker thread: the compact record of one folded draw when it was
+/// admitted and its packet is in the submission's publish range, the unready note otherwise.
+/// Returns whether a record was published (a draw the table could not hold is a refusal).
+bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept;
 
 /// Once, from the command processor (the only layer that links both): installs the Ready
 /// module's callbacks when the two flags ask for the record admission. No-op otherwise.

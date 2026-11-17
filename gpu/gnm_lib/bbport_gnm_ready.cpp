@@ -2190,13 +2190,20 @@ void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
     if (!RecordAdmissionActive()) {
         return;
     }
+    // BB_V2_READY_ADMIT_WORKERS: the submission's record note and its done signal are the
+    // pool's (it settles them in order); the fold still owns the mirror and the fallback scan.
+    const bool workers = AdmitWorkersActive();
     if (captured) {
-        g_record_captured_submissions.fetch_add(1, std::memory_order_relaxed);
+        if (!workers) {
+            g_record_captured_submissions.fetch_add(1, std::memory_order_relaxed);
+        }
         std::scoped_lock lock{g_sub_mutex};
         NoteFoldContext(mirror);
         // BB_V2_READY_STITCH_OVERLAP: every draw's decision was published before this point; a
         // decode that overlapped this submission may look up its slots now.
-        NoteOverlapSubmissionDone(submit_stamp);
+        if (!workers) {
+            NoteOverlapSubmissionDone(submit_stamp);
+        }
         return;
     }
     // The fold could not publish a record for every draw it admitted (a refused publish, a
@@ -2205,7 +2212,9 @@ void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
     // waits for this submission and decodes it.
     g_record_uncaptured_submissions.fetch_add(1, std::memory_order_relaxed);
     if (words == nullptr || dword_count == 0) {
-        NoteOverlapSubmissionDone(submit_stamp);
+        if (!workers) {
+            NoteOverlapSubmissionDone(submit_stamp);
+        }
         return;
     }
     g_scan_fallback.fetch_add(1, std::memory_order_relaxed);
@@ -2216,7 +2225,9 @@ void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
     }
     // Only now: a draw of this submission that waits sees the fallback scan's slots, as it did
     // before the overlap mode. The scanned stamps are rare (the measurement counts 0).
-    NoteOverlapSubmissionDone(submit_stamp);
+    if (!workers) {
+        NoteOverlapSubmissionDone(submit_stamp);
+    }
 }
 
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,

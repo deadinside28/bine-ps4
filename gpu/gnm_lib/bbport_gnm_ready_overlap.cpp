@@ -13,6 +13,7 @@
 #endif
 
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "shim/bb_env.h"
 #include "shim/gnm_state.h"
 
@@ -142,8 +143,16 @@ bool StitchOverlapWanted() noexcept {
     if (forced >= 0) {
         return forced != 0;
     }
-    static const bool wanted = bb_env_on("BB_V2_READY_STITCH_OVERLAP") &&
-                               RecordAdmissionActive() && BbGnmShadow::CaptureAsync();
+    static const bool wanted = [] {
+        if (bb_env_on("BB_V2_READY_STITCH_OVERLAP") && RecordAdmissionActive() &&
+            BbGnmShadow::CaptureAsync()) {
+            return true;
+        }
+        // BB_V2_READY_ADMIT_WORKERS: the pool publishes a submission's verdicts after the fold
+        // of that submission returned, so stage A waits for a draw's own decision exactly as it
+        // does with the asynchronous fold (the pool settles the submission in order).
+        return AdmitWorkersWanted() && RecordAdmissionActive();
+    }();
     return wanted;
 }
 
@@ -275,6 +284,7 @@ void ReportOverlap() noexcept {
                 double(cycles) / hz * 1e6, static_cast<unsigned long long>(timeouts),
                 static_cast<unsigned long long>(plain),
                 static_cast<unsigned long long>(evictions));
+    ReportAdmitWorkers();
 }
 
 void ResetOverlapForTest() noexcept {
