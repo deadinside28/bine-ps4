@@ -805,12 +805,11 @@ void NoteFoldStop(u32 reason, u32 header) {
     fold_stop_kind[reason][op].fetch_add(1, std::memory_order_relaxed);
 }
 
-/// The register effects of one PM4 packet. The command processor applies a register packet
-/// whether or not the header is predicated.
 /// BB_V2_READY_ADMIT_FAST: the fold feeds only what the record admission reads. It is on only
 /// where that is the whole consumer: the record verdict is installed, and no pass consumer reads
-/// the rest of the state (color/depth/blend, index and uconfig writes). Off is byte-for-byte the
-/// old application order.
+/// the rest of the state (color/depth/blend, index and uconfig writes). The sink is installed
+/// once, before the fold runs; a sink installed later would have to reset the folded context,
+/// which this flag does not allow for. Off is byte-for-byte the old application order.
 bool AdmitOnlyApply() noexcept {
     static const bool fast = bb_env_on("BB_V2_READY_ADMIT_FAST") != 0;
     return fast && fold_admit.load(std::memory_order_relaxed) &&
@@ -818,6 +817,8 @@ bool AdmitOnlyApply() noexcept {
            pass_draw_sink.load(std::memory_order_relaxed) == nullptr;
 }
 
+/// The register effects of one PM4 packet. The command processor applies a register packet
+/// whether or not the header is predicated.
 void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool defaults_on_clear = false) {
     const bool admit_only = AdmitOnlyApply();
     if (op == 0x12) { // CLEAR_STATE: the command processor resets every register.
