@@ -575,6 +575,56 @@ struct CaptureExtra {
     u64 end = 0;
 };
 
+// ---- BB_GNM_READY_HOOK_SUMMARY: per-call summaries, folded without reading the stream ---------
+//
+// The hook already learns the exact range a libGnm call wrote. With this flag it also parses
+// that range once, while its bytes are hot, and appends a compact summary of the call: the
+// tracked SPI_SHADER_PGM/USER_DATA words it set (runs of indices + values + their libGnm
+// provenance), the draw packets it emitted (address and opcode), and CLEAR_STATE/SET_SH_REG_OFFSET
+// effects. At submission the fold then replays summaries instead of walking the submitted words;
+// a range the summaries do not cover (an unhooked call, an indirect buffer, an allocate-fill-later
+// block, a generation that was evicted) falls back to the word walk for the tail.
+//
+// Layout of one call (u32 words, appended to the generation's log):
+//   w0: span = after - before, in bytes
+//   w1: op count (8 bits) | reserved
+//   then, in stream order, one op per packet group:
+//     op0: kind (bits 0..7) | payload words (bits 8..31)
+//     SH   (1): payload = lib mask (PS UD bits 0..15, VS UD bits 16..31), run count (8),
+//               then per run: first (8 bits) | count (8 bits), then count values
+//     DRAW (2): payload = guest address (u64, two words) and packet opcode (one word)
+//     CLEAR (3): no payload (the hardware defaults, exactly the word walk's defaults_on_clear)
+//     INVALIDATE (4): no payload (SET_SH_REG_OFFSET/LOAD_SH_REG)
+// The first summary of a generation starts at the first hooked call's `before`; each next call
+// must start where the previous one ended, otherwise the generation is marked bad (a gap the
+// summary cannot describe).
+constexpr u32 kSummaryWords = 32768; // 128 KiB per generation, lazily allocated per command buffer
+constexpr u32 kSummaryOpCount = 255;
+
+enum SummaryBad : u32 {
+    kSummaryBadOverflow = 0,
+    kSummaryBadIndirect,
+    kSummaryBadAllocate,
+    kSummaryBadGap,
+    kSummaryBadType,
+    kSummaryBadCount,
+};
+
+enum SummaryMiss : u32 {
+    kSummaryMissAsync = 0,
+    kSummaryMissNoGen,
+    kSummaryMissStart,
+    kSummaryMissBad,
+    kSummaryMissNotAdmitOnly,
+    kSummaryMissCount,
+};
+
+struct CaptureSummaryLog {
+    u32 count = 0;   ///< words written to `words`
+    bool bad = false; ///< the call stream could not be described; the words path owns this gen
+    u32 words[kSummaryWords];
+};
+
 struct CaptureGen {
     u64 base = 0;   ///< first stream address of the block (the command buffer header's begin)
     u64 lo = 0;     ///< first address a hooked call wrote
@@ -587,6 +637,12 @@ struct CaptureGen {
     bool started = false;
     State state;
     CaptureExtra extras[kCaptureExtras];
+    /// BB_GNM_READY_HOOK_SUMMARY: this generation's call summaries and the fold cursor.
+    CaptureSummaryLog* summary = nullptr;
+    u32 summary_pos = 0;     ///< word offset of the next call not folded
+    u64 summary_pos_at = 0;  ///< guest address of the call at summary_pos
+    u64 summary_at = 0;      ///< first call's `before` (only meaningful when count != 0)
+    u64 summary_next_at = 0; ///< `after` of the last recorded call (continuity check)
 };
 
 /// The command buffer whose writes the current hook thread is folding (null outside a call).
@@ -805,6 +861,9 @@ void NoteFoldStop(u32 reason, u32 header) {
     fold_stop_kind[reason][op].fetch_add(1, std::memory_order_relaxed);
 }
 
+/// BB_GNM_READY_HOOK_SUMMARY=off|shadow|1 (latch; defined with the v2 capture below).
+u32 SummaryMode() noexcept;
+
 /// BB_V2_READY_ADMIT_FAST: the fold feeds only what the record admission reads. It is on only
 /// where that is the whole consumer: the record verdict is installed, and no pass consumer reads
 /// the rest of the state (color/depth/blend, index and uconfig writes). The sink is installed
@@ -815,6 +874,20 @@ bool AdmitOnlyApply() noexcept {
     return fast && fold_admit.load(std::memory_order_relaxed) &&
            fold_record_hooks.load(std::memory_order_relaxed) != nullptr &&
            pass_draw_sink.load(std::memory_order_relaxed) == nullptr;
+}
+
+/// BB_GNM_READY_HOOK_SUMMARY may replace the word walk only where the word walk's whole state
+/// effect is the one the summaries carry: the record-admission-only fold, on the submission
+/// thread (the generation fields are the hook thread's), with no pass consumer, no probe shadow,
+/// and the v2 capture. Anything else keeps the words.
+bool SummaryFoldReady() noexcept {
+    static const bool ready =
+        SummaryMode() != 0 && capture_version.load(std::memory_order_relaxed) == 2 &&
+        !capture_async.load(std::memory_order_relaxed) && AdmitOnlyApply() && !probe_ready_hooks &&
+        pass_draw_sink.load(std::memory_order_relaxed) == nullptr &&
+        pass_event_sink.load(std::memory_order_relaxed) == nullptr &&
+        pass_task_sink.load(std::memory_order_relaxed) == nullptr;
+    return ready;
 }
 
 /// The register effects of one PM4 packet. The command processor applies a register packet
@@ -1387,7 +1460,12 @@ struct DcbState {
     State state;
     CaptureState capture; ///< BB_GNM_READY_CAPTURE: the buffer's delta log and draw markers
     CaptureGen v2[kCaptureGens]; ///< BB_GNM_READY_CAPTURE=shadow: call-written blocks and markers
+    /// BB_GNM_READY_HOOK_SUMMARY: one summary log per generation, allocated on first use (the
+    /// logs are large and most command buffers never ask for them).
+    std::unique_ptr<CaptureSummaryLog[]> summaries;
 };
+
+void ResetSummary(CaptureGen& gen);
 
 DcbState dcbs[64];
 
@@ -1416,12 +1494,21 @@ DcbState* FindDcb(u64 cb) {
             dcb.fill_pending = false;
             dcb.state = State{}; // a fresh buffer may inherit the previous one's state
             ResetCapture(dcb.capture);
+            if (dcb.summaries == nullptr) {
+                dcb.summaries = std::make_unique<CaptureSummaryLog[]>(kCaptureGens);
+            }
             for (CaptureGen& gen : dcb.v2) {
                 gen.used.store(false, std::memory_order_relaxed);
                 gen.extra_count = 0;
                 gen.extra_pos = 0;
                 gen.started = false;
                 gen.state = State{};
+                gen.summary = nullptr;
+                ResetSummary(gen);
+            }
+            for (u32 g = 0; g < kCaptureGens; ++g) {
+                dcb.v2[g].summary = &dcb.summaries[g];
+                ResetSummary(dcb.v2[g]);
             }
             tls_dcb = &dcb;
             tls_dcb_cb = cb;
@@ -1988,10 +2075,292 @@ std::atomic<u64> capture_v2_nomarker{0};
 std::atomic<u64> capture_v2_gen_bad{0};
 std::atomic<u64> capture_v2_folds{0};
 std::atomic<u64> capture_v2_indirect{0};
+// BB_GNM_READY_HOOK_SUMMARY: the hook's recording and the fold's use of the summaries.
+std::atomic<u64> capture_summary_calls{0};
+std::atomic<u64> capture_summary_ops{0};
+std::atomic<u64> capture_summary_bad[kSummaryBadCount];
+std::atomic<u64> capture_summary_miss[kSummaryMissCount];
+std::atomic<u64> capture_summary_folds{0};
+std::atomic<u64> capture_summary_tails{0};
+std::atomic<u64> capture_summary_compared{0};
+std::atomic<u64> capture_summary_draw_diff[4]; // missing / extra / state / opcode
 // Diagnostics while the v2 path is being brought up: a few bounded samples of the decisions.
 std::atomic<u64> capture_v2_gen_shown{0};
 std::atomic<u64> capture_v2_lookup_shown{0};
 std::atomic<u64> capture_v2_miss_shown{0};
+
+/// BB_GNM_READY_HOOK_SUMMARY=shadow|1 (latch): shadow compares the summaries with the word walk
+/// and publishes nothing; 1 folds the summaries instead of the words (the words remain the
+/// fallback for a range no summary covers). Off: no hook cost, the word path byte for byte.
+u32 SummaryMode() noexcept {
+    static const u32 mode = [] {
+        const char* value = bb_env("BB_GNM_READY_HOOK_SUMMARY");
+        if (value == nullptr || value[0] == '\0') {
+            return 0u;
+        }
+        if (std::strcmp(value, "shadow") == 0) {
+            return 1u;
+        }
+        return bb_env_on("BB_GNM_READY_HOOK_SUMMARY") != 0 ? 2u : 0u;
+    }();
+    return mode;
+}
+
+void ResetSummary(CaptureGen& gen) {
+    if (gen.summary != nullptr) {
+        gen.summary->count = 0;
+        gen.summary->bad = false;
+    }
+    gen.summary_pos = 0;
+    gen.summary_pos_at = 0;
+    gen.summary_at = 0;
+    gen.summary_next_at = 0;
+}
+
+void MarkSummaryBad(CaptureGen& gen, SummaryBad why) {
+    if (gen.summary != nullptr) {
+        gen.summary->bad = true;
+    }
+    capture_summary_bad[why].fetch_add(1, std::memory_order_relaxed);
+}
+
+// The hook-side provenance window, the same rule NoteFoldedProvenance applies on the fold: a NOP
+// packet named by a set*InUserData ticket leaves the window open for up to 16 dwords, any other
+// packet closes it. Kept on the recording thread, which sees the calls in stream order.
+thread_local bool tls_hook_lib_nop = false;
+thread_local u32 tls_hook_lib_nop_dwords = 0;
+
+/// Parses one hooked call's range (still in L1/L2: the hook just wrote it) and appends its summary.
+/// Only KEEP_IN_SYNC: SummaryApply in the fold must apply exactly what this describes.
+void RecordCallSummary(CaptureGen& gen, u64 before, u64 after) {
+    CaptureSummaryLog* const log = gen.summary;
+    if (log == nullptr || log->bad) {
+        return;
+    }
+    if (after <= before || (before & 3) != 0 || after - before > (1u << 16)) {
+        MarkSummaryBad(gen, kSummaryBadType);
+        return;
+    }
+    if (log->count != 0 && gen.summary_next_at != before) {
+        // An address the hook never saw between two calls (an unhooked method, a filled-later
+        // block): the summary would silently skip its writes.
+        MarkSummaryBad(gen, kSummaryBadGap);
+        return;
+    }
+    const bool first = log->count == 0;
+    u32 pos = log->count + 2; // w0 span, w1 op count, written last
+    if (pos > kSummaryWords) {
+        MarkSummaryBad(gen, kSummaryBadOverflow);
+        return;
+    }
+    u32 ops = 0;
+    // The pending SH group: index -> value, the UD indices it wrote, and their lib bits.
+    u32 vals[40];
+    u64 have = 0;
+    u32 written_ud = 0;
+    u32 lib_ud = 0;
+
+    const auto flush_sh = [&]() -> bool {
+        if (have == 0) {
+            return true;
+        }
+        u32 runs = 0;
+        u32 values = 0;
+        for (u32 i = 0; i < 40;) {
+            if (((have >> i) & 1u) == 0) {
+                ++i;
+                continue;
+            }
+            ++runs;
+            while (i < 40 && ((have >> i) & 1u) != 0) {
+                ++i;
+                ++values;
+            }
+        }
+        const u32 payload = 3 + runs + values;
+        if (pos + 1 + payload > kSummaryWords || ops >= kSummaryOpCount) {
+            MarkSummaryBad(gen, kSummaryBadOverflow);
+            return false;
+        }
+        u32* const w = log->words + pos;
+        w[0] = 1u | (payload << 8);
+        w[1] = runs;
+        w[2] = written_ud;
+        w[3] = lib_ud;
+        u32 o = 4;
+        for (u32 i = 0; i < 40;) {
+            if (((have >> i) & 1u) == 0) {
+                ++i;
+                continue;
+            }
+            const u32 run_first = i;
+            while (i < 40 && ((have >> i) & 1u) != 0) {
+                ++i;
+            }
+            w[o++] = run_first | ((i - run_first) << 8);
+            for (u32 k = run_first; k < i; ++k) {
+                w[o++] = vals[k];
+            }
+        }
+        pos += 1 + payload;
+        ++ops;
+        have = 0;
+        written_ud = 0;
+        lib_ud = 0;
+        return true;
+    };
+    const auto emit_simple = [&](u32 kind) -> bool {
+        if (pos + 1 > kSummaryWords || ops >= kSummaryOpCount) {
+            MarkSummaryBad(gen, kSummaryBadOverflow);
+            return false;
+        }
+        log->words[pos++] = kind;
+        ++ops;
+        return true;
+    };
+
+    bool ok = true;
+    u64 at = before;
+    while (at + 8 <= after && ok) {
+        const u32 header = *reinterpret_cast<const u32*>(at);
+        if ((header >> 30) == 2) { // filler dword: no state effect and no provenance
+            at += 4;
+            continue;
+        }
+        if ((header >> 30) != 3) {
+            MarkSummaryBad(gen, kSummaryBadType);
+            ok = false;
+            break;
+        }
+        const u32 words = ((header >> 16) & 0x3FFF) + 2;
+        if (words < 2 || at + u64(words) * 4 > after) {
+            MarkSummaryBad(gen, kSummaryBadType);
+            ok = false;
+            break;
+        }
+        const u32 op = (header >> 8) & 0xFF;
+        if (op == 0x3F) { // INDIRECT_BUFFER: the word walk follows the called buffer
+            MarkSummaryBad(gen, kSummaryBadIndirect);
+            ok = false;
+            break;
+        }
+        if (op == 0x10) { // NOP: the scan's leading-NOP provenance window
+            const u32 dwords = words;
+            if (RecordLibNoted(at)) {
+                tls_hook_lib_nop = true;
+                tls_hook_lib_nop_dwords = dwords;
+            } else if (tls_hook_lib_nop) {
+                tls_hook_lib_nop_dwords += dwords;
+                if (tls_hook_lib_nop_dwords > 16) {
+                    tls_hook_lib_nop = false;
+                    tls_hook_lib_nop_dwords = 0;
+                }
+            }
+            at += u64(words) * 4;
+            continue;
+        }
+        const bool from_lib = tls_hook_lib_nop || (op == 0x76 && RecordLibNoted(at));
+        tls_hook_lib_nop = false;
+        tls_hook_lib_nop_dwords = 0;
+        if (op == 0x76 && words >= 2) { // SET_SH_REG: the words the admission reads
+            const u32 first_raw = *reinterpret_cast<const u32*>(at + 4) & 0xFFFFu;
+            const u32 count = words - 2;
+            const u32* const body = reinterpret_cast<const u32*>(at + 8);
+            // The word path (NoteFoldedProvenance) assigns no provenance to a packet whose
+            // address is absolute (first >= 0x200): the scan's InvalidateSh does not name it.
+            // The values still land; the lib bits must stay as they were.
+            const bool lib_form = first_raw < 0x200;
+            for (u32 k = 0; k < count; ++k) {
+                const u32 raw = first_raw + k;
+                const u32 word = first_raw < 0x2000 ? 0x2C00u + raw : raw;
+                const int index = ShIndex(word);
+                if (index < 0) {
+                    continue; // a SH register outside the two recorded blocks
+                }
+                vals[index] = body[k];
+                have |= u64(1) << index;
+                if (!lib_form) {
+                    continue;
+                }
+                if (index >= 4 && index < 20) {
+                    written_ud |= 1u << (index - 4);
+                    if (from_lib) {
+                        lib_ud |= 1u << (index - 4);
+                    } else {
+                        lib_ud &= ~(1u << (index - 4));
+                    }
+                } else if (index >= 24 && index < 40) {
+                    written_ud |= 1u << (16 + index - 24);
+                    if (from_lib) {
+                        lib_ud |= 1u << (16 + index - 24);
+                    } else {
+                        lib_ud &= ~(1u << (16 + index - 24));
+                    }
+                }
+            }
+        } else if (op == 0x12) { // CLEAR_STATE
+            if (!flush_sh() || !emit_simple(3)) {
+                ok = false;
+                break;
+            }
+        } else if (op == 0x77 || op == 0x5F) { // SET_SH_REG_OFFSET / LOAD_SH_REG
+            if (!flush_sh() || !emit_simple(4)) {
+                ok = false;
+                break;
+            }
+        } else if (IsDraw(op)) {
+            if (!flush_sh()) {
+                ok = false;
+                break;
+            }
+            if (pos + 4 > kSummaryWords || ops >= kSummaryOpCount) {
+                MarkSummaryBad(gen, kSummaryBadOverflow);
+                ok = false;
+                break;
+            }
+            log->words[pos++] = 2u | (3u << 8);
+            log->words[pos++] = u32(at);
+            log->words[pos++] = u32(at >> 32);
+            log->words[pos++] = op;
+            ++ops;
+        }
+        at += u64(words) * 4;
+    }
+    if (!ok) {
+        return;
+    }
+    if (at != after) {
+        MarkSummaryBad(gen, kSummaryBadType);
+        return;
+    }
+    if (!flush_sh()) {
+        return;
+    }
+    // The word path's NOP window (16 dwords after a NOP the scan named) lives on the fold
+    // thread and spans submissions. A summary replayed instead of the words must hand the
+    // window over: one op carries it when the call ends with the window open; a call without
+    // the op closes it, exactly as its last non-NOP packet would have.
+    if (tls_hook_lib_nop) {
+        if (pos + 2 > kSummaryWords || ops >= kSummaryOpCount) {
+            MarkSummaryBad(gen, kSummaryBadOverflow);
+            return;
+        }
+        log->words[pos++] = 5u | (1u << 8);
+        log->words[pos++] = tls_hook_lib_nop_dwords;
+        ++ops;
+    }
+    log->words[log->count] = u32(after - before);
+    log->words[log->count + 1] = ops | ((pos - log->count) << 8);
+    log->count = pos;
+    if (first) {
+        gen.summary_at = before;
+        gen.summary_pos = 0;
+        gen.summary_pos_at = before;
+    }
+    gen.summary_next_at = after;
+    capture_summary_calls.fetch_add(1, std::memory_order_relaxed);
+    capture_summary_ops.fetch_add(ops, std::memory_order_relaxed);
+}
 
 /// The block a call wrote. The header's begin (+0x00) is the block start while it is current;
 /// when the engine has already reserved the next 256-KiB block it points ahead of the write
@@ -2036,6 +2405,7 @@ CaptureGen* FindCaptureGen(DcbState& dcb, u64 before, u64 after, u64 hdr) {
     gen->extra_pos = 0;
     gen->started = false;
     gen->state = State{};
+    ResetSummary(*gen);
     gen->generation = capture_gen_serial.fetch_add(1, std::memory_order_relaxed) + 1;
     u64 base = 0;
     if (hdr != 0 && hdr <= before && before - hdr <= (1u << 24)) {
@@ -2091,6 +2461,9 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
     if (after > gen->hi) {
         gen->hi = after;
     }
+    if (SummaryMode() != 0) {
+        RecordCallSummary(*gen, before, after);
+    }
     // Every hooked call may have written a draw packet: the game emits draws from methods the
     // probe's offset list does not know, and a state setter can carry one inside its range. The
     // call's own offset only supplies the arguments of the four draws the SDK names.
@@ -2133,6 +2506,11 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
             extra.begin = begin;
             extra.end = begin + size;
         }
+        // The block is filled by the game after the call: its writes never reach the hook, so a
+        // summary of this generation would silently miss them.
+        if (SummaryMode() != 0) {
+            MarkSummaryBad(*gen, kSummaryBadAllocate);
+        }
     }
 }
 
@@ -2147,6 +2525,9 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
                       SubmissionPublish* published = nullptr, bool prof = false);
+
+/// BB_GNM_READY_HOOK_SUMMARY=shadow: the word walk reports each draw to the summary shadow.
+void ShadowCompareDraw(u64 at, u32 op, const BbResources::RecordedDrawState& draw);
 
 /// The register the program address of a stage is built from: SPI_SHADER_PGM_LO/HI, 40 bits of
 /// 256-byte units (the same encoding as Gcn::ShaderProgram::Address).
@@ -2606,12 +2987,14 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                     capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
                 }
                 job.draw = RecordedStateOf(gen.state);
+                ShadowCompareDraw(at, op, job.draw);
                 hooks->enqueue_draw(hooks->ctx, job);
             } else {
                 const bool ready = hooks != nullptr && hooks->publish != nullptr
                                        ? hooks->publish(hooks->ctx, at, stamp,
                                                         RecordedStateOf(gen.state))
                                        : ready_lookup != nullptr && ready_lookup(at, stamp);
+                ShadowCompareDraw(at, op, RecordedStateOf(gen.state));
                 if (prof) {
                     AddFoldPart(kFoldVerdict, __rdtsc() - t_verdict);
                 }
@@ -2745,6 +3128,285 @@ FoldContext FoldContextOf(const State& state) {
     return out;
 }
 
+// ---- BB_GNM_READY_HOOK_SUMMARY: the fold replays the hook's summaries --------------------------
+//
+// The summary walk covers exactly the packets the hook parsed. Under BB_V2_READY_ADMIT_FAST the
+// word walk's whole state effect is: the two SPI_SHADER_PGM/USER_DATA blocks (values + lib bits),
+// CLEAR_STATE's defaults, SET_SH_REG_OFFSET/LOAD_SH_REG's invalidation, and the draws. The summary
+// keeps those and nothing else; every other packet's body is not even stored.
+
+void ApplySummaryClear(State& state) {
+    // The word walk calls ApplyPacket(..., defaults_on_clear=true): the command processor's own
+    // defaults, a valid bit per word, and both user-data masks set to "library wrote it".
+    for (u32 i = 0; i < ITracked; ++i) {
+        state.value[i] = capture_defaults[i];
+        state.valid[i / 64] |= u64(1) << (i % 64);
+        state.origin[i] = 1;
+    }
+    state.ps_ud_lib = 0xFFFF;
+    state.vs_ud_lib = 0xFFFF;
+}
+
+void ApplySummaryLib(State& state, u32 written, u32 lib) {
+    for (u32 i = 0; i < 16; ++i) {
+        const u32 bit = 1u << i;
+        if ((written & bit) == 0) {
+            continue;
+        }
+        state.ps_ud_lib = (lib & bit) != 0 ? u16(state.ps_ud_lib | bit)
+                                           : u16(state.ps_ud_lib & ~u16(bit));
+    }
+    for (u32 i = 0; i < 16; ++i) {
+        const u32 bit = 1u << (16 + i);
+        if ((written & bit) == 0) {
+            continue;
+        }
+        state.vs_ud_lib = (lib & bit) != 0 ? u16(state.vs_ud_lib | (1u << i))
+                                           : u16(state.vs_ud_lib & ~u16(1u << i));
+    }
+}
+
+/// One draw of a shadow summary walk, kept for the comparison with the word walk.
+struct SummaryShadowDraw {
+    u64 at = 0;
+    u32 op = 0;
+    BbResources::RecordedDrawState draw;
+};
+
+constexpr u32 kSummaryShadowDraws = 2048;
+
+struct SummaryShadow {
+    SummaryShadowDraw draws[kSummaryShadowDraws];
+    u32 count = 0;
+    u32 compared = 0;
+    u32 extra = 0; ///< the summaries produced draws the words did not
+    bool active = false;
+    bool has_final = false;
+    FoldContext final_context;
+};
+
+thread_local std::unique_ptr<SummaryShadow> tls_summary_shadow;
+
+/// The words path's draw branch calls this when a shadow walk is active: the summaries' draw
+/// i must name the same packet and the same admission inputs as the words walk's.
+void ShadowCompareDraw(u64 at, u32 op, const BbResources::RecordedDrawState& draw) {
+    SummaryShadow* const shadow = tls_summary_shadow.get();
+    if (shadow == nullptr || !shadow->active) {
+        return;
+    }
+    capture_summary_compared.fetch_add(1, std::memory_order_relaxed);
+    const u32 i = shadow->compared++;
+    if (i >= shadow->count || shadow->draws[i].at != at) {
+        capture_summary_draw_diff[0].fetch_add(1, std::memory_order_relaxed); // missing/order
+        return;
+    }
+    const SummaryShadowDraw& expected = shadow->draws[i];
+    if (expected.op != op) {
+        capture_summary_draw_diff[3].fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto& a = expected.draw;
+    if (a.vs_pgm != draw.vs_pgm || a.ps_pgm != draw.ps_pgm) {
+        capture_summary_draw_diff[2].fetch_add(1, std::memory_order_relaxed);
+    }
+    bool ud = false;
+    for (u32 k = 0; k < 16; ++k) {
+        ud |= a.vs_ud[k] != draw.vs_ud[k] || a.ps_ud[k] != draw.ps_ud[k];
+    }
+    if (ud) {
+        capture_summary_draw_diff[2].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (a.vs_valid != draw.vs_valid || a.ps_valid != draw.ps_valid ||
+        a.vs_lib != draw.vs_lib || a.ps_lib != draw.ps_lib) {
+        capture_summary_draw_diff[2].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+/// Walks one generation's summaries from (`pos`, `at`) while they start before `end`. `publish`:
+/// the draws get their verdict/record (or worker job) as the word walk's would; false is the
+/// shadow walk (the snapshots land in `shadow`). Returns true when the summaries covered the
+/// whole [begin, end) range; `pos`/`at` then stand at `end`, otherwise at the first address the
+/// summaries could not describe.
+bool FoldSummaryRange(CaptureGen& fold, const CaptureSummaryLog& log, u32& pos, u64& at, u64 end,
+                      u64 publish_lo, u64 publish_hi, u64 stamp, ReadyLookup ready_lookup,
+                      SubmissionPublish* published, bool prof, bool publish,
+                      SummaryShadow* shadow) {
+    const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
+    const bool admit_workers = AdmitWorkersOn(hooks);
+    const bool provenance = pass_admit.load(std::memory_order_relaxed) ||
+                            fold_admit.load(std::memory_order_relaxed);
+    while (at < end) {
+        if (pos + 2 > log.count) {
+            return false; // out of summaries: the tail is the word walk's
+        }
+        const u32 span = log.words[pos];
+        const u32 ops = log.words[pos + 1] & 0xFFu;
+        const u32 entry_words = log.words[pos + 1] >> 8;
+        if (span == 0 || (span & 3) != 0 || entry_words < 2 || pos + entry_words > log.count ||
+            at + span > end) {
+            return false;
+        }
+        u32 p = pos + 2;
+        bool window_seen = false;
+        for (u32 op_index = 0; op_index < ops; ++op_index) {
+            if (p >= log.count) {
+                return false;
+            }
+            const u32 opw = log.words[p++];
+            const u32 kind = opw & 0xFFu;
+            const u32 payload = opw >> 8;
+            if (p + payload > log.count || p + payload > pos + entry_words) {
+                return false;
+            }
+            if (kind == 1) { // the SH group: runs of tracked indices, values, provenance bits
+                const u64 t_apply = prof ? __rdtsc() : 0;
+                if (payload < 3) {
+                    return false;
+                }
+                const u32 runs = log.words[p];
+                const u32 written = log.words[p + 1];
+                const u32 lib = log.words[p + 2];
+                u32 v = p + 3;
+                for (u32 run = 0; run < runs; ++run) {
+                    const u32 head = log.words[v++];
+                    const u32 first = head & 0xFFu;
+                    const u32 count = head >> 8;
+                    if (v + count > p + payload || first + count > ITracked) {
+                        return false;
+                    }
+                    for (u32 k = 0; k < count; ++k) {
+                        fold.state.Set(first + k, log.words[v++]);
+                    }
+                }
+                if (provenance) {
+                    ApplySummaryLib(fold.state, written, lib);
+                }
+                if (prof) {
+                    AddFoldPart(kFoldApply, __rdtsc() - t_apply);
+                }
+                p += payload;
+            } else if (kind == 2) { // one draw packet
+                if (payload != 3) {
+                    return false;
+                }
+                const u64 draw_at = u64(log.words[p]) | (u64(log.words[p + 1]) << 32);
+                const u32 draw_op = log.words[p + 2];
+                p += payload;
+                if (!publish) {
+                    if (shadow != nullptr && shadow->count < kSummaryShadowDraws) {
+                        SummaryShadowDraw& out = shadow->draws[shadow->count++];
+                        out.at = draw_at;
+                        out.op = draw_op;
+                        out.draw = RecordedStateOf(fold.state);
+                    }
+                    continue;
+                }
+                const u64 t_verdict = prof ? __rdtsc() : 0;
+                if (admit_workers) {
+                    FoldDrawJob job;
+                    job.packet = draw_at;
+                    job.stamp = stamp;
+                    job.op = draw_op;
+                    job.record = draw_at >= publish_lo && draw_at < publish_hi;
+                    if (const CaptureMarker* marker = FindMarker(draw_at)) {
+                        job.index_addr = marker->addr;
+                        job.count = marker->count;
+                        job.kind = marker->kind;
+                    } else if (job.record) {
+                        capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    job.draw = RecordedStateOf(fold.state);
+                    hooks->enqueue_draw(hooks->ctx, job);
+                } else {
+                    const bool ready = hooks != nullptr && hooks->publish != nullptr
+                                           ? hooks->publish(hooks->ctx, draw_at, stamp,
+                                                            RecordedStateOf(fold.state))
+                                           : ready_lookup != nullptr &&
+                                                 ready_lookup(draw_at, stamp);
+                    if (prof) {
+                        AddFoldPart(kFoldVerdict, __rdtsc() - t_verdict);
+                    }
+                    if (draw_at >= publish_lo && draw_at < publish_hi) {
+                        PublishCaptureAt(fold, draw_at, draw_op, stamp, ready, ready_lookup,
+                                         published);
+                    }
+                }
+                if (prof) {
+                    AddFoldPart(kFoldVerdict, __rdtsc() - t_verdict);
+                }
+            } else if (kind == 3) { // CLEAR_STATE
+                if (payload != 0) {
+                    return false;
+                }
+                const u64 t_apply = prof ? __rdtsc() : 0;
+                ApplySummaryClear(fold.state);
+                if (prof) {
+                    AddFoldPart(kFoldApply, __rdtsc() - t_apply);
+                }
+                p += payload;
+            } else if (kind == 4) { // SET_SH_REG_OFFSET / LOAD_SH_REG
+                if (payload != 0) {
+                    return false;
+                }
+                const u64 t_apply = prof ? __rdtsc() : 0;
+                if (record_admission_masks) {
+                    fold.state.valid.fill(0);
+                    fold.state.ps_ud_lib = 0;
+                    fold.state.vs_ud_lib = 0;
+                }
+                if (prof) {
+                    AddFoldPart(kFoldApply, __rdtsc() - t_apply);
+                }
+                p += payload;
+            } else if (kind == 5) { // the word path's NOP window at the end of the call
+                if (payload != 1) {
+                    return false;
+                }
+                tls_fold_lib_nop = true;
+                tls_fold_lib_nop_dwords = log.words[p];
+                p += payload;
+                window_seen = true;
+            } else {
+                return false;
+            }
+        }
+        if (!window_seen) {
+            // No packet of this call kept the window open: the all-words path would have
+            // closed it at the call's last non-NOP packet.
+            tls_fold_lib_nop = false;
+            tls_fold_lib_nop_dwords = 0;
+        }
+        at += span;
+        pos += entry_words;
+    }
+    return at == end;
+}
+
+/// Moves a generation's summary cursor past every call that starts before `end` (a submission
+/// the word walk folded, or the tail of a summary walk that ran out of summaries).
+void AdvanceSummaryCursor(CaptureGen& gen, u64 end) {
+    if (gen.summary == nullptr || gen.summary->bad) {
+        return;
+    }
+    const CaptureSummaryLog& log = *gen.summary;
+    u32 pos = gen.summary_pos;
+    u64 at = gen.summary_pos_at != 0 ? gen.summary_pos_at : gen.summary_at;
+    if (at == 0) {
+        return;
+    }
+    while (pos + 2 <= log.count && at < end) {
+        const u32 span = log.words[pos];
+        const u32 entry_words = log.words[pos + 1] >> 8;
+        if (span == 0 || entry_words < 2 || pos + entry_words > log.count) {
+            gen.summary->bad = true;
+            return;
+        }
+        at += span;
+        pos += entry_words;
+    }
+    gen.summary_pos = pos;
+    gen.summary_pos_at = at;
+}
+
 // The submitted words are the stream: each submission executes on top of the command
 // processor's context, exactly as the command processor walks it. Generations bound the hook's
 // marker scan but are not consulted for state: a range can be evicted before its submission,
@@ -2757,6 +3419,7 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     const u64 hi = lo + u64(dwords) * 4;
     const bool prof = FoldProfileOn();
     const u64 t_gen = prof ? __rdtsc() : 0;
+    CaptureGen* found = nullptr;
     if (capture_async.load(std::memory_order_relaxed)) {
         // Diagnostic only: the generation fields are written by the hooks, not read across
         // threads by the worker. Every queued submission counts here, so "matched" equals
@@ -2764,7 +3427,8 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
         capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
     } else {
         SubmitMiss miss = SubmitMiss::None;
-        if (FindCaptureGenForSubmit(lo, hi, &miss) != nullptr) {
+        found = FindCaptureGenForSubmit(lo, hi, &miss);
+        if (found != nullptr) {
             capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
         } else {
             capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
@@ -2786,10 +3450,125 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
         AddFoldPart(kFoldStateIn, __rdtsc() - t_state_in);
     }
     SubmissionPublish published;
+    u64 walk_begin = lo;
+    bool complete = false;
+    bool summary_done = false;
+    // BB_GNM_READY_HOOK_SUMMARY: the summaries of the generation that covers this submission.
+    // `shadow` compares their draws with the word walk's and publishes nothing; `1` publishes
+    // from them and keeps the words for a tail no summary covers.
+    if (SummaryMode() != 0) {
+        if (!SummaryFoldReady()) {
+            capture_summary_miss[capture_async.load(std::memory_order_relaxed) ? kSummaryMissAsync
+                                                                              : kSummaryMissNotAdmitOnly]
+                .fetch_add(1, std::memory_order_relaxed);
+        } else if (found == nullptr || found->summary == nullptr) {
+            capture_summary_miss[kSummaryMissNoGen].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            CaptureSummaryLog& log = *found->summary;
+            if (log.bad || log.count == 0) {
+                capture_summary_miss[kSummaryMissBad].fetch_add(1, std::memory_order_relaxed);
+            } else {
+                u32 pos = found->summary_pos;
+                u64 at = found->summary_pos_at != 0 ? found->summary_pos_at : found->summary_at;
+                while (pos + 2 <= log.count && at < lo) {
+                    const u32 span = log.words[pos];
+                    const u32 entry_words = log.words[pos + 1] >> 8;
+                    if (span == 0 || entry_words < 2 || pos + entry_words > log.count) {
+                        // A corrupt entry cannot be skipped safely: the address would have to
+                        // come from the entry itself, which is what is broken. Keep the words
+                        // for this generation from now on.
+                        log.bad = true;
+                        at = 0;
+                        break;
+                    }
+                    at += span;
+                    pos += entry_words;
+                }
+                if (at != lo) {
+                    // A prefix before the first hooked call, a gap, or a cursor another
+                    // submission already advanced: the words own this range.
+                    capture_summary_miss[kSummaryMissStart].fetch_add(1, std::memory_order_relaxed);
+                    found->summary_pos = pos;
+                    found->summary_pos_at = at;
+                    AdvanceSummaryCursor(*found, hi);
+                } else if (SummaryMode() == 1) {
+                    if (!tls_summary_shadow) {
+                        tls_summary_shadow = std::make_unique<SummaryShadow>();
+                    }
+                    SummaryShadow& shadow = *tls_summary_shadow;
+                    shadow.count = 0;
+                    shadow.compared = 0;
+                    shadow.extra = 0;
+                    shadow.has_final = false;
+                    shadow.active = false;
+                    CaptureGen shadow_fold;
+                    shadow_fold.base = lo;
+                    shadow_fold.lo = lo;
+                    shadow_fold.hi = hi;
+                    shadow_fold.state = fold.state;
+                    u32 shadow_pos = pos;
+                    u64 shadow_at = at;
+                    // The shadow walk applies the summaries to a copy, but the NOP window is a
+                    // thread local the word walk must start from: the summary's end state is
+                    // not this submission's starting point.
+                    const bool saved_lib_nop = tls_fold_lib_nop;
+                    const u32 saved_lib_nop_dwords = tls_fold_lib_nop_dwords;
+                    const bool covered =
+                        FoldSummaryRange(shadow_fold, log, shadow_pos, shadow_at, hi, lo, hi, stamp,
+                                         ready_lookup, nullptr, prof, false, &shadow);
+                    tls_fold_lib_nop = saved_lib_nop;
+                    tls_fold_lib_nop_dwords = saved_lib_nop_dwords;
+                    if (!covered) {
+                        capture_summary_tails.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    shadow.final_context = FoldContextOf(shadow_fold.state);
+                    shadow.has_final = true;
+                    shadow.active = true;
+                    found->summary_pos = shadow_pos;
+                    found->summary_pos_at = shadow_at;
+                    AdvanceSummaryCursor(*found, hi);
+                } else {
+                    u32 summary_pos = pos;
+                    u64 summary_at = at;
+                    summary_done = FoldSummaryRange(fold, log, summary_pos, summary_at, hi, lo, hi,
+                                                    stamp, ready_lookup, &published, prof, true,
+                                                    nullptr);
+                    found->summary_pos = summary_pos;
+                    found->summary_pos_at = summary_at;
+                    if (!summary_done) {
+                        capture_summary_tails.fetch_add(1, std::memory_order_relaxed);
+                        walk_begin = summary_at;
+                    }
+                    AdvanceSummaryCursor(*found, hi);
+                }
+            }
+        }
+    }
     const u64 t_walk = prof ? __rdtsc() : 0;
-    const bool complete =
-        FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0, true,
-                         reinterpret_cast<const u8*>(words), lo, &published, prof);
+    if (!summary_done) {
+        complete = FoldCaptureRange(fold, walk_begin, hi, lo, hi, stamp, ready_lookup, false, 0,
+                                    true, reinterpret_cast<const u8*>(words), lo, &published,
+                                    prof);
+    } else {
+        complete = true;
+        capture_summary_folds.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (tls_summary_shadow) {
+        SummaryShadow& shadow = *tls_summary_shadow;
+        if (shadow.active) {
+            if (shadow.has_final) {
+                const FoldContext words_context = FoldContextOf(fold.state);
+                if (std::memcmp(&words_context, &shadow.final_context, sizeof(FoldContext)) != 0) {
+                    capture_summary_draw_diff[2].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (shadow.count > shadow.compared) {
+                shadow.extra += shadow.count - shadow.compared;
+                capture_summary_draw_diff[1].fetch_add(shadow.extra, std::memory_order_relaxed);
+            }
+            shadow.active = false;
+        }
+    }
     if (prof) {
         AddFoldPart(kFoldWalk, __rdtsc() - t_walk);
     }
@@ -3035,6 +3814,32 @@ void ReportCapture(double tsc_hz) {
                     (unsigned long long)capture_v2_extra_folds.exchange(0),
                     (unsigned long long)capture_v2_folds.exchange(0),
                     (unsigned long long)capture_v2_indirect.exchange(0));
+    }
+    if (SummaryMode() != 0) {
+        std::printf("  hook summaries (%s): %llu calls, %llu ops; bad overflow %llu indirect %llu "
+                    "allocate %llu gap %llu type %llu; folds %llu, tails %llu, miss async %llu "
+                    "gen %llu start %llu bad %llu admit %llu; shadow compared %llu, diff "
+                    "missing %llu extra %llu state %llu op %llu\n",
+                    SummaryMode() == 1 ? "shadow" : "1",
+                    (unsigned long long)capture_summary_calls.exchange(0),
+                    (unsigned long long)capture_summary_ops.exchange(0),
+                    (unsigned long long)capture_summary_bad[kSummaryBadOverflow].exchange(0),
+                    (unsigned long long)capture_summary_bad[kSummaryBadIndirect].exchange(0),
+                    (unsigned long long)capture_summary_bad[kSummaryBadAllocate].exchange(0),
+                    (unsigned long long)capture_summary_bad[kSummaryBadGap].exchange(0),
+                    (unsigned long long)capture_summary_bad[kSummaryBadType].exchange(0),
+                    (unsigned long long)capture_summary_folds.exchange(0),
+                    (unsigned long long)capture_summary_tails.exchange(0),
+                    (unsigned long long)capture_summary_miss[kSummaryMissAsync].exchange(0),
+                    (unsigned long long)capture_summary_miss[kSummaryMissNoGen].exchange(0),
+                    (unsigned long long)capture_summary_miss[kSummaryMissStart].exchange(0),
+                    (unsigned long long)capture_summary_miss[kSummaryMissBad].exchange(0),
+                    (unsigned long long)capture_summary_miss[kSummaryMissNotAdmitOnly].exchange(0),
+                    (unsigned long long)capture_summary_compared.exchange(0),
+                    (unsigned long long)capture_summary_draw_diff[0].exchange(0),
+                    (unsigned long long)capture_summary_draw_diff[1].exchange(0),
+                    (unsigned long long)capture_summary_draw_diff[2].exchange(0),
+                    (unsigned long long)capture_summary_draw_diff[3].exchange(0));
     } else {
         std::printf("  diag: unmatched submits carried %llu draws (%llu Ready); matched buffers "
                     "had %llu Ready draws in the stream, %llu published from markers\n",
