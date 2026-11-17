@@ -255,6 +255,12 @@ inline std::atomic<std::uint64_t> v2_ready_index_pushed{0}, v2_ready_index_fallb
 /// published epoch. The shader hashes in all three cases; the split tells which path to fix.
 inline std::atomic<std::uint64_t> v2_ready_index_fb_match{0}, v2_ready_index_fb_lookup{0},
     v2_ready_index_fb_resolve{0};
+/// BB_V2_READY_INDEX_ON_WORKERS: Ready draws whose push block T#/S# halves were copied from the
+/// admission worker's block, and the ones that walked the descriptors instead, by reason (the
+/// slot carried no block, the table epoch moved, or the mirror generation moved).
+inline std::atomic<std::uint64_t> v2_ready_index_worker_used{0},
+    v2_ready_index_worker_no_block{0}, v2_ready_index_worker_epoch{0},
+    v2_ready_index_worker_generation{0};
 /// BB_V2_BINDLESS census: the first refusal reason of a v2 draw whose pipeline does not read
 /// set 1, indexed by Vulkan::ShaderV2::BindlessRefusal. Frame stats prints the window's counts.
 inline std::array<std::atomic<std::uint64_t>, 16> v2_bindless_refusals{};

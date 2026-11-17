@@ -302,6 +302,16 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         (pipeline->UsesReady() && gnm_ready_slot && gnm_ready_slot->active)
             ? BbGnmReady::CurrentRequiredSeq()
             : 0;
+    // BB_V2_READY_INDEX_ON_WORKERS: the admission worker already resolved this draw; take its
+    // index block with the draw it belongs to (the slot is held here) instead of looking it up by
+    // address later. A block whose stamps moved by the time stage B records it is dropped there.
+    Vulkan::V2Ready::IndexBlock v2_ready_index{};
+    if (pipeline->UsesReady() && Vulkan::V2Ready::IndexOnWorkersWanted() && gnm_ready_slot &&
+        gnm_ready_slot->active) {
+        (void)BbGnmReady::CurrentIndexBlock(v2_ready_index);
+    }
+    const Vulkan::V2Ready::IndexBlock* v2_ready_index_ptr =
+        v2_ready_index.valid ? &v2_ready_index : nullptr;
     SkipCensus::NoteDraw(SkipCensus::Site::Recorded);
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
@@ -309,27 +319,31 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (pipelined && FilterDrawPasses()) {
         if (PostThreadTakes()) {
             EnqueuePostDraw(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch,
-                            ready_req_seq, guest_draw_addr, submit_stamp);
+                            ready_req_seq, guest_draw_addr, submit_stamp, v2_ready_index_ptr);
             return;
         }
         PostDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr,
-                 ready_inv_epoch, ready_req_seq, guest_draw_addr, submit_stamp);
+                 ready_inv_epoch, ready_req_seq, guest_draw_addr, submit_stamp,
+                 v2_ready_index_ptr);
         return;
     }
-    DrawRecord(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq);
+    DrawRecord(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
+               v2_ready_index_ptr);
 }
 
 
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset, u64 ready_inv_epoch,
-                            u64 ready_req_seq) {
+                            u64 ready_req_seq,
+                            const Vulkan::V2Ready::IndexBlock* ready_index) {
     // BB_SECTIONS: per-phase TSC ticks of this Ready draw; the total is published unless the
     // draw falls back off the Ready path below.
     V2Ready::DrawPhases ready_cpu{V2Ready::CpuB,
                                   pipeline && pipeline->UsesReady() && V2Ready::CpuEnabled()};
     V2Ready::ActivePhases active_phases{ready_cpu};
     auto& ctx = W().draw_bindings;
+    ctx.ready_index = ready_index != nullptr ? *ready_index : Vulkan::V2Ready::IndexBlock{};
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
     // BB_EXP_CALLS_PHASES (diagnostic, BB_PASS_POOL_LOCK=calls): the pool's cache lock around phases

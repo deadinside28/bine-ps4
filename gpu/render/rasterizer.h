@@ -37,6 +37,7 @@ class CommandProcessor;
 #include "upscale/vk_scene_resolution.h"
 #include "upscale/vk_object_motion.h"
 #include "render/pass_target_fastpath.h"
+#include "render/v2_ready_index_block.h"
 #include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
 #include "render/post_draw_thread.h"
@@ -558,7 +559,8 @@ private:
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
                     bool bine_isIndexed, u32 bine_indexOffset, u64 bine_readyInvEpoch = 0,
-                    u64 bine_readyReqSeq = 0);
+                    u64 bine_readyReqSeq = 0,
+                    const Vulkan::V2Ready::IndexBlock* bine_readyIndex = nullptr);
     /// bbport pass light (render/pass_light.h, defined in pass_light.cpp): whether this draw's
     /// facts let the light path take it (pass_light::Decide), and the record itself (light when
     /// the verdict is None, the ordinary way otherwise).
@@ -566,7 +568,8 @@ private:
                         u64 bine_readyInvEpoch, u64 bine_readyReqSeq);
     void DrawLight(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
                    bool bine_isIndexed, u32 bine_indexOffset, u64 bine_readyInvEpoch,
-                   u64 bine_readyReqSeq);
+                   u64 bine_readyReqSeq,
+                   const Vulkan::V2Ready::IndexBlock* bine_readyIndex = nullptr);
     /// bbport pass light (render/pass_light.h): the pool pass's render targets and beginning,
     /// captured on its first draw and reused by the light Ready draws after it.
     bool CapturePassLightState(const RenderState& bine_state, const DrawBindingContext& bine_ctx,
@@ -597,7 +600,8 @@ private:
                   u32 bine_indexOffset, const Gcn::ComputeProgram* bine_cs = nullptr,
                   const IndirectDraw* bine_indirect = nullptr, u64 bine_readyInvEpoch = 0,
                   u64 bine_readyReqSeq = 0, u64 bine_guestDrawAddr = 0,
-                  u64 bine_submitStamp = 0);
+                  u64 bine_submitStamp = 0,
+                  const Vulkan::V2Ready::IndexBlock* bine_readyIndex = nullptr);
     /// PostDraw on the register file and draw extents it is given (stage A's own, or the post
     /// thread's copy). On the post thread `dirty` is the record's copy and stays as it is.
     void PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
@@ -606,14 +610,16 @@ private:
                     const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
                     const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
                     u64 ready_inv_epoch = 0, u64 ready_req_seq = 0, u64 guest_draw_addr = 0,
-                    u64 submit_stamp = 0);
+                    u64 submit_stamp = 0,
+                    const Vulkan::V2Ready::IndexBlock* ready_index = nullptr);
     /// BB_POST_THREAD (render/raster_post_thread.cpp): whether a direct draw may go to the post
     /// thread, the record of one, running a record, and stage A's wait for the queue to run dry
     /// (before anything else it does on PostDraw's state).
     bool PostThreadTakes() const;
     void EnqueuePostDraw(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                          bool is_indexed, u32 index_offset, u64 ready_inv_epoch = 0,
-                         u64 ready_req_seq = 0, u64 guest_draw_addr = 0, u64 submit_stamp = 0);
+                         u64 ready_req_seq = 0, u64 guest_draw_addr = 0, u64 submit_stamp = 0,
+                         const Vulkan::V2Ready::IndexBlock* ready_index = nullptr);
     static void RunPostRecord(void* context, const u8* record, u32 size);
     void FlushPost();
     void StartPostThread();
@@ -1018,6 +1024,10 @@ private:
         using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
         std::array<RenderTargetInfo, (Gcn::NUM_COLOR_BUFFERS)> cb_descs{};
         RenderTargetInfo db_desc{};
+        /// BB_V2_READY_INDEX_ON_WORKERS: stage A's copy of the admission worker's T#/S# index
+        /// block for this draw. RecordReadyBindings uses it only while its table epoch and
+        /// mirror generation still match, and otherwise walks the descriptors as before.
+        Vulkan::V2Ready::IndexBlock ready_index{};
         // Every stage of the draw appends to the same arrays until the descriptor set is
         // written, and each stage may bind up to one array's worth (Shader::NUM_*): the caps
         // cover all of them, not one stage. The v2 binder's SRT-table V#s add more buffer
