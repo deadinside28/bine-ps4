@@ -54,11 +54,17 @@ struct IndexBlockAnswer {
     u16 scanned = 0;
 };
 
+/// Why a recall did not hit: a miss is a key that was never remembered, a stale block is one that
+/// was remembered but belongs to another table epoch or another mirror generation (the caller
+/// re-walks either way; the split only says which invalidation fired).
+enum class IndexBlockResult : u8 { Miss, Hit, StaleEpoch, StaleGeneration };
+
 /// A hit only when the key, the draw's table epoch and the mirror's generation all match the
 /// remembered ones (the same rule the per-entry memo uses: an index from another mirror state is
 /// never reused).
-[[nodiscard]] bool RecallIndexBlock(u64 pgm_hash, const IndexBlockKey& key, u32 epoch,
-                                    u64 generation, IndexBlockAnswer& out) noexcept;
+[[nodiscard]] IndexBlockResult RecallIndexBlock(u64 pgm_hash, const IndexBlockKey& key, u32 epoch,
+                                                u64 generation,
+                                                IndexBlockAnswer& out) noexcept;
 void RememberIndexBlock(u64 pgm_hash, const IndexBlockKey& key, u32 epoch, u64 generation,
                         const IndexBlockAnswer& answer) noexcept;
 

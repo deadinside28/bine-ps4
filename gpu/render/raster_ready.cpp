@@ -161,9 +161,6 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
         u32 stage_scanned = 0;
         u32 image_ordinal = 0;
         u32 sampler_ordinal = 0;
-        if (timed) {
-            scanned += descriptors.size(); // the plan slots an un-memoized walk visits
-        }
         // The precomputed order of the plan's image/sampler slots: the walk no longer reads the
         // plan's other bindings (tables, buffers, GDS), which were the bulk of its scan.
         for (const u16 slot : summary.image_sampler_descriptors) {
@@ -359,6 +356,10 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
         V2Ready::index_block_unavailable.fetch_add(block_unavailable,
                                                    std::memory_order_relaxed);
         V2Ready::index_block_unkeyed.fetch_add(block_unkeyed, std::memory_order_relaxed);
+        V2Ready::index_block_stale_epoch.fetch_add(block_stale_epoch,
+                                                   std::memory_order_relaxed);
+        V2Ready::index_block_stale_generation.fetch_add(block_stale_generation,
+                                                        std::memory_order_relaxed);
         V2Ready::index_finish_ticks.fetch_add(__rdtsc() - finish_start,
                                               std::memory_order_relaxed);
     }

@@ -97,12 +97,18 @@ void PrintCpuSummary() {
         const u64 block_unavailable =
             index_block_unavailable.exchange(0, std::memory_order_relaxed);
         const u64 block_unkeyed = index_block_unkeyed.exchange(0, std::memory_order_relaxed);
+        const u64 block_stale_epoch =
+            index_block_stale_epoch.exchange(0, std::memory_order_relaxed);
+        const u64 block_stale_generation =
+            index_block_stale_generation.exchange(0, std::memory_order_relaxed);
         if (block_hits != 0 || block_misses != 0 || block_unavailable != 0 ||
-            block_unkeyed != 0) {
-            std::printf("Ready index block: hits %llu misses %llu unkeyed %llu "
-                        "ineligible %llu\n",
+            block_unkeyed != 0 || block_stale_epoch != 0 || block_stale_generation != 0) {
+            std::printf("Ready index block: hits %llu misses %llu stale epoch %llu "
+                        "stale gen %llu unkeyed %llu ineligible %llu\n",
                         static_cast<unsigned long long>(block_hits),
                         static_cast<unsigned long long>(block_misses),
+                        static_cast<unsigned long long>(block_stale_epoch),
+                        static_cast<unsigned long long>(block_stale_generation),
                         static_cast<unsigned long long>(block_unkeyed),
                         static_cast<unsigned long long>(block_unavailable));
         }

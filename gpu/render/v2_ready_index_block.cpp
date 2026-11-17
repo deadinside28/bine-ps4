@@ -56,24 +56,32 @@ bool ComputeIndexBlockKey(u64 pgm_hash, bool force_degamma, u16 inline_mask, u16
            MaterialChunkHash(table_mask, spans, flat, out.table_hash);
 }
 
-bool RecallIndexBlock(u64 pgm_hash, const IndexBlockKey& key, u32 epoch, u64 generation,
-                      IndexBlockAnswer& out) noexcept {
+IndexBlockResult RecallIndexBlock(u64 pgm_hash, const IndexBlockKey& key, u32 epoch,
+                                  u64 generation, IndexBlockAnswer& out) noexcept {
     Entry* const entries = tls_entries.get();
     if (entries == nullptr) {
-        return false;
+        return IndexBlockResult::Miss;
     }
     Entry* const entry = entries + size_t(u32(Bucket(pgm_hash, key))) * kWays;
+    IndexBlockResult result = IndexBlockResult::Miss;
     for (u32 way = 0; way < kWays; ++way) {
         Entry& candidate = entry[way];
-        if (!Same(candidate, pgm_hash, key) || candidate.epoch != epoch ||
-            candidate.generation != generation) {
+        if (!Same(candidate, pgm_hash, key)) {
+            continue;
+        }
+        if (candidate.epoch != epoch) {
+            result = IndexBlockResult::StaleEpoch;
+            continue;
+        }
+        if (candidate.generation != generation) {
+            result = IndexBlockResult::StaleGeneration;
             continue;
         }
         candidate.last_use = ++tls_serial;
         out = candidate.answer;
-        return true;
+        return IndexBlockResult::Hit;
     }
-    return false;
+    return result;
 }
 
 void RememberIndexBlock(u64 pgm_hash, const IndexBlockKey& key, u32 epoch, u64 generation,
