@@ -149,6 +149,8 @@ public:
     /// Render target extents from the driver's NOP hints after CB/DB setup.
     std::array<CbDbExtent, Gcn::NUM_COLOR_BUFFERS> last_cb_extent{};
     CbDbExtent last_db_extent{};
+    /// BB_READY_VALUE_REGISTRY: the last CB/DB register signature handed to the target registry.
+    u64 ready_targets_signature = ~0ull;
     /// Register blocks written since the last draw handed to the draw recording thread.
     RegDirty pipe_dirty;
     /// `regs`' blocks written since the last CLEAR_STATE (Gcn::ResetRegs).
@@ -289,6 +291,9 @@ private:
     bool FastPackets(Work& work, Level& level, CpFastPath mode);
     Status RunConstantEngine(Work& work);
     void SetContextRegHints(const u32* body, u32 body_words);
+    /// BB_READY_VALUE_REGISTRY: registers the draw's CB/DB targets in the by-value registry once
+    /// per changed register signature (not per draw).
+    void NoteReadyTargets();
     void Draw(Level& level, Op op, const u32* packet, u32 body_words);
     bool WaitRegMemGraphics(Work& work, const u32* body, bool retry);
     void CopyData(const u32* body);
