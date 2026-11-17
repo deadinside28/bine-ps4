@@ -416,8 +416,40 @@ void TestReadyModules() {
         }
         Expect(tail_member, "Ready index declares the 232-byte push block's last member");
         if (verify) {
-            Expect(CountOpcode(words, spv::Op::OpSelect) != 0,
-                   "Ready index verify selects the CPU index over the hash result");
+            // The verify picker must still choose the CPU index for the image (the page reader
+            // also selects, so count only inside the named picker's own body).
+            const auto count_select_in = [](const std::vector<u32>& module,
+                                            std::string_view prefix) {
+                u32 target = 0;
+                for (const auto& op : FindOps(module, spv::Op::OpName)) {
+                    if (std::strncmp(reinterpret_cast<const char*>(op.operands + 1),
+                                     prefix.data(), prefix.size()) == 0) {
+                        target = op.operands[0];
+                        break;
+                    }
+                }
+                u32 count = 0;
+                bool inside = false;
+                for (size_t at = 5; target != 0 && at < module.size();) {
+                    const u32 length = module[at] >> 16;
+                    if (length == 0 || at + length > module.size()) {
+                        break;
+                    }
+                    const auto opcode = spv::Op(module[at] & 0xffffu);
+                    if (opcode == spv::Op::OpFunction && length > 2 &&
+                        module[at + 2] == target) {
+                        inside = true;
+                    } else if (opcode == spv::Op::OpFunctionEnd) {
+                        inside = false;
+                    } else if (inside && opcode == spv::Op::OpSelect) {
+                        ++count;
+                    }
+                    at += length;
+                }
+                return count;
+            };
+            ExpectEq(count_select_in(words, "ready_index_image_"), 1u,
+                     "Ready index verify selects the CPU index over the hash result");
         }
     }
     {
