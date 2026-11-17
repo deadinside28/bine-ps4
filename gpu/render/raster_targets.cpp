@@ -4,6 +4,7 @@
 // copies), target lookup, the render pass (BeginRendering) and the UI placement.
 
 #include <bit>
+#include <vulkan/vulkan_format_traits.hpp>
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "render/settled_census.h"
 #include "render/raster_internal.h"
@@ -19,6 +20,17 @@
 namespace Vulkan {
 
 namespace {
+
+/// A depth attachment's description must name a depth image: RADV 26.3.0's binning divides by
+/// the depth bytes per pixel, so a colour view bound as depth (R8G8B8A8) is a SIGFPE. Counted;
+/// the rate-limited report names what the bad description held.
+std::atomic<u64> non_depth_attachments{0};
+
+bool DescribesDepthTarget(const VideoCore::TextureCache::ImageDesc& bine_desc) {
+    const vk::Format bine_format = bine_desc.view_info.format;
+    return bine_desc.type == VideoCore::TextureCache::BindingType::DepthTarget &&
+           (vk::hasDepthComponent(bine_format) || vk::hasStencilComponent(bine_format));
+}
 
 /// What a draw is: a draw, nothing, or a pass the color/depth control registers ask for.
 enum class DrawPass {
@@ -902,9 +914,22 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
     }
     const auto& bine_regs = Regs();
     const auto& bine_desc = bine_dbDesc.second;
+    auto& bine_image = texture_cache.GetImage(bine_imageId);
+    if (!bine_image.info.props.is_depth || !DescribesDepthTarget(bine_desc)) {
+        const u64 bine_count = non_depth_attachments.fetch_add(1, std::memory_order_relaxed) + 1;
+        static RateLimitedLog bine_report{std::chrono::seconds{5}};
+        LOG_WARNING_RATE(bine_report, Render_Vulkan,
+                         "Depth attachment: skipped {}: image {} {}x{} {} at {:#x} (depth {}), "
+                         "description type {} format {}; a non-depth view as depth is a RADV SIGFPE",
+                         bine_count, u32(bine_imageId.index), bine_image.info.size.width,
+                         bine_image.info.size.height, vk::to_string(bine_image.info.pixel_format),
+                         bine_image.info.guest_address, bool(bine_image.info.props.is_depth),
+                         u32(bine_desc.type), vk::to_string(bine_desc.view_info.format));
+        bine_attachment = {};
+        return;
+    }
     const auto bine_htileAddress = bine_regs.depth_htile_data_base.GetAddress();
     const auto& bine_view = texture_cache.FindDepthTarget(bine_imageId, bine_desc);
-    auto& bine_image = texture_cache.GetImage(bine_imageId);
     const u32 bine_slice = bine_view.info.range.base.layer;
     const bool bine_isDepthClear =
         (bine_regs.depth_render_control.depth_clear_enable && bine_regs.depth_control.depth_enable &&

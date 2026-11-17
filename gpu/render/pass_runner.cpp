@@ -15,6 +15,7 @@
 
 #include "common/thread.h"
 #include "render/pass_deps.h"
+#include "render/pass_light.h"
 #include "render/pass_journal.h"
 #include "render/pass_pool_caches_lock.h"
 #include "render/rasterizer.h"
@@ -366,6 +367,8 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
     Rasterizer::tls_worker = shared_worker ? lanes[0]->worker.get() : lane.worker.get();
     // The first lane follows the frame in order (the upscaler's hooks run there).
     Rasterizer::tls_in_order = ordered_lane && &lane == lanes[0].get();
+    // Off, the pass recorder is not tracked at all (its per-pass reset and report are moot).
+    const bool pass_light = PassLight::Enabled() || PassLight::Shadow();
     std::unique_lock lk{mutex};
     while (!stop.stop_requested()) {
         lane.cv.wait(lk, stop, [&lane] {
@@ -406,6 +409,9 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                     }
                     if (PassJournal::Enabled()) {
                         PassJournal::Enter(pass.order);
+                    }
+                    if (pass_light) {
+                        PassLight::NotePassStart();
                     }
                     if (content_transactions) {
                         VideoCore::ImageContent::current = &pass.content;
@@ -483,6 +489,9 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 }
             }
             Finished(pass);
+            if (pass_light) {
+                PassLight::NotePassEnd();
+            }
             if (PassDeps::Enabled()) {
                 PassDeps::Done(finished_order);
                 PassDeps::Leave();
