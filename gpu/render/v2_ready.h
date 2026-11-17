@@ -127,7 +127,7 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept;
 
 /// BB_V2_READY_TSHARP_INDEX: the env switch, and whether this device/run can use the pushed
 /// index block (the flag is on and the push limit covers the 232-byte layout). Both the module
-/// key (StageState bit 10) and the pipeline layout's push range depend on the answer.
+/// key (StageState bit 14) and the pipeline layout's push range depend on the answer.
 [[nodiscard]] bool IndexRequested() noexcept;
 [[nodiscard]] bool IndexUsable() noexcept;
 

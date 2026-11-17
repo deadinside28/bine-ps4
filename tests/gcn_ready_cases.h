@@ -701,6 +701,27 @@ void TestReadyModules() {
         Expect(picker, "SRT-direct + index keeps the T#/S# pickers");
     }
 
+    // The other switches that change the reader share the module with the pickers: the page
+    // cache's entry-block variables and each cost variant must still validate beside them.
+    for (const u32 variant : {0u, 1u, 2u, 3u}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.allow_images = true;
+        mode.page_cache = variant == 0;
+        mode.cost = variant;
+        mode.tsharp_index = true;
+        const std::vector<GcnInst> indexed{load_tsharp, load_ssharp, srt_sample, end};
+        const bool ok = Generate(indexed, Spirv::Stage::Fragment, words, error, nullptr, nullptr,
+                                 64, nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "page-cache/cost + index module generates: " + error.reason + " " +
+                       error.detail);
+        if (ok) {
+            Expect(Validate(words), "page-cache/cost + index module validates for Vulkan 1.1");
+        }
+    }
+
     // Dead s_mov_b32 m0, s16 (prim_mask) in a fragment shader must not trigger ready_ud, whereas
     // actually using s16 in an ALU/export must fail with ready_ud.
     {

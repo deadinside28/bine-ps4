@@ -97,7 +97,7 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 //     which refused or aliased those programs on a host whose storage alignment needs offsets).
 // 42: BB_V2_READY_TSHARP_INDEX: a Ready image/sampler module may read its bindless index from
 //     the 232-byte push block (members 12..27) and fall back to the Set 2 hash lookup; the stage
-//     state gains bit 12, so indexed and hash-only modules never share a key.
+//     state gains bit 14, so indexed and hash-only modules never share a key.
 //     BB_V2_READY_SRT_DIRECT: a run of SRT words is read as one 16-byte load per 16-byte chunk
 //     when the address is aligned (stage-state bit 13), so a wide-read module never shares a key
 //     with a per-dword one.
