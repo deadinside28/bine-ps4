@@ -5,6 +5,7 @@
 #include <memory>
 #include <span>
 #include "common/types.h"
+#include "resources/ready_draw_admission.h"
 
 namespace Vulkan::ShaderV2 {
 struct ReadyResourceSlot;
@@ -187,6 +188,45 @@ void PublishPairReady(bool ready) noexcept;
 [[nodiscard]] bool PublishedPairReady(u64 guest_draw_addr, u64 submit_stamp,
                                       bool& ready) noexcept;
 
+/// The scan's per-draw answer (HandleDrawPacket), in the order the scan reaches the checks.
+enum class DrawDecisionReason : u8 {
+    Early = 0,
+    NoStageHeader,
+    NoCandidate,
+    Hooks,
+    SeqEarly,
+    Resolve,
+    Untrapped,
+    Ce,
+    Register,
+    Prov,
+    SeqLate, ///< admitted stages, but the late trap/sequence check refused the draw
+    Admitted,
+};
+
+/// BB_V2_READY_ADMIT_RECORD=shadow: the admission decision the scan made for one draw, kept in
+/// its own ring. A refused draw publishes no admission slot (HasPublishedDraw must keep meaning
+/// "a draw the scan admitted"), so the record's verdict has an oracle of its own: the class the
+/// scan rejected with, or "admitted" with a digest of the admitted (stage, hash, state) set.
+struct DrawDecisionInfo {
+    DrawDecisionReason reason = DrawDecisionReason::Early;
+    u32 admitted_count = 0;
+    u64 stage_digest = 0;    ///< XOR of mix(sw_stage, pgm_hash, stage_state) over the set
+    /// The scan reached Admitted but the late trap/sequence check refused the draw; kept apart
+    /// from `reason` because the verify-mode comparison also distinguishes it there.
+    bool seq_rejected = false;
+    u64 tsc = 0;             ///< when the scan published this answer; the record runs later
+};
+[[nodiscard]] bool PublishedDrawDecision(u64 guest_draw_addr, u64 submit_stamp,
+                                         DrawDecisionInfo& out) noexcept;
+
+/// `visit` runs under the publication lock for each Ready variant of (pgm_addr, stage) the scan's
+/// LookupPublishedCandidates would return; `resources` points into the table and is valid only
+/// inside the callback. The record admission (BB_V2_READY_ADMIT_RECORD) is its only caller.
+using RecordedStageVisitor = void (*)(void* ctx, const BbResources::PublishedStageView& stage);
+void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
+                         void* ctx) noexcept;
+
 /// True when the last variant published at (pgm_addr, sw_stage) is exactly this one: the module
 /// hash and state, and the fragment stage's MRT mask, which the admission reads but the module
 /// key does not name. Republishing an identical variant writes the same words the admission
@@ -247,6 +287,8 @@ void Report() noexcept;
 
 void ResetForTest() noexcept;
 void SetWantedForTest(int wanted) noexcept;
+/// Forces the BB_V2_READY_ADMIT_RECORD decision-slot publication (-1: read the env again).
+void SetAdmitRecordForTest(int wanted) noexcept;
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept;
 
 } // namespace BbGnmReady

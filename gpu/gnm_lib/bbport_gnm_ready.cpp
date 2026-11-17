@@ -15,6 +15,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <x86intrin.h>
+#endif
+
 #include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
 #include "common/hash.h"
@@ -77,6 +81,16 @@ constexpr u32 kIndexSlots = 131072;
 constexpr u32 kLibSets = 131072;
 constexpr u32 kLibWays = 4;
 
+/// The scan's publication stamp, so the shadow can tell whether the record verdict was computed
+/// after the scan's own moment (the fold lags the submission thread).
+u64 ReadTsc() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    return __rdtsc();
+#else
+    return 0;
+#endif
+}
+
 struct PublishedVariant {
     u64 pgm_addr = 0;
     u64 pgm_hash = 0;
@@ -134,6 +148,20 @@ struct DrawSlot {
     std::atomic<u32> pair_ready{0};
     u32 chunks[kMaxReadyChunks]{};
     AdmittedStage admitted[kMaxAdmittedPerDraw]{};
+};
+
+/// BB_V2_READY_ADMIT_RECORD: the scan's decision for one draw. Kept out of DrawSlot on purpose:
+/// a refused draw has no admission slot, and HasPublishedDraw/BeginDraw/PublishPairReady keep
+/// their "the slot is an admitted draw" meaning (audit I4 of the plan).
+struct DrawDecisionSlot {
+    std::atomic<u64> seq{0};
+    u64 cmdptr = 0;
+    u64 stamp = 0;
+    u64 stage_digest = 0;
+    u64 tsc = 0;
+    u8 reason = 0;
+    u8 admitted_count = 0;
+    bool seq_rejected = false;
 };
 
 struct LibSetBucket {
@@ -250,6 +278,10 @@ CpMirror g_mirror;
 DrawSlot g_slots[kRingSlots];
 std::atomic<u32> g_next_slot{0};
 std::atomic<u32> g_index[kIndexSlots]{};
+std::array<DrawDecisionSlot, kRingSlots> g_decisions;
+std::atomic<u32> g_decision_index[kIndexSlots]{};
+std::atomic<u32> g_decision_next{0};
+std::atomic<int> g_test_admit_record{-1};
 LibSetBucket g_lib_regs[kLibSets]{};
 
 std::atomic<u64> g_submissions{0};
@@ -533,6 +565,20 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
     g_index[IndexHash(cmdptr)].store(id + 1u, std::memory_order_release);
 }
 
+/// BB_V2_READY_ADMIT_RECORD=shadow. The unit test forces it through g_test_admit_record; the
+/// process reads the env once.
+[[nodiscard]] bool AdmitRecordWanted() noexcept {
+    const int forced = g_test_admit_record.load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    static const bool wanted = [] {
+        const char* value = bb_env("BB_V2_READY_ADMIT_RECORD");
+        return value != nullptr && std::strcmp(value, "shadow") == 0;
+    }();
+    return wanted;
+}
+
 enum class RejectReason : u8 {
     None = 0,
     Ce,
@@ -657,20 +703,9 @@ u64 ReadyFetchSpecHash(const FetchSpecDesc& f, const std::array<u32, kUserDataDw
     return hash;
 }
 
-enum class Decision : u8 {
-    Early = 0,
-    NoStageHeader,
-    NoCandidate,
-    Hooks,
-    SeqEarly,
-    Resolve,
-    Untrapped,
-    Ce,
-    Register,
-    Prov,
-    SeqLate,
-    Admitted,
-};
+/// The scan's classes live in the header (DrawDecisionReason): the record's shadow joins them
+/// with its own verdict and the unit test names them, so the order is a published fact.
+using Decision = DrawDecisionReason;
 
 struct DrawDecision {
     u64 cmdptr = 0;
@@ -710,6 +745,37 @@ struct ScanExecution {
     bool publish = true;
 };
 
+/// The record admission shadow's oracle, written for every draw the scan looks at (admitted or
+/// not) while the flag is on. A second seqlock ring, so the draw path's slot lookups cannot see a
+/// refusal as an admission.
+void PublishDrawDecision(const DrawDecision& decision, u64 submit_stamp) noexcept {
+    if (!AdmitRecordWanted()) {
+        return;
+    }
+    u64 digest = 0;
+    if (decision.reason == u8(Decision::Admitted)) {
+        for (u32 i = 0; i < decision.admitted_count && i < kMaxAdmittedPerDraw; ++i) {
+            const AdmittedStage& stage = decision.admitted[i];
+            digest ^= HashCombine(HashCombine(stage.pgm_hash, stage.stage_state),
+                                  u64(stage.sw_stage));
+        }
+    }
+    const u32 id = g_decision_next.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);
+    DrawDecisionSlot& slot = g_decisions[id];
+    const u64 seq = slot.seq.load(std::memory_order_relaxed);
+    const u64 odd_seq = (seq + 1u) | 1u;
+    slot.seq.store(odd_seq, std::memory_order_release);
+    slot.cmdptr = decision.cmdptr;
+    slot.stamp = submit_stamp;
+    slot.stage_digest = digest;
+    slot.reason = decision.reason;
+    slot.admitted_count = decision.admitted_count;
+    slot.seq_rejected = decision.seq_rejected;
+    slot.tsc = ReadTsc();
+    slot.seq.store(odd_seq + 1u, std::memory_order_release);
+    g_decision_index[IndexHash(decision.cmdptr)].store(id + 1u, std::memory_order_release);
+}
+
 thread_local ScanRecord* tls_consume_log = nullptr;
 thread_local ScanExecution* tls_consume_replay = nullptr;
 
@@ -739,12 +805,21 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     struct Recorder {
         ScanRecord* record;
         DrawDecision& decision;
+        ScanExecution* exec;
+        u64 stamp;
         ~Recorder() {
             if (record != nullptr) {
                 record->draws.push_back(decision);
             }
+            // BB_V2_READY_ADMIT_RECORD: the decision is final here, on every path (an early
+            // refusal used to leave nothing behind for the verdict's comparison). Only the
+            // authoritative run publishes: the verify mode's record-only copy would write the
+            // same stamp twice and double the ring's turnover.
+            if (exec == nullptr || exec->publish) {
+                PublishDrawDecision(decision, stamp);
+            }
         }
-    } recorder{record, decision};
+    } recorder{record, decision, exec, submit_stamp};
     const bool count = exec == nullptr || exec->publish;
     if (count) {
         ForgetSlot(guest_draw_addr);
@@ -1678,6 +1753,42 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
 }
 
+void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
+                         void* ctx) noexcept {
+    if (visit == nullptr || pgm_addr == 0) {
+        return;
+    }
+    static const bool imageless_cp = bb_env_on("BB_V2_READY_IMAGELESS_CP");
+    const bool want_imageless = imageless_cp || CaptureKeyOnce();
+    const u64 addr = pgm_addr & kAddressMask;
+    std::scoped_lock lock{g_publish_mutex};
+    const auto it = g_published_stages.find(StageKey{addr, sw_stage});
+    if (it == g_published_stages.end()) {
+        return;
+    }
+    bool has_image_variant = false;
+    for (const PublishedVariant& v : it->second) {
+        has_image_variant = has_image_variant || v.has_images;
+    }
+    for (const PublishedVariant& v : it->second) {
+        if (!v.has_images && !(want_imageless && !has_image_variant)) {
+            continue;
+        }
+        BbResources::PublishedStageView view;
+        view.pgm_hash = v.pgm_hash;
+        view.stage_state = v.stage_state;
+        view.sw_stage = v.sw_stage;
+        view.flags = v.flags;
+        view.mrt_mask = v.mrt_mask;
+        view.root_ptr_mask = v.root_ptr_mask;
+        view.sharp_ud_mask = v.sharp_ud_mask;
+        view.force_degamma = v.force_degamma;
+        view.root_read_bytes = v.root_read_bytes;
+        view.resources = v.resources;
+        visit(ctx, view);
+    }
+}
+
 void PublishChosenStage(const ChosenStageInfo& info) noexcept {
     if (info.pgm_addr == 0) {
         return;
@@ -2042,6 +2153,43 @@ bool PublishedPairReady(u64 guest_draw_addr, u64 submit_stamp, bool& ready) noex
     return true;
 }
 
+bool PublishedDrawDecision(u64 guest_draw_addr, u64 submit_stamp, DrawDecisionInfo& out) noexcept {
+    out = DrawDecisionInfo{};
+    if (!AdmitRecordWanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    const u64 addr = guest_draw_addr & kAddressMask;
+    const u32 packed = g_decision_index[IndexHash(addr)].load(std::memory_order_acquire);
+    if (packed == 0) {
+        return false;
+    }
+    const DrawDecisionSlot& slot = g_decisions[packed - 1];
+    const u64 seq = slot.seq.load(std::memory_order_acquire);
+    if ((seq & 1u) != 0) {
+        return false;
+    }
+    // Read the payload between the two sequence loads; the writer may reuse this slot.
+    const u64 cmdptr = slot.cmdptr;
+    const u64 stamp = slot.stamp;
+    const u8 reason = slot.reason;
+    const u8 admitted_count = slot.admitted_count;
+    const u64 digest = slot.stage_digest;
+    const bool seq_rejected = slot.seq_rejected;
+    const u64 tsc = slot.tsc;
+    if (slot.seq.load(std::memory_order_acquire) != seq || cmdptr != addr) {
+        return false;
+    }
+    if (submit_stamp != 0 && stamp != submit_stamp) {
+        return false;
+    }
+    out.reason = static_cast<DrawDecisionReason>(reason);
+    out.admitted_count = admitted_count;
+    out.stage_digest = digest;
+    out.seq_rejected = seq_rejected;
+    out.tsc = tsc;
+    return true;
+}
+
 void EndDraw() noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
@@ -2190,6 +2338,21 @@ void ResetForTest() noexcept {
         g_published_stages.clear();
         g_last_published = {};
     }
+    for (auto& slot : g_decisions) {
+        // DrawDecisionSlot holds an atomic sequence word, so it is not assignable.
+        slot.seq.store(0, std::memory_order_relaxed);
+        slot.cmdptr = 0;
+        slot.stamp = 0;
+        slot.stage_digest = 0;
+        slot.reason = 0;
+        slot.admitted_count = 0;
+        slot.seq_rejected = false;
+    }
+    for (auto& index : g_decision_index) {
+        index.store(0, std::memory_order_relaxed);
+    }
+    g_decision_next.store(0, std::memory_order_relaxed);
+    g_test_admit_record.store(-1, std::memory_order_release);
     {
         std::scoped_lock lock{g_chosen_mutex};
         g_chosen_stages.clear();
@@ -2259,6 +2422,10 @@ void ResetForTest() noexcept {
 
 void SetWantedForTest(int wanted) noexcept {
     g_test_wanted.store(wanted, std::memory_order_release);
+}
+
+void SetAdmitRecordForTest(int wanted) noexcept {
+    g_test_admit_record.store(wanted, std::memory_order_release);
 }
 
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept {

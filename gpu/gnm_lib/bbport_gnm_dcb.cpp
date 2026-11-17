@@ -20,6 +20,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "shim/gnm_state.h"
 #include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_code_hooks.h"
 
@@ -42,6 +43,13 @@ constexpr u32 kSdk400 = 0x04008061u;
 constexpr u32 kDcbSlots = 256;
 constexpr u32 kDcbMask = kDcbSlots - 1;
 constexpr u32 kCycleSample = 64;
+
+/// The same ticket for the record's admission shadow: the fold derives its lib user-data masks
+/// from an insertion-only set of these addresses (the scan Consume()s its own tickets).
+void NoteLibTicket(u64 cmdptr) {
+    BbGnmReady::NoteLibSetReg(cmdptr);
+    BbGnmShadow::NoteLibSetReg(cmdptr);
+}
 
 struct DcbSlot {
     std::atomic<u64> dcb{0};
@@ -260,7 +268,7 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
         u64 cmdptr = 0;
         std::memcpy(&cmdptr, reinterpret_cast<const void*>(rdi + 0x10), sizeof(u64));
         if (cmdptr != 0) {
-            BbGnmReady::NoteLibSetReg(cmdptr);
+            NoteLibTicket(cmdptr);
         }
     }
     if (!BbGnmObjects::Enabled()) {
@@ -305,7 +313,7 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetTsharpInUserData);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
-        BbGnmReady::NoteLibSetReg(st.cmdptr);
+        NoteLibTicket(st.cmdptr);
     }
     const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
     if (sharp_ptr != 0) {
@@ -332,7 +340,7 @@ void ObserveSetSsharpCore(u64 rdi) {
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetSsharpInUserData);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
-        BbGnmReady::NoteLibSetReg(st.cmdptr);
+        NoteLibTicket(st.cmdptr);
     }
     g_userdata_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
@@ -343,7 +351,7 @@ void ObserveSetPointerCore(u64 rdi) {
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetPointerInUserData);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
-        BbGnmReady::NoteLibSetReg(st.cmdptr);
+        NoteLibTicket(st.cmdptr);
     }
     g_userdata_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
@@ -405,7 +413,7 @@ void ObserveSetVsharpGfx4Core(u64 rdi, u64 rcx) {
     u64 endptr = 0;
     const bool have_dcb = ReadDcbPointers(rdi, cmdptr, endptr);
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
-        BbGnmReady::NoteLibSetReg(cmdptr);
+        NoteLibTicket(cmdptr);
     }
     if (!BbGnmObjects::Enabled()) {
         if (BbGnmConsts::SliceTracking() && rcx != 0) {
@@ -440,7 +448,7 @@ void ObserveSetTsharpGfx4Core(u64 rdi, u64 rcx) {
     u64 endptr = 0;
     const bool have_dcb = ReadDcbPointers(rdi, cmdptr, endptr);
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
-        BbGnmReady::NoteLibSetReg(cmdptr);
+        NoteLibTicket(cmdptr);
     }
     if (!BbGnmObjects::Enabled() || rcx == 0) {
         return;
@@ -464,7 +472,7 @@ void ObserveSetLibOnlyCore(u64 rdi) {
     u64 cmdptr = 0;
     u64 endptr = 0;
     if (BbGnmReady::Wanted() && ReadDcbPointers(rdi, cmdptr, endptr) && cmdptr != 0) {
-        BbGnmReady::NoteLibSetReg(cmdptr);
+        NoteLibTicket(cmdptr);
     }
 }
 

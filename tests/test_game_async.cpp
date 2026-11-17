@@ -1133,6 +1133,28 @@ int main() {
                   "uncovered root_ptr_mask pair bypassed provenance check");
         }
 
+        // 2d) The decision ring is a separate oracle: a refused draw publishes its class, and the
+        // admission slot must stay absent (audit I4), even though both indices name the draw.
+        {
+            const u64 prev_prov = BbGnmReady::GetSummary().cp_draws_rejected_prov;
+            BbGnmReady::SetAdmitRecordForTest(1);
+            BbGnmReady::ObserveSubmission(words.data(), words.size(), bad_base, 107);
+            Check(BbGnmReady::GetSummary().cp_draws_rejected_prov > prev_prov,
+                  "re-observed prov draw was not rejected");
+            const u64 bad_addr = bad_base + bad_draw_at * sizeof(u32);
+            BbGnmReady::DrawDecisionInfo info{};
+            Check(BbGnmReady::PublishedDrawDecision(bad_addr, 107, info) &&
+                      info.reason == BbGnmReady::DrawDecisionReason::Prov,
+                  "refused draw published no decision class");
+            Check(!BbGnmReady::HasPublishedDraw(bad_addr, 107) &&
+                      !BbGnmReady::BeginDraw(bad_addr, 107),
+                  "a refused draw left an admission slot behind");
+            BbGnmReady::SetAdmitRecordForTest(-1);
+            BbGnmReady::DrawDecisionInfo off{};
+            Check(!BbGnmReady::PublishedDrawDecision(bad_addr, 107, off),
+                  "decision ring published while the flag is off");
+        }
+
         // 3) ChunkEpoch bump invalidates SRT snapshot admission.
         BbMem::ChunkEpoch::Bump(srt_ptr, sizeof(u32));
         Check(!BbGnmReady::BeginDraw(ok_draw_addr, 102),
@@ -1153,11 +1175,18 @@ int main() {
             const u64 e_base = reinterpret_cast<u64>(epoch_sub.data());
             BbGnmReady::NoteLibSetReg(e_base + vs_e * sizeof(u32));
             BbGnmReady::NoteLibSetReg(e_base + ps_e * sizeof(u32));
+            BbGnmReady::SetAdmitRecordForTest(1);
             BbGnmReady::ObserveSubmission(epoch_sub.data(), epoch_sub.size(), e_base, 106);
             // Headless unit test has no GPU FlushDirtyTables to clear dirty_image_buckets, so
             // PreRegisterImageSlot advances dirty_max_seq; commit it before BeginDraw checks seq.
             Vulkan::V2Ready::CommitPublishedSeq(max_seq + 10u);
             const u64 e_draw_addr = e_base + e_draw_at * sizeof(u32);
+            BbGnmReady::DrawDecisionInfo admitted{};
+            Check(BbGnmReady::PublishedDrawDecision(e_draw_addr, 106, admitted) &&
+                      admitted.reason == BbGnmReady::DrawDecisionReason::Admitted &&
+                      admitted.admitted_count >= 1,
+                  "admitted draw published no Admitted decision");
+            BbGnmReady::SetAdmitRecordForTest(-1);
             Check(Vulkan::V2Ready::RecordAllowed(old_epoch, max_seq),
                   "RecordAllowed rejected valid epoch before bump");
             Check(BbGnmReady::BeginDraw(e_draw_addr, 106),
