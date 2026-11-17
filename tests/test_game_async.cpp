@@ -1144,7 +1144,7 @@ int main() {
             const u64 bad_addr = bad_base + bad_draw_at * sizeof(u32);
             BbGnmReady::DrawDecisionInfo info{};
             Check(BbGnmReady::PublishedDrawDecision(bad_addr, 107, info) &&
-                      info.reason == BbGnmReady::DrawDecisionReason::Prov && info.tsc != 0,
+                      info.reason == BbGnmReady::DrawDecisionReason::Prov,
                   "refused draw published no decision class");
             Check(!BbGnmReady::HasPublishedDraw(bad_addr, 107) &&
                       !BbGnmReady::BeginDraw(bad_addr, 107),

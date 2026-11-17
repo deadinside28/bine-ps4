@@ -134,18 +134,15 @@ u64 SlotKey(u64 packet, u64 stamp) {
 }
 
 /// The stage B classes, in the report's order. `admit` is the record's answer, `same` its class
-/// when it refused with the scan's own class.
+/// when it refused with the scan's own class. Everything here is written from the stage B thread
+/// only; the fold thread's counters live in FoldCounters because Report reads both.
 struct Counters {
-    u64 recorded = 0;           ///< NoteRecorded calls while the flag is on
-    u64 no_packet = 0;          ///< recorded draws without a packet address (no join possible)
-    u64 verdicts = 0;           ///< record verdicts computed
     u64 joined = 0;             ///< a record verdict and a scan decision met at stage B
     u64 scan_missing = 0;       ///< stage B looked, the scan's decision slot was gone
     u64 record_missing = 0;     ///< stage B looked, the record's slot was gone
     u64 record_unscored = 0;    ///< no-stage / no-candidate: the record cannot answer
     u64 record_nostage = 0;     ///< of those, the record saw no shader program at all
     u64 record_nocandidate = 0; ///< of those, nothing published for either program
-    u64 record_reasons[8]{};    ///< every record verdict by AdmitReason (unscored included)
     u64 scan_classes[ScanClassCount]{}; ///< every joined scan decision by class
     u64 both_admit = 0;         ///< both admitted the same stage set
     u64 admit_diff = 0;         ///< both admitted, the stage sets differ
@@ -162,11 +159,23 @@ struct Counters {
     u64 gnm_draws = 0;
     u64 gnm_scored = 0;         ///< of those, a record verdict that is not unscored
     u64 gnm_record_ready = 0;   ///< of those, the record would have admitted
-    u64 record_cycles = 0;
-    u64 stage_b_cycles = 0;
+    u64 stage_b_cycles = 0;     ///< joined draws only; the missing paths return before it
 };
 
 Counters g_c;
+
+/// NoteRecorded runs on the fold thread, NoteStageBDraw/Report on stage B: the fold's half is
+/// atomic so both threads can update and Report can take a consistent-enough window.
+struct FoldCounters {
+    std::atomic<u64> recorded{0};    ///< NoteRecorded calls while the flag is on
+    std::atomic<u64> no_packet{0};   ///< recorded draws without a packet address
+    std::atomic<u64> verdicts{0};    ///< record verdicts computed
+    std::atomic<u64> hooks_unscored{0}; ///< no libGnm hooks: no verdict, no slot
+    std::atomic<u64> cycles{0};
+    std::atomic<u64> reasons[8]{};   ///< every record verdict by AdmitReason
+};
+
+FoldCounters g_f;
 
 u64 DigestOf(const AdmissionVerdict& verdict) {
     u64 digest = 0;
@@ -202,17 +211,17 @@ void NoteRecorded(const PassDraw& draw) {
         return;
     }
     const u64 t0 = __rdtsc();
-    ++g_c.recorded;
+    g_f.recorded.fetch_add(1, std::memory_order_relaxed);
     if (draw.packet == 0) {
-        ++g_c.no_packet;
-        g_c.record_cycles += __rdtsc() - t0;
+        g_f.no_packet.fetch_add(1, std::memory_order_relaxed);
+        g_f.cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
         return;
     }
     if ((BbGnmReady::SharpHooksInstalled() & BbGnmReady::kHookAllCovered) == 0) {
         // The scan refuses every draw before its provenance check; the record's own lib bits
         // would be meaningless, so the verdict is unscored (no slot is written).
-        ++g_c.record_unscored;
-        g_c.record_cycles += __rdtsc() - t0;
+        g_f.hooks_unscored.fetch_add(1, std::memory_order_relaxed);
+        g_f.cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
         return;
     }
     BbResources::RecordedDrawState state;
@@ -226,8 +235,8 @@ void NoteRecorded(const PassDraw& draw) {
     state.ps_lib = draw.ps_ud_lib;
     const BbResources::StageVariantSource source{&BbGnmReady::VisitRecordedStages};
     const AdmissionVerdict verdict = BbResources::Admit(state, source);
-    ++g_c.verdicts;
-    ++g_c.record_reasons[u32(verdict.reason)];
+    g_f.verdicts.fetch_add(1, std::memory_order_relaxed);
+    g_f.reasons[u32(verdict.reason)].fetch_add(1, std::memory_order_relaxed);
 
     Slot& slot = g_slots[size_t(SlotKey(draw.packet, draw.stamp)) & kSlotMask];
     const u64 seq = slot.seq.load(std::memory_order_relaxed);
@@ -239,7 +248,7 @@ void NoteRecorded(const PassDraw& draw) {
     slot.reason = u8(verdict.reason);
     slot.admitted_count = verdict.admitted_count;
     slot.seq.store(((seq + 1u) | 1u) + 1u, std::memory_order_release);
-    g_c.record_cycles += __rdtsc() - t0;
+    g_f.cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
 }
 
 void NoteStageBDraw(std::uint64_t packet, std::uint64_t stamp, std::uint32_t ready_refusal) {
@@ -255,20 +264,29 @@ void NoteStageBDraw(std::uint64_t packet, std::uint64_t stamp, std::uint32_t rea
     BbGnmReady::DrawDecisionInfo decision;
     if (!BbGnmReady::PublishedDrawDecision(packet, stamp, decision)) {
         ++g_c.scan_missing;
-        g_c.stage_b_cycles += __rdtsc() - t0;
         return;
     }
+    // Copy the payload between the two seqlock loads: the writer may reuse the slot, and the
+    // key comparison must name the same write the fields came from.
     const Slot& slot = g_slots[size_t(SlotKey(packet, stamp)) & kSlotMask];
     const u64 seq = slot.seq.load(std::memory_order_acquire);
-    const bool record_ok = (seq & 1u) == 0 && slot.seq.load(std::memory_order_acquire) == seq &&
-                           slot.packet == packet && slot.stamp == stamp;
-    const u8 reason = record_ok ? slot.reason : u8(AdmitReason::NoStage);
-    const u8 admitted_count = record_ok ? slot.admitted_count : 0;
-    const u64 digest = record_ok ? slot.digest : 0;
-    const u64 record_tsc = record_ok ? slot.tsc : 0;
+    u8 reason = u8(AdmitReason::NoStage);
+    u8 admitted_count = 0;
+    u64 digest = 0;
+    u64 record_tsc = 0;
+    bool record_ok = (seq & 1u) == 0;
+    if (record_ok) {
+        const u64 slot_packet = slot.packet;
+        const u64 slot_stamp = slot.stamp;
+        reason = slot.reason;
+        admitted_count = slot.admitted_count;
+        digest = slot.digest;
+        record_tsc = slot.tsc;
+        record_ok = slot.seq.load(std::memory_order_acquire) == seq && slot_packet == packet &&
+                    slot_stamp == stamp;
+    }
     if (!record_ok) {
         ++g_c.record_missing;
-        g_c.stage_b_cycles += __rdtsc() - t0;
         return;
     }
     ++g_c.joined;
@@ -335,11 +353,25 @@ void Report() {
     }
     const Counters c = g_c;
     g_c = Counters{};
+    const u64 fold_recorded = g_f.recorded.exchange(0, std::memory_order_relaxed);
+    const u64 fold_no_packet = g_f.no_packet.exchange(0, std::memory_order_relaxed);
+    const u64 fold_verdicts = g_f.verdicts.exchange(0, std::memory_order_relaxed);
+    const u64 hooks_unscored = g_f.hooks_unscored.exchange(0, std::memory_order_relaxed);
+    const u64 fold_cycles = g_f.cycles.exchange(0, std::memory_order_relaxed);
+    std::array<u64, 8> record_reasons{};
+    for (u32 i = 0; i < record_reasons.size(); ++i) {
+        record_reasons[i] = g_f.reasons[i].exchange(0, std::memory_order_relaxed);
+    }
     const double hz = double(runtime_tsc_frequency());
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };
     const u64 scored = c.both_admit + c.admit_diff + c.both_refuse_same + c.both_refuse_diff;
+    u64 timing_total = 0;
+    for (u64 v : c.timing_admit) {
+        timing_total += v;
+    }
+    const u64 compared = scored + timing_total;
     u64 false_admit = 0;
     u64 false_refuse = 0;
     for (u64 v : c.false_admit) {
@@ -349,18 +381,19 @@ void Report() {
         false_refuse += v;
     }
     std::printf("Ready admission from the record (BB_V2_READY_ADMIT_RECORD=shadow): recorded "
-                "%llu, verdicts %llu (%llu without a packet), joined %llu; unscored %llu record "
-                "(no-stage %llu, no-candidate %llu), %llu scan missing, %llu record missing\n",
-                (unsigned long long)c.recorded, (unsigned long long)c.verdicts,
-                (unsigned long long)c.no_packet, (unsigned long long)c.joined,
-                (unsigned long long)c.record_unscored, (unsigned long long)c.record_nostage,
-                (unsigned long long)c.record_nocandidate, (unsigned long long)c.scan_missing,
-                (unsigned long long)c.record_missing);
+                "%llu, verdicts %llu (%llu without a packet, %llu hooks unscored), joined %llu; "
+                "unscored %llu record (no-stage %llu, no-candidate %llu), %llu scan missing, "
+                "%llu record missing\n",
+                (unsigned long long)fold_recorded, (unsigned long long)fold_verdicts,
+                (unsigned long long)fold_no_packet, (unsigned long long)hooks_unscored,
+                (unsigned long long)c.joined, (unsigned long long)c.record_unscored,
+                (unsigned long long)c.record_nostage, (unsigned long long)c.record_nocandidate,
+                (unsigned long long)c.scan_missing, (unsigned long long)c.record_missing);
     std::printf("  all record verdicts by class:");
-    for (u32 i = 0; i < 8; ++i) {
-        if (c.record_reasons[i] != 0) {
+    for (u32 i = 0; i < record_reasons.size(); ++i) {
+        if (record_reasons[i] != 0) {
             std::printf(" %s %llu", RecordName(AdmitReason(i)),
-                        (unsigned long long)c.record_reasons[i]);
+                        (unsigned long long)record_reasons[i]);
         }
     }
     std::printf("\n  scan decisions among joined:");
@@ -377,10 +410,12 @@ void Report() {
                 (unsigned long long)c.admit_same_count, (unsigned long long)c.both_refuse_same,
                 (unsigned long long)c.both_refuse_diff, (unsigned long long)false_admit,
                 (unsigned long long)false_refuse);
-    std::printf("  agreement: same class %.2f%%, same admit/refuse %.2f%%, of %llu scored\n",
-                pct(c.both_admit + c.both_refuse_same, scored),
-                pct(c.both_admit + c.admit_diff + c.both_refuse_same + c.both_refuse_diff, scored),
-                (unsigned long long)scored);
+    std::printf("  agreement: same class %.2f%%, same admit/refuse %.2f%%, of %llu compared "
+                "(%llu scored, %llu timing/publication)\n",
+                pct(c.both_admit + c.both_refuse_same, compared),
+                pct(c.both_admit + c.admit_diff + c.both_refuse_same + c.both_refuse_diff, compared),
+                (unsigned long long)compared, (unsigned long long)scored,
+                (unsigned long long)timing_total);
     std::printf("  false-admit by the scan's class:");
     bool any = false;
     for (u32 i = 0; i < kStrictReasons.size(); ++i) {
@@ -417,9 +452,9 @@ void Report() {
                 (unsigned long long)c.gnm_record_ready, pct(c.gnm_record_ready, c.gnm_scored));
     std::printf("  cost: record side %.1f ns/draw (fold thread, %llu), stage B side %.1f ns/draw "
                 "(%llu joined)\n",
-                c.recorded && hz > 0.0 ? double(c.record_cycles) / double(c.recorded) / hz * 1e9
-                                       : 0.0,
-                (unsigned long long)c.recorded,
+                fold_recorded && hz > 0.0 ? double(fold_cycles) / double(fold_recorded) / hz * 1e9
+                                          : 0.0,
+                (unsigned long long)fold_recorded,
                 c.joined && hz > 0.0 ? double(c.stage_b_cycles) / double(c.joined) / hz * 1e9
                                      : 0.0,
                 (unsigned long long)c.joined);

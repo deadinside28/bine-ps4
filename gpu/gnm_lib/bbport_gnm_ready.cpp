@@ -2116,20 +2116,28 @@ bool PublishedDrawDecision(u64 guest_draw_addr, u64 submit_stamp, DrawDecisionIn
     }
     const DrawDecisionSlot& slot = g_decisions[packed - 1];
     const u64 seq = slot.seq.load(std::memory_order_acquire);
-    if ((seq & 1u) != 0 || slot.cmdptr != addr) {
+    if ((seq & 1u) != 0) {
         return false;
     }
-    if (submit_stamp != 0 && slot.stamp != submit_stamp) {
+    // Read the payload between the two sequence loads; the writer may reuse this slot.
+    const u64 cmdptr = slot.cmdptr;
+    const u64 stamp = slot.stamp;
+    const u8 reason = slot.reason;
+    const u8 admitted_count = slot.admitted_count;
+    const u64 digest = slot.stage_digest;
+    const bool seq_rejected = slot.seq_rejected;
+    const u64 tsc = slot.tsc;
+    if (slot.seq.load(std::memory_order_acquire) != seq || cmdptr != addr) {
         return false;
     }
-    if (slot.seq.load(std::memory_order_acquire) != seq) {
+    if (submit_stamp != 0 && stamp != submit_stamp) {
         return false;
     }
-    out.reason = static_cast<DrawDecisionReason>(slot.reason);
-    out.admitted_count = slot.admitted_count;
-    out.stage_digest = slot.stage_digest;
-    out.seq_rejected = slot.seq_rejected;
-    out.tsc = slot.tsc;
+    out.reason = static_cast<DrawDecisionReason>(reason);
+    out.admitted_count = admitted_count;
+    out.stage_digest = digest;
+    out.seq_rejected = seq_rejected;
+    out.tsc = tsc;
     return true;
 }
 

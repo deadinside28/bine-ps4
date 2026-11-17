@@ -808,6 +808,12 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
         }
         CaptureNoteClear();
         state.Clear();
+    } else if (op == 0x77 || op == 0x5F) { // SET_SH_REG_OFFSET / LOAD_SH_REG
+        // The scan's InvalidateSh: the mirror cannot say which registers these write, so the
+        // recorded valid and lib masks must drop to unknown exactly as the scan's do.
+        state.valid.fill(0);
+        state.ps_ud_lib = 0;
+        state.vs_ud_lib = 0;
     } else if (op == 0x76 || op == 0x69 || op == 0x79) {
         const u32 bank = op == 0x76 ? 0x2C00 : op == 0x69 ? 0xA000 : 0xC000;
         for (u32 k = 0; k < count; ++k) {
