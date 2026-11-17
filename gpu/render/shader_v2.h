@@ -231,6 +231,11 @@ enum class ReadyResourceDetail : u8 {
 /// guard instead of one 4-byte read per dword (plus one for an unaligned element).
 [[nodiscard]] bool ReadyTypedFastWanted();
 
+/// BB_V2_READY_UNIFORM_READS: a scalar (S_LOAD/SRT) read's address and value are wave uniform;
+/// the module broadcasts them through the subgroup's first lane so the page check and the loads
+/// take the driver's scalar path instead of one divergent access per fragment.
+[[nodiscard]] bool ReadyUniformReadsWanted();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.
