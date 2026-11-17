@@ -278,6 +278,47 @@ void TestPerImageWriteGeneration() {
     Check(NoteImageMemo(words_a, usage, false, far), "out-of-range note failed");
     Check(!LookupImage(words_a, usage, false).memo_valid,
           "a memo with an image tag beyond the generation table was trusted");
+
+    // I1 is per image, not per T#: two T#s tagged with the same target are staled together by one
+    // write to it, and a T# on another target is left alone. The notes come after every
+    // registration: a registration queues a sequence and moves the global memo stamp. A target
+    // already written in this test cannot be reused (the write dedup would swallow the second
+    // bump), so the pair gets its own image.
+    const auto words_c = MakeTSharp(0xC000, 64);
+    const auto words_d = MakeTSharp(0xD000, 64);
+    const u32 spec_c = LookupImage(words_c, usage, false).value.spec_key;
+    const u32 spec_d = LookupImage(words_d, usage, false).value.spec_key;
+    Vulkan::V2Ready::RegisterImage(words_c, spec_c, 44u, VideoCore::ImageId(11), false, false);
+    Vulkan::V2Ready::RegisterImage(words_d, spec_d, 45u, VideoCore::ImageId(11), false, false);
+    const auto res_a2 = Vulkan::V2Ready::PreRegisterImageSlot(words_a, spec_a);
+    const auto res_b2 = Vulkan::V2Ready::PreRegisterImageSlot(words_b, spec_b);
+    const auto res_c = Vulkan::V2Ready::PreRegisterImageSlot(words_c, spec_c);
+    const auto res_d = Vulkan::V2Ready::PreRegisterImageSlot(words_d, spec_d);
+    Check(res_c.image_tag != 0 && res_c.image_tag == res_d.image_tag,
+          "two T#s on one image did not carry the same image tag");
+    Check(NoteImageMemo(words_a, usage, false,
+                        FillOf(res_a2, ValueStatus::PublishedEligible, 0)),
+          "re-note A before the shared-target check failed");
+    Check(NoteImageMemo(words_b, usage, false,
+                        FillOf(res_b2, ValueStatus::PublishedEligible, 0)),
+          "re-note B before the shared-target check failed");
+    Check(NoteImageMemo(words_c, usage, false,
+                        FillOf(res_c, ValueStatus::PublishedEligible, 0)),
+          "note C failed");
+    Check(NoteImageMemo(words_d, usage, false,
+                        FillOf(res_d, ValueStatus::PublishedEligible, 0)),
+          "note D failed");
+    Check(LookupImage(words_c, usage, false).memo_valid &&
+              LookupImage(words_d, usage, false).memo_valid,
+          "two memos on one image were not both valid after their notes");
+    Vulkan::V2Ready::NoteWrittenTarget(VideoCore::ImageId(11));
+    Check(!LookupImage(words_c, usage, false).memo_valid,
+          "a write to the shared target left the first T# on it valid");
+    Check(!LookupImage(words_d, usage, false).memo_valid,
+          "a write to the shared target left the second T# on it valid");
+    Check(LookupImage(words_a, usage, false).memo_valid &&
+              LookupImage(words_b, usage, false).memo_valid,
+          "a write to the shared target staled a T# on another image");
 }
 
 /// BB_V2_READY_ADMIT_FAST's front: a thread keeps the derivation of a value it has looked up, the
