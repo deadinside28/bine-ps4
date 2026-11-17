@@ -866,7 +866,7 @@ void Register() {
     const bool record = PassRecord::Enabled();
     // The record admission (both its shadow and its authority mode) fills the draws' user data;
     // the pass record publishes them for S3.
-    const bool admit = admit_shadow || BbGnmShadow::AdmitWanted();
+    const bool admit = admit_shadow || BbGnmShadow::AdmitWanted() || record;
     // The port task channel exists for the key comparison and the pool's pass class; the
     // pass-only mode keeps its old stream and does not take the ring lock on the command
     // processor's thread. The admission needs the extended stage state (stage_mode) as well.
@@ -882,10 +882,11 @@ void Register() {
                                                : "skip (BB_PASS_RECORD_DECIDE)")
                        : "off",
                 admit_shadow ? "shadow (BB_V2_READY_ADMIT_RECORD)"
-                             : (admit ? "user data on (BB_V2_READY_ADMIT_RECORD)" : "off"));
+                             : (admit ? "on (the record admission or the pass record)" : "off"));
 }
 
-void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::Regs& regs) {
+void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::Regs& regs,
+                    bool special) {
     if (!Enabled()) {
         return;
     }
@@ -912,7 +913,7 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         entry.ready = graphics->UsesReady() ? 1 : 0;
         entry.flags = (graphics->VertexPulled() ? 1 : 0) | (graphics->UsesTable() ? 2 : 0) |
                       (graphics->UsesReadyImages() ? 4 : 0) | (vs == nullptr ? 8 : 0);
-        if (ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled()) {
+        if (ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled() || PassRecord::Enabled()) {
             // The key of the pipeline stage B actually picked: the oracle of the comparison.
             entry.key = graphics->GetGraphicsKey();
             entry.has_key = 1;
@@ -978,7 +979,7 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
             const u64 key_hash =
                 entry.has_key != 0 ? std::hash<GraphicsPipelineKey>{}(entry.key) : 0;
             PassRecord::NoteStageBDraw(entry.pipeline, key_hash, entry.has_key != 0,
-                                       entry.ready != 0, packet, stamp, begins);
+                                       entry.ready != 0, packet, stamp, begins, special);
         }
         counters.b_cycles += __rdtsc() - t0;
         const u64 total = b_draws_total.fetch_add(1, std::memory_order_relaxed) + 1;
