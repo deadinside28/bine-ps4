@@ -224,7 +224,8 @@ u64 PipelineCache::FetchDrawSpec(const Shader::Gcn::FetchShaderData* fetch) {
 void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u64 ps_spec,
                                         u64 fetch, const GraphicsPipeline* pipeline, u32 vs_perm,
                                         u32 ps_perm, bool motion, u64 table_formats,
-                                        bool ready_checked, bool gnm_ready_checked) {
+                                        bool ready_checked, bool gnm_ready_checked,
+                                        u64 vs_v2_state, u64 ps_v2_state) {
     RememberedVariant* slot = nullptr;
     for (size_t way = 0; way < RememberedDrawVariants; ++way) {
         RememberedVariant& candidate = header.variants[way];
@@ -260,6 +261,8 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .motion = u8(motion),
              .table_formats = table_formats,
              .pub_gen = ReadyPublishGeneration(header.vs, header.ps),
+             .vs_v2_state = vs_v2_state,
+             .ps_v2_state = ps_v2_state,
              .ready_checked = pipeline->UsesReady() || ready_checked,
              .gnm_ready_checked = pipeline->UsesReady() || gnm_ready_checked};
     if (pipeline->UsesReady()) {
@@ -521,7 +524,9 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     // once, whose Ready module and draw-time gate decide (the gate re-asks the
                     // admission; the flag off adds only the cached bool).
                     if (PlainUpgradeWanted() &&
-                        PlainUpgradeDue(v.pub_gen, ReadyPublishGeneration(h.vs, h.ps))) {
+                        (PlainUpgradeDue(v.pub_gen, ReadyPublishGeneration(h.vs, h.ps)) ||
+                         PlainUpgradeAdmissionOpen(*v.pipeline, v.vs_v2_state, v.ps_v2_state,
+                                                   profile.sparse_page_shift))) {
                         ++remembered_misses;
                         ++plain_upgrade_misses;
                         return nullptr;
@@ -666,7 +671,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             if (have_spec) {
                 RememberDrawVariant(h, vs_spec, ps_spec, fetch_spec, chosen->pipeline, vs_perm,
                                     ps_perm, motion, table_formats, chosen->ready_checked,
-                                    chosen->gnm_ready_checked);
+                                    chosen->gnm_ready_checked, chosen->vs_v2_state,
+                                    chosen->ps_v2_state);
             }
             return chosen->pipeline;
         }
@@ -814,7 +820,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         const u64 ps_spec = ps_prog != nullptr ? StageDrawSpec(ps_prog->info, nullptr) : 0;
         const u64 fetch_spec = FetchDrawSpec(Shader::Gcn::ParseFetchShaderRef(vs_prog->info));
         RememberDrawVariant(*header, vs_spec, ps_spec, fetch_spec, pipeline, vs_perm, ps_perm,
-                            motion, table_formats, ready_checked, gnm_ready_checked);
+                            motion, table_formats, ready_checked, gnm_ready_checked, vs_v2_state,
+                            ps_v2_state);
     }
     const size_t entry_set = PermEntrySet(select_key, vs_perm, ps_perm, motion);
     const size_t entry_base = entry_set * RememberedEntryWays;

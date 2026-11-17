@@ -11,6 +11,7 @@
 namespace Vulkan {
 
 struct Program;
+class GraphicsPipeline;
 
 /// BB_V2_READY_PLAIN_UPGRADE=1 (read once; default off). False costs one cached-bool check per
 /// remembered draw and no publication lookup.
@@ -27,5 +28,13 @@ inline bool PlainUpgradeWanted() {
 /// True when a Ready variant was published since `seen` was taken. Then `seen` names the current
 /// generation, so the caller runs the full selection once and the next hit is cheap again.
 bool PlainUpgradeDue(u64& seen, u64 current);
+
+/// True when this draw's own admission slot already names every v2 stage of a plain pipeline that
+/// carries the gnm_unadmitted refusal: the full selection can then take the cached Ready variant
+/// and its gate passes. This is the per-draw half of the upgrade (the publication generation
+/// above catches the other order: a Ready variant published after the plain pipeline was
+/// remembered); the probe does not count as an admission refusal.
+[[nodiscard]] bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_v2_state,
+                                             u64 ps_v2_state, u32 page_shift);
 
 } // namespace Vulkan
