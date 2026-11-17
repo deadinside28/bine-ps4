@@ -101,6 +101,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .page_cache = ShaderV2::ReadyPageCacheWanted(),
         .srt_direct = ShaderV2::ReadySrtDirectWanted(),
         .typed_fast = ShaderV2::ReadyTypedFastWanted(),
+        .srt_hoist = ShaderV2::ReadySrtHoistWanted(),
         .cost = ShaderV2::ReadyCostMode(),
         .tsharp_index = V2Ready::IndexUsable(),
         .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
