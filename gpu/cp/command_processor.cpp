@@ -41,6 +41,7 @@
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
+#include "shim/gnm_fold_record.h"
 #include "shim/gnm_state.h"
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
@@ -457,6 +458,11 @@ void CommandProcessor::Run(std::stop_token stop) {
     thread_id = std::this_thread::get_id();
     thread_tid = u32(gettid());
 
+    // BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1: the fold publishes the
+    // admission and the wait must come before the Ready publication. Pure env (no capture state):
+    // with the capture off the wait is a no-op, so the order is unchanged for every other run.
+    const bool record_admission = BbGnmReady::RecordAdmissionWanted();
+
     while (!stop.stop_requested()) {
         WaitForWork(stop);
         if (stop.stop_requested()) {
@@ -476,6 +482,13 @@ void CommandProcessor::Run(std::stop_token stop) {
                 }
                 work = queue.works.front().get();
             }
+            if (current_queue == GfxQueueId && record_admission) {
+                // BB_V2_READY_SCAN_OFF_CAPTURED: the fold publishes this submission's admission
+                // verdicts and PreRegisters the values they name, so the wait comes before the
+                // Ready publication (which drains them) and before the submission's first packet.
+                // The scanned path does its PreRegister on the submitter, i.e. before this block.
+                BbGnmShadow::WaitSubmission(work->stamp);
+            }
             if (!work->started) {
                 // Tasks the port queues before this submission (dead images, new guest work,
                 // Ready publication) come before its first packet in the recorded stream.
@@ -493,7 +506,7 @@ void CommandProcessor::Run(std::stop_token stop) {
                 last_decoded = work;
                 BbTimeline::Note(BbTimeline::DecodeBegin, u64(current_queue), decoded_total);
             }
-            if (current_queue == GfxQueueId) {
+            if (current_queue == GfxQueueId && !record_admission) {
                 // The capture's records are published by the fold; the decode reads them at the
                 // draws. Waiting here keeps the queue worker off the game thread.
                 BbGnmShadow::WaitSubmission(work->stamp);
@@ -703,6 +716,13 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         // submitter) for as long as a whole command buffer takes to walk.
         std::scoped_lock order_lock{submission_order};
         work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
+        // Once: BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1 hand the fold the
+        // record admission's callbacks. Installed before the submission that first uses them.
+        static const bool fold_installed = [] {
+            BbGnmShadow::InstallFoldRecordHooks();
+            return true;
+        }();
+        (void)fold_installed;
         BbGameAsync::ObserveSubmission(
             dcb.data(), dcb.size(),
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),

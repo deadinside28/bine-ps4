@@ -3,6 +3,7 @@
 // bbport: the libGnm draw-state shadow (BB_GNM_SHADOW) without a game or a GPU: the setters'
 // arguments become a state block, and CompareDraw checks it against a synthetic register file.
 #include "shim/gnm_state.h"
+#include "shim/gnm_fold_record.h"
 #include "shim/gnm_record_table.h"
 
 #include <array>
@@ -10,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <vector>
 
 // The test links gnm_state.cpp without the hook layer; the writer attribution is not under test.
 namespace BbGnmHooks {
@@ -44,6 +47,10 @@ struct Args {
         value[5] = 0;
     }
 };
+
+/// The pass sink is a plain function pointer; the one test that installs it reaches its recorder
+/// through here.
+void* g_fold_recorder = nullptr;
 
 } // namespace
 
@@ -229,6 +236,107 @@ int main() {
         Check(stats.submissions == 4 && stats.uncaptured == 3,
               "the submission notes count the uncaptured ones");
         RecordTable::Reset();
+    }
+
+    // ---- BB_V2_READY_SCAN_OFF_CAPTURED: the fold publishes the verdict before the pass record --
+    //
+    // The Ready module is not linked here (it is installed by the command processor), so the two
+    // callbacks are recorders: what is under test is the fold's order and the value it hands to
+    // PublishPassDraw (draw.ready), not the admission itself.
+    {
+        setenv("BB_GNM_READY_CAPTURE", "shadow", 1);
+        setenv("BB_V2_READY_ADMIT_RECORD", "1", 1);
+        // The fold must run inline for the order to be the submission's: an inherited async queue
+        // would move it to a worker and make these checks a race.
+        unsetenv("BB_GNM_READY_CAPTURE_ASYNC");
+        Init(nullptr, 0);
+        Check(CaptureFoldsWords(), "the v2 fold is on for BB_GNM_READY_CAPTURE=shadow");
+
+        struct Recorder {
+            bool admit = true;
+            int order[16]{};
+            int count = 0;
+            bool last_ready = false;
+            int publishes = 0;
+            bool saw_captured = false;
+            int notes = 0;
+            std::array<u32, 4> ps_words{};
+            u32 ps_valid = 0;
+        } recorder;
+
+        const FoldRecordHooks hooks{
+            +[](void* ctx, u64, u64, const BbResources::RecordedDrawState&) noexcept -> bool {
+                auto& r = *static_cast<Recorder*>(ctx);
+                r.order[r.count++] = 1;
+                ++r.publishes;
+                return r.admit;
+            },
+            +[](void* ctx, bool captured, const FoldContext& mirror, const u32*, u32, u64, u64) noexcept {
+                auto& r = *static_cast<Recorder*>(ctx);
+                r.order[r.count++] = 3;
+                r.saw_captured = captured;
+                ++r.notes;
+                if (mirror.ps_valid != 0) {
+                    r.ps_words[0] = mirror.ps_words[0];
+                    r.ps_words[1] = mirror.ps_words[1];
+                }
+                r.ps_valid = mirror.ps_valid;
+            },
+            &recorder,
+        };
+        SetFoldRecordHooks(&hooks);
+        SetPassSink(
+            +[](const PassDraw& draw) {
+                // The recorder is file-static for the plain C sink: one test, one instance.
+                if (auto* r = static_cast<Recorder*>(g_fold_recorder)) {
+                    r->order[r->count++] = 2;
+                    r->last_ready = draw.ready;
+                }
+            },
+            nullptr);
+
+        const auto put = [](std::vector<u32>& out, u32 header, std::initializer_list<u32> body) {
+            out.push_back(header | (u32(body.size() - 1) << 16));
+            out.insert(out.end(), body.begin(), body.end());
+        };
+        const auto sh_regs = [](std::vector<u32>& out, u32 first, std::initializer_list<u32> v) {
+            out.push_back(0xC0000000u | (u32(v.size()) << 16) | (0x76u << 8));
+            out.push_back(first);
+            out.insert(out.end(), v.begin(), v.end());
+        };
+        std::vector<u32> words;
+        put(words, 0xC0000000u | (0x12u << 8), {0}); // CLEAR_STATE
+        sh_regs(words, 0x2C48, {0x0FE00100u, 0, 0x00C00000u, 0x00000010u}); // VS program
+        sh_regs(words, 0x2C08, {0x0FE00200u, 0, 0x00C00000u, 0x00000010u}); // PS program
+        put(words, 0xC0000000u | (0x2Du << 8), {5, 2}); // DRAW_INDEX_AUTO
+        const u64 base = reinterpret_cast<u64>(words.data());
+
+        g_fold_recorder = &recorder;
+        ObserveSubmission(words.data(), u32(words.size()), base, 201);
+        g_fold_recorder = nullptr;
+        Check(recorder.count == 3 && recorder.order[0] == 1 && recorder.order[1] == 2 &&
+                  recorder.order[2] == 3,
+              "the fold published the verdict before the draw's pass record and noted the "
+              "submission last");
+        Check(recorder.publishes == 1 && recorder.last_ready,
+              "an admitted verdict did not reach draw.ready");
+        Check(recorder.notes == 1, "the fold did not note the submission");
+        Check(recorder.saw_captured,
+              "the fold noted a submission whose record it published as uncaptured");
+        Check((recorder.ps_valid & 1u) != 0 && recorder.ps_words[0] == 0x0FE00200u,
+              "the fold's mirror context does not carry the submission's fragment program");
+
+        recorder.admit = false;
+        recorder.count = 0;
+        g_fold_recorder = &recorder;
+        ObserveSubmission(words.data(), u32(words.size()), base, 202);
+        g_fold_recorder = nullptr;
+        Check(recorder.count == 3 && recorder.order[0] == 1 && recorder.order[1] == 2,
+              "a refused verdict skipped the publication order");
+        Check(!recorder.last_ready, "a refused verdict still marked the draw Ready");
+
+        SetFoldRecordHooks(nullptr);
+        SetPassSink(nullptr, nullptr);
     }
 
     std::printf("gnm-state-test: PASS\n");
