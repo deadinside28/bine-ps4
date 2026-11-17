@@ -29,12 +29,18 @@ inline bool PlainUpgradeWanted() {
 /// generation, so the caller runs the full selection once and the next hit is cheap again.
 bool PlainUpgradeDue(u64& seen, u64 current);
 
+/// True when a per-draw admission probe should run for this plain variant: the draw holds an
+/// admission slot and it is not the one the last probe ran on (`asked` is updated, so the same
+/// slot is never asked twice; a refused slot is memoized the same as an open one).
+bool PlainUpgradeAdmissionDue(u64& asked, u64 slot_seq);
+
 /// True when this draw's own admission slot already names every v2 stage of a plain pipeline that
 /// carries the gnm_unadmitted refusal: the full selection can then take the cached Ready variant
 /// and its gate passes. This is the per-draw half of the upgrade (the publication generation
 /// above catches the other order: a Ready variant published after the plain pipeline was
-/// remembered); the probe does not count as an admission refusal.
-[[nodiscard]] bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_v2_state,
-                                             u64 ps_v2_state, u32 page_shift);
+/// remembered); the probe does not count as an admission refusal. The gate states are the ones
+/// the variant remembered (V2Ready::StageState), so a plain hit only compares them.
+[[nodiscard]] bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_gate_state,
+                                             u64 ps_gate_state);
 
 } // namespace Vulkan

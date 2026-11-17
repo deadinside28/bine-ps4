@@ -2251,6 +2251,10 @@ bool ProbeStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
     return matched;
 }
 
+u64 AdmittedSlotSeq() noexcept {
+    return HasAdmittedDraw() ? tls_seq : 0;
+}
+
 Summary GetSummary() noexcept {
     const BbGnmReadyQueue::Stats queue = BbGnmReadyQueue::GetStats();
     return Summary{
@@ -2350,6 +2354,37 @@ void Report() noexcept {
     }
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();
+}
+
+void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages) noexcept {
+    static thread_local DrawSlot slot;
+    slot.seq.store(1, std::memory_order_relaxed);
+    slot.cmdptr = 0;
+    slot.stamp = 0;
+    slot.invalidation_epoch = 0;
+    slot.gpu_write_seq = 0;
+    slot.required_seq = 0;
+    slot.chunk_epoch = 0;
+    slot.chunk_count = 0;
+    const u32 count = static_cast<u32>(std::min<std::size_t>(stages.size(), kMaxAdmittedPerDraw));
+    slot.admitted_count = count;
+    for (u32 i = 0; i < count; ++i) {
+        slot.admitted[i] = AdmittedStage{
+            .pgm_hash = stages[i].pgm_hash,
+            .stage_state = stages[i].stage_state,
+            .ready_fetch = stages[i].ready_fetch,
+            .sw_stage = stages[i].sw_stage,
+            .flags = stages[i].flags,
+            .mrt_mask = stages[i].mrt_mask,
+        };
+    }
+    slot.seq.store(2, std::memory_order_release);
+    tls_slot = &slot;
+    tls_seq = 2;
+}
+
+void ClearAdmittedStagesForTest() noexcept {
+    EndDraw();
 }
 
 void ResetForTest() noexcept {

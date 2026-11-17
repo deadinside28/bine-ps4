@@ -8,7 +8,6 @@
 #include "render/pipeline.h"
 #include "render/pipeline_cache.h"
 #include "render/shader_v2.h"
-#include "render/v2_ready_gate.h"
 #include "shader/info.h"
 
 namespace Vulkan {
@@ -29,8 +28,16 @@ bool PlainUpgradeDue(u64& seen, u64 current) {
     return true;
 }
 
-bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_v2_state,
-                               u64 ps_v2_state, u32 page_shift) {
+bool PlainUpgradeAdmissionDue(u64& asked, u64 slot_seq) {
+    if (slot_seq == 0 || slot_seq == asked) {
+        return false;
+    }
+    asked = slot_seq;
+    return true;
+}
+
+bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_gate_state,
+                               u64 ps_gate_state) {
     // Only the admission refusal can be lifted by this draw's slot: a module or memory refusal
     // has no Ready variant to take, and the draw-time gates are asked by the full selection.
     if (pipeline.UsesReady() || pipeline.ReadyRefusal() != ShaderV2::ReadyRefusal::GateGnm) {
@@ -38,21 +45,19 @@ bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_v2_state
     }
     // A Ready pair needs both stages admitted; one stage that is not is the refusal the next
     // selection would record, and re-asking on it every draw would be the hot-path cost this
-    // upgrade exists to avoid. A stage without a v2 state (the module found none) is skipped.
+    // upgrade exists to avoid. A stage without a state (the module found none) is skipped.
     bool probed = false;
     for (const auto* stage : pipeline.GetStages()) {
         if (stage == nullptr) {
             continue;
         }
         const u32 sw_stage = u32(stage->sw_stage);
-        const u64 raw = sw_stage == u32(Shader::SwStage::Vertex)      ? vs_v2_state
-                      : sw_stage == u32(Shader::SwStage::Fragment)    ? ps_v2_state
-                                                                     : 0;
-        if (raw == 0) {
+        const u64 state = sw_stage == u32(Shader::SwStage::Vertex)      ? vs_gate_state
+                        : sw_stage == u32(Shader::SwStage::Fragment)    ? ps_gate_state
+                                                                       : 0;
+        if (state == 0) {
             continue;
         }
-        const u64 state = V2Ready::StageState(raw, page_shift, ShaderV2::ReadyImagesWanted(),
-                                              ShaderV2::ReadyVerifyWanted());
         if (!BbGnmReady::ProbeStageAdmitted(sw_stage, stage->pgm_hash, state)) {
             return false;
         }
