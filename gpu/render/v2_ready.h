@@ -94,9 +94,10 @@ void Shutdown() noexcept;
 [[nodiscard]] u64 PublishedSeq() noexcept;
 [[nodiscard]] bool IsPublishedSeqCovered(u64 required_seq) noexcept;
 [[nodiscard]] u64 InvalidationEpoch() noexcept;
-/// I1: a written render target stales the by-value registry's memos of the T#s tagged with that
-/// image, and only those (NoteWrittenTarget bumps the image's write generation, which
-/// PreRegisterImageSlot returns with the answer).
+// I1: a written render target stales the by-value registry's memos of the T#s tagged with that
+// image, and only those (NoteWrittenTarget bumps the image's write generation, which
+// PreRegisterImageSlot returns with the answer).
+
 /// The admission/registration sequence: changes whenever a new T#/S# is queued or a dirty bucket
 /// gets its first sequence. A memo recorded at another sequence is not reused.
 [[nodiscard]] u64 RegistrationSeq() noexcept;
