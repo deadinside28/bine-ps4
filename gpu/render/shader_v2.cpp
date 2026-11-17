@@ -826,6 +826,11 @@ bool ReadySrtDirectWanted() {
     return on;
 }
 
+bool ReadySrtHoistWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_SRT_HOIST"); }();
+    return on;
+}
+
 bool ReadyTypedFastWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_FAST"); }();
     return on;

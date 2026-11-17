@@ -226,6 +226,11 @@ enum class ReadyResourceDetail : u8 {
 /// 16-byte chunk (one page walk) instead of one page walk and one 4-byte load per dword.
 [[nodiscard]] bool ReadySrtDirectWanted();
 
+/// BB_V2_READY_SRT_HOIST: an SRT word read at several places of a Ready module is read once in
+/// the entry block (when its base is an entry value, i.e. user data with no data dependency)
+/// and every later use reuses the value; one page check and load instead of one per use.
+[[nodiscard]] bool ReadySrtHoistWanted();
+
 /// BB_V2_READY_TYPED_FAST: a Ready typed element (TBUFFER_LOAD_FORMAT_* / pulled vertex) is
 /// read as one 16-byte-aligned chunk, two when it straddles the chunk, behind one readable
 /// guard instead of one 4-byte read per dword (plus one for an unaligned element).
