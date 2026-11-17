@@ -13,6 +13,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/shader_v2.h"
 #include "resources/ready_bindless_index.h"
+#include "resources/ready_index_memo.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/v2/plan/plan.h"
 #include "shim/bbport_toggles.h"
@@ -35,8 +36,14 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
     // BB_SECTIONS=1: the walk's split, published once per draw (the parts are disjoint, their
     // sum plus the fixed setup is the call's own cost).
     const bool timed = V2Ready::CpuEnabled();
+    const bool memo_on = V2Ready::IndexMemoWanted();
     std::array<u64, V2Ready::IndexPartCount> parts{};
     u64 entries = 0;
+    u64 memo_hits = 0;
+    u64 memo_stale = 0;
+    u64 local_pushed = 0;
+    u64 local_fallback = 0;
+    std::array<u64, 3> local_fb{}; ///< resolve, match, no mirror entry
     const auto note_part = [&](u32 part, u64 start) {
         if (timed) {
             parts[part] += __rdtsc() - start;
@@ -91,28 +98,74 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                 // A Ready module reads every sampled image and sampler through the set-1 arrays
                 // (its translator runs with bindless off, so DescriptorBinding::bindless says
                 // nothing here); the hash lookup it replaces is exactly what this index avoids.
+                const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
                 u32 spec_key = 0;
+                // BB_V2_READY_INDEX_MEMO: this thread's answer for the same value, in front of
+                // the match and the mirror's lock.
+                V2Ready::IndexAnswer memo{};
+                V2Ready::IndexMemoResult memo_state = V2Ready::IndexMemoResult::Miss;
                 const u64 match_start = timed ? __rdtsc() : 0;
-                if (image) {
-                    u8 bindless_kind = 0;
-                    bool is_null = false;
-                    matched = ShaderV2::MatchReadyImageSlot(
-                        std::span<const u32, 8>{words}, descriptor.usage, force_degamma,
-                        spec_key, bindless_kind, is_null);
+                if (memo_on) {
+                    memo_state = image ? V2Ready::RecallImageIndex(words, descriptor.usage,
+                                                                   force_degamma, epoch, memo)
+                                       : V2Ready::RecallSamplerIndex(
+                                             s4, descriptor.usage, descriptor.sampler_edits,
+                                             epoch, memo);
+                }
+                if (memo_state == V2Ready::IndexMemoResult::Miss) {
+                    if (image) {
+                        u8 bindless_kind = 0;
+                        bool is_null = false;
+                        matched = ShaderV2::MatchReadyImageSlot(
+                            std::span<const u32, 8>{words}, descriptor.usage, force_degamma,
+                            spec_key, bindless_kind, is_null);
+                    } else {
+                        bool is_null = false;
+                        matched = ShaderV2::MatchReadySamplerSlot(
+                            s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null);
+                    }
                 } else {
-                    const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
-                    bool is_null = false;
-                    matched = ShaderV2::MatchReadySamplerSlot(
-                        s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null);
+                    // Hit or IndexStale: the derivation was remembered, and a stale index still
+                    // means the value did match (a remembered non-match is always a hit).
+                    matched = true;
+                    spec_key = memo.spec_key;
                 }
                 note_part(V2Ready::IndexMatch, match_start);
                 if (matched) {
                     const u64 lookup_start = timed ? __rdtsc() : 0;
-                    if (image) {
-                        resolved = V2Ready::LookupImageIndex(words, spec_key, epoch, index);
+                    if (memo_state == V2Ready::IndexMemoResult::Hit) {
+                        index = memo.index;
+                        resolved = index != Shader::AbiV2::ReadyNoIndex;
                     } else {
-                        const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
-                        resolved = V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                        const u64 generation = memo_on ? V2Ready::IndexGeneration() : 0;
+                        if (image) {
+                            resolved = V2Ready::LookupImageIndex(words, spec_key, epoch, index);
+                        } else {
+                            resolved =
+                                V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                        }
+                        if (memo_on) {
+                            const V2Ready::IndexAnswer answer{
+                                .matched = matched,
+                                .spec_key = spec_key,
+                                .index = resolved ? index : Shader::AbiV2::ReadyNoIndex};
+                            if (image) {
+                                V2Ready::RememberImageIndex(words, descriptor.usage,
+                                                            force_degamma, epoch, generation,
+                                                            answer);
+                            } else {
+                                V2Ready::RememberSamplerIndex(
+                                    s4, descriptor.usage, descriptor.sampler_edits, epoch,
+                                    generation, answer);
+                            }
+                        }
+                    }
+                    if (timed && memo_on) {
+                        if (memo_state == V2Ready::IndexMemoResult::Hit) {
+                            memo_hits += 1;
+                        } else if (memo_state == V2Ready::IndexMemoResult::IndexStale) {
+                            memo_stale += 1;
+                        }
                     }
                     note_part(V2Ready::IndexLookup, lookup_start);
                 }
@@ -124,22 +177,31 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                 index = Shader::AbiV2::ReadyNoIndex;
             }
             const u64 stats_start = timed ? __rdtsc() : 0;
-            switch (reason) {
-            case 0: break;
-            case 1:
-                BbStats::v2_ready_index_fb_resolve.fetch_add(1u, std::memory_order_relaxed);
-                break;
-            case 2:
-                BbStats::v2_ready_index_fb_match.fetch_add(1u, std::memory_order_relaxed);
-                break;
-            default:
-                BbStats::v2_ready_index_fb_lookup.fetch_add(1u, std::memory_order_relaxed);
-                break;
+            if (memo_on) {
+                // One add per draw instead of two per entry: the same counters, published once.
+                local_pushed += resolved ? 1u : 0u;
+                local_fallback += resolved ? 0u : 1u;
+                if (reason != 0) {
+                    ++local_fb[reason - 1];
+                }
+            } else {
+                switch (reason) {
+                case 0: break;
+                case 1:
+                    BbStats::v2_ready_index_fb_resolve.fetch_add(1u, std::memory_order_relaxed);
+                    break;
+                case 2:
+                    BbStats::v2_ready_index_fb_match.fetch_add(1u, std::memory_order_relaxed);
+                    break;
+                default:
+                    BbStats::v2_ready_index_fb_lookup.fetch_add(1u, std::memory_order_relaxed);
+                    break;
+                }
+                BbStats::v2_ready_index_pushed.fetch_add(resolved ? 1u : 0u,
+                                                         std::memory_order_relaxed);
+                BbStats::v2_ready_index_fallback.fetch_add(resolved ? 0u : 1u,
+                                                           std::memory_order_relaxed);
             }
-            BbStats::v2_ready_index_pushed.fetch_add(resolved ? 1u : 0u,
-                                                     std::memory_order_relaxed);
-            BbStats::v2_ready_index_fallback.fetch_add(resolved ? 0u : 1u,
-                                                       std::memory_order_relaxed);
             note_part(V2Ready::IndexStats, stats_start);
             const u32 entry = base + ordinal;
             u32& word = image ? push.image_index[entry / 2u] : push.sampler_index[entry / 2u];
@@ -147,11 +209,20 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
         }
     }
+    if (memo_on && (local_pushed != 0 || local_fallback != 0)) {
+        BbStats::v2_ready_index_pushed.fetch_add(local_pushed, std::memory_order_relaxed);
+        BbStats::v2_ready_index_fallback.fetch_add(local_fallback, std::memory_order_relaxed);
+        BbStats::v2_ready_index_fb_resolve.fetch_add(local_fb[0], std::memory_order_relaxed);
+        BbStats::v2_ready_index_fb_match.fetch_add(local_fb[1], std::memory_order_relaxed);
+        BbStats::v2_ready_index_fb_lookup.fetch_add(local_fb[2], std::memory_order_relaxed);
+    }
     if (timed) {
         for (u32 i = 0; i < u32(V2Ready::IndexPartCount); ++i) {
             V2Ready::index_part_ticks[i].fetch_add(parts[i], std::memory_order_relaxed);
         }
         V2Ready::index_part_entries.fetch_add(entries, std::memory_order_relaxed);
+        V2Ready::index_memo_hits.fetch_add(memo_hits, std::memory_order_relaxed);
+        V2Ready::index_memo_stale.fetch_add(memo_stale, std::memory_order_relaxed);
     }
 }
 } // namespace
