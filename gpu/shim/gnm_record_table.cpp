@@ -58,9 +58,11 @@ struct Table {
 std::atomic<Table*> g_table{nullptr};
 std::mutex g_grow_mutex;
 /// BB_V2_READY_ADMIT_WORKERS: the writers are the pool's threads, not one fold thread. The
-/// seqlock keeps the readers lock-free; this lock keeps two writers from claiming one slot. The
-/// fold publishes a record only from one thread at a time today, so off it is uncontended.
+/// seqlock keeps the readers lock-free; this lock keeps two writers from claiming one slot.
+/// Off, the fold is the only writer (the scan runs before the decode), so Publish skips the
+/// lock: an uncontended futex CAS on every admitted draw is not what the old path paid.
 std::mutex g_publish_mutex;
+std::atomic<bool> g_multi_writer{false};
 std::vector<Table*> g_retired; ///< old tables keep their memory: a reader may still hold one
 
 std::atomic<u64> g_decode_stamp{0};
@@ -202,6 +204,10 @@ std::atomic<u64> g_uncaptured{0};
 
 } // namespace
 
+void SetMultiWriter(bool on) {
+    g_multi_writer.store(on, std::memory_order_relaxed);
+}
+
 bool Publish(const CaptureRecord& record) {
     if (record.packet == 0) {
         // Not a draw packet: count it as a refusal so this counter matches the caller's
@@ -209,7 +215,10 @@ bool Publish(const CaptureRecord& record) {
         g_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    std::scoped_lock publish_lock{g_publish_mutex};
+    std::unique_lock publish_lock{g_publish_mutex, std::defer_lock};
+    if (g_multi_writer.load(std::memory_order_relaxed)) {
+        publish_lock.lock();
+    }
     Table* table = EnsureTable();
     for (;;) {
         const u64 hash = Key(record.packet, record.stamp);
