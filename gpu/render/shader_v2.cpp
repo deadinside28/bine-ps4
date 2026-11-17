@@ -1052,6 +1052,11 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     // into PushData::buf_offsets for a buffer bound below its base address. The vertex range
     // sits above the old backend's, so a mixed pair's old stage cannot alias it.
     u32 buffer_ordinal = 0;
+    // The module bindless arrays count every plan Image (a storage image keeps its entry) and then
+    // every plan Sampler: the same dense ordinal GcnV2::Spirv::OrdinalOf gives a slot, carried so
+    // the admission can name the push-block entry of each T#/S# it resolves.
+    u32 plan_image_ordinal = 0;
+    u32 plan_sampler_ordinal = 0;
     const auto* stage_images = fragment_class && fragment_info != nullptr
                                    ? &fragment_info->images
                                    : (vertex_info != nullptr ? &vertex_info->images : nullptr);
@@ -1067,6 +1072,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         // A plan slot is a global resource index (images and samplers advance it too); the
         // push block's 40 offset bytes and the table row's entries count buffers instead.
         const u32 ordinal = resource.kind == ResourceKind::Buffer ? buffer_ordinal++ : 0;
+        const u32 kind_ordinal =
+            resource.kind == ResourceKind::Image       ? plan_image_ordinal++
+            : resource.kind == ResourceKind::Sampler ? plan_sampler_ordinal++
+                                                     : 0;
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a table pointer in the user data: the module reads the guest range
             // at the SMRD offsets, so the binder needs the pointer's flat index and the extent
@@ -1163,6 +1172,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             ReadyResourceSlot slot{};
             slot.binding = descriptor;
             slot.plan_slot = resource.slot;
+            slot.ordinal = kind_ordinal;
             if (descriptor.kind == DescriptorKind::SampledImage) {
                 slot.expected_spec_key = GcnV2::Spirv::ReadyImageSpecKey(resource, image_spec);
                 slot.bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(resource, image_spec));
