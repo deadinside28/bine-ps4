@@ -261,41 +261,71 @@ bool DirectDrawOp(u32 op) {
     return op == 0x27 || op == 0x2D || op == 0x35;
 }
 
-/// What FilterDrawPasses takes on stage A, read from the recorded registers: a direct draw with
-/// a primitive, no fast-clear/resolve/fmask mode and no depth/stencil copy. Anything else must
-/// not be replayed by the light recorder (S3 refuses the pass instead of drawing it wrong).
-bool PlainDraw(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) {
-    if (!DirectDrawOp(draw.op) || draw.primitive == 0) {
-        return false;
+/// Why a draw does not go through the record's light replay (S3). Counted per report window:
+/// the census shows which register makes a whole game's draw stream unusable for S3.
+enum PlainRefusal : u8 {
+    PlainOk = 0,
+    PlainOp,        ///< not a direct draw opcode the record's replay can name
+    PlainPrimitive, ///< no primitive type in the folded state
+    PlainMode,      ///< fast-clear/resolve/fmask colour operation
+    PlainDepthCopy, ///< DB_RENDER_OVERRIDE asks for a depth copy (mode Disable)
+    PlainStencilCopy,
+    PlainDisplay,   ///< the draw targets the display buffer (the frame's last pass)
+    PlainMotion,    ///< motion vectors feed the upscaler's history
+    PlainStages,    ///< the resolved pipeline has a stage other than VS/PS
+    PlainRefusalCount
+};
+
+const char* PlainRefusalName(u8 refusal) {
+    static constexpr const char* Names[] = {
+        "ok", "op", "primitive", "mode", "depth copy", "stencil copy", "display", "motion",
+        "stages",
+    };
+    static_assert(std::size(Names) == std::size_t(PlainRefusalCount));
+    return refusal < PlainRefusalCount ? Names[refusal] : "?";
+}
+
+/// The first reason PlainDraw refuses the draw (PlainOk: the light recorder takes it).
+u8 PlainRefusalOf(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) {
+    if (!DirectDrawOp(draw.op)) {
+        return PlainOp;
     }
-    const u32 mode = (draw.color_control >> 3) & 7u;
-    if (mode == u32(Gcn::ColorControl::OperationMode::EliminateFastClear) ||
-        mode == u32(Gcn::ColorControl::OperationMode::Resolve) ||
-        mode == u32(Gcn::ColorControl::OperationMode::FmaskDecompress)) {
-        return false;
+    if (draw.primitive == 0) {
+        return PlainPrimitive;
     }
-    if (mode == u32(Gcn::ColorControl::OperationMode::Disable)) {
+    Gcn::ColorControl control{};
+    std::memcpy(&control, &draw.color_control, sizeof(draw.color_control));
+    const Gcn::ColorControl::OperationMode mode = control.mode;
+    if (mode == Gcn::ColorControl::OperationMode::EliminateFastClear ||
+        mode == Gcn::ColorControl::OperationMode::Resolve ||
+        mode == Gcn::ColorControl::OperationMode::FmaskDecompress) {
+        return PlainMode;
+    }
+    if (mode == Gcn::ColorControl::OperationMode::Disable) {
         Gcn::DepthRenderOverride force{};
         std::memcpy(&force, &draw.depth_extra[1], sizeof(force));
         const bool depth_copy = force.force_z_dirty && force.force_z_valid &&
                                 draw.depth[1] != 0 && draw.depth[4] != 0 &&
                                 draw.depth[2] != draw.depth[4];
+        if (depth_copy) {
+            return PlainDepthCopy;
+        }
         const bool stencil_copy = force.force_stencil_dirty && force.force_stencil_valid &&
                                   draw.depth[3] != 0 && draw.depth[5] != 0 &&
                                   draw.depth[3] != draw.depth[5];
-        if (depth_copy || stencil_copy) {
-            return false;
+        if (stencil_copy) {
+            return PlainStencilCopy;
         }
     }
     // The display pass ends the frame (upscaler, frame generation, the jitter phase): stage A
     // never skips it.
     if (draw.color[0] != 0 &&
         FrameCapture::IsDisplayBuffer((u64(draw.color[0]) << 8) & 0xFFFFFFFFFF00ull)) {
-        return false;
+        return PlainDisplay;
     }
     // Motion vectors feed the upscaler's history; the pass record's admission does not exclude
     // them, the light recorder does.
-    return key.key.motion_vectors == 0;
+    return key.key.motion_vectors != 0 ? PlainMotion : PlainOk;
 }
 
 /// The replay installs the recorded user data for the vertex and fragment stages only; a Ready
@@ -343,6 +373,8 @@ struct SkipCounters {
     std::atomic<u64> replay_fail{0}; ///< replay found the slot gone or not pinned
 };
 SkipCounters skip_counters;
+/// Why the record's draws do not reach the light replay (S3): a per-window census.
+std::array<std::atomic<u64>, PlainRefusalCount> plain_refusals{};
 std::mutex skip_mutex; ///< the pin and stage A's per-draw deltas (fold/stage B use ring_mutex)
 std::condition_variable skip_cv; ///< stage A finished (or flushed) the pass a worker waits for
 
@@ -916,9 +948,10 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
         // The admission the draw names is not readable any more (a reused slot): the replay
         // would have no table sequence to admit its draws with.
         entry.draw_class = ClassNoSlot;
-    } else if (!PlainDraw(draw, key)) {
+    } else if (const u8 refusal = PlainRefusalOf(draw, key); refusal != PlainOk) {
         // Indirect/clear/resolve/display/motion: stage A does not hand it to the light recorder,
         // and the whole pass must stay on the ordinary path.
+        plain_refusals[refusal].fetch_add(1, std::memory_order_relaxed);
         entry.draw_class = ClassNotPlain;
     } else {
         entry.key_hash = std::hash<GraphicsPipelineKey>{}(key.key);
@@ -939,6 +972,7 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
             } else if (!found->UsesReady()) {
                 entry.draw_class = ClassNotReadyPipeline;
             } else if (!ReplayableStages(*found)) {
+                plain_refusals[PlainStages].fetch_add(1, std::memory_order_relaxed);
                 entry.draw_class = ClassNotPlain;
             } else {
                 entry.pipeline = reinterpret_cast<u64>(found);
@@ -1268,6 +1302,14 @@ void Report() {
                     (unsigned long long)skip_counters.replay_worker.load(std::memory_order_relaxed),
                     (unsigned long long)skip_counters.replay_sequencer.load(std::memory_order_relaxed),
                     (unsigned long long)skip_counters.replay_fail.load(std::memory_order_relaxed));
+        std::printf("  plain refused:");
+        for (u8 r = PlainOp; r < PlainRefusalCount; ++r) {
+            const u64 n = plain_refusals[r].load(std::memory_order_relaxed);
+            if (n != 0) {
+                std::printf(" %s %llu;", PlainRefusalName(r), (unsigned long long)n);
+            }
+        }
+        std::printf("\n");
     }
     std::fflush(stdout);
 
@@ -1287,6 +1329,9 @@ void Report() {
                           &skip_counters.replay_worker, &skip_counters.replay_sequencer,
                           &skip_counters.replay_fail}) {
         n->store(0, std::memory_order_relaxed);
+    }
+    for (auto& n : plain_refusals) {
+        n.store(0, std::memory_order_relaxed);
     }
 }
 
