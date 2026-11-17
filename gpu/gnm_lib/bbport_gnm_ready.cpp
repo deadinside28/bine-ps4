@@ -2582,6 +2582,31 @@ u64 CurrentRequiredSeq() noexcept {
     return HasAdmittedDraw() ? tls_req_seq : 0;
 }
 
+bool ReadSlotForRecord(u64 guest_draw_addr, u64 submit_stamp, u64& req_seq,
+                       Vulkan::V2Ready::IndexBlock& out) noexcept {
+    req_seq = 0;
+    out = Vulkan::V2Ready::IndexBlock{};
+    if (!Wanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    u64 seq = 0;
+    bool mismatch = false;
+    const DrawSlot* const slot =
+        LookupSlot(guest_draw_addr & kAddressMask, submit_stamp, &seq, &mismatch);
+    if (slot == nullptr) {
+        return false;
+    }
+    const u64 required = slot->required_seq;
+    const Vulkan::V2Ready::IndexBlock block = slot->index;
+    // The seqlock: a slot reused while it was read is not this draw's record.
+    if (slot->seq.load(std::memory_order_acquire) != seq) {
+        return false;
+    }
+    req_seq = required;
+    out = block;
+    return true;
+}
+
 bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
     if (!HasAdmittedDraw()) {
         return false;

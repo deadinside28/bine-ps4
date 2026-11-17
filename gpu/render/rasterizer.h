@@ -111,6 +111,16 @@ public:
               const PreparedDraw* bine_prepared = nullptr, u64 bine_guestDrawAddr = 0,
               u64 bine_submitStamp = 0);
 
+    /// BB_PASS_RECORD_SKIP (render/pass_record.cpp, defined in pass_light.cpp): record one draw
+    /// of a pass replayed from the record. The recorded user data becomes the draw's stage table
+    /// (pass_light.h), then the light recorder (a pool worker) or the ordinary one (the
+    /// sequencer's in-order fallback) records it. `stages` points into the pinned pass.
+    void ReplayRecordedDraw(const GraphicsPipeline* bine_pipeline,
+                            const Shader::Info::UdSnapshot* bine_stages, u32 bine_numStages,
+                            const Vulkan::V2Ready::IndexBlock* bine_index, bool bine_isIndexed,
+                            u32 bine_indexOffset, u64 bine_readyInvEpoch, u64 bine_readyReqSeq,
+                            u64 bine_dynEpoch, bool bine_light);
+
     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
     DrawPreparation& GetDrawPreparation() {
         return *draw_prep;
@@ -612,6 +622,10 @@ private:
                     u64 ready_inv_epoch = 0, u64 ready_req_seq = 0, u64 guest_draw_addr = 0,
                     u64 submit_stamp = 0,
                     const Vulkan::V2Ready::IndexBlock* ready_index = nullptr);
+    /// BB_PASS_RECORD_SKIP (defined in raster_pipe.cpp): stage A sends a certified pass as one
+    /// short marker packet (the pass number in its pipeline word, its dirty register blocks as
+    /// the pass's starting state); the pool worker replays the draws from the record.
+    void PostRecordedPass(u64 bine_pass, u64 bine_guestDrawAddr, u64 bine_submitStamp);
     /// BB_POST_THREAD (render/raster_post_thread.cpp): whether a direct draw may go to the post
     /// thread, the record of one, running a record, and stage A's wait for the queue to run dry
     /// (before anything else it does on PostDraw's state).

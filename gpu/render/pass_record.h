@@ -12,6 +12,11 @@
 
 #include <cstdint>
 
+namespace Gcn {
+union Regs;
+struct RegDirty;
+} // namespace Gcn
+
 namespace BbGnmShadow {
 struct PassDraw;
 struct PassEvent;
@@ -21,6 +26,7 @@ struct PassPortTask;
 namespace Vulkan {
 
 class PipelineCache;
+class Rasterizer;
 
 namespace ReadyKeyShadow {
 struct RecordKey;
@@ -28,10 +34,47 @@ struct RecordKey;
 
 namespace PassRecord {
 
-/// BB_PASS_RECORD_DECIDE (read once): "shadow" (S2) or "1" (S3, not implemented yet).
+/// BB_PASS_RECORD_DECIDE (read once): "shadow" (S2) or "1" (S3). BB_PASS_RECORD_SKIP=1 also
+/// turns S3 on; =shadow only builds and compares the record.
 [[nodiscard]] bool Enabled();
-/// "=shadow": the record is built and compared; the draw path is unchanged.
+/// "=shadow" (or no skip flag): the record is built and compared; the draw path is unchanged.
 [[nodiscard]] bool Shadow();
+/// S3: stage A may skip a certified pass and the pool worker replays it from the record.
+[[nodiscard]] bool SkipEnabled();
+/// BB_PASS_RECORD_MAX=N: certified passes skipped per frame (0 = no limit).
+[[nodiscard]] std::uint32_t MaxPasses();
+/// BB_PASS_RECORD_TASKS=1: passes beginning after a task may be skipped too.
+[[nodiscard]] bool TasksAllowed();
+
+enum class SkipAction : std::uint8_t {
+    None,    ///< the draw takes the ordinary stage A path
+    Marker,  ///< the first draw of a certified pass: stage A sends the marker packet
+    Draw,    ///< another skipped draw of the pinned pass (per-draw register delta recorded)
+    Refused, ///< the pass looked certified but the pin or the budget refused it
+};
+
+struct SkipDecision {
+    SkipAction action = SkipAction::None;
+    std::uint64_t pass = 0; ///< the record's pass number (Marker/Draw)
+};
+
+/// Stage A, before selecting the pipeline: pin the certified pass and take the current draw's
+/// register delta. `epoch` is V2Ready::InvalidationEpoch() sampled for this draw. The caller sends
+/// the marker packet on Marker and returns immediately on Draw (leaving `dirty` uncleared).
+[[nodiscard]] SkipDecision SkipDraw(std::uint64_t packet, std::uint64_t stamp,
+                                    const Gcn::Regs& regs, Gcn::RegDirty& dirty,
+                                    std::uint64_t epoch);
+
+/// Stage A: this draw is not part of the pass being skipped (a task, a filtered draw, a record
+/// mismatch). The replay keeps what stage A already skipped and hands the rest back to the
+/// ordinary path; the pool worker waiting for the pass wakes up at once instead of its timeout.
+void FlushOpenSkip();
+
+/// The pool worker (or stage B, for a pass it cannot hand over) records the pinned pass from the
+/// record: per-draw register deltas applied to `regs`, the recorded user data as the draw's
+/// snapshots, then Rasterizer::DrawLight. `light` is the worker's recorder (the sequencer's
+/// fallback records the ordinary way). Releases the pin.
+std::uint32_t Replay(std::uint64_t pass, Rasterizer& rasterizer, Gcn::Regs& regs, bool light);
 
 /// The cache the fold searches; called once from the rasterizer before the first submission.
 void SetCache(PipelineCache* bine_cache);
