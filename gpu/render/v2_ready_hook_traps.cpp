@@ -246,7 +246,7 @@ void Report() {
                 (unsigned long long)span, (unsigned long long)published,
                 clamped != 0 ? " (clamped to one chunk)" : "");
     if (mode == Mode::Shadow) {
-        std::printf("; scan %llu chunks (%llu unique per draw) covered %llu, hook-missing %llu, "
+        std::printf("; scan %llu chunk-visits (%llu distinct) covered %llu, hook-missing %llu, "
                     "hook-late %llu, uncompared %llu; hook before scan avg %.2f us max %.2f us "
                     "(n=%llu); hook-only live chunks %llu",
                     (unsigned long long)scan_calls, (unsigned long long)scan_unique,
