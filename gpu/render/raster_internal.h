@@ -133,6 +133,10 @@ bool IsNoopDraw(const Gcn::Regs& regs, const GraphicsPipeline* pipeline);
 void NoteCrumbReads(Breadcrumbs::Crumb& crumb, const GraphicsPipeline* pipeline,
                     const Gcn::Regs& regs, bool is_indexed, u32 index_offset);
 
+/// BB_PASS_LIGHT_VERTEX=memo: the last light draw's resolved vertex streams (raster_bind_stage.cpp)
+/// are only valid inside the open pool pass, with its buffers, layout and command segment.
+void ResetLightVertexMemo();
+
 /// BB_INPLACE_READ_CHECK=1 (diagnostics): reads the GPU makes of the game's memory when it runs a
 /// draw (stage B bindings not copied by stage A), with the tick they run in; a constant RAM dump
 /// checks after its waits that none over its bytes is still pending (a missed wait).

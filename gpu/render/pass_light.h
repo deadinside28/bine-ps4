@@ -47,6 +47,38 @@ enum class Refusal : std::uint8_t {
 [[nodiscard]] bool Shadow();
 /// BB_PASS_LIGHT=mixed: light every Ready draw, not only those of a whole-Ready pass.
 [[nodiscard]] bool Mixed();
+/// BB_PASS_LIGHT_VERTEX=memo: the light draw reads the V#s from the fetch shader's attributes
+/// (the pass worker has no packet sharps), memoizes the pure layout and reuses the previous
+/// draw's resolved streams while its V#s are byte-identical and the buffer memo still holds.
+[[nodiscard]] bool VertexMemo();
+/// BB_PASS_LIGHT_VERTEX=pull: Ready vertex modules may load their fetch attributes themselves
+/// (V2VertexPull::Wanted), so a light draw binds no vertex streams at all.
+[[nodiscard]] bool VertexPull();
+
+/// BB_PASS_LIGHT_STATS=1: the light draw's phases as rdtsc deltas, printed by Report().
+enum class Stat : std::uint8_t {
+    Targets, ///< reuse of the pass targets / BeginRendering
+    Vertex,  ///< ResolveVertexBuffers + EmitVertexBuffers
+    Index,   ///< ResolveIndexBuffer + EmitIndexBuffer
+    Pushes,  ///< RecordDrawBindings (push constants, descriptors)
+    DynEmit, ///< UpdateDynamicStateForDraw (dynamic state recorded per draw)
+    Count
+};
+[[nodiscard]] bool Stats();
+/// A phase of a light draw: no rdtsc pair unless BB_PASS_LIGHT_STATS=1 and the light path is on.
+struct StatsScope {
+    explicit StatsScope(Stat stat) noexcept;
+    ~StatsScope();
+    StatsScope(const StatsScope&) = delete;
+    StatsScope& operator=(const StatsScope&) = delete;
+private:
+    std::uint64_t start;
+    Stat stat;
+};
+
+/// BB_PASS_LIGHT_VERTEX=memo: a light draw reused the previous draw's vertex binding (hit) or
+/// had to rebuild it (miss, including the first draw of a V# set).
+void NoteVertexMemo(bool hit);
 
 /// The decision on facts: the unit test drives this, the worker fills them from the packet.
 [[nodiscard]] Refusal Decide(bool off, bool shadow, bool mixed, bool pool_worker, bool pass_open,
