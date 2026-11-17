@@ -40,6 +40,7 @@
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
+#include "shim/gnm_fold_profile.h"
 #include "shim/bbport_toggles.h"
 #include "shim/gnm_state.h"
 
@@ -2058,6 +2059,32 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     if (!RecordAdmissionActive() || guest_draw_addr == 0) {
         return false;
     }
+    const bool prof = BbGnmShadow::FoldProfileOn();
+    u64 mark_at = prof ? __rdtsc() : 0;
+    const auto mark = [&](BbGnmShadow::FoldPart part) {
+        if (!prof) {
+            return;
+        }
+        const u64 now = __rdtsc();
+        BbGnmShadow::AddFoldPart(part, now - mark_at);
+        mark_at = now;
+    };
+    if (prof) {
+        // The whole admission input, as a per-input verdict memo would key it.
+        u64 hash = 0xCBF29CE484222325ull;
+        for (const u32 word : draw.ps_ud) {
+            hash = (hash ^ word) * 0x100000001B3ull;
+        }
+        for (const u32 word : draw.vs_ud) {
+            hash = (hash ^ word) * 0x100000001B3ull;
+        }
+        hash = (hash ^ draw.ps_pgm) * 0x100000001B3ull;
+        hash = (hash ^ draw.vs_pgm) * 0x100000001B3ull;
+        hash = (hash ^ (u64(draw.ps_valid) << 32 | draw.ps_lib)) * 0x100000001B3ull;
+        hash = (hash ^ (u64(draw.vs_valid) << 32 | draw.vs_lib)) * 0x100000001B3ull;
+        BbGnmShadow::NoteFoldVerdictInput(hash);
+        mark_at = __rdtsc(); // the hash is the profiler's own cost, not the verdict's
+    }
     const u64 addr = guest_draw_addr & kAddressMask;
     // The scan forgets the address before deciding again: a refused draw must not leave the slot
     // an earlier submission published for the same packet address in the index.
@@ -2077,7 +2104,9 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
 
     const BbResources::StageVariantSource source{&VisitRecordedStages};
     // This is the fold that replaces the scan, so it arms the table chunks as the scan did.
+    mark(BbGnmShadow::kFoldVerdictPre);
     const BbResources::AdmissionVerdict verdict = BbResources::Admit(draw, source, true);
+    mark(BbGnmShadow::kFoldVerdictAdmit);
     if (verdict.admitted_count == 0) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         switch (verdict.reason) {
@@ -2118,10 +2147,12 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     if (!ChunksTrappedAndHold(chunks.chunks.data(), chunks.count, verdict.chunk_epoch) ||
         Vulkan::V2Ready::InvalidationEpoch() != inv_epoch ||
         BbGameAsync::GpuWriteSeq() != gpu_seq || Vulkan::V2Ready::ContextUnavailable()) {
+        mark(BbGnmShadow::kFoldVerdictLate);
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    mark(BbGnmShadow::kFoldVerdictLate);
 
     std::array<AdmittedStage, kMaxAdmittedPerDraw> stages{};
     const u32 count = std::min<u32>(verdict.admitted_count, kMaxAdmittedPerDraw);
@@ -2140,6 +2171,7 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     }
     PublishDrawSlot(addr, submit_stamp, inv_epoch, gpu_seq, verdict.required_seq, chunks,
                     verdict.chunk_epoch, std::span<const AdmittedStage>{stages.data(), count});
+    mark(BbGnmShadow::kFoldVerdictSlot);
     g_record_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
