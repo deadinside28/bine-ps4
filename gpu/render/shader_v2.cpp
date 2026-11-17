@@ -831,6 +831,13 @@ bool ReadyTypedFastWanted() {
     return on;
 }
 
+bool ReadyUniformReadsWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_READS");
+    }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {
