@@ -81,19 +81,19 @@ void Claim(Slot& slot, const CaptureRecord& record) {
     slot.seq.store(seq + 2u, std::memory_order_release);
 }
 
-/// Inserts into a fresh table during growth. Probing walks the whole table: the new capacity is
-/// twice the old one and the old one held at most `capacity` records, so an empty slot always
-/// exists and a live unread record is never dropped on the way.
+/// Inserts into a fresh table during growth with the same probe budget the lookup uses: a record
+/// placed further out would be invisible to Find. With the new capacity twice the old one
+/// (load ≤ 0.5) a failed insert is ~0.5^kProbes per record; it is counted, never silent.
 bool ClaimUnchecked(Table& table, const CaptureRecord& record) {
     const u64 hash = Key(record.packet, record.stamp);
-    for (u32 probe = 0; probe < table.capacity; ++probe) {
+    for (u32 probe = 0; probe < kProbes; ++probe) {
         Slot& slot = table.slots[(hash + probe) & (table.capacity - 1)];
         if (slot.stamp.load(std::memory_order_relaxed) == 0) {
             Claim(slot, record);
             return true;
         }
     }
-    return false; // a full fresh table: impossible while the capacity doubles
+    return false;
 }
 
 CaptureRecord Payload(const Slot& slot) {

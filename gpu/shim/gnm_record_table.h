@@ -33,9 +33,9 @@ namespace RecordTable {
 bool Publish(const CaptureRecord& record);
 
 /// Finds the record for (packet, stamp) and marks it consumed: its slot may then be reused by a
-/// later publish. False when it was never published, belonged to a submission the decoder already
-/// passed, or its slot was reused. A record an earlier execution of the same packet consumed may
-/// still be returned until its slot is reused: a repeated draw compares against it again.
+/// later publish. False when it was never published or its slot was already reused. A record an
+/// earlier execution of the same packet consumed may still be returned until its slot is reused:
+/// a repeated draw compares against it again.
 bool Find(std::uint64_t packet, std::uint64_t stamp, CaptureRecord& out);
 
 /// The command processor is about to decode `stamp`: records of a lower stamp can never be
@@ -67,7 +67,7 @@ struct Stats {
     std::uint64_t consumed = 0;          ///< records found and consumed
     std::uint64_t overwritten_unread = 0; ///< a live unconsumed record was reused (must be 0)
     std::uint64_t refused = 0;           ///< publishes that could not claim a slot
-    std::uint64_t dropped_on_grow = 0;   ///< live records a grow failed to reinsert (must be 0)
+    std::uint64_t dropped_on_grow = 0;   ///< live records a grow could not reinsert (should be 0)
     std::uint64_t submissions = 0;       ///< submissions folded with a record note
     std::uint64_t uncaptured = 0;        ///< of those, not every Ready draw got a record
     std::uint64_t unready = 0;           ///< draws the fold saw before their decision
