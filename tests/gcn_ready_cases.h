@@ -294,6 +294,26 @@ void TestReadySrtDirect() {
                "SRT-direct reads through its helpers");
     }
 
+    // Both readers together: the page cache's entry-block stores must not precede the wide
+    // reader's Function variables (all OpVariables are the first instructions of the block).
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.page_cache = true;
+        mode.srt_direct = true;
+        const bool ok = Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr,
+                                 64, nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "page-cache + SRT-direct Ready module generates: " + error.reason + " " +
+                       error.detail);
+        if (ok) {
+            Expect(Validate(words), "page-cache + SRT-direct Ready module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpFunction), 4,
+                     "main, the word reader, the 16-byte reader and the page-base walk");
+        }
+    }
+
     // The wide read is an inline if, so a read in a loop header must take the header's body
     // label (spirv_control.cpp, CollectControl) and keep the loop structured.
     GcnInst header_load = Make("S_LOAD_DWORDX2", Encoding::SMRD, InstCategory::ScalarMemory);
