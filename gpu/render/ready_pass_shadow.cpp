@@ -977,8 +977,8 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         if (PassRecord::Enabled()) {
             const u64 key_hash =
                 entry.has_key != 0 ? std::hash<GraphicsPipelineKey>{}(entry.key) : 0;
-            PassRecord::NoteStageBDraw(entry.pipeline, key_hash, entry.has_key != 0, packet, stamp,
-                                       begins);
+            PassRecord::NoteStageBDraw(entry.pipeline, key_hash, entry.has_key != 0,
+                                       entry.ready != 0, packet, stamp, begins);
         }
         counters.b_cycles += __rdtsc() - t0;
         const u64 total = b_draws_total.fetch_add(1, std::memory_order_relaxed) + 1;

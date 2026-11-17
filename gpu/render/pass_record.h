@@ -49,7 +49,8 @@ void NotePortTask(const BbGnmShadow::PassPortTask& bine_task);
 /// Stage B thread: the pipeline it picked for the draw and whether the pass began there, a
 /// packet-less (special) draw of the stamp and whether it began a pass, and a task.
 void NoteStageBDraw(std::uint64_t bine_pipeline, std::uint64_t bine_keyHash, bool bine_hasKey,
-                    std::uint64_t bine_packet, std::uint64_t bine_stamp, bool bine_begins);
+                    bool bine_ready, std::uint64_t bine_packet, std::uint64_t bine_stamp,
+                    bool bine_begins);
 void NoteStageBSpecial(std::uint64_t bine_stamp, bool bine_begins);
 void NoteStageBTask();
 
