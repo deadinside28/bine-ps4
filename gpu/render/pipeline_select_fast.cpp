@@ -517,36 +517,55 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             have_spec = true;
             // BB_V2_READY_PLAIN_UPGRADE: a Ready variant and the plain pipeline of the same
             // selection state are remembered in different ways (RememberDrawVariant keeps the
-            // UsesReady kind apart), so the plain one can come first in the way order. A Ready
-            // match of the key wins before the upgrade probes the plain one; otherwise a plain
-            // copy that was upgraded once would shadow its Ready variant and force a full
-            // selection on every hit. Flag off: not scanned, the loop below is unchanged.
+            // UsesReady kind apart), so the plain one can come first in the way order. When a
+            // Ready sibling of the key exists, ask its draw-time gate here instead of probing
+            // the plain copy: the gate names the admission (and every other refusal) of this
+            // draw, and the full selection would not take the sibling anyway while it refuses.
+            // The vertex sharp set is not part of the memo key, so the sibling's ReadyFetchSpec
+            // is compared first; a mismatch means this draw is another specialization.
+            bool skip_upgrade = false;
             if (PlainUpgradeWanted() && !suppress_ready_ && V2Ready::Available()) {
+                RememberedVariant* plain_sibling = nullptr;
+                RememberedVariant* ready_sibling = nullptr;
                 for (size_t variant = 0; variant < RememberedDrawVariants; ++variant) {
                     RememberedVariant& v = h.variants[variant];
-                    if (v.pipeline == nullptr || !v.pipeline->UsesReady() ||
-                        v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
+                    if (v.pipeline == nullptr || v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
                         v.fetch != fetch_spec || v.motion != u8(motion) ||
                         v.table_formats != spec_table_formats) {
                         continue;
                     }
-                    if (v.vs_perm >= h.vs->modules.size() ||
-                        (h.ps != nullptr && v.ps_perm >= h.ps->modules.size())) {
-                        continue;
+                    if (v.pipeline->UsesReady()) {
+                        if (ready_sibling == nullptr) {
+                            ready_sibling = &v;
+                        }
+                    } else if (plain_sibling == nullptr) {
+                        plain_sibling = &v;
                     }
-                    if (!V2Ready::PipelineAllowed(*v.pipeline)) {
-                        continue;
+                }
+                if (plain_sibling != nullptr && ready_sibling != nullptr) {
+                    const auto* fetch = Shader::Gcn::ParseFetchShaderRef(h.vs->info);
+                    const u64 ready_fetch = ReadyFetchSpec(h.vs->info, fetch, nullptr);
+                    if (ready_sibling->ready_fetch == ready_fetch &&
+                        ready_sibling->vs_perm < h.vs->modules.size() &&
+                        (h.ps == nullptr || ready_sibling->ps_perm < h.ps->modules.size()) &&
+                        V2Ready::PipelineAllowed(*ready_sibling->pipeline)) {
+                        RememberedVariant& v = *ready_sibling;
+                        sel.motion = v.motion != 0;
+                        ++remembered_hits;
+                        ++draw_memo_hits;
+                        BbGameAsync::PublishProgram(h.vs->info.pgm_base, h.vs->info,
+                                                    h.vs->modules[v.vs_perm].spec.fetch_shader_data);
+                        if (h.ps != nullptr) {
+                            BbGameAsync::PublishProgram(h.ps->info.pgm_base, h.ps->info,
+                                                        h.ps->modules[v.ps_perm].spec.fetch_shader_data);
+                        }
+                        return v.pipeline;
                     }
-                    sel.motion = v.motion != 0;
-                    ++remembered_hits;
-                    ++draw_memo_hits;
-                    BbGameAsync::PublishProgram(h.vs->info.pgm_base, h.vs->info,
-                                                h.vs->modules[v.vs_perm].spec.fetch_shader_data);
-                    if (h.ps != nullptr) {
-                        BbGameAsync::PublishProgram(h.ps->info.pgm_base, h.ps->info,
-                                                    h.ps->modules[v.ps_perm].spec.fetch_shader_data);
-                    }
-                    return v.pipeline;
+                    // The sibling is another vertex-sharp specialization or its gate refuses
+                    // now: a plain probe would repeat the same refused full selection on every
+                    // hit. The generation check in the loop below still catches a new
+                    // publication, and the gate is asked again on the next hit.
+                    skip_upgrade = true;
                 }
             }
             for (size_t variant = 0; variant < RememberedDrawVariants; ++variant) {
@@ -573,8 +592,9 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     // re-asking the same plain variant.
                     if (PlainUpgradeWanted()) {
                         bool due = PlainUpgradeDue(v.pub_gen, ReadyPublishGeneration(h.vs, h.ps));
-                        if (!due && PlainUpgradeAdmissionDue(v.admit_asked_seq,
-                                                             BbGnmReady::AdmittedSlotSeq())) {
+                        if (!due && !skip_upgrade &&
+                            PlainUpgradeAdmissionDue(v.admit_asked_seq,
+                                                     BbGnmReady::AdmittedSlotSeq())) {
                             ++plain_upgrade_probes;
                             due = PlainUpgradeAdmissionOpen(*v.pipeline, v.vs_gate_state,
                                                             v.ps_gate_state);
