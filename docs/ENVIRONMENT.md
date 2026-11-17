@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (325)
+## Tuning (326)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -405,6 +405,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_IMAGES` | =0/1 (default 1 when BB_V2_READY is active): allow admitted pre-registered sampled images/samplers on Ready draws; =0 restricts Ready to the image-less subset |
 | `BB_V2_READY_SCAN_ASYNC` | =1/on/true (=2 or verify also accepted; default 0, with BB_V2_READY): the command processor's Ready admission scan runs on its own worker thread; the game's submission thread only queues the submission's command buffer (kept alive by the port's per-submission copy) and stage A waits by submission number. =verify: the old synchronous scan stays authoritative and a second, record-only scan on the worker compares the admission decisions; mismatches are counted and printed. With BB_V2_READY_TRAP_TABLES the plain =1 falls back to the synchronous scan: the traps must be armed before the submission returns |
 | `BB_V2_READY_SUBMIT_DEPTH` | =N (default 0, off): before creating the next submission tick, wait until at most N ticks are in flight on the GPU; with a high Ready share this bounds how far the recorder runs ahead, so a guest write's wait for a queued Ready draw stays short (an experiment with BB_V2_READY) |
+| `BB_V2_READY_TRAP_ON_HOOK` | =off/shadow/1 (default off, with BB_V2_READY_TRAP_TABLES): arm the draw's table chunks once per chunk on the intercepted dcb.setPointerInUserData, on the game thread before the submission, instead of on the admission scan for every draw. =shadow arms both ways and compares the chunks the scan armed with the hook's (how many the hook did not cover, the hook-only ones, and how long before the scan the hook armed them); =1 drops the scan's per-draw arm and the hook is the only owner |
 | `BB_V2_READY_TRAP_PAGES` | =0/1 (default 0, with BB_V2_READY_TRAP_TABLES): the trap waits for and lifts the 4 KiB page a write lands on, not the whole 64 KiB chunk (admission still arms every page of the chunk), so a table write the queued draws do not read does not wait |
 | `BB_V2_READY_TRAP_TABLES` | =0/1 (default 0, with BB_V2_READY): a 64 KiB chunk holding the SRT words of a Ready draw (pointed to by intercepted libGnm user data, contents written by the game's own resource cache) is write-trapped under the Table reason; the game's write then waits for the queued Ready draws that read the chunk before it lands, and the next CP scan arms the chunk again, so the draw is admitted instead of cp_rej untrap |
 | `BB_V2_READY_TYPED` | =0/1 (default 0, with BB_V2_READY): a read-only V# whose MTBUF (TBUFFER_LOAD_FORMAT_*) reads carry the data/number format in the instruction becomes Ready; the module decodes dfmt/nfmt/DST_SEL at run time through the guest page table (the decoder shared with BB_V2_READY_VERTEX_PULL). Typed stores/atomics, BUFFER_*_FORMAT_* V#-format reads and formats the v2 path does not lower keep the old path |
