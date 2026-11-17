@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (330)
+## Tuning (331)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -404,6 +404,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_DRAW_POOL` | =shadow (default off): dry run of the Ready draw pool (stage 2b-2a); the libGnm record builds a RecordedPass per pass (signature, start, ordered draws with the GraphicsPipelineKey of the admission slot and the draw arguments), a read-only PipelineCache lookup resolves each key without compiling or waiting, and stage B's pipeline pointer is joined per packet/submission stamp; reports the share of whole passes in the pool's future class, the pipeline-pointer match and the producer/search cost; writes no commands (also turns the Ready pass/key capture on) |
 | `BB_V2_READY_IMAGELESS_CP` | =1 (default 0, with BB_V2_READY): image-less Ready variants are candidates in the command-processor scan as well; the scan checks their SRT roots and publishes the draw slot that the image-less Ready selection already uses |
 | `BB_V2_READY_IMAGES` | =0/1 (default 1 when BB_V2_READY is active): allow admitted pre-registered sampled images/samplers on Ready draws; =0 restricts Ready to the image-less subset |
+| `BB_V2_READY_PAGE_CACHE` | =0/1 (default 0, with BB_V2_READY): the Ready reader resolves a page once and keeps its base in a shader register, and loads the page-table entry as one 64-bit word instead of two 32-bit loads; a hit costs no page-table load and an unmapped page never enters the cache. Values and refusals are unchanged |
 | `BB_V2_READY_PLAIN_UPGRADE` | =1 (default off, with BB_V2_READY): a remembered plain pipeline whose program and stage got a newly published Ready variant re-asks the Ready admission on its next draw (the full selection once, then its Ready gate; no compilation on the hot path) instead of drawing the plain path for the rest of the session; off adds one cached-bool check per remembered draw and changes no selection |
 | `BB_V2_READY_SCAN_ASYNC` | =1/on/true (=2 or verify also accepted; default 0, with BB_V2_READY): the command processor's Ready admission scan runs on its own worker thread; the game's submission thread only queues the submission's command buffer (kept alive by the port's per-submission copy) and stage A waits by submission number. =verify: the old synchronous scan stays authoritative and a second, record-only scan on the worker compares the admission decisions; mismatches are counted and printed. With BB_V2_READY_TRAP_TABLES the plain =1 falls back to the synchronous scan: the traps must be armed before the submission returns |
 | `BB_V2_READY_SCAN_OFF_CAPTURED` | =1 (default 0, needs BB_V2_READY_ADMIT_RECORD=1 and BB_GNM_READY_CAPTURE): the folds' record admission replaces the PM4 scan for a submission the libGnm capture covers; ObserveSubmission walks no words and the fold (gpu/shim/gnm_state.cpp) computes each draw's verdict from the record and publishes the same admission slot the scan did before PublishPassDraw, arming the SRT table chunks (BB_V2_READY_TRAP_TABLES) there; a submission whose record refused a publish falls back to the scan on the fold thread, starting from the mirror the fold's own stitch left. BeginDraw/SlotStillAdmissible are unchanged; off makes every path exactly what it was |
@@ -454,7 +455,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (395)
+## Diagnostics (396)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -816,6 +817,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_READY_B_COUNTERS` | =1 (diagnostic, default 0): per frame-stats window, why V2Ready::PreparePass was called (pass start/pending/epoch), what its steps changed (page table, admissions, dirty tables, barriers), how many passes it ended, and the ns/call of each step |
 | `BB_V2_READY_B_PASS_TRACE` | =1 (diagnostic, default 0): per frame-stats window, how many render passes ended between two Ready draws and the caller of each EndRendering, to tell the game's own transfers and dispatches from the Ready path |
 | `BB_V2_READY_CENSUS` | =1: a periodic census of why draws are not Ready - per-draw gate and program-generation reasons, top programs by draw, and untrap chunks with their SRT words |
+| `BB_V2_READY_COST` | =nopage/nophys/nohash (default off, with BB_V2_READY): diagnostic SPIR-V variants that remove one cost component of the Ready reader for a per-draw GPU-time attribution: =nopage removes the whole guest read (page-table walk and physical load), =nophys keeps the walk and drops the physical load, =nohash replaces the T#/S# lookup with bindless index 0. The variant renders wrong values and is not for play |
 | `BB_V2_READY_LOG` | =1: diagnostic log for BB_V2_READY gate, GPU table updates, and fallback reasons |
 | `BB_V2_READY_NO_WAIT` | =1 (diagnostic, unsafe, with BB_V2_READY_TRAP_TABLES): a table trap lifts without waiting for the queued Ready draws that read the bytes; measures the upper bound of removing every table wait (frames may be corrupt) |
 | `BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE` | =1 (diagnostic, unsafe, with BB_V2_READY_SCAN_ASYNC=1 and BB_V2_READY_TRAP_TABLES): keep the scan on its worker while the table traps are armed only when the worker reaches the submission; profiles and measures the async scan, but a game write in the window is not trapped (the draw's reads are not registered yet, so it would not wait for them either) |
