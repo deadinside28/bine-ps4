@@ -1711,9 +1711,9 @@ bool ConsumeLibSetReg(u64 guest_write_addr) noexcept {
     return taken;
 }
 
-void PublishReadyStage(const StagePublishInfo& info) noexcept {
+bool PublishReadyStage(const StagePublishInfo& info) noexcept {
     if (!info.ready || info.pgm_addr == 0) {
-        return;
+        return false;
     }
     const u64 pgm_addr = info.pgm_addr & kAddressMask;
     PublishedVariant var;
@@ -1742,7 +1742,7 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
             existing = std::move(var);
             NoteLastPublished(pgm_addr, info.sw_stage, info.pgm_hash, info.stage_state,
                               info.mrt_mask);
-            return;
+            return false;
         }
     }
     if (vec.size() >= 8) {
@@ -1751,6 +1751,7 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     vec.push_back(std::move(var));
     NoteLastPublished(pgm_addr, info.sw_stage, info.pgm_hash, info.stage_state, info.mrt_mask);
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,

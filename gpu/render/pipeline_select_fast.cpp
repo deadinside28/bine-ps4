@@ -16,6 +16,7 @@
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "common/hash.h"
 #include "render/pipeline_cache.h"
+#include "render/pipeline_plain_upgrade.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "shader/backend/bindings.h"
@@ -258,6 +259,7 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .ps_perm = ps_perm,
              .motion = u8(motion),
              .table_formats = table_formats,
+             .pub_gen = ReadyPublishGeneration(header.vs, header.ps),
              .ready_checked = pipeline->UsesReady() || ready_checked,
              .gnm_ready_checked = pipeline->UsesReady() || gnm_ready_checked};
     if (pipeline->UsesReady()) {
@@ -297,13 +299,16 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     "hashed\n", (unsigned long long)select_regs->resets,
                     double(select_regs->blocks_seen) / all, double(select_regs->blocks_hashed) / all);
         std::printf("Pipeline selection draw memo: %llu draws took their state's pipeline, %llu "
-                    "missed (BB_PIPELINE_DRAW_MEMO=%d)\n",
+                    "missed (BB_PIPELINE_DRAW_MEMO=%d); plain upgrade re-asks: %llu "
+                    "(BB_V2_READY_PLAIN_UPGRADE=%d)\n",
                     (unsigned long long)draw_memo_hits, (unsigned long long)draw_memo_misses,
-                    DrawMemoMode());
+                    DrawMemoMode(), (unsigned long long)plain_upgrade_misses,
+                    int(PlainUpgradeWanted()));
         select_regs->resets = select_regs->blocks_seen = select_regs->blocks_hashed = 0;
         remembered_why = {};
         remembered_hits = remembered_misses = 0;
         draw_memo_hits = draw_memo_misses = 0;
+        plain_upgrade_misses = 0;
     }
     // A loaded injection may change under a remembered pipeline. Poll the files here too (the
     // scan keeps its own 400 ms throttle; the counter only keeps the clock and the lock off the
@@ -511,6 +516,16 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 if (suppress_ready_ && v.pipeline->UsesReady()) continue;
                 if (!V2Ready::PipelineAllowed(*v.pipeline)) continue;
                 if (!suppress_ready_ && !v.pipeline->UsesReady() && !motion && V2Ready::Available()) {
+                    // BB_V2_READY_PLAIN_UPGRADE: a Ready variant of one of the pair's stages was
+                    // published after this plain pipeline was remembered: run the full selection
+                    // once, whose Ready module and draw-time gate decide (the gate re-asks the
+                    // admission; the flag off adds only the cached bool).
+                    if (PlainUpgradeWanted() &&
+                        PlainUpgradeDue(v.pub_gen, ReadyPublishGeneration(h.vs, h.ps))) {
+                        ++remembered_misses;
+                        ++plain_upgrade_misses;
+                        return nullptr;
+                    }
                     if (!v.ready_checked) {
                         v.ready_checked = true;
                         ++remembered_misses;
@@ -626,6 +641,15 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         if (RememberedEntry* chosen = ready_entry != nullptr ? ready_entry : fallback_entry) {
             if (!suppress_ready_ && !chosen->pipeline->UsesReady() && !motion &&
                 V2Ready::Available()) {
+                // The same re-ask as a remembered variant: a Ready publication of either stage
+                // since this entry was built runs the full selection once (see the variant loop).
+                if (PlainUpgradeWanted() &&
+                    PlainUpgradeDue(chosen->pub_gen,
+                                    ReadyPublishGeneration(chosen->vs, chosen->ps))) {
+                    ++remembered_misses;
+                    ++plain_upgrade_misses;
+                    return nullptr;
+                }
                 if (!chosen->ready_checked) {
                     chosen->ready_checked = true;
                     ++remembered_misses;
@@ -802,6 +826,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
             e.table_formats == table_formats && e.vs_v2_state == vs_v2_state &&
             e.ps_v2_state == ps_v2_state) {
             e.pipeline = pipeline;
+            e.pub_gen = ReadyPublishGeneration(vs_prog, ps_prog);
             e.ready_checked = ready_checked;
             e.gnm_ready_checked = gnm_ready_checked;
             return;
@@ -819,6 +844,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .vs_v2_state = vs_v2_state,
          .ps_v2_state = ps_v2_state,
          .pipeline = pipeline,
+         .pub_gen = ReadyPublishGeneration(vs_prog, ps_prog),
          .ready_checked = ready_checked,
          .gnm_ready_checked = gnm_ready_checked};
 }
