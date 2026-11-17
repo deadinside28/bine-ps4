@@ -55,6 +55,7 @@ extern char** environ;
 #include "render/pipeline_cache.h"
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
+#include "render/pass_record.h"
 #include "render/ready_draw_pool.h"
 #include "render/ready_key_shadow.h"
 #include "render/scheduler.h"
@@ -130,7 +131,8 @@ u64 DrawTarget(const Gcn::Regs& regs) {
 /// (the step 3 oracle); with both flags off this is one cached-bool branch per draw and nothing
 /// else — the Ready path, the admission and the key shadow's fold-time record do not read it.
 bool PairOracleWanted() {
-    static const bool on = ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled();
+    static const bool on =
+        ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled() || PassRecord::Enabled();
     return on;
 }
 } // namespace
