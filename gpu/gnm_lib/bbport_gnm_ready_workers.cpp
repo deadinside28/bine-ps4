@@ -50,6 +50,9 @@ struct SubmissionJobs {
     bool refused = false;
     bool closed = false; ///< the fold finished the walk (EndAdmitSubmission)
     bool complete = false;
+    /// BB_PASS_RECORD_WORKERS: the admission verdict of each draw the fold queued in the
+    /// submission's pass stream (1 admitted, 0 refused). Published to the pass record at settle.
+    std::vector<std::uint8_t> draw_admitted;
 };
 
 /// How long a worker looks for the next job before it blocks. The fold produces a submission's
@@ -131,6 +134,11 @@ void SettleLocked(Pool& pool) noexcept {
         if (!head.closed || head.published < head.submitted) {
             break;
         }
+        // BB_PASS_RECORD_WORKERS: every draw has its verdict now and the pass record's draws
+        // carry it. Published before the done signal so stage B, released by that signal, finds
+        // the same draws in the record when it joins them.
+        BbGnmShadow::FlushPassSubmission(head.stamp, head.draw_admitted.data(),
+                                         head.draw_admitted.size());
         BbGnmShadow::RecordTable::NoteSubmission(head.stamp, u32(std::min<u64>(head.admitted, 0xFFFFFFFFu)),
                                                  u32(std::min<u64>(head.records, 0xFFFFFFFFu)),
                                                  head.refused, head.complete);
@@ -174,6 +182,10 @@ void RunJob(const BbGnmShadow::FoldDrawJob& job) noexcept {
         SubmissionJobs* const submission = FindSubmission(*pool, job.stamp);
         if (submission != nullptr) {
             ++submission->published;
+            if (job.pass_draw_index != ~0u &&
+                job.pass_draw_index < submission->draw_admitted.size()) {
+                submission->draw_admitted[job.pass_draw_index] = admitted ? 1 : 0;
+            }
             if (job.record) { // the fold counts only the draws it would have recorded
                 if (admitted) {
                     ++submission->admitted;
@@ -298,6 +310,13 @@ void SubmitAdmitDraw(const BbGnmShadow::FoldDrawJob& job) noexcept {
         g_submitted_submissions.fetch_add(1, std::memory_order_relaxed);
     }
     ++submission->submitted;
+    if (job.pass_draw_index != ~0u) {
+        // BB_PASS_RECORD_WORKERS: the fold queued this draw in the submission's pass stream;
+        // its verdict is published there when the submission settles.
+        if (submission->draw_admitted.size() <= job.pass_draw_index) {
+            submission->draw_admitted.resize(size_t(job.pass_draw_index) + 1, 0);
+        }
+    }
     // One wake per burst, and one worker: the pool's workers spin for a while before they block
     // (kSpinRounds), so in the middle of a frame nobody is waiting and a push costs the fold no
     // futex at all. When a worker is blocked, notify_one wakes exactly it; the old notify_all

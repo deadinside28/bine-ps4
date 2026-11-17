@@ -2625,13 +2625,11 @@ bool ClassifyPassEvent(const u32* packet, u32 op, u32 count, PassEvent& out) {
     }
 }
 
-void PublishPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u32* words,
-                     bool ready) {
-    PassDrawSink sink = pass_draw_sink.load(std::memory_order_relaxed);
-    if (sink == nullptr) {
-        return;
-    }
-    PassDraw draw;
+/// Fills the consumer's draw record from the folded state. Split from the sink call so the
+/// BB_PASS_RECORD_WORKERS queue can build the draw on the fold thread and install its verdict
+/// (the pool's admitted bit) when the submission settles.
+void BuildPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u32* words,
+                   bool ready, PassDraw& draw) {
     draw.packet = packet;
     draw.stamp = stamp;
     draw.ready = ready;
@@ -2701,10 +2699,68 @@ void PublishPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u3
         draw.ps_ud_lib = state.ps_ud_lib;
         draw.vs_ud_lib = state.vs_ud_lib;
     }
+}
+
+void PublishPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u32* words,
+                     bool ready) {
+    PassDrawSink sink = pass_draw_sink.load(std::memory_order_relaxed);
+    if (sink == nullptr) {
+        return;
+    }
+    PassDraw draw;
+    BuildPassDraw(state, packet, stamp, op, words, ready, draw);
     const u64 t0 = __rdtsc();
     sink(draw);
     pass_sink_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
     pass_draws_published.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// BB_PASS_RECORD_WORKERS: the submission's pass events and draws, in the fold's order. The
+/// verdict is a hole here (`ready` is filled from the pool's admitted bit at the settle): a pass
+/// draw carries the verdict's `ready`, so the fold cannot publish before the workers answer.
+struct PendingPassEntry {
+    PassEvent event;
+    PassDraw draw;
+    std::uint32_t draw_index = 0;
+    bool is_draw = false;
+};
+struct PendingPassSubmission {
+    u64 stamp = 0;
+    std::uint32_t draws = 0;
+    std::vector<PendingPassEntry> entries;
+};
+std::mutex pass_pending_mutex;
+std::vector<PendingPassSubmission> pass_pending;
+
+PendingPassSubmission& PendingPassFor(u64 stamp) {
+    for (PendingPassSubmission& submission : pass_pending) {
+        if (submission.stamp == stamp) {
+            return submission;
+        }
+    }
+    pass_pending.emplace_back();
+    pass_pending.back().stamp = stamp;
+    return pass_pending.back();
+}
+
+void QueuePassEvent(u64 stamp, const PassEvent& event) {
+    std::lock_guard lock{pass_pending_mutex};
+    PendingPassSubmission& submission = PendingPassFor(stamp);
+    PendingPassEntry entry;
+    entry.event = event;
+    submission.entries.push_back(entry);
+}
+
+u32 QueuePassDraw(u64 stamp, const PassDraw& draw) {
+    std::lock_guard lock{pass_pending_mutex};
+    PendingPassSubmission& submission = PendingPassFor(stamp);
+    const u32 index = submission.draws++;
+    PendingPassEntry entry;
+    entry.draw = draw;
+    entry.draw_index = index;
+    entry.is_draw = true;
+    submission.entries.push_back(entry);
+    return index;
 }
 
 void PublishPassEvent(const PassEvent& event) {
@@ -2857,14 +2913,22 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
     }
 }
 
+/// BB_PASS_RECORD_WORKERS: the fold queues its pass events and draws per submission instead of
+/// publishing them; the admission pool publishes them in submission order, each draw with its
+/// verdict, right before the done signal (see FlushPassSubmission).
+bool PassRecordWorkersOn() noexcept {
+    static const bool on = bb_env_on("BB_PASS_RECORD_WORKERS") != 0;
+    return on;
+}
+
 /// BB_V2_READY_ADMIT_WORKERS: the verdicts of this fold go to the worker pool, so the fold only
-/// snapshots each draw. The pass sinks keep the synchronous path: a pass draw carries the
-/// verdict's `ready`, and the pool writes no pass records.
+/// snapshots each draw. A pass sink would make the record's `ready` wait for the pool, so it
+/// keeps the synchronous path unless BB_PASS_RECORD_WORKERS queues the pass stream with it.
 bool AdmitWorkersOn(const FoldRecordHooks* hooks) noexcept {
     return hooks != nullptr && hooks->admit_workers != nullptr &&
            hooks->enqueue_draw != nullptr && hooks->end_submission != nullptr &&
            hooks->admit_workers(hooks->ctx) &&
-           pass_draw_sink.load(std::memory_order_relaxed) == nullptr;
+           (pass_draw_sink.load(std::memory_order_relaxed) == nullptr || PassRecordWorkersOn());
 }
 
 bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
@@ -2879,6 +2943,10 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
     };
     const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
     const bool admit_workers = AdmitWorkersOn(hooks);
+    // BB_PASS_RECORD_WORKERS: with a pass consumer, the fold queues its events and draws; the
+    // pool publishes them (with the verdicts) in submission order at the settle.
+    const bool pass_workers =
+        admit_workers && pass_draw_sink.load(std::memory_order_relaxed) != nullptr;
     bool complete = true;
     u64 at = begin;
     while (at + 8 <= end) {
@@ -2957,7 +3025,11 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             pass_event.packet = at;
             pass_event.stamp = stamp;
             pass_event.op = op;
-            PublishPassEvent(pass_event);
+            if (pass_workers) {
+                QueuePassEvent(stamp, pass_event);
+            } else {
+                PublishPassEvent(pass_event);
+            }
         }
         if (prof) {
             CountFoldPackets();
@@ -2997,6 +3069,14 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                 }
                 job.draw = RecordedStateOf(gen.state);
                 ShadowCompareDraw(at, op, job.draw);
+                if (pass_workers && executed) {
+                    // The pass draw itself, in the fold's stream order. Its `ready` stays false
+                    // until the pool settles the submission; the fold's state is gone by then.
+                    PassDraw pass_draw;
+                    BuildPassDraw(gen.state, at, stamp, op,
+                                  reinterpret_cast<const u32*>(read_at(at)), false, pass_draw);
+                    job.pass_draw_index = QueuePassDraw(stamp, pass_draw);
+                }
                 hooks->enqueue_draw(hooks->ctx, job);
             } else {
                 const bool ready = hooks != nullptr && hooks->publish != nullptr
@@ -4457,6 +4537,52 @@ bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept {
     bool refused = false;
     PublishCaptureRecord(draw, job.packet, job.stamp, job.draw, refused);
     return !refused;
+}
+
+void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
+                         std::size_t count) noexcept {
+    std::vector<PendingPassEntry> entries;
+    {
+        std::lock_guard lock{pass_pending_mutex};
+        for (auto it = pass_pending.begin(); it != pass_pending.end(); ++it) {
+            if (it->stamp == stamp) {
+                entries = std::move(it->entries);
+                pass_pending.erase(it);
+                break;
+            }
+        }
+    }
+    if (entries.empty()) {
+        return;
+    }
+    // The sinks are installed once, before the fold runs, and never change.
+    PassEventSink const event_sink = pass_event_sink.load(std::memory_order_relaxed);
+    PassDrawSink const draw_sink = pass_draw_sink.load(std::memory_order_relaxed);
+    for (PendingPassEntry& entry : entries) {
+        if (entry.is_draw) {
+            if (draw_sink == nullptr) {
+                continue;
+            }
+            // The verdict the pool published for this draw; the record's class and the pass's
+            // cut read it as if the fold had computed it.
+            entry.draw.ready = entry.draw_index < count && admitted[entry.draw_index] != 0;
+            const u64 t_sink = __rdtsc();
+            draw_sink(entry.draw);
+            pass_sink_cycles.fetch_add(__rdtsc() - t_sink, std::memory_order_relaxed);
+            pass_draws_published.fetch_add(1, std::memory_order_relaxed);
+        } else if (event_sink != nullptr) {
+            event_sink(entry.event);
+            pass_events_published.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void QueuePassEventForTest(std::uint64_t stamp, const PassEvent& event) noexcept {
+    QueuePassEvent(stamp, event);
+}
+
+std::uint32_t QueuePassDrawForTest(std::uint64_t stamp, const PassDraw& draw) noexcept {
+    return QueuePassDraw(stamp, draw);
 }
 
 const FoldRecordHooks* FoldRecordHooksInstalled() noexcept {
