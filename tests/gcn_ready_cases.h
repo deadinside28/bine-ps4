@@ -82,7 +82,7 @@ void TestReadyTypedLoads() {
         ~Env() { ::unsetenv("BB_V2_READY_TYPED"); }
     };
     const auto generate = [&](u32 dfmt, u32 nfmt, bool store, std::string_view refusal,
-                              bool tfe = false) {
+                              bool tfe = false, bool fast = false) {
         GcnInst buffer = Make(store ? "TBUFFER_STORE_FORMAT_XYZW" : "TBUFFER_LOAD_FORMAT_XYZW",
                               Encoding::MTBUF, InstCategory::VectorMemory);
         buffer.control.mtbuf.count = 4;
@@ -102,12 +102,17 @@ void TestReadyTypedLoads() {
         const std::vector<GcnInst> insts{buffer, exp, end};
         std::vector<u32> words;
         Spirv::Error error;
-        const Spirv::ReadyInfo mode{16};
+        // BB_V2_READY_TYPED_FAST: the element's dwords come from one 16-byte wide read, so the
+        // module carries the wide reader and still binds only the page table.
+        Spirv::ReadyInfo mode{};
+        mode.page_shift = 16;
+        mode.typed_fast = fast;
         const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
                                  nullptr, nullptr, !refusal.empty(), nullptr, nullptr, nullptr,
                                  false, nullptr, nullptr, false, 0, &mode);
         const std::string label = "typed dfmt=" + std::to_string(dfmt) + " nfmt=" +
-                                  std::to_string(nfmt) + (store ? " store" : "");
+                                  std::to_string(nfmt) + (store ? " store" : "") +
+                                  (fast ? " fast" : "");
         if (!refusal.empty()) {
             Expect(!ok && error.reason == refusal, label + ": refuses " + std::string(refusal));
             return;
@@ -119,7 +124,7 @@ void TestReadyTypedLoads() {
         const std::string ok_label = label + ": ";
         Expect(Validate(words), ok_label + "module validates for Vulkan 1.1");
         Expect(!error.uses_flat_ud, ok_label + "does not read flattened user data");
-        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 4,
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), fast ? 5 : 4,
                  ok_label + "main, page reader, layout and element decoders");
         ExpectEq(CountStorageBufferVariables(words), 1,
                  ok_label + "binds only the page table");
@@ -148,6 +153,14 @@ void TestReadyTypedLoads() {
         for (const auto& [dfmt, nfmt] : formats) {
             generate(dfmt, nfmt, false, {});
         }
+        // BB_V2_READY_TYPED_FAST: the wide element read must generate and validate for the
+        // packing shapes it changes (a whole element inside one chunk, one straddling it, the
+        // smallest element). The values are the ones the in-game frame comparison covers.
+        for (const auto& [dfmt, nfmt] : formats) {
+            generate(dfmt, nfmt, false, {}, false, true);
+        }
+        generate(1, 0, false, {}, false, true);   // one 8-bit component, unaligned stride
+        generate(4, 4, false, {}, false, true);   // one 32-bit dword
         generate(1, 0, true, "ready_resource");   // a typed store is a write
         generate(3, 7, false, "ready_resource");  // 8_8 has no float form
         generate(10, 7, false, "ready_resource"); // 8_8_8_8 has no float form
