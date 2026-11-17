@@ -1087,10 +1087,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                         std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
                         const auto edit_res =
                             Vulkan::V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
-                        BbResources::ReadyValues::ShadowSamplerMemo(
-                            edited4, slot.binding.usage, slot.binding.sampler_edits,
-                            ValueStatusOf(edit_res.status), edit_res.required_seq,
-                            sampler_epoch);
+                        // No memo for the edited sharp: the scan never derives/looks it up, so
+                        // the registry has no value to attach the answer to, and updating a raw
+                        // S# that happens to share the words would attach a foreign spec key.
                         if (edit_res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
                             edit_res.status != Vulkan::V2Ready::RegStatus::Pending) {
                             note_reject(RejectReason::Register);
