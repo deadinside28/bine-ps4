@@ -43,9 +43,11 @@ bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_gate_sta
     if (pipeline.UsesReady() || pipeline.ReadyRefusal() != ShaderV2::ReadyRefusal::GateGnm) {
         return false;
     }
-    // A Ready pair needs both stages admitted; one stage that is not is the refusal the next
-    // selection would record, and re-asking on it every draw would be the hot-path cost this
-    // upgrade exists to avoid. A stage without a state (the module found none) is skipped.
+    // The draw-time gate asks admission only of the stages with Ready resources (sampled images
+    // or samplers); an image-less stage is not in the scan's admitted set unless the optional
+    // image-less mode published it, so requiring its admission would keep this trigger closed
+    // for every image-less vertex stage. A stage without a state (the module found none) is
+    // skipped as well.
     bool probed = false;
     for (const auto* stage : pipeline.GetStages()) {
         if (stage == nullptr) {
@@ -55,7 +57,7 @@ bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_gate_sta
         const u64 state = sw_stage == u32(Shader::SwStage::Vertex)      ? vs_gate_state
                         : sw_stage == u32(Shader::SwStage::Fragment)    ? ps_gate_state
                                                                        : 0;
-        if (state == 0) {
+        if (state == 0 || !pipeline.StageHasReadyResources(sw_stage)) {
             continue;
         }
         if (!BbGnmReady::ProbeStageAdmitted(sw_stage, stage->pgm_hash, state)) {

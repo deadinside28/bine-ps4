@@ -2252,7 +2252,14 @@ bool ProbeStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
 }
 
 u64 AdmittedSlotSeq() noexcept {
-    return HasAdmittedDraw() ? tls_seq : 0;
+    if (!HasAdmittedDraw()) {
+        return 0;
+    }
+    // The seqlock value alone names a publication, not the slot: every ring slot starts at 0 and
+    // its first publication gives the same 2, so two different slots would collide and the
+    // upgrade memo would skip one of them. The index names the slot, the seqlock value names the
+    // publication in it; kRingSlots is 2^15, so the low 16 bits never overflow into the value.
+    return (tls_seq << 16) | static_cast<u64>(tls_slot - g_slots);
 }
 
 Summary GetSummary() noexcept {
@@ -2356,8 +2363,12 @@ void Report() noexcept {
     Vulkan::V2ReadyTableTraps::Report();
 }
 
-void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages) noexcept {
-    static thread_local DrawSlot slot;
+void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
+                              u32 slot_index) noexcept {
+    // Two slots so a test can tell the slot identity from the seqlock value: both publish the
+    // same seq and only the index differs (AdmittedSlotSeq names the slot too).
+    static thread_local DrawSlot slots[2];
+    DrawSlot& slot = slots[slot_index & 1u];
     slot.seq.store(1, std::memory_order_relaxed);
     slot.cmdptr = 0;
     slot.stamp = 0;
