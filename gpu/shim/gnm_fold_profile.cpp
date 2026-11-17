@@ -35,7 +35,8 @@ std::atomic<std::uint64_t> g_verdict_consecutive{0};
 const char* const kAdmitNames[kAdmitCounterCount] = {
     "variants", "slots",   "img",     "img memo", "smp",
     "smp memo", "guarded", "chunk +", "chunks",
-    "img miss q", "img miss new", "img miss oth",
+    "img miss q", "img miss new", "img miss oth", "img miss wt", "img miss seq",
+    "img miss epoch",
     "smp miss q", "smp miss new", "smp miss oth",
 };
 std::array<std::atomic<std::uint64_t>, kAdmitCounterCount> g_admit{};
