@@ -560,6 +560,22 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                     static_cast<unsigned long long>(delta),
                     Vulkan::ShaderV2::ReadyImagesWanted() ? ", with images\n" : ", image-less\n");
         last_ready = ready;
+        static u64 last_index_pushed = 0, last_index_fallback = 0, last_index_mismatch = 0;
+        const u64 index_pushed = BbStats::v2_ready_index_pushed.load(std::memory_order_relaxed);
+        const u64 index_fallback =
+            BbStats::v2_ready_index_fallback.load(std::memory_order_relaxed);
+        const u64 index_mismatch =
+            BbStats::v2_ready_index_mismatch.load(std::memory_order_relaxed);
+        if (index_pushed != last_index_pushed || index_fallback != last_index_fallback ||
+            index_mismatch != last_index_mismatch) {
+            std::printf("Ready T#/S# index: %llu pushed, %llu hash fallback, %llu mismatches\n",
+                        static_cast<unsigned long long>(index_pushed - last_index_pushed),
+                        static_cast<unsigned long long>(index_fallback - last_index_fallback),
+                        static_cast<unsigned long long>(index_mismatch - last_index_mismatch));
+            last_index_pushed = index_pushed;
+            last_index_fallback = index_fallback;
+            last_index_mismatch = index_mismatch;
+        }
         Vulkan::V2Ready::PrintCpuSummary();
         Vulkan::V2Ready::PrintPrepareCounters();
         Vulkan::V2Ready::PrintPassTrace();

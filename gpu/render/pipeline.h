@@ -226,6 +226,11 @@ public:
     [[nodiscard]] std::span<const u32> ReadyRootBytes(u32 stage) const noexcept {
         return v2_ready_root_bytes[stage];
     }
+    /// BB_V2_READY_TSHARP_INDEX: the stage's force_degamma as the module's image spec keys saw
+    /// it; the draw record rebuilds the spec key from the live T# with this flag.
+    [[nodiscard]] bool ReadyForceDegamma(u32 stage) const noexcept {
+        return v2_ready_force_degamma[stage];
+    }
     /// BB_V2_TABLE_DRAW_ID: a table pipeline whose modules add gl_DrawID to the pushed row, so
     /// consecutive draws with consecutive rows share one push constant and can merge.
     [[nodiscard]] bool UsesTableDrawId() const noexcept {
@@ -329,6 +334,7 @@ protected:
     std::array<bool, Shader::MaxStageTypes> v2_ready_stage_has_resources{};
     std::array<u16, Shader::MaxStageTypes> v2_ready_root_masks{};
     std::array<std::array<u32, 16>, Shader::MaxStageTypes> v2_ready_root_bytes{};
+    std::array<bool, Shader::MaxStageTypes> v2_ready_force_degamma{};
     bool table_draw_id = false; ///< the row is the pushed base plus gl_DrawID
     bool can_rebase_first_vertex = false; ///< BB_VERTEX_REBASE: the shift cannot alter v0
     bool has_bindless = false; ///< a v2 stage reads the set-1 arrays (BB_V2_BINDLESS)
@@ -474,6 +480,7 @@ public:
                      bool uses_ready_images_ = false,
                      std::array<u16, MaxShaderStages> ready_root_masks_ = {},
                      std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_ = {},
+                     std::array<bool, MaxShaderStages> ready_force_degamma_ = {},
                      ShaderV2::ReadyRefusal ready_refusal_ = ShaderV2::ReadyRefusal::Unknown,
                      u32 ready_refusal_stage_ = 0xFF, u8 ready_refusal_detail_ = 0);
     ~GraphicsPipeline() override;
