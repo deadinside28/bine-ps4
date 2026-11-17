@@ -3,6 +3,7 @@
 // bbport: the libGnm draw-state shadow (BB_GNM_SHADOW) without a game or a GPU: the setters'
 // arguments become a state block, and CompareDraw checks it against a synthetic register file.
 #include "shim/gnm_state.h"
+#include "shim/gnm_record_table.h"
 
 #include <array>
 #include <cstdint>
@@ -165,6 +166,70 @@ int main() {
     Check(Test::Compared() == 3, "three draws compared");
     Check(Test::FullMatch() == 1, "the draw count differs from the API call");
     Check(Test::Mismatches(12) == 1, "the draw arguments field counts one mismatch");
+
+    // ---- the compact capture record table: growth, refusal, reuse, submission notes ----------
+    {
+        const auto publish = [](u64 packet, u64 stamp) {
+            CaptureRecord record;
+            record.packet = packet;
+            record.stamp = stamp;
+            record.index_addr = 0x400000;
+            record.count = 3;
+            record.op = 0x2D;
+            record.kind = 1;
+            return RecordTable::Publish(record);
+        };
+        RecordTable::ResetForTest(8);
+        for (u64 i = 0; i < 8; ++i) {
+            Check(publish(0x10000 + i * 0x40, 7), "publish fills the first table");
+        }
+        Check(publish(0x20000, 7), "a publish that needs the table to grow");
+        RecordTable::Stats stats = RecordTable::TakeStats();
+        Check(stats.grows == 1, "the table grew once");
+        Check(stats.slots == 16, "the grown table doubles the slots");
+        Check(stats.dropped_on_grow == 0, "growth reinserts every live record");
+        for (u64 i = 0; i < 8; ++i) {
+            Check(RecordTable::FindAnyStamp(0x10000 + i * 0x40),
+                  "a live record survives the growth");
+        }
+
+        // Fill the grown table to its cap: the next publish must be refused, not overwrite.
+        for (u64 i = 2; i < 9; ++i) {
+            Check(publish(0x20000 + i * 0x40, 7), "publish fills the grown table");
+        }
+        Check(!publish(0x30000, 7), "a publish at the cap is refused");
+        stats = RecordTable::TakeStats();
+        Check(stats.refused == 1, "the refusal is counted");
+        Check(stats.grows == 1, "the table does not grow past its cap");
+        Check(stats.dropped_on_grow == 0, "no live record is dropped at the cap");
+
+        // A consumed slot is reusable; the record of the reused slot is gone, the new one is not.
+        CaptureRecord found;
+        Check(RecordTable::Find(0x10000, 7, found), "a repeated draw still gets a consumed record");
+        Check(found.count == 3 && found.op == 0x2D && found.index_addr == 0x400000,
+              "the grown record keeps its fields");
+        Check(publish(0x40000, 7), "a publish reuses a consumed slot");
+        Check(!RecordTable::Find(0x10000, 7, found), "a reused slot no longer returns the record");
+        Check(RecordTable::Find(0x40000, 7, found), "the record that reused the slot is found");
+
+        // The per-submission note: captured only when the fold walked the submission and every
+        // Ready draw got a record.
+        RecordTable::NoteSubmission(42, 5, 5, false, true);
+        Check(RecordTable::SubmissionCaptured(42),
+              "a complete submission with every record is captured");
+        RecordTable::NoteSubmission(43, 5, 4, false, true);
+        Check(!RecordTable::SubmissionCaptured(43), "a Ready draw without a record is not captured");
+        RecordTable::NoteSubmission(44, 5, 5, false, false);
+        Check(!RecordTable::SubmissionCaptured(44), "a fold stop leaves the submission uncaptured");
+        RecordTable::NoteSubmission(45, 5, 5, true, true);
+        Check(!RecordTable::SubmissionCaptured(45),
+              "a refused publish leaves the submission uncaptured");
+        Check(!RecordTable::SubmissionCaptured(46), "a submission without a note is not captured");
+        stats = RecordTable::TakeStats();
+        Check(stats.submissions == 4 && stats.uncaptured == 3,
+              "the submission notes count the uncaptured ones");
+        RecordTable::Reset();
+    }
 
     std::printf("gnm-state-test: PASS\n");
     return 0;

@@ -15,10 +15,14 @@ using u64 = std::uint64_t;
 
 /// 262144 records is ~50 MiB (the plan's window size); a second double covers a decoder that
 /// falls a whole scene behind, and the cap keeps the table under the plan's 150 MiB budget.
+/// A test replaces both sizes through ResetForTest.
 constexpr u32 kInitialSlots = 1u << 18;
 constexpr u32 kMaxSlots = 1u << 19;
 constexpr u32 kProbes = 32;
 constexpr u64 kStampMix = 0x9E3779B97F4A7C15ull;
+
+u32 g_initial_slots = kInitialSlots; ///< init/writer only
+u32 g_max_slots = kMaxSlots;         ///< init/writer only
 
 u64 Mix(u64 value) {
     value ^= value >> 33;
@@ -41,7 +45,6 @@ struct Slot {
     std::atomic<u64> packet{0};
     u64 index_addr = 0;
     u32 count = 0;
-    u32 index_offset = 0;
     u32 op = 0;
     u32 kind = 0;
     BbResources::RecordedDrawState admission;
@@ -61,6 +64,7 @@ std::atomic<u64> g_published{0};
 std::atomic<u64> g_consumed{0};
 std::atomic<u64> g_overwritten{0};
 std::atomic<u64> g_refused{0};
+std::atomic<u64> g_grow_dropped{0};
 std::atomic<u64> g_grows{0};
 
 void Claim(Slot& slot, const CaptureRecord& record) {
@@ -70,7 +74,6 @@ void Claim(Slot& slot, const CaptureRecord& record) {
     slot.stamp.store(record.stamp, std::memory_order_relaxed);
     slot.index_addr = record.index_addr;
     slot.count = record.count;
-    slot.index_offset = record.index_offset;
     slot.op = record.op;
     slot.kind = record.kind;
     slot.admission = record.admission;
@@ -78,16 +81,19 @@ void Claim(Slot& slot, const CaptureRecord& record) {
     slot.seq.store(seq + 2u, std::memory_order_release);
 }
 
-/// Inserts into a table that is known to have room (a fresh table during growth).
-void ClaimUnchecked(Table& table, const CaptureRecord& record) {
+/// Inserts into a fresh table during growth. Probing walks the whole table: the new capacity is
+/// twice the old one and the old one held at most `capacity` records, so an empty slot always
+/// exists and a live unread record is never dropped on the way.
+bool ClaimUnchecked(Table& table, const CaptureRecord& record) {
     const u64 hash = Key(record.packet, record.stamp);
-    for (u32 probe = 0; probe < kProbes; ++probe) {
+    for (u32 probe = 0; probe < table.capacity; ++probe) {
         Slot& slot = table.slots[(hash + probe) & (table.capacity - 1)];
         if (slot.stamp.load(std::memory_order_relaxed) == 0) {
             Claim(slot, record);
-            return;
+            return true;
         }
     }
+    return false; // a full fresh table: impossible while the capacity doubles
 }
 
 CaptureRecord Payload(const Slot& slot) {
@@ -96,7 +102,6 @@ CaptureRecord Payload(const Slot& slot) {
     out.stamp = slot.stamp.load(std::memory_order_relaxed);
     out.index_addr = slot.index_addr;
     out.count = slot.count;
-    out.index_offset = slot.index_offset;
     out.op = slot.op;
     out.kind = slot.kind;
     out.admission = slot.admission;
@@ -118,7 +123,7 @@ Table* EnsureTable() {
     std::scoped_lock lock{g_grow_mutex};
     table = g_table.load(std::memory_order_relaxed);
     if (table == nullptr) {
-        table = MakeTable(kInitialSlots);
+        table = MakeTable(g_initial_slots);
         g_table.store(table, std::memory_order_release);
     }
     return table;
@@ -133,7 +138,7 @@ Table* Grow(Table* old) {
     if (current != old) {
         return current;
     }
-    if (old->capacity >= kMaxSlots) {
+    if (old->capacity >= g_max_slots) {
         return nullptr;
     }
     Table* next = MakeTable(old->capacity * 2);
@@ -148,7 +153,9 @@ Table* Grow(Table* old) {
         if (stamp == 0 || stamp < frontier) {
             continue; // the decoder is past it: the consumer will never ask
         }
-        ClaimUnchecked(*next, Payload(slot));
+        if (!ClaimUnchecked(*next, Payload(slot))) {
+            g_grow_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     g_retired.push_back(old);
     g_table.store(next, std::memory_order_release);
@@ -179,9 +186,9 @@ constexpr u32 kSubmissionSlots = 1u << 12;
 
 struct SubmissionNote {
     std::atomic<u64> stamp{0};
-    std::atomic<u32> draws{0};
+    std::atomic<u32> ready{0};
     std::atomic<u32> records{0};
-    std::atomic<u32> refused{0};
+    std::atomic<u32> captured{0};
 };
 
 SubmissionNote g_submissions[kSubmissionSlots];
@@ -192,6 +199,9 @@ std::atomic<u64> g_uncaptured{0};
 
 bool Publish(const CaptureRecord& record) {
     if (record.packet == 0) {
+        // Not a draw packet: count it as a refusal so this counter matches the caller's
+        // refused-publish counter.
+        g_refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     Table* table = EnsureTable();
@@ -257,7 +267,6 @@ bool Find(u64 packet, u64 stamp, CaptureRecord& out) {
         out.stamp = stamp;
         out.index_addr = slot.index_addr;
         out.count = slot.count;
-        out.index_offset = slot.index_offset;
         out.op = slot.op;
         out.kind = slot.kind;
         out.admission = slot.admission;
@@ -310,14 +319,15 @@ bool WasUnready(u64 packet, u64 stamp) {
     return false;
 }
 
-void NoteSubmission(u64 stamp, u32 draws, u32 records, bool refused) {
+void NoteSubmission(u64 stamp, u32 ready_draws, u32 records, bool refused, bool complete) {
     SubmissionNote& note = g_submissions[stamp & (kSubmissionSlots - 1)];
-    note.draws.store(draws, std::memory_order_relaxed);
+    const bool captured = !refused && complete && records >= ready_draws;
+    note.ready.store(ready_draws, std::memory_order_relaxed);
     note.records.store(records, std::memory_order_relaxed);
-    note.refused.store(refused ? 1u : 0u, std::memory_order_relaxed);
+    note.captured.store(captured ? 1u : 0u, std::memory_order_relaxed);
     note.stamp.store(stamp, std::memory_order_release);
     g_submission_notes.fetch_add(1, std::memory_order_relaxed);
-    if (refused) {
+    if (!captured) {
         g_uncaptured.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -325,9 +335,9 @@ void NoteSubmission(u64 stamp, u32 draws, u32 records, bool refused) {
 bool SubmissionCaptured(u64 stamp) {
     const SubmissionNote& note = g_submissions[stamp & (kSubmissionSlots - 1)];
     if (note.stamp.load(std::memory_order_acquire) != stamp) {
-        return false;
+        return false; // never noted, or the ring slot was reused by a later submission
     }
-    return note.refused.load(std::memory_order_relaxed) == 0;
+    return note.captured.load(std::memory_order_relaxed) != 0;
 }
 
 bool FindAnyStamp(u64 packet) {
@@ -351,6 +361,7 @@ Stats TakeStats() {
     stats.consumed = g_consumed.exchange(0, std::memory_order_relaxed);
     stats.overwritten_unread = g_overwritten.exchange(0, std::memory_order_relaxed);
     stats.refused = g_refused.exchange(0, std::memory_order_relaxed);
+    stats.dropped_on_grow = g_grow_dropped.exchange(0, std::memory_order_relaxed);
     stats.submissions = g_submission_notes.exchange(0, std::memory_order_relaxed);
     stats.uncaptured = g_uncaptured.exchange(0, std::memory_order_relaxed);
     stats.unready = g_unready_notes.exchange(0, std::memory_order_relaxed);
@@ -376,10 +387,13 @@ void Reset() {
     g_consumed.store(0, std::memory_order_relaxed);
     g_overwritten.store(0, std::memory_order_relaxed);
     g_refused.store(0, std::memory_order_relaxed);
+    g_grow_dropped.store(0, std::memory_order_relaxed);
     g_grows.store(0, std::memory_order_relaxed);
     g_unready_notes.store(0, std::memory_order_relaxed);
     g_submission_notes.store(0, std::memory_order_relaxed);
     g_uncaptured.store(0, std::memory_order_relaxed);
+    g_initial_slots = kInitialSlots;
+    g_max_slots = kMaxSlots;
     for (std::atomic<u64>& cell : g_unready_keys) {
         cell.store(0, std::memory_order_relaxed);
     }
@@ -387,5 +401,13 @@ void Reset() {
         note.stamp.store(0, std::memory_order_relaxed);
     }
 }
+
+#if defined(BB_GNM_STATE_TEST)
+void ResetForTest(u32 initial_slots) {
+    Reset();
+    g_initial_slots = initial_slots;
+    g_max_slots = initial_slots * 2;
+}
+#endif
 
 } // namespace BbGnmShadow::RecordTable

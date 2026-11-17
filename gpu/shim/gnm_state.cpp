@@ -454,10 +454,11 @@ State EffectiveState(const State& in) {
 //
 // The hook side appends every tracked register write (API call or stream packet folded in stream
 // order) to a per-command-buffer delta log, and marks the log position of every draw packet a
-// draw call wrote. Nothing is resolved on the game's thread: no full state copies per draw.
-// On submission the deltas are applied to the context the previous submitted buffer left (not to
-// "the last value the API wrote") and a full record is published for each draw Ready admitted.
-// The GPU thread compares that record with its own register file at the draw.
+// draw call wrote. Nothing is resolved on the game's thread: no register state is copied per
+// draw. On submission the deltas are applied to the context the previous submitted buffer left
+// (not to "the last value the API wrote") and a compact admission record (program addresses,
+// user data, masks, draw arguments) is published for each draw Ready admitted. The GPU thread
+// compares that record with its own register file at the draw.
 
 std::atomic<bool> capture_enabled{false};
 /// BB_GNM_READY_CAPTURE_ASYNC=1: the submission thread only queues the buffer; a worker folds
@@ -2098,7 +2099,10 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
 
 struct SubmissionPublish;
 
-void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
+/// Folds one submitted range. False when part of it was not walked (a fold stop, a bad block
+/// start): the caller then marks the submission uncaptured. A chain end and the submission's end
+/// are normal stops, not failures.
+bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
                       SubmissionPublish* published = nullptr);
@@ -2373,8 +2377,8 @@ void CompareCaptureDraw(const CaptureRecord& record, const u32* words, const u32
 }
 
 struct SubmissionPublish {
-    std::uint64_t draws = 0;
-    std::uint64_t records = 0;
+    std::uint64_t ready = 0;   ///< draws Ready at fold: each must get a record
+    std::uint64_t records = 0; ///< records published
     bool refused = false;
 };
 
@@ -2390,12 +2394,12 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
     } else {
         capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
     }
-    if (published != nullptr) {
-        ++published->draws;
-    }
     capture_draws.fetch_add(1, std::memory_order_relaxed);
     capture_v2_draws.fetch_add(1, std::memory_order_relaxed);
     if (ready) {
+        if (published != nullptr) {
+            ++published->ready;
+        }
         bool refused = false;
         PublishCaptureRecord(draw, packet, stamp, gen.state, refused);
         if (published != nullptr) {
@@ -2422,7 +2426,7 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
     }
 }
 
-void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
+bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
                       SubmissionPublish* published) {
@@ -2432,10 +2436,12 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
         return read_base != nullptr ? read_base + (at - guest_base)
                                     : reinterpret_cast<const u8*>(at);
     };
+    bool complete = true;
     u64 at = begin;
     while (at + 8 <= end) {
         if (at < 0x10000) { // a zero/near-zero block start: the generation never had one
             capture_v2_gen_bad.fetch_add(1, std::memory_order_relaxed);
+            complete = false;
             break;
         }
         if (depth < 2) {
@@ -2443,9 +2449,11 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             // of the stream at the call that reserved it, not at its own address.
             while (gen.extra_pos < gen.extra_count && gen.extras[gen.extra_pos].at <= at) {
                 const CaptureExtra extra = gen.extras[gen.extra_pos++];
-                FoldCaptureRange(gen, extra.begin, extra.end, publish_lo, publish_hi, stamp,
-                                 ready_lookup, false, depth + 1, false, read_base, guest_base,
-                                 published);
+                if (!FoldCaptureRange(gen, extra.begin, extra.end, publish_lo, publish_hi, stamp,
+                                      ready_lookup, false, depth + 1, false, read_base, guest_base,
+                                      published)) {
+                    complete = false;
+                }
                 capture_v2_extra_folds.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -2463,11 +2471,13 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                 continue;
             }
             capture_v2_fold_stops.fetch_add(1, std::memory_order_relaxed);
+            complete = false;
             break;
         }
         const u32 words = ((header >> 16) & 0x3FFF) + 2;
         if (words < 2 || at + u64(words) * 4 > end) {
             capture_v2_fold_stops.fetch_add(1, std::memory_order_relaxed);
+            complete = false;
             break;
         }
         const u32 op = (header >> 8) & 0xFF;
@@ -2482,8 +2492,11 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             const u32 called_dwords = packet[3] & 0xFFFFFu;
             if (called >= 0x10000 && called_dwords >= 2 && called_dwords <= (1u << 20)) {
                 const u64 called_end = called + u64(called_dwords) * 4;
-                FoldCaptureRange(gen, called, called_end, called, called_end, stamp, ready_lookup,
-                                 false, depth + 1, executed, nullptr, 0, published);
+                if (!FoldCaptureRange(gen, called, called_end, called, called_end, stamp,
+                                      ready_lookup, false, depth + 1, executed, nullptr, 0,
+                                      published)) {
+                    complete = false;
+                }
                 capture_v2_indirect.fetch_add(1, std::memory_order_relaxed);
             }
             if ((packet[3] & (1u << 20)) != 0) { // chain: the rest of this buffer never runs
@@ -2523,6 +2536,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
     if (move_cursor) {
         gen.cursor = at;
     }
+    return complete;
 }
 
 /// Why a submission found no capture generation. `NoUsedBuffer` means no command buffer of the
@@ -2640,12 +2654,13 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     fold.started = true;
     fold.state = stitched_context;
     SubmissionPublish published;
-    FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0, true,
-                     reinterpret_cast<const u8*>(words), lo, &published);
+    const bool complete =
+        FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0, true,
+                         reinterpret_cast<const u8*>(words), lo, &published);
     stitched_context = fold.state;
-    RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.draws, 0xFFFFFFFFu)),
+    RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.ready, 0xFFFFFFFFu)),
                                 u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
-                                published.refused);
+                                published.refused, complete);
     capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
     capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
 }
@@ -2801,11 +2816,12 @@ void ReportCapture(double tsc_hz) {
     const u64 no_record_unready = capture_stat.no_record_unready.exchange(0);
     const u64 no_record_unfolded = capture_stat.no_record_unfolded.exchange(0);
     const u64 no_record_other_stamp = capture_no_record_other_stamp.exchange(0);
+    const u64 any_stamp_scans = capture_any_stamp_scans.exchange(0);
     const auto pct = [&](u64 n) { return ready ? 100.0 * double(n) / double(ready) : 0.0; };
     std::printf("Gnm Ready capture: %llu submissions (%llu matched), %llu draws recorded, %llu "
                 "published, %llu Ready draws at the GPU thread: %llu compared (%.2f%% with a "
                 "record), %llu admission fields equal (%.2f%%), %llu all known (%.2f%%), %llu "
-                "without a capture record (%llu of those had one under another stamp)\n",
+                "without a capture record (%llu sampled had one under another stamp)\n",
                 (unsigned long long)submissions,
                 (unsigned long long)capture_matched_submissions.exchange(0),
                 (unsigned long long)draws, (unsigned long long)capture_published.exchange(0),
@@ -2814,17 +2830,19 @@ void ReportCapture(double tsc_hz) {
                 pct(full_strict), (unsigned long long)no_record,
                 (unsigned long long)no_record_other_stamp);
     std::printf("  record table: %llu slots (%llu grows), published %llu, consumed %llu, "
-                "OVERWRITTEN UNREAD %llu, refused %llu; submissions noted %llu, uncaptured %llu; "
-                "draws not Ready at fold %llu\n",
+                "OVERWRITTEN UNREAD %llu, grow drops %llu, refused %llu; submissions noted %llu, "
+                "uncaptured %llu; fold-before-decision notes %llu\n",
                 (unsigned long long)records.slots, (unsigned long long)records.grows,
                 (unsigned long long)records.published, (unsigned long long)records.consumed,
-                (unsigned long long)records.overwritten_unread, (unsigned long long)records.refused,
+                (unsigned long long)records.overwritten_unread,
+                (unsigned long long)records.dropped_on_grow, (unsigned long long)records.refused,
                 (unsigned long long)records.submissions, (unsigned long long)records.uncaptured,
                 (unsigned long long)records.unready);
-    std::printf("  no record by reason: not Ready at fold %llu, never folded %llu (another stamp "
-                "%llu); refused publishes %llu\n",
+    std::printf("  no record by reason: not Ready at fold %llu (set, may over-evict), never folded "
+                "%llu; another stamp %llu (sampled: %llu misses scanned); refused publishes %llu\n",
                 (unsigned long long)no_record_unready, (unsigned long long)no_record_unfolded,
-                (unsigned long long)no_record_other_stamp, (unsigned long long)publish_full);
+                (unsigned long long)no_record_other_stamp, (unsigned long long)any_stamp_scans,
+                (unsigned long long)publish_full);
     std::printf("  hook calls: %llu nested skipped (%llu of them draws); submit-time Ready lookup "
                 "false for %llu draws\n",
                 (unsigned long long)capture_nested.exchange(0),
@@ -3075,9 +3093,13 @@ void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 s
     u64 local_published = 0;
     u64 local_false = 0;
     bool local_refused = false;
+    bool local_complete = true;
     for (u32 d = 0; d < draw_count; ++d) {
         const CaptureDraw& draw = found->draws[d];
         const u32 upto = draw.log_pos <= log_count ? draw.log_pos : log_count;
+        if (draw.log_pos > log_count) {
+            local_complete = false; // the draw's writes were not all logged: its record is stale
+        }
         for (; pos < upto; ++pos) {
             ApplyCaptureEntry(ctx, found->log[pos]);
         }
@@ -3119,8 +3141,9 @@ void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 s
             }
         }
     }
-    RecordTable::NoteSubmission(stamp, draw_count, u32(std::min<u64>(local_published, 0xFFFFFFFFu)),
-                                local_refused);
+    RecordTable::NoteSubmission(
+        stamp, u32(std::min<u64>(u64(draw_count) - local_false, 0xFFFFFFFFu)),
+        u32(std::min<u64>(local_published, 0xFFFFFFFFu)), local_refused, local_complete);
     if (ready_lookup != nullptr) {
         const SubmissionDraws sd = ScanSubmissionDraws(guest_dcb, dwords, stamp, ready_lookup);
         diag_matched_ready_in_buffer.fetch_add(sd.ready, std::memory_order_relaxed);
@@ -3590,6 +3613,9 @@ void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t gu
 }
 
 void WaitSubmission(std::uint64_t stamp) {
+    if (!capture_enabled.load(std::memory_order_relaxed)) {
+        return; // no table when the capture is off: nothing to retire or wait for
+    }
     // Everything of a lower stamp was decoded: its records can never be asked for again, so
     // their slots are reusable (bounded table, the decoder may lag several submissions).
     if (stamp != 0) {
@@ -3624,9 +3650,11 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
             } else {
                 capture_stat.no_record_unfolded.fetch_add(1, std::memory_order_relaxed);
             }
-            if (capture_any_stamp_scans.fetch_add(1, std::memory_order_relaxed) < 8 &&
-                FindCaptureRecordAnyStamp(packet)) {
-                capture_no_record_other_stamp.fetch_add(1, std::memory_order_relaxed);
+            if (capture_any_stamp_scans.load(std::memory_order_relaxed) < 8) {
+                capture_any_stamp_scans.fetch_add(1, std::memory_order_relaxed);
+                if (FindCaptureRecordAnyStamp(packet)) {
+                    capture_no_record_other_stamp.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
         return;

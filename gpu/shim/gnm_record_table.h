@@ -21,7 +21,6 @@ struct CaptureRecord {
     std::uint64_t stamp = 0;  ///< the submission
     std::uint64_t index_addr = 0; ///< drawIndex's index buffer address
     std::uint32_t count = 0;
-    std::uint32_t index_offset = 0; ///< DRAW_INDEX_OFFSET_2's offset
     std::uint32_t op = 0;
     std::uint32_t kind = 0; ///< the libGnm call kind (drawIndexAuto/drawIndex/...)
     BbResources::RecordedDrawState admission;
@@ -29,19 +28,14 @@ struct CaptureRecord {
 
 namespace RecordTable {
 
-/// A slot the publish could not claim without overwriting an unread live record; the caller
-/// marks the whole submission uncaptured and leaves it to the scan.
-enum Refusal : std::uint32_t {
-    RefusalNone = 0,
-    RefusalTableFull, ///< the table reached its cap with every probed slot live
-};
-
 /// Publishes one record. False when the table cannot hold it without reusing an unread record:
 /// the whole submission is then uncaptured (the caller must run the scan for it).
 bool Publish(const CaptureRecord& record);
 
-/// Finds and consumes the record for (packet, stamp). False when it was never published, was
-/// already consumed, or belonged to a submission the decoder already passed.
+/// Finds the record for (packet, stamp) and marks it consumed: its slot may then be reused by a
+/// later publish. False when it was never published, belonged to a submission the decoder already
+/// passed, or its slot was reused. A record an earlier execution of the same packet consumed may
+/// still be returned until its slot is reused: a repeated draw compares against it again.
 bool Find(std::uint64_t packet, std::uint64_t stamp, CaptureRecord& out);
 
 /// The command processor is about to decode `stamp`: records of a lower stamp can never be
@@ -53,12 +47,15 @@ void RetireBefore(std::uint64_t stamp);
 void NoteUnready(std::uint64_t packet, std::uint64_t stamp);
 bool WasUnready(std::uint64_t packet, std::uint64_t stamp);
 
-/// Per-submission accounting: after the fold, whether every draw that needed a record got one.
-void NoteSubmission(std::uint64_t stamp, std::uint32_t draws, std::uint32_t records,
-                    bool refused);
+/// Per-submission accounting after the fold: how many Ready draws wanted a record, how many got
+/// one, whether a publish failed (`refused`) and whether the fold walked the whole submission
+/// (`complete`). The note ring is smaller than the stamp space: old stamps lose their note.
+void NoteSubmission(std::uint64_t stamp, std::uint32_t ready_draws, std::uint32_t records,
+                    bool refused, bool complete);
 
-/// Whether the whole submission is captured: a publish never failed. False when the table hit
-/// its cap (the submission must go to the scan) or the note is older than the note ring.
+/// Whether every Ready draw of the submission got a record: a publish never failed, the fold
+/// walked the whole submission, and the note is still in the ring. A draw the fold saw before
+/// the scan's decision is not Ready at fold and is not covered: 3b must still fall back to Find.
 bool SubmissionCaptured(std::uint64_t stamp);
 
 /// Diagnostics only: any record with this packet under another stamp (a key or reuse mismatch
@@ -70,8 +67,9 @@ struct Stats {
     std::uint64_t consumed = 0;          ///< records found and consumed
     std::uint64_t overwritten_unread = 0; ///< a live unconsumed record was reused (must be 0)
     std::uint64_t refused = 0;           ///< publishes that could not claim a slot
+    std::uint64_t dropped_on_grow = 0;   ///< live records a grow failed to reinsert (must be 0)
     std::uint64_t submissions = 0;       ///< submissions folded with a record note
-    std::uint64_t uncaptured = 0;        ///< of those, at least one publish failed
+    std::uint64_t uncaptured = 0;        ///< of those, not every Ready draw got a record
     std::uint64_t unready = 0;           ///< draws the fold saw before their decision
     std::uint64_t slots = 0;             ///< current table size
     std::uint64_t grows = 0;
@@ -82,6 +80,12 @@ Stats TakeStats();
 
 /// Test-only: frees the table and the retire list.
 void Reset();
+
+#if defined(BB_GNM_STATE_TEST)
+/// Test-only: resets with a small table (`initial_slots`, growth cap twice that) so growth and
+/// refusal are exercised without filling the production 50 MiB table.
+void ResetForTest(std::uint32_t initial_slots);
+#endif
 
 } // namespace RecordTable
 } // namespace BbGnmShadow
