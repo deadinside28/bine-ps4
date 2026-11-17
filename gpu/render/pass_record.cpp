@@ -104,6 +104,7 @@ struct DrawEntry {
     u8 ready = 0;            ///< the fold's admission verdict
     u8 b_joined = 0;
     u8 b_begins = 0;
+    u8 b_ready = 0;
 };
 
 struct PassSlot {
@@ -211,6 +212,7 @@ struct Counters {
     u64 b_stale = 0;
     u64 b_special_unresolved = 0;
     u64 port_unresolved = 0;
+    u64 b_pointer_diff = 0; ///< certified draws whose stage B pipeline differs
 };
 Counters counters;
 
@@ -439,7 +441,8 @@ void NotePortTask(const PassPortTask& task) {
     }
 }
 
-void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, u64 packet, u64 stamp, bool begins) {
+void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, bool b_ready, u64 packet, u64 stamp,
+                    bool begins) {
     if (!Enabled()) {
         return;
     }
@@ -488,9 +491,23 @@ void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, u64 packet, u64 st
     entry.b_pipeline = pipeline;
     entry.b_begins = begins ? 1 : 0;
     entry.b_key_hash = key_hash;
+    entry.b_ready = b_ready ? 1 : 0;
     ++pass->joined;
     pass->equal += entry.pipeline == pipeline;
     pass->key_equal += has_key && entry.key_hash == key_hash;
+    // A disagreement on a certified draw decides whether S3 may replay the pass: name a few.
+    if (entry.pipeline != 0 && entry.pipeline != pipeline) {
+        const u64 n = ++counters.b_pointer_diff;
+        if (Shadow() && n <= 8) {
+            std::printf("Pass record disagreement: draw %#llx stamp %llu pass %llu record %#llx "
+                        "key %#llx stage B %#llx key %#llx (ready %u/%u, key equal %u)\n",
+                        (unsigned long long)packet, (unsigned long long)stamp,
+                        (unsigned long long)pass->number, (unsigned long long)entry.pipeline,
+                        (unsigned long long)entry.key_hash, (unsigned long long)pipeline,
+                        (unsigned long long)key_hash, entry.ready, entry.b_ready,
+                        has_key && entry.key_hash == key_hash);
+        }
+    }
     // A draw's own place in the cut: the first draw must begin on both sides, the others must not.
     const bool record_begins = slot.draw == 0;
     pass->begins_diff += record_begins != begins;
@@ -614,11 +631,12 @@ void Report() {
         }
     }
     std::printf(" no admission user data %llu; joins: no record %llu, stale %llu; special "
-                "without a pass %llu; port task unresolved %llu\n",
+                "without a pass %llu; port task unresolved %llu; pointer differs %llu\n",
                 (unsigned long long)counters.no_ud, (unsigned long long)counters.b_no_record,
                 (unsigned long long)counters.b_stale,
                 (unsigned long long)counters.b_special_unresolved,
-                (unsigned long long)counters.port_unresolved);
+                (unsigned long long)counters.port_unresolved,
+                (unsigned long long)counters.b_pointer_diff);
     std::fflush(stdout);
 
     // The cumulative cost stays; the window's tallies reset.
