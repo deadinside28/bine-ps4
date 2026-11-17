@@ -548,17 +548,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // The pass light path: the pool cuts on the target registers, so a certified pass resolves
     // its targets once and its Ready draws reuse them (pass_light.h).
     RenderState light_state;
-    bool light_reused = PassLight::Active() && ReusePassLightState(ctx, light_state, pipeline);
     // The targets whose descriptions this draw resolved itself (the fast pass path copies only
     // the ids): a capture must not take a description that belongs to another image.
     bool light_targets_resolved = false;
-    if (!light_reused) {
-        PrepareRenderState(pipeline, ctx);
-        light_targets_resolved = !W().fast_pass_hit;
-    } else {
-        // PrepareRenderState feeds the upscaler's per-draw hints before it resolves targets.
-        UpscalerHints::NoteDraw(pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
-                                pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
+    bool light_reused = false;
+    {
+        PassLight::StatsScope light_targets{PassLight::Stat::Targets};
+        light_reused = PassLight::Active() && ReusePassLightState(ctx, light_state, pipeline);
+        if (!light_reused) {
+            PrepareRenderState(pipeline, ctx);
+            light_targets_resolved = !W().fast_pass_hit;
+        } else {
+            // PrepareRenderState feeds the upscaler's per-draw hints before it resolves targets.
+            UpscalerHints::NoteDraw(pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
+                                    pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
+        }
     }
     // BB_SKIP_EMPTY_DRAWS=1 (experiment): a draw without a pixel shader, colour targets or a depth
     // or stencil test writes nothing here (the game's depth decompress and resummarize passes:
@@ -801,21 +805,24 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         light_reused = false;
     }
     RenderState begun_state;
-    if (light_reused && scheduler.IsRenderingWith(light_state)) {
-        begun_state = light_state;
-    } else {
-        if (!light_targets_resolved) {
-            // This draw had reused the pass (or the pass ended between the reuse and here): its
-            // targets were not resolved by it. Do what the ordinary path does before beginning.
-            PrepareRenderState(pipeline, ctx);
-            light_targets_resolved = !W().fast_pass_hit;
-        }
-        begun_state = BeginRendering(pipeline, ctx);
-        CutPendingPassBefore(begun_state);
-        // The first draw of a pool pass with the light path on remembers the state the Ready
-        // draws after it will reuse (one capture a pass, pass_light.h).
-        if (!light_reused && PassLight::NeedCapture()) {
-            (void)CapturePassLightState(begun_state, ctx, pipeline, light_targets_resolved);
+    {
+        PassLight::StatsScope light_targets{PassLight::Stat::Targets};
+        if (light_reused && scheduler.IsRenderingWith(light_state)) {
+            begun_state = light_state;
+        } else {
+            if (!light_targets_resolved) {
+                // This draw had reused the pass (or the pass ended between the reuse and here): its
+                // targets were not resolved by it. Do what the ordinary path does before beginning.
+                PrepareRenderState(pipeline, ctx);
+                light_targets_resolved = !W().fast_pass_hit;
+            }
+            begun_state = BeginRendering(pipeline, ctx);
+            CutPendingPassBefore(begun_state);
+            // The first draw of a pool pass with the light path on remembers the state the Ready
+            // draws after it will reuse (one capture a pass, pass_light.h).
+            if (!light_reused && PassLight::NeedCapture()) {
+                (void)CapturePassLightState(begun_state, ctx, pipeline, light_targets_resolved);
+            }
         }
     }
     const auto& state = begun_state;
@@ -838,12 +845,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (is_indexed && !inputs_resolved) {
             V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexIndex};
+            PassLight::StatsScope light_index{PassLight::Stat::Index};
             ResolveIndexBuffer(index_offset, ctx);
         }
     } else if (!inputs_resolved) {
-        ResolveVertexBuffers(pipeline, draw_prepared, ctx);
+        {
+            PassLight::StatsScope light_vertex{PassLight::Stat::Vertex};
+            ResolveVertexBuffers(pipeline, draw_prepared, ctx);
+        }
         if (is_indexed) {
             V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexIndex};
+            PassLight::StatsScope light_index{PassLight::Stat::Index};
             ResolveIndexBuffer(index_offset, ctx);
         }
     }
@@ -883,12 +895,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (vertex_pulled) {
         V2VertexPull::NoteDraw();
         V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexInput};
+        PassLight::StatsScope light_vertex{PassLight::Stat::Vertex};
         V2VertexPull::EnsureVertexInput(scheduler, instance.IsVertexInputDynamicState());
     } else {
+        PassLight::StatsScope light_vertex{PassLight::Stat::Vertex};
         EmitVertexBuffers(ctx);
     }
     if (is_indexed) {
         V2Ready::DrawPhases::Phase vtx{vtx_cpu, V2Ready::PhB_VertexEmit};
+        PassLight::StatsScope light_index{PassLight::Stat::Index};
         EmitIndexBuffer(ctx);
     }
     if (VertexInPlaceDiag() && !W().in_place_streams.empty()) {

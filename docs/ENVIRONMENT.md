@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (340)
+## Tuning (341)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -312,6 +312,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_HOLES` | =1 (experiment): paged reads skip memory the game never wrote |
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
+| `BB_PASS_LIGHT_VERTEX` | =memo (with BB_PASS_LIGHT): the pool worker has no packet V#s, so the light draw reads them from the fetch shader's attributes, memoizes the vertex layout and reuses the previous draw's resolved streams while its V#s are byte-identical and the buffer memo still holds; =pull: Ready vertex modules load their fetch attributes themselves (V2VertexPull), so the light draw binds no vertex streams. Default off: the full vertex resolution |
 | `BB_PASS_MT` | =0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
 | `BB_PASS_POOL_LOCK` | =0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet); =calls: the lock only around each call into the shared caches (BufferCache::PoolLock, the texture cache's lock), the workers record in parallel (experimental: without plan 2's conflict handling the frame may be wrong) |
 | `BB_PASS_POOL_TASKS` | =signals (default off, BB_PASS_POOL=worker): the end-of-command-buffer submission and the EOP/EOS label tasks run on the sequencer without waiting for the pass workers |
@@ -464,7 +465,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (398)
+## Diagnostics (399)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -704,6 +705,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PASS_DUMP_STEP` | =N (default 8): BB_PASS_DUMP every Nth row |
 | `BB_PASS_DUMP_TRIGGER` | =file: creating it starts BB_PASS_DUMP |
 | `BB_PASS_LIGHT` | =shadow: the pass pool's worker decides which Ready draws a light recorder would take and counts them, recording as before; =1: it records every Ready draw of a pass all of whose draws were Ready so far without the per-draw admission checks and, once a pass, without the render-target lookup; =mixed: the same for every Ready draw of a pass (a draw that does not fit records the ordinary way, in the same segment). Default off: no new work |
+| `BB_PASS_LIGHT_STATS` | =1 (with BB_PASS_LIGHT): the light draw's phases (targets, vertex, index, pushes, dyn emit) as rdtsc ns/draw in the Pass light report line |
 | `BB_PASS_POOL` | =census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s; =stream: also record each such pass into a command segment reserved for it, as a pass worker will (no parallel work yet); =worker: hand each pass to the pass worker thread (tasks wait for it) |
 | `BB_PASS_POOL_ORDERED` | =1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order) |
 | `BB_PASS_PRELUDE_STATS` | =1: every 5 s, why dispatches inside an open render pass were not moved into its prelude |
