@@ -982,8 +982,12 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
     }
 
-    if (trap_tables && count && Vulkan::V2ReadyHookTraps::ScanArms()) {
-        const bool compare_hook = Vulkan::V2ReadyHookTraps::ScanCompares();
+    // BB_V2_READY_TRAP_ON_HOOK is fixed for the process: two cached bools keep the per-draw cost
+    // of an off hook to their loads (the mode itself is read once).
+    static const bool hook_scan_arms = Vulkan::V2ReadyHookTraps::ScanArms();
+    static const bool hook_compares = Vulkan::V2ReadyHookTraps::ScanCompares();
+    if (trap_tables && count && hook_scan_arms) {
+        const bool compare_hook = hook_compares;
         for (u32 i = 0; i < lib_chunks.count; ++i) {
             const u64 chunk = u64(lib_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift;
             Vulkan::V2ReadyTableTraps::Arm(chunk, u64{1} << BbMem::ChunkEpoch::Shift);

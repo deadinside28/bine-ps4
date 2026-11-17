@@ -28,7 +28,7 @@ public:
     };
 
     /// The memo's entry for `chunk` in `epoch`, if it was armed no later than `not_after`.
-    /// Reads are seqlock reads: a writer in progress is retried once and then treated as a miss.
+    /// Reads are seqlock reads: a writer in progress is skipped (the next probe is read).
     [[nodiscard]] bool Find(u64 chunk, u32 epoch, u64 not_after, u64& armed_tsc) const noexcept {
         for (u32 probe = 0; probe < kProbes; ++probe) {
             const Entry& entry = entries_[(Index(chunk) + probe) & kMask];
@@ -61,6 +61,11 @@ public:
             }
             if (entry.seq.compare_exchange_weak(seq, seq + 1, std::memory_order_acquire,
                                                 std::memory_order_relaxed)) {
+                // A different chunk inherits no scan note; the same chunk keeps it (the note is
+                // about the chunk, not about the arm's epoch).
+                if (entry.chunk.load(std::memory_order_relaxed) != chunk) {
+                    entry.scan_gen.store(0, std::memory_order_relaxed);
+                }
                 entry.chunk.store(chunk, std::memory_order_relaxed);
                 entry.epoch.store(epoch, std::memory_order_relaxed);
                 entry.armed_tsc.store(armed_tsc, std::memory_order_relaxed);
@@ -70,14 +75,30 @@ public:
         }
     }
 
-    /// The scan named `chunk` in `generation`. No seqlock: the field is independent of the arm.
+    /// The scan named `chunk` in `generation`. Written under the entry's seqlock: a concurrent
+    /// Store may replace the chunk between the probe and the write.
     void NoteScan(u64 chunk, u32 generation) noexcept {
         for (u32 probe = 0; probe < kProbes; ++probe) {
             Entry& entry = entries_[(Index(chunk) + probe) & kMask];
-            if (entry.chunk.load(std::memory_order_acquire) == chunk) {
-                entry.scan_gen.store(generation, std::memory_order_release);
-                return;
+            if (entry.chunk.load(std::memory_order_acquire) != chunk) {
+                continue;
             }
+            u64 seq = entry.seq.load(std::memory_order_relaxed);
+            for (u32 retry = 0; retry < 4; ++retry) {
+                if ((seq & 1u) != 0) {
+                    seq = entry.seq.load(std::memory_order_relaxed);
+                    continue;
+                }
+                if (entry.seq.compare_exchange_weak(seq, seq + 1, std::memory_order_acquire,
+                                                    std::memory_order_relaxed)) {
+                    if (entry.chunk.load(std::memory_order_relaxed) == chunk) {
+                        entry.scan_gen.store(generation, std::memory_order_relaxed);
+                    }
+                    entry.seq.store(seq + 2, std::memory_order_release);
+                    return;
+                }
+            }
+            return; // advisory: a lost note only overcounts hook-only
         }
     }
 

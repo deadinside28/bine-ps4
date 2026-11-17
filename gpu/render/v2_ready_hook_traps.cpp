@@ -31,6 +31,8 @@ std::atomic<u64> g_scan_calls{0}, g_scan_unique{0}, g_scan_covered{0}, g_scan_mi
     g_scan_late{0}, g_scan_uncompared{0};
 std::atomic<u64> g_before_count{0}, g_before_cycles{0}, g_before_max{0};
 std::atomic<u64> g_published_span{0}, g_published_count{0};
+/// The shadow's scan window: one run (it does not advance), so the scan counters are session
+/// totals. The memo's dedup uses the chunk epoch, not this number.
 std::atomic<u32> g_scan_generation{1};
 std::atomic<int> g_test_mode{-1};
 
@@ -132,7 +134,7 @@ void NotePublishedRange(u64 bytes) noexcept {
 }
 
 void ArmPointer(VAddr address) noexcept {
-    if (GetMode() == Mode::Off || address == 0) {
+    if (GetMode() == Mode::Off || address == 0 || !V2ReadyTableTraps::Enabled()) {
         return;
     }
     static thread_local u32 sample = 0;
@@ -149,6 +151,8 @@ void ArmPointer(VAddr address) noexcept {
         g_clamped.fetch_add(1, std::memory_order_relaxed);
     }
     if (pointer < BbMem::ChunkEpoch::Limit) {
+        // The epoch table has Slots entries: a span crossing the limit would read past it.
+        span = std::min<u64>(span, BbMem::ChunkEpoch::Limit - pointer);
         const u64 first = pointer >> BbMem::ChunkEpoch::Shift;
         const u64 last = (pointer + span - 1) >> BbMem::ChunkEpoch::Shift;
         for (u64 chunk = first; chunk <= last; ++chunk) {
@@ -248,7 +252,7 @@ void Report() {
     if (mode == Mode::Shadow) {
         std::printf("; scan %llu chunk-visits (%llu distinct) covered %llu, hook-missing %llu, "
                     "hook-late %llu, uncompared %llu; hook before scan avg %.2f us max %.2f us "
-                    "(n=%llu); hook-only live chunks %llu",
+                    "(n=%llu); hook-only live chunks (never scan-named) %llu",
                     (unsigned long long)scan_calls, (unsigned long long)scan_unique,
                     (unsigned long long)covered, (unsigned long long)missing,
                     (unsigned long long)late, (unsigned long long)uncompared,
