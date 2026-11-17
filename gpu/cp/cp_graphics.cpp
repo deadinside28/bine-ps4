@@ -1086,6 +1086,7 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
             BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
                                      regs.reg_array.data(), ready_admitted, submit_stamp);
         }
+        NoteReadyTargets();
         switch (op) {
         case Op::DrawIndex2:
             rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(at),
@@ -1127,6 +1128,7 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         stride = draw.CountStride();
         count_address = draw.CountInMemory() ? draw.CountAddress() : 0;
     }
+    NoteReadyTargets();
     rasterizer->ScopeMarker("gfx:{}:DrawIndirect", fmt::make_format_args(at), [&] {
         rasterizer->DrawIndirect(indexed, indirect_args_addr, draw.DataOffset(), stride, count,
                                  count_address, draw.BaseVertexLoc(), draw.StartInstanceLoc(),

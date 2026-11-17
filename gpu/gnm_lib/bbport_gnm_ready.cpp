@@ -28,12 +28,34 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_ready_table_traps.h"
+#include "resources/ready_value_epoch.h"
+#include "resources/ready_value_registry.h"
+#include "resources/ready_value_shadow.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
 
 namespace BbGnmReady {
+
+/// Names the V2Ready status as the registry's own; a switch, so reordering either enum fails the
+/// build instead of silently remapping the memo.
+inline BbResources::ReadyValues::ValueStatus ValueStatusOf(
+    Vulkan::V2Ready::RegStatus status) noexcept {
+    using BbResources::ReadyValues::ValueStatus;
+    switch (status) {
+    case Vulkan::V2Ready::RegStatus::Missing:
+        return ValueStatus::Missing;
+    case Vulkan::V2Ready::RegStatus::Pending:
+        return ValueStatus::Pending;
+    case Vulkan::V2Ready::RegStatus::PublishedEligible:
+        return ValueStatus::PublishedEligible;
+    case Vulkan::V2Ready::RegStatus::ContextUnavailable:
+        return ValueStatus::ContextUnavailable;
+    }
+    return ValueStatus::None;
+}
+
 namespace {
 
 constexpr u64 kAddressMask = 0xFFFFFFFFFFFFull;
@@ -981,9 +1003,13 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 u32 spec_key = 0;
                 u8 bindless_kind = 0;
                 bool is_null = false;
-                if (!Vulkan::ShaderV2::MatchReadyImageSlot(
-                        std::span<const u32, 8>{dwords}, slot.binding.usage, v.force_degamma,
-                        spec_key, bindless_kind, is_null)) {
+                const bool direct_ok = Vulkan::ShaderV2::MatchReadyImageSlot(
+                    std::span<const u32, 8>{dwords}, slot.binding.usage, v.force_degamma,
+                    spec_key, bindless_kind, is_null);
+                BbResources::ReadyValues::ShadowImageDerived(
+                    dwords, slot.binding.usage, v.force_degamma, direct_ok, spec_key,
+                    bindless_kind, is_null);
+                if (!direct_ok) {
                     note_reject(RejectReason::Resolve);
                     return;
                 }
@@ -997,7 +1023,16 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     note_reject(RejectReason::Resolve);
                     return;
                 }
+                // The memo's epoch is captured before the registration call: an epoch change
+                // during PreRegister must stale the memo, not refresh it.
+                const BbResources::ReadyValues::ValueEpoch memo_epoch =
+                    BbResources::ReadyValues::ShadowEnabled()
+                        ? BbResources::ReadyValues::CaptureValueEpoch()
+                        : BbResources::ReadyValues::ValueEpoch{};
                 const auto res = Vulkan::V2Ready::PreRegisterImageSlot(dwords, spec_key);
+                BbResources::ReadyValues::ShadowImageMemo(
+                    dwords, slot.binding.usage, v.force_degamma, ValueStatusOf(res.status),
+                    res.required_seq, memo_epoch);
                 if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
                     res.status != Vulkan::V2Ready::RegStatus::Pending) {
                     note_reject(RejectReason::Register);
@@ -1011,8 +1046,12 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
                 u32 spec_key = 0;
                 bool is_null = false;
-                if (!Vulkan::ShaderV2::MatchReadySamplerSlot(
-                        raw4, slot.binding.usage, slot.binding.sampler_edits, spec_key, is_null)) {
+                const bool direct_ok = Vulkan::ShaderV2::MatchReadySamplerSlot(
+                    raw4, slot.binding.usage, slot.binding.sampler_edits, spec_key, is_null);
+                BbResources::ReadyValues::ShadowSamplerDerived(
+                    raw4, slot.binding.usage, slot.binding.sampler_edits, direct_ok, spec_key,
+                    is_null);
+                if (!direct_ok) {
                     note_reject(RejectReason::Resolve);
                     return;
                 }
@@ -1023,7 +1062,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     note_reject(RejectReason::Resolve);
                     return;
                 }
+                const BbResources::ReadyValues::ValueEpoch sampler_epoch =
+                    BbResources::ReadyValues::ShadowEnabled()
+                        ? BbResources::ReadyValues::CaptureValueEpoch()
+                        : BbResources::ReadyValues::ValueEpoch{};
                 const auto res = Vulkan::V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
+                BbResources::ReadyValues::ShadowSamplerMemo(
+                    raw4, slot.binding.usage, slot.binding.sampler_edits,
+                    ValueStatusOf(res.status), res.required_seq, sampler_epoch);
                 if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
                     res.status != Vulkan::V2Ready::RegStatus::Pending) {
                     note_reject(RejectReason::Register);
@@ -1041,6 +1087,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                         std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
                         const auto edit_res =
                             Vulkan::V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
+                        // No memo for the edited sharp: the scan never derives/looks it up, so
+                        // the registry has no value to attach the answer to, and updating a raw
+                        // S# that happens to share the words would attach a foreign spec key.
                         if (edit_res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
                             edit_res.status != Vulkan::V2Ready::RegStatus::Pending) {
                             note_reject(RejectReason::Register);

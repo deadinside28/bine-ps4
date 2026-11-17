@@ -33,6 +33,7 @@
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready_cpu.h"
+#include "resources/ready_value_registry.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -129,6 +130,7 @@ struct State {
     bool sampler_table_needs_realloc = false;
 
     u64 reg_seq = 0;
+    std::atomic<u64> reg_seq_published{0};
     u64 dirty_max_seq = 0;
     u64 staged_published_seq = 0;
     std::unordered_map<PendingImgKey, u64, PendingImgHash> pending_image_map;
@@ -237,6 +239,12 @@ void UpdatePendingFlushFlagLocked(State& s) noexcept {
                       s.dirty_max_seq != 0 || s.staged_published_seq != 0 ||
                       !s.pending_images.empty() || !s.pending_samplers.empty();
     s.dirty_or_pending_flush.store(work, std::memory_order_release);
+}
+
+u64 NextRegSeq(State& s) noexcept {
+    const u64 seq = ++s.reg_seq;
+    s.reg_seq_published.store(seq, std::memory_order_release);
+    return seq;
 }
 
 void ReclaimRetiredLocked(State& s) {
@@ -983,6 +991,14 @@ u64 InvalidationEpoch() noexcept {
     return Available() ? state->invalidation_epoch.load(std::memory_order_acquire) : 0;
 }
 
+u64 WrittenTargetsGen() noexcept {
+    return Available() ? state->written_targets_gen.load(std::memory_order_acquire) : 0;
+}
+
+u64 RegistrationSeq() noexcept {
+    return Available() ? state->reg_seq_published.load(std::memory_order_acquire) : 0;
+}
+
 bool ContextUnavailable() noexcept {
     return !Available() || state->context_unavailable_atomic.load(std::memory_order_acquire);
 }
@@ -1163,7 +1179,7 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
             return {RegStatus::PublishedEligible, 0};
         }
         if (s.dirty_max_seq == 0) {
-            s.dirty_max_seq = ++s.reg_seq;
+            s.dirty_max_seq = NextRegSeq(s);
         }
         UpdatePendingFlushFlagLocked(s);
         return {RegStatus::Pending, s.dirty_max_seq};
@@ -1172,7 +1188,7 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
     if (const auto it = s.pending_image_map.find(key); it != s.pending_image_map.end()) {
         return {RegStatus::Pending, it->second};
     }
-    const u64 seq = ++s.reg_seq;
+    const u64 seq = NextRegSeq(s);
     s.pending_images.push_back({tsharp, spec_key, seq});
     s.pending_image_map.emplace(key, seq);
     s.has_pending_admissions.store(true, std::memory_order_release);
@@ -1199,7 +1215,7 @@ ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp, u32
             return {RegStatus::PublishedEligible, 0};
         }
         if (s.dirty_max_seq == 0) {
-            s.dirty_max_seq = ++s.reg_seq;
+            s.dirty_max_seq = NextRegSeq(s);
         }
         UpdatePendingFlushFlagLocked(s);
         return {RegStatus::Pending, s.dirty_max_seq};
@@ -1208,7 +1224,7 @@ ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp, u32
     if (const auto it = s.pending_sampler_map.find(key); it != s.pending_sampler_map.end()) {
         return {RegStatus::Pending, it->second};
     }
-    const u64 seq = ++s.reg_seq;
+    const u64 seq = NextRegSeq(s);
     s.pending_samplers.push_back({ssharp, spec_key, seq});
     s.pending_sampler_map.emplace(key, seq);
     s.has_pending_admissions.store(true, std::memory_order_release);
@@ -1274,7 +1290,7 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
         return;
     }
     if (s.dirty_max_seq == 0) {
-        s.dirty_max_seq = ++s.reg_seq;
+        s.dirty_max_seq = NextRegSeq(s);
     }
     // HasTableFlushWork() reads only the atomic flag: a sequence left here without it would
     // survive a STEP_GATE flush step and delay the published sequence (review 4.6).
@@ -1294,7 +1310,7 @@ void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindles
         return;
     }
     if (s.dirty_max_seq == 0) {
-        s.dirty_max_seq = ++s.reg_seq;
+        s.dirty_max_seq = NextRegSeq(s);
     }
     UpdatePendingFlushFlagLocked(s);
 }
@@ -1705,12 +1721,19 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {
         return;
     }
     std::scoped_lock lock{s.modified_mutex};
-    s.written_targets.insert(image_id.index);
+    const bool inserted = s.written_targets.insert(image_id.index).second;
+    if (inserted && BbResources::ReadyValues::TargetsWanted()) {
+        // I1: the by-value registry's registration memo keys on this generation. Before, only
+        // CollectModifiedRegisteredImages bumped it, so a target written between a publish and
+        // that collect left the memo looking valid. The flag check keeps the registry off the
+        // Ready path: an atomic add per new written target is real work when nobody reads it.
+        s.written_targets_gen.fetch_add(1, std::memory_order_release);
+    }
     // BB_V2_READY_B_STEP_GATE: a written target is work for PublishReadyResources even when no
     // NoteImageModified arrived (this is the common per-draw case).
     s.written_targets_pending.store(true, std::memory_order_release);
     last_id = image_id.index;
-    last_gen = gen;
+    last_gen = s.written_targets_gen.load(std::memory_order_acquire);
 }
 
 void NoteImageModified(VideoCore::ImageId image_id) noexcept {
