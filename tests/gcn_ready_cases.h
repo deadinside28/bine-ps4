@@ -191,6 +191,75 @@ void TestReadyPageCache() {
         ExpectEq(CountOpcode(words, spv::Op::OpFunction), 3,
                  "main, the reader and the page-base walk");
     }
+
+    // The cache check is an if in the middle of the IR block. A guest read in a selection arm
+    // splits that block, and the join's phi must name the split's merge label as the
+    // predecessor, not the arm's first label: the shape that made real modules invalid under
+    // BB_V2_READY_PAGE_CACHE=1 (0 cmp, 1 if -> 4 else 2; 2 else arm; 3 branch -> 5; 4 the read's
+    // arm; 5 join with the phi; 6 end).
+    GcnInst cmp = Make("S_CMP_EQ_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(cmp, 0, OperandField::ScalarGPR, 0);
+    Src(cmp, 1, OperandField::LiteralConst, 0);
+    GcnInst branch = Branch("S_CBRANCH_SCC1", 2);
+    GcnInst else_mov = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+    Src(else_mov, 0, OperandField::LiteralConst, 0);
+    Dst(else_mov, 0, OperandField::ScalarGPR, 8);
+    GcnInst skip = Branch("S_BRANCH", 1);
+    GcnInst load = Make("S_LOAD_DWORDX2", Encoding::SMRD, InstCategory::ScalarMemory);
+    load.control.smrd.imm = 0;
+    load.control.smrd.count = 2;
+    Src(load, 0, OperandField::ScalarGPR, 0);
+    Dst(load, 0, OperandField::ScalarGPR, 8);
+    GcnInst join = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(join, 0, OperandField::ScalarGPR, 8);
+    Dst(join, 0, OperandField::VectorGPR, 0);
+    const std::vector<GcnInst> diamond{cmp, branch, else_mov, skip, load, join, end};
+    std::vector<u32> diamond_words;
+    Spirv::Error diamond_error;
+    Spirv::ReadyInfo diamond_mode{16};
+    diamond_mode.page_cache = true;
+    const bool diamond_ok = Generate(diamond, Spirv::Stage::Vertex, diamond_words,
+                                     diamond_error, nullptr, nullptr, 64, nullptr, nullptr,
+                                     false, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                                     false, 0, &diamond_mode);
+    Expect(diamond_ok, "page-cache read in a selection arm generates: " + diamond_error.reason +
+                           " " + diamond_error.detail);
+    if (diamond_ok) {
+        Expect(Validate(diamond_words), "page-cache read in a selection arm validates");
+    }
+
+    // A cached read in a loop header: the check's inline if would otherwise leave the header
+    // label without OpLoopMerge while the back edge below still targets it. The header takes a
+    // body label (spirv_control.cpp, CollectControl) and the loop stays structured.
+    GcnInst header_load = Make("S_LOAD_DWORDX2", Encoding::SMRD, InstCategory::ScalarMemory);
+    header_load.control.smrd.imm = 0;
+    header_load.control.smrd.count = 2;
+    Src(header_load, 0, OperandField::ScalarGPR, 0);
+    Dst(header_load, 0, OperandField::ScalarGPR, 8);
+    GcnInst header_branch = Branch("S_BRANCH", 0);
+    GcnInst body_add = Make("S_ADD_U32", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(body_add, 0, OperandField::ScalarGPR, 8);
+    Src(body_add, 1, OperandField::LiteralConst, 1);
+    Dst(body_add, 0, OperandField::ScalarGPR, 8);
+    GcnInst body_cmp = Make("S_CMP_LT_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(body_cmp, 0, OperandField::ScalarGPR, 8);
+    Src(body_cmp, 1, OperandField::LiteralConst, 5);
+    GcnInst body_back = Branch("S_CBRANCH_SCC1", -5);
+    const std::vector<GcnInst> header_loop{header_load, header_branch, body_add, body_cmp,
+                                           body_back, end};
+    std::vector<u32> header_words;
+    Spirv::Error header_error;
+    Spirv::ReadyInfo header_mode{16};
+    header_mode.page_cache = true;
+    const bool header_ok = Generate(header_loop, Spirv::Stage::Vertex, header_words,
+                                    header_error, nullptr, nullptr, 64, nullptr, nullptr,
+                                    false, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                                    false, 0, &header_mode);
+    Expect(header_ok, "page-cache read in a loop header generates: " + header_error.reason +
+                          " " + header_error.detail);
+    if (header_ok) {
+        Expect(Validate(header_words), "page-cache read in a loop header validates");
+    }
 }
 
 void TestReadyModules() {
