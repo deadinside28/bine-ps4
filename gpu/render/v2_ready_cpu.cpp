@@ -64,14 +64,18 @@ void PrintCpuSummary() {
             parts[i] = index_part_ticks[i].exchange(0, std::memory_order_relaxed);
         }
         const u64 entries = index_part_entries.exchange(0, std::memory_order_relaxed);
+        const u64 memo_hits = index_memo_hits.exchange(0, std::memory_order_relaxed);
+        const u64 memo_stale = index_memo_stale.exchange(0, std::memory_order_relaxed);
         std::printf("Ready index parts:");
         for (u32 i = 0; i < u32(IndexPartCount); ++i) {
             std::printf(" %s %.0fns |", IndexPartNames[i],
                         index_samples != 0 ? ns(parts[i]) / double(index_samples) : 0.0);
         }
-        std::printf(" entries/draw %.1f, ns/entry %.1f\n",
+        std::printf(" entries/draw %.1f, ns/entry %.1f, memo hit %llu stale %llu\n",
                     index_samples != 0 ? double(entries) / double(index_samples) : 0.0,
-                    entries != 0 ? ns(index_ticks) / double(entries) : 0.0);
+                    entries != 0 ? ns(index_ticks) / double(entries) : 0.0,
+                    static_cast<unsigned long long>(memo_hits),
+                    static_cast<unsigned long long>(memo_stale));
     }
     for (u32 part = 0; part < CpuCount; ++part) {
         if (samples[part] == 0) {

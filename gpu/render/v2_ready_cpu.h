@@ -96,6 +96,9 @@ inline constexpr const char* IndexPartNames[IndexPartCount] = {"resolve", "match
 inline std::array<std::atomic<u64>, IndexPartCount> index_part_ticks{};
 /// Image/sampler descriptors the walk visited (the parts' cost is per entry).
 inline std::atomic<u64> index_part_entries{0};
+/// BB_V2_READY_INDEX_MEMO: entries answered by this thread's memo, and entries whose remembered
+/// index was stale (another mirror write or epoch) and had to ask the mirror again.
+inline std::atomic<u64> index_memo_hits{0}, index_memo_stale{0};
 
 /// True with BB_SECTIONS=1: the diagnostic costs nothing otherwise. Call sites also check that
 /// the draw uses the Ready path, so an ordinary draw only pays the outer read.
