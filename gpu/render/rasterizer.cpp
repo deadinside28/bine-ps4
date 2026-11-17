@@ -532,9 +532,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // The pass light path: the pool cuts on the target registers, so a certified pass resolves
     // its targets once and its Ready draws reuse them (pass_light.h).
     RenderState light_state;
-    const bool light_reused = PassLight::Active() && ReusePassLightState(ctx, light_state, pipeline);
+    bool light_reused = PassLight::Active() && ReusePassLightState(ctx, light_state, pipeline);
+    // The targets whose descriptions this draw resolved itself (the fast pass path copies only
+    // the ids): a capture must not take a description that belongs to another image.
+    bool light_targets_resolved = false;
     if (!light_reused) {
         PrepareRenderState(pipeline, ctx);
+        light_targets_resolved = !W().fast_pass_hit;
     } else {
         // PrepareRenderState feeds the upscaler's per-draw hints before it resolves targets.
         UpscalerHints::NoteDraw(pipeline->V2Upscale(u32(Shader::SwStage::Vertex)),
@@ -774,21 +778,28 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     ++work_total;
     phase(4);
+    // A light draw that binds one of the pass's own targets (or a target the cache wants rebound)
+    // needs the ordinary beginning: only BindColorAttachments picks the feedback layout and
+    // transitions the image, and a pass reopened with the captured layout would not match it.
+    if (light_reused && PassLight::TargetsNeedOrdinaryBegin(texture_cache)) {
+        light_reused = false;
+    }
     RenderState begun_state;
     if (light_reused && scheduler.IsRenderingWith(light_state)) {
         begun_state = light_state;
     } else {
-        if (light_reused) {
-            // The pass ended between the target reuse and here (a publication or a cut): resolve
-            // the targets again before beginning it, as the ordinary path does first.
+        if (!light_targets_resolved) {
+            // This draw had reused the pass (or the pass ended between the reuse and here): its
+            // targets were not resolved by it. Do what the ordinary path does before beginning.
             PrepareRenderState(pipeline, ctx);
+            light_targets_resolved = !W().fast_pass_hit;
         }
         begun_state = BeginRendering(pipeline, ctx);
         CutPendingPassBefore(begun_state);
         // The first draw of a pool pass with the light path on remembers the state the Ready
         // draws after it will reuse (one capture a pass, pass_light.h).
         if (!light_reused && PassLight::NeedCapture()) {
-            (void)CapturePassLightState(begun_state, ctx, pipeline);
+            (void)CapturePassLightState(begun_state, ctx, pipeline, light_targets_resolved);
         }
     }
     const auto& state = begun_state;

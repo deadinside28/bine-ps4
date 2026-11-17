@@ -9,6 +9,10 @@
 
 #include <cstdint>
 
+namespace VideoCore {
+class TextureCache;
+} // namespace VideoCore
+
 namespace Vulkan {
 
 class Rasterizer;
@@ -64,6 +68,10 @@ void NoteDraw(bool ready);
 /// The next ordinary draw of this pass should capture it (a new pass began, or a light draw
 /// found the captured state stale).
 [[nodiscard]] bool NeedCapture() noexcept;
+/// A light draw that binds one of the pass's own targets (a feedback loop) or a target the
+/// image cache wants rebound: the ordinary beginning must decide its layout and re-resolve it.
+/// The captured state is dropped (the open pass no longer matches it).
+[[nodiscard]] bool TargetsNeedOrdinaryBegin(VideoCore::TextureCache& bine_cache);
 
 /// The refusal names, for the report line.
 [[nodiscard]] const char* RefusalName(Refusal refusal) noexcept;
