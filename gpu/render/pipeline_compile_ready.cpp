@@ -157,7 +157,7 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
                 }
             }
         }
-        BbGnmReady::PublishReadyStage({
+        const bool published_new = BbGnmReady::PublishReadyStage({
             .pgm_addr = publish_addr,
             .pgm_hash = info.pgm_hash,
             .sw_stage = u32(info.sw_stage),
@@ -176,6 +176,11 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
             .fetch = fetch,
             .resources = module->ready_resources,
         });
+        // A genuinely new variant (a republish of one the table already holds is not): a plain
+        // pipeline remembered before it may now find the admission open (pipeline_plain_upgrade.h).
+        if (published_new) {
+            NoteReadyStagePublished(info.pgm_hash, u32(info.sw_stage));
+        }
     }
     if (!module->ready_resources.empty() &&
         !BbGnmReady::IsStageAdmitted(u32(info.sw_stage), info.pgm_hash, state)) {

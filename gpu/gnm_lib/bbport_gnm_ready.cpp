@@ -340,6 +340,9 @@ std::atomic<u64> g_verify_conservative{0};
 thread_local const DrawSlot* tls_slot = nullptr;
 thread_local u64 tls_seq = 0;
 thread_local u64 tls_req_seq = 0;
+/// The ring index of tls_slot (test hooks hold their slots outside the ring, so the pointer
+/// difference cannot name it). AdmittedSlotSeq combines it with tls_seq.
+thread_local u32 tls_slot_index = 0;
 
 template <typename F>
 bool Guarded(F&& body) noexcept {
@@ -1740,9 +1743,9 @@ bool ConsumeLibSetReg(u64 guest_write_addr) noexcept {
     return taken;
 }
 
-void PublishReadyStage(const StagePublishInfo& info) noexcept {
+bool PublishReadyStage(const StagePublishInfo& info) noexcept {
     if (!info.ready || info.pgm_addr == 0) {
-        return;
+        return false;
     }
     // BB_V2_READY_TRAP_ON_HOOK: the hook arms a table pointer with this span, so it must cover
     // every table word or root read the published variants name. Computed here, on the publisher,
@@ -1791,7 +1794,7 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
             existing = std::move(var);
             NoteLastPublished(pgm_addr, info.sw_stage, info.pgm_hash, info.stage_state,
                               info.mrt_mask);
-            return;
+            return false;
         }
     }
     if (vec.size() >= 8) {
@@ -1800,6 +1803,7 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     vec.push_back(std::move(var));
     NoteLastPublished(pgm_addr, info.sw_stage, info.pgm_hash, info.stage_state, info.mrt_mask);
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
@@ -2251,6 +2255,7 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
     tls_req_seq = 0;
+    tls_slot_index = 0;
     if (!Wanted() || guest_draw_addr == 0) {
         return false;
     }
@@ -2287,6 +2292,7 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     tls_slot = slot;
     tls_seq = seq;
     tls_req_seq = slot->required_seq;
+    tls_slot_index = static_cast<u32>(slot - g_slots);
     g_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -2426,6 +2432,7 @@ void EndDraw() noexcept {
     tls_slot = nullptr;
     tls_seq = 0;
     tls_req_seq = 0;
+    tls_slot_index = 0;
 }
 
 bool HasAdmittedDraw() noexcept {
@@ -2459,6 +2466,39 @@ bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
         return false;
     }
     return true;
+}
+
+bool ProbeStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
+    if (!HasAdmittedDraw()) {
+        return false;
+    }
+    const DrawSlot* const slot = tls_slot;
+    const u32 count = slot->admitted_count;
+    bool matched = false;
+    for (u32 i = 0; i < count && i < kMaxAdmittedPerDraw; ++i) {
+        const auto& entry = slot->admitted[i];
+        if (entry.sw_stage == sw_stage && entry.pgm_hash == pgm_hash &&
+            entry.stage_state == stage_state) {
+            matched = true;
+            break;
+        }
+    }
+    if (slot->seq.load(std::memory_order_acquire) != tls_seq) {
+        return false;
+    }
+    return matched;
+}
+
+u64 AdmittedSlotSeq() noexcept {
+    if (!HasAdmittedDraw()) {
+        return 0;
+    }
+    // The seqlock value alone names a publication, not the slot: every ring slot starts at 0 and
+    // its first publication gives the same 2, so two different slots would collide and the
+    // upgrade memo would skip one of them. The index names the slot (BeginDraw and the test
+    // hook keep it), the seqlock value names the publication in it; kRingSlots is 2^15, so the
+    // low 16 bits never overflow into the value.
+    return (tls_seq << 16) | u64(tls_slot_index);
 }
 
 Summary GetSummary() noexcept {
@@ -2605,6 +2645,42 @@ void Report() noexcept {
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();
     Vulkan::V2ReadyHookTraps::Report();
+}
+
+void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
+                              u32 slot_index) noexcept {
+    // Two slots so a test can tell the slot identity from the seqlock value: both publish the
+    // same seq and only the index differs (AdmittedSlotSeq names the slot too).
+    static thread_local DrawSlot slots[2];
+    DrawSlot& slot = slots[slot_index & 1u];
+    slot.seq.store(1, std::memory_order_relaxed);
+    slot.cmdptr = 0;
+    slot.stamp = 0;
+    slot.invalidation_epoch = 0;
+    slot.gpu_write_seq = 0;
+    slot.required_seq = 0;
+    slot.chunk_epoch = 0;
+    slot.chunk_count = 0;
+    const u32 count = static_cast<u32>(std::min<std::size_t>(stages.size(), kMaxAdmittedPerDraw));
+    slot.admitted_count = count;
+    for (u32 i = 0; i < count; ++i) {
+        slot.admitted[i] = AdmittedStage{
+            .pgm_hash = stages[i].pgm_hash,
+            .stage_state = stages[i].stage_state,
+            .ready_fetch = stages[i].ready_fetch,
+            .sw_stage = stages[i].sw_stage,
+            .flags = stages[i].flags,
+            .mrt_mask = stages[i].mrt_mask,
+        };
+    }
+    slot.seq.store(2, std::memory_order_release);
+    tls_slot = &slot;
+    tls_seq = 2;
+    tls_slot_index = slot_index & 1u;
+}
+
+void ClearAdmittedStagesForTest() noexcept {
+    EndDraw();
 }
 
 void ResetForTest() noexcept {

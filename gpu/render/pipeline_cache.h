@@ -72,6 +72,11 @@ struct Program {
     Shader::Info info;
     ModuleList modules{};
     size_t last_used = 0; ///< permutation of the previous lookup, compared first
+    /// BB_V2_READY_PLAIN_UPGRADE: count of Ready variants published for this program and stage.
+    /// A remembered plain selection names the generation it saw and re-asks the admission when
+    /// a newer variant exists (pipeline_plain_upgrade.h). Written only by the draw thread that
+    /// publishes, read by the same thread's selection.
+    std::atomic<u32> ready_publish_gen{0};
     /// `info` as translated, for draw-preparation workers (they must not read `info`, whose user
     /// data the GPU thread rewrites every draw). Guarded by PipelineCache::programs_mutex.
     std::unique_ptr<Shader::Info> info_template;
@@ -314,6 +319,16 @@ private:
         u8 motion = 0;
         u64 table_formats = 0;
         u64 ready_fetch = 0;
+        /// V2Ready::StageState of both stages as the draw keyed them: the published Ready state
+        /// the upgrade probe asks this draw's admission slot for (0: the stage has no v2 state).
+        u64 vs_gate_state = 0;
+        u64 ps_gate_state = 0;
+        /// BB_V2_READY_PLAIN_UPGRADE: ReadyPublishGeneration of the pair when this variant was
+        /// remembered (a plain variant re-asks the admission when it changed).
+        u64 pub_gen = 0;
+        /// BB_V2_READY_PLAIN_UPGRADE: the admission slot (BbGnmReady::AdmittedSlotSeq) the last
+        /// per-draw upgrade probe ran on. The same slot is not asked again (memo).
+        u64 admit_asked_seq = 0;
         bool ready_checked = false;
         bool gnm_ready_checked = false;
     };
@@ -344,7 +359,17 @@ private:
         /// another state is another pipeline.
         u64 vs_v2_state = 0;
         u64 ps_v2_state = 0;
+        /// The same states after V2Ready::StageState (page shift and the ready flags applied):
+        /// what the upgrade probe hands to the admission lookup, kept here so a plain hit does
+        /// not rehash per draw (0 when the stage has none).
+        u64 vs_gate_state = 0;
+        u64 ps_gate_state = 0;
         const GraphicsPipeline* pipeline = nullptr; ///< null: an empty slot
+        /// The pair's Ready publication generation when the pipeline was selected (see
+        /// RememberedVariant::pub_gen).
+        u64 pub_gen = 0;
+        /// The admission slot the last per-draw upgrade probe ran on (RememberedVariant).
+        u64 admit_asked_seq = 0;
         bool ready_checked = false;
         bool gnm_ready_checked = false;
     };
@@ -395,7 +420,11 @@ private:
     void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,
                              u64 bine_fetch, const GraphicsPipeline* bine_pipeline, u32 bine_vsPerm,
                              u32 bine_psPerm, bool bine_motion, u64 bine_tableFormats,
-                             bool bine_readyChecked = false, bool bine_gnmReadyChecked = false);
+                             bool bine_readyChecked = false, bool bine_gnmReadyChecked = false,
+                             u64 bine_vsV2State = 0, u64 bine_psV2State = 0);
+    /// BB_V2_READY_PLAIN_UPGRADE: a Ready variant of this stage was published (the program's
+    /// generation moves, so a remembered plain selection for it re-asks the admission once).
+    void NoteReadyStagePublished(u64 bine_pgmHash, u32 bine_swStage);
     u64 draw_memo_hits = 0, draw_memo_misses = 0;
     std::unique_ptr<RememberedHeader[]> remembered_headers;
     std::unique_ptr<RememberedEntry[]> remembered_entries;
@@ -405,6 +434,11 @@ private:
     std::unique_ptr<RegsState> select_regs;
     RegsState::Key select_key{}; ///< the key of the draw being selected
     u64 remembered_hits = 0, remembered_misses = 0, remembered_mismatches = 0;
+    /// BB_V2_READY_PLAIN_UPGRADE: full selections forced by a newer Ready publication or by the
+    /// current draw's admission opening.
+    u64 plain_upgrade_misses = 0;
+    /// BB_V2_READY_PLAIN_UPGRADE: per-draw admission probes run and how many of them opened.
+    u64 plain_upgrade_probes = 0, plain_upgrade_opens = 0;
     u64 inject_generation = 0; ///< GcnV2::Inject::Generation() the remembered slots were built under
     std::array<u64, 10> remembered_why{}; ///< statistics: misses and refusals by reason
     bool RefreshComputeKey();
