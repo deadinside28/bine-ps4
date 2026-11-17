@@ -31,6 +31,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
+#include "render/v2_ready_hook_traps.h"
 #include "render/v2_ready_table_traps.h"
 #include "resources/ready_value_epoch.h"
 #include "resources/ready_value_registry.h"
@@ -981,10 +982,15 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
     }
 
-    if (trap_tables && count) {
+    if (trap_tables && count && Vulkan::V2ReadyHookTraps::ScanArms()) {
+        const bool compare_hook = Vulkan::V2ReadyHookTraps::ScanCompares();
         for (u32 i = 0; i < lib_chunks.count; ++i) {
-            Vulkan::V2ReadyTableTraps::Arm(u64(lib_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift,
-                                           u64{1} << BbMem::ChunkEpoch::Shift);
+            const u64 chunk = u64(lib_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift;
+            Vulkan::V2ReadyTableTraps::Arm(chunk, u64{1} << BbMem::ChunkEpoch::Shift);
+            if (compare_hook) {
+                Vulkan::V2ReadyHookTraps::NoteScanArm(chunk,
+                                                      u64{1} << BbMem::ChunkEpoch::Shift);
+            }
         }
     }
 
@@ -1715,6 +1721,26 @@ void PublishReadyStage(const StagePublishInfo& info) noexcept {
     if (!info.ready || info.pgm_addr == 0) {
         return;
     }
+    // BB_V2_READY_TRAP_ON_HOOK: the hook arms a table pointer with this span, so it must cover
+    // every table word or root read the published variants name. Computed here, on the publisher,
+    // once per variant; off is a cached mode check and no walk.
+    if (Vulkan::V2ReadyHookTraps::GetMode() != Vulkan::V2ReadyHookTraps::Mode::Off) {
+        u64 span = 0;
+        for (u32 root = 0; root < 16; ++root) {
+            if ((info.root_ptr_mask & (1u << root)) != 0) {
+                span = std::max<u64>(span, info.root_read_bytes[root]);
+            }
+        }
+        for (const Vulkan::ShaderV2::ReadyResourceSlot& slot : info.resources) {
+            const Vulkan::ShaderV2::DescriptorBinding& binding = slot.binding;
+            for (u32 i = 0; i < binding.dwords && i < 8; ++i) {
+                if ((binding.table_mask & (1u << i)) != 0) {
+                    span = std::max<u64>(span, u64(binding.table_offset[i]) + sizeof(u32));
+                }
+            }
+        }
+        Vulkan::V2ReadyHookTraps::NotePublishedRange(span);
+    }
     const u64 pgm_addr = info.pgm_addr & kAddressMask;
     PublishedVariant var;
     var.pgm_addr = pgm_addr;
@@ -2328,6 +2354,7 @@ void Report() noexcept {
     }
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();
+    Vulkan::V2ReadyHookTraps::Report();
 }
 
 void ResetForTest() noexcept {

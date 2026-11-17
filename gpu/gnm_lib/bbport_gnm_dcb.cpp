@@ -20,6 +20,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "render/v2_ready_hook_traps.h"
 #include "shim/gnm_state.h"
 #include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_code_hooks.h"
@@ -346,12 +347,23 @@ void ObserveSetSsharpCore(u64 rdi) {
     FinishSample(sampled, start);
 }
 
-void ObserveSetPointerCore(u64 rdi) {
+// The pointer is the 4th argument (rcx) of dcb.setPointerInUserData(dcb, slot, offset, pointer)
+// in the reference SDK and in the 4.00 variant the signature table carries: both prologues save
+// rcx before the call writes the SET_SH_REG pair. (V/T#/S# have a 3-argument 4.00 form that puts
+// the sharp in rdx; setPointerInUserData has no such form.)
+void ObserveSetPointerCore(u64 rdi, u64 pointer) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetPointerInUserData);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
+    }
+    // BB_V2_READY_TRAP_ON_HOOK: once per table pointer, on this thread, before the submission
+    // reaches the scan/fold that publishes the draw's admission. Off: one cached bool.
+    static const bool trap_on_hook = Vulkan::V2ReadyHookTraps::GetMode() !=
+                                     Vulkan::V2ReadyHookTraps::Mode::Off;
+    if (trap_on_hook && pointer != 0) {
+        Vulkan::V2ReadyHookTraps::ArmPointer(pointer);
     }
     g_userdata_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
@@ -659,10 +671,10 @@ void __attribute__((sysv_abi)) ObserveSetSsharpFast(u64, const Core::FastEntryAr
 }
 
 void ObserveSetPointer(u32, const Core::GuestRegisterSnapshot& r) {
-    ObserveSetPointerCore(r.rdi);
+    ObserveSetPointerCore(r.rdi, r.rcx);
 }
 void __attribute__((sysv_abi)) ObserveSetPointerFast(u64, const Core::FastEntryArgs* a) {
-    ObserveSetPointerCore(a->rdi);
+    ObserveSetPointerCore(a->rdi, a->rcx);
 }
 
 void ObserveAllocate(u32, const Core::GuestRegisterSnapshot& r) {
