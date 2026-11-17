@@ -20,6 +20,10 @@ enum FoldPart : unsigned {
     kFoldNote,          ///< RecordTable::NoteSubmission, once per submission
     kFoldMirror,        ///< FoldContextOf + the copied fallback mirror, once per submission
     kFoldStateOut,      ///< stitched_context = fold.state
+    kFoldVerdictPre,    ///< the verdict's own entry checks (hooks, epochs, ForgetSlot)
+    kFoldVerdictAdmit,  ///< BbResources::Admit
+    kFoldVerdictLate,   ///< the trap/epoch re-check before the slot is published
+    kFoldVerdictSlot,   ///< PublishDrawSlot
     kFoldPartCount
 };
 
@@ -28,6 +32,11 @@ bool FoldProfileOn() noexcept;
 
 void AddFoldPart(FoldPart part, std::uint64_t cycles) noexcept;
 void CountFoldPackets() noexcept;
+
+/// Diagnostic of a per-input verdict memo: how often the admission input repeats. Tags are
+/// 64-bit hashes in a direct-mapped table, so a collision counts as a hit (1 in 2^64).
+void NoteFoldVerdictInput(std::uint64_t hash) noexcept;
+void ReportFoldVerdictInputs() noexcept;
 
 /// Prints the parts and resets them. `draws` normalizes every part to us/draw (also the
 /// per-submission ones, which are paid on the same thread).
