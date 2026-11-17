@@ -290,7 +290,7 @@ void SubmitAdmitDraw(const BbGnmShadow::FoldDrawJob& job) noexcept {
     }
     EnsurePool(RequestedWorkers());
     Pool& pool = *g_pool;
-    std::scoped_lock lock{pool.mutex};
+    std::unique_lock lock{pool.mutex};
     SubmissionJobs* submission = FindSubmission(pool, job.stamp);
     if (submission == nullptr) {
         pool.submissions.push_back(SubmissionJobs{.stamp = job.stamp});
@@ -317,6 +317,7 @@ void SubmitAdmitDraw(const BbGnmShadow::FoldDrawJob& job) noexcept {
         g_wakes.fetch_add(1, std::memory_order_relaxed);
     }
     // The notify itself is outside the lock: a woken worker would only wait for it.
+    lock.unlock();
     if (wake) {
         pool.work_cv.notify_one();
     }

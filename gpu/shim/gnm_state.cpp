@@ -2266,6 +2266,10 @@ void RecordCallSummary(CaptureGen& gen, u64 before, u64 after) {
             const u32 first_raw = *reinterpret_cast<const u32*>(at + 4) & 0xFFFFu;
             const u32 count = words - 2;
             const u32* const body = reinterpret_cast<const u32*>(at + 8);
+            // The word path (NoteFoldedProvenance) assigns no provenance to a packet whose
+            // address is absolute (first >= 0x200): the scan's InvalidateSh does not name it.
+            // The values still land; the lib bits must stay as they were.
+            const bool lib_form = first_raw < 0x200;
             for (u32 k = 0; k < count; ++k) {
                 const u32 raw = first_raw + k;
                 const u32 word = first_raw < 0x2000 ? 0x2C00u + raw : raw;
@@ -2275,6 +2279,9 @@ void RecordCallSummary(CaptureGen& gen, u64 before, u64 after) {
                 }
                 vals[index] = body[k];
                 have |= u64(1) << index;
+                if (!lib_form) {
+                    continue;
+                }
                 if (index >= 4 && index < 20) {
                     written_ud |= 1u << (index - 4);
                     if (from_lib) {
@@ -2328,6 +2335,19 @@ void RecordCallSummary(CaptureGen& gen, u64 before, u64 after) {
     }
     if (!flush_sh()) {
         return;
+    }
+    // The word path's NOP window (16 dwords after a NOP the scan named) lives on the fold
+    // thread and spans submissions. A summary replayed instead of the words must hand the
+    // window over: one op carries it when the call ends with the window open; a call without
+    // the op closes it, exactly as its last non-NOP packet would have.
+    if (tls_hook_lib_nop) {
+        if (pos + 2 > kSummaryWords || ops >= kSummaryOpCount) {
+            MarkSummaryBad(gen, kSummaryBadOverflow);
+            return;
+        }
+        log->words[pos++] = 5u | (1u << 8);
+        log->words[pos++] = tls_hook_lib_nop_dwords;
+        ++ops;
     }
     log->words[log->count] = u32(after - before);
     log->words[log->count + 1] = ops | ((pos - log->count) << 8);
@@ -3226,6 +3246,7 @@ bool FoldSummaryRange(CaptureGen& fold, const CaptureSummaryLog& log, u32& pos, 
             return false;
         }
         u32 p = pos + 2;
+        bool window_seen = false;
         for (u32 op_index = 0; op_index < ops; ++op_index) {
             if (p >= log.count) {
                 return false;
@@ -3336,9 +3357,23 @@ bool FoldSummaryRange(CaptureGen& fold, const CaptureSummaryLog& log, u32& pos, 
                     AddFoldPart(kFoldApply, __rdtsc() - t_apply);
                 }
                 p += payload;
+            } else if (kind == 5) { // the word path's NOP window at the end of the call
+                if (payload != 1) {
+                    return false;
+                }
+                tls_fold_lib_nop = true;
+                tls_fold_lib_nop_dwords = log.words[p];
+                p += payload;
+                window_seen = true;
             } else {
                 return false;
             }
+        }
+        if (!window_seen) {
+            // No packet of this call kept the window open: the all-words path would have
+            // closed it at the call's last non-NOP packet.
+            tls_fold_lib_nop = false;
+            tls_fold_lib_nop_dwords = 0;
         }
         at += span;
         pos += entry_words;
@@ -3439,6 +3474,10 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
                     const u32 span = log.words[pos];
                     const u32 entry_words = log.words[pos + 1] >> 8;
                     if (span == 0 || entry_words < 2 || pos + entry_words > log.count) {
+                        // A corrupt entry cannot be skipped safely: the address would have to
+                        // come from the entry itself, which is what is broken. Keep the words
+                        // for this generation from now on.
+                        log.bad = true;
                         at = 0;
                         break;
                     }
