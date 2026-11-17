@@ -371,7 +371,6 @@ void Report() {
     for (u64 v : c.timing_admit) {
         timing_total += v;
     }
-    const u64 compared = scored + timing_total;
     u64 false_admit = 0;
     u64 false_refuse = 0;
     for (u64 v : c.false_admit) {
@@ -380,6 +379,10 @@ void Report() {
     for (u64 v : c.false_refuse) {
         false_refuse += v;
     }
+    // The honest denominator: a false-admit/false-refuse is a disagreement, not an unscored
+    // draw. Timing/publication verdicts stay outside (they are not comparable moments).
+    const u64 scored_total = scored + false_admit + false_refuse;
+    const u64 compared = scored_total + timing_total;
     std::printf("Ready admission from the record (BB_V2_READY_ADMIT_RECORD=shadow): recorded "
                 "%llu, verdicts %llu (%llu without a packet, %llu hooks unscored), joined %llu; "
                 "unscored %llu record (no-stage %llu, no-candidate %llu), %llu scan missing, "
@@ -411,10 +414,10 @@ void Report() {
                 (unsigned long long)c.both_refuse_diff, (unsigned long long)false_admit,
                 (unsigned long long)false_refuse);
     std::printf("  agreement: same class %.2f%%, same admit/refuse %.2f%%, of %llu compared "
-                "(%llu scored, %llu timing/publication)\n",
+                "(%llu scored incl. false-admit/refuse, %llu timing/publication)\n",
                 pct(c.both_admit + c.both_refuse_same, compared),
                 pct(c.both_admit + c.admit_diff + c.both_refuse_same + c.both_refuse_diff, compared),
-                (unsigned long long)compared, (unsigned long long)scored,
+                (unsigned long long)compared, (unsigned long long)scored_total,
                 (unsigned long long)timing_total);
     std::printf("  false-admit by the scan's class:");
     bool any = false;
