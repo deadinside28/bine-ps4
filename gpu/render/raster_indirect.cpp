@@ -577,6 +577,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     }
     {
         V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynState};
+        PassLight::StatsScope light_dyn{PassLight::Stat::DynEmit};
         if (pass_starts && scheduler.PendingPassCut()) {
             // BB_PASS_MT: the deferred segment cut must happen at the pass boundary but before this
             // draw's dynamic state is recorded, or the new segment's first draws have none
@@ -662,6 +663,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // screen (docs/Flicker_2026-10-18.ru.md).
     {
         V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynPush};
+        PassLight::StatsScope light_pushes{PassLight::Stat::Pushes};
         RecordDrawBindings(*pipeline, ctx);
     }
     if (split_verify) {

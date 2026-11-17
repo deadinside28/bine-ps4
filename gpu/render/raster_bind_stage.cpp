@@ -25,6 +25,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/chunk_epoch.h"
+#include "render/pass_light.h"
 #include "render/pass_mt.h"
 
 #include <algorithm>
@@ -81,7 +82,70 @@ std::optional<Motion::VertexRange> DrawVertexRange(const Gcn::Regs& bine_regs,
 
 void TraceShaderBinding(const Shader::Info& bine_stage, VAddr bine_addr, u64 bine_size, bool bine_written,
                         const VideoCore::BufferCache& bine_cache, const VideoCore::Buffer* bine_bound);
+
+/// BB_PASS_LIGHT_VERTEX=memo: the last light draw's vertex binding. The pool worker's packet
+/// carries no V#s, so VertexLayoutMemo was never fed there; this keeps the V#s the fetch shader
+/// named, the pure layout and the streams VbIbMemo resolved for them (with the stamps that made
+/// the answer hold). A hit only re-notes the reads, exactly as VbIbMemo's own hit does; the heap
+/// keeps it out of the static TLS block, which is carved out of the guest thread stacks.
+struct LightVertexMemo {
+    const GraphicsPipeline* pipeline = nullptr;
+    u32 step_rate_0 = 0;
+    u32 step_rate_1 = 0;
+    u32 num_sharps = 0;
+    std::array<Gcn::Buffer, MaxVertexBufferCount> sharps{};
+    VertexLayoutMemo::Entry layout{};
+    u32 num_buffers = 0;
+    std::array<vk::Buffer, MaxVertexBufferCount> buffers{};
+    std::array<vk::DeviceSize, MaxVertexBufferCount> offsets{};
+    std::array<vk::DeviceSize, MaxVertexBufferCount> sizes{};
+    std::array<vk::DeviceSize, MaxVertexBufferCount> strides{};
+    u32 num_ranges = 0;
+    std::array<VbIbMemo::Entry, MaxVertexBufferCount> ranges{};
+
+    /// Invalidate the key alone: the resolved streams stay but can no longer match (a hit needs
+    /// num_ranges != 0), so the reset on the ordinary path and at pass bounds is three stores,
+    /// not a wipe of this struct on every draw.
+    void Reset() {
+        pipeline = nullptr;
+        num_sharps = 0;
+        num_ranges = 0;
+    }
+
+    [[nodiscard]] bool SameKey(const GraphicsPipeline* bine_pipeline, u32 bine_rate0, u32 bine_rate1,
+                               std::span<const Gcn::Buffer> bine_sharps) const {
+        return pipeline == bine_pipeline && step_rate_0 == bine_rate0 && step_rate_1 == bine_rate1 &&
+               num_sharps == bine_sharps.size() &&
+               (bine_sharps.empty() ||
+                std::memcmp(sharps.data(), bine_sharps.data(),
+                            bine_sharps.size() * sizeof(Gcn::Buffer)) == 0);
+    }
+    void StoreKey(const GraphicsPipeline* bine_pipeline, u32 bine_rate0, u32 bine_rate1,
+                  std::span<const Gcn::Buffer> bine_sharps) {
+        pipeline = bine_pipeline;
+        step_rate_0 = bine_rate0;
+        step_rate_1 = bine_rate1;
+        num_sharps = static_cast<u32>(bine_sharps.size());
+        std::memcpy(sharps.data(), bine_sharps.data(),
+                    bine_sharps.size() * sizeof(Gcn::Buffer));
+    }
+};
+
+thread_local std::unique_ptr<LightVertexMemo> light_vertex_memo;
+
+LightVertexMemo* LightVertexMemoGet() {
+    if (!light_vertex_memo) {
+        light_vertex_memo = std::make_unique<LightVertexMemo>();
+    }
+    return light_vertex_memo.get();
+}
 } // namespace
+
+void ResetLightVertexMemo() {
+    if (light_vertex_memo) {
+        light_vertex_memo->Reset();
+    }
+}
 
 void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                                       const PreparedDraw* bine_prepared, DrawBindingContext& bine_ctx) {
@@ -109,13 +173,114 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                 !BbToggle::Disabled(BbToggle::PreparedResources)
             ? &bine_prepared->vertex
             : nullptr;
+    // BB_PASS_LIGHT_VERTEX=memo: a packet-less pool pass (the record path S3) carries no V#s, so
+    // read them from the fetch shader's attributes on this thread (the same source GetVertexInputs
+    // would read) into a stack array: a span over it is the packet's V#s for everything below.
+    // Stage A's packets do carry their V#s today (raster_pipe.cpp), so this branch waits for the
+    // record path to become packet-less; reading the game's V# tables on a worker after the draw
+    // was recorded is the issue #44 hazard the packet's copy exists to avoid.
+    std::array<Gcn::Buffer, MaxVertexBufferCount> bine_lightSharps{};
+    std::span<const Gcn::Buffer> bine_sharps = W().packet_vsharps;
+    if (bine_sharps.empty() && bine_ready == nullptr && PassLight::Active() &&
+        PassLight::VertexMemo() && instance.IsVertexInputDynamicState() && bine_fetch &&
+        bine_fetch->attributes.size() <= MaxVertexBufferCount && !FrameCapture::Active()) {
+        const auto& bine_vs = bine_pipeline->GetStage(Shader::SwStage::Vertex);
+        for (u32 bine_i = 0; bine_i < bine_fetch->attributes.size(); ++bine_i) {
+            bine_lightSharps[bine_i] = bine_fetch->attributes[bine_i].GetSharp(bine_vs);
+        }
+        bine_sharps = std::span<const Gcn::Buffer>{bine_lightSharps.data(),
+                                                   bine_fetch->attributes.size()};
+    }
+    // BB_VB_IB_RANGE_MEMO: the streams of the next draw over the same ranges reuse the lookup.
+    // Only when no vertex read-copy or in-place diagnostic is on: those change where a range is
+    // bound (and the diagnostic reads the stream reasons), and the full path is their reference.
+    const bool bine_vbMemo =
+        VbIbMemo::Enabled() && !VertexInPlaceDiag() && !buffer_cache.VertexReadCopyOn();
+    const u64 bine_vbPassGen = bine_vbMemo ? PassGeneration() : 0;
+    auto& bine_vbStream = buffer_cache.GetStreamBuffer();
+    u64 bine_vbTick = 0;
+    u32 bine_vbSecond = 0;
+    u64 bine_vbCacheGen = 0;
+    if (bine_vbMemo && bine_fetch && !bine_fetch->attributes.empty()) {
+        // The v2 buffer memo's order: settle the residency lookups, then read the generation.
+        buffer_cache.PrepareBindingLookups();
+        bine_vbTick = scheduler.CurrentTick();
+        bine_vbCacheGen = buffer_cache.BindingGeneration();
+        bine_vbSecond = BbStats::coarse_second.load(std::memory_order_relaxed);
+    }
     // BB_VERTEX_LAYOUT_MEMO: the same pure layout for a draw no preparation worker resolved.
     const auto bine_layoutMode = VertexLayoutMemo::GetMode();
     const bool bine_layoutEligible =
         bine_ready == nullptr && bine_layoutMode != VertexLayoutMemo::Mode::Off &&
-        instance.IsVertexInputDynamicState() && bine_fetch && !W().packet_vsharps.empty() &&
-        W().packet_vsharps.size() == bine_fetch->attributes.size() &&
-        W().packet_vsharps.size() <= MaxVertexBufferCount && !FrameCapture::Active();
+        instance.IsVertexInputDynamicState() && bine_fetch && !bine_sharps.empty() &&
+        bine_sharps.size() == bine_fetch->attributes.size() &&
+        bine_sharps.size() <= MaxVertexBufferCount && !FrameCapture::Active();
+    // The last light draw's binding is only reused when nothing that reads the streams per draw
+    // (census, tracer, diagnostics) is on: the memo skips the range walk they record from.
+    const bool bine_lightMemoEligible =
+        bine_layoutEligible && bine_vbMemo && PassLight::Active() && PassLight::VertexMemo() &&
+        bine_layoutMode == VertexLayoutMemo::Mode::On && !DrawCensus::Enabled() &&
+        !FrameCapture::WantsDraws() && bb_env("BB_TRACE_SHADER") == nullptr;
+    if (bine_lightMemoEligible) {
+        auto* bine_memo = LightVertexMemoGet();
+        if (bine_memo->SameKey(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+                               bine_regs.vgt_instance_step_rate_1, bine_sharps)) {
+            bool bine_holds = bine_memo->num_ranges != 0;
+            for (u32 bine_i = 0; bine_holds && bine_i < bine_memo->num_ranges; ++bine_i) {
+                const auto& bine_range = bine_memo->ranges[bine_i];
+                bine_holds =
+                    bine_range.Holds(bine_range.begin, bine_range.size, bine_vbPassGen,
+                                     bine_vbCacheGen, bine_vbTick, bine_vbSecond) &&
+                    // The size was clamped against the mapping the draw that stored it saw; a
+                    // shrunken mapping would make a binding reach past it while the range's
+                    // bytes (and so its stamp) are unchanged.
+                    memory->ClampRangeSize(bine_range.begin, bine_range.size) ==
+                        bine_range.size &&
+                    PassEpochHolds(bine_range.chunk_stamp, bine_range.begin, bine_range.size) &&
+                    !buffer_cache.IsRegionGpuModified(bine_range.begin, bine_range.size);
+            }
+            if (bine_holds) {
+                bine_attributes.assign(bine_memo->layout.attributes.begin(),
+                                       bine_memo->layout.attributes.end());
+                bine_bindings.assign(bine_memo->layout.bindings.begin(),
+                                     bine_memo->layout.bindings.end());
+                bine_guestBuffers.assign(bine_sharps.begin(), bine_sharps.end());
+                if (W().motion_draw) {
+                    W().motion_geometry = bine_memo->layout.buffers_hash;
+                }
+                for (u32 bine_i = 0; bine_i < bine_memo->num_buffers; ++bine_i) {
+                    bine_v.host_buffers.push_back(bine_memo->buffers[bine_i]);
+                    bine_v.host_offsets.push_back(bine_memo->offsets[bine_i]);
+                    bine_v.host_sizes.push_back(bine_memo->sizes[bine_i]);
+                    bine_v.host_strides.push_back(bine_memo->strides[bine_i]);
+                }
+                bine_v.num_buffers = bine_memo->num_buffers;
+                // ObtainBuffer's own note, the barrier check and the byte counters, per range.
+                for (u32 bine_i = 0; bine_i < bine_memo->num_ranges; ++bine_i) {
+                    const auto& bine_range = bine_memo->ranges[bine_i];
+                    if (bine_range.buffer->mem_type == VideoCore::MemoryType::HostCached) {
+                        buffer_cache.NoteVertexInPlace(bine_range.begin, bine_range.size);
+                    }
+                    buffer_cache.NoteBoundBufferRead(bine_range.buffer, bine_range.begin,
+                                                     u32(bine_range.size));
+                    BbStats::vertex_bytes[bine_range.buffer->mem_type ==
+                                                  VideoCore::MemoryType::HostCached
+                                              ? 0
+                                              : 1]
+                        .fetch_add(bine_range.size, std::memory_order_relaxed);
+                    if (InPlaceReads::Enabled()) {
+                        InPlaceReads::Note(bine_range.begin, bine_range.size,
+                                           scheduler.CurrentTick(), 0, 2);
+                    }
+                    bine_needsBarrier |= runtime.IsBufferAccessed(bine_range.buffer,
+                                                                  bine_range.offset,
+                                                                  bine_range.size);
+                }
+                PassLight::NoteVertexMemo(true);
+                return;
+            }
+        }
+    }
     const VertexLayoutMemo::Entry* bine_layout = nullptr;
     if (bine_layoutEligible) {
         if (!W().vertex_layout_memo) {
@@ -123,7 +288,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
         }
         bine_layout =
             W().vertex_layout_memo->Find(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
-                                     bine_regs.vgt_instance_step_rate_1, W().packet_vsharps);
+                                     bine_regs.vgt_instance_step_rate_1, bine_sharps);
     }
     if (bine_ready) {
         bine_attributes.assign(bine_ready->attributes, bine_ready->attributes + bine_ready->count);
@@ -143,7 +308,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     } else if (bine_layout != nullptr) {
         bine_attributes.assign(bine_layout->attributes.begin(), bine_layout->attributes.end());
         bine_bindings.assign(bine_layout->bindings.begin(), bine_layout->bindings.end());
-        bine_guestBuffers.assign(W().packet_vsharps.begin(), W().packet_vsharps.end());
+        bine_guestBuffers.assign(bine_sharps.begin(), bine_sharps.end());
         if (bine_layoutMode == VertexLayoutMemo::Mode::Verify) {
             VertexInputs<vk::VertexInputAttributeDescription2EXT> bine_fullAttributes;
             VertexInputs<vk::VertexInputBindingDescription2EXT> bine_fullBindings;
@@ -151,7 +316,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
             VertexInputs<Gcn::Buffer> bine_fullBuffers;
             bine_pipeline->GetVertexInputs(bine_fullAttributes, bine_fullBindings, bine_fullDivisors,
                                       bine_fullBuffers, bine_regs.vgt_instance_step_rate_0,
-                                      bine_regs.vgt_instance_step_rate_1, W().packet_vsharps);
+                                      bine_regs.vgt_instance_step_rate_1, bine_sharps);
             VertexLayoutMemo::Entry bine_cached;
             VertexLayoutMemo::Entry bine_full;
             VertexLayoutMemo::BuildEntry(bine_cached, bine_attributes, bine_bindings, bine_guestBuffers);
@@ -191,11 +356,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     } else {
         bine_pipeline->GetVertexInputs(bine_attributes, bine_bindings, bine_divisors, bine_guestBuffers,
                                   bine_regs.vgt_instance_step_rate_0, bine_regs.vgt_instance_step_rate_1,
-                                  W().packet_vsharps);
+                                  bine_sharps);
         if (bine_layoutEligible) {
-            W().vertex_layout_memo->Insert(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
-                                       bine_regs.vgt_instance_step_rate_1, W().packet_vsharps,
-                                       bine_attributes, bine_bindings);
+            bine_layout = &W().vertex_layout_memo->Insert(
+                bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+                bine_regs.vgt_instance_step_rate_1, bine_sharps, bine_attributes, bine_bindings);
         }
         if (BbCeStats::Enabled() && !W().packet_vsharps.empty()) {
             // What reading the V# tables here would have given instead (the old path).
@@ -275,23 +440,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     std::optional<Motion::VertexRange> bine_readVertices;
     bool bine_verticesTried = false;
     bine_ctx.census_guest_vertices = 0;
-    // BB_VB_IB_RANGE_MEMO: the streams of the next draw over the same ranges reuse the lookup.
-    // Only when no vertex read-copy or in-place diagnostic is on: those change where a range is
-    // bound (and the diagnostic reads the stream reasons), and the full path is their reference.
-    const bool bine_vbMemo =
-        VbIbMemo::Enabled() && !VertexInPlaceDiag() && !buffer_cache.VertexReadCopyOn();
-    const u64 bine_vbPassGen = bine_vbMemo ? PassGeneration() : 0;
-    auto& bine_vbStream = buffer_cache.GetStreamBuffer();
-    u64 bine_vbTick = 0;
-    u32 bine_vbSecond = 0;
-    u64 bine_vbCacheGen = 0;
-    if (bine_vbMemo) {
-        // The v2 buffer memo's order: settle the residency lookups, then read the generation.
-        buffer_cache.PrepareBindingLookups();
-        bine_vbTick = scheduler.CurrentTick();
-        bine_vbCacheGen = buffer_cache.BindingGeneration();
-        bine_vbSecond = BbStats::coarse_second.load(std::memory_order_relaxed);
-    }
+    // The resolved guest range of each stream, for the same-V# memo below (its VbIbMemo stamps
+    // are the ones that made the answer hold; a stream-ring buffer or a lost stamp drops it).
+    std::array<VbIbMemo::Entry, MaxVertexBufferCount> bine_lightRanges{};
+    u32 bine_lightRangeCount = 0;
+    bool bine_lightRangesOk = bine_lightMemoEligible;
     for (auto& bine_range : bine_ranges) {
         if (DrawCensus::Enabled() || FrameCapture::WantsDraws()) {
             bine_ctx.census_guest_vertices =
@@ -400,6 +553,15 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                 }
             }
         }
+        if (bine_lightRangesOk) {
+            if (bine_entry != nullptr && bine_entry->valid &&
+                bine_range.buffer != &bine_vbStream &&
+                bine_lightRangeCount < MaxVertexBufferCount) {
+                bine_lightRanges[bine_lightRangeCount++] = *bine_entry;
+            } else {
+                bine_lightRangesOk = false;
+            }
+        }
         BbStats::vertex_bytes[bine_range.buffer->mem_type == VideoCore::MemoryType::HostCached ? 0 : 1]
             .fetch_add(bine_size, std::memory_order_relaxed);
         if (InPlaceReads::Enabled()) {
@@ -473,6 +635,28 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
         bine_v.host_strides.push_back(bine_buffer.GetStride());
     }
     bine_v.num_buffers = static_cast<u32>(bine_guestBuffers.size());
+    if (bine_lightRangesOk && bine_layout != nullptr && bine_lightRangeCount != 0 &&
+        bine_lightRangeCount == bine_ranges.size()) {
+        auto* bine_memo = LightVertexMemoGet();
+        if (!bine_memo->SameKey(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+                                bine_regs.vgt_instance_step_rate_1, bine_sharps)) {
+            bine_memo->StoreKey(bine_pipeline, bine_regs.vgt_instance_step_rate_0,
+                                bine_regs.vgt_instance_step_rate_1, bine_sharps);
+            bine_memo->layout = *bine_layout;
+        }
+        bine_memo->num_buffers = bine_v.num_buffers;
+        for (u32 bine_i = 0; bine_i < bine_v.num_buffers; ++bine_i) {
+            bine_memo->buffers[bine_i] = bine_v.host_buffers[bine_i];
+            bine_memo->offsets[bine_i] = bine_v.host_offsets[bine_i];
+            bine_memo->sizes[bine_i] = bine_v.host_sizes[bine_i];
+            bine_memo->strides[bine_i] = bine_v.host_strides[bine_i];
+        }
+        bine_memo->num_ranges = bine_lightRangeCount;
+        for (u32 bine_i = 0; bine_i < bine_lightRangeCount; ++bine_i) {
+            bine_memo->ranges[bine_i] = bine_lightRanges[bine_i];
+        }
+        PassLight::NoteVertexMemo(false);
+    }
 }
 
 void Rasterizer::BindIndexBuffer(u32 bine_indexOffset, DrawBindingContext& bine_ctx) {

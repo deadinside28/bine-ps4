@@ -58,11 +58,20 @@ struct Counters {
     std::array<std::atomic<u64>, std::size_t(Refusal::Count)> refusals{};
     std::atomic<u64> light_ticks{0}, light_samples{0};
     std::atomic<u64> normal_ticks{0}, normal_samples{0};
+    /// BB_PASS_LIGHT_STATS=1: the light draw's phases (Stat) and the draws they cover.
+    std::array<std::atomic<u64>, std::size_t(Stat::Count)> stat_ticks{};
+    std::atomic<u64> stat_draws{0};
+    /// BB_PASS_LIGHT_VERTEX=memo: the same-V# fast path's share.
+    std::atomic<u64> vertex_memo_hits{0};
+    std::atomic<u64> vertex_memo_misses{0};
     /// Report() runs on every lane: the window is taken by one loser-free compare-exchange.
     std::atomic<u64> window_ns{0};
 };
 
 Counters counters;
+
+const char* StatNames[] = {"targets", "vertex", "index", "pushes", "dyn emit"};
+static_assert(std::size(StatNames) == std::size_t(Stat::Count));
 
 u64 NowNs() {
     return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -128,6 +137,12 @@ bool DescribesDepth(const VideoCore::TextureCache::ImageDesc& bine_desc) {
             vk::hasStencilComponent(bine_desc.view_info.format));
 }
 
+/// BB_PASS_LIGHT_STATS=1: the light draw's phase counters cost nothing otherwise.
+bool StatsWanted() {
+    static const bool on = bb_env_on("BB_PASS_LIGHT_STATS");
+    return on;
+}
+
 void Report() {
     // Every lane calls this: only the lane that moves the window prints (the counters it reads
     // are atomic). Lanes that lose the exchange do not touch the window.
@@ -170,6 +185,26 @@ void Report() {
                     1e6 * double(normal_ticks) / hz / double(normal_samples ? normal_samples : 1),
                     (unsigned long long)normal_samples);
     }
+    if (StatsWanted()) {
+        const u64 samples = counters.stat_draws.exchange(0);
+        if (hz > 0.0 && samples != 0) {
+            std::printf(" light phases ns/draw (%llu):", (unsigned long long)samples);
+            for (std::size_t i = 0; i < std::size(StatNames); ++i) {
+                const u64 ticks = counters.stat_ticks[i].exchange(0);
+                std::printf(" %s %.0f", StatNames[i], 1e9 * double(ticks) / hz / double(samples));
+            }
+            std::printf(";");
+        }
+    }
+    if (VertexMemo()) {
+        const u64 hits = counters.vertex_memo_hits.exchange(0);
+        const u64 misses = counters.vertex_memo_misses.exchange(0);
+        if (hits + misses != 0) {
+            std::printf(" vertex memo %llu hits of %llu (%.1f%%);", (unsigned long long)hits,
+                        (unsigned long long)(hits + misses),
+                        100.0 * double(hits) / double(hits + misses));
+        }
+    }
     std::printf("\n");
 }
 
@@ -186,6 +221,41 @@ bool Shadow() {
 
 bool Mixed() {
     return GetMode() == Mode::Mixed;
+}
+
+bool VertexMemo() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_PASS_LIGHT_VERTEX");
+        return value != nullptr && std::strcmp(value, "memo") == 0;
+    }();
+    return on;
+}
+
+bool VertexPull() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_PASS_LIGHT_VERTEX");
+        return value != nullptr && std::strcmp(value, "pull") == 0;
+    }();
+    return on;
+}
+
+bool Stats() {
+    return StatsWanted();
+}
+
+StatsScope::StatsScope(Stat stat_) noexcept
+    : start{StatsWanted() && Active() ? __rdtsc() : 0}, stat{stat_} {}
+
+StatsScope::~StatsScope() {
+    if (start != 0) {
+        counters.stat_ticks[std::size_t(stat)].fetch_add(__rdtsc() - start,
+                                                         std::memory_order_relaxed);
+    }
+}
+
+void NoteVertexMemo(bool hit) {
+    (hit ? counters.vertex_memo_hits : counters.vertex_memo_misses)
+        .fetch_add(1, std::memory_order_relaxed);
 }
 
 Refusal Decide(bool off, bool shadow, bool mixed, bool pool_worker, bool pass_open,
@@ -242,6 +312,8 @@ void NotePassStart() {
     tls.had_normal = false;
     tls.light_draws = 0;
     tls.pass_state = {};
+    // The vertex memo names the open pass's buffers and layout.
+    ResetLightVertexMemo();
 }
 
 void NotePassEnd() {
@@ -255,6 +327,7 @@ void NotePassEnd() {
             .fetch_add(1, std::memory_order_relaxed);
     }
     tls.pass_state = {};
+    ResetLightVertexMemo();
 }
 
 void NoteDraw(bool ready) {
@@ -356,6 +429,9 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
         PassLight::tls.active = true;
         ++PassLight::tls.light_draws;
         PassLight::counters.light.fetch_add(1, std::memory_order_relaxed);
+        if (PassLight::Stats()) {
+            PassLight::counters.stat_draws.fetch_add(1, std::memory_order_relaxed);
+        }
         const u64 started = __rdtsc();
         DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
                    ready_index);
@@ -366,6 +442,9 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
         return;
     }
     PassLight::tls.had_normal = true;
+    // The ordinary path resolves its own vertex streams: the memo of the light one no longer
+    // describes what is bound.
+    ResetLightVertexMemo();
     const u64 started = __rdtsc();
     DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
                ready_index);
