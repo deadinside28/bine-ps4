@@ -345,6 +345,10 @@ struct FragmentInterface {
 struct ReadyResourceSlot {
     DescriptorBinding binding;
     u32 plan_slot = 0;         ///< GcnV2::Plan::Resource::slot (index into stage specs)
+    /// Dense ordinal among the plan resources of the same kind, as the module bindless arrays
+    /// count them (GcnV2::Spirv::OrdinalOf): every Image, storage ones included, then every
+    /// Sampler. BB_V2_READY_INDEX_ON_WORKERS packs a worker-computed index at this entry.
+    u32 ordinal = 0;
     u32 expected_spec_key = 0; ///< ReadyImageSpecKey / ReadySamplerSpecKey baked into the module
     u8 bindless_kind = 0;      ///< Shader::AbiV2::BindlessImageKind for sampled images
     bool is_depth = false;     ///< True for comparison samplers (UsageCompare)

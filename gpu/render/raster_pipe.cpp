@@ -119,6 +119,9 @@ struct DrawPacket {
     u32 worker; ///< the resolve worker that copied constants for it (~0u: none)
     u64 guest_draw_addr; ///< BB_GNM_READY_CAPTURE_PASS: the draw's guest packet (join key)
     u64 submit_stamp;    ///< and its submission
+    /// BB_V2_READY_INDEX_ON_WORKERS: the admission worker's index block, copied from stage A's
+    /// slot; stage B uses it only while its epoch/generation still match (Invalid then: the walk).
+    Vulkan::V2Ready::IndexBlock ready_index{};
     u64 dyn_state_epoch; ///< Stage A: advances when the packet carries dynamic-state register words
     u64 ring_end; ///< constant ring position after this packet's copies
     u64 worker_ring_end; ///< the same in that worker's ring
@@ -1705,7 +1708,8 @@ void Rasterizer::CollectRingBindings(
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
                           bool is_indexed, u32 index_offset, const Gcn::ComputeProgram* cs,
                           const IndirectDraw* indirect, u64 ready_inv_epoch, u64 ready_req_seq,
-                          u64 guest_draw_addr, u64 submit_stamp) {
+                          u64 guest_draw_addr, u64 submit_stamp,
+                          const Vulkan::V2Ready::IndexBlock* ready_index) {
     if (post_thread) {
         // Stage A packs this one itself: the post thread's records go first, and its register
         // file follows these blocks as if it had applied them.
@@ -1714,7 +1718,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     PostDrawOn(liverpool->regs, liverpool->pipe_dirty, liverpool->last_cb_extent,
                liverpool->last_db_extent, pipeline, used_prepared, is_indexed, index_offset, cs,
-               indirect, ready_inv_epoch, ready_req_seq, guest_draw_addr, submit_stamp);
+               indirect, ready_inv_epoch, ready_req_seq, guest_draw_addr, submit_stamp,
+               ready_index);
 }
 
 void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
@@ -1723,7 +1728,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                             const PreparedDraw* used_prepared, bool is_indexed, u32 index_offset,
                             const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
                             u64 ready_inv_epoch, u64 ready_req_seq, u64 guest_draw_addr,
-                            u64 submit_stamp) {
+                            u64 submit_stamp,
+                            const Vulkan::V2Ready::IndexBlock* ready_index) {
     BB_SECTION(APostDraw);
     // BB_SECTIONS: TSC ticks of packing a Ready draw's packet. Post runs on the command thread
     // with the draw pipe (nested in A) or on the post thread; the share is printed.
@@ -2027,6 +2033,7 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     packet.prepared = used_prepared;
     packet.ready_inv_epoch = ready_inv_epoch;
     packet.ready_req_seq = ready_req_seq;
+    packet.ready_index = ready_index != nullptr ? *ready_index : Vulkan::V2Ready::IndexBlock{};
     packet.index_offset = index_offset;
     packet.is_indexed = is_indexed;
     packet.regs_reset = dirty.reset;
@@ -2692,10 +2699,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         if (pass_light) {
             PassLight::NoteDraw(packet_pipeline != nullptr && packet_pipeline->UsesReady());
             self.DrawLight(packet_pipeline, packet.prepared, packet.is_indexed,
-                           packet.index_offset, packet.ready_inv_epoch, packet.ready_req_seq);
+                           packet.index_offset, packet.ready_inv_epoch, packet.ready_req_seq,
+                           &packet.ready_index);
         } else {
             self.DrawRecord(packet_pipeline, packet.prepared, packet.is_indexed,
-                            packet.index_offset, packet.ready_inv_epoch, packet.ready_req_seq);
+                            packet.index_offset, packet.ready_inv_epoch, packet.ready_req_seq,
+                            &packet.ready_index);
         }
     }
     Shader::Info::num_ud_snapshots = 0;

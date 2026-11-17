@@ -153,6 +153,10 @@ struct DrawSlot {
     std::atomic<u32> pair_ready{0};
     u32 chunks[kMaxReadyChunks]{};
     AdmittedStage admitted[kMaxAdmittedPerDraw]{};
+    /// BB_V2_READY_INDEX_ON_WORKERS: the push block T#/S# index halves the worker built while
+    /// it resolved this draw, with the mirror stamps that say they are still its answer. Plain
+    /// members: the seqlock already orders them, and a draw reads them after checking `seq`.
+    Vulkan::V2Ready::IndexBlock index{};
 };
 
 /// BB_V2_READY_ADMIT_RECORD: the scan's decision for one draw. Kept out of DrawSlot on purpose:
@@ -568,7 +572,8 @@ void ForgetSlot(u64 cmdptr, u64 stamp) noexcept {
 
 void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_write_seq,
                      u64 required_seq, const ChunkList& chunks, u64 chunk_epoch,
-                     std::span<const AdmittedStage> admitted) noexcept {
+                     std::span<const AdmittedStage> admitted,
+                     const Vulkan::V2Ready::IndexBlock* index = nullptr) noexcept {
     const u32 id = g_next_slot.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);
     DrawSlot& slot = g_slots[id];
     const u64 seq = slot.seq.load(std::memory_order_relaxed);
@@ -590,6 +595,7 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
     for (u32 i = 0; i < count; ++i) {
         slot.admitted[i] = admitted[i];
     }
+    slot.index = index != nullptr ? *index : Vulkan::V2Ready::IndexBlock{};
     slot.pair_ready.store(0, std::memory_order_relaxed);
 
     slot.seq.store(odd_seq + 1u, std::memory_order_release);
@@ -2132,8 +2138,13 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
 
     const BbResources::StageVariantSource source{&VisitRecordedStages};
     // This is the fold that replaces the scan, so it arms the table chunks as the scan did.
+    // BB_V2_READY_INDEX_ON_WORKERS: only a pool worker collects the index block; the fold on the
+    // submission thread would pay for lookups whose draw records just as cheaply itself.
     mark(BbGnmShadow::kFoldVerdictPre);
-    const BbResources::AdmissionVerdict verdict = BbResources::Admit(draw, source, true);
+    const bool collect_index =
+        Vulkan::V2Ready::IndexOnWorkersWanted() && AdmitWorkersActive();
+    const BbResources::AdmissionVerdict verdict =
+        BbResources::Admit(draw, source, true, collect_index);
     mark(BbGnmShadow::kFoldVerdictAdmit);
     if (verdict.admitted_count == 0) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
@@ -2198,7 +2209,8 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
         };
     }
     PublishDrawSlot(addr, submit_stamp, inv_epoch, gpu_seq, verdict.required_seq, chunks,
-                    verdict.chunk_epoch, std::span<const AdmittedStage>{stages.data(), count});
+                    verdict.chunk_epoch, std::span<const AdmittedStage>{stages.data(), count},
+                    verdict.index.valid ? &verdict.index : nullptr);
     mark(BbGnmShadow::kFoldVerdictSlot);
     g_record_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -2465,6 +2477,21 @@ bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
     }
     count = copied;
     return true;
+}
+
+bool CurrentIndexBlock(Vulkan::V2Ready::IndexBlock& out) noexcept {
+    out = Vulkan::V2Ready::IndexBlock{};
+    if (!HasAdmittedDraw()) {
+        return false;
+    }
+    const DrawSlot* const slot = tls_slot;
+    const Vulkan::V2Ready::IndexBlock block = slot->index;
+    // The seqlock: a slot reused while it was read is not this draw's block.
+    if (slot->seq.load(std::memory_order_acquire) != tls_seq) {
+        return false;
+    }
+    out = block;
+    return block.valid;
 }
 
 void PublishPairReady(bool ready) noexcept {
@@ -2774,6 +2801,7 @@ void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
     slot.required_seq = 0;
     slot.chunk_epoch = 0;
     slot.chunk_count = 0;
+    slot.index = {};
     const u32 count = static_cast<u32>(std::min<std::size_t>(stages.size(), kMaxAdmittedPerDraw));
     slot.admitted_count = count;
     for (u32 i = 0; i < count; ++i) {

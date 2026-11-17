@@ -296,8 +296,38 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.table_epoch = V2Ready::PublishedEpoch();
     push.table_masks = V2Ready::PublishedTableMasks();
     // The same epoch the push carries: a mirror entry resolved under another one is not used.
+    // BB_V2_READY_INDEX_ON_WORKERS: the admission worker already resolved this draw's T#/S#.
+    // Its block replaces the walk only while the epoch it looked under is the one the GPU holds
+    // now and no mirror write happened since its generation snapshot: every insert, delete and
+    // drop moves the generation, so a stale index never reaches the push. Every other case is the
+    // old FillReadyIndexPush, with a counter naming why.
+    bool index_copied = false;
+    if (V2Ready::IndexOnWorkersWanted()) {
+        const u64 copy_start = V2Ready::CpuEnabled() ? V2Ready::CpuNow() : 0;
+        const V2Ready::IndexBlock& block = ctx.ready_index;
+        if (!block.valid) {
+            BbStats::v2_ready_index_worker_no_block.fetch_add(1u, std::memory_order_relaxed);
+        } else if (block.epoch != push.table_epoch) {
+            BbStats::v2_ready_index_worker_epoch.fetch_add(1u, std::memory_order_relaxed);
+        } else if (!V2Ready::IndexBlockUsable(block, push.table_epoch,
+                                              V2Ready::IndexGeneration())) {
+            BbStats::v2_ready_index_worker_generation.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            push.image_index = block.image;
+            push.sampler_index = block.sampler;
+            index_copied = true;
+            BbStats::v2_ready_index_worker_used.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (copy_start != 0) {
+            V2Ready::index_copy_ticks.fetch_add(V2Ready::CpuNow() - copy_start,
+                                                std::memory_order_relaxed);
+            V2Ready::index_copy_samples.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
     // BB_SECTIONS=1 publishes the block's own cost (the flag is off in ordinary runs).
-    if (V2Ready::CpuEnabled() && V2Ready::IndexUsable()) {
+    if (index_copied) {
+        // The block already carries ReadyNoIndex for every entry the worker could not answer.
+    } else if (V2Ready::CpuEnabled() && V2Ready::IndexUsable()) {
         const u64 start = V2Ready::CpuNow();
         FillReadyIndexPush(pipeline, push, push.table_epoch);
         V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
