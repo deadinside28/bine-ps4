@@ -13,6 +13,7 @@
 #include <x86intrin.h>
 #include "render/multi_draw.h"
 #include "render/pass_light.h"
+#include "render/pass_record.h"
 #include "render/pass_pool.h"
 #include "render/ready_pass_shadow.h"
 #include "render/pass_deps.h"
@@ -91,7 +92,7 @@ void ArmStageASkipSummary() {
     (void)armed;
 }
 
-enum class PacketKind : u32 { Draw, Task, Dispatch, Special, Indirect, IndirectDispatch };
+enum class PacketKind : u32 { Draw, Task, Dispatch, Special, Indirect, IndirectDispatch, RecordedPass };
 struct TaskPacket {
     PacketKind kind;
     u32 size;
@@ -1739,6 +1740,9 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     // The packet build touches the rasterizer's PostDraw scratch (post_draw_rings): the command
     // processor's own thread is the only writer.
     ASSERT(OnStageA());
+    if (!PostDrawThread::OnPostThread() && PassRecord::SkipEnabled()) {
+        PassRecord::FlushOpenSkip();
+    }
     V2Ready::DrawPhases::Phase ph_state{ready_cpu, V2Ready::PhPost_State};
     // BB_INF_TAA_JITTER: the packet's camera shift, decided before its constants are copied.
     const auto* graphics =
@@ -2121,11 +2125,72 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     }
 }
 
+void Rasterizer::PostRecordedPass(u64 pass, u64 guest_draw_addr, u64 submit_stamp) {
+    BB_SECTION(APostDraw);
+    // Stage A's own packing path (PostDraw's): the marker packet carries the draw's dirty blocks,
+    // so the sequencer's register mirror reaches the pass's first draw exactly as a real packet
+    // would. The worker then replays the record's draws from there.
+    ASSERT(OnStageA());
+    if (post_thread) {
+        FlushPost();
+        SyncPostRegs(liverpool->pipe_dirty);
+    }
+    auto& regs = liverpool->regs;
+    auto& dirty = liverpool->pipe_dirty;
+    if (!pipe_synced) {
+        // Stage B has not run yet: its register copy starts as this one (as in PostDrawOn).
+        W().pipe_regs = regs;
+        W().pipe_touched.all = true;
+        dirty.Clear();
+        pipe_synced = true;
+        pipeline_cache.ForgetSelection();
+    }
+    const u64 dyn_epoch = dyn_state_epoch_tracker.Next(regs, dirty);
+    std::array<u16, Gcn::RegDirty::NumBlocks> blocks;
+    u32 num_blocks = 0;
+    dirty.ForEachBlock([&](size_t block) { blocks[num_blocks++] = static_cast<u16>(block); });
+    const u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
+                     num_blocks * Gcn::RegDirty::BlockWords * sizeof(u32);
+    u8* out = draw_pipe->Begin(size);
+    u8* const start = out;
+    auto& packet = *reinterpret_cast<DrawPacket*>(out);
+    packet = DrawPacket{};
+    packet.kind = PacketKind::RecordedPass;
+    // Not a pipeline: the record's pass number. RunDrawPacket hands it to PassRecord::Replay and
+    // nothing on this path dereferences the word.
+    packet.pipeline = reinterpret_cast<const Pipeline*>(pass);
+    packet.regs_reset = dirty.reset;
+    packet.num_blocks = static_cast<u16>(num_blocks);
+    packet.num_stages = 0;
+    packet.verify = 0;
+    packet.cb_extent = liverpool->last_cb_extent;
+    packet.db_extent = liverpool->last_db_extent;
+    packet.dyn_state_epoch = dyn_epoch;
+    packet.ring_end = constant_ring ? constant_ring->Position() : 0;
+    packet.worker = ~0u;
+    packet.guest_draw_addr = guest_draw_addr;
+    packet.submit_stamp = submit_stamp;
+    out += sizeof(DrawPacket);
+    std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
+    out += AlignPacket(num_blocks * sizeof(u16));
+    for (u32 i = 0; i < num_blocks; ++i) {
+        std::memcpy(out, regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords,
+                    Gcn::RegDirty::BlockWords * sizeof(u32));
+        out += Gcn::RegDirty::BlockWords * sizeof(u32);
+    }
+    pipeline_cache.NoteRegsSent(dirty);
+    dirty.Clear();
+    draw_pipe->Commit(static_cast<u32>(out - start), false);
+}
+
 void Rasterizer::RetireSubmission() {
     if (!draw_pipe || !OnStageA()) {
         return;
     }
     FlushPost();
+    if (PassRecord::SkipEnabled()) {
+        PassRecord::FlushOpenSkip();
+    }
     while (!pipe_keepalive.empty() && draw_pipe->Reached(pipe_keepalive.front().first)) {
         pipe_keepalive.pop_front();
     }
@@ -2137,6 +2202,11 @@ void Rasterizer::RetireSubmission() {
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 toggle,
                             bool reads_guest_memory) {
     FlushPost(); // in order after the draws stage A queued for packing
+    // BB_PASS_RECORD_SKIP: an ordered command between the draws of a pass being skipped ends the
+    // replay there; the pass's remaining draws take the ordinary path.
+    if (PassRecord::SkipEnabled()) {
+        PassRecord::FlushOpenSkip();
+    }
     if (!UseDrawPipe() || BbToggle::Disabled(toggle)) {
         DrainDrawPipe(DrawPipe::ReasonRasterizer);
         task(*this, static_cast<const u8*>(data));
@@ -2315,6 +2385,33 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
         SeqWait(*pass_runner, task ? reinterpret_cast<const void*>(
                                          reinterpret_cast<const TaskPacket*>(data)->task)
                                    : reinterpret_cast<const void*>(3));
+        return false;
+    }
+    if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::RecordedPass) {
+        // BB_PASS_RECORD_SKIP: stage A skipped a certified pass and sent its first draw as one
+        // short marker. The pass is one segment for the worker; the packet itself carries the
+        // pass's starting registers. Occlusion queries and the upscaler's followed frame were
+        // handled above (the replay then runs here, in order, through RunDrawPacket).
+        if (open_pass != nullptr) {
+            pass_runner->Close(open_pass);
+            open_pass = nullptr;
+            PassPool::EndPass();
+        }
+        if (!scheduler.IsRecordingDeferred()) {
+            scheduler.KickRecording();
+        }
+        PassJob* const job = pass_runner->Open(seq_regs, seq_touched, false);
+        if (job != nullptr) {
+            pass_runner->Append(job, data, size, draw_pipe->RunningPacket());
+            pass_runner->Close(job);
+            PassPool::EndPass();
+            return true;
+        }
+        // No free segment in this submission: the replay runs here, after the worker.
+        SeqWait(*pass_runner, reinterpret_cast<const void*>(2));
+        if (v2_jitter_shader) {
+            v2_jitter_shader->InvalidateCache();
+        }
         return false;
     }
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
@@ -2564,7 +2661,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     Shader::Info::num_ud_snapshots = packet.num_stages;
     ++Shader::Info::ud_snapshot_epoch;
-    if (ReadyPassShadow::Enabled()) {
+    if (ReadyPassShadow::Enabled() && packet.kind != PacketKind::RecordedPass) {
         if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {
             ReadyPassShadow::NoteStageBDispatch();
         } else {
@@ -2694,6 +2791,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             PassLight::NoteDraw(false);
         }
         self.DrawIndirectRecord(packet_pipeline, packet.is_indexed, *indirect);
+    } else if (packet.kind == PacketKind::RecordedPass) {
+        // BB_PASS_RECORD_SKIP: the packet's `pipeline` word is the record's pass number. The
+        // replay records every draw of the pass from the record; the marker's own register
+        // blocks have already been applied above, so the first draw starts from the pass's state.
+        PassRecord::Replay(reinterpret_cast<u64>(packet.pipeline), self, regs,
+                           DrawPipe::InPassWorker());
     } else {
         // The pool's light recorder (pass_light.h): a Ready draw of a certified pass; anything
         // else records as before, inside the same segment.

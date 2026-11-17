@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (340)
+## Tuning (341)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -317,7 +317,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PASS_POOL_TASKS` | =signals (default off, BB_PASS_POOL=worker): the end-of-command-buffer submission and the EOP/EOS label tasks run on the sequencer without waiting for the pass workers |
 | `BB_PASS_POOL_WORKERS` | =N (1-4, default 1): BB_PASS_POOL=worker threads, each running whole passes |
 | `BB_PASS_PRELUDE` | =1 (default off): buffer fills and buffer-only dispatches inside an open render pass run in a prelude before it instead of ending it |
-| `BB_PASS_RECORD_DECIDE` | =shadow (default off; =1 reserved for the stage-A skip of slice S3): the libGnm fold cuts the draw stream into passes and publishes each with its draws' pipeline keys, the read-only resolved pipeline pointer, the draw arguments and both stages' user data; a pass is certified when every draw was admitted from the record, its key resolved to a Ready pipeline and no task, port task or special draw crossed it. =shadow joins the certified passes with stage B's own pipeline pointer and prints the per-draw exclusion class (the share must stay >= 99.5% for S3); writes no commands and changes no draw. The flag turns the libGnm capture on by itself and fills both stages' user data; the draws' admission verdict is the fold's (BB_V2_READY_ADMIT_RECORD=1 reads it from the record, the scan otherwise), and the stage-B side of the comparison builds its key from the pipeline it actually chose |
+| `BB_PASS_RECORD_DECIDE` | =shadow (default off; =1: the stage-A skip turned on like BB_PASS_RECORD_SKIP=1): the libGnm fold cuts the draw stream into passes and publishes each with its draws' pipeline keys, the read-only resolved pipeline pointer, the draw arguments and both stages' user data; a pass is certified when every draw was admitted from the record, its key resolved to a Ready pipeline and no task, port task or special draw crossed it. =shadow joins the certified passes with stage B's own pipeline pointer and prints the per-draw exclusion class (the share must stay >= 99.5% for S3); writes no commands and changes no draw. The flag turns the libGnm capture on by itself and fills both stages' user data; the draws' admission verdict is the fold's (BB_V2_READY_ADMIT_RECORD=1 reads it from the record, the scan otherwise), and the stage-B side of the comparison builds its key from the pipeline it actually chose |
+| `BB_PASS_RECORD_SKIP` | =1 (default off): stage A skips the draws of a certified pass of the pass record and sends its first draw as one short marker packet; the pass pool's worker (BB_PASS_POOL=record, BB_PASS_LIGHT=1) replays the whole pass from the record in one segment. The per-draw dynamic registers travel as deltas, the recorded user data is installed as the draws' snapshots and the record's table sequence/epoch admit them; a pass whose record and stage A cut disagree, a task, a port task or an epoch move stops the skip at once (the rest of the pass takes the ordinary path). =shadow or off: the record is built/compared as before and the draw path is unchanged |
 | `BB_PASS_WORKERS` | =N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md) |
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
@@ -464,7 +465,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (398)
+## Diagnostics (400)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -707,6 +708,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PASS_POOL` | =census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s; =stream: also record each such pass into a command segment reserved for it, as a pass worker will (no parallel work yet); =worker: hand each pass to the pass worker thread (tasks wait for it) |
 | `BB_PASS_POOL_ORDERED` | =1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order) |
 | `BB_PASS_PRELUDE_STATS` | =1: every 5 s, why dispatches inside an open render pass were not moved into its prelude |
+| `BB_PASS_RECORD_MAX` | =N (default 0, no limit): the certified passes BB_PASS_RECORD_SKIP=1 may skip per frame; N > 0 is the bisection switch that keeps the first N passes of a frame on the record and draws the rest as before |
+| `BB_PASS_RECORD_TASKS` | =1 (default off): BB_PASS_RECORD_SKIP=1 also skips passes that begin after a task (the task itself still runs on the sequencer before the pass's segment); off, such passes stay on the ordinary path |
 | `BB_PENDING_STATS` | set: pending notes and granules a second, by level |
 | `BB_PICK_DEBUG` | =1: the frame picker logs each distinct draw state of a pick capture |
 | `BB_PIN_CLEAR_LOG` | set: large releases of GPU-pinned memory that were cleared |

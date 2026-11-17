@@ -2565,6 +2565,15 @@ bool ClassifyPassEvent(const u32* packet, u32 op, u32 count, PassEvent& out) {
     case 0x16: // DISPATCH_INDIRECT
         out.cls = PassEventDispatch;
         return true;
+    case 0x24: // DRAW_INDIRECT
+    case 0x25: // DRAW_INDEX_INDIRECT
+    case 0x2C: // DRAW_INDIRECT_MULTI
+    case 0x30: // DRAW_INDEX_MULTI_AUTO
+    case 0x38: // DRAW_INDEX_INDIRECT_MULTI
+    case 0x9D: // DRAW_INDEX_INDIRECT_COUNT_MULTI
+        // Not a direct draw the record replays; the pass ends here on stage B too.
+        out.cls = PassEventIndirect;
+        return true;
     case 0x46: { // EVENT_WRITE: cp_graphics only queues a task for the occlusion events
         const auto event = BbCp::EventWrite::From(packet + 1, count);
         if (event.Type() == BbCp::EventWrite::SoVgtStreamoutFlush ||
