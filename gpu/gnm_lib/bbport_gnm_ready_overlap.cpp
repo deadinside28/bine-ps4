@@ -14,6 +14,7 @@
 
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "shim/bb_env.h"
+#include "shim/gnm_state.h"
 
 extern "C" std::uint64_t runtime_tsc_frequency(void);
 
@@ -141,13 +142,17 @@ bool StitchOverlapWanted() noexcept {
     if (forced >= 0) {
         return forced != 0;
     }
-    static const bool wanted =
-        bb_env_on("BB_V2_READY_STITCH_OVERLAP") && RecordAdmissionActive();
+    static const bool wanted = bb_env_on("BB_V2_READY_STITCH_OVERLAP") &&
+                               RecordAdmissionActive() && BbGnmShadow::CaptureAsync();
     return wanted;
 }
 
 void BeginOverlapSubmission(u64 submit_stamp, bool fold_pending) noexcept {
-    g_overlap_waited.store(0, std::memory_order_relaxed);
+    // The command processor re-enters a submission it yielded with Status::Wait; the budget
+    // belongs to the stamp, not to one decode pass.
+    if (g_overlap_stamp.load(std::memory_order_relaxed) != submit_stamp) {
+        g_overlap_waited.store(0, std::memory_order_relaxed);
+    }
     g_overlap_pending.store(false, std::memory_order_relaxed);
     g_overlap_stamp.store(submit_stamp, std::memory_order_release);
     g_overlap_pending.store(fold_pending, std::memory_order_release);
@@ -177,6 +182,11 @@ OverlapWait WaitOverlapDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         return OverlapWait::SubmissionDone;
     }
     const u64 start = Now();
+    if (start == 0) {
+        // No time stamp counter: a bounded wait cannot be measured, so do not enter one.
+        g_stat_timeouts.fetch_add(1, std::memory_order_relaxed);
+        return OverlapWait::Timeout;
+    }
     const u64 budget = BudgetCycles();
     u64 spins = 0;
     for (;;) {

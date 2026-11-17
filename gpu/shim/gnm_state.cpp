@@ -3707,6 +3707,11 @@ bool FoldPending(std::uint64_t stamp) {
     return queue->finished < stamp;
 }
 
+bool CaptureAsync() {
+    return capture_enabled.load(std::memory_order_relaxed) &&
+           capture_async.load(std::memory_order_relaxed);
+}
+
 void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
                  const std::uint32_t* reg_array, bool ready_admitted, std::uint64_t submit_stamp) {
     if (!enabled.load(std::memory_order_relaxed) || words == nullptr) {
