@@ -128,15 +128,36 @@ void TestSamplerDerivation() {
           "sampler variant was not inserted as its own entry");
 }
 
+/// The memo a PreRegister answer is recorded with, status aside: the headless test has no GPU
+/// flush, so its table stays pending; validity depends on the stamp and the image generation.
+BbResources::ReadyValues::MemoFill FillOf(const Vulkan::V2Ready::ReadyRegisterResult& res,
+                                          BbResources::ReadyValues::ValueStatus status,
+                                          u64 required_seq) {
+    namespace RV = BbResources::ReadyValues;
+    RV::MemoFill fill{};
+    fill.status = status;
+    fill.required_seq = required_seq;
+    fill.image_tag = res.image_tag;
+    fill.image_gen = res.image_gen;
+    fill.epoch = RV::CaptureMemoEpoch();
+    return fill;
+}
+
 void TestMemo() {
     using namespace BbResources::ReadyValues;
     Vulkan::V2Ready::InitializeForUnitTest();
     ResetImageValuesForUnitTest();
+    ResetImageWriteGensForUnitTest();
     InvalidateEpoch();
     const auto words = MakeTSharp(0x5000, 32);
     const u32 usage = u32(GcnV2::Plan::UsageSample);
     (void)LookupImage(words, usage, false);
-    NoteImageMemo(words, usage, false, ValueStatus::PublishedEligible, 0, CaptureValueEpoch());
+    {
+        MemoFill fill{};
+        fill.status = ValueStatus::PublishedEligible;
+        fill.epoch = CaptureMemoEpoch();
+        NoteImageMemo(words, usage, false, fill);
+    }
     Check(LookupImage(words, usage, false).memo_valid, "memo not valid at the same epoch");
 
     InvalidateEpoch();
@@ -144,34 +165,119 @@ void TestMemo() {
     Check(after_epoch.hit && !after_epoch.memo_valid,
           "local epoch invalidation did not stale the memo while keeping the derivation");
 
-    NoteImageMemo(words, usage, false, ValueStatus::PublishedEligible, 0, CaptureValueEpoch());
+    {
+        MemoFill fill{};
+        fill.status = ValueStatus::PublishedEligible;
+        fill.epoch = CaptureMemoEpoch();
+        NoteImageMemo(words, usage, false, fill);
+    }
     Check(LookupImage(words, usage, false).memo_valid, "memo not revalidated after a note");
 
-    // The scan captures the epoch before PreRegister: a flush during the call must stale the memo,
-    // so the note may not refresh it with the pre-flush epoch.
-    const ValueEpoch before_note = CaptureValueEpoch();
+    // The scan captures the stamp before PreRegister: a flush during the call must stale the
+    // memo, so the note may not refresh it with the pre-flush epoch.
+    const ValueEpoch before_note = CaptureMemoEpoch();
     InvalidateEpoch();
-    Check(NoteImageMemo(words, usage, false, ValueStatus::PublishedEligible, 0, before_note),
-          "note with a pre-registration epoch did not find the value");
+    {
+        MemoFill fill{};
+        fill.status = ValueStatus::PublishedEligible;
+        fill.epoch = before_note;
+        Check(NoteImageMemo(words, usage, false, fill),
+              "note with a pre-registration epoch did not find the value");
+    }
     Check(!LookupImage(words, usage, false).memo_valid,
           "memo noted with a pre-registration epoch was used after a flush");
 
-    // I1: a written render target must change the generation the memo keys on.
-    const u64 gen_before = Vulkan::V2Ready::WrittenTargetsGen();
+    // I1, per image: the answer carries the image tag and its write generation, and a write to
+    // that image stales the memo. The registration alone must not.
     const u32 spec = LookupImage(words, usage, false).value.spec_key;
-    Vulkan::V2Ready::RegisterImage(words, spec, 42u, VideoCore::ImageId(7));
-    Check(Vulkan::V2Ready::WrittenTargetsGen() == gen_before,
-          "registration alone changed the written-target generation");
+    Vulkan::V2Ready::RegisterImage(words, spec, 42u, VideoCore::ImageId(7), false, false);
+    const auto res = Vulkan::V2Ready::PreRegisterImageSlot(words, spec);
+    Check(res.image_tag == 8, "PreRegister did not report the image tag of the registered T#");
+    Check(res.image_gen == ImageWriteGen(res.image_tag),
+          "PreRegister's image generation is not the image's current one");
+    {
+        const MemoFill fill = FillOf(res, ValueStatus::PublishedEligible, 0);
+        Check(NoteImageMemo(words, usage, false, fill), "note after registration failed");
+    }
+    Check(LookupImage(words, usage, false).memo_valid,
+          "a registration without a write staled the memo");
     Vulkan::V2Ready::NoteWrittenTarget(VideoCore::ImageId(7));
-    Check(Vulkan::V2Ready::WrittenTargetsGen() != gen_before,
-          "NoteWrittenTarget did not bump the written-target generation (I1)");
     Check(!LookupImage(words, usage, false).memo_valid,
-          "written target did not stale the memo");
+          "a write to the memo's own image did not stale it");
+    Check(ImageWriteGen(res.image_tag) != res.image_gen,
+          "NoteWrittenTarget did not bump the image's write generation (I1)");
 
-    // The table is now dirty; even a fresh memo must not be used until the flush.
-    NoteImageMemo(words, usage, false, ValueStatus::Pending, 1, CaptureValueEpoch());
+    // A new registration queues a sequence, which moves the memo stamp: a memo filled before it
+    // is refused even though its own image was not written.
+    const auto res_now = Vulkan::V2Ready::PreRegisterImageSlot(words, spec);
+    Check(NoteImageMemo(words, usage, false,
+                        FillOf(res_now, ValueStatus::PublishedEligible, 0)),
+          "re-note after the write failed");
+    Check(LookupImage(words, usage, false).memo_valid, "memo not valid at the current stamp");
+    const auto unknown = MakeTSharp(0x5800, 16);
+    const u32 unknown_spec = LookupImage(unknown, usage, false).value.spec_key;
+    const auto queued = Vulkan::V2Ready::PreRegisterImageSlot(unknown, unknown_spec);
+    Check(queued.status == Vulkan::V2Ready::RegStatus::Pending,
+          "an unknown T# did not queue a registration");
     Check(!LookupImage(words, usage, false).memo_valid,
-          "memo used while the table flush was pending");
+          "a new registration did not move the memo stamp");
+}
+
+/// A write to a render target stales the memos of the T#s tagged with that image only: the other
+/// image's memo keeps its answer (the global written-target generation used to stale every image
+/// memo once per publish).
+void TestPerImageWriteGeneration() {
+    using namespace BbResources::ReadyValues;
+    Vulkan::V2Ready::InitializeForUnitTest();
+    ResetImageValuesForUnitTest();
+    ResetImageWriteGensForUnitTest();
+    InvalidateEpoch();
+    const u32 usage = u32(GcnV2::Plan::UsageSample);
+    const auto words_a = MakeTSharp(0x6000, 64);
+    const auto words_b = MakeTSharp(0x7000, 64);
+    const u32 spec_a = LookupImage(words_a, usage, false).value.spec_key;
+    const u32 spec_b = LookupImage(words_b, usage, false).value.spec_key;
+    Vulkan::V2Ready::RegisterImage(words_a, spec_a, 42u, VideoCore::ImageId(7), false, false);
+    Vulkan::V2Ready::RegisterImage(words_b, spec_b, 43u, VideoCore::ImageId(9), false, false);
+    const auto res_a = Vulkan::V2Ready::PreRegisterImageSlot(words_a, spec_a);
+    const auto res_b = Vulkan::V2Ready::PreRegisterImageSlot(words_b, spec_b);
+    Check(res_a.image_tag != 0 && res_b.image_tag != 0 && res_a.image_tag != res_b.image_tag,
+          "two registered T#s did not carry two different image tags");
+    Check(NoteImageMemo(words_a, usage, false,
+                        FillOf(res_a, ValueStatus::PublishedEligible, 0)),
+          "note A failed");
+    Check(NoteImageMemo(words_b, usage, false,
+                        FillOf(res_b, ValueStatus::PublishedEligible, 0)),
+          "note B failed");
+    Check(LookupImage(words_a, usage, false).memo_valid &&
+              LookupImage(words_b, usage, false).memo_valid,
+          "memos are not valid at their own images' generations");
+
+    Vulkan::V2Ready::NoteWrittenTarget(VideoCore::ImageId(9));
+    Check(LookupImage(words_a, usage, false).memo_valid,
+          "a write to another target staled memo A");
+    Check(!LookupImage(words_b, usage, false).memo_valid,
+          "a write to its own target did not stale memo B");
+
+    // The mirror case, with B refilled at the generation the write left behind.
+    const auto res_b_now = Vulkan::V2Ready::PreRegisterImageSlot(words_b, spec_b);
+    Check(NoteImageMemo(words_b, usage, false,
+                        FillOf(res_b_now, ValueStatus::PublishedEligible, 0)),
+          "re-note B failed");
+    Check(LookupImage(words_b, usage, false).memo_valid, "memo B not valid after its re-note");
+    Vulkan::V2Ready::NoteWrittenTarget(VideoCore::ImageId(7));
+    Check(!LookupImage(words_a, usage, false).memo_valid,
+          "a write to its own target did not stale memo A");
+    Check(LookupImage(words_b, usage, false).memo_valid,
+          "a write to another target staled memo B");
+
+    // An image tag the generation table cannot track is never trusted.
+    MemoFill far = FillOf(res_a, ValueStatus::PublishedEligible, 0);
+    far.image_tag = (1u << 16) + 1u;
+    far.image_gen = 0;
+    Check(NoteImageMemo(words_a, usage, false, far), "out-of-range note failed");
+    Check(!LookupImage(words_a, usage, false).memo_valid,
+          "a memo with an image tag beyond the generation table was trusted");
 }
 
 /// BB_V2_READY_ADMIT_FAST's front: a thread keeps the derivation of a value it has looked up, the
@@ -201,7 +307,12 @@ void TestThreadMemo() {
     Check(remembered != nullptr && remembered->spec_key == direct.value.spec_key &&
               remembered->matched == direct.value.matched,
           "the remembered derivation is not the table's");
-    RememberImageMemo(key, ValueStatus::PublishedEligible, 0, CaptureValueEpoch());
+    {
+        MemoFill fill{};
+        fill.status = ValueStatus::PublishedEligible;
+        fill.epoch = CaptureMemoEpoch();
+        RememberImageMemo(key, fill);
+    }
     Check(RecallImageValue(key, memo_valid) != nullptr && memo_valid,
           "a note at the same epoch did not fill the remembered memo");
     InvalidateEpoch();
@@ -216,7 +327,12 @@ void TestThreadMemo() {
     RememberSamplerValue(skey, direct_s.value);
     Check(RecallSamplerValue(skey, memo_valid) != nullptr && !memo_valid,
           "a remembered sampler without a memo was reported as usable");
-    RememberSamplerMemo(skey, ValueStatus::PublishedEligible, 0, CaptureValueEpoch());
+    {
+        MemoFill fill{};
+        fill.status = ValueStatus::PublishedEligible;
+        fill.epoch = CaptureMemoEpoch();
+        RememberSamplerMemo(skey, fill);
+    }
     Check(RecallSamplerValue(skey, memo_valid) != nullptr && memo_valid,
           "a sampler note at the same epoch did not fill the remembered memo");
 
@@ -298,8 +414,10 @@ void TestConcurrentReads() {
         for (u32 i = 0; i < 400 && !stop.load(std::memory_order_relaxed); ++i) {
             const auto words = MakeTSharp(0x40000 + i * 0x100, 16 + i);
             (void)LookupImage(words, usage, false);
-            NoteImageMemo(words, usage, false, ValueStatus::PublishedEligible, 0,
-                          CaptureValueEpoch());
+            MemoFill fill{};
+            fill.status = ValueStatus::PublishedEligible;
+            fill.epoch = CaptureMemoEpoch();
+            NoteImageMemo(words, usage, false, fill);
         }
     });
     for (std::thread& reader : readers) {
@@ -320,6 +438,7 @@ int main() {
     TestImageDerivation();
     TestSamplerDerivation();
     TestMemo();
+    TestPerImageWriteGeneration();
     TestThreadMemo();
     TestTargets();
     TestConcurrentReads();
