@@ -148,6 +148,11 @@ public:
         /// engine rewrites every frame, so this full mask is only the fallback key (a root
         /// outside stage A's snapshot, where the table's ChunkEpoch digest is the identity).
         u16 material_flat_mask = 0;
+        /// Every image/sampler descriptor's words are addressable (a root inside the 16 user-data
+        /// registers, a sane table offset): the masks and spans above cover everything the draw
+        /// resolves for those descriptors, whatever the stage's bindless flag says. The Ready
+        /// path's stage-wide index memo keys on them (BB_V2_READY_INDEX_BLOCK).
+        bool material_words_ok = false;
         /// The same, without the table pointer pairs: only the words held inline in the user
         /// data. Stage A's snapshot of every table root covers the rest by its bytes, which is
         /// what makes the material key stable across the ring's rewrites.
@@ -162,6 +167,9 @@ public:
         /// The plan descriptors that are not sampled images or samplers, in descriptor order.
         /// The binder's fast paths walk only these to bind tables, buffers and GDS.
         std::vector<u16> non_image_descriptors;
+        /// The sampled images, storage images and samplers, in descriptor order: the only slots
+        /// the Ready index block can fill, so its walk visits these instead of the whole plan.
+        std::vector<u16> image_sampler_descriptors;
     };
 
     /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).

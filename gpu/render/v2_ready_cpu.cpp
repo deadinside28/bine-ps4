@@ -76,6 +76,36 @@ void PrintCpuSummary() {
                     entries != 0 ? ns(index_ticks) / double(entries) : 0.0,
                     static_cast<unsigned long long>(memo_hits),
                     static_cast<unsigned long long>(memo_stale));
+        const u64 setup = index_setup_ticks.exchange(0, std::memory_order_relaxed);
+        const u64 walk = index_walk_ticks.exchange(0, std::memory_order_relaxed);
+        const u64 finish = index_finish_ticks.exchange(0, std::memory_order_relaxed);
+        const u64 scanned = index_scan_entries.exchange(0, std::memory_order_relaxed);
+        std::printf("Ready index walk: setup %.0fns walk %.0fns finish %.0fns other %.0fns | "
+                    "scan/draw %.1f\n",
+                    index_samples != 0 ? ns(setup) / double(index_samples) : 0.0,
+                    index_samples != 0 ? ns(walk) / double(index_samples) : 0.0,
+                    index_samples != 0 ? ns(finish) / double(index_samples) : 0.0,
+                    index_samples != 0
+                        ? ns(index_ticks > setup + walk + finish
+                                 ? index_ticks - setup - walk - finish
+                                 : 0) /
+                              double(index_samples)
+                        : 0.0,
+                    index_samples != 0 ? double(scanned) / double(index_samples) : 0.0);
+        const u64 block_hits = index_block_hits.exchange(0, std::memory_order_relaxed);
+        const u64 block_misses = index_block_misses.exchange(0, std::memory_order_relaxed);
+        const u64 block_unavailable =
+            index_block_unavailable.exchange(0, std::memory_order_relaxed);
+        const u64 block_unkeyed = index_block_unkeyed.exchange(0, std::memory_order_relaxed);
+        if (block_hits != 0 || block_misses != 0 || block_unavailable != 0 ||
+            block_unkeyed != 0) {
+            std::printf("Ready index block: hits %llu misses %llu unkeyed %llu "
+                        "ineligible %llu\n",
+                        static_cast<unsigned long long>(block_hits),
+                        static_cast<unsigned long long>(block_misses),
+                        static_cast<unsigned long long>(block_unkeyed),
+                        static_cast<unsigned long long>(block_unavailable));
+        }
     }
     for (u32 part = 0; part < CpuCount; ++part) {
         if (samples[part] == 0) {
