@@ -18,6 +18,7 @@
 #include "resources/ready_image_values.h"
 #include "resources/ready_sampler_values.h"
 #include "resources/ready_target_registry.h"
+#include "resources/ready_value_cache.h"
 #include "resources/ready_value_epoch.h"
 #include "shader/v2/plan/plan.h"
 
@@ -173,6 +174,58 @@ void TestMemo() {
           "memo used while the table flush was pending");
 }
 
+/// BB_V2_READY_ADMIT_FAST's front: a thread keeps the derivation of a value it has looked up, the
+/// registration memo inside it follows the same epoch rule the table's memo does, and a reset
+/// forgets every remembered value of the calling thread.
+void TestThreadMemo() {
+    using namespace BbResources::ReadyValues;
+    Vulkan::V2Ready::InitializeForUnitTest();
+    ResetImageValuesForUnitTest();
+    ResetSamplerValuesForUnitTest();
+    InvalidateEpoch();
+    Check(CaptureValueEpoch().table_quiet, "the unit-test table did not start quiet");
+
+    const auto words = MakeTSharp(0x5000, 32);
+    const u32 usage = u32(GcnV2::Plan::UsageSample);
+    const auto direct = LookupImage(words, usage, false);
+    ImageValueKey key{};
+    key.words = words;
+    key.usage = usage;
+    bool memo_valid = true;
+    Check(RecallImageValue(key, memo_valid) == nullptr && !memo_valid,
+          "a value no thread had remembered was recalled");
+    RememberImageValue(key, direct.value);
+    const ImageValue* remembered = RecallImageValue(key, memo_valid);
+    Check(remembered != nullptr && !memo_valid,
+          "a remembered derivation without a memo was reported as usable");
+    Check(remembered != nullptr && remembered->spec_key == direct.value.spec_key &&
+              remembered->matched == direct.value.matched,
+          "the remembered derivation is not the table's");
+    RememberImageMemo(key, ValueStatus::PublishedEligible, 0, CaptureValueEpoch());
+    Check(RecallImageValue(key, memo_valid) != nullptr && memo_valid,
+          "a note at the same epoch did not fill the remembered memo");
+    InvalidateEpoch();
+    Check(RecallImageValue(key, memo_valid) != nullptr && !memo_valid,
+          "an epoch change did not refuse the remembered memo");
+
+    const auto ssharp = MakeSSharp();
+    const auto direct_s = LookupSampler(ssharp, usage, 0);
+    SamplerValueKey skey{};
+    skey.words = ssharp;
+    skey.usage = usage;
+    RememberSamplerValue(skey, direct_s.value);
+    Check(RecallSamplerValue(skey, memo_valid) != nullptr && !memo_valid,
+          "a remembered sampler without a memo was reported as usable");
+    RememberSamplerMemo(skey, ValueStatus::PublishedEligible, 0, CaptureValueEpoch());
+    Check(RecallSamplerValue(skey, memo_valid) != nullptr && memo_valid,
+          "a sampler note at the same epoch did not fill the remembered memo");
+
+    ForgetMemoizedValues();
+    Check(RecallImageValue(key, memo_valid) == nullptr &&
+              RecallSamplerValue(skey, memo_valid) == nullptr,
+          "the reset did not forget the remembered values");
+}
+
 void TestTargets() {
     using namespace BbResources::ReadyValues;
     ResetTargetsForUnitTest();
@@ -267,6 +320,7 @@ int main() {
     TestImageDerivation();
     TestSamplerDerivation();
     TestMemo();
+    TestThreadMemo();
     TestTargets();
     TestConcurrentReads();
     if (failures != 0) {
