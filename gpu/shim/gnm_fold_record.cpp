@@ -3,13 +3,18 @@
 #include "shim/gnm_fold_record.h"
 
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/bbport_gnm_ready_overlap.h"
 
 namespace BbGnmShadow {
 namespace {
 
 bool PublishRecorded(void*, std::uint64_t packet, std::uint64_t stamp,
                      const BbResources::RecordedDrawState& draw) noexcept {
-    return BbGnmReady::PublishRecordedAdmission(draw, packet, stamp);
+    const bool admitted = BbGnmReady::PublishRecordedAdmission(draw, packet, stamp);
+    // BB_V2_READY_STITCH_OVERLAP: the draw's decision (slot published or refused) wakes its
+    // BeginDraw wait. No-op unless the flag is on.
+    BbGnmReady::NoteOverlapDraw(packet, stamp, admitted);
+    return admitted;
 }
 
 void NoteSubmission(void*, bool captured, const FoldContext& mirror, const std::uint32_t* words,

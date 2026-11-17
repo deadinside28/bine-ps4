@@ -80,6 +80,11 @@ void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t gu
 /// capture is off or synchronous; bounded so a missed job cannot park the command processor).
 void WaitSubmission(std::uint64_t stamp);
 
+/// BB_V2_READY_STITCH_OVERLAP: whether the asynchronous fold still owes `stamp` its per-draw
+/// records. False when the capture is off/synchronous, the submission was never queued, or the
+/// fold already finished it; the overlap path then skips the waits and reads what is published.
+bool FoldPending(std::uint64_t stamp);
+
 // ---- BB_GNM_READY_CAPTURE_PASS=shadow: the recorded pass stream ---------------------------------
 //
 // The fold hands the consumer (gpu/render/ready_pass_shadow.cpp) the draws and the ordered stream
