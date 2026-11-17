@@ -33,6 +33,7 @@
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready_cpu.h"
+#include "resources/ready_value_epoch.h"
 #include "resources/ready_value_registry.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/info.h"
@@ -155,7 +156,6 @@ struct State {
     std::atomic<bool> modified_images_pending{false};
     std::atomic<bool> written_targets_pending{false};
     std::atomic<u32> registered_image_count{0};
-    std::atomic<u64> written_targets_gen{1};
 
     static constexpr u32 kBackedMemoSlots = 16384;
     std::unique_ptr<std::atomic<u64>[]> backed_memo;
@@ -233,17 +233,30 @@ void NotePassEndImpl(void* caller) noexcept {
     ++pass_end_gap_calls;
 }
 
+/// Every input change that can change a registration answer bumps the by-value registry's memo
+/// stamp; the memo hit then compares one counter instead of capturing nine atomics.
+void NoteTableInvalidated(State& s) noexcept {
+    s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+    BbResources::ReadyValues::NoteMemoEpoch();
+}
+
 void UpdatePendingFlushFlagLocked(State& s) noexcept {
     const bool work = s.dirty_any || s.epoch_dirty || s.mask_dirty || s.table_needs_zero ||
                       s.image_table_needs_realloc || s.sampler_table_needs_realloc ||
                       s.dirty_max_seq != 0 || s.staged_published_seq != 0 ||
                       !s.pending_images.empty() || !s.pending_samplers.empty();
-    s.dirty_or_pending_flush.store(work, std::memory_order_release);
+    if (s.dirty_or_pending_flush.exchange(work, std::memory_order_acq_rel) == work) {
+        return;
+    }
+    // A quiet<->busy transition changes what a memo may trust: while a dirty bucket or an epoch
+    // sync waits for its publish the direct PreRegister answers Pending, so the stamp moves.
+    BbResources::ReadyValues::NoteMemoEpoch();
 }
 
 u64 NextRegSeq(State& s) noexcept {
     const u64 seq = ++s.reg_seq;
     s.reg_seq_published.store(seq, std::memory_order_release);
+    BbResources::ReadyValues::NoteMemoEpoch();
     return seq;
 }
 
@@ -272,7 +285,7 @@ void EnsureEpochLocked(State& s) {
     }
     s.current_epoch.store(epoch, std::memory_order_release);
     s.warmup_epoch.fetch_add(1, std::memory_order_release);
-    s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+    NoteTableInvalidated(s);
     s.context_unavailable = false;
     s.context_unavailable_atomic.store(false, std::memory_order_release);
     std::fill(s.shadow_images.begin(), s.shadow_images.end(), ReadyImageEntry{});
@@ -500,7 +513,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
         if (!GrowImageTableLocked(s)) {
             s.context_unavailable = true;
             s.context_unavailable_atomic.store(true, std::memory_order_release);
-            s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+            NoteTableInvalidated(s);
             return false;
         }
     }
@@ -550,7 +563,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
         if (!GrowSamplerTableLocked(s)) {
             s.context_unavailable = true;
             s.context_unavailable_atomic.store(true, std::memory_order_release);
-            s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+            NoteTableInvalidated(s);
             return false;
         }
     }
@@ -991,10 +1004,6 @@ u64 InvalidationEpoch() noexcept {
     return Available() ? state->invalidation_epoch.load(std::memory_order_acquire) : 0;
 }
 
-u64 WrittenTargetsGen() noexcept {
-    return Available() ? state->written_targets_gen.load(std::memory_order_acquire) : 0;
-}
-
 u64 RegistrationSeq() noexcept {
     return Available() ? state->reg_seq_published.load(std::memory_order_acquire) : 0;
 }
@@ -1172,17 +1181,22 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
         return {RegStatus::ContextUnavailable, 0};
     }
     u32 bucket = 0;
-    if (const auto* e = FindImageLocked(s, tsharp, spec_key, nullptr, &bucket)) {
+    u32 slot = 0;
+    if (const auto* e = FindImageLocked(s, tsharp, spec_key, &slot, &bucket)) {
+        // The by-value registry keys the memo's written-target input on this tag and generation:
+        // a write to another image leaves this answer alone (I1, per image).
+        const u32 image_tag = s.image_tags[slot] ? s.image_tags[slot].index + 1u : 0u;
+        const u64 image_gen = BbResources::ReadyValues::ImageWriteGen(image_tag);
         const bool dirty = s.image_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
                            s.dirty_image_buckets[bucket] != 0;
         if (!dirty) {
-            return {RegStatus::PublishedEligible, 0};
+            return {RegStatus::PublishedEligible, 0, image_tag, image_gen};
         }
         if (s.dirty_max_seq == 0) {
             s.dirty_max_seq = NextRegSeq(s);
         }
         UpdatePendingFlushFlagLocked(s);
-        return {RegStatus::Pending, s.dirty_max_seq};
+        return {RegStatus::Pending, s.dirty_max_seq, image_tag, image_gen};
     }
     const PendingImgKey key{tsharp, spec_key};
     if (const auto it = s.pending_image_map.find(key); it != s.pending_image_map.end()) {
@@ -1270,10 +1284,16 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept {
     }
     State& s = *state;
     u64 cur = s.published_seq.load(std::memory_order_acquire);
+    if (cur >= max_reg_seq) {
+        return;
+    }
     while (cur < max_reg_seq &&
            !s.published_seq.compare_exchange_weak(cur, max_reg_seq, std::memory_order_release,
                                                   std::memory_order_acquire)) {
     }
+    // A published sequence turns a Pending memo answer into PublishedEligible: the memo must be
+    // refilled, not reused.
+    BbResources::ReadyValues::NoteMemoEpoch();
 }
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
@@ -1355,7 +1375,7 @@ bool FlushDirtyTables(bool inside_pass) {
             if (!new_img->Valid()) {
                 s.context_unavailable = true;
                 s.context_unavailable_atomic.store(true, std::memory_order_release);
-                s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+                NoteTableInvalidated(s);
                 return false;
             }
         }
@@ -1366,7 +1386,7 @@ bool FlushDirtyTables(bool inside_pass) {
             if (!new_smp->Valid()) {
                 s.context_unavailable = true;
                 s.context_unavailable_atomic.store(true, std::memory_order_release);
-                s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+                NoteTableInvalidated(s);
                 return false;
             }
         }
@@ -1553,7 +1573,7 @@ void NotePageTableUnmapped() noexcept {
         return;
     }
     state->warmup_epoch.fetch_add(1, std::memory_order_release);
-    state->invalidation_epoch.fetch_add(1, std::memory_order_release);
+    NoteTableInvalidated(*state);
 }
 
 bool IsReadyRangeBacked(VAddr addr, u64 size) noexcept {
@@ -1680,7 +1700,7 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
     s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
     s.dirty_any = true;
     s.warmup_epoch.fetch_add(1, std::memory_order_release);
-    s.invalidation_epoch.fetch_add(1, std::memory_order_release);
+    NoteTableInvalidated(s);
     UpdatePendingFlushFlagLocked(s);
 }
 
@@ -1716,24 +1736,25 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {
     }
     static thread_local u32 last_id = ~0u;
     static thread_local u64 last_gen = 0;
-    const u64 gen = s.written_targets_gen.load(std::memory_order_acquire);
+    const u64 gen = BbResources::ReadyValues::ImageWriteGen(image_id.index + 1u);
     if (last_id == image_id.index && last_gen == gen) {
         return;
     }
     std::scoped_lock lock{s.modified_mutex};
     const bool inserted = s.written_targets.insert(image_id.index).second;
-    if (inserted && BbResources::ReadyValues::TargetsWanted()) {
-        // I1: the by-value registry's registration memo keys on this generation. Before, only
-        // CollectModifiedRegisteredImages bumped it, so a target written between a publish and
-        // that collect left the memo looking valid. The flag check keeps the registry off the
-        // Ready path: an atomic add per new written target is real work when nobody reads it.
-        s.written_targets_gen.fetch_add(1, std::memory_order_release);
+    if (inserted) {
+        // I1, per image: the by-value registry's memo stores the image tag of its T# and that
+        // image's write generation, so this bump stales only the memos of the T#s that point at
+        // this target. Not gated on a registry switch: the record admission's fold reads these
+        // memos whenever it runs, and a gate narrower than the readers would leave a memo
+        // trusting an answer the write has invalidated.
+        BbResources::ReadyValues::NoteImageWritten(image_id.index);
     }
     // BB_V2_READY_B_STEP_GATE: a written target is work for PublishReadyResources even when no
     // NoteImageModified arrived (this is the common per-draw case).
     s.written_targets_pending.store(true, std::memory_order_release);
     last_id = image_id.index;
-    last_gen = s.written_targets_gen.load(std::memory_order_acquire);
+    last_gen = BbResources::ReadyValues::ImageWriteGen(image_id.index + 1u);
 }
 
 void NoteImageModified(VideoCore::ImageId image_id) noexcept {
@@ -1756,7 +1777,6 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
     {
         std::scoped_lock lock{s.modified_mutex};
         ids.swap(s.written_targets);
-        s.written_targets_gen.fetch_add(1, std::memory_order_release);
         for (const u32 id : s.modified_images) {
             ids.insert(id);
         }
