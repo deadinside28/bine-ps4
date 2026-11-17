@@ -3508,9 +3508,16 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
                     shadow_fold.state = fold.state;
                     u32 shadow_pos = pos;
                     u64 shadow_at = at;
+                    // The shadow walk applies the summaries to a copy, but the NOP window is a
+                    // thread local the word walk must start from: the summary's end state is
+                    // not this submission's starting point.
+                    const bool saved_lib_nop = tls_fold_lib_nop;
+                    const u32 saved_lib_nop_dwords = tls_fold_lib_nop_dwords;
                     const bool covered =
                         FoldSummaryRange(shadow_fold, log, shadow_pos, shadow_at, hi, lo, hi, stamp,
                                          ready_lookup, nullptr, prof, false, &shadow);
+                    tls_fold_lib_nop = saved_lib_nop;
+                    tls_fold_lib_nop_dwords = saved_lib_nop_dwords;
                     if (!covered) {
                         capture_summary_tails.fetch_add(1, std::memory_order_relaxed);
                     }
