@@ -30,7 +30,7 @@ void Register();
 
 /// Stage B, in packet order: a draw, an ordered task, a dispatch (as PassPool's Note* calls).
 void NoteStageBDraw(const Pipeline* pipeline, std::uint64_t packet, std::uint64_t stamp,
-                    const Gcn::Regs& regs);
+                    const Gcn::Regs& regs, bool special);
 void NoteStageBTask(const void* task, bool boundary);
 void NoteStageBDispatch();
 

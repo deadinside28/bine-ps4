@@ -50,9 +50,7 @@ void NotePortTask(const BbGnmShadow::PassPortTask& bine_task);
 /// packet-less (special) draw of the stamp and whether it began a pass, and a task.
 void NoteStageBDraw(std::uint64_t bine_pipeline, std::uint64_t bine_keyHash, bool bine_hasKey,
                     bool bine_ready, std::uint64_t bine_packet, std::uint64_t bine_stamp,
-                    bool bine_begins);
-void NoteStageBSpecial(std::uint64_t bine_stamp, bool bine_begins);
-void NoteStageBTask();
+                    bool bine_begins, bool bine_special);
 
 /// Prints and resets one window (from the pass shadow's report, under the same lock).
 void Report();

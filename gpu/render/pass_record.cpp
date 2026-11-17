@@ -52,7 +52,8 @@ constexpr u32 kDrawMask = kDrawSlots - 1;
 /// One pass's draws. The average Bloodborne pass is ~23 draws; a longer one is not certified
 /// (the light recorder would need a bounded hand-over), and the count says how often that is.
 constexpr u32 kMaxPassDraws = 128;
-constexpr u32 kStampSlots = 64;
+constexpr u32 kStampSlots = 1024; ///< submissions the join's stamp tables keep (the fold runs a
+                                  ///< frame or more ahead of stage B; 64 lost special/late marks)
 constexpr u64 kReportGate = 995; ///< the plan's criterion, in tenths of a percent
 
 /// Why a draw is not part of a certified pass; printed by name.
@@ -149,8 +150,9 @@ struct Cut {
 };
 Cut cut;
 
-/// The record's draws per (packet, stamp) and the pass they landed in.
-DrawSlot& DrawSlotFor(u64 packet, u64 stamp) {
+/// The record's draws per (packet, stamp). InsertRecorded owns the slot; stage B and the port
+/// tasks only look theirs up, so a consumer can never evict a producer's unjoined record.
+DrawSlot& InsertDrawSlot(u64 packet, u64 stamp) {
     DrawSlot& slot = g_draws[size_t(packet ^ (stamp * 0x9E3779B97F4A7C15ull)) & kDrawMask];
     if (!(slot.has && slot.packet == packet && slot.stamp == stamp)) {
         slot = DrawSlot{};
@@ -158,6 +160,11 @@ DrawSlot& DrawSlotFor(u64 packet, u64 stamp) {
         slot.stamp = stamp;
     }
     return slot;
+}
+
+const DrawSlot* FindDrawSlot(u64 packet, u64 stamp) {
+    const DrawSlot& slot = g_draws[size_t(packet ^ (stamp * 0x9E3779B97F4A7C15ull)) & kDrawMask];
+    return slot.has && slot.packet == packet && slot.stamp == stamp ? &slot : nullptr;
 }
 
 /// The passes a stamp reached on both sides: a port task before the submission's first packet
@@ -212,7 +219,8 @@ struct Counters {
     u64 b_stale = 0;
     u64 b_special_unresolved = 0;
     u64 port_unresolved = 0;
-    u64 b_pointer_diff = 0; ///< certified draws whose stage B pipeline differs
+    u64 b_pointer_diff = 0;  ///< certified draws whose stage B pipeline differs
+    u64 b_double_join = 0;   ///< repeated reports for one (packet, stamp)
 };
 Counters counters;
 
@@ -384,7 +392,7 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
         pass->certified = false;
     }
     if (draw.packet != 0) {
-        DrawSlot& slot = DrawSlotFor(draw.packet, draw.stamp);
+        DrawSlot& slot = InsertDrawSlot(draw.packet, draw.stamp);
         if (slot.has && slot.pass != cut.number) {
             ++counters.r_evicted;
         }
@@ -423,9 +431,8 @@ void NotePortTask(const PassPortTask& task) {
     }
     u64 pass_number = 0;
     if (task.packet != 0) {
-        const DrawSlot& slot = DrawSlotFor(task.packet, task.stamp);
-        if (slot.has && slot.packet == task.packet && slot.stamp == task.stamp) {
-            pass_number = slot.pass;
+        if (const DrawSlot* const slot = FindDrawSlot(task.packet, task.stamp)) {
+            pass_number = slot->pass;
         }
     } else {
         const StampPass& stamp = StampPassFor(task.stamp);
@@ -442,17 +449,34 @@ void NotePortTask(const PassPortTask& task) {
 }
 
 void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, bool b_ready, u64 packet, u64 stamp,
-                    bool begins) {
+                    bool begins, bool special) {
     if (!Enabled()) {
         return;
     }
     const u64 t0 = __rdtsc();
     ++counters.join_calls;
     StampPass& stamp_pass = StampPassFor(stamp);
-    if (packet == 0) {
-        // A special (clear/resolve/copy/present) has no recorded draw; the pass it sits in can
-        // never be replayed. It either belongs to the pass of the draws before it or begins one.
-        if (begins) {
+    if (packet == 0 || special) {
+        // A packet-less draw, or one FilterDraw handles itself, picks no pipeline on stage B: the
+        // pass it sits in can never be replayed. It either belongs to the pass of the draws
+        // before it or begins one; a special that still names a recorded packet marks its pass.
+        PassSlot* owner = nullptr;
+        if (packet != 0) {
+            if (const DrawSlot* const slot = FindDrawSlot(packet, stamp)) {
+                PassSlot* const pass = PassOf(slot->pass);
+                if (pass != nullptr && slot->draw < pass->num_draws) {
+                    const DrawEntry& entry = pass->draws[slot->draw];
+                    if (entry.packet == packet && entry.stamp == stamp) {
+                        owner = pass;
+                    }
+                }
+            }
+        }
+        if (owner != nullptr) {
+            owner->special = true;
+            owner->certified = false;
+            stamp_pass.last_pass = owner->number;
+        } else if (begins) {
             stamp_pass.special_pending = true;
         } else if (PassSlot* const pass = PassOf(stamp_pass.last_pass)) {
             pass->special = true;
@@ -463,21 +487,26 @@ void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, bool b_ready, u64 
         counters.join_cycles += __rdtsc() - t0;
         return;
     }
-    const DrawSlot& slot = DrawSlotFor(packet, stamp);
-    if (!(slot.has && slot.packet == packet && slot.stamp == stamp)) {
+    const DrawSlot* const slot = FindDrawSlot(packet, stamp);
+    if (slot == nullptr) {
         ++counters.b_no_record;
         counters.join_cycles += __rdtsc() - t0;
         return;
     }
-    PassSlot* const pass = PassOf(slot.pass);
-    if (pass == nullptr || slot.draw >= pass->num_draws) {
+    PassSlot* const pass = PassOf(slot->pass);
+    if (pass == nullptr || slot->draw >= pass->num_draws) {
         ++counters.b_stale;
         counters.join_cycles += __rdtsc() - t0;
         return;
     }
-    DrawEntry& entry = pass->draws[slot.draw];
+    DrawEntry& entry = pass->draws[slot->draw];
     if (entry.packet != packet || entry.stamp != stamp) {
         ++counters.b_stale;
+        counters.join_cycles += __rdtsc() - t0;
+        return;
+    }
+    if (entry.b_joined) {
+        ++counters.b_double_join; // never counted twice: the share keeps one join per draw
         counters.join_cycles += __rdtsc() - t0;
         return;
     }
@@ -500,7 +529,7 @@ void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, bool b_ready, u64 
         const u64 n = ++counters.b_pointer_diff;
         if (Shadow() && n <= 8) {
             std::printf("Pass record disagreement: draw %#llx stamp %llu pass %llu record %#llx "
-                        "key %#llx stage B %#llx key %#llx (ready %u/%u, key equal %u)\n",
+                        "key %#llx stage B %#llx key %#llx (ready %u/%u, key hash equal %u)\n",
                         (unsigned long long)packet, (unsigned long long)stamp,
                         (unsigned long long)pass->number, (unsigned long long)entry.pipeline,
                         (unsigned long long)entry.key_hash, (unsigned long long)pipeline,
@@ -509,7 +538,7 @@ void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, bool b_ready, u64 
         }
     }
     // A draw's own place in the cut: the first draw must begin on both sides, the others must not.
-    const bool record_begins = slot.draw == 0;
+    const bool record_begins = slot->draw == 0;
     pass->begins_diff += record_begins != begins;
     counters.join_cycles += __rdtsc() - t0;
 }
@@ -603,7 +632,9 @@ void Report() {
                                ? double(counters.join_cycles) / double(counters.join_calls) /
                                      double(hz) * 1e9
                                : 0.0;
-    std::printf("Pass record (%s window): %llu draws published, %llu passes closed (%llu certified "
+    // A rolling snapshot: the retained slots are scanned again every report, the draw and
+    // cost tallies are cumulative, so the rate is not a per-window statistic.
+    std::printf("Pass record (%s, retained sample): %llu draws published, %llu passes closed (%llu certified "
                 "by the record), %llu draws dropped, %llu too long; retained closed passes %llu, "
                 "sound %llu; cost %.1f ns/draw producer, %.1f ns/draw search, %.1f ns/draw join\n",
                 Shadow() ? "shadow" : "skip", (unsigned long long)draws,
@@ -612,7 +643,7 @@ void Report() {
                 (unsigned long long)passes_overflow, (unsigned long long)passes_seen,
                 (unsigned long long)passes_sound, producer_ns, search_ns, join_ns);
     std::printf("  certified passes: %llu sound (%.1f%% of retained closed), %llu draws; pointer "
-                "equal %llu of %llu joined (%.2f%%), key equal %llu; gate %.1f%%: %s\n",
+                "equal %llu of %llu joined (%.2f%%), key hash equal %llu; gate %.1f%%: %s\n",
                 (unsigned long long)passes_sound, pct(passes_sound, passes_seen),
                 (unsigned long long)sound_draws, (unsigned long long)sound_equal,
                 (unsigned long long)sound_joined, pct(sound_equal, sound_joined),
@@ -631,12 +662,14 @@ void Report() {
         }
     }
     std::printf(" no admission user data %llu; joins: no record %llu, stale %llu; special "
-                "without a pass %llu; port task unresolved %llu; pointer differs %llu\n",
+                "without a pass %llu; port task unresolved %llu; pointer differs %llu; joined twice "
+                "%llu\n",
                 (unsigned long long)counters.no_ud, (unsigned long long)counters.b_no_record,
                 (unsigned long long)counters.b_stale,
                 (unsigned long long)counters.b_special_unresolved,
                 (unsigned long long)counters.port_unresolved,
-                (unsigned long long)counters.b_pointer_diff);
+                (unsigned long long)counters.b_pointer_diff,
+                (unsigned long long)counters.b_double_join);
     std::fflush(stdout);
 
     // The cumulative cost stays; the window's tallies reset.
