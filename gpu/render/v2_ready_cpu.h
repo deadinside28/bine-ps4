@@ -86,6 +86,10 @@ inline std::atomic<u64> post_nested_ticks{0};
 /// BB_V2_READY_TSHARP_INDEX with BB_SECTIONS=1: the ticks Rasterizer::RecordReadyBindings spends
 /// in FillReadyIndexPush (Resolve + spec match + mirror lookup per image/sampler), per window.
 inline std::atomic<u64> index_push_ticks{0}, index_push_samples{0};
+/// BB_V2_READY_INDEX_ON_WORKERS with BB_SECTIONS=1: the ticks one Ready draw spends copying the
+/// admission worker's index block into its push block (and on the epoch/generation check), per
+/// window. The walk's own cost is not in here: the copy replaces FillReadyIndexPush.
+inline std::atomic<u64> index_copy_ticks{0}, index_copy_samples{0};
 
 /// The disjoint regions of FillReadyIndexPush, timed when the same switch is on: the SRT resolve,
 /// the spec-key match, the host mirror's lookup (its lock and hash) and the telemetry adds. The
