@@ -2569,7 +2569,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             ReadyPassShadow::NoteStageBDispatch();
         } else {
             ReadyPassShadow::NoteStageBDraw(packet.pipeline, packet.guest_draw_addr,
-                                            packet.submit_stamp, regs);
+                                            packet.submit_stamp, regs,
+                                            packet.kind == PacketKind::Special);
         }
     }
     if (PassPool::CensusEnabled()) {
