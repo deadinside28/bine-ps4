@@ -59,6 +59,39 @@ void PrintCpuSummary() {
         std::printf("Ready index push (FillReadyIndexPush): %.0f ns/draw (n %llu)\n",
                     ns(index_ticks) / double(index_samples),
                     static_cast<unsigned long long>(index_samples));
+        std::array<u64, IndexPartCount> parts{};
+        for (u32 i = 0; i < u32(IndexPartCount); ++i) {
+            parts[i] = index_part_ticks[i].exchange(0, std::memory_order_relaxed);
+        }
+        const u64 entries = index_part_entries.exchange(0, std::memory_order_relaxed);
+        const u64 memo_hits = index_memo_hits.exchange(0, std::memory_order_relaxed);
+        const u64 memo_stale = index_memo_stale.exchange(0, std::memory_order_relaxed);
+        std::printf("Ready index parts:");
+        for (u32 i = 0; i < u32(IndexPartCount); ++i) {
+            std::printf(" %s %.0fns |", IndexPartNames[i],
+                        index_samples != 0 ? ns(parts[i]) / double(index_samples) : 0.0);
+        }
+        std::printf(" entries/draw %.1f, ns/entry %.1f, memo hit %llu stale %llu\n",
+                    index_samples != 0 ? double(entries) / double(index_samples) : 0.0,
+                    entries != 0 ? ns(index_ticks) / double(entries) : 0.0,
+                    static_cast<unsigned long long>(memo_hits),
+                    static_cast<unsigned long long>(memo_stale));
+        const u64 setup = index_setup_ticks.exchange(0, std::memory_order_relaxed);
+        const u64 walk = index_walk_ticks.exchange(0, std::memory_order_relaxed);
+        const u64 finish = index_finish_ticks.exchange(0, std::memory_order_relaxed);
+        const u64 scanned = index_scan_entries.exchange(0, std::memory_order_relaxed);
+        std::printf("Ready index walk: setup %.0fns walk %.0fns finish %.0fns other %.0fns | "
+                    "scan/draw %.1f\n",
+                    index_samples != 0 ? ns(setup) / double(index_samples) : 0.0,
+                    index_samples != 0 ? ns(walk) / double(index_samples) : 0.0,
+                    index_samples != 0 ? ns(finish) / double(index_samples) : 0.0,
+                    index_samples != 0
+                        ? ns(index_ticks > setup + walk + finish
+                                 ? index_ticks - setup - walk - finish
+                                 : 0) /
+                              double(index_samples)
+                        : 0.0,
+                    index_samples != 0 ? double(scanned) / double(index_samples) : 0.0);
     }
     for (u32 part = 0; part < CpuCount; ++part) {
         if (samples[part] == 0) {

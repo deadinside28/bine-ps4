@@ -87,6 +87,30 @@ inline std::atomic<u64> post_nested_ticks{0};
 /// in FillReadyIndexPush (Resolve + spec match + mirror lookup per image/sampler), per window.
 inline std::atomic<u64> index_push_ticks{0}, index_push_samples{0};
 
+/// The disjoint regions of FillReadyIndexPush, timed when the same switch is on: the SRT resolve,
+/// the spec-key match, the host mirror's lookup (its lock and hash) and the telemetry adds. The
+/// rdtsc pair itself is inside each region's number, so the parts overstate the work evenly.
+enum IndexPart : u32 { IndexResolve, IndexMatch, IndexLookup, IndexStats, IndexPartCount };
+inline constexpr const char* IndexPartNames[IndexPartCount] = {"resolve", "match", "lookup",
+                                                               "stats"};
+inline std::array<std::atomic<u64>, IndexPartCount> index_part_ticks{};
+/// Image/sampler descriptors the walk visited (the parts' cost is per entry).
+inline std::atomic<u64> index_part_entries{0};
+/// BB_V2_READY_INDEX_MEMO: entries answered by this thread's memo, and entries whose remembered
+/// index was stale (another mirror write or epoch) and had to ask the mirror again.
+inline std::atomic<u64> index_memo_hits{0}, index_memo_stale{0};
+
+/// The parts of FillReadyIndexPush outside the per-descriptor regions: the call's setup (the two
+/// index-array fills before the stage loop), the per-stage descriptor walk (which includes the
+/// parts above), and the publishing tail after it. "other" is the call's total
+/// (index_push_ticks) minus these three: the per-stage prologue the walk does not cover. Every
+/// counter is exchange(0)'d on its own, so a call that lands between two of them is in one part
+/// and not yet in the other: "other" is a bounded estimate (the subtraction saturates), not an
+/// exact residual.
+inline std::atomic<u64> index_setup_ticks{0}, index_walk_ticks{0}, index_finish_ticks{0};
+/// Plan descriptors the walk looked at per draw, image/sampler and skipped alike.
+inline std::atomic<u64> index_scan_entries{0};
+
 /// True with BB_SECTIONS=1: the diagnostic costs nothing otherwise. Call sites also check that
 /// the draw uses the Ready path, so an ordinary draw only pays the outer read.
 inline bool CpuEnabled() {
