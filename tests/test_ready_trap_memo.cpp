@@ -44,17 +44,25 @@ int main() {
     assert(memo.CountHookOnly(3) == 0);
     assert(memo.CountHookOnly(4) == 1); // a new scan window has not named it
 
-    // Chunks are independent (and a later Store of another chunk must not hide this one).
+    // A re-arm of the same chunk in a new epoch keeps the note: it is the chunk's, not the arm's.
+    memo.Store(chunk, 9, 800);
+    assert(memo.Scanned(chunk) == 3);
+    assert(memo.CountHookOnly(3) == 0);
+
+    // Chunks are independent (and a later Store of another chunk must not hide this one); the
+    // re-arm above replaced the chunk's own epoch 8 entry.
     constexpr u64 other = 0x5678;
     memo.Store(other, 2, 900);
-    assert(memo.Find(chunk, 8, kTsc, armed) && armed == 700);
+    assert(!memo.Find(chunk, 8, kTsc, armed));
+    assert(memo.Find(chunk, 9, kTsc, armed) && armed == 800);
     assert(memo.Find(other, 2, kTsc, armed) && armed == 900);
     assert(!memo.Find(other, 1, kTsc, armed));
 
     // Reset drops every entry.
     memo.Reset();
-    assert(!memo.Find(chunk, 8, kTsc, armed));
+    assert(!memo.Find(chunk, 9, kTsc, armed));
     assert(!memo.Find(other, 2, kTsc, armed));
+    assert(memo.Scanned(chunk) == 0);
 
     std::puts("ready-trap-memo: dedup, epoch and scan generation OK");
 }
