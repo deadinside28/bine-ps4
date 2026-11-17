@@ -8,6 +8,7 @@
 #include "render/gcn_to_vk.h"
 #include "render/v2_bind_image.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_cpu.h"
 #include "render/v2_ready_reads.h"
 #include "render/v2_bind_tables.h"
 #include "render/shader_v2.h"
@@ -174,7 +175,16 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.table_epoch = V2Ready::PublishedEpoch();
     push.table_masks = V2Ready::PublishedTableMasks();
     // The same epoch the push carries: a mirror entry resolved under another one is not used.
-    FillReadyIndexPush(pipeline, push, push.table_epoch);
+    // BB_SECTIONS=1 publishes the block's own cost (the flag is off in ordinary runs).
+    if (V2Ready::CpuEnabled() && V2Ready::IndexUsable()) {
+        const u64 start = V2Ready::CpuNow();
+        FillReadyIndexPush(pipeline, push, push.table_epoch);
+        V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
+                                            std::memory_order_relaxed);
+        V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        FillReadyIndexPush(pipeline, push, push.table_epoch);
+    }
     if (V2Ready::TraceImageWanted() || V2Ready::TraceSamplerWanted()) {
         // BB_V2_READY_TRACE_*: resolve the same T#/S# the module will look up, from the pushed
         // user data, so a miss can be tied to the recording draw and its program.
