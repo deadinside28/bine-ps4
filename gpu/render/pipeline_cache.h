@@ -149,6 +149,9 @@ struct PipelineSelection {
     std::array<u64, MaxShaderStages> v2_ready_stage_states{};
     std::array<u16, MaxShaderStages> v2_ready_root_masks{};
     std::array<std::array<u32, 16>, MaxShaderStages> v2_ready_root_bytes{};
+    /// BB_V2_READY_TSHARP_INDEX: the stage's software-degamma flag, as baked into the module's
+    /// image spec keys; the record path reproduces that key from the draw's T#.
+    std::array<bool, MaxShaderStages> v2_ready_force_degamma{};
     bool v2_ready_has_images = false;
     u32 v2_elided_tcs_factors = 0;
     std::array<float, 16> v2_mod_params{};
