@@ -26,6 +26,7 @@
 #include "common/assert.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/bindless.h"
+#include "render/pass_light.h"
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
@@ -770,9 +771,15 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         std::printf("V2 ready: disabled (game jitter requires the camera probe)\n");
         return;
     }
-    if (PassPool::WorkerEnabled()) {
+    if (PassPool::WorkerEnabled() && !PassLight::Enabled() && !PassLight::Shadow()) {
         std::printf("V2 ready: disabled (pass workers require global-read admission)\n");
         return;
+    }
+    if (PassPool::WorkerEnabled()) {
+        // BB_PASS_LIGHT (S1): the light recorder's experiment. The pool's draws keep the Ready
+        // path only under its flag; verify/misses and the frame say whether the admission the
+        // workers were denied holds.
+        std::printf("V2 ready: on with pass workers (BB_PASS_LIGHT)\n");
     }
     if (!instance.SupportsBufferDeviceAddress() || !instance.IsShaderInt64Supported()) {
         std::printf("V2 ready: disabled (buffer device addresses or shader int64 unavailable)\n");
