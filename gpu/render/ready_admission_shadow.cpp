@@ -260,7 +260,7 @@ void NoteStageBDraw(std::uint64_t packet, std::uint64_t stamp, std::uint32_t rea
         return;
     }
     ++g_c.joined;
-    const ScanClass scan = ClassOf(decision.reason, decision.seq_rejected);
+    const ScanClass scan = ClassOf(u32(decision.reason), decision.seq_rejected);
     const bool scan_admits = scan == ScanAdmitted;
     const bool record_admits = reason == u8(AdmitReason::None) && admitted_count != 0;
     const bool record_unscored =
