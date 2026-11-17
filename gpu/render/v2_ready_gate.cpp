@@ -65,15 +65,16 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
 }
 
 u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify) {
-    // The page cache, the cost diagnostic, the pushed T#/S# index and the wide SRT reader all
-    // change the emitted module, so each is part of the key (bits 10..13), like
-    // allow_images/verify. IndexUsable() also covers the device's push limit, so a run that
-    // turns the flag off keeps the old module shape.
+    // The page cache, the cost diagnostic, the wide SRT reader and the pushed T#/S# index all
+    // change the emitted module, so each is part of the key, like allow_images/verify. cost is
+    // two bits (0..3): bits 11..12; srt_direct is 13 and tsharp_index 14. IndexUsable() also
+    // covers the device's push limit, so a run that turns the flag off keeps the old module
+    // shape.
     const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9) |
                       (u64(ShaderV2::ReadyPageCacheWanted()) << 10) |
                       (u64(ShaderV2::ReadyCostMode()) << 11) |
-                      (u64(IndexUsable()) << 12) |
-                      (u64(ShaderV2::ReadySrtDirectWanted()) << 13);
+                      (u64(ShaderV2::ReadySrtDirectWanted()) << 13) |
+                      (u64(IndexUsable()) << 14);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

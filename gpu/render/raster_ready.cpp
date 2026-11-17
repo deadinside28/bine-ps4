@@ -25,13 +25,13 @@ namespace {
 /// match the module's) keeps it, and the shader then runs the old hash lookup.
 void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& push,
                         u32 epoch) {
+    if (!V2Ready::IndexUsable()) {
+        return; // the 168-byte push block has no index members: nothing to fill
+    }
     push.image_index.fill(Shader::AbiV2::ReadyNoIndex |
                           (Shader::AbiV2::ReadyNoIndex << 16));
     push.sampler_index.fill(Shader::AbiV2::ReadyNoIndex |
                             (Shader::AbiV2::ReadyNoIndex << 16));
-    if (!V2Ready::IndexUsable()) {
-        return;
-    }
     for (const auto* stage : pipeline.GetStages()) {
         if (stage == nullptr) {
             continue;

@@ -835,7 +835,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         if (IndexRequested() &&
             instance.MaxPushConstants() >= Shader::AbiV2::ReadyBasePushBytes) {
             // The index block alone does not fit: Ready keeps the 168-byte layout and the hash
-            // lookup, and the stage state (bit 10) selects no index module.
+            // lookup, and the stage state (bit 14) selects no index module.
             std::printf("V2 ready: T#/S# index off (maxPushConstantsSize %u < %zu)\n",
                         instance.MaxPushConstants(), sizeof(ReadyPushData));
         } else {
