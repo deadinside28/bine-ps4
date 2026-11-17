@@ -78,12 +78,19 @@ void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t gu
 
 /// GPU thread, before decoding a submission: waits until the queue has folded it (no-op when the
 /// capture is off or synchronous; bounded so a missed job cannot park the command processor).
+/// BB_V2_READY_STITCH_OVERLAP skips this wait: CompareDraw then runs against records the fold is
+/// still publishing, so its no-record counters are diagnostics only (the admission never reads
+/// them, and the record table's seqlock makes the concurrent lookup safe).
 void WaitSubmission(std::uint64_t stamp);
 
 /// BB_V2_READY_STITCH_OVERLAP: whether the asynchronous fold still owes `stamp` its per-draw
 /// records. False when the capture is off/synchronous, the submission was never queued, or the
 /// fold already finished it; the overlap path then skips the waits and reads what is published.
 bool FoldPending(std::uint64_t stamp);
+
+/// BB_GNM_READY_CAPTURE_ASYNC: the fold runs on its own worker (read once at start-up). The
+/// overlap mode has nothing to overlap without it.
+bool CaptureAsync();
 
 // ---- BB_GNM_READY_CAPTURE_PASS=shadow: the recorded pass stream ---------------------------------
 //

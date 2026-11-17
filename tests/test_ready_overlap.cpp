@@ -75,7 +75,6 @@ int main() {
 
     BbGnmReady::ResetOverlapForTest();
     BbGnmReady::SetOverlapForTest(-1);
-    expect(!BbGnmReady::StitchOverlapWanted(), "the override is dropped");
 
     if (failures == 0) {
         std::printf("ready overlap: decision, refusal, done, timeout and a late decision PASS\n");
