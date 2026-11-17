@@ -2230,6 +2230,27 @@ bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
     return true;
 }
 
+bool ProbeStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept {
+    if (!HasAdmittedDraw()) {
+        return false;
+    }
+    const DrawSlot* const slot = tls_slot;
+    const u32 count = slot->admitted_count;
+    bool matched = false;
+    for (u32 i = 0; i < count && i < kMaxAdmittedPerDraw; ++i) {
+        const auto& entry = slot->admitted[i];
+        if (entry.sw_stage == sw_stage && entry.pgm_hash == pgm_hash &&
+            entry.stage_state == stage_state) {
+            matched = true;
+            break;
+        }
+    }
+    if (slot->seq.load(std::memory_order_acquire) != tls_seq) {
+        return false;
+    }
+    return matched;
+}
+
 Summary GetSummary() noexcept {
     const BbGnmReadyQueue::Stats queue = BbGnmReadyQueue::GetStats();
     return Summary{

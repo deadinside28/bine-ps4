@@ -284,6 +284,9 @@ struct ScopedDraw {
 };
 
 bool IsStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept;
+/// The same lookup without the rejected-stage counter: the plain-pipeline upgrade probe asks for
+/// stages that the scan may not have admitted, and its misses are not admission refusals.
+bool ProbeStageAdmitted(u32 sw_stage, u64 pgm_hash, u64 stage_state) noexcept;
 
 Summary GetSummary() noexcept;
 void Report() noexcept;

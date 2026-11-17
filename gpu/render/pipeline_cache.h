@@ -319,6 +319,10 @@ private:
         u8 motion = 0;
         u64 table_formats = 0;
         u64 ready_fetch = 0;
+        /// ShaderV2::ModuleStageState of both stages as the draw keyed them: the upgrade probe
+        /// rebuilds the published Ready state from these and asks this draw's admission slot.
+        u64 vs_v2_state = 0;
+        u64 ps_v2_state = 0;
         /// BB_V2_READY_PLAIN_UPGRADE: ReadyPublishGeneration of the pair when this variant was
         /// remembered (a plain variant re-asks the admission when it changed).
         u64 pub_gen = 0;
@@ -406,7 +410,8 @@ private:
     void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,
                              u64 bine_fetch, const GraphicsPipeline* bine_pipeline, u32 bine_vsPerm,
                              u32 bine_psPerm, bool bine_motion, u64 bine_tableFormats,
-                             bool bine_readyChecked = false, bool bine_gnmReadyChecked = false);
+                             bool bine_readyChecked = false, bool bine_gnmReadyChecked = false,
+                             u64 bine_vsV2State = 0, u64 bine_psV2State = 0);
     /// BB_V2_READY_PLAIN_UPGRADE: a Ready variant of this stage was published (the program's
     /// generation moves, so a remembered plain selection for it re-asks the admission once).
     void NoteReadyStagePublished(u64 bine_pgmHash, u32 bine_swStage);
