@@ -103,6 +103,15 @@ struct LightVertexMemo {
     u32 num_ranges = 0;
     std::array<VbIbMemo::Entry, MaxVertexBufferCount> ranges{};
 
+    /// Invalidate the key alone: the resolved streams stay but can no longer match (a hit needs
+    /// num_ranges != 0), so the reset on the ordinary path and at pass bounds is three stores,
+    /// not a wipe of this struct on every draw.
+    void Reset() {
+        pipeline = nullptr;
+        num_sharps = 0;
+        num_ranges = 0;
+    }
+
     [[nodiscard]] bool SameKey(const GraphicsPipeline* bine_pipeline, u32 bine_rate0, u32 bine_rate1,
                                std::span<const Gcn::Buffer> bine_sharps) const {
         return pipeline == bine_pipeline && step_rate_0 == bine_rate0 && step_rate_1 == bine_rate1 &&
@@ -134,7 +143,7 @@ LightVertexMemo* LightVertexMemoGet() {
 
 void ResetLightVertexMemo() {
     if (light_vertex_memo) {
-        *light_vertex_memo = {};
+        light_vertex_memo->Reset();
     }
 }
 
@@ -220,6 +229,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                 bine_holds =
                     bine_range.Holds(bine_range.begin, bine_range.size, bine_vbPassGen,
                                      bine_vbCacheGen, bine_vbTick, bine_vbSecond) &&
+                    // The size was clamped against the mapping the draw that stored it saw; a
+                    // shrunken mapping would make a binding reach past it while the range's
+                    // bytes (and so its stamp) are unchanged.
+                    memory->ClampRangeSize(bine_range.begin, bine_range.size) ==
+                        bine_range.size &&
                     PassEpochHolds(bine_range.chunk_stamp, bine_range.begin, bine_range.size) &&
                     !buffer_cache.IsRegionGpuModified(bine_range.begin, bine_range.size);
             }
