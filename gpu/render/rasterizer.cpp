@@ -33,6 +33,7 @@
 #include "render/v2_series.h"
 #include "render/pass_mt.h"
 #include "render/pass_light.h"
+#include "render/pass_pool.h"
 #include "render/pass_record.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "upscale/inf_display_fsr1.h"
@@ -233,6 +234,23 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // draw. Sampled after selection it could name the new epoch while the draw's T#/S# were only
     // registered in the old one, and the GPU would look them up in the reset table (verify miss).
     const u64 ready_epoch_at_draw = V2Ready::InvalidationEpoch();
+    // BB_PASS_RECORD_SKIP: a certified pass of the record is replayed on a pool worker. The
+    // decision comes before the pipeline selection and the admission slot: stage A neither picks
+    // the pipeline nor packs a draw packet for these draws (the marker packet, sent on the first
+    // draw, carries the pass's starting registers). The post thread's path keeps its own records.
+    if (prepared == nullptr && pipelined && FilterDrawPasses() && !PostThreadTakes() &&
+        PassPool::WorkerEnabled() && PassRecord::SkipEnabled()) {
+        const PassRecord::SkipDecision skip =
+            PassRecord::SkipDraw(guest_draw_addr, submit_stamp, liverpool->regs,
+                                 liverpool->pipe_dirty, ready_epoch_at_draw);
+        if (skip.action == PassRecord::SkipAction::Marker) {
+            PostRecordedPass(skip.pass, guest_draw_addr, submit_stamp);
+            return;
+        }
+        if (skip.action == PassRecord::SkipAction::Draw) {
+            return;
+        }
+    }
     std::optional<BbGameAsync::ScopedDraw> game_async_slot;
     std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
     const u64 slots_start = ready_cpu.enabled ? V2Ready::CpuNow() : 0;
@@ -639,7 +657,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 used_prepared = nullptr;
                 ctx.bind_prepared = nullptr;
                 W().motion_draw = pipeline->GetGraphicsKey().motion_vectors;
-                if (DrawPipe::OnStageB()) {
+                if (DrawPipe::OnStageB() || DrawPipe::InPassWorker()) {
                     for (u32 i = 0; i < Shader::Info::num_ud_snapshots; ++i) {
                         auto& snap = Shader::Info::ud_snapshots[i];
                         const auto* info = snap.info;
