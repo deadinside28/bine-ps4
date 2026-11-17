@@ -155,6 +155,9 @@ struct State {
     std::unordered_set<u32> modified_images;
     std::atomic<bool> modified_images_pending{false};
     std::atomic<bool> written_targets_pending{false};
+    /// Re-arms the per-thread write dedup below, once a collect has consumed the written set; the
+    /// by-value registry's memo no longer reads it (it keys on the per-image generation).
+    std::atomic<u64> written_targets_gen{1};
     std::atomic<u32> registered_image_count{0};
 
     static constexpr u32 kBackedMemoSlots = 16384;
@@ -1736,7 +1739,7 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {
     }
     static thread_local u32 last_id = ~0u;
     static thread_local u64 last_gen = 0;
-    const u64 gen = BbResources::ReadyValues::ImageWriteGen(image_id.index + 1u);
+    const u64 gen = s.written_targets_gen.load(std::memory_order_acquire);
     if (last_id == image_id.index && last_gen == gen) {
         return;
     }
@@ -1754,7 +1757,7 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {
     // NoteImageModified arrived (this is the common per-draw case).
     s.written_targets_pending.store(true, std::memory_order_release);
     last_id = image_id.index;
-    last_gen = BbResources::ReadyValues::ImageWriteGen(image_id.index + 1u);
+    last_gen = s.written_targets_gen.load(std::memory_order_acquire);
 }
 
 void NoteImageModified(VideoCore::ImageId image_id) noexcept {
@@ -1777,6 +1780,10 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
     {
         std::scoped_lock lock{s.modified_mutex};
         ids.swap(s.written_targets);
+        // The collect consumed the written set: re-arm every thread's write dedup so the next
+        // write of a target it already saw is recorded again (as the global generation did when
+        // the memo keyed on it).
+        s.written_targets_gen.fetch_add(1, std::memory_order_release);
         for (const u32 id : s.modified_images) {
             ids.insert(id);
         }
