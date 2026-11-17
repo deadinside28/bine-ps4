@@ -157,7 +157,10 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept;
 bool IsLibSetReg(u64 guest_write_addr) noexcept;
 bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
-void PublishReadyStage(const StagePublishInfo& info) noexcept;
+/// True when the variant was not in the table (a new address, program hash or stage state); a
+/// republish of one the table already holds writes the same words and answers false. The caller
+/// uses it to move the program's Ready publication generation (BB_V2_READY_PLAIN_UPGRADE).
+bool PublishReadyStage(const StagePublishInfo& info) noexcept;
 
 /// Stage B thread, when the pair gate has chosen the actual variant for (program address, stage)
 /// under these draw conditions. Only the key shadow and the draw pool consume it; the admission
