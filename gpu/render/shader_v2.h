@@ -242,6 +242,12 @@ enum class ReadyResourceDetail : u8 {
 /// take the driver's scalar path instead of one divergent access per fragment.
 [[nodiscard]] bool ReadyUniformReadsWanted();
 
+/// BB_V2_READY_FLAT_ROOTS: the draw's root SRTs and its dense V# slots are resolved on the CPU
+/// into ReadyFlatArgs device addresses and pushed as one BDA (members 28..29); a module reads a
+/// root word or a typed element straight from that address, with no page walk. Needs the index
+/// push block (members 12..27) and a push limit of 240 bytes.
+[[nodiscard]] bool ReadyFlatRootsWanted();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.

@@ -171,8 +171,11 @@ struct State {
 
     u64 harvested_misses = 0;
     u64 harvested_index_mismatch = 0;
+    u64 harvested_flat_mismatch = 0;
     /// BB_V2_READY_TSHARP_INDEX: the flag is on and the push limit covers ReadyPushData.
     bool index_usable = false;
+    /// BB_V2_READY_FLAT_ROOTS: the index block is usable and the push limit covers the flat BDA.
+    bool flat_usable = false;
     bool ready = false;
 };
 
@@ -834,17 +837,18 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         return;
     }
     if (instance.MaxPushConstants() <
-        (IndexRequested() ? sizeof(ReadyPushData) : Shader::AbiV2::ReadyBasePushBytes)) {
+        (IndexRequested() ? Shader::AbiV2::ReadyIndexPushBytes
+                          : Shader::AbiV2::ReadyBasePushBytes)) {
         if (IndexRequested() &&
             instance.MaxPushConstants() >= Shader::AbiV2::ReadyBasePushBytes) {
             // The index block alone does not fit: Ready keeps the 168-byte layout and the hash
             // lookup, and the stage state (bit 14) selects no index module.
-            std::printf("V2 ready: T#/S# index off (maxPushConstantsSize %u < %zu)\n",
-                        instance.MaxPushConstants(), sizeof(ReadyPushData));
+            std::printf("V2 ready: T#/S# index off (maxPushConstantsSize %u < %u)\n",
+                        instance.MaxPushConstants(), Shader::AbiV2::ReadyIndexPushBytes);
         } else {
             std::printf("V2 ready: disabled (maxPushConstantsSize %u < %zu)\n",
                         instance.MaxPushConstants(),
-                        IndexRequested() ? sizeof(ReadyPushData)
+                        IndexRequested() ? size_t(Shader::AbiV2::ReadyIndexPushBytes)
                                          : size_t(Shader::AbiV2::ReadyBasePushBytes));
             return;
         }
@@ -856,7 +860,14 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     created->runtime = &runtime;
     created->buffer_cache = &buffer_cache;
     created->index_usable =
-        IndexRequested() && instance.MaxPushConstants() >= sizeof(ReadyPushData);
+        IndexRequested() && instance.MaxPushConstants() >= Shader::AbiV2::ReadyIndexPushBytes;
+    created->flat_usable = created->index_usable && ShaderV2::ReadyFlatRootsWanted() &&
+                           instance.MaxPushConstants() >= Shader::AbiV2::ReadyFlatPushBytes;
+    if (ShaderV2::ReadyFlatRootsWanted() && !created->flat_usable) {
+        std::printf("V2 ready: flat roots off (index=%d, maxPushConstantsSize %u < %u)\n",
+                    int(created->index_usable), instance.MaxPushConstants(),
+                    Shader::AbiV2::ReadyFlatPushBytes);
+    }
 
     VideoCore::Buffer* zero_buf = buffer_cache.GetOrCreateReadyZeroBuffer();
     VideoCore::Buffer* pt_buf = buffer_cache.GetBdaPageTableBuffer();
@@ -911,8 +922,10 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     const vk::PushConstantRange push_range{
         .stageFlags = AllGraphicsStageBits,
         .offset = 0,
-        .size = created->index_usable ? u32(sizeof(ReadyPushData))
-                                      : u32(Shader::AbiV2::ReadyBasePushBytes),
+        .size = created->flat_usable
+                    ? u32(Shader::AbiV2::ReadyFlatPushBytes)
+                    : created->index_usable ? u32(Shader::AbiV2::ReadyIndexPushBytes)
+                                            : u32(Shader::AbiV2::ReadyBasePushBytes),
     };
     {
         auto [res, pipe_layout] = device.createPipelineLayoutUnique({
@@ -984,9 +997,13 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
                 "push %zu B%s, zero_bda %#llx\n",
                 ReadyImageSets, ReadyImageWays, (unsigned long long)(image_bytes >> 10),
                 ReadySamplerSets, ReadySamplerWays, (unsigned long long)(sampler_bytes >> 10),
-                size_t(state->index_usable ? sizeof(ReadyPushData)
-                                           : Shader::AbiV2::ReadyBasePushBytes),
-                state->index_usable ? " (T#/S# index)" : "",
+                size_t(state->flat_usable
+                           ? Shader::AbiV2::ReadyFlatPushBytes
+                           : state->index_usable ? Shader::AbiV2::ReadyIndexPushBytes
+                                                 : Shader::AbiV2::ReadyBasePushBytes),
+                state->flat_usable   ? " (T#/S# index, flat roots)"
+                : state->index_usable ? " (T#/S# index)"
+                                      : "",
                 (unsigned long long)state->zero_bda);
 }
 
@@ -1001,6 +1018,15 @@ bool IndexRequested() noexcept {
 
 bool IndexUsable() noexcept {
     return Available() && state->index_usable;
+}
+
+bool FlatRootsRequested() noexcept {
+    static const bool on = ShaderV2::ReadyFlatRootsWanted();
+    return on;
+}
+
+bool FlatRootsUsable() noexcept {
+    return Available() && state->flat_usable;
 }
 
 bool IndexOnWorkersWanted() noexcept {
@@ -2186,6 +2212,13 @@ ReadyVerifyMiss HarvestVerifyMisses() {
         s.harvested_index_mismatch = u64(ctrl.index_mismatch);
         BbStats::v2_ready_index_mismatch.fetch_add(delta, std::memory_order_relaxed);
     }
+    // BB_V2_READY_FLAT_ROOTS verify oracle: the module read each flat root word or typed element
+    // both ways; a disagreement is a stale resolution or a module bug, never a miss.
+    if (u64(ctrl.flat_mismatch_count) > s.harvested_flat_mismatch) {
+        const u64 delta = u64(ctrl.flat_mismatch_count) - s.harvested_flat_mismatch;
+        s.harvested_flat_mismatch = u64(ctrl.flat_mismatch_count);
+        BbStats::v2_ready_flat_mismatch.fetch_add(delta, std::memory_order_relaxed);
+    }
     if (new_miss_key && TraceListHas(ctrl.miss_kind == ReadyMissSampler ? "BB_V2_READY_TRACE_SMP"
                                                                         : "BB_V2_READY_TRACE_IMG",
                                      ctrl.miss_word0)) {
@@ -2435,6 +2468,23 @@ void PrintSummary() {
                     (unsigned long long)BbStats::v2_ready_index_worker_epoch.load(
                         std::memory_order_relaxed),
                     (unsigned long long)BbStats::v2_ready_index_worker_generation.load(
+                        std::memory_order_relaxed));
+    }
+    if (FlatRootsRequested()) {
+        std::printf("  V2 ready flat roots: usable=%d rows=%llu root_entries=%llu "
+                    "vsharp_entries=%llu empty_draws=%llu memo_hits=%llu flat_mismatch=%llu\n",
+                    int(FlatRootsUsable()),
+                    (unsigned long long)BbStats::v2_ready_flat_rows.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_flat_roots.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_flat_vsharp.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_flat_empty.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_flat_memo_hits.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_flat_mismatch.load(
                         std::memory_order_relaxed));
     }
     if (ShaderV2::ReadyLog()) {

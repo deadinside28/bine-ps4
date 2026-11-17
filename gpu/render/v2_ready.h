@@ -131,6 +131,12 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept;
 [[nodiscard]] bool IndexRequested() noexcept;
 [[nodiscard]] bool IndexUsable() noexcept;
 
+/// BB_V2_READY_FLAT_ROOTS: the env switch, and whether this device/run pushes the flat row's BDA
+/// (the flag is on, the index block is usable and the push limit covers 240 bytes). Both the
+/// module key (StageState bit 18) and the pipeline layout's push range depend on the answer.
+[[nodiscard]] bool FlatRootsRequested() noexcept;
+[[nodiscard]] bool FlatRootsUsable() noexcept;
+
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id = {}, bool written_target = false,
                    bool allow_zero = false);
