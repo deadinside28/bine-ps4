@@ -15,6 +15,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <x86intrin.h>
+#endif
+
 #include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
 #include "common/hash.h"
@@ -54,6 +58,16 @@ constexpr u32 kRingSlots = 32768;
 constexpr u32 kIndexSlots = 131072;
 constexpr u32 kLibSets = 131072;
 constexpr u32 kLibWays = 4;
+
+/// The scan's publication stamp, so the shadow can tell whether the record verdict was computed
+/// after the scan's own moment (the fold lags the submission thread).
+u64 ReadTsc() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    return __rdtsc();
+#else
+    return 0;
+#endif
+}
 
 struct PublishedVariant {
     u64 pgm_addr = 0;
@@ -122,6 +136,7 @@ struct DrawDecisionSlot {
     u64 cmdptr = 0;
     u64 stamp = 0;
     u64 stage_digest = 0;
+    u64 tsc = 0;
     u8 reason = 0;
     u8 admitted_count = 0;
     bool seq_rejected = false;
@@ -734,6 +749,7 @@ void PublishDrawDecision(const DrawDecision& decision, u64 submit_stamp) noexcep
     slot.reason = decision.reason;
     slot.admitted_count = decision.admitted_count;
     slot.seq_rejected = decision.seq_rejected;
+    slot.tsc = ReadTsc();
     slot.seq.store(odd_seq + 1u, std::memory_order_release);
     g_decision_index[IndexHash(decision.cmdptr)].store(id + 1u, std::memory_order_release);
 }
@@ -2113,6 +2129,7 @@ bool PublishedDrawDecision(u64 guest_draw_addr, u64 submit_stamp, DrawDecisionIn
     out.admitted_count = slot.admitted_count;
     out.stage_digest = slot.stage_digest;
     out.seq_rejected = slot.seq_rejected;
+    out.tsc = slot.tsc;
     return true;
 }
 

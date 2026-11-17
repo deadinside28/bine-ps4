@@ -122,6 +122,7 @@ struct Slot {
     u64 packet = 0;
     u64 stamp = 0;
     u64 digest = 0;
+    u64 tsc = 0;
     u8 reason = u8(AdmitReason::NoStage);
     u8 admitted_count = 0;
 };
@@ -142,11 +143,19 @@ struct Counters {
     u64 scan_missing = 0;       ///< stage B looked, the scan's decision slot was gone
     u64 record_missing = 0;     ///< stage B looked, the record's slot was gone
     u64 record_unscored = 0;    ///< no-stage / no-candidate: the record cannot answer
+    u64 record_nostage = 0;     ///< of those, the record saw no shader program at all
+    u64 record_nocandidate = 0; ///< of those, nothing published for either program
+    u64 record_reasons[8]{};    ///< every record verdict by AdmitReason (unscored included)
+    u64 scan_classes[ScanClassCount]{}; ///< every joined scan decision by class
     u64 both_admit = 0;         ///< both admitted the same stage set
     u64 admit_diff = 0;         ///< both admitted, the stage sets differ
+    u64 admit_superset = 0;     ///< of those, the record admitted more stages
+    u64 admit_subset = 0;       ///< of those, the record admitted fewer
+    u64 admit_same_count = 0;   ///< of those, the same number of different stages
     u64 both_refuse_same = 0;   ///< both refused with the same class
     u64 both_refuse_diff = 0;   ///< both refused, the scan's class differs
     u64 false_admit[5]{};       ///< record admitted, the scan refused with a strict class
+    u64 false_admit_after = 0;  ///< of those, the record verdict began after the scan published
     u64 timing_admit[ScanClassCount]{}; ///< record admitted, the scan refused on timing/publication
     u64 false_refuse[5]{};      ///< record refused, the scan admitted
     /// The plan's §2.3 question: stage B draws whose final pipeline carries gnm_unadmitted.
@@ -218,6 +227,7 @@ void NoteRecorded(const PassDraw& draw) {
     const BbResources::StageVariantSource source{&BbGnmReady::VisitRecordedStages};
     const AdmissionVerdict verdict = BbResources::Admit(state, source);
     ++g_c.verdicts;
+    ++g_c.record_reasons[u32(verdict.reason)];
 
     Slot& slot = g_slots[size_t(SlotKey(draw.packet, draw.stamp)) & kSlotMask];
     const u64 seq = slot.seq.load(std::memory_order_relaxed);
@@ -225,6 +235,7 @@ void NoteRecorded(const PassDraw& draw) {
     slot.packet = draw.packet;
     slot.stamp = draw.stamp;
     slot.digest = DigestOf(verdict);
+    slot.tsc = t0;
     slot.reason = u8(verdict.reason);
     slot.admitted_count = verdict.admitted_count;
     slot.seq.store(((seq + 1u) | 1u) + 1u, std::memory_order_release);
@@ -254,6 +265,7 @@ void NoteStageBDraw(std::uint64_t packet, std::uint64_t stamp, std::uint32_t rea
     const u8 reason = record_ok ? slot.reason : u8(AdmitReason::NoStage);
     const u8 admitted_count = record_ok ? slot.admitted_count : 0;
     const u64 digest = record_ok ? slot.digest : 0;
+    const u64 record_tsc = record_ok ? slot.tsc : 0;
     if (!record_ok) {
         ++g_c.record_missing;
         g_c.stage_b_cycles += __rdtsc() - t0;
@@ -261,6 +273,7 @@ void NoteStageBDraw(std::uint64_t packet, std::uint64_t stamp, std::uint32_t rea
     }
     ++g_c.joined;
     const ScanClass scan = ClassOf(u32(decision.reason), decision.seq_rejected);
+    ++g_c.scan_classes[scan];
     const bool scan_admits = scan == ScanAdmitted;
     const bool record_admits = reason == u8(AdmitReason::None) && admitted_count != 0;
     const bool record_unscored =
@@ -274,15 +287,32 @@ void NoteStageBDraw(std::uint64_t packet, std::uint64_t stamp, std::uint32_t rea
     }
     if (record_unscored) {
         ++g_c.record_unscored;
+        if (reason == u8(AdmitReason::NoStage)) {
+            ++g_c.record_nostage;
+        } else {
+            ++g_c.record_nocandidate;
+        }
     } else if (record_admits) {
         if (scan_admits) {
             if (digest == decision.stage_digest && admitted_count == decision.admitted_count) {
                 ++g_c.both_admit;
             } else {
                 ++g_c.admit_diff;
+                if (admitted_count > decision.admitted_count) {
+                    ++g_c.admit_superset;
+                } else if (admitted_count < decision.admitted_count) {
+                    ++g_c.admit_subset;
+                } else {
+                    ++g_c.admit_same_count;
+                }
             }
         } else if (gnm_strict < kStrictReasons.size()) {
             ++g_c.false_admit[gnm_strict];
+            // The record runs on the fold thread, after the scan took its moment; a trap the
+            // scan had not armed yet is the one timing-shaped way a strict class can disagree.
+            if (record_tsc != 0 && decision.tsc != 0 && record_tsc > decision.tsc) {
+                ++g_c.false_admit_after;
+            }
         } else {
             ++g_c.timing_admit[scan];
         }
@@ -319,19 +349,38 @@ void Report() {
         false_refuse += v;
     }
     std::printf("Ready admission from the record (BB_V2_READY_ADMIT_RECORD=shadow): recorded "
-                "%llu, verdicts %llu (%llu without a packet), joined %llu; unscored %llu record, "
-                "%llu scan missing, %llu record missing\n",
+                "%llu, verdicts %llu (%llu without a packet), joined %llu; unscored %llu record "
+                "(no-stage %llu, no-candidate %llu), %llu scan missing, %llu record missing\n",
                 (unsigned long long)c.recorded, (unsigned long long)c.verdicts,
                 (unsigned long long)c.no_packet, (unsigned long long)c.joined,
-                (unsigned long long)c.record_unscored, (unsigned long long)c.scan_missing,
+                (unsigned long long)c.record_unscored, (unsigned long long)c.record_nostage,
+                (unsigned long long)c.record_nocandidate, (unsigned long long)c.scan_missing,
                 (unsigned long long)c.record_missing);
-    std::printf("  classes: admit agree %llu, different stage set %llu; refuse same %llu, "
-                "different class %llu; FALSE-ADMIT %llu, FALSE-REFUSE %llu; agreement %.2f%% of "
-                "%llu scored\n",
+    std::printf("  all record verdicts by class:");
+    for (u32 i = 0; i < 8; ++i) {
+        if (c.record_reasons[i] != 0) {
+            std::printf(" %s %llu", RecordName(AdmitReason(i)),
+                        (unsigned long long)c.record_reasons[i]);
+        }
+    }
+    std::printf("\n  scan decisions among joined:");
+    for (u32 i = 0; i < ScanClassCount; ++i) {
+        if (c.scan_classes[i] != 0) {
+            std::printf(" %s %llu", kScanNames[i], (unsigned long long)c.scan_classes[i]);
+        }
+    }
+    std::printf("\n  classes: admit agree %llu, different stage set %llu (record superset %llu, "
+                "subset %llu, same count %llu); refuse same %llu, different class %llu; "
+                "FALSE-ADMIT %llu, FALSE-REFUSE %llu\n",
                 (unsigned long long)c.both_admit, (unsigned long long)c.admit_diff,
-                (unsigned long long)c.both_refuse_same, (unsigned long long)c.both_refuse_diff,
-                (unsigned long long)false_admit, (unsigned long long)false_refuse,
-                pct(c.both_admit + c.both_refuse_same, scored), (unsigned long long)scored);
+                (unsigned long long)c.admit_superset, (unsigned long long)c.admit_subset,
+                (unsigned long long)c.admit_same_count, (unsigned long long)c.both_refuse_same,
+                (unsigned long long)c.both_refuse_diff, (unsigned long long)false_admit,
+                (unsigned long long)false_refuse);
+    std::printf("  agreement: same class %.2f%%, same admit/refuse %.2f%%, of %llu scored\n",
+                pct(c.both_admit + c.both_refuse_same, scored),
+                pct(c.both_admit + c.admit_diff + c.both_refuse_same + c.both_refuse_diff, scored),
+                (unsigned long long)scored);
     std::printf("  false-admit by the scan's class:");
     bool any = false;
     for (u32 i = 0; i < kStrictReasons.size(); ++i) {
@@ -341,7 +390,8 @@ void Report() {
             any = true;
         }
     }
-    std::printf("%s\n", any ? "" : " none");
+    std::printf("%s; record verdict began after the scan published: %llu\n", any ? "" : " none",
+                (unsigned long long)c.false_admit_after);
     std::printf("  record admits, scan refused on timing/publication:");
     any = false;
     for (u32 i = 0; i < ScanClassCount; ++i) {
