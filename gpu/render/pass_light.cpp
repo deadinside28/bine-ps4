@@ -58,10 +58,17 @@ struct Counters {
     std::array<std::atomic<u64>, std::size_t(Refusal::Count)> refusals{};
     std::atomic<u64> light_ticks{0}, light_samples{0};
     std::atomic<u64> normal_ticks{0}, normal_samples{0};
-    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+    /// Report() runs on every lane: the window is taken by one loser-free compare-exchange.
+    std::atomic<u64> window_ns{0};
 };
 
 Counters counters;
+
+u64 NowNs() {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count());
+}
 
 const char* RefusalNames[] = {
     "light", "off", "shadow", "not a pool worker", "pass not whole Ready", "no pipeline",
@@ -85,6 +92,15 @@ struct PassState {
     VideoCore::TextureCache::ImageDesc db_desc{};
     u32 scene_size = 0;
     bool feedback_loop = false;
+    /// The pipeline facts BeginRendering's signature also carries: a pool pass may cut only on
+    /// target registers, so its draws can use different fragment exports or sample counts. A
+    /// light draw with more MRTs would write into a pass begun with fewer attachments.
+    u32 mrt_mask = 0;
+    u8 num_samples = 0;
+    std::array<u8, Gcn::NUM_COLOR_BUFFERS> color_samples{};
+    /// The captured draw wrote the depth (or its stencil): light draws re-mark the target as
+    /// written only then, as ResolveTargetsFull does.
+    bool db_written = false;
     /// The rest of what the depth target lookup reads (DB_DEPTH_CONTROL, DB_DEPTH_VIEW and the
     /// htile surface): a draw that toggles them in the same pool pass would otherwise reuse the
     /// first draw's depth binding (depth off then on, another slice or aspect).
@@ -113,14 +129,18 @@ bool DescribesDepth(const VideoCore::TextureCache::ImageDesc& bine_desc) {
 }
 
 void Report() {
-    const auto now = std::chrono::steady_clock::now();
-    if (const double seconds = std::chrono::duration<double>(now - counters.window).count();
-        seconds < 10.0) {
+    // Every lane calls this: only the lane that moves the window prints (the counters it reads
+    // are atomic). Lanes that lose the exchange do not touch the window.
+    const u64 now = NowNs();
+    u64 last = counters.window_ns.load(std::memory_order_relaxed);
+    if (last != 0 && now - last < 10'000'000'000ull) {
+        return;
+    }
+    if (!counters.window_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
         return;
     }
     const u64 draws = counters.draws.exchange(0);
     if (draws == 0) {
-        counters.window = now;
         return;
     }
     const u64 light = counters.light.exchange(0);
@@ -151,7 +171,6 @@ void Report() {
                     (unsigned long long)normal_samples);
     }
     std::printf("\n");
-    counters.window = now;
 }
 
 } // namespace
@@ -251,12 +270,9 @@ bool Active() noexcept {
     return tls.active;
 }
 
-bool InPoolPass() noexcept {
-    return tls.open && GetMode() != Mode::Off;
-}
-
 bool NeedCapture() noexcept {
-    return tls.open && !tls.pass_state.valid && GetMode() != Mode::Off;
+    // Shadow only counts the decision; nothing would reuse the capture.
+    return tls.open && !tls.pass_state.valid && Enabled();
 }
 
 
@@ -329,7 +345,8 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
     PassLight::counters.normal_samples.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx) {
+bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx,
+                                       const GraphicsPipeline* bine_pipeline) {
     auto& pass = PassLight::tls.pass_state;
     const auto& regs = Regs();
     if (regs.color_control.degamma_enable ||
@@ -339,6 +356,12 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
         FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify) {
         return false;
     }
+    // BB_FAST_PASS_TARGETS fills only the target ids (the descriptions are the previous draw's):
+    // a capture must not take a description that may belong to another image.
+    if (W().fast_pass_hit) {
+        return false;
+    }
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
     pass = {};
     pass.signature = PassPool::TargetSignatureRecorded(regs);
     pass.state = state;
@@ -348,6 +371,9 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
     pass.memo_epoch = W().begin_memo_epoch;
     pass.scene_size = ctx.push_data.scene_size;
     pass.feedback_loop = ctx.attachment_feedback_loop;
+    pass.mrt_mask = bine_key.mrt_mask;
+    pass.num_samples = bine_key.num_samples;
+    pass.color_samples = bine_key.color_samples;
     pass.depth_control = regs.depth_control;
     pass.depth_view = regs.depth_view;
     pass.depth_htile = regs.depth_htile_data_base.GetAddress();
@@ -363,11 +389,15 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
     }
     pass.db_id = ctx.db_desc.first;
     pass.db_desc = ctx.db_desc.second;
+    pass.db_written = regs.depth_control.depth_write_enable ||
+                      (ctx.db_desc.second.info.props.has_stencil &&
+                       regs.depth_control.stencil_enable);
     pass.valid = true;
     return true;
 }
 
-bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state) {
+bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state,
+                                     const GraphicsPipeline* bine_pipeline) {
     auto& pass = PassLight::tls.pass_state;
     if (!pass.valid || !scheduler.IsRenderingWith(pass.state)) {
         pass.valid = false;
@@ -378,6 +408,12 @@ bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state
         std::memcmp(W().pipe_cb_extent.data(), pass.cb_extent.data(),
                     sizeof(pass.cb_extent)) != 0 ||
         W().pipe_db_extent.raw != pass.db_extent.raw) {
+        pass.valid = false;
+        return false;
+    }
+    const auto& bine_key = bine_pipeline->GetGraphicsKey();
+    if (bine_key.mrt_mask != pass.mrt_mask || bine_key.num_samples != pass.num_samples ||
+        bine_key.color_samples != pass.color_samples) {
         pass.valid = false;
         return false;
     }
@@ -428,7 +464,9 @@ bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state
         ctx.bound_images.emplace_back(pass.db_id);
         texture_cache.MarkFound(pass.db_id);
         texture_cache.GetImage(pass.db_id).BindingState().is_target = 1u;
-        V2Ready::NoteWrittenTarget(pass.db_id);
+        if (pass.db_written) {
+            V2Ready::NoteWrittenTarget(pass.db_id);
+        }
     }
     ctx.needs_barrier = false;
     ctx.attachment_feedback_loop = pass.feedback_loop;

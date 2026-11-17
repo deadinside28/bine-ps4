@@ -532,7 +532,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // The pass light path: the pool cuts on the target registers, so a certified pass resolves
     // its targets once and its Ready draws reuse them (pass_light.h).
     RenderState light_state;
-    const bool light_reused = PassLight::Active() && ReusePassLightState(ctx, light_state);
+    const bool light_reused = PassLight::Active() && ReusePassLightState(ctx, light_state, pipeline);
     if (!light_reused) {
         PrepareRenderState(pipeline, ctx);
     } else {
@@ -788,7 +788,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // The first draw of a pool pass with the light path on remembers the state the Ready
         // draws after it will reuse (one capture a pass, pass_light.h).
         if (!light_reused && PassLight::NeedCapture()) {
-            (void)CapturePassLightState(begun_state, ctx);
+            (void)CapturePassLightState(begun_state, ctx, pipeline);
         }
     }
     const auto& state = begun_state;

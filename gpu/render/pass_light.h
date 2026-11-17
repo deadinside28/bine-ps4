@@ -61,9 +61,6 @@ void NoteDraw(bool ready);
 
 /// True inside the light record for a draw (DrawRecord/BeginDraw skip what the pass certified).
 [[nodiscard]] bool Active() noexcept;
-/// True while a pass worker records a pool pass with the light path enabled: its first draw
-/// captures the pass's render state.
-[[nodiscard]] bool InPoolPass() noexcept;
 /// The next ordinary draw of this pass should capture it (a new pass began, or a light draw
 /// found the captured state stale).
 [[nodiscard]] bool NeedCapture() noexcept;
