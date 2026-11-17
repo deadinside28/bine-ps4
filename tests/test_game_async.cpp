@@ -1299,6 +1299,73 @@ int main() {
             BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Off);
         }
 
+        // 3f) BB_V2_READY_SCAN_OFF_CAPTURED: the submission scan does not run; the fold's record
+        // verdict publishes the very slot BeginDraw reads, before the draw's pass record.
+        {
+            BbGnmReady::SetScanOffCapturedForTest(1);
+            const auto before_off = BbGnmReady::GetSummary();
+            std::vector<u32> off_sub;
+            PutPacket(off_sub, 0x12, &clear_body, 1);
+            const size_t vs_o = off_sub.size();
+            PutShader(off_sub, 0x48, kVsBase, vs_ud);
+            const size_t ps_o = off_sub.size();
+            PutShader(off_sub, 0x08, kPsBase, ready_ps_ud);
+            const size_t draw_o = off_sub.size();
+            PutDrawIndex2(off_sub);
+            const u64 off_base = reinterpret_cast<u64>(off_sub.data());
+            BbGnmReady::NoteLibSetReg(off_base + vs_o * sizeof(u32));
+            BbGnmReady::NoteLibSetReg(off_base + ps_o * sizeof(u32));
+            BbGnmReady::ObserveSubmission(off_sub.data(), off_sub.size(), off_base, 110);
+            const u64 off_draw_addr = off_base + draw_o * sizeof(u32);
+            const auto after_off = BbGnmReady::GetSummary();
+            Check(after_off.scan_skipped > before_off.scan_skipped,
+                  "scan off: the submission was not counted as skipped");
+            Check(after_off.scan_jobs == before_off.scan_jobs, "scan off: the scan still queued a job");
+            Check(!BbGnmReady::HasPublishedDraw(off_draw_addr, 110),
+                  "scan off: ObserveSubmission published an admission slot");
+            Check(!BbGnmReady::BeginDraw(off_draw_addr, 110),
+                  "scan off: a draw with no record verdict was admitted");
+
+            // The fold's verdict: the same words the scan read, as the record has them (valid and
+            // lib bits complete for both stages), published for that draw.
+            BbResources::RecordedDrawState recorded;
+            recorded.vs_pgm = kVsBase;
+            recorded.ps_pgm = kPsBase;
+            recorded.vs_ud = vs_ud;
+            recorded.ps_ud = ready_ps_ud;
+            recorded.vs_valid = 0xFFFFu;
+            recorded.ps_valid = 0xFFFFu;
+            recorded.vs_lib = 0xFFFFu;
+            recorded.ps_lib = 0xFFFFu;
+            Check(BbGnmReady::PublishRecordedAdmission(recorded, off_draw_addr, 110),
+                  "record admission refused a draw the scan admits");
+            Check(BbGnmReady::HasPublishedDraw(off_draw_addr, 110),
+                  "record admission published no slot");
+            // Headless PreRegister stays dirty: commit the sequence the slot requires, as the
+            // other admission cases do.
+            Vulkan::V2Ready::CommitPublishedSeq(max_seq + 3000000u);
+            Check(BbGnmReady::BeginDraw(off_draw_addr, 110),
+                  "record admission: BeginDraw did not find the published slot");
+            Check(BbGnmReady::IsStageAdmitted(static_cast<u32>(Shader::SwStage::Fragment),
+                                              kReadyPsHash, kReadyPsState),
+                  "record admission: the slot names no admitted fragment stage");
+            BbGnmReady::EndDraw();
+
+            // A draw the record refuses publishes no slot and adds no admitted stage.
+            BbResources::RecordedDrawState refused = recorded;
+            refused.ps_lib = 0;
+            refused.vs_lib = 0;
+            const u64 refused_addr = off_draw_addr + 4;
+            Check(!BbGnmReady::PublishRecordedAdmission(refused, refused_addr, 110),
+                  "record admission admitted a draw without libGnm provenance");
+            Check(!BbGnmReady::BeginDraw(refused_addr, 110),
+                  "record admission left a slot for a refused draw");
+            Check(BbGnmReady::GetSummary().record_draws_admitted >= 1 &&
+                      BbGnmReady::GetSummary().record_refused_prov >= 1,
+                  "record admission counters missed the admit/refuse pair");
+            BbGnmReady::SetScanOffCapturedForTest(-1);
+        }
+
         // 4) Turning Ready off disables admission.
         BbGnmReady::SetWantedForTest(0);
         BbGnmReady::ResetForTest();

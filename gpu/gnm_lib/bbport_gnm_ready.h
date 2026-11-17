@@ -6,6 +6,7 @@
 #include <span>
 #include "common/types.h"
 #include "resources/ready_draw_admission.h"
+#include "shim/gnm_fold_record.h"
 
 namespace Vulkan::ShaderV2 {
 struct ReadyResourceSlot;
@@ -145,6 +146,25 @@ struct Summary {
     u64 verify_state_diff = 0;
     u64 verify_unsafe = 0;
     u64 verify_conservative = 0;
+    /// BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1: submissions the scan did not
+    /// walk (the fold publishes their admission), and of those the ones whose fold did not cover
+    /// every admitted draw and fell back to the scan.
+    u64 scan_skipped = 0;
+    u64 scan_fallback = 0;
+    u64 record_draws_admitted = 0;
+    u64 record_draws_refused = 0;
+    u64 record_refused_hooks = 0;
+    u64 record_refused_seq = 0;
+    u64 record_refused_untrapped = 0;
+    u64 record_refused_ce = 0;
+    u64 record_refused_resolve = 0;
+    u64 record_refused_register = 0;
+    u64 record_refused_prov = 0;
+    u64 record_refused_nostage = 0;
+    u64 record_refused_nocandidate = 0;
+    u64 record_captured_submissions = 0;
+    u64 record_uncaptured_submissions = 0;
+    u64 record_mirror_updates = 0;
     u32 sharp_hooks_mask = 0;
 };
 
@@ -241,6 +261,31 @@ void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
                        u64 submit_stamp, std::shared_ptr<const void> keepalive = {}) noexcept;
 
+/// BB_V2_READY_ADMIT_RECORD=1 with BB_V2_READY_SCAN_OFF_CAPTURED=1 (read once, then gated on the
+/// capture being on): the fold publishes the admission verdict from the record and
+/// ObserveSubmission walks no PM4. The mirror of the fallback scan is updated from the fold's own
+/// stitch, so a submission the fold could not cover still gets a correct scan.
+bool RecordAdmissionWanted() noexcept;
+
+/// The whole mode: both flags and the capture the fold reads. False leaves every path exactly as
+/// it was before the two flags existed.
+bool RecordAdmissionActive() noexcept;
+
+/// Fold thread, per draw: the admission the scan would have published, computed from the recorded
+/// state (`BbResources::Admit`). An admitted draw gets the same DrawSlot the scan publishes
+/// (BeginDraw/SlotStillAdmissible unchanged), so stage A's early-out and the Ready gate ask the
+/// same question. False when the draw is refused (no slot). Publishes before the caller's
+/// PublishPassDraw, so the draw's `ready` is this answer.
+bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 guest_draw_addr,
+                              u64 submit_stamp) noexcept;
+
+/// Fold thread, after a submission: `captured` (every admitted draw of the submission got a
+/// record) updates the fallback scan's mirror from the stitch and runs no scan; otherwise the
+/// fallback scan walks `words` and publishes this submission's slots. No-op when the mode is off.
+void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
+                          const u32* words, std::size_t dword_count, u64 guest_dcb,
+                          u64 submit_stamp) noexcept;
+
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 void EndDraw() noexcept;
 bool HasAdmittedDraw() noexcept;
@@ -289,6 +334,8 @@ void ResetForTest() noexcept;
 void SetWantedForTest(int wanted) noexcept;
 /// Forces the BB_V2_READY_ADMIT_RECORD decision-slot publication (-1: read the env again).
 void SetAdmitRecordForTest(int wanted) noexcept;
+/// Forces BB_V2_READY_SCAN_OFF_CAPTURED (-1: read the env again).
+void SetScanOffCapturedForTest(int wanted) noexcept;
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept;
 
 } // namespace BbGnmReady

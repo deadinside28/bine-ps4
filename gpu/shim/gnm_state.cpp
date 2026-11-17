@@ -10,6 +10,7 @@
 #include "cp/cp_packets.h"
 #include "gcn/regs.h"
 #include "shim/bb_env.h"
+#include "shim/gnm_fold_record.h"
 #include "shim/gnm_record_table.h"
 
 #include <algorithm>
@@ -632,6 +633,11 @@ std::atomic<PassEventSink> pass_event_sink{nullptr};
 std::atomic<PassTaskSink> pass_task_sink{nullptr};
 std::atomic<bool> pass_extended{false};
 std::atomic<bool> pass_admit{false};
+// BB_V2_READY_ADMIT_RECORD=1: the fold fills the admission's user data and provenance even when
+// no pass consumer asked for them (the record admission publishes its own verdict; the pass
+// shadow may be off).
+std::atomic<bool> fold_admit{false};
+std::atomic<const FoldRecordHooks*> fold_record_hooks{nullptr};
 std::atomic<u64> pass_draws_published{0};
 std::atomic<u64> pass_events_published{0};
 std::atomic<u64> pass_tasks_published{0};
@@ -1852,6 +1858,28 @@ void ApplyCaptureEntry(State& state, u64 entry) {
     state.origin[index] = 1;
 }
 
+/// The admission verdict's inputs of one draw: both stages' program addresses and user data with
+/// the fold's valid bits and the libGnm provenance mask. Shared by the compact record and the
+/// record admission (BB_V2_READY_SCAN_OFF_CAPTURED), so both read the same words.
+BbResources::RecordedDrawState RecordedStateOf(const State& state) {
+    BbResources::RecordedDrawState admission;
+    admission.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
+    admission.ps_pgm = RecordedProgramAddress(state, ISh);
+    for (u32 i = 0; i < 16; ++i) {
+        if (state.Has(ISh + 4 + i)) {
+            admission.ps_ud[i] = state.value[ISh + 4 + i];
+            admission.ps_valid |= static_cast<std::uint16_t>(1u << i);
+        }
+        if (state.Has(ISh + kShBlockWords + 4 + i)) {
+            admission.vs_ud[i] = state.value[ISh + kShBlockWords + 4 + i];
+            admission.vs_valid |= static_cast<std::uint16_t>(1u << i);
+        }
+    }
+    admission.ps_lib = state.ps_ud_lib;
+    admission.vs_lib = state.vs_ud_lib;
+    return admission;
+}
+
 /// One compact record per Ready-admitted draw: the admission verdict's inputs and the draw's
 /// own arguments. The full State is not copied (the table holds 262144 slots instead of 4096).
 void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const State& state,
@@ -1864,20 +1892,7 @@ void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const 
     record.count = draw.count;
     record.op = draw.op;
     record.kind = draw.kind;
-    record.admission.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
-    record.admission.ps_pgm = RecordedProgramAddress(state, ISh);
-    for (u32 i = 0; i < 16; ++i) {
-        if (state.Has(ISh + 4 + i)) {
-            record.admission.ps_ud[i] = state.value[ISh + 4 + i];
-            record.admission.ps_valid |= static_cast<std::uint16_t>(1u << i);
-        }
-        if (state.Has(ISh + kShBlockWords + 4 + i)) {
-            record.admission.vs_ud[i] = state.value[ISh + kShBlockWords + 4 + i];
-            record.admission.vs_valid |= static_cast<std::uint16_t>(1u << i);
-        }
-    }
-    record.admission.ps_lib = state.ps_ud_lib;
-    record.admission.vs_lib = state.vs_ud_lib;
+    record.admission = RecordedStateOf(state);
     const bool published = RecordTable::Publish(record);
     capture_record_cycles.fetch_add(__rdtsc() - cost0, std::memory_order_relaxed);
     capture_record_calls.fetch_add(1, std::memory_order_relaxed);
@@ -2516,13 +2531,21 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             pass_event.op = op;
             PublishPassEvent(pass_event);
         }
-        if (pass_admit.load(std::memory_order_relaxed)) {
+        if (pass_admit.load(std::memory_order_relaxed) ||
+            fold_admit.load(std::memory_order_relaxed)) {
             NoteFoldedProvenance(gen.state, at, op, reinterpret_cast<const u32*>(read_at(at)),
                                  words - 2);
         }
         ApplyPacket(gen.state, reinterpret_cast<const u32*>(read_at(at)), op, words - 2, true);
         if (IsDraw(op)) {
-            const bool ready = ready_lookup != nullptr && ready_lookup(at, stamp);
+            // BB_V2_READY_SCAN_OFF_CAPTURED: the record is the authority, not the scan this fold
+            // used to ask. The verdict is published before the draw's pass record, so the draw's
+            // `ready` and the admission slot BeginDraw reads name the same answer.
+            const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
+            const bool ready = hooks != nullptr && hooks->publish != nullptr
+                                   ? hooks->publish(hooks->ctx, at, stamp,
+                                                    RecordedStateOf(gen.state))
+                                   : ready_lookup != nullptr && ready_lookup(at, stamp);
             if (at >= publish_lo && at < publish_hi) {
                 PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup, published);
             }
@@ -2622,6 +2645,25 @@ SubmissionDraws ScanSubmissionDraws(u64 guest_dcb, u32 dwords, u64 stamp, ReadyL
     return out;
 }
 
+/// The two stage blocks (and their library masks) of the folded context, in the form the skipped
+/// scan's mirror would have kept: 20 words per stage, a valid bit per word.
+FoldContext FoldContextOf(const State& state) {
+    FoldContext out;
+    for (u32 i = 0; i < kShBlockWords; ++i) {
+        if (state.Has(ISh + i)) {
+            out.ps_words[i] = state.value[ISh + i];
+            out.ps_valid |= 1u << i;
+        }
+        if (state.Has(ISh + kShBlockWords + i)) {
+            out.vs_words[i] = state.value[ISh + kShBlockWords + i];
+            out.vs_valid |= 1u << i;
+        }
+    }
+    out.ps_lib = state.ps_ud_lib;
+    out.vs_lib = state.vs_ud_lib;
+    return out;
+}
+
 // The submitted words are the stream: each submission executes on top of the command
 // processor's context, exactly as the command processor walks it. Generations bound the hook's
 // marker scan but are not consulted for state: a range can be evicted before its submission,
@@ -2661,6 +2703,15 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.ready, 0xFFFFFFFFu)),
                                 u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
                                 published.refused, complete);
+    // BB_V2_READY_SCAN_OFF_CAPTURED: the fold knows now whether every draw the record admitted
+    // got a record. Captured: the skipped scan's mirror learns the folded context. Not captured
+    // (a refused record, a partial walk): the fallback scan walks the same words and publishes
+    // the slots, on this thread, before the command processor decodes the submission.
+    const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
+    if (hooks != nullptr && hooks->note_submission != nullptr) {
+        hooks->note_submission(hooks->ctx, RecordTable::SubmissionCaptured(stamp),
+                               FoldContextOf(stitched_context), words, dwords, guest_dcb, stamp);
+    }
     capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
     capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
 }
@@ -3401,6 +3452,11 @@ bool CaptureEnabled() {
     return capture_enabled.load(std::memory_order_relaxed);
 }
 
+bool CaptureFoldsWords() {
+    return capture_enabled.load(std::memory_order_relaxed) &&
+           capture_version.load(std::memory_order_relaxed) == 2;
+}
+
 bool PassWanted() {
     static const bool wanted = [] {
         const char* pass = bb_env("BB_GNM_READY_CAPTURE_PASS");
@@ -3430,8 +3486,15 @@ void SetPassSink(PassDrawSink draw, PassEventSink event, PassTaskSink task, bool
     pass_draw_sink.store(draw, std::memory_order_release);
 }
 
-void SetPortTaskContext(std::uint64_t stamp, std::uint64_t packet) {
-    port_task_stamp = stamp;
+void SetFoldRecordHooks(const FoldRecordHooks* hooks) noexcept {
+    fold_record_hooks.store(hooks, std::memory_order_release);
+}
+
+const FoldRecordHooks* FoldRecordHooksInstalled() noexcept {
+    return fold_record_hooks.load(std::memory_order_acquire);
+}
+
+void SetPortTaskContext(std::uint64_t stamp, std::uint64_t packet) {    port_task_stamp = stamp;
     port_task_packet = packet;
 }
 
@@ -3463,7 +3526,10 @@ bool NeedsAdmission() {
 bool AdmitWanted() {
     static const bool wanted = [] {
         const char* value = bb_env("BB_V2_READY_ADMIT_RECORD");
-        return value != nullptr && std::strcmp(value, "shadow") == 0;
+        // "shadow" keeps the 3a-2 dry run; "1" (bb_env_on) makes the verdict itself publish the
+        // admission slot when BB_V2_READY_SCAN_OFF_CAPTURED is set. Both need the same record
+        // fields and provenance hooks, so both turn them on.
+        return value != nullptr && (std::strcmp(value, "shadow") == 0 || value[0] == '1');
     }();
     return wanted;
 }
@@ -3516,6 +3582,7 @@ void Init(unsigned char* image, std::uint64_t size) {
     ready_probe.store(probe_on, std::memory_order_relaxed);
     probe_ready_hooks = probe_on;
     record_admission_masks = AdmitWanted();
+    fold_admit.store(AdmitWanted(), std::memory_order_relaxed);
     snapshot_count = probe_on ? kSnapshotCountProbe : kSnapshotCountShadow;
     snapshot_mask = snapshot_count - 1;
     snapshots = std::make_unique<Snapshot[]>(snapshot_count);
