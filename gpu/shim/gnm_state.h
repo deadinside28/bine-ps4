@@ -30,6 +30,11 @@ bool CaptureEnabled();
 /// capture both compare only admitted draws.
 bool NeedsAdmission();
 
+/// BB_V2_READY_ADMIT_RECORD=shadow (read once): the pass record also carries both stages' user
+/// data and provenance masks, and the libGnm set*InUserData hooks note the packet addresses the
+/// admission verdict derives its lib bits from. Off: no additional field is filled or copied.
+bool AdmitWanted();
+
 /// Once, from PatchImage, before any game code runs (the image is still writable).
 void Init(unsigned char* image, std::uint64_t size);
 
@@ -110,6 +115,16 @@ struct PassDraw {
     std::array<std::uint32_t, 8> depth_extra{}; ///< DB_RENDER_CONTROL..VGT_SHADER_STAGES_EN
     std::array<std::uint32_t, 8> ps_config{};   ///< SPI_VS_OUT_CONFIG..SPI_SHADER_COL_FORMAT
     std::array<std::uint32_t, 9> vgt{};         ///< VGT_INDX_OFFSET..VGT_INSTANCE_STEP_RATE_1
+    // ---- BB_V2_READY_ADMIT_RECORD=shadow: the admission verdict's inputs ----------------------
+    // Filled only when the sink asked for them (`SetPassSink`'s `admit`): the 16 user-data words
+    // of each stage, a valid bit per word the fold has, and a lib bit per word whose packet a
+    // libGnm set*InUserData call named (the scan's provenance check, without its Consume).
+    std::array<std::uint32_t, 16> vs_ud{};
+    std::array<std::uint32_t, 16> ps_ud{};
+    std::uint16_t vs_ud_valid = 0;
+    std::uint16_t ps_ud_valid = 0;
+    std::uint16_t vs_ud_lib = 0;
+    std::uint16_t ps_ud_lib = 0;
     std::uint32_t op = 0;      ///< the draw packet's PM4 opcode
     std::uint32_t count = 0;   ///< its index/vertex count
     std::uint32_t index_offset = 0; ///< DRAW_INDEX_OFFSET_2's offset into the bound buffer
@@ -147,7 +162,13 @@ using PassTaskSink = void (*)(const PassPortTask&);
 /// leaves the port's ordered tasks out of the recorded stream.
 bool PassWanted();
 void SetPassSink(PassDrawSink draw, PassEventSink event, PassTaskSink task = nullptr,
-                 bool extended = false);
+                 bool extended = false, bool admit = false);
+
+/// Hook side, the libGnm set*InUserData calls: remembers that the packet at `guest_write_addr`
+/// was written by the library, for the record's provenance masks (the admission's equivalent of
+/// BbGnmReady::NoteLibSetReg's ticket, kept apart from the scan's one-shot Consume). No-op when
+/// BB_V2_READY_ADMIT_RECORD is off.
+void NoteLibSetReg(std::uint64_t guest_write_addr);
 
 /// Submission thread: the position of the PM4 packet being decoded, for the ordered tasks the
 /// port queues while it runs (Rasterizer::RunInOrder). `packet == 0`: before the submission's

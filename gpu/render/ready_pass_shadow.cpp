@@ -28,6 +28,7 @@
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
+#include "render/ready_admission_shadow.h"
 #include "render/ready_draw_pool.h"
 #include "render/ready_key_shadow.h"
 #include "shader/info.h"
@@ -276,10 +277,12 @@ std::atomic<bool> registered{false};
 bool EnabledOnce() {
     const char* value = bb_env("BB_GNM_READY_CAPTURE_PASS");
     const bool pass = value != nullptr && std::strcmp(value, "shadow") == 0;
-    // BB_GNM_READY_CAPTURE_KEY=shadow compares the pipeline key of the record with stage B's, and
-    // BB_V2_READY_DRAW_POOL=shadow builds the pool's RecordedPass from the same stream: both need
-    // the same join, so they turn the pass record on as well.
-    return pass || ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled();
+    // BB_GNM_READY_CAPTURE_KEY=shadow compares the pipeline key of the record with stage B's,
+    // BB_V2_READY_DRAW_POOL=shadow builds the pool's RecordedPass from the same stream, and
+    // BB_V2_READY_ADMIT_RECORD=shadow joins the record's admission verdict with the scan's
+    // decision: all need the same pass record and join, so they turn it on as well.
+    return pass || ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled() ||
+           ReadyAdmissionShadow::Enabled();
 }
 
 PipelineVariant VariantOf(const StageBDraw& b) {
@@ -556,6 +559,9 @@ Slot& SlotFor(u64 packet, u64 stamp) {
 
 void InsertRecorded(const PassDraw& draw) {
     const u64 t0 = __rdtsc();
+    // Before the ring lock: the admission verdict walks the publication table and must not
+    // delay stage B's joins behind the fold's own work.
+    ReadyAdmissionShadow::NoteRecorded(draw);
     DrawFields fields;
     fields.vs = draw.vs_pgm;
     fields.ps = draw.ps_pgm;
@@ -845,16 +851,19 @@ void Register() {
     }
     const bool key = ReadyKeyShadow::Enabled();
     const bool pool = ReadyDrawPool::Enabled();
+    const bool admit = ReadyAdmissionShadow::Enabled();
     // The port task channel exists for the key comparison and the pool's pass class; the
     // pass-only mode keeps its old stream and does not take the ring lock on the command
-    // processor's thread.
-    const bool extended = key || pool;
+    // processor's thread. The admission needs the extended stage state (stage_mode) as well.
+    const bool extended = key || pool || admit;
     BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent,
-                             extended ? &InsertPortTask : nullptr, extended);
+                             extended ? &InsertPortTask : nullptr, extended, admit);
     std::printf("Ready pass shadow: recording passes from the libGnm fold and stage B "
-                "(BB_GNM_READY_CAPTURE_PASS=shadow); pipeline key comparison %s; draw pool %s\n",
+                "(BB_GNM_READY_CAPTURE_PASS=shadow); pipeline key comparison %s; draw pool %s; "
+                "record admission %s\n",
                 key ? "on (BB_GNM_READY_CAPTURE_KEY=shadow)" : "off",
-                pool ? "shadow (BB_V2_READY_DRAW_POOL)" : "off");
+                pool ? "shadow (BB_V2_READY_DRAW_POOL)" : "off",
+                admit ? "shadow (BB_V2_READY_ADMIT_RECORD)" : "off");
 }
 
 void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::Regs& regs) {
@@ -950,6 +959,11 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
         const u64 total = b_draws_total.fetch_add(1, std::memory_order_relaxed) + 1;
         report_due = total % kReportEvery == 0;
     }
+    // Outside the ring lock: the join reads the scan's decision ring and this draw's record
+    // verdict, and never calls back into the pass shadow.
+    ReadyAdmissionShadow::NoteStageBDraw(
+        packet, stamp, graphics != nullptr ? u32(graphics->ReadyRefusal())
+                                           : u32(ShaderV2::ReadyRefusal::Unknown));
     if (report_due) {
         Report();
     }
@@ -1079,6 +1093,7 @@ void Report() {
     if (ReadyDrawPool::Enabled()) {
         ReadyDrawPool::Report();
     }
+    ReadyAdmissionShadow::Report();
     std::fflush(stdout);
 }
 
