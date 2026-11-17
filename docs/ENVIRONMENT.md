@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (328)
+## Tuning (329)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -394,6 +394,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_PLAN_RING` | =0 (default 1): disable indexing a v2 stage's ring entries by its plan descriptor even when the stage still has an old buffer list (the legacy buffer walk is skipped; stage B binds by descriptor index) |
 | `BB_V2_PUSH_DEDUP` | =1 (default 0): deduplicate per-slot v2 set-0 descriptor and push-constant words per command buffer; its bookkeeping cost more than the writes it saved (4.63 vs 4.18 us per packet in a 4-run ABBA) |
 | `BB_V2_READY` | =0/1/verify/measure (default 0, with BB_SHADER_V2=on): experimental read-only VS/PS Ready path; raw user data and GPU guest-VA/Set 2 reads replace stage-A constants and stage-B descriptors; CE, nested/unbounded SRT, formatted/writable resources, indirect draws, game jitter and pass workers retain the old path; verify counts GPU table misses |
+| `BB_V2_READY_ADMIT_FAST` | =1 (default off, with BB_V2_READY_ADMIT_RECORD=1 and BB_V2_READY_SCAN_OFF_CAPTURED=1): the fold keeps only what the record admission reads (the SPI_SHADER_PGM and USER_DATA_xS words; no context, uconfig, index or draw registers), collects a contiguous T#/S# as one chunk range instead of one chunk per word, and the by-value registry answers a draw's T#/S# from a per-thread memo of the pure derivation whose registration memo is still checked against the current epoch; off is the old walk, byte for byte |
 | `BB_V2_READY_ADMIT_RECORD` | =shadow/=1 (default off): the Ready admission verdict computed from the libGnm record (BB_GNM_READY_CAPTURE_PASS's stream) instead of the PM4 scan; the record carries both stages' user data and valid/libGnm-write masks, the verdict repeats the scan's evaluate_variant checks against the published Ready variants and the value tables, and stage B joins it with the scan's own decision (admitted / refused class) per packet and submission stamp; =shadow is the step 3a-2 dry run (reports agree / false-admit / false-refuse / unscored, the draws whose final pipeline carries gnm_unadmitted and that the record would admit, and both sides' cost); =1 with BB_V2_READY_SCAN_OFF_CAPTURED=1 publishes the verdict as the draw's admission slot, so stage A reads it instead of waiting for a scan (step 3b); neither mode changes the pipeline selection beyond the admission it reports (also turns the Ready pass capture on) |
 | `BB_V2_READY_B_GATE_DEFER` | =0 (default 1): disable it. Default on: the Ready gate prepares only for an epoch change or when this draw's required table sequence is not published yet; other pending work (barriers, admissions, modified targets, page-table copies) is left to the dynamic-state PreparePass, which still runs before the draw is recorded |
 | `BB_V2_READY_B_SKIP_IDLE` | =1 (default 0): V2Ready::PreparePass runs at a render-pass start only when the pending-work or epoch flags say there is something to publish, instead of on every new pass |

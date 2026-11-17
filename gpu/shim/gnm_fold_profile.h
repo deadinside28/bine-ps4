@@ -24,6 +24,11 @@ enum FoldPart : unsigned {
     kFoldVerdictAdmit,  ///< BbResources::Admit
     kFoldVerdictLate,   ///< the trap/epoch re-check before the slot is published
     kFoldVerdictSlot,   ///< PublishDrawSlot
+    kFoldAdmitVisit,    ///< one VisitRecordedStages: the publish lock, the map, the variants
+    kFoldAdmitChunk,    ///< Admit's collect pass: table words -> chunks
+    kFoldAdmitResolve,  ///< Admit's evaluate pass: the guarded SRT resolve of one slot
+    kFoldAdmitImage,    ///< the by-value image lookup (and its PreRegister on a miss)
+    kFoldAdmitSampler,  ///< the by-value sampler lookup (and its PreRegister on a miss)
     kFoldPartCount
 };
 
@@ -37,6 +42,34 @@ void CountFoldPackets() noexcept;
 /// 64-bit hashes in a direct-mapped table, so a collision counts as a hit (1 in 2^64).
 void NoteFoldVerdictInput(std::uint64_t hash) noexcept;
 void ReportFoldVerdictInputs() noexcept;
+
+/// What one Admit walks, as counts (the verdict is split in time already): the number of
+/// published variants and resource slots decides whether the registry lookups or the traversal
+/// is the cost.
+enum AdmitCounter : unsigned {
+    kAdmitVariants = 0,   ///< every variant either pass visits
+    kAdmitSlots,          ///< resource slots the evaluate pass resolves
+    kAdmitImageSlots,     ///< sampled-image lookups
+    kAdmitImageMemoHits,  ///< lookups whose registration memo was usable
+    kAdmitSamplerSlots,   ///< sampler lookups
+    kAdmitSamplerMemoHits,
+    kAdmitGuarded,        ///< Resolve calls under a fault guard
+    kAdmitChunkAdds,      ///< table words the collect pass turns into chunks
+    kAdmitChunks,         ///< chunks the trap check walks
+    kAdmitImageMissQuiet, ///< the memo was refused because the Ready table had flush work
+    kAdmitImageMissStatus,///< the memo was never filled (the value's first sight)
+    kAdmitImageMissOther, ///< another epoch input moved under the memo
+    kAdmitSamplerMissQuiet,
+    kAdmitSamplerMissStatus,
+    kAdmitSamplerMissOther,
+    kAdmitCounterCount,
+};
+
+void CountAdmit(AdmitCounter counter, std::uint64_t n = 1) noexcept;
+
+/// The cost of one remembered-value recall that answered (BB_V2_READY_ADMIT_FAST's memo): the
+/// fold profile reports it as ns per hit, which is the per-resource price the memo is judged by.
+void NoteMemoRecall(std::uint64_t cycles, bool hit) noexcept;
 
 /// Prints the parts and resets them. `draws` normalizes every part to us/draw (also the
 /// per-submission ones, which are paid on the same thread).

@@ -14,7 +14,8 @@ namespace {
 const char* const kPartNames[kFoldPartCount] = {
     "gen lookup", "state in", "walk",   "apply",       "verdict",
     "record",     "pass",     "note",   "mirror",      "state out",
-    "pre",        "admit",    "late",   "slot",
+    "pre",        "admit",    "late",   "slot",        "visit",
+    "chunk",      "resolve",  "image",  "sampler",
 };
 
 std::array<std::atomic<std::uint64_t>, kFoldPartCount> g_cycles{};
@@ -28,6 +29,26 @@ std::atomic<std::uint64_t> g_verdict_inputs{0};
 std::atomic<std::uint64_t> g_verdict_repeats{0};
 thread_local std::uint64_t tls_verdict_last = 0;
 std::atomic<std::uint64_t> g_verdict_consecutive{0};
+
+/// Admit's walk, counted in thread-local words and flushed in batches: a plain load/add/store
+/// per slot when the profile is on, no locked read-modify-write on the hot path.
+const char* const kAdmitNames[kAdmitCounterCount] = {
+    "variants", "slots",   "img",     "img memo", "smp",
+    "smp memo", "guarded", "chunk +", "chunks",
+    "img miss q", "img miss new", "img miss oth",
+    "smp miss q", "smp miss new", "smp miss oth",
+};
+std::array<std::atomic<std::uint64_t>, kAdmitCounterCount> g_admit{};
+thread_local std::array<std::uint64_t, kAdmitCounterCount> tls_admit{};
+thread_local std::uint32_t tls_admit_calls = 0;
+
+/// The memo recall's price, batched like the counters (a locked add per lookup would cost more
+/// than the recall it measures).
+std::atomic<std::uint64_t> g_recall_cycles{0};
+std::atomic<std::uint64_t> g_recall_hits{0};
+thread_local std::uint64_t tls_recall_cycles = 0;
+thread_local std::uint64_t tls_recall_hits = 0;
+thread_local std::uint32_t tls_recall_calls = 0;
 
 /// The parts the walk contains: `walk` is printed against their sum, the rest stands alone.
 constexpr std::array<FoldPart, 4> kInWalk{kFoldApply, kFoldVerdict, kFoldRecord, kFoldPass};
@@ -100,6 +121,40 @@ void ReportFoldVerdictInputs() noexcept {
     tls_verdict_last = 0;
 }
 
+void CountAdmit(AdmitCounter counter, std::uint64_t n) noexcept {
+    if (counter >= kAdmitCounterCount) {
+        return;
+    }
+    tls_admit[counter] += n;
+    if (++tls_admit_calls < 64) {
+        return;
+    }
+    tls_admit_calls = 0;
+    for (unsigned i = 0; i < kAdmitCounterCount; ++i) {
+        if (tls_admit[i] != 0) {
+            g_admit[i].fetch_add(tls_admit[i], std::memory_order_relaxed);
+            tls_admit[i] = 0;
+        }
+    }
+}
+
+void NoteMemoRecall(std::uint64_t cycles, bool hit) noexcept {
+    if (hit) {
+        tls_recall_cycles += cycles;
+        ++tls_recall_hits;
+    }
+    if (++tls_recall_calls < 64) {
+        return;
+    }
+    tls_recall_calls = 0;
+    if (tls_recall_hits != 0) {
+        g_recall_cycles.fetch_add(tls_recall_cycles, std::memory_order_relaxed);
+        g_recall_hits.fetch_add(tls_recall_hits, std::memory_order_relaxed);
+        tls_recall_cycles = 0;
+        tls_recall_hits = 0;
+    }
+}
+
 void ReportFoldProfile(std::uint64_t draws, std::uint64_t submissions, double tsc_hz) noexcept {
     const std::uint64_t packets = g_packets.exchange(0);
     if (tsc_hz <= 0.0 || draws == 0) {
@@ -133,6 +188,18 @@ void ReportFoldProfile(std::uint64_t draws, std::uint64_t submissions, double ts
     std::printf(" (us/draw), walk minus its parts %.3f, verdict minus its parts %.3f\n",
                 us_per_draw(cycles[kFoldWalk]) - inside,
                 us_per_draw(cycles[kFoldVerdict]) - verdict_parts);
+    std::printf("  admit per draw:");
+    for (unsigned i = 0; i < kAdmitCounterCount; ++i) {
+        const std::uint64_t n = g_admit[i].exchange(0, std::memory_order_relaxed);
+        std::printf(" %s %.2f", kAdmitNames[i], double(n) / double(draws));
+    }
+    const std::uint64_t recall_cycles = g_recall_cycles.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t recall_hits = g_recall_hits.exchange(0, std::memory_order_relaxed);
+    if (recall_hits != 0) {
+        std::printf(", memo recall %.1f ns/hit",
+                    double(recall_cycles) / double(recall_hits) / tsc_hz * 1e9);
+    }
+    std::printf("\n");
     ReportFoldVerdictInputs();
 }
 

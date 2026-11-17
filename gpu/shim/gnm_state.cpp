@@ -807,7 +807,19 @@ void NoteFoldStop(u32 reason, u32 header) {
 
 /// The register effects of one PM4 packet. The command processor applies a register packet
 /// whether or not the header is predicated.
+/// BB_V2_READY_ADMIT_FAST: the fold feeds only what the record admission reads. It is on only
+/// where that is the whole consumer: the record verdict is installed, and no pass consumer reads
+/// the rest of the state (color/depth/blend, index and uconfig writes). Off is byte-for-byte the
+/// old application order.
+bool AdmitOnlyApply() noexcept {
+    static const bool fast = bb_env_on("BB_V2_READY_ADMIT_FAST") != 0;
+    return fast && fold_admit.load(std::memory_order_relaxed) &&
+           fold_record_hooks.load(std::memory_order_relaxed) != nullptr &&
+           pass_draw_sink.load(std::memory_order_relaxed) == nullptr;
+}
+
 void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool defaults_on_clear = false) {
+    const bool admit_only = AdmitOnlyApply();
     if (op == 0x12) { // CLEAR_STATE: the command processor resets every register.
         if (defaults_on_clear) {
             for (u32 i = 0; i < ITracked; ++i) {
@@ -830,9 +842,21 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
         state.vs_ud_lib = 0;
     } else if (op == 0x76 || op == 0x69 || op == 0x79) {
         const u32 bank = op == 0x76 ? 0x2C00 : op == 0x69 ? 0xA000 : 0xC000;
-        for (u32 k = 0; k < count; ++k) {
-            WriteBanked(state, bank, words[1] + k, words[2 + k]);
+        if (admit_only && bank != 0x2C00) {
+            return; // context/uconfig writes never reach the admission's two SH blocks
         }
+        for (u32 k = 0; k < count; ++k) {
+            const u32 offset = words[1] + k;
+            if (admit_only) {
+                const u32 word = offset < 0x2000 ? bank + offset : offset;
+                if (ShIndex(word) < 0) {
+                    continue; // a SH register outside SPI_SHADER_PGM/USER_DATA_xS
+                }
+            }
+            WriteBanked(state, bank, offset, words[2 + k]);
+        }
+    } else if (admit_only) {
+        return; // draw/index writes feed only the pass record, which has no consumer here
     } else if (op == 0x2A) { // INDEX_TYPE: one value, the count field is zero
         WriteContext(state, 0xA29F, words[1]);
     } else if (op == 0x26 && count >= 1) { // INDEX_BASE: base low/high
