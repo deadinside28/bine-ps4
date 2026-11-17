@@ -821,6 +821,11 @@ bool ReadyPageCacheWanted() {
     return on;
 }
 
+bool ReadySrtDirectWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_SRT_DIRECT"); }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {
