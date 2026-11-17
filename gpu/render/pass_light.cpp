@@ -1,0 +1,378 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: the pass pool's light recorder (plan 2b-2b, slice S1). See pass_light.h. The savings are
+// the per-draw V2Ready admission/publication checks and, per pool pass, the render-target lookup
+// and the pass beginning: a certified pass resolves its targets once (the pool cut is the target
+// registers, so they cannot change inside it) and every Ready draw after that only re-marks them.
+#include "render/pass_light.h"
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+
+#include "gcn/regs.h"
+#include "gnm_lib/bbport_gnm_objects.h"
+#include "render/vk_frame_capture.h"
+#include "render/pass_pool.h"
+#include "render/raster_internal.h"
+#include "render/rasterizer.h"
+#include "render/v2_ready.h"
+#include "render/vk_draw_pipe.h"
+#include "shim/bb_env.h"
+#include "textures/texture_cache.h"
+
+namespace Vulkan::PassLight {
+
+namespace {
+
+enum class Mode : u8 { Off, Shadow, Light, Mixed };
+
+Mode GetMode() {
+    static const Mode mode = [] {
+        const char* value = bb_env("BB_PASS_LIGHT");
+        if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+            return Mode::Off;
+        }
+        if (std::strcmp(value, "shadow") == 0) {
+            return Mode::Shadow;
+        }
+        if (std::strcmp(value, "mixed") == 0) {
+            return Mode::Mixed;
+        }
+        return value[0] == '1' ? Mode::Light : Mode::Off;
+    }();
+    return mode;
+}
+
+struct Counters {
+    std::atomic<u64> draws{0};
+    std::atomic<u64> light{0};
+    std::atomic<u64> passes{0};
+    std::atomic<u64> whole_passes{0};
+    std::atomic<u64> mixed_passes{0};
+    std::array<std::atomic<u64>, std::size_t(Refusal::Count)> refusals{};
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+};
+
+Counters counters;
+
+const char* RefusalNames[] = {
+    "light", "off", "shadow", "not a pool worker", "pass not whole Ready", "no pipeline",
+    "not Ready", "motion", "display", "zero count", "V2Ready unavailable", "scene mip bias",
+    "pending work", "epoch", "RecordAllowed",
+};
+static_assert(std::size(RefusalNames) == std::size_t(Refusal::Count));
+
+/// The render targets and the beginning of the pool pass this worker is recording.
+struct PassState {
+    bool valid = false;
+    u64 signature = 0;
+    u64 generation = 0;
+    u64 memo_epoch = 0;
+    RenderState state{};
+    std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> cb_extent{};
+    Gcn::CbDbExtent db_extent{};
+    std::array<VideoCore::ImageId, Gcn::NUM_COLOR_BUFFERS> cb_ids{};
+    std::array<VideoCore::TextureCache::ImageDesc, Gcn::NUM_COLOR_BUFFERS> cb_descs{};
+    VideoCore::ImageId db_id{};
+    VideoCore::TextureCache::ImageDesc db_desc{};
+    u32 scene_size = 0;
+    bool feedback_loop = false;
+};
+
+struct Tls {
+    bool open = false;
+    bool certified = true;
+    bool active = false;
+    bool had_normal = false;
+    u64 light_draws = 0;
+    PassState pass_state;
+};
+
+thread_local Tls tls;
+
+void Report() {
+    const auto now = std::chrono::steady_clock::now();
+    if (const double seconds = std::chrono::duration<double>(now - counters.window).count();
+        seconds < 10.0) {
+        return;
+    }
+    const u64 draws = counters.draws.exchange(0);
+    if (draws == 0) {
+        counters.window = now;
+        return;
+    }
+    const u64 light = counters.light.exchange(0);
+    std::printf("Pass light (%s): %llu draws judged, %llu light (%.1f%%), %llu passes, %llu whole "
+                "Ready, %llu partly;",
+                GetMode() == Mode::Shadow ? "shadow"
+                : GetMode() == Mode::Mixed ? "mixed"
+                                           : "light",
+                (unsigned long long)draws, (unsigned long long)light,
+                100.0 * double(light) / double(draws), (unsigned long long)counters.passes.exchange(0),
+                (unsigned long long)counters.whole_passes.exchange(0),
+                (unsigned long long)counters.mixed_passes.exchange(0));
+    for (std::size_t i = 1; i < std::size(RefusalNames); ++i) {
+        if (const u64 count = counters.refusals[i].exchange(0); count != 0) {
+            std::printf(" %s %llu;", RefusalNames[i], (unsigned long long)count);
+        }
+    }
+    std::printf("\n");
+    counters.window = now;
+}
+
+} // namespace
+
+bool Enabled() {
+    const Mode mode = GetMode();
+    return mode == Mode::Light || mode == Mode::Mixed;
+}
+
+bool Shadow() {
+    return GetMode() == Mode::Shadow;
+}
+
+bool Mixed() {
+    return GetMode() == Mode::Mixed;
+}
+
+Refusal Decide(bool off, bool shadow, bool mixed, bool pool_worker, bool pass_open,
+               bool pass_certified, bool pipeline_ready, bool motion, bool display, bool zero_count,
+               bool available, bool mip_bias, bool pending, bool epoch_ok,
+               bool record_allowed) noexcept {
+    if (off) {
+        return Refusal::Off;
+    }
+    if (!pool_worker) {
+        return Refusal::NotPool;
+    }
+    if (!pass_open) {
+        return Refusal::NotPool;
+    }
+    // =1: only a pass every draw of which was Ready so far, and this draw keeps it so.
+    if (!mixed && !pass_certified) {
+        return Refusal::PassMixed;
+    }
+    if (!pipeline_ready) {
+        return Refusal::NoPipeline;
+    }
+    if (motion) {
+        return Refusal::Motion;
+    }
+    if (display) {
+        return Refusal::Display;
+    }
+    if (zero_count) {
+        return Refusal::ZeroCount;
+    }
+    if (!available) {
+        return Refusal::Unavailable;
+    }
+    if (mip_bias) {
+        return Refusal::MipBias;
+    }
+    if (pending) {
+        return Refusal::Pending;
+    }
+    if (!epoch_ok) {
+        return Refusal::Epoch;
+    }
+    if (!record_allowed) {
+        return Refusal::NotAllowed;
+    }
+    return shadow ? Refusal::Shadow : Refusal::None;
+}
+
+void NotePassStart() {
+    tls.open = true;
+    tls.certified = true;
+    tls.active = false;
+    tls.had_normal = false;
+    tls.light_draws = 0;
+    tls.pass_state = {};
+}
+
+void NotePassEnd() {
+    if (!tls.open) {
+        return;
+    }
+    tls.open = false;
+    if (tls.light_draws != 0) {
+        counters.passes.fetch_add(1, std::memory_order_relaxed);
+        (tls.had_normal ? counters.mixed_passes : counters.whole_passes)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
+    tls.pass_state = {};
+}
+
+void NoteDraw(bool ready) {
+    if (!tls.open) {
+        return;
+    }
+    tls.certified = tls.certified && ready;
+    if (!ready) {
+        tls.had_normal = true;
+    }
+}
+bool Active() noexcept {
+    return tls.active;
+}
+
+bool InPoolPass() noexcept {
+    return tls.open && GetMode() != Mode::Off;
+}
+
+bool NeedCapture() noexcept {
+    return tls.open && !tls.pass_state.valid && GetMode() != Mode::Off;
+}
+
+
+const char* RefusalName(Refusal refusal) noexcept {
+    const auto index = std::size_t(refusal);
+    return index < std::size(RefusalNames) ? RefusalNames[index] : "?";
+}
+
+} // namespace Vulkan::PassLight
+namespace Vulkan {
+
+bool Rasterizer::PassLightWants(PassLight::Refusal& refusal, const GraphicsPipeline* pipeline,
+                                u64 ready_inv_epoch, u64 ready_req_seq) {
+    const PassLight::Mode mode = PassLight::GetMode();
+    if (mode == PassLight::Mode::Off) {
+        refusal = PassLight::Refusal::Off;
+        return false;
+    }
+    const bool ready = pipeline != nullptr && pipeline->UsesReady();
+    const bool pool_worker = DrawPipe::InPassWorker();
+    const bool motion = ready && pipeline->GetGraphicsKey().motion_vectors != 0;
+    const auto& regs = Regs();
+    const bool display = regs.color_buffers[0] &&
+                         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address());
+    const bool zero_count = regs.num_indices == 0;
+    const bool big_mrt = ready && pipeline->UsesReadyImages() &&
+                         std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5;
+    if (big_mrt) {
+        // The gate refreshes this before it reads it (review 4.2); so does the light decision.
+        UpdateReadyMipBias();
+    }
+    const bool mip_bias = big_mrt && V2Ready::SceneMipBiasActive();
+    const bool available = V2Ready::Available();
+    const bool pending = available && V2Ready::HasPendingWork();
+    const bool epoch_ok = available && !V2Ready::NeedsEpochSync();
+    const bool record_allowed =
+        ready && available &&
+        V2Ready::RecordAllowed(*pipeline, ready_inv_epoch, ready_req_seq, nullptr);
+    refusal = PassLight::Decide(mode == PassLight::Mode::Off, mode == PassLight::Mode::Shadow,
+                                mode == PassLight::Mode::Mixed, pool_worker,
+                                PassLight::tls.open, PassLight::tls.certified, ready, motion,
+                                display, zero_count, available, mip_bias, pending, epoch_ok,
+                                record_allowed);
+    PassLight::counters.draws.fetch_add(1, std::memory_order_relaxed);
+    PassLight::counters.refusals[std::size_t(refusal)].fetch_add(1, std::memory_order_relaxed);
+    PassLight::Report();
+    return refusal == PassLight::Refusal::None;
+}
+
+void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
+                           bool is_indexed, u32 index_offset, u64 ready_inv_epoch,
+                           u64 ready_req_seq) {
+    PassLight::Refusal refusal = PassLight::Refusal::Off;
+    if (PassLightWants(refusal, pipeline, ready_inv_epoch, ready_req_seq)) {
+        PassLight::tls.active = true;
+        ++PassLight::tls.light_draws;
+        PassLight::counters.light.fetch_add(1, std::memory_order_relaxed);
+        DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq);
+        PassLight::tls.active = false;
+        return;
+    }
+    PassLight::tls.had_normal = true;
+    DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq);
+}
+
+bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx) {
+    auto& pass = PassLight::tls.pass_state;
+    const auto& regs = Regs();
+    if (regs.color_control.degamma_enable || regs.depth_render_control.depth_clear_enable ||
+        regs.depth_render_control.stencil_clear_enable || ctx.attachment_feedback_loop ||
+        FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify) {
+        return false;
+    }
+    pass = {};
+    pass.signature = PassPool::TargetSignatureRecorded(regs);
+    pass.state = state;
+    pass.generation = texture_cache.RegistryGeneration();
+    pass.cb_extent = W().pipe_cb_extent;
+    pass.db_extent = W().pipe_db_extent;
+    pass.memo_epoch = W().begin_memo_epoch;
+    pass.scene_size = ctx.push_data.scene_size;
+    pass.feedback_loop = ctx.attachment_feedback_loop;
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        pass.cb_ids[cb] = ctx.cb_descs[cb].first;
+        pass.cb_descs[cb] = ctx.cb_descs[cb].second;
+    }
+    pass.db_id = ctx.db_desc.first;
+    pass.db_desc = ctx.db_desc.second;
+    pass.valid = true;
+    return true;
+}
+
+bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state) {
+    auto& pass = PassLight::tls.pass_state;
+    if (!pass.valid || !scheduler.IsRenderingWith(pass.state)) {
+        pass.valid = false;
+        return false;
+    }
+    if (texture_cache.RegistryGeneration() != pass.generation ||
+        W().begin_memo_epoch != pass.memo_epoch ||
+        std::memcmp(W().pipe_cb_extent.data(), pass.cb_extent.data(),
+                    sizeof(pass.cb_extent)) != 0 ||
+        W().pipe_db_extent.raw != pass.db_extent.raw) {
+        pass.valid = false;
+        return false;
+    }
+    const auto& regs = Regs();
+    if (regs.color_control.degamma_enable || regs.depth_render_control.depth_clear_enable ||
+        regs.depth_render_control.stencil_clear_enable || FrameCapture::Active() ||
+        BbGnmObjects::Enabled() || draw_split_verify) {
+        pass.valid = false;
+        return false;
+    }
+    if (PassPool::TargetSignatureRecorded(regs) != pass.signature) {
+        pass.valid = false;
+        return false;
+    }
+    // The same side effects the target lookup leaves for the rest of the draw; the previous
+    // draw's ResetBindings cleared them.
+    ctx.cb_descs = {};
+    ctx.db_desc = {};
+    ctx.bound_images.clear();
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        const auto id = pass.cb_ids[cb];
+        if (!id) {
+            continue;
+        }
+        ctx.cb_descs[cb] = {id, pass.cb_descs[cb]};
+        ctx.bound_images.emplace_back(id);
+        texture_cache.MarkFound(id);
+        texture_cache.GetImage(id).BindingState().is_target = 1u;
+        V2Ready::NoteWrittenTarget(id);
+    }
+    if (pass.db_id) {
+        ctx.db_desc = {pass.db_id, pass.db_desc};
+        ctx.bound_images.emplace_back(pass.db_id);
+        texture_cache.MarkFound(pass.db_id);
+        texture_cache.GetImage(pass.db_id).BindingState().is_target = 1u;
+        V2Ready::NoteWrittenTarget(pass.db_id);
+    }
+    ctx.needs_barrier = false;
+    ctx.attachment_feedback_loop = pass.feedback_loop;
+    // BeginRendering's memo path sets the scene size it resolved; this pass keeps it.
+    ctx.push_data.scene_size = pass.scene_size;
+    state = pass.state;
+    return true;
+}
+
+} // namespace Vulkan

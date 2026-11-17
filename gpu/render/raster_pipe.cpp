@@ -12,6 +12,7 @@
 #include <cstring>
 #include <x86intrin.h>
 #include "render/multi_draw.h"
+#include "render/pass_light.h"
 #include "render/pass_pool.h"
 #include "render/ready_pass_shadow.h"
 #include "render/pass_deps.h"
@@ -2657,12 +2658,15 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     stage_regs = &regs;
     self.W().pipe_cb_extent = packet.cb_extent;
     self.W().pipe_db_extent = packet.db_extent;
+    const auto* const packet_pipeline = static_cast<const GraphicsPipeline*>(packet.pipeline);
     if (packet.kind == PacketKind::Special) {
         // A draw FilterDraw handles (fast clear elimination, resolve, depth copy, skip).
+        PassLight::NoteDraw(false);
         FrameCapture::Poll();
         self.scheduler.PopPendingOperations();
         self.FilterDraw();
     } else if (cs) {
+        PassLight::NoteDraw(false);
         stage_cs = cs;
         const auto* pipeline = static_cast<const ComputePipeline*>(packet.pipeline);
         if (indirect) {
@@ -2672,12 +2676,19 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         }
         stage_cs = nullptr;
     } else if (indirect) {
-        self.DrawIndirectRecord(static_cast<const GraphicsPipeline*>(packet.pipeline),
-                                packet.is_indexed, *indirect);
+        PassLight::NoteDraw(false);
+        self.DrawIndirectRecord(packet_pipeline, packet.is_indexed, *indirect);
     } else {
-        self.DrawRecord(static_cast<const GraphicsPipeline*>(packet.pipeline), packet.prepared,
-                        packet.is_indexed, packet.index_offset, packet.ready_inv_epoch,
-                        packet.ready_req_seq);
+        // The pool's light recorder (pass_light.h): a Ready draw of a certified pass; anything
+        // else records as before, inside the same segment.
+        PassLight::NoteDraw(packet_pipeline != nullptr && packet_pipeline->UsesReady());
+        if (PassLight::Enabled() || PassLight::Shadow()) {
+            self.DrawLight(packet_pipeline, packet.prepared, packet.is_indexed,
+                           packet.index_offset, packet.ready_inv_epoch, packet.ready_req_seq);
+        } else {
+            self.DrawRecord(packet_pipeline, packet.prepared, packet.is_indexed,
+                            packet.index_offset, packet.ready_inv_epoch, packet.ready_req_seq);
+        }
     }
     Shader::Info::num_ud_snapshots = 0;
     ++Shader::Info::ud_snapshot_epoch;

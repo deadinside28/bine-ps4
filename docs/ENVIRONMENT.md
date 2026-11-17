@@ -452,7 +452,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (394)
+## Diagnostics (395)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -689,6 +689,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PASS_DUMP_AT` | =hex address: BB_PASS_DUMP's images also before the first draw into that target |
 | `BB_PASS_DUMP_STEP` | =N (default 8): BB_PASS_DUMP every Nth row |
 | `BB_PASS_DUMP_TRIGGER` | =file: creating it starts BB_PASS_DUMP |
+| `BB_PASS_LIGHT` | =shadow: the pass pool's worker decides which Ready draws a light recorder would take and counts them, recording as before; =1: it records every Ready draw of a pass all of whose draws were Ready so far without the per-draw admission checks and, once a pass, without the render-target lookup; =mixed: the same for every Ready draw of a pass (a draw that does not fit records the ordinary way, in the same segment). Default off: no new work |
 | `BB_PASS_POOL` | =census: count the passes cut by the render-target registers (docs/PASS_POOL.ru.md) against the Vulkan render passes stage B begins, printed every 10 s; =stream: also record each such pass into a command segment reserved for it, as a pass worker will (no parallel work yet); =worker: hand each pass to the pass worker thread (tasks wait for it) |
 | `BB_PASS_POOL_ORDERED` | =1: a pass worker starts a pass only once every pass before it is stitched (checks the pool machinery with the passes in order) |
 | `BB_PASS_PRELUDE_STATS` | =1: every 5 s, why dispatches inside an open render pass were not moved into its prelude |
