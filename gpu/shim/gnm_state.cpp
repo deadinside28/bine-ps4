@@ -10,6 +10,7 @@
 #include "cp/cp_packets.h"
 #include "gcn/regs.h"
 #include "shim/bb_env.h"
+#include "shim/gnm_fold_profile.h"
 #include "shim/gnm_fold_record.h"
 #include "shim/gnm_record_table.h"
 
@@ -804,9 +805,22 @@ void NoteFoldStop(u32 reason, u32 header) {
     fold_stop_kind[reason][op].fetch_add(1, std::memory_order_relaxed);
 }
 
+/// BB_V2_READY_ADMIT_FAST: the fold feeds only what the record admission reads. It is on only
+/// where that is the whole consumer: the record verdict is installed, and no pass consumer reads
+/// the rest of the state (color/depth/blend, index and uconfig writes). The sink is installed
+/// once, before the fold runs; a sink installed later would have to reset the folded context,
+/// which this flag does not allow for. Off is byte-for-byte the old application order.
+bool AdmitOnlyApply() noexcept {
+    static const bool fast = bb_env_on("BB_V2_READY_ADMIT_FAST") != 0;
+    return fast && fold_admit.load(std::memory_order_relaxed) &&
+           fold_record_hooks.load(std::memory_order_relaxed) != nullptr &&
+           pass_draw_sink.load(std::memory_order_relaxed) == nullptr;
+}
+
 /// The register effects of one PM4 packet. The command processor applies a register packet
 /// whether or not the header is predicated.
 void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool defaults_on_clear = false) {
+    const bool admit_only = AdmitOnlyApply();
     if (op == 0x12) { // CLEAR_STATE: the command processor resets every register.
         if (defaults_on_clear) {
             for (u32 i = 0; i < ITracked; ++i) {
@@ -829,9 +843,21 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
         state.vs_ud_lib = 0;
     } else if (op == 0x76 || op == 0x69 || op == 0x79) {
         const u32 bank = op == 0x76 ? 0x2C00 : op == 0x69 ? 0xA000 : 0xC000;
-        for (u32 k = 0; k < count; ++k) {
-            WriteBanked(state, bank, words[1] + k, words[2 + k]);
+        if (admit_only && bank != 0x2C00) {
+            return; // context/uconfig writes never reach the admission's two SH blocks
         }
+        for (u32 k = 0; k < count; ++k) {
+            const u32 offset = words[1] + k;
+            if (admit_only) {
+                const u32 word = offset < 0x2000 ? bank + offset : offset;
+                if (ShIndex(word) < 0) {
+                    continue; // a SH register outside SPI_SHADER_PGM/USER_DATA_xS
+                }
+            }
+            WriteBanked(state, bank, offset, words[2 + k]);
+        }
+    } else if (admit_only) {
+        return; // draw/index writes feed only the pass record, which has no consumer here
     } else if (op == 0x2A) { // INDEX_TYPE: one value, the count field is zero
         WriteContext(state, 0xA29F, words[1]);
     } else if (op == 0x26 && count >= 1) { // INDEX_BASE: base low/high
@@ -2120,7 +2146,7 @@ struct SubmissionPublish;
 bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
-                      SubmissionPublish* published = nullptr);
+                      SubmissionPublish* published = nullptr, bool prof = false);
 
 /// The register the program address of a stage is built from: SPI_SHADER_PGM_LO/HI, 40 bits of
 /// 256-byte units (the same encoding as Gcn::ShaderProgram::Address).
@@ -2444,7 +2470,7 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
 bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
-                      SubmissionPublish* published) {
+                      SubmissionPublish* published, bool prof) {
     // The words of the submitted buffer may live in the command processor's copy: packet
     // addresses stay guest addresses, the bytes are read at read_base + (address - guest_base).
     const auto read_at = [&](u64 at) {
@@ -2466,7 +2492,7 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                 const CaptureExtra extra = gen.extras[gen.extra_pos++];
                 if (!FoldCaptureRange(gen, extra.begin, extra.end, publish_lo, publish_hi, stamp,
                                       ready_lookup, false, depth + 1, false, read_base, guest_base,
-                                      published)) {
+                                      published, prof)) {
                     complete = false;
                 }
                 capture_v2_extra_folds.fetch_add(1, std::memory_order_relaxed);
@@ -2509,7 +2535,7 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                 const u64 called_end = called + u64(called_dwords) * 4;
                 if (!FoldCaptureRange(gen, called, called_end, called, called_end, stamp,
                                       ready_lookup, false, depth + 1, executed, nullptr, 0,
-                                      published)) {
+                                      published, prof)) {
                     complete = false;
                 }
                 capture_v2_indirect.fetch_add(1, std::memory_order_relaxed);
@@ -2531,27 +2557,46 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             pass_event.op = op;
             PublishPassEvent(pass_event);
         }
+        if (prof) {
+            CountFoldPackets();
+        }
+        const u64 t_apply = prof ? __rdtsc() : 0;
         if (pass_admit.load(std::memory_order_relaxed) ||
             fold_admit.load(std::memory_order_relaxed)) {
             NoteFoldedProvenance(gen.state, at, op, reinterpret_cast<const u32*>(read_at(at)),
                                  words - 2);
         }
         ApplyPacket(gen.state, reinterpret_cast<const u32*>(read_at(at)), op, words - 2, true);
+        if (prof) {
+            AddFoldPart(kFoldApply, __rdtsc() - t_apply);
+        }
         if (IsDraw(op)) {
             // BB_V2_READY_SCAN_OFF_CAPTURED: the record is the authority, not the scan this fold
             // used to ask. The verdict is published before the draw's pass record, so the draw's
             // `ready` and the admission slot BeginDraw reads name the same answer.
             const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
+            const u64 t_verdict = prof ? __rdtsc() : 0;
             const bool ready = hooks != nullptr && hooks->publish != nullptr
                                    ? hooks->publish(hooks->ctx, at, stamp,
                                                     RecordedStateOf(gen.state))
                                    : ready_lookup != nullptr && ready_lookup(at, stamp);
+            if (prof) {
+                AddFoldPart(kFoldVerdict, __rdtsc() - t_verdict);
+            }
             if (at >= publish_lo && at < publish_hi) {
+                const u64 t_record = prof ? __rdtsc() : 0;
                 PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup, published);
+                if (prof) {
+                    AddFoldPart(kFoldRecord, __rdtsc() - t_record);
+                }
             }
             if (executed) {
+                const u64 t_pass = prof ? __rdtsc() : 0;
                 PublishPassDraw(gen.state, at, stamp, op,
                                 reinterpret_cast<const u32*>(read_at(at)), ready);
+                if (prof) {
+                    AddFoldPart(kFoldPass, __rdtsc() - t_pass);
+                }
             }
         }
         at += u64(words) * 4;
@@ -2674,6 +2719,8 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     capture_submissions.fetch_add(1, std::memory_order_relaxed);
     const u64 lo = guest_dcb;
     const u64 hi = lo + u64(dwords) * 4;
+    const bool prof = FoldProfileOn();
+    const u64 t_gen = prof ? __rdtsc() : 0;
     if (capture_async.load(std::memory_order_relaxed)) {
         // Diagnostic only: the generation fields are written by the hooks, not read across
         // threads by the worker. Every queued submission counts here, so "matched" equals
@@ -2688,29 +2735,52 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
             capture_submit_miss_reason[u32(miss)].fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (prof) {
+        AddFoldPart(kFoldGenLookup, __rdtsc() - t_gen);
+    }
     CaptureGen fold;
     fold.base = lo;
     fold.lo = lo;
     fold.hi = hi;
     fold.cursor = lo;
     fold.started = true;
+    const u64 t_state_in = prof ? __rdtsc() : 0;
     fold.state = stitched_context;
+    if (prof) {
+        AddFoldPart(kFoldStateIn, __rdtsc() - t_state_in);
+    }
     SubmissionPublish published;
+    const u64 t_walk = prof ? __rdtsc() : 0;
     const bool complete =
         FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0, true,
-                         reinterpret_cast<const u8*>(words), lo, &published);
+                         reinterpret_cast<const u8*>(words), lo, &published, prof);
+    if (prof) {
+        AddFoldPart(kFoldWalk, __rdtsc() - t_walk);
+    }
+    const u64 t_state_out = prof ? __rdtsc() : 0;
     stitched_context = fold.state;
+    if (prof) {
+        AddFoldPart(kFoldStateOut, __rdtsc() - t_state_out);
+    }
+    const u64 t_note = prof ? __rdtsc() : 0;
     RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.ready, 0xFFFFFFFFu)),
                                 u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
                                 published.refused, complete);
+    if (prof) {
+        AddFoldPart(kFoldNote, __rdtsc() - t_note);
+    }
     // BB_V2_READY_SCAN_OFF_CAPTURED: the fold knows now whether every draw the record admitted
     // got a record. Captured: the skipped scan's mirror learns the folded context. Not captured
     // (a refused record, a partial walk): the fallback scan walks the same words and publishes
     // the slots, on this thread, before the command processor decodes the submission.
     const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
     if (hooks != nullptr && hooks->note_submission != nullptr) {
+        const u64 t_mirror = prof ? __rdtsc() : 0;
         hooks->note_submission(hooks->ctx, RecordTable::SubmissionCaptured(stamp),
                                FoldContextOf(stitched_context), words, dwords, guest_dcb, stamp);
+        if (prof) {
+            AddFoldPart(kFoldMirror, __rdtsc() - t_mirror);
+        }
     }
     capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
     capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
@@ -2944,6 +3014,9 @@ void ReportCapture(double tsc_hz) {
         const double record_us = draws ? double(record_cycles) / double(draws) / tsc_hz * 1e6 : 0.0;
         std::printf("  record publish: %.1f ns per record (%llu records), fold thread %.3f us/draw\n",
                     record_ns, (unsigned long long)record_calls, record_us);
+        if (FoldProfileOn()) {
+            ReportFoldProfile(draws, submissions, tsc_hz);
+        }
     } else {
         std::printf("  cost: not measured yet\n");
     }
