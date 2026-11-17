@@ -26,6 +26,7 @@
 #include "cp/cp_tasks.h"
 #include "gcn/regs.h"
 #include "render/pass_pool.h"
+#include "render/pass_record.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
 #include "render/ready_admission_shadow.h"
@@ -278,11 +279,12 @@ bool EnabledOnce() {
     const char* value = bb_env("BB_GNM_READY_CAPTURE_PASS");
     const bool pass = value != nullptr && std::strcmp(value, "shadow") == 0;
     // BB_GNM_READY_CAPTURE_KEY=shadow compares the pipeline key of the record with stage B's,
-    // BB_V2_READY_DRAW_POOL=shadow builds the pool's RecordedPass from the same stream, and
+    // BB_V2_READY_DRAW_POOL=shadow builds the pool's RecordedPass from the same stream,
+    // BB_PASS_RECORD_DECIDE builds the pass record S3 consumes, and
     // BB_V2_READY_ADMIT_RECORD=shadow joins the record's admission verdict with the scan's
     // decision: all need the same pass record and join, so they turn it on as well.
     return pass || ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled() ||
-           ReadyAdmissionShadow::Enabled();
+           PassRecord::Enabled() || ReadyAdmissionShadow::Enabled();
 }
 
 PipelineVariant VariantOf(const StageBDraw& b) {
@@ -607,10 +609,10 @@ void InsertRecorded(const PassDraw& draw) {
     entry.reason = reason;
     entry.ready = draw.ready ? 1 : 0;
     entry.last_task_op = cut.last_task_op;
-    if (ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled()) {
+    if (ReadyKeyShadow::Enabled() || ReadyDrawPool::Enabled() || PassRecord::Enabled()) {
         // Assembled here, on the fold thread, from the draw's own words and its admission slot:
-        // stage B later compares it with the key of the pipeline it picked (key shadow), and the
-        // draw pool searches that key read-only (2b-2a).
+        // stage B later compares it with the key of the pipeline it picked (key shadow), the draw
+        // pool searches that key read-only (2b-2a), and the pass record publishes it for S3.
         entry.key = ReadyKeyShadow::Build(draw);
     }
     cut.last_task_op = 0;
@@ -635,6 +637,9 @@ void InsertRecorded(const PassDraw& draw) {
         // The pool has its own cut and ring; the key was just assembled from the same admission
         // slot, so it is handed over instead of being rebuilt.
         ReadyDrawPool::InsertRecorded(draw, entry.key);
+    }
+    if (PassRecord::Enabled()) {
+        PassRecord::InsertRecorded(draw, entry.key, sig);
     }
     counters.r_cycles += __rdtsc() - t0;
 }
@@ -664,6 +669,9 @@ void NoteRecordedEvent(const PassEvent& event) {
     if (ReadyDrawPool::Enabled()) {
         ReadyDrawPool::NoteRecordedEvent(event);
     }
+    if (PassRecord::Enabled()) {
+        PassRecord::NoteRecordedEvent(event);
+    }
 }
 
 /// BB_GNM_READY_CAPTURE_KEY: an ordered task the port queued itself. It has no packet in the
@@ -683,6 +691,9 @@ void InsertPortTask(const BbGnmShadow::PassPortTask& task) {
         ++port_tasks_seen;
         if (ReadyDrawPool::Enabled()) {
             ReadyDrawPool::NotePortTask(task);
+        }
+        if (PassRecord::Enabled()) {
+            PassRecord::NotePortTask(task);
         }
     }
     port_task_calls.fetch_add(1, std::memory_order_relaxed);
@@ -851,19 +862,27 @@ void Register() {
     }
     const bool key = ReadyKeyShadow::Enabled();
     const bool pool = ReadyDrawPool::Enabled();
-    const bool admit = ReadyAdmissionShadow::Enabled();
+    const bool admit_shadow = ReadyAdmissionShadow::Enabled();
+    const bool record = PassRecord::Enabled();
+    // The record admission (both its shadow and its authority mode) fills the draws' user data;
+    // the pass record publishes them for S3.
+    const bool admit = admit_shadow || BbGnmShadow::AdmitWanted();
     // The port task channel exists for the key comparison and the pool's pass class; the
     // pass-only mode keeps its old stream and does not take the ring lock on the command
     // processor's thread. The admission needs the extended stage state (stage_mode) as well.
-    const bool extended = key || pool || admit;
+    const bool extended = key || pool || admit || record;
     BbGnmShadow::SetPassSink(&InsertRecorded, &NoteRecordedEvent,
                              extended ? &InsertPortTask : nullptr, extended, admit);
     std::printf("Ready pass shadow: recording passes from the libGnm fold and stage B "
                 "(BB_GNM_READY_CAPTURE_PASS=shadow); pipeline key comparison %s; draw pool %s; "
-                "record admission %s\n",
+                "pass record %s; record admission %s\n",
                 key ? "on (BB_GNM_READY_CAPTURE_KEY=shadow)" : "off",
                 pool ? "shadow (BB_V2_READY_DRAW_POOL)" : "off",
-                admit ? "shadow (BB_V2_READY_ADMIT_RECORD)" : "off");
+                record ? (PassRecord::Shadow() ? "shadow (BB_PASS_RECORD_DECIDE)"
+                                               : "skip (BB_PASS_RECORD_DECIDE)")
+                       : "off",
+                admit_shadow ? "shadow (BB_V2_READY_ADMIT_RECORD)"
+                             : (admit ? "user data on (BB_V2_READY_ADMIT_RECORD)" : "off"));
 }
 
 void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::Regs& regs) {
@@ -954,6 +973,12 @@ void NoteStageBDraw(const Pipeline* pipeline, u64 packet, u64 stamp, const Gcn::
                 graphics != nullptr ? u32(graphics->ReadyRefusal())
                                     : u32(ShaderV2::ReadyRefusal::Unknown),
                 graphics != nullptr ? graphics->ReadyRefusalStage() : 0xFFu);
+        }
+        if (PassRecord::Enabled()) {
+            const u64 key_hash =
+                entry.has_key != 0 ? std::hash<GraphicsPipelineKey>{}(entry.key) : 0;
+            PassRecord::NoteStageBDraw(entry.pipeline, key_hash, entry.has_key != 0, packet, stamp,
+                                       begins);
         }
         counters.b_cycles += __rdtsc() - t0;
         const u64 total = b_draws_total.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1092,6 +1117,9 @@ void Report() {
     ReadyKeyShadow::Report();
     if (ReadyDrawPool::Enabled()) {
         ReadyDrawPool::Report();
+    }
+    if (PassRecord::Enabled()) {
+        PassRecord::Report();
     }
     ReadyAdmissionShadow::Report();
     std::fflush(stdout);
