@@ -25,6 +25,7 @@
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_queue.h"
 #include "memory/chunk_epoch.h"
 #include "render/shader_v2.h"
@@ -2149,6 +2150,10 @@ void NoteFoldedSubmission(bool captured, const BbGnmShadow::FoldContext& mirror,
     if (!RecordAdmissionActive()) {
         return;
     }
+    // BB_V2_READY_STITCH_OVERLAP: the command processor may be decoding this submission now.
+    // Every decision has been published once the fold reaches here; the fallback scan below
+    // publishes slots too late for a waiting draw, so it must not hold the wait any longer.
+    NoteOverlapSubmissionDone(submit_stamp);
     if (captured) {
         g_record_captured_submissions.fetch_add(1, std::memory_order_relaxed);
         std::scoped_lock lock{g_sub_mutex};
@@ -2272,10 +2277,23 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         return false;
     }
 
+    // BB_V2_READY_STITCH_OVERLAP: the submission's fold may still be stitching it. Wait for this
+    // draw's own decision (published per draw, not per submission), bounded; the lookup above the
+    // wait is the common case once the fold is ahead.
+    const bool overlap_pending = OverlapPendingForStamp(submit_stamp);
     u64 seq = 0;
     bool mismatch = false;
-    const DrawSlot* const slot = LookupSlot(addr, submit_stamp, &seq, &mismatch);
+    const DrawSlot* slot = LookupSlot(addr, submit_stamp, &seq, &mismatch);
+    if (overlap_pending && (slot == nullptr || !SlotStillAdmissible(*slot, seq))) {
+        (void)WaitOverlapDraw(addr, submit_stamp);
+        seq = 0;
+        mismatch = false;
+        slot = LookupSlot(addr, submit_stamp, &seq, &mismatch);
+    }
     if (slot == nullptr) {
+        if (overlap_pending) {
+            NoteOverlapPlain();
+        }
         if (mismatch) {
             g_draws_rejected_mismatch.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -2285,6 +2303,9 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     }
 
     if (!SlotStillAdmissible(*slot, seq)) {
+        if (overlap_pending) {
+            NoteOverlapPlain();
+        }
         g_draws_rejected_unready.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -2645,6 +2666,7 @@ void Report() noexcept {
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();
     Vulkan::V2ReadyHookTraps::Report();
+    ReportOverlap();
 }
 
 void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,

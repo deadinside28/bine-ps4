@@ -35,6 +35,7 @@
 #include "common/thread.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "core/emulator_settings.h"
 #include "bbport_sections.h"
@@ -42,6 +43,7 @@
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
 #include "shim/gnm_fold_record.h"
+#include "shim/gnm_fold_overlap.h"
 #include "shim/gnm_state.h"
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
@@ -487,7 +489,18 @@ void CommandProcessor::Run(std::stop_token stop) {
                 // verdicts and PreRegisters the values they name, so the wait comes before the
                 // Ready publication (which drains them) and before the submission's first packet.
                 // The scanned path does its PreRegister on the submitter, i.e. before this block.
-                BbGnmShadow::WaitSubmission(work->stamp);
+                //
+                // BB_V2_READY_STITCH_OVERLAP: the decode does not wait for the whole fold. The
+                // submission is retired as before, and stage A's BeginDraw waits for each draw's
+                // own decision (bounded) instead; the Ready publication below therefore drains
+                // only the fold's work of earlier submissions, and this submission's remaining
+                // pre-registrations are published by the next pass or submission boundary.
+                if (BbGnmReady::StitchOverlapWanted()) {
+                    BbGnmReady::BeginOverlapSubmission(
+                        work->stamp, BbGnmShadow::BeginSubmissionOverlap(work->stamp));
+                } else {
+                    BbGnmShadow::WaitSubmission(work->stamp);
+                }
             }
             if (!work->started) {
                 // Tasks the port queues before this submission (dead images, new guest work,
