@@ -452,7 +452,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (394)
+## Diagnostics (395)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -604,6 +604,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_READY_CAPTURE_ASYNC` | =1: queue the submission's command buffer and stitch it on the capture's worker thread; the game thread only enqueues (needs BB_GNM_READY_CAPTURE=shadow) |
 | `BB_GNM_READY_CAPTURE_KEY` | =shadow: the Ready record also carries the missing key registers, the draw's arguments, the admitted stages' fetch spec/flags/MRT mask and the port's ordered-task positions; the GraphicsPipelineKey rebuilt from the record is compared with stage B's pipeline key field by field (also turns the pass record on; off by default) |
 | `BB_GNM_READY_CAPTURE_PASS` | =shadow: join the recorded draws and stream events with stage B by packet address and submission stamp and report the pass boundaries, pass signatures and pipeline keys both sides would cut (also turns the capture on; off by default) |
+| `BB_GNM_READY_CAPTURE_PROFILE` | =1 (diagnostic, default 0, with BB_GNM_READY_CAPTURE=shadow): the submission fold prints where its time goes, per part (generation lookup, state copy in/out, the register walk, the per-packet provenance+apply, the record admission verdict, the compact record publish, the pass record, the table note and the fallback mirror), in us/draw of the fold thread; the rdtsc pairs make the profiled run itself slower, so only the shares are meaningful; off by default |
 | `BB_GNM_READY_PROBE` | =1: Ready-draw coverage probe: every libGnm command buffer method is captured, only draws BbGnmReady admitted are counted, per field group (programs, user data, blend, depth, raster, vertex/index, targets, viewport/scissor, draw args) |
 | `BB_GNM_SHADOW` | =1: draw state from hooked libGnm calls, compared with the PM4 register state |
 | `BB_GNM_TABLE` | =name: force the libGnm build table whose name contains this text instead of picking it by matching prologues |
