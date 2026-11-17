@@ -226,6 +226,11 @@ enum class ReadyResourceDetail : u8 {
 /// 16-byte chunk (one page walk) instead of one page walk and one 4-byte load per dword.
 [[nodiscard]] bool ReadySrtDirectWanted();
 
+/// BB_V2_READY_TYPED_FAST: a Ready typed element (TBUFFER_LOAD_FORMAT_* / pulled vertex) is
+/// read as one 16-byte-aligned chunk, two when it straddles the chunk, behind one readable
+/// guard instead of one 4-byte read per dword (plus one for an unaligned element).
+[[nodiscard]] bool ReadyTypedFastWanted();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.
