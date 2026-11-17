@@ -3281,7 +3281,7 @@ void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 s
         // others would copy a full state per draw for nothing.
         if (ready_lookup != nullptr && ready_lookup(packet, stamp)) {
             bool refused = false;
-            PublishCaptureRecord(draw, packet, stamp, ctx, refused);
+            PublishCaptureRecord(draw, packet, stamp, RecordedStateOf(ctx), refused);
             if (refused) {
                 local_refused = true;
             } else {

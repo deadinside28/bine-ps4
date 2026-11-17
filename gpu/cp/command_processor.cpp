@@ -36,6 +36,7 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
+#include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "core/emulator_settings.h"
 #include "bbport_sections.h"
@@ -495,9 +496,13 @@ void CommandProcessor::Run(std::stop_token stop) {
                 // own decision (bounded) instead; the Ready publication below therefore drains
                 // only the fold's work of earlier submissions, and this submission's remaining
                 // pre-registrations are published by the next pass or submission boundary.
+                // BB_V2_READY_ADMIT_WORKERS: the fold's jobs can outlive the fold itself, so
+                // the submission is pending while either the fold or the pool still owes it a
+                // verdict.
                 if (BbGnmReady::StitchOverlapWanted()) {
                     BbGnmReady::BeginOverlapSubmission(
-                        work->stamp, BbGnmShadow::BeginSubmissionOverlap(work->stamp));
+                        work->stamp, BbGnmShadow::BeginSubmissionOverlap(work->stamp) ||
+                                         BbGnmReady::AdmitPending(work->stamp));
                 } else {
                     BbGnmShadow::WaitSubmission(work->stamp);
                 }
