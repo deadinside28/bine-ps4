@@ -9,6 +9,7 @@
 #include "render/v2_bind_image.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
+#include "render/v2_ready_index_block.h"
 #include "render/v2_ready_reads.h"
 #include "render/v2_bind_tables.h"
 #include "render/shader_v2.h"
@@ -29,18 +30,31 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
     if (!V2Ready::IndexUsable()) {
         return; // the 168-byte push block has no index members: nothing to fill
     }
+    const bool timed = V2Ready::CpuEnabled();
+    const u64 setup_start = timed ? __rdtsc() : 0;
     push.image_index.fill(Shader::AbiV2::ReadyNoIndex |
                           (Shader::AbiV2::ReadyNoIndex << 16));
     push.sampler_index.fill(Shader::AbiV2::ReadyNoIndex |
                             (Shader::AbiV2::ReadyNoIndex << 16));
     // BB_SECTIONS=1: the walk's split, published once per draw (the parts are disjoint, their
     // sum plus the fixed setup is the call's own cost).
-    const bool timed = V2Ready::CpuEnabled();
     const bool memo_on = V2Ready::IndexMemoWanted();
+    const bool block_on = memo_on && V2Ready::IndexBlockWanted();
+    // Read before the walk: a block is remembered under the mirror state its indices were taken
+    // from, so a write that lands mid-walk leaves every later recall a miss (over-invalidation).
+    const u64 generation = block_on ? V2Ready::IndexGeneration() : 0;
     std::array<u64, V2Ready::IndexPartCount> parts{};
     u64 entries = 0;
+    u64 scanned = 0;
+    u64 walk_ticks = 0;
     u64 memo_hits = 0;
     u64 memo_stale = 0;
+    u64 block_hits = 0;
+    u64 block_misses = 0;
+    u64 block_unavailable = 0;
+    u64 block_unkeyed = 0;
+    u64 block_stale_epoch = 0;
+    u64 block_stale_generation = 0;
     u64 local_pushed = 0;
     u64 local_fallback = 0;
     std::array<u64, 3> local_fb{}; ///< resolve, match, no mirror entry
@@ -49,6 +63,13 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             parts[part] += __rdtsc() - start;
         }
     };
+    const auto note_setup = [&]() {
+        if (timed) {
+            V2Ready::index_setup_ticks.fetch_add(__rdtsc() - setup_start,
+                                                 std::memory_order_relaxed);
+        }
+    };
+    note_setup();
     for (const auto* stage : pipeline.GetStages()) {
         if (stage == nullptr) {
             continue;
@@ -62,14 +83,94 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
         if (descriptors.empty()) {
             continue;
         }
+        const auto& summary = pipeline.GetV2StageSummary(st);
+        if (summary.image_sampler_descriptors.empty()) {
+            continue; // no image or sampler slot: the walk could not fill anything
+        }
         const auto ud = stage->UserData();
         const u32 base = stage->sw_stage == Shader::SwStage::Vertex
                              ? Shader::AbiV2::ReadyIndexPerStage
                              : 0;
         const bool force_degamma = pipeline.ReadyForceDegamma(st);
+        const u64 walk_start = timed ? __rdtsc() : 0;
+        // BB_V2_READY_INDEX_BLOCK: the stage's whole block, before the plan's descriptors are
+        // visited. The key is the same identity the material memo uses for the words the
+        // image/sampler descriptors name, so a hit cannot disagree with the walk.
+        V2Ready::IndexBlockKey block_key{};
+        bool block_keyed = false;
+        if (block_on) {
+            // The plan's bindless flag is false for Ready modules (their translator runs with
+            // bindless off), so material_eligible is the wrong gate here: what the key needs is
+            // that every image/sampler word is addressable and that no storage image (whose
+            // words the material spans do not cover) is walked.
+            const bool eligible = summary.material_words_ok && summary.num_img_smp > 0 &&
+                                  !summary.has_storage_img;
+            const u64 block_start = timed ? __rdtsc() : 0;
+            if (!eligible) {
+                if (timed) {
+                    ++block_unavailable;
+                }
+            } else {
+                block_keyed = V2Ready::ComputeIndexBlockKey(
+                    stage->pgm_hash, force_degamma, summary.material_inline_flat_mask,
+                    summary.material_table_mask, summary.material_spans, ud, block_key);
+                if (!block_keyed) {
+                    if (timed) {
+                        ++block_unkeyed;
+                    }
+                }
+            }
+            if (block_keyed) {
+                V2Ready::IndexBlockAnswer block{};
+                const V2Ready::IndexBlockResult block_state = V2Ready::RecallIndexBlock(
+                    stage->pgm_hash, block_key, epoch, generation, block);
+                note_part(V2Ready::IndexBlock, block_start);
+                if (block_state == V2Ready::IndexBlockResult::Hit) {
+                    std::memcpy(push.image_index.data() + base / 2u, block.image.data(),
+                                sizeof(block.image));
+                    std::memcpy(push.sampler_index.data() + base / 2u, block.sampler.data(),
+                                sizeof(block.sampler));
+                    local_pushed += block.pushed;
+                    local_fallback += u32(block.entries) - block.pushed;
+                    local_fb[0] += block.fb_resolve;
+                    local_fb[1] += block.fb_match;
+                    local_fb[2] += block.fb_lookup;
+                    if (timed) {
+                        ++block_hits;
+                        entries += block.entries;
+                        walk_ticks += __rdtsc() - walk_start;
+                    }
+                    continue;
+                }
+                if (timed) {
+                    if (block_state == V2Ready::IndexBlockResult::StaleEpoch) {
+                        ++block_stale_epoch;
+                    } else if (block_state == V2Ready::IndexBlockResult::StaleGeneration) {
+                        ++block_stale_generation;
+                    } else {
+                        ++block_misses;
+                    }
+                }
+            } else {
+                note_part(V2Ready::IndexBlock, block_start);
+            }
+        }
+        u32 stage_pushed = 0;
+        std::array<u32, 3> stage_fb{};
+        u32 stage_entries = 0;
+        u32 stage_scanned = 0;
         u32 image_ordinal = 0;
         u32 sampler_ordinal = 0;
-        for (const auto& descriptor : descriptors) {
+        if (timed) {
+            scanned += descriptors.size(); // the plan slots an un-memoized walk visits
+        }
+        // The precomputed order of the plan's image/sampler slots: the walk no longer reads the
+        // plan's other bindings (tables, buffers, GDS), which were the bulk of its scan.
+        for (const u16 slot : summary.image_sampler_descriptors) {
+            const auto& descriptor = descriptors[slot];
+            if (timed) {
+                ++stage_scanned;
+            }
             using ShaderV2::DescriptorKind;
             const bool image = descriptor.kind == DescriptorKind::SampledImage ||
                                descriptor.kind == DescriptorKind::StorageImage;
@@ -88,7 +189,7 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             u32 reason = 0; // 0 pushed, 1 resolve failed, 2 spec mismatch, 3 no mirror entry
             bool resolved = false;
             bool matched = false;
-            ++entries;
+            ++stage_entries;
             const u64 resolve_start = timed ? __rdtsc() : 0;
             const bool resolved_words = V2BindTables::Resolve(descriptor, ud, words);
             note_part(V2Ready::IndexResolve, resolve_start);
@@ -137,7 +238,8 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                         index = memo.index;
                         resolved = index != Shader::AbiV2::ReadyNoIndex;
                     } else {
-                        const u64 generation = memo_on ? V2Ready::IndexGeneration() : 0;
+                        const u64 lookup_generation =
+                            memo_on ? V2Ready::IndexGeneration() : 0;
                         if (image) {
                             resolved = V2Ready::LookupImageIndex(words, spec_key, epoch, index);
                         } else {
@@ -151,12 +253,12 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                                 .index = resolved ? index : Shader::AbiV2::ReadyNoIndex};
                             if (image) {
                                 V2Ready::RememberImageIndex(words, descriptor.usage,
-                                                            force_degamma, epoch, generation,
-                                                            answer);
+                                                            force_degamma, epoch,
+                                                            lookup_generation, answer);
                             } else {
                                 V2Ready::RememberSamplerIndex(
                                     s4, descriptor.usage, descriptor.sampler_edits, epoch,
-                                    generation, answer);
+                                    lookup_generation, answer);
                             }
                         }
                     }
@@ -179,10 +281,9 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             const u64 stats_start = timed ? __rdtsc() : 0;
             if (memo_on) {
                 // One add per draw instead of two per entry: the same counters, published once.
-                local_pushed += resolved ? 1u : 0u;
-                local_fallback += resolved ? 0u : 1u;
+                stage_pushed += resolved ? 1u : 0u;
                 if (reason != 0) {
-                    ++local_fb[reason - 1];
+                    ++stage_fb[reason - 1];
                 }
             } else {
                 switch (reason) {
@@ -208,7 +309,35 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             const u32 shift = (entry % 2u) * 16u;
             word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
         }
+        if (memo_on) {
+            local_pushed += stage_pushed;
+            local_fallback += stage_entries - stage_pushed;
+            local_fb[0] += stage_fb[0];
+            local_fb[1] += stage_fb[1];
+            local_fb[2] += stage_fb[2];
+        }
+        entries += stage_entries;
+        if (timed) {
+            scanned += stage_scanned;
+            walk_ticks += __rdtsc() - walk_start;
+        }
+        if (block_keyed) {
+            // The walk's own answer, kept under the mirror state it was resolved at.
+            V2Ready::IndexBlockAnswer block{};
+            std::memcpy(block.image.data(), push.image_index.data() + base / 2u,
+                        sizeof(block.image));
+            std::memcpy(block.sampler.data(), push.sampler_index.data() + base / 2u,
+                        sizeof(block.sampler));
+            block.pushed = u16(stage_pushed);
+            block.fb_resolve = u16(stage_fb[0]);
+            block.fb_match = u16(stage_fb[1]);
+            block.fb_lookup = u16(stage_fb[2]);
+            block.entries = u16(stage_entries);
+            block.scanned = u16(stage_scanned);
+            V2Ready::RememberIndexBlock(stage->pgm_hash, block_key, epoch, generation, block);
+        }
     }
+    const u64 finish_start = timed ? __rdtsc() : 0;
     if (memo_on && (local_pushed != 0 || local_fallback != 0)) {
         BbStats::v2_ready_index_pushed.fetch_add(local_pushed, std::memory_order_relaxed);
         BbStats::v2_ready_index_fallback.fetch_add(local_fallback, std::memory_order_relaxed);
@@ -223,6 +352,15 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
         V2Ready::index_part_entries.fetch_add(entries, std::memory_order_relaxed);
         V2Ready::index_memo_hits.fetch_add(memo_hits, std::memory_order_relaxed);
         V2Ready::index_memo_stale.fetch_add(memo_stale, std::memory_order_relaxed);
+        V2Ready::index_walk_ticks.fetch_add(walk_ticks, std::memory_order_relaxed);
+        V2Ready::index_scan_entries.fetch_add(scanned, std::memory_order_relaxed);
+        V2Ready::index_block_hits.fetch_add(block_hits, std::memory_order_relaxed);
+        V2Ready::index_block_misses.fetch_add(block_misses, std::memory_order_relaxed);
+        V2Ready::index_block_unavailable.fetch_add(block_unavailable,
+                                                   std::memory_order_relaxed);
+        V2Ready::index_block_unkeyed.fetch_add(block_unkeyed, std::memory_order_relaxed);
+        V2Ready::index_finish_ticks.fetch_add(__rdtsc() - finish_start,
+                                              std::memory_order_relaxed);
     }
 }
 } // namespace

@@ -100,6 +100,19 @@ inline std::atomic<u64> index_part_entries{0};
 /// index was stale (another mirror write or epoch) and had to ask the mirror again.
 inline std::atomic<u64> index_memo_hits{0}, index_memo_stale{0};
 
+/// The parts of FillReadyIndexPush outside the per-descriptor regions: the call's setup (the two
+/// index arrays and the stage list), the per-stage descriptor walk itself (which includes the
+/// parts above), and the publishing tail. Printed on their own line; the call's total
+/// (index_push_ticks) minus these is the per-stage prologue the walk does not cover.
+inline std::atomic<u64> index_setup_ticks{0}, index_walk_ticks{0}, index_finish_ticks{0};
+/// Plan descriptors the walk looked at per draw, image/sampler and skipped alike.
+inline std::atomic<u64> index_scan_entries{0};
+/// BB_V2_READY_INDEX_BLOCK: stages answered by the whole-block memo, stages that computed a key
+/// and missed, stages that could not be keyed at all (no digest for a table word) and stages
+/// that were not eligible (a storage image, no image/sampler, a word with no usable root).
+inline std::atomic<u64> index_block_hits{0}, index_block_misses{0}, index_block_unavailable{0},
+    index_block_unkeyed{0};
+
 /// True with BB_SECTIONS=1: the diagnostic costs nothing otherwise. Call sites also check that
 /// the draw uses the Ready path, so an ordinary draw only pays the outer read.
 inline bool CpuEnabled() {
