@@ -570,7 +570,7 @@ private:
     /// bbport pass light (render/pass_light.h): the pool pass's render targets and beginning,
     /// captured on its first draw and reused by the light Ready draws after it.
     bool CapturePassLightState(const RenderState& bine_state, const DrawBindingContext& bine_ctx,
-                               const GraphicsPipeline* bine_pipeline);
+                               const GraphicsPipeline* bine_pipeline, bool bine_targets_resolved);
     bool ReusePassLightState(DrawBindingContext& bine_ctx, RenderState& bine_state,
                              const GraphicsPipeline* bine_pipeline);
     /// DrawRecord's object/instance motion: the history anchor, the index range and the v2

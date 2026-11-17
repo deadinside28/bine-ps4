@@ -275,6 +275,31 @@ bool NeedCapture() noexcept {
     return tls.open && !tls.pass_state.valid && Enabled();
 }
 
+bool TargetsNeedOrdinaryBegin(VideoCore::TextureCache& bine_cache) {
+    auto& pass = tls.pass_state;
+    if (!pass.valid) {
+        return true;
+    }
+    const auto bine_needs = [&bine_cache](VideoCore::ImageId bine_id) {
+        if (!bine_id) {
+            return false;
+        }
+        const auto& bine_binding = bine_cache.GetImage(bine_id).BindingState();
+        return bine_binding.is_bound != 0 || bine_binding.needs_rebind != 0;
+    };
+    for (const auto bine_id : pass.cb_ids) {
+        if (bine_needs(bine_id)) {
+            pass.valid = false;
+            return true;
+        }
+    }
+    if (bine_needs(pass.db_id)) {
+        pass.valid = false;
+        return true;
+    }
+    return false;
+}
+
 
 const char* RefusalName(Refusal refusal) noexcept {
     const auto index = std::size_t(refusal);
@@ -346,7 +371,7 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
 }
 
 bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx,
-                                       const GraphicsPipeline* bine_pipeline) {
+                                       const GraphicsPipeline* bine_pipeline, bool bine_targets_resolved) {
     auto& pass = PassLight::tls.pass_state;
     const auto& regs = Regs();
     if (regs.color_control.degamma_enable ||
@@ -358,7 +383,7 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
     }
     // BB_FAST_PASS_TARGETS fills only the target ids (the descriptions are the previous draw's):
     // a capture must not take a description that may belong to another image.
-    if (W().fast_pass_hit) {
+    if (!bine_targets_resolved) {
         return false;
     }
     const auto& bine_key = bine_pipeline->GetGraphicsKey();
