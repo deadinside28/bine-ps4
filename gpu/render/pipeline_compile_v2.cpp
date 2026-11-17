@@ -98,6 +98,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .page_shift = profile.sparse_page_shift,
         .allow_images = ShaderV2::ReadyImagesWanted(),
         .verify = ShaderV2::ReadyVerifyWanted(),
+        .page_cache = ShaderV2::ReadyPageCacheWanted(),
+        .cost = ShaderV2::ReadyCostMode(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,

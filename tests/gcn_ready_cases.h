@@ -161,6 +161,38 @@ void TestReadyTypedLoads() {
     generate(1, 0, false, "ready_resource");
 }
 
+void TestReadyPageCache() {
+    // BB_V2_READY_PAGE_CACHE: the reader loads the page table as one 64-bit word and keeps the
+    // resolved base in an entry-block variable. Both stages must still validate and bind only
+    // the page table.
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+    scalar.control.smrd.imm = 1;
+    scalar.control.smrd.count = 4;
+    Src(scalar, 0, OperandField::ScalarGPR, 0);
+    Dst(scalar, 0, OperandField::ScalarGPR, 8);
+    const std::vector<GcnInst> insts{scalar, end};
+    for (auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.page_cache = true;
+        const bool ok = Generate(insts, stage, words, error, nullptr, nullptr, 64, nullptr,
+                                 nullptr, false, nullptr, nullptr, nullptr, false, nullptr,
+                                 nullptr, false, 0, &mode);
+        Expect(ok, "page-cache Ready module generates: " + error.reason + " " + error.detail);
+        if (!ok) {
+            continue;
+        }
+        Expect(Validate(words), "page-cache Ready module validates for Vulkan 1.1");
+        Expect(HasDescriptorBinding(words, 2, 0), "page-cache Ready binds the guest page table");
+        ExpectEq(CountStorageBufferVariables(words), 1, "page-cache Ready has no other descriptors");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 3,
+                 "main, the reader and the page-base walk");
+    }
+}
+
 void TestReadyModules() {
     using namespace GcnV2;
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
@@ -193,6 +225,7 @@ void TestReadyModules() {
         Expect(CountOpcode(words, spv::Op::OpFunctionCall) != 0, "Ready reads through its helper");
     };
     TestReadyCeTracker();
+    TestReadyPageCache();
     TestReadyVertexPull();
     TestReadyTypedLoads();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
