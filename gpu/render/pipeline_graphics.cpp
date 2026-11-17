@@ -294,6 +294,7 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<u64, MaxShaderStages> ready_stage_states_, bool uses_ready_images_,
     std::array<u16, MaxShaderStages> ready_root_masks_,
     std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_,
+    std::array<bool, MaxShaderStages> ready_force_degamma_,
     ShaderV2::ReadyRefusal ready_refusal_, u32 ready_refusal_stage_,
     u8 ready_refusal_detail_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
@@ -315,6 +316,7 @@ GraphicsPipeline::GraphicsPipeline(
             v2_ready_stage_states[stage] = ready_stage_states_[stage];
             v2_ready_root_masks[stage] = ready_root_masks_[stage];
             v2_ready_root_bytes[stage] = ready_root_bytes_[stage];
+            v2_ready_force_degamma[stage] = ready_force_degamma_[stage];
             v2_ready_stage_has_resources[stage] = std::ranges::any_of(
                 v2_descriptors[stage], [](const auto& descriptor) {
                     return descriptor.kind == ShaderV2::DescriptorKind::SampledImage ||
