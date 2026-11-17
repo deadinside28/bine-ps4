@@ -95,7 +95,13 @@ constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fr
 //     count, and PushData::buf_offsets is indexed by the buffer's dense ordinal among the plan's
 //     Buffer resources, not by its plan slot (images/samplers advance a slot past NUM_BUFFERS,
 //     which refused or aliased those programs on a host whose storage alignment needs offsets).
-constexpr u32 ShaderV2ModuleVersion = 41u;
+// 42: BB_V2_READY_TSHARP_INDEX: a Ready image/sampler module may read its bindless index from
+//     the 232-byte push block (members 12..27) and fall back to the Set 2 hash lookup; the stage
+//     state gains bit 14, so indexed and hash-only modules never share a key.
+//     BB_V2_READY_SRT_DIRECT: a run of SRT words is read as one 16-byte load per 16-byte chunk
+//     when the address is aligned (stage-state bit 13), so a wide-read module never shares a key
+//     with a per-dword one.
+constexpr u32 ShaderV2ModuleVersion = 42u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();

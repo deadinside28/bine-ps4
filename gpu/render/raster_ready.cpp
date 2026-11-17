@@ -8,14 +8,123 @@
 #include "render/gcn_to_vk.h"
 #include "render/v2_bind_image.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_cpu.h"
 #include "render/v2_ready_reads.h"
 #include "render/v2_bind_tables.h"
 #include "render/shader_v2.h"
+#include "resources/ready_bindless_index.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/v2/plan/plan.h"
 #include "shim/bbport_toggles.h"
 
 namespace Vulkan {
+namespace {
+/// BB_V2_READY_TSHARP_INDEX: resolve this draw's sampled images and samplers by value and put
+/// the bindless indices publication already registered into the push block. Every entry starts
+/// as ReadyNoIndex; a descriptor the admission did not publish (or a spec key that does not
+/// match the module's) keeps it, and the shader then runs the old hash lookup.
+void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& push,
+                        u32 epoch) {
+    if (!V2Ready::IndexUsable()) {
+        return; // the 168-byte push block has no index members: nothing to fill
+    }
+    push.image_index.fill(Shader::AbiV2::ReadyNoIndex |
+                          (Shader::AbiV2::ReadyNoIndex << 16));
+    push.sampler_index.fill(Shader::AbiV2::ReadyNoIndex |
+                            (Shader::AbiV2::ReadyNoIndex << 16));
+    for (const auto* stage : pipeline.GetStages()) {
+        if (stage == nullptr) {
+            continue;
+        }
+        const u32 st = u32(stage->sw_stage);
+        if (stage->sw_stage != Shader::SwStage::Vertex &&
+            stage->sw_stage != Shader::SwStage::Fragment) {
+            continue; // Ready modules are a VS/FS pair; the pickers name only those stages
+        }
+        const auto descriptors = pipeline.V2Descriptors(st);
+        if (descriptors.empty()) {
+            continue;
+        }
+        const auto ud = stage->UserData();
+        const u32 base = stage->sw_stage == Shader::SwStage::Vertex
+                             ? Shader::AbiV2::ReadyIndexPerStage
+                             : 0;
+        const bool force_degamma = pipeline.ReadyForceDegamma(st);
+        u32 image_ordinal = 0;
+        u32 sampler_ordinal = 0;
+        for (const auto& descriptor : descriptors) {
+            using ShaderV2::DescriptorKind;
+            const bool image = descriptor.kind == DescriptorKind::SampledImage ||
+                               descriptor.kind == DescriptorKind::StorageImage;
+            const bool sampler = descriptor.kind == DescriptorKind::Sampler;
+            if (!image && !sampler) {
+                continue;
+            }
+            // The picker's dense ordinal counts every plan image (storage-only ones included);
+            // this loop sees the same plan order the module was generated from.
+            const u32 ordinal = image ? image_ordinal++ : sampler_ordinal++;
+            if (ordinal >= Shader::AbiV2::ReadyIndexPerStage) {
+                continue;
+            }
+            std::array<u32, 8> words{};
+            u32 index = Shader::AbiV2::ReadyNoIndex;
+            u32 reason = 0; // 0 pushed, 1 resolve failed, 2 spec mismatch, 3 no mirror entry
+            bool resolved = false;
+            bool matched = false;
+            if (!V2BindTables::Resolve(descriptor, ud, words)) {
+                reason = 1;
+            } else {
+                // A Ready module reads every sampled image and sampler through the set-1 arrays
+                // (its translator runs with bindless off, so DescriptorBinding::bindless says
+                // nothing here); the hash lookup it replaces is exactly what this index avoids.
+                u32 spec_key = 0;
+                if (image) {
+                    u8 bindless_kind = 0;
+                    bool is_null = false;
+                    matched = ShaderV2::MatchReadyImageSlot(
+                        std::span<const u32, 8>{words}, descriptor.usage, force_degamma,
+                        spec_key, bindless_kind, is_null);
+                    resolved = matched && V2Ready::LookupImageIndex(words, spec_key, epoch, index);
+                } else {
+                    const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
+                    bool is_null = false;
+                    matched = ShaderV2::MatchReadySamplerSlot(
+                        s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null);
+                    resolved =
+                        matched && V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                }
+                if (!resolved) {
+                    reason = matched ? 3 : 2;
+                }
+            }
+            if (!resolved) {
+                index = Shader::AbiV2::ReadyNoIndex;
+            }
+            switch (reason) {
+            case 0: break;
+            case 1:
+                BbStats::v2_ready_index_fb_resolve.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            case 2:
+                BbStats::v2_ready_index_fb_match.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            default:
+                BbStats::v2_ready_index_fb_lookup.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            }
+            BbStats::v2_ready_index_pushed.fetch_add(resolved ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+            BbStats::v2_ready_index_fallback.fetch_add(resolved ? 0u : 1u,
+                                                       std::memory_order_relaxed);
+            const u32 entry = base + ordinal;
+            u32& word = image ? push.image_index[entry / 2u] : push.sampler_index[entry / 2u];
+            const u32 shift = (entry % 2u) * 16u;
+            word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+        }
+    }
+}
+} // namespace
+
 void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingContext& ctx) {
     ctx.ClearDescriptorWrites();
     ctx.pipeline_is_compute = false;
@@ -65,6 +174,17 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.zero_bda_hi = u32(zero >> 32);
     push.table_epoch = V2Ready::PublishedEpoch();
     push.table_masks = V2Ready::PublishedTableMasks();
+    // The same epoch the push carries: a mirror entry resolved under another one is not used.
+    // BB_SECTIONS=1 publishes the block's own cost (the flag is off in ordinary runs).
+    if (V2Ready::CpuEnabled() && V2Ready::IndexUsable()) {
+        const u64 start = V2Ready::CpuNow();
+        FillReadyIndexPush(pipeline, push, push.table_epoch);
+        V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
+                                            std::memory_order_relaxed);
+        V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        FillReadyIndexPush(pipeline, push, push.table_epoch);
+    }
     if (V2Ready::TraceImageWanted() || V2Ready::TraceSamplerWanted()) {
         // BB_V2_READY_TRACE_*: resolve the same T#/S# the module will look up, from the pushed
         // user data, so a miss can be tied to the recording draw and its program.

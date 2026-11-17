@@ -565,6 +565,163 @@ void TestReadyModules() {
     Src(img_store, 2, OperandField::ScalarGPR, 0);
     generate_images({img_store, end}, false, "ready_resource");
 
+    // Part 3: BB_V2_READY_TSHARP_INDEX. The module reads the pushed index and only runs the hash
+    // lookup when the entry is ReadyNoIndex; the pickers are extra functions, and verify adds the
+    // mismatch oracle next to the two miss counters. The flag must be visible in the module, so a
+    // hash-only module has no picker.
+    for (const bool verify : {false, true}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode = [&] {
+            Spirv::ReadyInfo m{16};
+            m.allow_images = true;
+            m.verify = verify;
+            m.tsharp_index = true;
+            return m;
+        }();
+        const std::vector<GcnInst> indexed{direct_sample, end};
+        const bool ok = Generate(indexed, Spirv::Stage::Fragment, words, error,
+                                 nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                                 nullptr, false, nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "Ready T#/S# index module generates");
+        if (!ok) {
+            continue;
+        }
+        Expect(Validate(words), "Ready T#/S# index module validates for Vulkan 1.1");
+        u32 pickers = 0;
+        for (const auto& op : FindOps(words, spv::Op::OpName)) {
+            if (std::strncmp(reinterpret_cast<const char*>(op.operands + 1), "ready_index_", 12) ==
+                0) {
+                ++pickers;
+            }
+        }
+        ExpectEq(pickers, 2u, "Ready index declares one picker for the T# and one for the S#");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 6u,
+                 "Ready index adds the pickers to the page reader and the two lookups");
+        ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), verify ? 4u : 0u,
+                 verify ? "Ready index verify compares every picked index with the hash"
+                        : "Ready index off-verify emits no atomics");
+        // The push block grew to 232 bytes: member 27 sits at offset 228. The old block stopped
+        // at member 11 (offset 164), so this offset is the flag's own footprint in the ABI.
+        bool tail_member = false;
+        for (const auto& op : FindOps(words, spv::Op::OpMemberDecorate)) {
+            tail_member |= op.operands[2] == u32(spv::Decoration::Offset) &&
+                           op.operands[3] == 228u;
+        }
+        Expect(tail_member, "Ready index declares the 232-byte push block's last member");
+        if (verify) {
+            // The verify picker must still choose the CPU index for the image (the page reader
+            // also selects, so count only inside the named picker's own body).
+            const auto count_select_in = [](const std::vector<u32>& module,
+                                            std::string_view prefix) {
+                u32 target = 0;
+                for (const auto& op : FindOps(module, spv::Op::OpName)) {
+                    if (std::strncmp(reinterpret_cast<const char*>(op.operands + 1),
+                                     prefix.data(), prefix.size()) == 0) {
+                        target = op.operands[0];
+                        break;
+                    }
+                }
+                u32 count = 0;
+                bool inside = false;
+                for (size_t at = 5; target != 0 && at < module.size();) {
+                    const u32 length = module[at] >> 16;
+                    if (length == 0 || at + length > module.size()) {
+                        break;
+                    }
+                    const auto opcode = spv::Op(module[at] & 0xffffu);
+                    if (opcode == spv::Op::OpFunction && length > 2 &&
+                        module[at + 2] == target) {
+                        inside = true;
+                    } else if (opcode == spv::Op::OpFunctionEnd) {
+                        inside = false;
+                    } else if (inside && opcode == spv::Op::OpSelect) {
+                        ++count;
+                    }
+                    at += length;
+                }
+                return count;
+            };
+            ExpectEq(count_select_in(words, "ready_index_image_"), 1u,
+                     "Ready index verify selects the CPU index over the hash result");
+        }
+    }
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        const Spirv::ReadyInfo mode{16, true, false};
+        const std::vector<GcnInst> indexed{direct_sample, end};
+        const bool ok = Generate(indexed, Spirv::Stage::Fragment, words, error,
+                                 nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                                 nullptr, false, nullptr, nullptr, false, 0, &mode);
+        Expect(ok && Validate(words), "Ready hash-only module validates");
+        bool picker = false;
+        for (const auto& op : FindOps(words, spv::Op::OpName)) {
+            picker |= std::strncmp(reinterpret_cast<const char*>(op.operands + 1),
+                                   "ready_index_", 12) == 0;
+        }
+        Expect(!picker, "flag off: no index picker, the hash lookup stays the only path");
+        bool tail_member = false;
+        for (const auto& op : FindOps(words, spv::Op::OpMemberDecorate)) {
+            tail_member |= op.operands[2] == u32(spv::Decoration::Offset) &&
+                           op.operands[3] == 228u;
+        }
+        Expect(!tail_member, "flag off: the push block keeps its 168-byte layout");
+    }
+
+    // Part 4: both flags together. The pickers' fallback hashes the same sharp whose SRT words
+    // the wide reader fills; the two features declare their helpers and entry-block scratch in
+    // the same module, which is where a bad declaration order or a missing reader arm shows up.
+    for (const bool verify : {false, true}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.allow_images = true;
+        mode.verify = verify;
+        mode.srt_direct = true;
+        mode.tsharp_index = true;
+        const std::vector<GcnInst> both{load_tsharp, load_ssharp, srt_sample, end};
+        const bool ok = Generate(both, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "SRT-direct + index module generates: " + error.reason + " " + error.detail);
+        if (!ok) {
+            continue;
+        }
+        Expect(Validate(words), "SRT-direct + index module validates for Vulkan 1.1");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 7u,
+                 "SRT-direct + index: main, word reader, wide reader, two lookups, two pickers");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunctionCall) >= 2, true,
+                 "SRT-direct + index reads through the word and wide readers");
+        bool picker = false;
+        for (const auto& op : FindOps(words, spv::Op::OpName)) {
+            picker |= std::strncmp(reinterpret_cast<const char*>(op.operands + 1),
+                                   "ready_index_", 12) == 0;
+        }
+        Expect(picker, "SRT-direct + index keeps the T#/S# pickers");
+    }
+
+    // The other switches that change the reader share the module with the pickers: the page
+    // cache's entry-block variables and each cost variant must still validate beside them.
+    for (const u32 variant : {0u, 1u, 2u, 3u}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.allow_images = true;
+        mode.page_cache = variant == 0;
+        mode.cost = variant;
+        mode.tsharp_index = true;
+        const std::vector<GcnInst> indexed{load_tsharp, load_ssharp, srt_sample, end};
+        const bool ok = Generate(indexed, Spirv::Stage::Fragment, words, error, nullptr, nullptr,
+                                 64, nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "page-cache/cost + index module generates: " + error.reason + " " +
+                       error.detail);
+        if (ok) {
+            Expect(Validate(words), "page-cache/cost + index module validates for Vulkan 1.1");
+        }
+    }
+
     // Dead s_mov_b32 m0, s16 (prim_mask) in a fragment shader must not trigger ready_ud, whereas
     // actually using s16 in an ALU/export must fail with ready_ud.
     {

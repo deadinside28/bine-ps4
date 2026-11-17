@@ -40,6 +40,8 @@ void PrintCpuSummary() {
         phase_samples[p].exchange(0, std::memory_order_relaxed);
     }
     const u64 nested = post_nested_ticks.exchange(0, std::memory_order_relaxed);
+    const u64 index_ticks = index_push_ticks.exchange(0, std::memory_order_relaxed);
+    const u64 index_samples = index_push_samples.exchange(0, std::memory_order_relaxed);
     const auto part_ns = [&](CpuPart part) {
         return samples[part] != 0 ? ns(totals[part]) / double(samples[part]) : 0.0;
     };
@@ -53,6 +55,11 @@ void PrintCpuSummary() {
                 part_ns(CpuB), (unsigned long long)samples[CpuA],
                 (unsigned long long)samples[CpuPost], (unsigned long long)samples[CpuB],
                 pair_ns(CpuA), pair_ns(CpuPost), pair_ns(CpuB), hz / 1e9);
+    if (index_samples != 0) {
+        std::printf("Ready index push (FillReadyIndexPush): %.0f ns/draw (n %llu)\n",
+                    ns(index_ticks) / double(index_samples),
+                    static_cast<unsigned long long>(index_samples));
+    }
     for (u32 part = 0; part < CpuCount; ++part) {
         if (samples[part] == 0) {
             continue;
