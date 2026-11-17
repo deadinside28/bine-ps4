@@ -816,6 +816,28 @@ bool ReadyVerifyWanted() {
     return on;
 }
 
+bool ReadyPageCacheWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_PAGE_CACHE"); }();
+    return on;
+}
+
+u32 ReadyCostMode() {
+    static const u32 mode = [] {
+        if (!ReadyWanted()) {
+            return 0u;
+        }
+        const char* value = bb_env("BB_V2_READY_COST");
+        if (value == nullptr) {
+            return 0u;
+        }
+        if (std::strcmp(value, "nopage") == 0) return 1u;
+        if (std::strcmp(value, "nophys") == 0) return 2u;
+        if (std::strcmp(value, "nohash") == 0) return 3u;
+        return 0u;
+    }();
+    return mode;
+}
+
 bool ReadyLog() {
     static const bool on = bb_env_on("BB_V2_READY_LOG");
     return on;

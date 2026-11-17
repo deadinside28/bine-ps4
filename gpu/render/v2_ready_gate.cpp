@@ -65,7 +65,11 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
 }
 
 u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify) {
-    const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9);
+    // The page cache and the cost diagnostic change the emitted module, so both are part of the
+    // key (bits 10..13), like allow_images/verify.
+    const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9) |
+                      (u64(ShaderV2::ReadyPageCacheWanted()) << 10) |
+                      (u64(ShaderV2::ReadyCostMode()) << 11);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 
