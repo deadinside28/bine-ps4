@@ -10,6 +10,7 @@
 #include "cp/cp_packets.h"
 #include "gcn/regs.h"
 #include "shim/bb_env.h"
+#include "shim/gnm_record_table.h"
 
 #include <algorithm>
 #include <array>
@@ -422,6 +423,9 @@ struct State {
 std::array<std::atomic<u32>, ITracked> global_value{};
 std::array<std::atomic<u8>, ITracked> global_valid{};
 bool probe_ready_hooks = false; // set once by Init
+/// BB_V2_READY_ADMIT_RECORD: the fold reproduces the scan's InvalidateSh for the two packets
+/// that write shader registers through a pointer. Off: the pass/key capture keeps its old bits.
+bool record_admission_masks = false;
 
 void NoteGlobal(u32 index, u32 value) {
     global_value[index].store(value, std::memory_order_relaxed);
@@ -465,8 +469,6 @@ std::atomic<u32> capture_version{1};
 
 constexpr u32 kCaptureLogEntries = 12288;
 constexpr u32 kCaptureDraws = 1024;
-constexpr u32 kCaptureRecordSlots = 4096;
-constexpr u32 kCaptureRecordProbes = 8;
 constexpr u32 kCaptureEntryWrite = 0xFFFFu; ///< log entry: the low 32 bits are the value
 constexpr u32 kCaptureEntryClear = 0xFFFEu; ///< log entry: CLEAR_STATE (the hardware defaults)
 
@@ -605,10 +607,13 @@ std::atomic<u64> capture_overflow_cbs{0};
 std::atomic<u64> capture_ranges_skipped{0};
 std::atomic<u64> capture_draws{0};
 std::atomic<u64> capture_published{0};
+std::atomic<u64> capture_record_cycles{0}; ///< rdtsc of one compact-record publish
+std::atomic<u64> capture_record_calls{0};
 std::atomic<u64> capture_nested{0};
 std::atomic<u64> capture_nested_draws{0};
 std::atomic<u64> capture_lookup_false{0};
 std::atomic<u64> capture_no_record_other_stamp{0};
+std::atomic<u64> capture_any_stamp_scans{0}; ///< caps the diagnostic full-table scan
 std::atomic<u64> capture_matched_submissions{0};
 std::atomic<u64> capture_publish_full{0};
 // Diagnostics: do the submissions without a capture buffer carry Ready draws at all, and do
@@ -808,9 +813,10 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
         }
         CaptureNoteClear();
         state.Clear();
-    } else if (op == 0x77 || op == 0x5F) { // SET_SH_REG_OFFSET / LOAD_SH_REG
-        // The scan's InvalidateSh: the mirror cannot say which registers these write, so the
-        // recorded valid and lib masks must drop to unknown exactly as the scan's do.
+    } else if (record_admission_masks && (op == 0x77 || op == 0x5F)) {
+        // SET_SH_REG_OFFSET / LOAD_SH_REG: only the record-admission shadow needs the scan's
+        // InvalidateSh here. With the flag off the capture keeps its previous valid bits (the
+        // pass/key consumers did not ask for the scan's mask semantics).
         state.valid.fill(0);
         state.ps_ud_lib = 0;
         state.vs_ud_lib = 0;
@@ -1798,32 +1804,19 @@ void RecordCallImpl(u64 offset, u64 cb, const u64* args, u64 before, u64 after) 
     dcb->last_end = after;
 }
 
-// ---- capture: submission stitching, the record table and the comparison ----------------------
+// ---- capture: submission stitching, the compact record table and the comparison --------------
 
-/// One published full record: the stitched state at a Ready-admitted draw (seqlock per slot).
-struct ReadyRecord {
-    std::atomic<u32> seq{0};
-    u64 packet = 0;
-    u64 stamp = 0;
-    u64 addr = 0;
-    u32 count = 0;
-    u32 kind = 0;
-    u32 op = 0;
-    u32 consumed = 0;
-    State state;
-};
-
-/// Process-lifetime records: the async fold worker publishes until exit, so the table is never
-/// freed by a static destructor that could race it (BB_GNM_READY_CAPTURE_ASYNC).
-ReadyRecord* ready_records = nullptr;
 /// The state the previous submitted command buffer left (submission order, not API order).
 State stitched_context;
 
 struct CaptureStat {
     std::atomic<u64> ready_draws{0}; ///< Ready-admitted draws that reached the GPU thread
-    std::atomic<u64> compared{0};    ///< ... with a capture record
-    std::atomic<u64> no_record{0};   ///< ... whose packet no hooked draw call wrote
-    std::atomic<u64> full{0};        ///< every field equal (a never-written word may be 0)
+    std::atomic<u64> compared{0};    ///< ... with a compact capture record
+    std::atomic<u64> no_record{0};   ///< ... without one
+    std::atomic<u64> no_record_unready{0}; ///< ... the fold saw before the scan decided
+    std::atomic<u64> no_record_unfolded{0}; ///< ... the fold never walked
+    std::atomic<u64> no_record_other_stamp{0}; ///< ... the packet has a record under another stamp
+    std::atomic<u64> full{0};        ///< every admission field equal
     std::atomic<u64> full_strict{0}; ///< every field equal and known (no default-0 assumption)
     std::atomic<u64> group_complete[PGCount];
     std::atomic<u64> words_ok[PGCount];
@@ -1837,7 +1830,7 @@ struct CaptureStat {
 };
 CaptureStat capture_stat;
 
-std::atomic<u64> capture_records_overwritten{0};
+u64 RecordedProgramAddress(const State& state, u32 first);
 
 void ApplyCaptureEntry(State& state, u64 entry) {
     const u32 index = u32(entry >> 32);
@@ -1858,90 +1851,50 @@ void ApplyCaptureEntry(State& state, u64 entry) {
     state.origin[index] = 1;
 }
 
-void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const State& state) {
-    if (!ready_records) {
+/// One compact record per Ready-admitted draw: the admission verdict's inputs and the draw's
+/// own arguments. The full State is not copied (the table holds 262144 slots instead of 4096).
+void PublishCaptureRecord(const CaptureDraw& draw, u64 packet, u64 stamp, const State& state,
+                          bool& refused) {
+    const u64 cost0 = __rdtsc();
+    CaptureRecord record;
+    record.packet = packet;
+    record.stamp = stamp;
+    record.index_addr = draw.addr;
+    record.count = draw.count;
+    record.op = draw.op;
+    record.kind = draw.kind;
+    record.admission.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
+    record.admission.ps_pgm = RecordedProgramAddress(state, ISh);
+    for (u32 i = 0; i < 16; ++i) {
+        if (state.Has(ISh + 4 + i)) {
+            record.admission.ps_ud[i] = state.value[ISh + 4 + i];
+            record.admission.ps_valid |= static_cast<std::uint16_t>(1u << i);
+        }
+        if (state.Has(ISh + kShBlockWords + 4 + i)) {
+            record.admission.vs_ud[i] = state.value[ISh + kShBlockWords + 4 + i];
+            record.admission.vs_valid |= static_cast<std::uint16_t>(1u << i);
+        }
+    }
+    record.admission.ps_lib = state.ps_ud_lib;
+    record.admission.vs_lib = state.vs_ud_lib;
+    const bool published = RecordTable::Publish(record);
+    capture_record_cycles.fetch_add(__rdtsc() - cost0, std::memory_order_relaxed);
+    capture_record_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!published) {
+        refused = true;
+        capture_publish_full.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    u32 slot = u32(Mix(packet ^ (stamp * 0x9E3779B97F4A7C15ull))) & (kCaptureRecordSlots - 1);
-    for (u32 probe = 0; probe < kCaptureRecordProbes; ++probe) {
-        ReadyRecord& record = ready_records[slot];
-        const u32 seq = record.seq.load(std::memory_order_relaxed);
-        if ((seq & 1) == 0 && record.packet != 0 && record.consumed == 0 &&
-            (record.packet != packet || record.stamp != stamp)) {
-            capture_records_overwritten.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (seq & 1) {
-            slot = (slot + 1) & (kCaptureRecordSlots - 1);
-            continue;
-        }
-        record.seq.store(seq + 1, std::memory_order_relaxed);
-        record.packet = packet;
-        record.stamp = stamp;
-        record.addr = draw.addr;
-        record.count = draw.count;
-        record.kind = draw.kind;
-        record.op = draw.op;
-        record.consumed = 0;
-        record.state = state;
-        record.seq.store(seq + 2, std::memory_order_release);
-        capture_published.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    capture_publish_full.fetch_add(1, std::memory_order_relaxed);
+    capture_published.fetch_add(1, std::memory_order_relaxed);
 }
 
-/// Diagnostics only: a record with this packet address under any stamp (a key or a re-use
-/// mismatch rather than a missing draw call).
-bool FindCaptureRecordAnyStamp(u64 packet) {
-    if (!ready_records) {
-        return false;
-    }
-    for (u32 slot = 0; slot < kCaptureRecordSlots; ++slot) {
-        const ReadyRecord& record = ready_records[slot];
-        if (record.packet == packet && record.seq.load(std::memory_order_acquire) != 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool FindCaptureRecord(u64 packet, u64 stamp, ReadyRecord& out) {
-    if (!ready_records) {
-        return false;
-    }
-    u32 slot = u32(Mix(packet ^ (stamp * 0x9E3779B97F4A7C15ull))) & (kCaptureRecordSlots - 1);
-    for (u32 probe = 0; probe < kCaptureRecordProbes; ++probe) {
-        ReadyRecord& record = ready_records[slot];
-        const u32 first = record.seq.load(std::memory_order_acquire);
-        if (first & 1) {
-            slot = (slot + 1) & (kCaptureRecordSlots - 1);
-            continue;
-        }
-        if (record.packet == packet && record.stamp == stamp) {
-            out.packet = record.packet;
-            out.stamp = record.stamp;
-            out.addr = record.addr;
-            out.count = record.count;
-            out.kind = record.kind;
-            out.op = record.op;
-            out.state = record.state;
-            if (record.seq.load(std::memory_order_acquire) == first) {
-                record.consumed = 1;
-                return true;
-            }
-        }
-        slot = (slot + 1) & (kCaptureRecordSlots - 1);
-    }
-    return false;
-}
-
-/// One word of a capture record against the command processor's register file. A word no
-/// submission ever wrote is unknown: it counts as a match only where the hardware also has the
-/// reset value 0 (`strict` stays false), the same default rule the stage 0 probe used.
-bool CheckCaptureWord(const State& state, u32 index, const u32* regs, u32 group, bool& ok,
+/// One admission word of a compact record against the command processor's register file. A
+/// word no submission ever wrote is unknown: it counts as a match only where the hardware also
+/// has the reset value 0 (`strict` stays false), the same default rule the probe used.
+bool CheckCaptureWord(bool has, u32 recorded, u32 index, const u32* regs, u32 group, bool& ok,
                       bool& strict) {
     const u32 actual = regs[TrackedWord(index)];
-    if (!state.Has(index)) {
+    if (!has) {
         if (actual == 0) {
             capture_stat.words_default[group].fetch_add(1, std::memory_order_relaxed);
             strict = false;
@@ -1953,7 +1906,7 @@ bool CheckCaptureWord(const State& state, u32 index, const u32* regs, u32 group,
         strict = false;
         return false;
     }
-    if (state.value[index] != actual) {
+    if (recorded != actual) {
         capture_stat.words_mismatch[group].fetch_add(1, std::memory_order_relaxed);
         capture_stat.word_mismatch[index].fetch_add(1, std::memory_order_relaxed);
         ok = false;
@@ -1963,6 +1916,19 @@ bool CheckCaptureWord(const State& state, u32 index, const u32* regs, u32 group,
     capture_stat.words_ok[group].fetch_add(1, std::memory_order_relaxed);
     return true;
 }
+
+u64 ProgramAddressFromRegs(const u32* regs, u32 first) {
+    const u64 lo = u64(regs[TrackedWord(first)]);
+    const u64 hi = u64(regs[TrackedWord(first + 1)] & 0xFFu);
+    return (lo | (hi << 32)) << 8;
+}
+
+/// Diagnostics only: a record with this packet address under any stamp (a key or a re-use
+/// mismatch rather than a missing draw call). Scans the table; call for a few misses.
+bool FindCaptureRecordAnyStamp(u64 packet) {
+    return RecordTable::FindAnyStamp(packet);
+}
+
 
 // ---- v2 capture: the hook learns the written block and the draw calls' packets -----------------
 std::atomic<u64> capture_gen_serial{0};
@@ -2130,9 +2096,12 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
 
 // ---- v2 capture: the submission folds the call-written stream ---------------------------------
 
+struct SubmissionPublish;
+
 void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
-                      bool executed, const u8* read_base, u64 guest_base);
+                      bool executed, const u8* read_base, u64 guest_base,
+                      SubmissionPublish* published = nullptr);
 
 /// The register the program address of a stage is built from: SPI_SHADER_PGM_LO/HI, 40 bits of
 /// 256-byte units (the same encoding as Gcn::ShaderProgram::Address).
@@ -2312,69 +2281,87 @@ void PublishPassEvent(const PassEvent& event) {
     pass_events_published.fetch_add(1, std::memory_order_relaxed);
 }
 
-void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* regs) {
+void CompareCaptureDraw(const CaptureRecord& record, const u32* words, const u32* regs) {
     capture_stat.compared.fetch_add(1, std::memory_order_relaxed);
-    const State& state = record.state;
+    const BbResources::RecordedDrawState& admission = record.admission;
     bool full = true;
     bool strict = true;
-    const u32 color_target_mask = regs[TrackedWord(ITargetMask)];
-    for (u32 group = 0; group < PGCount; ++group) {
-        if (group == PGDrawArgs) {
-            bool ok = true;
-            bool ok_strict = true;
-            capture_stat.args_checked.fetch_add(1, std::memory_order_relaxed);
-            if (record.kind == 1 && record.op == 0x2D &&
-                record.count != words[1]) { // DRAW_INDEX_AUTO: count
-                ok = false;
-            }
-            if (record.kind == 2 && record.op == 0x27) { // drawIndex: count and address
-                if (record.count != words[4]) {
-                    ok = false;
-                }
-                if ((record.addr & ~u64(1)) != (u64(words[2]) | (u64(words[3]) << 32))) {
-                    ok = false;
-                }
-            }
-            if (record.kind == 3 && record.op == 0x27 && record.count != words[4]) {
-                ok = false; // drawIndex with copied indices: the count the call passed
-            }
-            // VGT_NUM_INDICES as the folded stream has it against the command processor's word.
-            CheckCaptureWord(state, IVgt + 5, regs, PGDrawArgs, ok, ok_strict);
-            if (!ok) {
-                capture_stat.args_bad.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (!ok || !ok_strict) {
-                strict = false;
-            }
-            if (!ok) {
-                full = false;
-            } else {
-                capture_stat.group_complete[PGDrawArgs].fetch_add(1, std::memory_order_relaxed);
-            }
-            continue;
-        }
+    { // The two program addresses the admission derives the stage hashes from.
         bool ok = true;
         bool ok_strict = true;
-        for (const ProbeRange& range : kProbeRanges[group]) {
-            for (u32 i = 0; i < range.count; ++i) {
-                const u32 index = range.first + i;
-                if (group == PGColorTargets && index >= IColor && index < IColor + kColorTracked) {
-                    // Only targets enabled by the draw's target mask affect the recording.
-                    const u32 slot = (index - IColor) / kColorRegs;
-                    if (((color_target_mask >> slot) & 1u) == 0) {
-                        continue;
-                    }
+        const auto check_pgm = [&](u64 recorded, u32 first) {
+            const u64 actual = ProgramAddressFromRegs(regs, first);
+            if (recorded == 0) {
+                if (actual == 0) {
+                    capture_stat.words_default[PGProgram].fetch_add(1, std::memory_order_relaxed);
+                    ok_strict = false;
+                    return;
                 }
-                CheckCaptureWord(state, index, regs, group, ok, ok_strict);
+                capture_stat.words_unknown[PGProgram].fetch_add(1, std::memory_order_relaxed);
+                ok = false;
+                ok_strict = false;
+                return;
             }
-        }
-        if (ok) {
-            capture_stat.group_complete[group].fetch_add(1, std::memory_order_relaxed);
-        } else {
+            if (recorded != actual) {
+                capture_stat.words_mismatch[PGProgram].fetch_add(1, std::memory_order_relaxed);
+                ok = false;
+                ok_strict = false;
+                return;
+            }
+            capture_stat.words_ok[PGProgram].fetch_add(1, std::memory_order_relaxed);
+        };
+        check_pgm(admission.ps_pgm, ISh);
+        check_pgm(admission.vs_pgm, ISh + kShBlockWords);
+        if (!ok) {
             full = false;
+        } else {
+            capture_stat.group_complete[PGProgram].fetch_add(1, std::memory_order_relaxed);
         }
         if (!ok_strict) {
             strict = false;
+        }
+    }
+    { // Both stages' user data: the words the verdict resolves T#/S# from.
+        bool ok = true;
+        bool ok_strict = true;
+        for (u32 i = 0; i < 16; ++i) {
+            CheckCaptureWord((admission.ps_valid >> i) & 1u, admission.ps_ud[i], ISh + 4 + i, regs,
+                             PGUserData, ok, ok_strict);
+            CheckCaptureWord((admission.vs_valid >> i) & 1u, admission.vs_ud[i],
+                             ISh + kShBlockWords + 4 + i, regs, PGUserData, ok, ok_strict);
+        }
+        if (!ok) {
+            full = false;
+        } else {
+            capture_stat.group_complete[PGUserData].fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!ok_strict) {
+            strict = false;
+        }
+    }
+    { // The draw's own arguments the libGnm call passed against the submitted packet.
+        bool ok = true;
+        capture_stat.args_checked.fetch_add(1, std::memory_order_relaxed);
+        if (record.kind == 1 && record.op == 0x2D &&
+            record.count != words[1]) { // DRAW_INDEX_AUTO: count
+            ok = false;
+        }
+        if (record.kind == 2 && record.op == 0x27) { // drawIndex: count and address
+            if (record.count != words[4]) {
+                ok = false;
+            }
+            if ((record.index_addr & ~u64(1)) != (u64(words[2]) | (u64(words[3]) << 32))) {
+                ok = false;
+            }
+        }
+        if (record.kind == 3 && record.op == 0x27 && record.count != words[4]) {
+            ok = false; // drawIndex with copied indices: the count the call passed
+        }
+        if (!ok) {
+            capture_stat.args_bad.fetch_add(1, std::memory_order_relaxed);
+            full = false;
+        } else {
+            capture_stat.group_complete[PGDrawArgs].fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (full) {
@@ -2385,8 +2372,14 @@ void CompareCaptureDraw(const ReadyRecord& record, const u32* words, const u32* 
     }
 }
 
+struct SubmissionPublish {
+    std::uint64_t draws = 0;
+    std::uint64_t records = 0;
+    bool refused = false;
+};
+
 void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready,
-                      ReadyLookup ready_lookup) {
+                      ReadyLookup ready_lookup, SubmissionPublish* published) {
     CaptureDraw draw;
     draw.packet = packet;
     draw.op = u16(op);
@@ -2397,11 +2390,23 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
     } else {
         capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
     }
+    if (published != nullptr) {
+        ++published->draws;
+    }
     capture_draws.fetch_add(1, std::memory_order_relaxed);
     capture_v2_draws.fetch_add(1, std::memory_order_relaxed);
     if (ready) {
-        PublishCaptureRecord(draw, packet, stamp, gen.state);
+        bool refused = false;
+        PublishCaptureRecord(draw, packet, stamp, gen.state, refused);
+        if (published != nullptr) {
+            if (refused) {
+                published->refused = true;
+            } else {
+                ++published->records;
+            }
+        }
     } else {
+        RecordTable::NoteUnready(packet, stamp);
         capture_lookup_false.fetch_add(1, std::memory_order_relaxed);
         const u64 lshown = capture_v2_lookup_shown.fetch_add(1, std::memory_order_relaxed);
         if (lshown < 8 || (lshown >= 20000 && lshown < 20008)) {
@@ -2419,7 +2424,8 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
 
 void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
-                      bool executed, const u8* read_base = nullptr, u64 guest_base = 0) {
+                      bool executed, const u8* read_base, u64 guest_base,
+                      SubmissionPublish* published) {
     // The words of the submitted buffer may live in the command processor's copy: packet
     // addresses stay guest addresses, the bytes are read at read_base + (address - guest_base).
     const auto read_at = [&](u64 at) {
@@ -2438,7 +2444,8 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             while (gen.extra_pos < gen.extra_count && gen.extras[gen.extra_pos].at <= at) {
                 const CaptureExtra extra = gen.extras[gen.extra_pos++];
                 FoldCaptureRange(gen, extra.begin, extra.end, publish_lo, publish_hi, stamp,
-                                 ready_lookup, false, depth + 1, false, read_base, guest_base);
+                                 ready_lookup, false, depth + 1, false, read_base, guest_base,
+                                 published);
                 capture_v2_extra_folds.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -2476,7 +2483,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             if (called >= 0x10000 && called_dwords >= 2 && called_dwords <= (1u << 20)) {
                 const u64 called_end = called + u64(called_dwords) * 4;
                 FoldCaptureRange(gen, called, called_end, called, called_end, stamp, ready_lookup,
-                                 false, depth + 1, executed);
+                                 false, depth + 1, executed, nullptr, 0, published);
                 capture_v2_indirect.fetch_add(1, std::memory_order_relaxed);
             }
             if ((packet[3] & (1u << 20)) != 0) { // chain: the rest of this buffer never runs
@@ -2504,7 +2511,7 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
         if (IsDraw(op)) {
             const bool ready = ready_lookup != nullptr && ready_lookup(at, stamp);
             if (at >= publish_lo && at < publish_hi) {
-                PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup);
+                PublishCaptureAt(gen, at, op, stamp, ready, ready_lookup, published);
             }
             if (executed) {
                 PublishPassDraw(gen.state, at, stamp, op,
@@ -2518,8 +2525,25 @@ void FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
     }
 }
 
-CaptureGen* FindCaptureGenForSubmit(u64 lo, u64 hi) {
+/// Why a submission found no capture generation. `NoUsedBuffer` means no command buffer of the
+/// submission ever reached a hooked call (the initial load or a buffer the game filled without
+/// libGnm); `NoOverlap` a live generation that does not cover the submitted range (the hook
+/// wrote a different buffer); `AlreadyFolded` a generation whose cursor is past this start (the
+/// same generation was submitted twice). None of these loses a record: the fold walks the
+/// submitted words and publishes records anyway; only markers and deferred blocks are missing.
+enum class SubmitMiss : u32 {
+    None = 0,
+    NoUsedBuffer,
+    NoOverlap,
+    AlreadyFolded,
+};
+
+std::atomic<u64> capture_submit_miss_reason[4];
+
+CaptureGen* FindCaptureGenForSubmit(u64 lo, u64 hi, SubmitMiss* miss = nullptr) {
     CaptureGen* best = nullptr;
+    bool saw_overlap = false;
+    bool saw_folded = false;
     for (DcbState& dcb : dcbs) {
         if (dcb.used.load(std::memory_order_acquire) == 0) {
             continue;
@@ -2528,13 +2552,21 @@ CaptureGen* FindCaptureGenForSubmit(u64 lo, u64 hi) {
             if (!gen.used || gen.hi < lo || gen.lo > hi) {
                 continue;
             }
+            saw_overlap = true;
             if (gen.started && gen.cursor > lo + 8) { // already folded past this buffer's start
+                saw_folded = true;
                 continue;
             }
             if (best == nullptr || gen.generation > best->generation) {
                 best = &gen;
             }
         }
+    }
+    if (miss != nullptr) {
+        *miss = best != nullptr ? SubmitMiss::None
+                : saw_folded      ? SubmitMiss::AlreadyFolded
+                : saw_overlap     ? SubmitMiss::NoOverlap
+                                  : SubmitMiss::NoUsedBuffer;
     }
     return best;
 }
@@ -2591,10 +2623,14 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
         // threads by the worker. Every queued submission counts here, so "matched" equals
         // "submissions" in the report; the fold itself is the submitted words.
         capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
-    } else if (FindCaptureGenForSubmit(lo, hi) != nullptr) {
-        capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
     } else {
-        capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
+        SubmitMiss miss = SubmitMiss::None;
+        if (FindCaptureGenForSubmit(lo, hi, &miss) != nullptr) {
+            capture_matched_submissions.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            capture_submit_misses.fetch_add(1, std::memory_order_relaxed);
+            capture_submit_miss_reason[u32(miss)].fetch_add(1, std::memory_order_relaxed);
+        }
     }
     CaptureGen fold;
     fold.base = lo;
@@ -2603,9 +2639,13 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     fold.cursor = lo;
     fold.started = true;
     fold.state = stitched_context;
+    SubmissionPublish published;
     FoldCaptureRange(fold, lo, hi, lo, hi, stamp, ready_lookup, false, 0, true,
-                     reinterpret_cast<const u8*>(words), lo);
+                     reinterpret_cast<const u8*>(words), lo, &published);
     stitched_context = fold.state;
+    RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.draws, 0xFFFFFFFFu)),
+                                u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
+                                published.refused);
     capture_v2_folds.fetch_add(1, std::memory_order_relaxed);
     capture_submit_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
 }
@@ -2757,19 +2797,34 @@ void ReportCapture(double tsc_hz) {
     const u64 overflow = capture_overflow_cbs.exchange(0);
     const u64 base_bad = capture_base_bad.exchange(0);
     const u64 publish_full = capture_publish_full.exchange(0);
-    const u64 overwritten = capture_records_overwritten.exchange(0);
+    const RecordTable::Stats records = RecordTable::TakeStats();
+    const u64 no_record_unready = capture_stat.no_record_unready.exchange(0);
+    const u64 no_record_unfolded = capture_stat.no_record_unfolded.exchange(0);
+    const u64 no_record_other_stamp = capture_no_record_other_stamp.exchange(0);
     const auto pct = [&](u64 n) { return ready ? 100.0 * double(n) / double(ready) : 0.0; };
     std::printf("Gnm Ready capture: %llu submissions (%llu matched), %llu draws recorded, %llu "
-                "published, %llu Ready draws at the GPU thread: %llu compared (%.1f%% with a "
-                "record), %llu full state (%.1f%%), %llu all known (%.1f%%), %llu without a capture "
-                "record (%llu of those had one under another stamp)\n",
+                "published, %llu Ready draws at the GPU thread: %llu compared (%.2f%% with a "
+                "record), %llu admission fields equal (%.2f%%), %llu all known (%.2f%%), %llu "
+                "without a capture record (%llu of those had one under another stamp)\n",
                 (unsigned long long)submissions,
                 (unsigned long long)capture_matched_submissions.exchange(0),
                 (unsigned long long)draws, (unsigned long long)capture_published.exchange(0),
                 (unsigned long long)ready, (unsigned long long)compared, pct(compared),
                 (unsigned long long)full, pct(full), (unsigned long long)full_strict,
                 pct(full_strict), (unsigned long long)no_record,
-                (unsigned long long)capture_no_record_other_stamp.exchange(0));
+                (unsigned long long)no_record_other_stamp);
+    std::printf("  record table: %llu slots (%llu grows), published %llu, consumed %llu, "
+                "OVERWRITTEN UNREAD %llu, refused %llu; submissions noted %llu, uncaptured %llu; "
+                "draws not Ready at fold %llu\n",
+                (unsigned long long)records.slots, (unsigned long long)records.grows,
+                (unsigned long long)records.published, (unsigned long long)records.consumed,
+                (unsigned long long)records.overwritten_unread, (unsigned long long)records.refused,
+                (unsigned long long)records.submissions, (unsigned long long)records.uncaptured,
+                (unsigned long long)records.unready);
+    std::printf("  no record by reason: not Ready at fold %llu, never folded %llu (another stamp "
+                "%llu); refused publishes %llu\n",
+                (unsigned long long)no_record_unready, (unsigned long long)no_record_unfolded,
+                (unsigned long long)no_record_other_stamp, (unsigned long long)publish_full);
     std::printf("  hook calls: %llu nested skipped (%llu of them draws); submit-time Ready lookup "
                 "false for %llu draws\n",
                 (unsigned long long)capture_nested.exchange(0),
@@ -2813,23 +2868,39 @@ void ReportCapture(double tsc_hz) {
                     ns_call, (unsigned long long)hook_calls, hook_us, (unsigned long long)queue_jobs,
                     queue_ns, queue_us, submit_us, hook_us + queue_us + (queue_jobs ? 0.0 : submit_us),
                     (unsigned long long)capture_wait_timeouts.load(std::memory_order_relaxed));
+        const u64 record_calls = capture_record_calls.exchange(0);
+        const u64 record_cycles = capture_record_cycles.exchange(0);
+        const double record_ns =
+            record_calls ? double(record_cycles) / double(record_calls) / tsc_hz * 1e9 : 0.0;
+        const double record_us = draws ? double(record_cycles) / double(draws) / tsc_hz * 1e6 : 0.0;
+        std::printf("  record publish: %.1f ns per record (%llu records), fold thread %.3f us/draw\n",
+                    record_ns, (unsigned long long)record_calls, record_us);
     } else {
         std::printf("  cost: not measured yet\n");
     }
-    std::printf("  chain: %llu submissions without a record, %llu resubmitted, %llu records past "
+    const u64 miss_nobuf =
+        capture_submit_miss_reason[u32(SubmitMiss::NoUsedBuffer)].exchange(0);
+    const u64 miss_nooverlap =
+        capture_submit_miss_reason[u32(SubmitMiss::NoOverlap)].exchange(0);
+    const u64 miss_folded =
+        capture_submit_miss_reason[u32(SubmitMiss::AlreadyFolded)].exchange(0);
+    std::printf("  chain: %llu submissions without a capture generation (no live generation "
+                "%llu, no overlap %llu, already folded %llu; records are still folded from the "
+                "submitted words), %llu resubmitted, %llu records past "
                 "the buffer end, %llu overflowed buffers, %llu begin-pointer reads failed, "
-                "%llu records published past the table, %llu overwritten unread, %llu call ranges "
+                "%llu records published past the table, %llu call ranges "
                 "not folded\n",
-                (unsigned long long)misses, (unsigned long long)resubmits,
+                (unsigned long long)misses, (unsigned long long)miss_nobuf,
+                (unsigned long long)miss_nooverlap, (unsigned long long)miss_folded,
+                (unsigned long long)resubmits,
                 (unsigned long long)overrun, (unsigned long long)overflow,
                 (unsigned long long)base_bad, (unsigned long long)publish_full,
-                (unsigned long long)overwritten,
                 (unsigned long long)capture_ranges_skipped.exchange(0));
     const u64 args_checked = capture_stat.args_checked.exchange(0);
     const u64 args_bad = capture_stat.args_bad.exchange(0);
-    std::printf("  draw args: %llu draws checked against the packet and VGT_NUM_INDICES, %llu differ\n",
+    std::printf("  draw args: %llu draws checked against the packet, %llu differ\n",
                 (unsigned long long)args_checked, (unsigned long long)args_bad);
-    for (u32 group = 0; group < PGCount; ++group) {
+    for (ProbeGroup group : {PGProgram, PGUserData, PGDrawArgs}) {
         const u64 complete = capture_stat.group_complete[group].exchange(0);
         const u64 ok = capture_stat.words_ok[group].exchange(0);
         const u64 def = capture_stat.words_default[group].exchange(0);
@@ -3003,6 +3074,7 @@ void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 s
     u32 pos = 0;
     u64 local_published = 0;
     u64 local_false = 0;
+    bool local_refused = false;
     for (u32 d = 0; d < draw_count; ++d) {
         const CaptureDraw& draw = found->draws[d];
         const u32 upto = draw.log_pos <= log_count ? draw.log_pos : log_count;
@@ -3018,8 +3090,13 @@ void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 s
         // Only draws the Ready admission published can ever be compared; materializing the
         // others would copy a full state per draw for nothing.
         if (ready_lookup != nullptr && ready_lookup(packet, stamp)) {
-            PublishCaptureRecord(draw, packet, stamp, ctx);
-            ++local_published;
+            bool refused = false;
+            PublishCaptureRecord(draw, packet, stamp, ctx, refused);
+            if (refused) {
+                local_refused = true;
+            } else {
+                ++local_published;
+            }
         } else {
             ++local_false;
             const u64 failed = capture_lookup_false.fetch_add(1, std::memory_order_relaxed);
@@ -3042,6 +3119,8 @@ void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 s
             }
         }
     }
+    RecordTable::NoteSubmission(stamp, draw_count, u32(std::min<u64>(local_published, 0xFFFFFFFFu)),
+                                local_refused);
     if (ready_lookup != nullptr) {
         const SubmissionDraws sd = ScanSubmissionDraws(guest_dcb, dwords, stamp, ready_lookup);
         diag_matched_ready_in_buffer.fetch_add(sd.ready, std::memory_order_relaxed);
@@ -3402,8 +3481,7 @@ void Init(unsigned char* image, std::uint64_t size) {
         capture_version.store(capture_v1 ? 1 : 2, std::memory_order_relaxed);
         capture_enabled.store(true, std::memory_order_relaxed);
         capture_async.store(bb_env_on("BB_GNM_READY_CAPTURE_ASYNC"), std::memory_order_relaxed);
-        delete[] ready_records;
-        ready_records = new ReadyRecord[kCaptureRecordSlots]();
+        RecordTable::Reset();
         // The words CLEAR_STATE restores come from the command processor's own defaults, not
         // from a second hand-written table.
         const auto defaults = std::make_unique<Gcn::Regs>();
@@ -3414,6 +3492,7 @@ void Init(unsigned char* image, std::uint64_t size) {
     }
     ready_probe.store(probe_on, std::memory_order_relaxed);
     probe_ready_hooks = probe_on;
+    record_admission_masks = AdmitWanted();
     snapshot_count = probe_on ? kSnapshotCountProbe : kSnapshotCountShadow;
     snapshot_mask = snapshot_count - 1;
     snapshots = std::make_unique<Snapshot[]>(snapshot_count);
@@ -3511,6 +3590,11 @@ void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t gu
 }
 
 void WaitSubmission(std::uint64_t stamp) {
+    // Everything of a lower stamp was decoded: its records can never be asked for again, so
+    // their slots are reusable (bounded table, the decoder may lag several submissions).
+    if (stamp != 0) {
+        RecordTable::RetireBefore(stamp);
+    }
     WaitForFoldedSubmission(stamp);
 }
 
@@ -3530,12 +3614,18 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
             return;
         }
         capture_stat.ready_draws.fetch_add(1, std::memory_order_relaxed);
-        ReadyRecord record;
-        if (FindCaptureRecord(packet, submit_stamp, record)) {
+        CaptureRecord record;
+        if (RecordTable::Find(packet, submit_stamp, record)) {
             CompareCaptureDraw(record, words, reg_array);
         } else {
             capture_stat.no_record.fetch_add(1, std::memory_order_relaxed);
-            if (FindCaptureRecordAnyStamp(packet)) {
+            if (RecordTable::WasUnready(packet, submit_stamp)) {
+                capture_stat.no_record_unready.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                capture_stat.no_record_unfolded.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (capture_any_stamp_scans.fetch_add(1, std::memory_order_relaxed) < 8 &&
+                FindCaptureRecordAnyStamp(packet)) {
                 capture_no_record_other_stamp.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -3999,8 +4089,7 @@ void Reset() {
     probe_ready_hooks = false;
     snapshots = std::make_unique<Snapshot[]>(snapshot_count);
     capture_enabled.store(false, std::memory_order_relaxed);
-    delete[] ready_records; // tests never start the async worker
-    ready_records = nullptr;
+    RecordTable::Reset(); // tests never start the async worker
     stitched_context = State{};
     for (DcbState& dcb : dcbs) {
         dcb.used.store(0, std::memory_order_relaxed);
