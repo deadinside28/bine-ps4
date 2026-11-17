@@ -44,6 +44,12 @@ enum class RegStatus : u8 {
 struct ReadyRegisterResult {
     RegStatus status = RegStatus::Missing;
     u64 required_seq = 0;
+    /// The render-target image the T# was tagged with in the registration table, as index + 1
+    /// (0: the key has no tagged image). The by-value registry keys the memo's write generation
+    /// on it, so a write to another target does not stale this answer.
+    u32 image_tag = 0;
+    /// The tagged image's write generation at this call; the memo is valid while it is unchanged.
+    u64 image_gen = 0;
 };
 
 struct ReadyVerifyMiss {
@@ -88,12 +94,12 @@ void Shutdown() noexcept;
 [[nodiscard]] u64 PublishedSeq() noexcept;
 [[nodiscard]] bool IsPublishedSeqCovered(u64 required_seq) noexcept;
 [[nodiscard]] u64 InvalidationEpoch() noexcept;
-/// I1: a written render target invalidates the by-value registry's registration memo. Bumped in
-/// NoteWrittenTarget when a new image id enters the written set and in
-/// CollectModifiedRegisteredImages (the table is then republished).
-[[nodiscard]] u64 WrittenTargetsGen() noexcept;
-/// The admission/registration sequence: changes whenever a new T#/S# is queued or a dirty
-/// bucket gets its first sequence. A memo recorded at another sequence is not reused.
+// I1: a written render target stales the by-value registry's memos of the T#s tagged with that
+// image, and only those (NoteWrittenTarget bumps the image's write generation, which
+// PreRegisterImageSlot returns with the answer).
+
+/// The admission/registration sequence: changes whenever a new T#/S# is queued or a dirty bucket
+/// gets its first sequence. A memo recorded at another sequence is not reused.
 [[nodiscard]] u64 RegistrationSeq() noexcept;
 [[nodiscard]] bool ContextUnavailable() noexcept;
 [[nodiscard]] bool HasPendingAdmissions() noexcept;

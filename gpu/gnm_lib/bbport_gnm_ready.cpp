@@ -1139,9 +1139,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                         ? BbResources::ReadyValues::CaptureValueEpoch()
                         : BbResources::ReadyValues::ValueEpoch{};
                 const auto res = Vulkan::V2Ready::PreRegisterImageSlot(dwords, spec_key);
-                BbResources::ReadyValues::ShadowImageMemo(
-                    dwords, slot.binding.usage, v.force_degamma, ValueStatusOf(res.status),
-                    res.required_seq, memo_epoch);
+                BbResources::ReadyValues::MemoFill fill;
+                fill.status = ValueStatusOf(res.status);
+                fill.required_seq = res.required_seq;
+                fill.image_tag = res.image_tag;
+                fill.image_gen = res.image_gen;
+                fill.epoch = memo_epoch;
+                BbResources::ReadyValues::ShadowImageMemo(dwords, slot.binding.usage,
+                                                          v.force_degamma, fill);
                 if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
                     res.status != Vulkan::V2Ready::RegStatus::Pending) {
                     note_reject(RejectReason::Register);
@@ -1176,9 +1181,12 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                         ? BbResources::ReadyValues::CaptureValueEpoch()
                         : BbResources::ReadyValues::ValueEpoch{};
                 const auto res = Vulkan::V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
+                BbResources::ReadyValues::MemoFill sampler_fill;
+                sampler_fill.status = ValueStatusOf(res.status);
+                sampler_fill.required_seq = res.required_seq;
+                sampler_fill.epoch = sampler_epoch;
                 BbResources::ReadyValues::ShadowSamplerMemo(
-                    raw4, slot.binding.usage, slot.binding.sampler_edits,
-                    ValueStatusOf(res.status), res.required_seq, sampler_epoch);
+                    raw4, slot.binding.usage, slot.binding.sampler_edits, sampler_fill);
                 if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
                     res.status != Vulkan::V2Ready::RegStatus::Pending) {
                     note_reject(RejectReason::Register);

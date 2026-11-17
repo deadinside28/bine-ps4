@@ -11,6 +11,7 @@
 #include "common/assert.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
+#include "resources/ready_value_epoch.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
@@ -402,6 +403,9 @@ void ReleaseView(u64 view_id) {
     // never sampled) must not wipe every v2 binding memo for the next frame.
     if (ReleaseViewLocked(s, view_id)) {
         g_release_epoch.fetch_add(1, std::memory_order_relaxed);
+        // The Ready registry's memos hold bindless indices: a released slot invalidates them,
+        // and its memo stamp carries that (the memo hit does not read the release epoch).
+        BbResources::ReadyValues::NoteMemoEpoch();
     }
 }
 
@@ -434,6 +438,7 @@ void ReleaseSampler(vk::Sampler sampler) {
         s.samplers->ReleaseKey(HandleBits(sampler), s.tick.load(std::memory_order_relaxed));
     if (index != InvalidIndex) {
         g_release_epoch.fetch_add(1, std::memory_order_relaxed);
+        BbResources::ReadyValues::NoteMemoEpoch();
         WriteSampler(s, index, s.fallback_sampler);
     }
 }
