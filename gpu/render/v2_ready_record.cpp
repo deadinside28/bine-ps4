@@ -34,9 +34,11 @@ void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push
     static_assert(sizeof(push) == sizeof(batch.words));
     std::memcpy(batch.words.data(), &push, sizeof(push));
     // BB_V2_READY_TSHARP_INDEX: the flag-off range stops at the base block, exactly as before.
-    const u32 word_count = IndexUsable()
-                               ? u32(sizeof(batch.words) / 4)
-                               : Shader::AbiV2::ReadyBasePushBytes / 4;
+    // BB_V2_READY_FLAT_ROOTS adds members 28..29 on top of the index block.
+    const u32 word_count = FlatRootsUsable()
+                               ? Shader::AbiV2::ReadyFlatPushBytes / 4
+                               : IndexUsable() ? Shader::AbiV2::ReadyIndexPushBytes / 4
+                                               : Shader::AbiV2::ReadyBasePushBytes / 4;
     const std::array<u32, 4> ends{0, 16, 32, word_count};
     for (u32 block = 0; block < 3; ++block) {
         const u32 first = ends[block], count = ends[block + 1] - first;
