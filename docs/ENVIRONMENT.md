@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (324)
+## Tuning (325)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -597,7 +597,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_NATIVE_ONLY` | =1: native Gnm observers without checksum analysis |
 | `BB_GNM_OBSERVE` | =1: submitted command buffers checked against the hooked API calls' packets |
 | `BB_GNM_RACE_STACKS` | =1: call stacks of racing Gnm command buffer writers |
-| `BB_GNM_READY_CAPTURE` | =shadow: record each draw as a delta of its command buffer on the game thread, stitch the deltas in submission order at submit and compare the full record with the PM4 state at every Ready-admitted draw (off by default, no cost) |
+| `BB_GNM_READY_CAPTURE` | =shadow: record each Ready-admitted draw as a compact admission record (both stages' programs and user data with their valid/libGnm masks, the draw's arguments) stitched from its command buffer in submission order, and compare it with the PM4 state at the draw; the table grows with the in-flight window and never overwrites an unread live record (off by default, no cost) |
 | `BB_GNM_READY_CAPTURE_ASYNC` | =1: queue the submission's command buffer and stitch it on the capture's worker thread; the game thread only enqueues (needs BB_GNM_READY_CAPTURE=shadow) |
 | `BB_GNM_READY_CAPTURE_KEY` | =shadow: the Ready record also carries the missing key registers, the draw's arguments, the admitted stages' fetch spec/flags/MRT mask and the port's ordered-task positions; the GraphicsPipelineKey rebuilt from the record is compared with stage B's pipeline key field by field (also turns the pass record on; off by default) |
 | `BB_GNM_READY_CAPTURE_PASS` | =shadow: join the recorded draws and stream events with stage B by packet address and submission stamp and report the pass boundaries, pass signatures and pipeline keys both sides would cut (also turns the capture on; off by default) |
