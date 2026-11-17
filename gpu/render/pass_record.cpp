@@ -154,11 +154,8 @@ struct PassSlot {
     std::atomic<bool> has_clear{false}; ///< CLEAR_STATE inside the pass (S3 does not replay it)
     // ---- BB_PASS_RECORD_SKIP: the pin and the stage A per-draw register deltas -----------------
     std::atomic<bool> pinned{false};
-    bool replaying = false; ///< skip_mutex: the replay started; the drawing order is committed
-    bool skip_stop = false; ///< skip_mutex: a port task truncated the pass; no more skips
     u32 skip_draws = 0;     ///< draws stage A skipped (skip_mutex)
     u32 replay_limit = 0;   ///< min(num_draws, the first port task's position)
-    u64 skip_epoch = 0;
     /// Stage A finished this pass (or flushed it at a boundary): the deltas below are final.
     std::atomic<bool> stage_a_done{false};
     std::vector<u16> dyn_blocks; ///< stage A's per-draw block delta (skip_mutex)
@@ -331,18 +328,21 @@ struct Counters {
     u64 port_unresolved = 0;
     u64 b_pointer_diff = 0;  ///< certified draws whose stage B pipeline differs
     u64 b_double_join = 0;   ///< repeated reports for one (packet, stamp)
-    // ---- BB_PASS_RECORD_SKIP (S3) -----------------------------------------------------------
-    u64 skip_passes = 0;     ///< certified passes stage A handed to the marker
-    u64 skip_draws = 0;      ///< stage A draws that produced no packet
-    u64 skip_refused = 0;    ///< a pass looked skip-ready but the pin/budget/epoch refused
-    u64 skip_budget = 0;     ///< refused by BB_PASS_RECORD_MAX
-    u64 skip_evicted = 0;    ///< the ring slot was still pinned by a worker (not overwritten)
-    u64 skip_replay_worker = 0;
-    u64 skip_replay_sequencer = 0;
-    u64 skip_replay_fail = 0; ///< replay found the slot gone or not pinned
-    u64 skip_late_port = 0;   ///< a port task began after the replay had started
 };
 Counters counters;
+/// BB_PASS_RECORD_SKIP (S3): stage A counts under skip_mutex, the worker and the sequencer's
+/// fallback count without it, the report reads and resets from the stage-B thread: atomics.
+struct SkipCounters {
+    std::atomic<u64> passes{0};     ///< certified passes stage A handed to the marker
+    std::atomic<u64> draws{0};      ///< stage A draws that produced no packet
+    std::atomic<u64> refused{0};    ///< a pass looked skip-ready but the pin refused it
+    std::atomic<u64> budget{0};     ///< refused by BB_PASS_RECORD_MAX
+    std::atomic<u64> evicted{0};    ///< the ring slot was still pinned by a worker (not overwritten)
+    std::atomic<u64> replay_worker{0};
+    std::atomic<u64> replay_sequencer{0};
+    std::atomic<u64> replay_fail{0}; ///< replay found the slot gone or not pinned
+};
+SkipCounters skip_counters;
 std::mutex skip_mutex; ///< the pin and stage A's per-draw deltas (fold/stage B use ring_mutex)
 std::condition_variable skip_cv; ///< stage A finished (or flushed) the pass a worker waits for
 
@@ -480,7 +480,7 @@ void StartPass(u64 signature, const PassDraw& draw) {
     // stage A will not skip it, and the report counts the eviction.
     const u64 next_number = cut.number + 1;
     if (g_passes[size_t(next_number) & kPassMask].pinned.load(std::memory_order_acquire)) {
-        ++counters.skip_evicted;
+        skip_counters.evicted.fetch_add(1, std::memory_order_relaxed);
         cut.open = false;
         cut.blocked = true;
         cut.signature = signature;
@@ -514,11 +514,8 @@ void StartPass(u64 signature, const PassDraw& draw) {
     pass.port_task = false;
     pass.has_clear = false;
     pass.pinned.store(false, std::memory_order_relaxed);
-    pass.replaying = false;
-    pass.skip_stop = false;
     pass.skip_draws = 0;
     pass.replay_limit = 0;
-    pass.skip_epoch = 0;
     pass.stage_a_done.store(false, std::memory_order_relaxed);
     // The vectors keep their capacity: a pass slot is reused every few frames.
     pass.dyn_blocks.clear();
@@ -631,7 +628,7 @@ SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirt
             pass->draws[draw].dyn_end = end;
             pass->skip_draws = draw + 1;
             skip_state.next_draw = draw + 1;
-            ++counters.skip_draws;
+            skip_counters.draws.fetch_add(1, std::memory_order_relaxed);
             if (draw + 1 >= pass->num_draws) {
                 pass->replay_limit = pass->num_draws;
                 pass->stage_a_done.store(true, std::memory_order_release);
@@ -650,17 +647,16 @@ SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirt
         return decision;
     }
     if (MaxPasses() != 0 && skip_state.passes_frame >= MaxPasses()) {
-        ++counters.skip_budget;
+        skip_counters.budget.fetch_add(1, std::memory_order_relaxed);
         decision.action = SkipAction::Refused;
         return decision;
     }
     if (pass->pinned.exchange(true, std::memory_order_acquire)) {
-        ++counters.skip_refused;
+        skip_counters.refused.fetch_add(1, std::memory_order_relaxed);
         decision.action = SkipAction::Refused;
         return decision;
     }
     pass->skip_draws = 1;
-    pass->skip_epoch = epoch;
     pass->dyn_blocks.clear();
     pass->dyn_words.clear();
     pass->seen_blocks.clear();
@@ -679,8 +675,8 @@ SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirt
         skip_state.next_draw = 1;
         skip_state.epoch = epoch;
     }
-    ++counters.skip_passes;
-    ++counters.skip_draws;
+    skip_counters.passes.fetch_add(1, std::memory_order_relaxed);
+    skip_counters.draws.fetch_add(1, std::memory_order_relaxed);
     ++skip_state.passes_frame;
     decision.action = SkipAction::Marker;
     decision.pass = pass_number;
@@ -701,7 +697,7 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     }
     PassSlot* const pass = PassOf(number);
     if (pass == nullptr || !pass->pinned.load(std::memory_order_acquire)) {
-        ++counters.skip_replay_fail;
+        skip_counters.replay_fail.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
     // The deltas and the per-draw ranges are written under skip_mutex; the wait is bounded
@@ -722,6 +718,16 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
                     ? pass->replay_limit
                     : (done ? pass->num_draws : pass->skip_draws);
         limit = std::min(limit, pass->num_draws);
+        if (!done && skip_state.pass == number) {
+            // The record's last draw never came: stage A's cut is not this pass's. Stop stage A
+            // from skipping any more draws here — the draws below are the skipped prefix this
+            // replay records, the rest of the pass takes the ordinary path. Under skip_mutex so
+            // stage A cannot append a delta after the snapshot.
+            pass->replay_limit = limit;
+            skip_state.pass = 0;
+            skip_state.next_draw = 0;
+            skip_state.epoch = 0;
+        }
         u32 blocks = 0;
         for (u32 d = 0; d < limit; ++d) {
             blocks = std::max(blocks, pass->draws[d].dyn_end);
@@ -734,7 +740,7 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     }
     if (limit == 0) {
         pass->pinned.store(false, std::memory_order_release);
-        ++counters.skip_replay_fail;
+        skip_counters.replay_fail.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
     // The register epoch the dynamic-state cache compares: unique per replay, advanced when the
@@ -826,11 +832,11 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     ++Shader::Info::ud_snapshot_epoch;
     pass->pinned.store(false, std::memory_order_release);
     if (replayed == 0) {
-        ++counters.skip_replay_fail;
+        skip_counters.replay_fail.fetch_add(1, std::memory_order_relaxed);
     } else if (light) {
-        ++counters.skip_replay_worker;
+        skip_counters.replay_worker.fetch_add(1, std::memory_order_relaxed);
     } else {
-        ++counters.skip_replay_sequencer;
+        skip_counters.replay_sequencer.fetch_add(1, std::memory_order_relaxed);
     }
     return replayed;
 }
@@ -1248,19 +1254,20 @@ void Report() {
                 (unsigned long long)counters.b_pointer_diff,
                 (unsigned long long)counters.b_double_join);
     if (SkipEnabled()) {
+        const u64 skip_budget = skip_counters.budget.load(std::memory_order_relaxed);
+        const u64 skip_pin = skip_counters.refused.load(std::memory_order_relaxed);
         std::printf("  skip: %llu pass markers, %llu stage A draws skipped, %llu refused (%llu "
-                    "budget, %llu pin/epoch), %llu ring slots busy; replay %llu worker + %llu "
-                    "sequencer, %llu failed; %llu late port tasks\n",
-                    (unsigned long long)counters.skip_passes,
-                    (unsigned long long)counters.skip_draws,
-                    (unsigned long long)counters.skip_refused,
-                    (unsigned long long)counters.skip_budget,
-                    (unsigned long long)(counters.skip_refused - counters.skip_budget),
-                    (unsigned long long)counters.skip_evicted,
-                    (unsigned long long)counters.skip_replay_worker,
-                    (unsigned long long)counters.skip_replay_sequencer,
-                    (unsigned long long)counters.skip_replay_fail,
-                    (unsigned long long)counters.skip_late_port);
+                    "budget, %llu pin), %llu ring slots busy; replay %llu worker + %llu "
+                    "sequencer, %llu failed\n",
+                    (unsigned long long)skip_counters.passes.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.draws.load(std::memory_order_relaxed),
+                    (unsigned long long)(skip_budget + skip_pin),
+                    (unsigned long long)skip_budget,
+                    (unsigned long long)skip_pin,
+                    (unsigned long long)skip_counters.evicted.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.replay_worker.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.replay_sequencer.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.replay_fail.load(std::memory_order_relaxed));
     }
     std::fflush(stdout);
 
@@ -1275,6 +1282,12 @@ void Report() {
     counters.search_cycles = sy;
     counters.join_calls = jc;
     counters.join_cycles = jy;
+    for (auto* const n : {&skip_counters.passes, &skip_counters.draws, &skip_counters.refused,
+                          &skip_counters.budget, &skip_counters.evicted,
+                          &skip_counters.replay_worker, &skip_counters.replay_sequencer,
+                          &skip_counters.replay_fail}) {
+        n->store(0, std::memory_order_relaxed);
+    }
 }
 
 } // namespace Vulkan::PassRecord

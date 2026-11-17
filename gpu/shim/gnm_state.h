@@ -149,17 +149,6 @@ struct PassDraw {
     std::uint32_t index_offset = 0; ///< DRAW_INDEX_OFFSET_2's offset into the bound buffer
     std::uint64_t index_addr = 0; ///< DRAW_INDEX_2's index buffer address from the packet
     std::uint32_t mrt_mask = 0; ///< the fragment stage's exports, from the admission slot
-    // ---- BB_PASS_RECORD_SKIP: what the pool worker replays without the draw's packet ---------
-    // The admission slot's table requirement and the invalidation epoch the pipeline/UD were
-    // resolved under, plus the draw's staged T#/S# block (copied so the fold can reuse the slot).
-    std::uint64_t ready_req_seq = 0;
-    std::uint64_t ready_inv_epoch = 0;
-    std::uint32_t index_image[8]{};   ///< members 12..19 of the Ready push block
-    std::uint32_t index_sampler[8]{}; ///< members 20..27
-    std::uint32_t index_epoch = 0;
-    std::uint64_t index_generation = 0;
-    bool index_valid = false;
-    bool plain = false; ///< a direct draw FilterDrawPasses would take (S3 replays only these)
     bool stages_published = false; ///< the admission slot was still readable (BbGnmReady)
     bool ready = false; ///< the fold published a Ready record for this draw
 };
