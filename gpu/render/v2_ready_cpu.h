@@ -90,16 +90,9 @@ inline std::atomic<u64> index_push_ticks{0}, index_push_samples{0};
 /// The disjoint regions of FillReadyIndexPush, timed when the same switch is on: the SRT resolve,
 /// the spec-key match, the host mirror's lookup (its lock and hash) and the telemetry adds. The
 /// rdtsc pair itself is inside each region's number, so the parts overstate the work evenly.
-enum IndexPart : u32 {
-    IndexResolve,
-    IndexMatch,
-    IndexLookup,
-    IndexStats,
-    IndexBlock,
-    IndexPartCount
-};
+enum IndexPart : u32 { IndexResolve, IndexMatch, IndexLookup, IndexStats, IndexPartCount };
 inline constexpr const char* IndexPartNames[IndexPartCount] = {"resolve", "match", "lookup",
-                                                               "stats", "block"};
+                                                               "stats"};
 inline std::array<std::atomic<u64>, IndexPartCount> index_part_ticks{};
 /// Image/sampler descriptors the walk visited (the parts' cost is per entry).
 inline std::atomic<u64> index_part_entries{0};
@@ -114,13 +107,6 @@ inline std::atomic<u64> index_memo_hits{0}, index_memo_stale{0};
 inline std::atomic<u64> index_setup_ticks{0}, index_walk_ticks{0}, index_finish_ticks{0};
 /// Plan descriptors the walk looked at per draw, image/sampler and skipped alike.
 inline std::atomic<u64> index_scan_entries{0};
-/// BB_V2_READY_INDEX_BLOCK: stages answered by the whole-block memo, stages that computed a key
-/// and missed, stages that could not be keyed at all (no digest for a table word) and stages
-/// that were not eligible (a storage image, no image/sampler, a word with no usable root). The
-/// two stale counters split a remembered block rejected by the table epoch and by the mirror's
-/// generation, so an invalidation storm is visible as itself rather than as misses.
-inline std::atomic<u64> index_block_hits{0}, index_block_misses{0}, index_block_unavailable{0},
-    index_block_unkeyed{0}, index_block_stale_epoch{0}, index_block_stale_generation{0};
 
 /// True with BB_SECTIONS=1: the diagnostic costs nothing otherwise. Call sites also check that
 /// the draw uses the Ready path, so an ordinary draw only pays the outer read.

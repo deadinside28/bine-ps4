@@ -130,8 +130,6 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
             if (resource.kind == ShaderV2::DescriptorKind::SampledImage ||
                 resource.kind == ShaderV2::DescriptorKind::Sampler) {
                 ++summary.num_img_smp;
-                summary.image_sampler_descriptors.push_back(
-                    u16(&resource - stage_descriptors.data()));
                 if (!resource.bindless) {
                     material_all_bindless = false;
                 }
@@ -171,8 +169,6 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
             }
             if (resource.kind == ShaderV2::DescriptorKind::StorageImage) {
                 summary.has_storage_img = true;
-                summary.image_sampler_descriptors.push_back(
-                    u16(&resource - stage_descriptors.data()));
                 if (resource.table_mask != 0) {
                     for (u32 i = 0; i < resource.dwords && i < resource.source.size(); ++i) {
                         if ((resource.table_mask & (1u << i)) == 0) {
@@ -258,7 +254,6 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         // BB_V2_MATERIAL_MEMO: a bundle is only meaningful when every image and sampler is a
         // set-1 index (so the whole bind is the push block) and no storage image can alias a
         // render target through it. The binder adds the fragment-stage and runtime-mode gates.
-        summary.material_words_ok = material_flat_ok;
         summary.material_eligible =
             material_flat_ok && material_all_bindless && summary.stage_has_bindless &&
             summary.num_img_smp > 0 &&
