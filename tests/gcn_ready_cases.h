@@ -407,6 +407,18 @@ void TestReadyModules() {
         ExpectEq(CountOpcode(words, spv::Op::OpAtomicIAdd), verify ? 4u : 0u,
                  verify ? "Ready index verify compares every picked index with the hash"
                         : "Ready index off-verify emits no atomics");
+        // The push block grew to 232 bytes: member 27 sits at offset 228. The old block stopped
+        // at member 11 (offset 164), so this offset is the flag's own footprint in the ABI.
+        bool tail_member = false;
+        for (const auto& op : FindOps(words, spv::Op::OpMemberDecorate)) {
+            tail_member |= op.operands[2] == u32(spv::Decoration::Offset) &&
+                           op.operands[3] == 228u;
+        }
+        Expect(tail_member, "Ready index declares the 232-byte push block's last member");
+        if (verify) {
+            Expect(CountOpcode(words, spv::Op::OpSelect) != 0,
+                   "Ready index verify selects the CPU index over the hash result");
+        }
     }
     {
         std::vector<u32> words;
@@ -423,6 +435,12 @@ void TestReadyModules() {
                                    "ready_index_", 12) == 0;
         }
         Expect(!picker, "flag off: no index picker, the hash lookup stays the only path");
+        bool tail_member = false;
+        for (const auto& op : FindOps(words, spv::Op::OpMemberDecorate)) {
+            tail_member |= op.operands[2] == u32(spv::Decoration::Offset) &&
+                           op.operands[3] == 228u;
+        }
+        Expect(!tail_member, "flag off: the push block keeps its 168-byte layout");
     }
 
     // Dead s_mov_b32 m0, s16 (prim_mask) in a fragment shader must not trigger ready_ud, whereas

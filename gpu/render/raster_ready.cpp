@@ -22,7 +22,8 @@ namespace {
 /// the bindless indices publication already registered into the push block. Every entry starts
 /// as ReadyNoIndex; a descriptor the admission did not publish (or a spec key that does not
 /// match the module's) keeps it, and the shader then runs the old hash lookup.
-void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& push) {
+void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& push,
+                        u32 epoch) {
     push.image_index.fill(Shader::AbiV2::ReadyNoIndex |
                           (Shader::AbiV2::ReadyNoIndex << 16));
     push.sampler_index.fill(Shader::AbiV2::ReadyNoIndex |
@@ -30,7 +31,6 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
     if (!V2Ready::IndexUsable()) {
         return;
     }
-    const u32 epoch = V2Ready::PublishedEpoch();
     for (const auto* stage : pipeline.GetStages()) {
         if (stage == nullptr) {
             continue;
@@ -67,32 +67,54 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             }
             std::array<u32, 8> words{};
             u32 index = Shader::AbiV2::ReadyNoIndex;
-            bool found = false;
-            if ((image || sampler) && V2BindTables::Resolve(descriptor, ud, words)) {
+            u32 reason = 0; // 0 pushed, 1 resolve failed, 2 spec mismatch, 3 no mirror entry
+            bool resolved = false;
+            bool matched = false;
+            if (!V2BindTables::Resolve(descriptor, ud, words)) {
+                reason = 1;
+            } else {
+                // A Ready module reads every sampled image and sampler through the set-1 arrays
+                // (its translator runs with bindless off, so DescriptorBinding::bindless says
+                // nothing here); the hash lookup it replaces is exactly what this index avoids.
                 u32 spec_key = 0;
-                bool matched = false;
                 if (image) {
-                    if (descriptor.bindless) {
-                        u8 bindless_kind = 0;
-                        bool is_null = false;
-                        matched = ShaderV2::MatchReadyImageSlot(
-                            std::span<const u32, 8>{words}, descriptor.usage, force_degamma,
-                            spec_key, bindless_kind, is_null);
-                        found = matched && V2Ready::LookupImageIndex(words, spec_key, epoch, index);
-                    }
+                    u8 bindless_kind = 0;
+                    bool is_null = false;
+                    matched = ShaderV2::MatchReadyImageSlot(
+                        std::span<const u32, 8>{words}, descriptor.usage, force_degamma,
+                        spec_key, bindless_kind, is_null);
+                    resolved = matched && V2Ready::LookupImageIndex(words, spec_key, epoch, index);
                 } else {
                     const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
                     bool is_null = false;
                     matched = ShaderV2::MatchReadySamplerSlot(
                         s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null);
-                    found = matched && V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                    resolved =
+                        matched && V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                }
+                if (!resolved) {
+                    reason = matched ? 3 : 2;
                 }
             }
-            if (!found) {
+            if (!resolved) {
                 index = Shader::AbiV2::ReadyNoIndex;
             }
-            BbStats::v2_ready_index_pushed.fetch_add(found ? 1u : 0u, std::memory_order_relaxed);
-            BbStats::v2_ready_index_fallback.fetch_add(found ? 0u : 1u, std::memory_order_relaxed);
+            switch (reason) {
+            case 0: break;
+            case 1:
+                BbStats::v2_ready_index_fb_resolve.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            case 2:
+                BbStats::v2_ready_index_fb_match.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            default:
+                BbStats::v2_ready_index_fb_lookup.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            }
+            BbStats::v2_ready_index_pushed.fetch_add(resolved ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+            BbStats::v2_ready_index_fallback.fetch_add(resolved ? 0u : 1u,
+                                                       std::memory_order_relaxed);
             const u32 entry = base + ordinal;
             u32& word = image ? push.image_index[entry / 2u] : push.sampler_index[entry / 2u];
             const u32 shift = (entry % 2u) * 16u;
@@ -151,7 +173,8 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.zero_bda_hi = u32(zero >> 32);
     push.table_epoch = V2Ready::PublishedEpoch();
     push.table_masks = V2Ready::PublishedTableMasks();
-    FillReadyIndexPush(pipeline, push);
+    // The same epoch the push carries: a mirror entry resolved under another one is not used.
+    FillReadyIndexPush(pipeline, push, push.table_epoch);
     if (V2Ready::TraceImageWanted() || V2Ready::TraceSamplerWanted()) {
         // BB_V2_READY_TRACE_*: resolve the same T#/S# the module will look up, from the pushed
         // user data, so a miss can be tied to the recording draw and its program.
