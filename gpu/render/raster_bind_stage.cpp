@@ -173,10 +173,12 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
                 !BbToggle::Disabled(BbToggle::PreparedResources)
             ? &bine_prepared->vertex
             : nullptr;
-    // BB_PASS_LIGHT_VERTEX=memo: the pool worker's packet carries no V#s (a recorded pass'
-    // draws were resolved on stage A), which kept the layout memo below off exactly there. Read
-    // the V#s from the fetch shader's attributes on this thread (the same source GetVertexInputs
+    // BB_PASS_LIGHT_VERTEX=memo: a packet-less pool pass (the record path S3) carries no V#s, so
+    // read them from the fetch shader's attributes on this thread (the same source GetVertexInputs
     // would read) into a stack array: a span over it is the packet's V#s for everything below.
+    // Stage A's packets do carry their V#s today (raster_pipe.cpp), so this branch waits for the
+    // record path to become packet-less; reading the game's V# tables on a worker after the draw
+    // was recorded is the issue #44 hazard the packet's copy exists to avoid.
     std::array<Gcn::Buffer, MaxVertexBufferCount> bine_lightSharps{};
     std::span<const Gcn::Buffer> bine_sharps = W().packet_vsharps;
     if (bine_sharps.empty() && bine_ready == nullptr && PassLight::Active() &&
