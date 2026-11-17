@@ -937,9 +937,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         static const bool per_draw = bb_env_on("BB_GPU_PROFILE_DRAWS");
         if (per_draw) {
             gpu_profile_per_draw = true;
-            const u64 key = (check_vs * 0x9E3779B97F4A7C15ull) ^ (check_ps + 0x1234567ull);
+            // BB_GPU_PROFILE_DRAWS: the Ready and plain variants of a program are separate
+            // labels, so the profile compares their cost per draw.
+            const bool ready_draw = pipeline->UsesReady();
+            const u64 key = (check_vs * 0x9E3779B97F4A7C15ull) ^ (check_ps + 0x1234567ull) ^
+                            (ready_draw ? 0x8000'0000'0000'0000ull : 0ull);
             profiler->MarkInPass(key, [&] {
-                return fmt::format("draw vs {:016x} ps {:016x}", check_vs, check_ps);
+                return fmt::format("draw vs {:016x} ps {:016x} {}", check_vs, check_ps,
+                                   ready_draw ? "ready" : "plain");
             });
         }
     }
