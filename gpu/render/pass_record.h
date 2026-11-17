@@ -45,6 +45,9 @@ namespace PassRecord {
 [[nodiscard]] std::uint32_t MaxPasses();
 /// BB_PASS_RECORD_TASKS=1: passes beginning after a task may be skipped too.
 [[nodiscard]] bool TasksAllowed();
+/// BB_PASS_RECORD_MIXED=1: a draw the record cannot replay no longer excludes the whole target
+/// pass; the certified Ready runs on both sides of it are their own subpasses (one stage B pass).
+[[nodiscard]] bool MixedAllowed();
 
 enum class SkipAction : std::uint8_t {
     None,    ///< the draw takes the ordinary stage A path
@@ -97,6 +100,12 @@ void NoteStageBDraw(std::uint64_t bine_pipeline, std::uint64_t bine_keyHash, boo
 
 /// Prints and resets one window (from the pass shadow's report, under the same lock).
 void Report();
+
+/// Unit test (tests/test_pass_record_cut.cpp): records one draw whose class the caller names,
+/// through the same cut, stage A slot publication and close as InsertRecorded, without the
+/// admission/cache lookup those tests cannot provide. Never called by the port.
+void TestRecordDraw(std::uint64_t packet, std::uint64_t stamp, std::uint64_t signature,
+                    std::uint8_t draw_class);
 
 } // namespace PassRecord
 } // namespace Vulkan

@@ -2387,33 +2387,11 @@ bool Rasterizer::RoutePacket(const u8* data, u32 size) {
                                    : reinterpret_cast<const void*>(3));
         return false;
     }
-    if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::RecordedPass) {
-        // BB_PASS_RECORD_SKIP: stage A skipped a certified pass and sent its first draw as one
-        // short marker. The pass is one segment for the worker; the packet itself carries the
-        // pass's starting registers. Occlusion queries and the upscaler's followed frame were
-        // handled above (the replay then runs here, in order, through RunDrawPacket).
-        if (open_pass != nullptr) {
-            pass_runner->Close(open_pass);
-            open_pass = nullptr;
-            PassPool::EndPass();
-        }
-        if (!scheduler.IsRecordingDeferred()) {
-            scheduler.KickRecording();
-        }
-        PassJob* const job = pass_runner->Open(seq_regs, seq_touched, false);
-        if (job != nullptr) {
-            pass_runner->Append(job, data, size, draw_pipe->RunningPacket());
-            pass_runner->Close(job);
-            PassPool::EndPass();
-            return true;
-        }
-        // No free segment in this submission: the replay runs here, after the worker.
-        SeqWait(*pass_runner, reinterpret_cast<const void*>(2));
-        if (v2_jitter_shader) {
-            v2_jitter_shader->InvalidateCache();
-        }
-        return false;
-    }
+    // BB_PASS_RECORD_SKIP: a RecordedPass marker is a draw packet here like any other: the
+    // display-buffer check, the in-order lane (BB_EXP_POOL_ORDERED_LANE) and the segment pool
+    // apply to it, and a mixed target pass's [marker, ordinary draw, marker] stays in one open
+    // pass (one pass job, one render pass on one worker). The packet carries the pass's starting
+    // registers and RunDrawPacket replays it from the record.
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         // BB_PASS_POOL_TASKS=signals (T2.1, default off): the end-of-command-buffer submission
         // and the end-of-pipe/end-of-shader labels run here without waiting for the workers.
@@ -2796,7 +2774,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         // replay records every draw of the pass from the record; the marker's own register
         // blocks have already been applied above, so the first draw starts from the pass's state.
         PassRecord::Replay(reinterpret_cast<u64>(packet.pipeline), self, regs,
-                           DrawPipe::InPassWorker());
+                           DrawPipe::InPassWorker() && PassLight::Enabled());
     } else {
         // The pool's light recorder (pass_light.h): a Ready draw of a certified pass; anything
         // else records as before, inside the same segment.
