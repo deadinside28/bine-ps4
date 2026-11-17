@@ -34,6 +34,7 @@
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready_cpu.h"
+#include "render/v2_ready_index_block.h"
 #include "resources/ready_bindless_index.h"
 #include "resources/ready_value_epoch.h"
 #include "resources/ready_value_registry.h"
@@ -998,6 +999,13 @@ bool IndexRequested() noexcept {
 
 bool IndexUsable() noexcept {
     return Available() && state->index_usable;
+}
+
+bool IndexOnWorkersWanted() noexcept {
+    // The worker only builds the block when the device can carry it; with the switch off, or the
+    // block not usable, every draw keeps its own walk and no slot carries a block at all.
+    static const bool wanted = bb_env_on("BB_V2_READY_INDEX_ON_WORKERS") != 0;
+    return wanted && IndexUsable();
 }
 
 vk::DescriptorSetLayout Layout() noexcept {
