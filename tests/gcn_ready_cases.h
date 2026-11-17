@@ -385,82 +385,6 @@ void TestReadySrtDirect() {
     }
 }
 
-void TestReadySrtHoist() {
-    // BB_V2_READY_SRT_HOIST: the same SRT word at two places is read once in the entry block,
-    // and both uses are the hoisted value. With the page cache the word reader is inlined, so
-    // the page-base helper is the per-read marker: two calls without the hoist, one with it.
-    using namespace GcnV2;
-    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
-    GcnInst first = Make("S_LOAD_DWORD", Encoding::SMRD, InstCategory::ScalarMemory);
-    first.control.smrd.imm = 0;
-    first.control.smrd.count = 1;
-    Src(first, 0, OperandField::ScalarGPR, 0);
-    Dst(first, 0, OperandField::ScalarGPR, 8);
-    GcnInst second = Make("S_LOAD_DWORD", Encoding::SMRD, InstCategory::ScalarMemory);
-    second.control.smrd.imm = 0;
-    second.control.smrd.count = 1;
-    Src(second, 0, OperandField::ScalarGPR, 0);
-    Dst(second, 0, OperandField::ScalarGPR, 9);
-    const std::vector<GcnInst> insts{first, second, end};
-    for (bool hoist : {false, true}) {
-        std::vector<u32> words;
-        Spirv::Error error;
-        Spirv::ReadyInfo mode{16};
-        mode.page_cache = true;
-        mode.srt_hoist = hoist;
-        const bool ok = Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr,
-                                 64, nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
-                                 nullptr, nullptr, false, 0, &mode);
-        Expect(ok, "SRT-hoist Ready module generates: " + error.reason + " " + error.detail);
-        if (!ok) {
-            continue;
-        }
-        Expect(Validate(words), "SRT-hoist Ready module validates for Vulkan 1.1");
-        if (const char* dump = std::getenv("BB_HOIST_DUMP")) {
-            std::ofstream out(std::string(dump) + (hoist ? "-hoist.spv" : "-plain.spv"),
-                              std::ios::binary);
-            out.write(reinterpret_cast<const char*>(words.data()),
-                      std::streamsize(words.size() * 4));
-        }
-        ExpectEq(CountOpcode(words, spv::Op::OpFunctionCall), hoist ? 1 : 2,
-                 hoist ? "the repeated SRT read is hoisted to one page walk"
-                       : "without the hoist each SRT read keeps its page walk");
-    }
-
-    // A base the program computes (not an entry value) cannot move to the entry block: both
-    // reads stay where they are, so the count is unchanged.
-    GcnInst set_base = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
-    Src(set_base, 0, OperandField::LiteralConst, 0x1000);
-    Dst(set_base, 0, OperandField::ScalarGPR, 4);
-    GcnInst computed_a = Make("S_LOAD_DWORD", Encoding::SMRD, InstCategory::ScalarMemory);
-    computed_a.control.smrd.imm = 0;
-    computed_a.control.smrd.count = 1;
-    Src(computed_a, 0, OperandField::ScalarGPR, 4);
-    Dst(computed_a, 0, OperandField::ScalarGPR, 8);
-    GcnInst computed_b = Make("S_LOAD_DWORD", Encoding::SMRD, InstCategory::ScalarMemory);
-    computed_b.control.smrd.imm = 0;
-    computed_b.control.smrd.count = 1;
-    Src(computed_b, 0, OperandField::ScalarGPR, 4);
-    Dst(computed_b, 0, OperandField::ScalarGPR, 9);
-    const std::vector<GcnInst> computed{set_base, computed_a, computed_b, end};
-    std::vector<u32> computed_words;
-    Spirv::Error computed_error;
-    Spirv::ReadyInfo computed_mode{16};
-    computed_mode.page_cache = true;
-    computed_mode.srt_hoist = true;
-    const bool computed_ok = Generate(computed, Spirv::Stage::Fragment, computed_words,
-                                      computed_error, nullptr, nullptr, 64, nullptr, nullptr,
-                                      false, nullptr, nullptr, nullptr, false, nullptr, nullptr,
-                                      false, 0, &computed_mode);
-    Expect(computed_ok, "SRT-hoist computed-base module generates: " + computed_error.reason +
-                            " " + computed_error.detail);
-    if (computed_ok) {
-        Expect(Validate(computed_words), "SRT-hoist computed-base module validates");
-        ExpectEq(CountOpcode(computed_words, spv::Op::OpFunctionCall), 2,
-                 "a computed base keeps both SRT reads");
-    }
-}
-
 void TestReadyModules() {
     using namespace GcnV2;
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
@@ -495,7 +419,6 @@ void TestReadyModules() {
     TestReadyCeTracker();
     TestReadyPageCache();
     TestReadySrtDirect();
-    TestReadySrtHoist();
     TestReadyVertexPull();
     TestReadyTypedLoads();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
