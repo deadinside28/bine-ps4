@@ -31,12 +31,23 @@ struct Delivered {
 };
 std::mutex g_delivered_mutex;
 std::vector<Delivered> g_delivered;
+std::atomic<int> g_delivered_after_done{0};
+
+/// The submission's done signal and its settled stamp must not be visible while its pass stream
+/// is still being published: stage B is released by that signal and joins the draws at once.
+void NoteDeliveryOrder(std::uint64_t stamp) {
+    if (BbGnmReady::AdmitSettledStamp() >= stamp) {
+        g_delivered_after_done.fetch_add(1, std::memory_order_relaxed);
+    }
+}
 
 void TestDrawSink(const BbGnmShadow::PassDraw& draw) {
+    NoteDeliveryOrder(draw.stamp);
     std::lock_guard lock{g_delivered_mutex};
     g_delivered.push_back({true, draw.stamp, draw.packet, draw.ready});
 }
 void TestEventSink(const BbGnmShadow::PassEvent& event) {
+    NoteDeliveryOrder(event.stamp);
     std::lock_guard lock{g_delivered_mutex};
     g_delivered.push_back({false, event.stamp, event.packet, false});
 }
@@ -202,6 +213,8 @@ int main() {
                        delivered[4].packet == 0x2000 && delivered[4].ready,
                    "the later submission follows in submission order");
         }
+        expect(g_delivered_after_done.load(std::memory_order_relaxed) == 0,
+               "the pass stream is published before the submission's done signal");
     }
     expect(BbGnmShadow::RecordTable::SubmissionCaptured(10) &&
                BbGnmShadow::RecordTable::SubmissionCaptured(11),
