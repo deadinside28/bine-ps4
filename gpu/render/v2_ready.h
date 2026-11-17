@@ -125,6 +125,12 @@ void TakePendingAdmissions(std::vector<PendingImageSlot>& out_images,
 void StagePublishedSeq(u64 max_reg_seq) noexcept;
 void CommitPublishedSeq(u64 max_reg_seq) noexcept;
 
+/// BB_V2_READY_TSHARP_INDEX: the env switch, and whether this device/run can use the pushed
+/// index block (the flag is on and the push limit covers the 232-byte layout). Both the module
+/// key (StageState bit 10) and the pipeline layout's push range depend on the answer.
+[[nodiscard]] bool IndexRequested() noexcept;
+[[nodiscard]] bool IndexUsable() noexcept;
+
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id = {}, bool written_target = false,
                    bool allow_zero = false);
