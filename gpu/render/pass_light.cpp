@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <vulkan/vulkan_format_traits.hpp>
 
 #include "gcn/regs.h"
 #include "gnm_lib/bbport_gnm_objects.h"
@@ -84,6 +85,12 @@ struct PassState {
     VideoCore::TextureCache::ImageDesc db_desc{};
     u32 scene_size = 0;
     bool feedback_loop = false;
+    /// The rest of what the depth target lookup reads (DB_DEPTH_CONTROL, DB_DEPTH_VIEW and the
+    /// htile surface): a draw that toggles them in the same pool pass would otherwise reuse the
+    /// first draw's depth binding (depth off then on, another slice or aspect).
+    Gcn::DepthControl depth_control{};
+    Gcn::DepthView depth_view{};
+    VAddr depth_htile = 0;
 };
 
 struct Tls {
@@ -96,6 +103,14 @@ struct Tls {
 };
 
 thread_local Tls tls;
+
+/// The captured depth description must still describe a depth view: a colour format there makes
+/// RADV divide by zero (its binning reads the depth bytes per pixel).
+bool DescribesDepth(const VideoCore::TextureCache::ImageDesc& bine_desc) {
+    return bine_desc.type == VideoCore::TextureCache::BindingType::DepthTarget &&
+           (vk::hasDepthComponent(bine_desc.view_info.format) ||
+            vk::hasStencilComponent(bine_desc.view_info.format));
+}
 
 void Report() {
     const auto now = std::chrono::steady_clock::now();
@@ -317,7 +332,9 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
 bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx) {
     auto& pass = PassLight::tls.pass_state;
     const auto& regs = Regs();
-    if (regs.color_control.degamma_enable || regs.depth_render_control.depth_clear_enable ||
+    if (regs.color_control.degamma_enable ||
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable ||
+        regs.depth_render_control.depth_clear_enable ||
         regs.depth_render_control.stencil_clear_enable || ctx.attachment_feedback_loop ||
         FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify) {
         return false;
@@ -331,9 +348,18 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
     pass.memo_epoch = W().begin_memo_epoch;
     pass.scene_size = ctx.push_data.scene_size;
     pass.feedback_loop = ctx.attachment_feedback_loop;
+    pass.depth_control = regs.depth_control;
+    pass.depth_view = regs.depth_view;
+    pass.depth_htile = regs.depth_htile_data_base.GetAddress();
     for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
         pass.cb_ids[cb] = ctx.cb_descs[cb].first;
         pass.cb_descs[cb] = ctx.cb_descs[cb].second;
+    }
+    if (ctx.db_desc.first && !PassLight::DescribesDepth(ctx.db_desc.second)) {
+        // A pass whose depth binding would be a colour view is never certified: the bind guard
+        // counts it, and its reuse must not put it back into every draw's context.
+        pass = {};
+        return false;
     }
     pass.db_id = ctx.db_desc.first;
     pass.db_desc = ctx.db_desc.second;
@@ -356,7 +382,9 @@ bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state
         return false;
     }
     const auto& regs = Regs();
-    if (regs.color_control.degamma_enable || regs.depth_render_control.depth_clear_enable ||
+    if (regs.color_control.degamma_enable ||
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable ||
+        regs.depth_render_control.depth_clear_enable ||
         regs.depth_render_control.stencil_clear_enable || FrameCapture::Active() ||
         BbGnmObjects::Enabled() || draw_split_verify) {
         pass.valid = false;
@@ -366,10 +394,23 @@ bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state
         pass.valid = false;
         return false;
     }
+    // The depth bits that decide the attachment (whether it is bound, its layout and the view's
+    // storage usage) and the view itself; depth_func and the stencil test do not change it.
+    if (regs.depth_control.stencil_enable != pass.depth_control.stencil_enable ||
+        regs.depth_control.depth_enable != pass.depth_control.depth_enable ||
+        regs.depth_control.depth_write_enable != pass.depth_control.depth_write_enable ||
+        std::memcmp(&regs.depth_view, &pass.depth_view, sizeof(pass.depth_view)) != 0 ||
+        regs.depth_htile_data_base.GetAddress() != pass.depth_htile) {
+        pass.valid = false;
+        return false;
+    }
     // The same side effects the target lookup leaves for the rest of the draw; the previous
     // draw's ResetBindings cleared them.
     ctx.cb_descs = {};
-    ctx.db_desc = {};
+    // Only the id: a non-empty depth id must always come with its description (FindTargetMemoized
+    // and the pass target snapshot skip the copy while the last depth target is unchanged), and a
+    // default ImageDesc describes an R8G8B8A8 view.
+    ctx.db_desc.first = {};
     ctx.bound_images.clear();
     for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
         const auto id = pass.cb_ids[cb];
