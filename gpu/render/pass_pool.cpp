@@ -68,7 +68,10 @@ bool StreamEnabled() {
 bool WorkerEnabled() {
     static const bool on = [] {
         const char* value = bb_env("BB_PASS_POOL");
-        return value != nullptr && std::strcmp(value, "worker") == 0;
+        // =record is the light recorder's name for the same worker (BB_PASS_LIGHT switches what
+        // it records with); the pool's routing is the worker's.
+        return value != nullptr &&
+               (std::strcmp(value, "worker") == 0 || std::strcmp(value, "record") == 0);
     }();
     return on;
 }

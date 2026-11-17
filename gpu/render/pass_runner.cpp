@@ -15,6 +15,7 @@
 
 #include "common/thread.h"
 #include "render/pass_deps.h"
+#include "render/pass_light.h"
 #include "render/pass_journal.h"
 #include "render/pass_pool_caches_lock.h"
 #include "render/rasterizer.h"
@@ -407,6 +408,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                     if (PassJournal::Enabled()) {
                         PassJournal::Enter(pass.order);
                     }
+                    PassLight::NotePassStart();
                     if (content_transactions) {
                         VideoCore::ImageContent::current = &pass.content;
                     }
@@ -483,6 +485,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                 }
             }
             Finished(pass);
+            PassLight::NotePassEnd();
             if (PassDeps::Enabled()) {
                 PassDeps::Done(finished_order);
                 PassDeps::Leave();
