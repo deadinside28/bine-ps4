@@ -59,6 +59,9 @@ enum AdmitCounter : unsigned {
     kAdmitImageMissQuiet, ///< the memo was refused because the Ready table had flush work
     kAdmitImageMissStatus,///< the memo was never filled (the value's first sight)
     kAdmitImageMissOther, ///< another epoch input moved under the memo
+    kAdmitImageMissWritten,///< I1: a render target was written since the memo
+    kAdmitImageMissSeq,   ///< a registration advanced the registration sequence
+    kAdmitImageMissEpoch, ///< a table/invalidation/local epoch or a publish moved
     kAdmitSamplerMissQuiet,
     kAdmitSamplerMissStatus,
     kAdmitSamplerMissOther,
