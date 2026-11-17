@@ -83,6 +83,9 @@ inline std::array<std::atomic<u64>, PhCount> phase_ticks{}, phase_samples{};
 /// Post time spent inside stage A's scope (PostDrawOn ran on the command thread, not on the
 /// post thread), so the A phase table can separate it from the rest.
 inline std::atomic<u64> post_nested_ticks{0};
+/// BB_V2_READY_TSHARP_INDEX with BB_SECTIONS=1: the ticks Rasterizer::RecordReadyBindings spends
+/// in FillReadyIndexPush (Resolve + spec match + mirror lookup per image/sampler), per window.
+inline std::atomic<u64> index_push_ticks{0}, index_push_samples{0};
 
 /// True with BB_SECTIONS=1: the diagnostic costs nothing otherwise. Call sites also check that
 /// the draw uses the Ready path, so an ordinary draw only pays the outer read.
