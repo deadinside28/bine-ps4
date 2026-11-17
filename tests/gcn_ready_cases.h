@@ -262,6 +262,91 @@ void TestReadyPageCache() {
     }
 }
 
+void TestReadySrtDirect() {
+    // BB_V2_READY_SRT_DIRECT: a run of SRT words is one 16-byte load per chunk (one page walk)
+    // when the address is 16-aligned, with the per-dword reader kept for other alignments.
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+    scalar.control.smrd.imm = 1;
+    scalar.control.smrd.count = 4;
+    Src(scalar, 0, OperandField::ScalarGPR, 0);
+    Dst(scalar, 0, OperandField::ScalarGPR, 8);
+    const std::vector<GcnInst> insts{scalar, end};
+    for (auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.srt_direct = true;
+        const bool ok = Generate(insts, stage, words, error, nullptr, nullptr, 64, nullptr,
+                                 nullptr, false, nullptr, nullptr, nullptr, false, nullptr,
+                                 nullptr, false, 0, &mode);
+        Expect(ok, "SRT-direct Ready module generates: " + error.reason + " " + error.detail);
+        if (!ok) {
+            continue;
+        }
+        Expect(Validate(words), "SRT-direct Ready module validates for Vulkan 1.1");
+        Expect(HasDescriptorBinding(words, 2, 0), "SRT-direct Ready binds the guest page table");
+        ExpectEq(CountStorageBufferVariables(words), 1, "SRT-direct Ready has no other descriptors");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), 3,
+                 "main, the word reader and the 16-byte reader");
+        Expect(CountOpcode(words, spv::Op::OpFunctionCall) != 0,
+               "SRT-direct reads through its helpers");
+    }
+
+    // Both readers together: the page cache's entry-block stores must not precede the wide
+    // reader's Function variables (all OpVariables are the first instructions of the block).
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.page_cache = true;
+        mode.srt_direct = true;
+        const bool ok = Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr,
+                                 64, nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "page-cache + SRT-direct Ready module generates: " + error.reason + " " +
+                       error.detail);
+        if (ok) {
+            Expect(Validate(words), "page-cache + SRT-direct Ready module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpFunction), 4,
+                     "main, the word reader, the 16-byte reader and the page-base walk");
+        }
+    }
+
+    // The wide read is an inline if, so a read in a loop header must take the header's body
+    // label (spirv_control.cpp, CollectControl) and keep the loop structured.
+    GcnInst header_load = Make("S_LOAD_DWORDX2", Encoding::SMRD, InstCategory::ScalarMemory);
+    header_load.control.smrd.imm = 0;
+    header_load.control.smrd.count = 2;
+    Src(header_load, 0, OperandField::ScalarGPR, 0);
+    Dst(header_load, 0, OperandField::ScalarGPR, 8);
+    GcnInst header_branch = Branch("S_BRANCH", 0);
+    GcnInst body_add = Make("S_ADD_U32", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(body_add, 0, OperandField::ScalarGPR, 8);
+    Src(body_add, 1, OperandField::LiteralConst, 1);
+    Dst(body_add, 0, OperandField::ScalarGPR, 8);
+    GcnInst body_cmp = Make("S_CMP_LT_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(body_cmp, 0, OperandField::ScalarGPR, 8);
+    Src(body_cmp, 1, OperandField::LiteralConst, 5);
+    GcnInst body_back = Branch("S_CBRANCH_SCC1", -5);
+    const std::vector<GcnInst> header_loop{header_load, header_branch, body_add, body_cmp,
+                                           body_back, end};
+    std::vector<u32> header_words;
+    Spirv::Error header_error;
+    Spirv::ReadyInfo header_mode{16};
+    header_mode.srt_direct = true;
+    const bool header_ok = Generate(header_loop, Spirv::Stage::Vertex, header_words,
+                                    header_error, nullptr, nullptr, 64, nullptr, nullptr,
+                                    false, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                                    false, 0, &header_mode);
+    Expect(header_ok, "SRT-direct read in a loop header generates: " + header_error.reason +
+                          " " + header_error.detail);
+    if (header_ok) {
+        Expect(Validate(header_words), "SRT-direct read in a loop header validates");
+    }
+}
+
 void TestReadyModules() {
     using namespace GcnV2;
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
@@ -295,6 +380,7 @@ void TestReadyModules() {
     };
     TestReadyCeTracker();
     TestReadyPageCache();
+    TestReadySrtDirect();
     TestReadyVertexPull();
     TestReadyTypedLoads();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);

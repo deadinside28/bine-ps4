@@ -222,6 +222,10 @@ enum class ReadyResourceDetail : u8 {
 /// shader register (function-local variable) instead of walking the page table per 4-byte read.
 [[nodiscard]] bool ReadyPageCacheWanted();
 
+/// BB_V2_READY_SRT_DIRECT: a Ready module reads a run of SRT words with one 16-byte load per
+/// 16-byte chunk (one page walk) instead of one page walk and one 4-byte load per dword.
+[[nodiscard]] bool ReadySrtDirectWanted();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.

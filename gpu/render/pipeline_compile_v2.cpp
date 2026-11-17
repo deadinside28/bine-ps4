@@ -99,6 +99,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .allow_images = ShaderV2::ReadyImagesWanted(),
         .verify = ShaderV2::ReadyVerifyWanted(),
         .page_cache = ShaderV2::ReadyPageCacheWanted(),
+        .srt_direct = ShaderV2::ReadySrtDirectWanted(),
         .cost = ShaderV2::ReadyCostMode(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
