@@ -222,6 +222,12 @@ enum class ReadyResourceDetail : u8 {
 /// shader register (function-local variable) instead of walking the page table per 4-byte read.
 [[nodiscard]] bool ReadyPageCacheWanted();
 
+/// BB_V2_READY_ONE_WALK (with BB_V2_READY_PAGE_CACHE): a read that stays inside one page
+/// resolves the page once and loads both of its aligned dwords through that base; only a read
+/// crossing the page boundary walks again, and a read that fits in its aligned dword makes no
+/// second load.
+[[nodiscard]] bool ReadyOneWalkWanted();
+
 /// BB_V2_READY_SRT_DIRECT: a Ready module reads a run of SRT words with one 16-byte load per
 /// 16-byte chunk (one page walk) instead of one page walk and one 4-byte load per dword.
 [[nodiscard]] bool ReadySrtDirectWanted();
