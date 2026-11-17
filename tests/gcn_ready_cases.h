@@ -300,6 +300,128 @@ void TestReadyPageCache() {
     }
 }
 
+void TestReadyOneWalk() {
+    // BB_V2_READY_ONE_WALK: a read that stays inside its page resolves the page once. A 4-byte
+    // read at a 4-byte-aligned address is one walk and one dword load; a read that spills past
+    // its dword but stays inside the page takes the next dword through the same base; only a
+    // read crossing the page boundary walks the next page (that arm keeps its own site).
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    GcnInst scalar = Make("S_LOAD_DWORD", Encoding::SMRD, InstCategory::ScalarMemory);
+    scalar.control.smrd.imm = 1;
+    scalar.control.smrd.count = 1;
+    Src(scalar, 0, OperandField::ScalarGPR, 0);
+    Dst(scalar, 0, OperandField::ScalarGPR, 8);
+    const std::vector<GcnInst> insts{scalar, end};
+    const auto generate = [&](bool page_cache, bool one_walk, std::vector<u32>& words,
+                              Spirv::Error& error) {
+        Spirv::ReadyInfo mode{16};
+        mode.page_cache = page_cache;
+        mode.one_walk = one_walk;
+        return Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                        false, 0, &mode);
+    };
+    std::vector<u32> plain;
+    std::vector<u32> one;
+    Spirv::Error plain_error;
+    Spirv::Error one_error;
+    const bool plain_ok = generate(true, false, plain, plain_error);
+    const bool one_ok = generate(true, true, one, one_error);
+    Expect(plain_ok && one_ok, "one-walk Ready modules generate: " + plain_error.reason +
+                                   " " + one_error.reason);
+    if (!plain_ok || !one_ok) {
+        return;
+    }
+    Expect(Validate(plain), "the two-dword Ready module validates for Vulkan 1.1");
+    Expect(Validate(one), "the one-walk Ready module validates for Vulkan 1.1");
+    const u32 plain_walk = FunctionIdByName(plain, "ready_page_base");
+    const u32 one_walk = FunctionIdByName(one, "ready_page_base");
+    Expect(plain_walk != 0 && one_walk != 0, "both modules name the page-base walk");
+    if (plain_walk == 0 || one_walk == 0) {
+        return;
+    }
+    ExpectEq(CountCallsTo(plain, plain_walk), 2,
+             "without the one walk both aligned dwords have their own walk site");
+    ExpectEq(CountCallsTo(one, one_walk), 2, "the crossed-page arm keeps one walk site");
+    // The sites are not fewer: a walk that no arm can prove unnecessary must exist. What changed
+    // is where the second one sits - behind the read's spill and in-page selections - so an
+    // aligned read executes the first site only, and a read inside the page takes both dwords
+    // through one base.
+    ExpectEq(SelectionsBeforeCall(one, one_walk, 2) - SelectionsBeforeCall(plain, plain_walk, 2),
+             2u, "the second walk is guarded by the spill and the page check");
+    ExpectEq(CountOpcode(one, spv::Op::OpVariable), CountOpcode(plain, spv::Op::OpVariable) + 1,
+             "the one-walk read adds its result variable");
+    ExpectEq(CountOpcode(plain, spv::Op::OpVariable), 4,
+             "the page cache declares two variables over the page table and the push block");
+
+    // Without the page cache there is no base to reuse: the flag is inert and the read keeps the
+    // per-dword reader.
+    std::vector<u32> uncached;
+    Spirv::Error uncached_error;
+    const bool uncached_ok = generate(false, true, uncached, uncached_error);
+    Expect(uncached_ok, "one-walk without the page cache generates: " + uncached_error.reason +
+                            " " + uncached_error.detail);
+    if (uncached_ok) {
+        Expect(Validate(uncached), "one-walk without the page cache validates");
+        ExpectEq(FunctionIdByName(uncached, "ready_page_base"), 0,
+                 "without the page cache there is no page-base walk");
+    }
+
+    // Only a read of at most 4 bytes can take both dwords through one base. Every current caller
+    // passes 1, 2 or 4 bytes, so the bytes>4 arm is defensive; it cannot be built from a GCN
+    // instruction (an S_LOAD_DWORDX2 arrives as two 4-byte reads).
+
+    // BB_V2_READY_COST=1 reads zeros and never sets up the page cache at all.
+    std::vector<u32> cost_words;
+    Spirv::Error cost_error;
+    Spirv::ReadyInfo cost_mode{16};
+    cost_mode.page_cache = true;
+    cost_mode.one_walk = true;
+    cost_mode.cost = 1;
+    const bool cost_ok = Generate(insts, Spirv::Stage::Vertex, cost_words, cost_error, nullptr,
+                                  nullptr, 64, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                                  false, nullptr, nullptr, false, 0, &cost_mode);
+    Expect(cost_ok, "a cost read generates: " + cost_error.reason + " " + cost_error.detail);
+    if (cost_ok) {
+        Expect(Validate(cost_words), "a cost read validates");
+        ExpectEq(FunctionIdByName(cost_words, "ready_page_base"), 0,
+                 "a cost read declares no page-base walk");
+    }
+
+    // The spill selection splits an IR block like the cache check does, so a read in a loop
+    // header must keep the loop structured.
+    GcnInst header_load = Make("S_LOAD_DWORDX2", Encoding::SMRD, InstCategory::ScalarMemory);
+    header_load.control.smrd.imm = 0;
+    header_load.control.smrd.count = 2;
+    Src(header_load, 0, OperandField::ScalarGPR, 0);
+    Dst(header_load, 0, OperandField::ScalarGPR, 8);
+    GcnInst header_branch = Branch("S_BRANCH", 0);
+    GcnInst body_add = Make("S_ADD_U32", Encoding::SOP2, InstCategory::ScalarALU);
+    Src(body_add, 0, OperandField::ScalarGPR, 8);
+    Src(body_add, 1, OperandField::LiteralConst, 1);
+    Dst(body_add, 0, OperandField::ScalarGPR, 8);
+    GcnInst body_cmp = Make("S_CMP_LT_U32", Encoding::SOPC, InstCategory::ScalarALU);
+    Src(body_cmp, 0, OperandField::ScalarGPR, 8);
+    Src(body_cmp, 1, OperandField::LiteralConst, 5);
+    GcnInst body_back = Branch("S_CBRANCH_SCC1", -5);
+    const std::vector<GcnInst> loop{header_load, header_branch, body_add, body_cmp, body_back,
+                                    end};
+    std::vector<u32> loop_words;
+    Spirv::Error loop_error;
+    Spirv::ReadyInfo loop_mode{16};
+    loop_mode.page_cache = true;
+    loop_mode.one_walk = true;
+    const bool loop_ok = Generate(loop, Spirv::Stage::Vertex, loop_words, loop_error, nullptr,
+                                  nullptr, 64, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                                  false, nullptr, nullptr, false, 0, &loop_mode);
+    Expect(loop_ok, "one-walk read in a loop header generates: " + loop_error.reason + " " +
+                        loop_error.detail);
+    if (loop_ok) {
+        Expect(Validate(loop_words), "one-walk read in a loop header validates");
+    }
+}
+
 void TestReadySrtDirect() {
     // BB_V2_READY_SRT_DIRECT: a run of SRT words is one 16-byte load per chunk (one page walk)
     // when the address is 16-aligned, with the per-dword reader kept for other alignments.
@@ -418,6 +540,7 @@ void TestReadyModules() {
     };
     TestReadyCeTracker();
     TestReadyPageCache();
+    TestReadyOneWalk();
     TestReadySrtDirect();
     TestReadyVertexPull();
     TestReadyTypedLoads();

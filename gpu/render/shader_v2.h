@@ -222,6 +222,12 @@ enum class ReadyResourceDetail : u8 {
 /// shader register (function-local variable) instead of walking the page table per 4-byte read.
 [[nodiscard]] bool ReadyPageCacheWanted();
 
+/// BB_V2_READY_ONE_WALK (with BB_V2_READY_PAGE_CACHE): a read that stays inside one page
+/// resolves the page once and loads both of its aligned dwords through that base; only a read
+/// crossing the page boundary walks again, and a read that fits in its aligned dword makes no
+/// second load.
+[[nodiscard]] bool ReadyOneWalkWanted();
+
 /// BB_V2_READY_SRT_DIRECT: a Ready module reads a run of SRT words with one 16-byte load per
 /// 16-byte chunk (one page walk) instead of one page walk and one 4-byte load per dword.
 [[nodiscard]] bool ReadySrtDirectWanted();
@@ -230,6 +236,11 @@ enum class ReadyResourceDetail : u8 {
 /// read as one 16-byte-aligned chunk, two when it straddles the chunk, behind one readable
 /// guard instead of one 4-byte read per dword (plus one for an unaligned element).
 [[nodiscard]] bool ReadyTypedFastWanted();
+
+/// BB_V2_READY_UNIFORM_READS: a scalar (S_LOAD/SRT) read's address and value are wave uniform;
+/// the module broadcasts them through the subgroup's first lane so the page check and the loads
+/// take the driver's scalar path instead of one divergent access per fragment.
+[[nodiscard]] bool ReadyUniformReadsWanted();
 
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
