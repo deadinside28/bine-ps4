@@ -268,6 +268,9 @@ inline std::atomic<std::uint64_t> v2_ready_index_fb_match{0}, v2_ready_index_fb_
 inline std::atomic<std::uint64_t> v2_ready_index_worker_used{0},
     v2_ready_index_worker_no_block{0}, v2_ready_index_worker_epoch{0},
     v2_ready_index_worker_generation{0};
+/// BB_V2_READY_TSHARP_INDEX: blocks the prepare-phase gate built itself (its copy at record) and
+/// draws the gate sent to the non-Ready twin because a matched sharp had no mirror entry.
+inline std::atomic<std::uint64_t> v2_ready_index_gate_used{0}, v2_ready_index_gate_plain{0};
 /// BB_V2_BINDLESS census: the first refusal reason of a v2 draw whose pipeline does not read
 /// set 1, indexed by Vulkan::ShaderV2::BindlessRefusal. Frame stats prints the window's counts.
 inline std::array<std::atomic<std::uint64_t>, 16> v2_bindless_refusals{};

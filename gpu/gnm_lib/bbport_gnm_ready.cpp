@@ -207,6 +207,29 @@ std::atomic<int> g_scan_mode{int(BbGnmReadyQueue::Mode::Off)};
 std::mutex g_publish_mutex;
 std::unordered_map<StageKey, std::vector<PublishedVariant>, StageKeyHash> g_published_stages;
 
+/// Moves on every write to `g_published_stages` (a new variant, a replacement, a clear). A
+/// published variant's fetch description is immutable for its (pgm_hash, stage_state) key, so a
+/// reader that saw the same generation can take it without `g_publish_mutex`; the counter
+/// over-invalidates, like the Ready index mirror's generation.
+std::atomic<u64> g_publish_generation{0};
+
+/// The record producer's fetch-spec L1: (guest program, pgm_hash, stage_state) -> the variant's
+/// fetch description and flags. The producer walks a submission's draws in order, so consecutive
+/// draws share programs; the lock is then taken once per program change, not once per draw.
+constexpr u32 kFetchSpecL1 = 6;
+struct FetchSpecL1Entry {
+    u64 generation = 0;
+    u64 vs_pgm = 0;
+    u64 pgm_hash = 0;
+    u64 stage_state = 0;
+    u32 flags = 0;
+    FetchSpecDesc fetch{};
+};
+thread_local std::array<FetchSpecL1Entry, kFetchSpecL1> tls_fetch_spec_l1{};
+thread_local u32 tls_fetch_spec_clock = 0;
+static_assert(sizeof(tls_fetch_spec_l1) < 2048,
+              "PT_TLS: the producer's fetch-spec L1 must stay small");
+
 // The last variant written at each (address, stage). PublishReadyStage is idempotent: the same
 // StagePublishInfo writes the same words, so the selection can skip the fetch parse and the
 // resource copy when this memo already names the variant the table holds. The memo is read and
@@ -1850,6 +1873,9 @@ bool PublishReadyStage(const StagePublishInfo& info) noexcept {
     var.resources.assign(info.resources.begin(), info.resources.end());
 
     std::scoped_lock lock{g_publish_mutex};
+    // The L1 below reads variants without the lock; move the generation before this write (a
+    // reader that saw the old value must not believe its cached fetch after the table changed).
+    g_publish_generation.fetch_add(1, std::memory_order_release);
     auto& vec = g_published_stages[StageKey{pgm_addr, info.sw_stage}];
     // If a program hash at the same guest address changed, replace stale variants for the old hash.
     if (!vec.empty() && vec[0].pgm_hash != info.pgm_hash) {
@@ -2564,7 +2590,24 @@ VertexSharpState ReadVertexSharpsForRecord(const BbGnmShadow::PassDraw& draw,
         return VertexSharpState::kMissing;
     }
     FetchSpecDesc fetch{};
-    {
+    u32 variant_flags = 0;
+    // The L1 hit takes the published variant's immutable (pgm_hash, stage_state) answer without
+    // g_publish_mutex: the producer walks the submission's draws in order and consecutive draws
+    // share programs, so the lock is paid per program change, not per draw (S8a: the streaming
+    // pool publishes admissions on the same lock).
+    const u64 generation = g_publish_generation.load(std::memory_order_acquire);
+    bool cached = false;
+    for (const FetchSpecL1Entry& entry : tls_fetch_spec_l1) {
+        if (entry.generation == generation && entry.vs_pgm == (draw.vs_pgm & kAddressMask) &&
+            entry.pgm_hash == vertex->pgm_hash && entry.stage_state == vertex->stage_state) {
+            fetch = entry.fetch;
+            variant_flags = entry.flags;
+            cached = true;
+            break;
+        }
+    }
+    if (!cached) {
+        const u64 store_generation = g_publish_generation.load(std::memory_order_acquire);
         std::scoped_lock lock{g_publish_mutex};
         const auto it = g_published_stages.find(
             StageKey{draw.vs_pgm & kAddressMask, u32(Shader::SwStage::Vertex)});
@@ -2581,10 +2624,20 @@ VertexSharpState ReadVertexSharpsForRecord(const BbGnmShadow::PassDraw& draw,
         if (variant == nullptr) {
             return VertexSharpState::kMissing;
         }
-        if ((variant->flags & kStageVertexPulled) != 0) {
-            return VertexSharpState::kPulled;
-        }
         fetch = variant->fetch;
+        variant_flags = variant->flags;
+        // Round-robin: the key is what a hit compares, the slot choice only picks the victim.
+        FetchSpecL1Entry& slot = tls_fetch_spec_l1[tls_fetch_spec_clock % kFetchSpecL1];
+        ++tls_fetch_spec_clock;
+        slot.generation = store_generation;
+        slot.vs_pgm = draw.vs_pgm & kAddressMask;
+        slot.pgm_hash = vertex->pgm_hash;
+        slot.stage_state = vertex->stage_state;
+        slot.flags = variant->flags;
+        slot.fetch = variant->fetch;
+    }
+    if ((variant_flags & kStageVertexPulled) != 0) {
+        return VertexSharpState::kPulled;
     }
     const u32 total = std::min<u32>(fetch.count, u32(fetch.attributes.size()));
     if (total > out.size() || total > kUserDataDwords) {
@@ -3020,6 +3073,7 @@ void ResetForTest() noexcept {
     {
         std::scoped_lock lock{g_publish_mutex};
         g_published_stages.clear();
+        g_publish_generation.fetch_add(1, std::memory_order_release);
         g_last_published = {};
     }
     for (auto& slot : g_decisions) {

@@ -614,6 +614,60 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     ph_prepare.End();
     V2Ready::DrawPhases::Phase ph_gate{ready_cpu, V2Ready::PhB_Gate};
+    // The Ready gates below may hand this draw to its non-Ready twin: the plain pipeline reads
+    // the same state through the old path. BindResources (below) prepares its bindings, so the
+    // answer must be taken before it; the swapped pointer is what the record and the draw use.
+    const auto use_non_ready_twin = [&]() -> bool {
+        const GraphicsPipeline* const fb = pipeline->NonReadyFallback();
+        if (fb == nullptr) {
+            return false;
+        }
+        pipeline = fb;
+        ready_cpu.publish = false;
+        used_prepared = nullptr;
+        ctx.bind_prepared = nullptr;
+        W().motion_draw = pipeline->GetGraphicsKey().motion_vectors;
+        if (DrawPipe::OnStageB() || DrawPipe::InPassWorker()) {
+            for (u32 i = 0; i < Shader::Info::num_ud_snapshots; ++i) {
+                auto& snap = Shader::Info::ud_snapshots[i];
+                const auto* info = snap.info;
+                if (info == nullptr) {
+                    continue;
+                }
+                const u32 flat_dw = info->srt_info.flattened_bufsize_dw;
+                if (flat_dw == 0 || snap.flat_size >= flat_dw) {
+                    continue;
+                }
+                auto& dst = W().fallback_flat_ud[i];
+                dst.assign(flat_dw, 0u);
+                const u32 copy_dw = std::min(snap.user_data_size, flat_dw);
+                if (copy_dw != 0 && snap.user_data != nullptr) {
+                    std::memcpy(dst.data(), snap.user_data, copy_dw * sizeof(u32));
+                }
+                if (info->srt_info.walker_func && snap.user_data != nullptr) {
+                    sigjmp_buf recover;
+                    if (sigsetjmp(recover, 0) == 0) {
+                        runtime_fault_recover = &recover;
+                        info->srt_info.walker_func(snap.user_data, dst.data());
+                        runtime_fault_recover = nullptr;
+                    } else {
+                        runtime_fault_recover = nullptr;
+                        std::fill(dst.begin() + copy_dw, dst.end(), 0u);
+                    }
+                }
+                snap.flat = dst.data();
+                snap.flat_size = flat_dw;
+            }
+            ++Shader::Info::ud_snapshot_epoch;
+        } else {
+            for (auto* stage : pipeline->GetStages()) {
+                if (stage != nullptr) {
+                    const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
+                }
+            }
+        }
+        return true;
+    };
     // The light path's pass certified this draw (pass_light.h): its admission, publication and
     // mip-bias state were checked just before the record, and the capture says the pass began.
     if (pipeline->UsesReady() && !PassLight::Active()) {
@@ -661,53 +715,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                                &bine_record_reason);
         if (!ok) {
             V2ReadyCensus::NoteRecordFallback(bine_record_reason);
-            if (const GraphicsPipeline* fb = pipeline->NonReadyFallback()) {
+            if (use_non_ready_twin()) {
                 V2Ready::NoteRecordFallback();
-                pipeline = fb;
-                ready_cpu.publish = false;
-                used_prepared = nullptr;
-                ctx.bind_prepared = nullptr;
-                W().motion_draw = pipeline->GetGraphicsKey().motion_vectors;
-                if (DrawPipe::OnStageB() || DrawPipe::InPassWorker()) {
-                    for (u32 i = 0; i < Shader::Info::num_ud_snapshots; ++i) {
-                        auto& snap = Shader::Info::ud_snapshots[i];
-                        const auto* info = snap.info;
-                        if (info == nullptr) {
-                            continue;
-                        }
-                        const u32 flat_dw = info->srt_info.flattened_bufsize_dw;
-                        if (flat_dw == 0 || snap.flat_size >= flat_dw) {
-                            continue;
-                        }
-                        auto& dst = W().fallback_flat_ud[i];
-                        dst.assign(flat_dw, 0u);
-                        const u32 copy_dw = std::min(snap.user_data_size, flat_dw);
-                        if (copy_dw != 0 && snap.user_data != nullptr) {
-                            std::memcpy(dst.data(), snap.user_data, copy_dw * sizeof(u32));
-                        }
-                        if (info->srt_info.walker_func && snap.user_data != nullptr) {
-                            sigjmp_buf recover;
-                            if (sigsetjmp(recover, 0) == 0) {
-                                runtime_fault_recover = &recover;
-                                info->srt_info.walker_func(snap.user_data, dst.data());
-                                runtime_fault_recover = nullptr;
-                            } else {
-                                runtime_fault_recover = nullptr;
-                                std::fill(dst.begin() + copy_dw, dst.end(), 0u);
-                            }
-                        }
-                        snap.flat = dst.data();
-                        snap.flat_size = flat_dw;
-                    }
-                    ++Shader::Info::ud_snapshot_epoch;
-                } else {
-                    for (auto* stage : pipeline->GetStages()) {
-                        if (stage != nullptr) {
-                            const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
-                        }
-                    }
-                }
             }
+        }
+    }
+    // BB_V2_READY_TSHARP_INDEX: the push block's T#/S# entries must still be the mirror's
+    // answer. NoteImageDeleted and an epoch reset clear the mirror and the GPU entries without
+    // an epoch change; a matched sharp left at ReadyNoIndex would send the shader to the GPU
+    // hash lookup that was cleared with it (verify miss). The gate walks the descriptors here,
+    // in the prepare phase, and parks the block for the record phase; a miss takes the plain
+    // twin before BindResources prepares this draw's bindings.
+    if (pipeline->UsesReady() && !GateReadyIndex(*pipeline, ctx)) {
+        V2ReadyCensus::NoteRecordFallback("index_missing");
+        if (use_non_ready_twin()) {
+            V2Ready::NoteRecordFallback();
         }
     }
     NoteUpscalerDraw(pipeline, ctx);
