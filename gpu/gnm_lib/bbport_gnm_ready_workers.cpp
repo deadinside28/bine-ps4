@@ -109,6 +109,7 @@ std::atomic<u64> g_busy_cycles{0};
 std::atomic<u64> g_settles{0};
 std::atomic<u64> g_submitted_submissions{0};
 std::atomic<u64> g_wakes{0};
+std::atomic<u64> g_prefix_flushes{0};
 
 u64 Now() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -191,12 +192,11 @@ bool DrainTargetLocked(const Pool& pool, u32& target, bool& finish) noexcept {
         finish = true;
         return true;
     }
+    // The workers usually keep up with the fold, so the ready prefix can cover every draw the
+    // fold has queued so far (`target == size`). Publishing it now is still useful: the entries
+    // behind the last draw are events that already happened in stream order (a task, a clear,
+    // and in the last race the submit-end, which nothing follows in this submission).
     if (target <= head.flushed_draws || target - head.flushed_draws < kPassStreamBatch) {
-        return false;
-    }
-    if (target == size) {
-        // Draws are all published; the events behind them wait for the submission's close, so a
-        // prefix flush cannot publish the submit-end early.
         return false;
     }
     return true;
@@ -276,6 +276,9 @@ void DrainSubmissions(Pool& pool) noexcept {
         }
         BbGnmShadow::FlushPassPrefix(plan.stamp, pool.drain_states.data(), plan.first_draw,
                                      plan.target, plan.finish);
+        if (!plan.finish) {
+            g_prefix_flushes.fetch_add(1, std::memory_order_relaxed);
+        }
         std::scoped_lock lock{pool.mutex};
         ApplyDrainLocked(pool, plan);
     }
@@ -542,6 +545,7 @@ void ReportAdmitWorkers() noexcept {
     const u64 cycles = g_busy_cycles.exchange(0, std::memory_order_relaxed);
     const u64 settles = g_settles.exchange(0, std::memory_order_relaxed);
     const u64 submissions = g_submitted_submissions.exchange(0, std::memory_order_relaxed);
+    const u64 prefixes = g_prefix_flushes.exchange(0, std::memory_order_relaxed);
     const bool wanted = AdmitWorkersWanted();
     if (!wanted && jobs == 0 && settles == 0) {
         return;
@@ -555,12 +559,14 @@ void ReportAdmitWorkers() noexcept {
         queued = pool->jobs.size();
     }
     std::printf("BbGnmReady admit workers: %u threads, %llu jobs, %llu submissions, %llu settled, "
-                "%.3f us/job busy across threads (%.1f ms/window), %llu queued, %llu wakes\n",
+                "%.3f us/job busy across threads (%.1f ms/window), %llu queued, %llu wakes, "
+                "%llu stream prefixes\n",
                 threads, (unsigned long long)jobs, (unsigned long long)submissions,
                 (unsigned long long)settles,
                 jobs != 0 ? double(cycles) / double(jobs) / hz * 1e6 : 0.0,
                 double(cycles) / hz * 1e3, (unsigned long long)queued,
-                (unsigned long long)g_wakes.load(std::memory_order_relaxed));
+                (unsigned long long)g_wakes.load(std::memory_order_relaxed),
+                (unsigned long long)prefixes);
 }
 
 void ResetAdmitWorkersForTest() noexcept {
@@ -580,6 +586,7 @@ void ResetAdmitWorkersForTest() noexcept {
     g_settles.store(0, std::memory_order_relaxed);
     g_submitted_submissions.store(0, std::memory_order_relaxed);
     g_wakes.store(0, std::memory_order_relaxed);
+    g_prefix_flushes.store(0, std::memory_order_relaxed);
 }
 
 void SetAdmitWorkersForTest(int count) noexcept {
