@@ -25,6 +25,7 @@
 
 #include "common/types.h"
 #include "gcn/regs.h"
+#include "gcn/sharps.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "render/dynamic_state_epoch.h"
@@ -62,8 +63,9 @@ constexpr u32 kPassSlots = 512;        ///< closed passes a lane keeps (about 7 
 constexpr u32 kPassMask = kPassSlots - 1;
 constexpr u32 kDrawSlots = 1u << 16;   ///< joins with stage B (about 36 frames)
 constexpr u32 kDrawMask = kDrawSlots - 1;
-/// One pass's draws. The average Bloodborne pass is ~23 draws; a longer one is not certified
-/// (the light recorder would need a bounded hand-over), and the count says how often that is.
+/// One pass's draws. The average Bloodborne pass is ~23 draws. A certified pass that reaches the
+/// bound is closed and continued as a certified subpass (BB_PASS_RECORD_MIXED); a pass the record
+/// cannot replay still overflows here, and the count says how often that is.
 constexpr u32 kMaxPassDraws = 128;
 constexpr u32 kStampSlots = 1024; ///< submissions the join's stamp tables keep (the fold runs a
                                   ///< frame or more ahead of stage B; 64 lost special/late marks)
@@ -86,6 +88,7 @@ enum Class : u8 {
     ClassNotPlain,  ///< not a direct draw FilterDrawPasses takes (indirect, clear, display)
     ClassPassExcluded, ///< the draw is fine, another draw of its pass is not
     ClassNoSlot,    ///< the admission slot was gone when the fold built the record
+    ClassVsharp,    ///< BB_PASS_RECORD_VSHARP: a fetch V# could not be read safely
     ClassCount
 };
 
@@ -94,7 +97,7 @@ const char* ClassName(u8 cls) {
         "certified", "no key", "not Ready", "admission refused", "cache lock busy",
         "pipeline not found", "not a Ready pipeline", "no cache", "pass starts after a task",
         "pass too long", "special draw in pass", "port task in pass", "not a plain draw",
-        "another draw of the pass", "admission slot gone",
+        "another draw of the pass", "admission slot gone", "vertex sharp unreadable",
     };
     static_assert(std::size(Names) == std::size_t(ClassCount));
     return cls < ClassCount ? Names[cls] : "?";
@@ -123,6 +126,7 @@ struct DrawEntry {
     u64 index_generation = 0;
     u32 dyn_begin = 0; ///< offset into PassSlot::dyn_words (stage A, S3)
     u32 dyn_end = 0;
+    u16 vsharp_begin = 0; ///< offset into PassSlot::vsharps (BB_PASS_RECORD_VSHARP)
     u16 vs_valid = 0;
     u16 ps_valid = 0;
     u16 vs_lib = 0;
@@ -133,6 +137,8 @@ struct DrawEntry {
     u8 b_joined = 0;
     u8 b_begins = 0;
     u8 b_ready = 0;
+    u8 vsharp_count = 0;   ///< V#s stored for this draw (0: none to bind)
+    u8 vsharp_captured = 0; ///< the snapshot is the replay's (never read the SRT again)
 };
 
 struct PassSlot {
@@ -164,6 +170,7 @@ struct PassSlot {
     std::vector<u32> dyn_words;
     std::vector<u32> seen_blocks; ///< block -> last words stage A captured
     std::vector<u32> seen_words;
+    std::vector<Gcn::Buffer> vsharps; ///< BB_PASS_RECORD_VSHARP: the draws' captured V#s
     std::array<DrawEntry, kMaxPassDraws> draws{};
 };
 
@@ -356,6 +363,9 @@ struct Counters {
     u64 passes_certified = 0;
     u64 dropped = 0;
     u64 no_ud = 0;          ///< draws the record carries no user data for
+    u64 vsharp_draws = 0;   ///< BB_PASS_RECORD_VSHARP: draws whose V#s were snapshotted
+    u64 vsharp_values = 0;  ///< of those, the V#s (a pulled vertex module contributes 0)
+    u64 vsharp_fail = 0;    ///< draws the snapshot refused (unreadable/stale SRT, no admission)
     u64 r_evicted = 0;
     u64 b_no_record = 0;
     u64 b_stale = 0;
@@ -381,6 +391,79 @@ struct SkipCounters {
 SkipCounters skip_counters;
 /// Why the record's draws do not reach the light replay (S3): a per-window census.
 std::array<std::atomic<u64>, PlainRefusalCount> plain_refusals{};
+
+/// The two classes that keep most draws off the record, split into their causes (S7-3). Both are
+/// per-window: the report prints the structure of what remains after the cuts.
+enum NoKeyReason : u8 {
+    NoKeyNoVertex = 0,  ///< the fold's state names no vertex program
+    NoKeyGeometry,      ///< a geometry/tessellation stage the record does not name
+    NoKeyIndirect,      ///< an indirect draw packet
+    NoKeyNoAdmission,   ///< no admission slot / chosen variant (ReadyKeyShadow::Build)
+    NoKeyReasonCount
+};
+
+const char* NoKeyReasonName(u8 reason) {
+    static constexpr const char* Names[] = {
+        "no vertex program", "geometry/tess", "indirect", "no admission",
+    };
+    static_assert(std::size(Names) == std::size_t(NoKeyReasonCount));
+    return reason < NoKeyReasonCount ? Names[reason] : "?";
+}
+
+enum NotReadyReason : u8 {
+    NotReadyMotion = 0,  ///< motion vectors: stage B's selection, not in the record
+    NotReadyTablePair,   ///< both stages are table modules
+    NotReadyNoVertex,    ///< the vertex stage has no admission (an old module)
+    NotReadyNoFragment,  ///< the fragment stage has no admission (a v1/plain fragment)
+    NotReadyNoReadyPair, ///< both stages admitted, neither pair is Ready
+    NotReadyReasonCount
+};
+
+const char* NotReadyReasonName(u8 reason) {
+    static constexpr const char* Names[] = {
+        "motion", "both table", "no vertex admission", "no fragment admission (v1/plain)",
+        "no Ready pair",
+    };
+    static_assert(std::size(Names) == std::size_t(NotReadyReasonCount));
+    return reason < NotReadyReasonCount ? Names[reason] : "?";
+}
+
+std::array<std::atomic<u64>, NoKeyReasonCount> no_key_reasons{};
+std::array<std::atomic<u64>, NotReadyReasonCount> not_ready_reasons{};
+
+u8 NoKeyReasonOf(const BbGnmShadow::PassDraw& draw) {
+    if (draw.vs_pgm == 0) {
+        return NoKeyNoVertex;
+    }
+    Gcn::ShaderStageEnable stages{};
+    std::memcpy(&stages, &draw.stage_enable, sizeof(stages));
+    if (stages.hs_en || stages.gs_en || stages.es_en || stages.ls_en) {
+        return NoKeyGeometry;
+    }
+    if (!DirectDrawOp(draw.op)) {
+        return NoKeyIndirect;
+    }
+    return NoKeyNoAdmission;
+}
+
+u8 NotReadyReasonOf(const ReadyKeyShadow::RecordKey& key) {
+    constexpr u32 kVertex = 1u << u32(Shader::SwStage::Vertex);
+    constexpr u32 kFragment = 1u << u32(Shader::SwStage::Fragment);
+    if (key.key.motion_vectors != 0) {
+        return NotReadyMotion;
+    }
+    if ((key.key.v2_stages & Shader::AbiV2::TableStageBit) != 0) {
+        return NotReadyTablePair;
+    }
+    if ((key.admitted & kVertex) == 0) {
+        return NotReadyNoVertex;
+    }
+    if ((key.admitted & kFragment) == 0) {
+        return NotReadyNoFragment;
+    }
+    return NotReadyNoReadyPair;
+}
+
 std::mutex skip_mutex; ///< the pin and stage A's per-draw deltas (fold/stage B use ring_mutex)
 std::condition_variable skip_cv; ///< stage A finished (or flushed) the pass a worker waits for
 
@@ -593,6 +676,7 @@ void StartPass(u64 signature, const PassDraw& draw) {
     pass.dyn_words.clear();
     pass.seen_blocks.clear();
     pass.seen_words.clear();
+    pass.vsharps.clear();
     cut.after_task = false;
     StampPass& stamp = StampPassFor(draw.stamp);
     if (stamp.first_pass == 0) {
@@ -605,8 +689,11 @@ void ClosePass(bool after_task);
 
 /// Places a classified draw into the record: the BB_PASS_RECORD_MIXED cut around a draw the
 /// record cannot replay, the stage A slot publication and the close of the pass the draw ends.
-/// `pass` moves to the subpass the draw landed in. False when no slot could hold the draw.
-bool PlaceDraw(PassSlot*& pass, u64 signature, const PassDraw& draw, const DrawEntry& entry) {
+/// `pass` moves to the subpass the draw landed in. `vsharps` (BB_PASS_RECORD_VSHARP) are the
+/// captured V#s of this draw; they are stored in the pass the draw actually landed in. False when
+/// no slot could hold the draw.
+bool PlaceDraw(PassSlot*& pass, u64 signature, const PassDraw& draw, DrawEntry& entry,
+               std::span<const Gcn::Buffer> vsharps) {
     const bool replayable = entry.draw_class == ClassOk;
     if (!replayable && MixedAllowed() && pass->num_draws > 0 && pass->certified) {
         // The certified Ready run before this draw is already replayable; end it here instead of
@@ -620,12 +707,40 @@ bool PlaceDraw(PassSlot*& pass, u64 signature, const PassDraw& draw, const DrawE
             return false;
         }
     }
+    // BB_PASS_RECORD_MIXED: a certified run that reached the record's draw bound is a complete
+    // pass of its own. Close it (stage A may skip all 128 draws) and continue the same target
+    // pass as a certified subpass instead of dropping the whole target pass to overflow. Off, or
+    // for a pass that is not certified, the old bound stands: it overflows and is not replayed.
+    if (replayable && MixedAllowed() && pass->certified && pass->num_draws >= kMaxPassDraws) {
+        ClosePass(false);
+        StartPass(signature, draw);
+        if (cut.blocked) {
+            // The continuation slot is still pinned by a worker: this draw has no record (the
+            // next one starts a fresh pass), as after any blocked cut.
+            return false;
+        }
+        pass = PassOf(cut.number);
+        if (pass == nullptr) {
+            return false;
+        }
+    }
     if (pass->num_draws >= kMaxPassDraws) {
         ++pass->dropped;
         ++counters.dropped;
         pass->overflow = true;
         pass->certified = false;
         return false;
+    }
+    if (!vsharps.empty()) {
+        // u16 offsets: a pass holds at most kMaxPassDraws * 16 V#s, well inside the bound.
+        const size_t begin = pass->vsharps.size();
+        if (begin + vsharps.size() > 0xFFFFu) {
+            return false;
+        }
+        entry.vsharp_begin = u16(begin);
+        entry.vsharp_count = u8(vsharps.size());
+        entry.vsharp_captured = 1;
+        pass->vsharps.insert(pass->vsharps.end(), vsharps.begin(), vsharps.end());
     }
     pass->draws[pass->num_draws] = entry;
     if (draw.packet != 0) {
@@ -734,6 +849,15 @@ bool TasksAllowed() {
 bool MixedAllowed() {
     static const bool mixed = bb_env_on("BB_PASS_RECORD_MIXED") != 0;
     return mixed && SkipEnabled();
+}
+
+/// BB_PASS_RECORD_VSHARP: only the skip's replay reads the snapshot, so a shadow record pays
+/// nothing. Read once.
+bool VsharpEnabled() {
+    static const bool enabled = [] {
+        return SkipEnabled() && bb_env_on("BB_PASS_RECORD_VSHARP") != 0;
+    }();
+    return enabled;
 }
 
 SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirty& dirty,
@@ -998,11 +1122,22 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
             snapshot.flat_size = 0;
             snapshot.pgm_base = vertex ? entry.vs_pgm : entry.ps_pgm;
         }
+        // BB_PASS_RECORD_VSHARP: the draw's V#s were read when the record was built; the worker
+        // installs them as the packet's V#s instead of reading the game's SRT (issue #44).
+        std::span<const Gcn::Buffer> vsharps{};
+        if (entry.vsharp_count != 0) {
+            const size_t begin = entry.vsharp_begin;
+            if (begin + entry.vsharp_count > pass->vsharps.size()) {
+                break; // the snapshot is gone: the rest of the pass has no record to replay
+            }
+            vsharps = std::span<const Gcn::Buffer>{pass->vsharps.data() + begin,
+                                                   entry.vsharp_count};
+        }
         rasterizer.ReplayRecordedDraw(pipeline, snapshots.data(), num_stages, index_ptr,
                                       entry.op == 0x27 || entry.op == 0x35,
                                       entry.op == 0x35 ? entry.index_offset : 0,
                                       entry.ready_inv_epoch, entry.ready_req_seq, dyn_epoch,
-                                      light);
+                                      light, vsharps);
         ++replayed;
     }
     Shader::Info::num_ud_snapshots = 0;
@@ -1075,8 +1210,10 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
     entry.draw_class = ClassOk;
     if (!key.valid) {
         entry.draw_class = ClassNoKey;
+        no_key_reasons[NoKeyReasonOf(draw)].fetch_add(1, std::memory_order_relaxed);
     } else if (!KeyReady(key)) {
         entry.draw_class = ClassNotReady;
+        not_ready_reasons[NotReadyReasonOf(key)].fetch_add(1, std::memory_order_relaxed);
     } else if (!draw.ready) {
         // The key names a Ready variant, but the record's admission refused this draw: stage A
         // would not have chosen it, so it cannot be replayed from the record.
@@ -1116,7 +1253,33 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
             }
         }
     }
-    (void)PlaceDraw(pass, signature, draw, entry);
+    // BB_PASS_RECORD_VSHARP: the V#s are read here, while the draw's admission slot is still the
+    // draw's; a pool worker replaying the pass must never read the game's SRT afterwards (issue
+    // #44). A snapshot that cannot be read or verified makes the draw not replayable.
+    std::array<Gcn::Buffer, 16> vsharp_storage{};
+    std::span<const Gcn::Buffer> vsharps{};
+    if (entry.draw_class == ClassOk && VsharpEnabled()) {
+        const auto* const recorded_pipe =
+            reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+        if (recorded_pipe != nullptr && recorded_pipe->VertexPulled()) {
+            ++counters.vsharp_draws;
+            entry.vsharp_captured = 1;
+        } else {
+            u32 vsharp_count = 0;
+            const BbGnmReady::VertexSharpState snapshot =
+                BbGnmReady::ReadVertexSharpsForRecord(draw, vsharp_storage, vsharp_count);
+            if (snapshot == BbGnmReady::VertexSharpState::kMissing) {
+                entry.draw_class = ClassVsharp;
+                ++counters.vsharp_fail;
+            } else {
+                ++counters.vsharp_draws;
+                counters.vsharp_values += vsharp_count;
+                entry.vsharp_captured = 1;
+                vsharps = std::span<const Gcn::Buffer>{vsharp_storage.data(), vsharp_count};
+            }
+        }
+    }
+    (void)PlaceDraw(pass, signature, draw, entry, vsharps);
     counters.producer_cycles += __rdtsc() - t0;
 }
 
@@ -1140,7 +1303,7 @@ void TestRecordDraw(u64 packet, u64 stamp, u64 signature, u8 draw_class) {
     entry.stamp = stamp;
     entry.op = draw.op;
     entry.draw_class = draw_class;
-    (void)PlaceDraw(pass, signature, draw, entry);
+    (void)PlaceDraw(pass, signature, draw, entry, {});
 }
 
 void NoteRecordedEvent(const PassEvent& event) {
@@ -1432,6 +1595,21 @@ void Report() {
                 (unsigned long long)counters.port_unresolved,
                 (unsigned long long)counters.b_pointer_diff,
                 (unsigned long long)counters.b_double_join);
+    std::printf("  no key:");
+    for (u8 reason = 0; reason < NoKeyReasonCount; ++reason) {
+        const u64 n = no_key_reasons[reason].load(std::memory_order_relaxed);
+        if (n != 0) {
+            std::printf(" %s %llu;", NoKeyReasonName(reason), (unsigned long long)n);
+        }
+    }
+    std::printf(" not Ready:");
+    for (u8 reason = 0; reason < NotReadyReasonCount; ++reason) {
+        const u64 n = not_ready_reasons[reason].load(std::memory_order_relaxed);
+        if (n != 0) {
+            std::printf(" %s %llu;", NotReadyReasonName(reason), (unsigned long long)n);
+        }
+    }
+    std::printf("\n");
     if (SkipEnabled()) {
         const u64 skip_budget = skip_counters.budget.load(std::memory_order_relaxed);
         const u64 skip_pin = skip_counters.refused.load(std::memory_order_relaxed);
@@ -1456,6 +1634,10 @@ void Report() {
             }
         }
         std::printf("\n");
+        std::printf("  vsharp: %llu draws captured (%llu V#s), %llu refused\n",
+                    (unsigned long long)counters.vsharp_draws,
+                    (unsigned long long)counters.vsharp_values,
+                    (unsigned long long)counters.vsharp_fail);
     }
     std::fflush(stdout);
 
@@ -1477,6 +1659,12 @@ void Report() {
         n->store(0, std::memory_order_relaxed);
     }
     for (auto& n : plain_refusals) {
+        n.store(0, std::memory_order_relaxed);
+    }
+    for (auto& n : no_key_reasons) {
+        n.store(0, std::memory_order_relaxed);
+    }
+    for (auto& n : not_ready_reasons) {
         n.store(0, std::memory_order_relaxed);
     }
 }
