@@ -5962,6 +5962,7 @@ void TestTableWritableAndFormattedModule() {
 
 int main() {
     TestReadyModules();
+    TestReadyRectQuad();
     TestMultiWordScalarLoad();
     TestProgramNameSource();
     TestSelectionWithPhi();

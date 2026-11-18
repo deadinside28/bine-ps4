@@ -5,6 +5,7 @@
 
 #include "render/v2_ready_ce.h"
 #include "render/v2_ready_gate.h"
+#include "shader/v2/spirv/spirv_aux.h"
 
 void TestReadyCeTracker() {
     Vulkan::V2Ready::CeTracker ce;
@@ -1280,4 +1281,176 @@ void TestReadyModules() {
                    "Ready FS with scene_mip_bias embeds bit 8 into the sampler spec_key");
         }
     }
+}
+
+namespace {
+
+/// The Location decorations of the variables of one interface storage class. The generated
+/// tessellation shaders declare every passed parameter as its own arrayed variable, and the v2
+/// modules declare every varying as a plain variable, so a sorted location list is the whole
+/// cross-stage interface those modules carry besides the built-ins.
+std::vector<u32> InterfaceLocations(std::span<const u32> words, spv::StorageClass storage) {
+    std::vector<u32> variables;
+    for (const SpvOp& var : FindOps(words, spv::Op::OpVariable)) {
+        if (var.count >= 3 && var.operands[2] == u32(storage)) {
+            variables.push_back(var.operands[1]);
+        }
+    }
+    std::vector<u32> locations;
+    for (const SpvOp& deco : FindOps(words, spv::Op::OpDecorate)) {
+        if (deco.count >= 3 && deco.operands[1] == u32(spv::Decoration::Location) &&
+            std::find(variables.begin(), variables.end(), deco.operands[0]) != variables.end()) {
+            locations.push_back(deco.operands[2]);
+        }
+    }
+    std::ranges::sort(locations);
+    locations.erase(std::unique(locations.begin(), locations.end()), locations.end());
+    return locations;
+}
+
+/// Whether a struct member (the generated gl_PerVertex block) carries a built-in.
+bool HasMemberBuiltIn(std::span<const u32> words, spv::BuiltIn builtin) {
+    for (const SpvOp& deco : FindOps(words, spv::Op::OpMemberDecorate)) {
+        if (deco.count >= 4 && deco.operands[2] == u32(spv::Decoration::BuiltIn) &&
+            deco.operands[3] == u32(builtin)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The auxiliary tessellation modules are SPIR-V 1.5 (their gl_PerVertex interface), which the
+/// gcn-spirv-test Validate's Vulkan 1.1 target rejects; the pipeline creates them on a Vulkan
+/// 1.3 device, so validate them for that environment.
+#ifdef BB_HAVE_SPIRV_TOOLS
+bool ValidateVulkan13(const std::vector<u32>& words) {
+    spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_3);
+    if (context == nullptr) {
+        return false;
+    }
+    spv_diagnostic diagnostic = nullptr;
+    spv_const_binary_t binary{words.data(), words.size()};
+    const spv_result_t result = spvValidate(context, &binary, &diagnostic);
+    if (result != SPV_SUCCESS && diagnostic != nullptr) {
+        std::printf("FAIL: validator: %s\n",
+                    diagnostic->error != nullptr ? diagnostic->error : "unknown");
+    }
+    if (diagnostic != nullptr) {
+        spvDiagnosticDestroy(diagnostic);
+    }
+    spvContextDestroy(context);
+    return result == SPV_SUCCESS;
+}
+#else
+bool ValidateVulkan13(const std::vector<u32>& words) {
+    (void)words;
+    return true;
+}
+#endif
+
+} // namespace
+
+void TestReadyRectQuad() {
+    // BB_V2_READY_RECT_QUAD: a rect/quad list is drawn through the generated
+    // RectListTCS/QuadListTCS and PassthroughTES stages (pipeline_graphics.cpp). Those stages
+    // interpolate gl_PerVertex and the fragment inputs only, and the Ready modules do not name
+    // the primitive type, so the switch changes no module: it only lets the pair gate accept the
+    // configuration. Off (the default) keeps the old RowTessellation refusal.
+    if (std::getenv("BB_V2_READY_RECT_QUAD") == nullptr) {
+        Expect(!Vulkan::ShaderV2::ReadyRectQuadWanted(),
+               "rect/quad Ready admission is off unless BB_V2_READY_RECT_QUAD=1");
+    }
+
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    // A full-screen rect's vertex program: the clip position (EXP 12), one parameter (EXP 35 ->
+    // varying location 3, not 0, so the slot index and the SPI OFFSET cannot be confused) and
+    // nothing else; the pulled attributes keep the module realistic.
+    constexpr u32 kParamLocation = 3;
+    GcnInst position = MakeExp(12, 0xF);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(position, i, OperandField::VectorGPR, 4 + i);
+    }
+    GcnInst param = MakeExp(32 + kParamLocation, 0xF);
+    for (u32 i = 0; i < 4; ++i) {
+        Src(param, i, OperandField::VectorGPR, 8 + i);
+    }
+    Spirv::VertexStageInfo vertex;
+    vertex.pulled.push_back({.dest_vgpr = 4, .sgpr_base = 2, .dword_offset = 0});
+    vertex.pulled.push_back(
+        {.dest_vgpr = 8, .sgpr_base = 2, .dword_offset = 4, .inst_offset = 12, .instance_data = 1});
+    vertex.num_input_vgprs = 1;
+    vertex.step_rate_0 = 3;
+    const std::vector<GcnInst> vs_insts{position, param, end};
+    std::vector<u32> vs_words;
+    Spirv::Error error;
+    Spirv::ReadyInfo ready{};
+    ready.page_shift = 16;
+    if (!Generate(vs_insts, Spirv::Stage::Vertex, vs_words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, &vertex, nullptr, false, nullptr, nullptr, false, 0,
+                  &ready)) {
+        Expect(false, "Ready vertex module of a rect/quad list builds: " + error.reason);
+        return;
+    }
+    Expect(Validate(vs_words), "Ready vertex module of a rect/quad list validates");
+    Expect(HasBuiltIn(vs_words, spv::BuiltIn::Position),
+           "the Ready vertex module writes gl_Position");
+    const std::vector<u32> vs_outputs =
+        InterfaceLocations(vs_words, spv::StorageClass::Output);
+    Expect(vs_outputs == std::vector<u32>{kParamLocation},
+           "the Ready vertex module writes the parameter at its SPI location");
+    const u32 varying = kParamLocation;
+
+    // The fragment program samples that interpolated parameter and exports one target.
+    GcnInst interp = Make("V_INTERP_P2_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+    interp.control.vintrp.attr = 0;
+    interp.control.vintrp.chan = 1;
+    Src(interp, 0, OperandField::VectorGPR, 0);
+    Dst(interp, 0, OperandField::VectorGPR, 4);
+    GcnInst exp = MakeExp(0, 0x1);
+    Src(exp, 0, OperandField::VectorGPR, 4);
+    Spirv::FragmentStageInfo fragment;
+    fragment.persp_center = true;
+    fragment.barycentrics = Spirv::BarycentricMode::Amd;
+    fragment.num_inputs = 1;
+    fragment.inputs[0].location = varying;
+    const std::vector<GcnInst> fs_insts{interp, exp, end};
+    std::vector<u32> fs_words;
+    error = {};
+    if (!Generate(fs_insts, Spirv::Stage::Fragment, fs_words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, nullptr, &fragment, false, nullptr, nullptr, false, 0,
+                  &ready)) {
+        Expect(false, "Ready fragment module of a rect/quad list builds: " + error.reason);
+        return;
+    }
+    Expect(Validate(fs_words), "Ready fragment module of a rect/quad list validates");
+    const std::vector<u32> fs_inputs = InterfaceLocations(fs_words, spv::StorageClass::Input);
+    Expect(fs_inputs == std::vector<u32>{varying},
+           "the Ready fragment module reads the parameter the vertex module writes");
+
+    // The stages GraphicsPipeline::Build adds for the primitive. spirv-val checks one module at
+    // a time, so this pins the half it can: the TCS/TES declare exactly the fragment input's
+    // SPI location (not the slot ordinal) and carry gl_PerVertex. The VS -> TCS/TES -> FS link
+    // itself is the driver's vkCreateGraphicsPipelines; the plain v2 pair already draws every
+    // rect/quad list through these modules.
+    Shader::HwFragmentRuntimeInfo fs_info{};
+    fs_info.num_inputs = 1;
+    fs_info.inputs[0].param_index = u8(varying);
+    for (const auto kind : {Spirv::AuxTessKind::RectListTCS, Spirv::AuxTessKind::QuadListTCS,
+                            Spirv::AuxTessKind::PassthroughTES}) {
+        const std::vector<u32> words = Spirv::EmitAuxTessShader(kind, fs_info);
+        Expect(ValidateVulkan13(words), "aux tessellation stage validates beside the Ready pair");
+        Expect(HasMemberBuiltIn(words, spv::BuiltIn::Position),
+               "aux tessellation stage carries gl_PerVertex");
+    }
+    const std::vector<u32> tcs = Spirv::EmitAuxTessShader(Spirv::AuxTessKind::RectListTCS, fs_info);
+    const std::vector<u32> tes =
+        Spirv::EmitAuxTessShader(Spirv::AuxTessKind::PassthroughTES, fs_info);
+    Expect(InterfaceLocations(tcs, spv::StorageClass::Input) == fs_inputs,
+           "rect TCS inputs are the Ready fragment inputs");
+    Expect(InterfaceLocations(tcs, spv::StorageClass::Output) == fs_inputs,
+           "rect TCS outputs are the Ready fragment inputs");
+    Expect(InterfaceLocations(tes, spv::StorageClass::Input) == fs_inputs,
+           "passthrough TES inputs are the Ready fragment inputs");
+    Expect(InterfaceLocations(tes, spv::StorageClass::Output) == fs_inputs,
+           "passthrough TES outputs are the Ready fragment inputs");
 }
