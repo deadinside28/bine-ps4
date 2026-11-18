@@ -922,19 +922,20 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
             index.generation = entry.index_generation;
             index.valid = true;
             index_ptr = &index;
-            // A skipped draw is not admitted again: its image/sampler entries exist in the Ready
-            // table only at the epoch its admission ran under. After a table-epoch change the
-            // shader's lookup at the push epoch cannot find them, and the replay cannot arm them
-            // (it has no admission). Take the recorded pipeline's non-Ready twin: it reads the
-            // recorded user data through the plain path, as the draw-time gate does for a draw
-            // whose admission no longer names it.
-            if (pipeline != nullptr && index.epoch != Vulkan::V2Ready::PublishedEpoch()) {
-                if (const GraphicsPipeline* fallback = pipeline->NonReadyFallback();
-                    fallback != nullptr) {
-                    pipeline = fallback;
-                    index_ptr = nullptr;
-                    skip_counters.replay_plain.fetch_add(1, std::memory_order_relaxed);
-                }
+        }
+        // A skipped draw is not admitted again: its image/sampler entries exist in the Ready
+        // table only at the epoch its admission ran under. After a table-epoch change the
+        // shader's lookup at the push epoch cannot find them, and the replay cannot arm them
+        // (it has no admission). Take the recorded pipeline's non-Ready twin: it reads the
+        // recorded user data through the plain path, as the draw-time gate does for a draw
+        // whose admission no longer names it.
+        if (pipeline != nullptr && pipeline->UsesReady() &&
+            entry.index_epoch != Vulkan::V2Ready::PublishedEpoch()) {
+            if (const GraphicsPipeline* fallback = pipeline->NonReadyFallback();
+                fallback != nullptr) {
+                pipeline = fallback;
+                index_ptr = nullptr;
+                skip_counters.replay_plain.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (pipeline == nullptr) {
@@ -1055,6 +1056,7 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
         ++counters.no_ud;
     }
     entry.ready_inv_epoch = V2Ready::InvalidationEpoch();
+    entry.index_epoch = V2Ready::PublishedEpoch();
     // The fold runs on its own thread and holds no admission slot: read the draw's slot under
     // its seqlock by (packet, stamp). The required table sequence is the replay's admission key.
     bool slot_read = false;
