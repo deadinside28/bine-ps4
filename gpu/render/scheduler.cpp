@@ -196,6 +196,7 @@ void Scheduler::BeginRendering(const RenderState& state) {
         if (S().is_rendering && S().render_state == state) {
             return;
         }
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PassBegin);
         S().secondary_abort = true;
         return;
     }
@@ -384,6 +385,7 @@ void Scheduler::EndRendering() {
         // The pass belongs to the primary: ending it from inside the secondary would record an
         // endRendering into a pass that continues. Abandon the capture; the tracker keeps the
         // primary's pass open.
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PassEnd);
         S().secondary_abort = true;
         return;
     }
@@ -782,6 +784,7 @@ void Scheduler::SealStream() {
 
 void Scheduler::HandOver() {
     if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::SegmentCut);
         S().secondary_abort = true; // a segment cut cannot happen inside a secondary
         return;
     }
@@ -921,6 +924,7 @@ bool Scheduler::OrderedReady() const {
 
 void Scheduler::SyncRecording() {
     if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Sync);
         S().secondary_abort = true;
         return;
     }
@@ -938,6 +942,7 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::EnterDirectMode() {
     if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Direct);
         S().secondary_abort = true;
         return;
     }
@@ -1114,6 +1119,7 @@ void Scheduler::Flush(SubmitInfo& info) {
         // A submission cannot be recorded from inside the secondary: leave the capture first (the
         // caller's buffer is discarded by its owner) and let the submission be recorded on the
         // primary as usual.
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Submission);
         S().secondary_abort = true;
         (void)EndSecondary(S().render_state);
     }
@@ -1169,6 +1175,7 @@ void Scheduler::PopPendingOperations() {
         return;
     }
     if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PendingOps);
         S().secondary_abort = true; // deferred work records commands; the inline replay runs it
         return;
     }

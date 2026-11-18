@@ -3,6 +3,7 @@
 #include "render/vk_game_secondaries.h"
 
 #include <atomic>
+#include <array>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,23 @@ struct Count {
 };
 
 Count g_count;
+/// Per-reason counts of abandoned captures (Report prints them with the aborts).
+std::array<std::atomic<u64>, size_t(AbortReason::Count)> g_aborts{};
+
+const char* ReasonName(AbortReason reason) noexcept {
+    switch (reason) {
+    case AbortReason::PassBegin: return "pass begin";
+    case AbortReason::PassEnd: return "pass end";
+    case AbortReason::SegmentCut: return "segment cut";
+    case AbortReason::Sync: return "sync";
+    case AbortReason::Direct: return "direct";
+    case AbortReason::Submission: return "submission";
+    case AbortReason::PendingOps: return "pending ops";
+    case AbortReason::Ordered: return "ordered task";
+    case AbortReason::Count: break;
+    }
+    return "?";
+}
 
 /// One recording thread's secondary buffer, its pool and the inheritance info storage the
 /// vkBeginCommandBuffer call points at. Only the owning thread touches it while recording; the
@@ -90,6 +108,14 @@ bool Enabled() {
     return enabled;
 }
 
+void NoteAbort(AbortReason bine_reason) noexcept {
+    const size_t index = size_t(bine_reason);
+    if (index >= g_aborts.size()) {
+        return;
+    }
+    g_aborts[index].fetch_add(1, std::memory_order_relaxed);
+}
+
 Counters Snapshot() {
     return {g_count.passes.load(std::memory_order_relaxed),
             g_count.draws.load(std::memory_order_relaxed),
@@ -112,6 +138,16 @@ void Report() {
                 (unsigned long long)before.passes, (unsigned long long)before.draws,
                 (unsigned long long)before.refused, (unsigned long long)before.aborted,
                 (unsigned long long)before.unreported);
+    if (before.aborted != 0) {
+        std::printf("  Vk game secondaries aborts:");
+        for (size_t i = 0; i < g_aborts.size(); ++i) {
+            const u64 n = g_aborts[i].exchange(0, std::memory_order_relaxed);
+            if (n != 0) {
+                std::printf(" %s %llu;", ReasonName(AbortReason(i)), (unsigned long long)n);
+            }
+        }
+        std::printf("\n");
+    }
 }
 
 bool Active() noexcept {
