@@ -62,8 +62,9 @@ constexpr u32 kPassSlots = 512;        ///< closed passes a lane keeps (about 7 
 constexpr u32 kPassMask = kPassSlots - 1;
 constexpr u32 kDrawSlots = 1u << 16;   ///< joins with stage B (about 36 frames)
 constexpr u32 kDrawMask = kDrawSlots - 1;
-/// One pass's draws. The average Bloodborne pass is ~23 draws; a longer one is not certified
-/// (the light recorder would need a bounded hand-over), and the count says how often that is.
+/// One pass's draws. The average Bloodborne pass is ~23 draws. A certified pass that reaches the
+/// bound is closed and continued as a certified subpass (BB_PASS_RECORD_MIXED); a pass the record
+/// cannot replay still overflows here, and the count says how often that is.
 constexpr u32 kMaxPassDraws = 128;
 constexpr u32 kStampSlots = 1024; ///< submissions the join's stamp tables keep (the fold runs a
                                   ///< frame or more ahead of stage B; 64 lost special/late marks)
@@ -614,6 +615,23 @@ bool PlaceDraw(PassSlot*& pass, u64 signature, const PassDraw& draw, const DrawE
         // B still sees one pass (PassSlot::subpass).
         ClosePass(false);
         StartPass(signature, draw);
+        pass = PassOf(cut.number);
+        if (pass == nullptr) {
+            return false;
+        }
+    }
+    // BB_PASS_RECORD_MIXED: a certified run that reached the record's draw bound is a complete
+    // pass of its own. Close it (stage A may skip all 128 draws) and continue the same target
+    // pass as a certified subpass instead of dropping the whole target pass to overflow. Off, or
+    // for a pass that is not certified, the old bound stands: it overflows and is not replayed.
+    if (replayable && MixedAllowed() && pass->certified && pass->num_draws >= kMaxPassDraws) {
+        ClosePass(false);
+        StartPass(signature, draw);
+        if (cut.blocked) {
+            // The continuation slot is still pinned by a worker: this draw has no record (the
+            // next one starts a fresh pass), as after any blocked cut.
+            return false;
+        }
         pass = PassOf(cut.number);
         if (pass == nullptr) {
             return false;
