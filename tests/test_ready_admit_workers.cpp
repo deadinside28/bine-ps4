@@ -9,7 +9,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
@@ -18,6 +20,42 @@
 #include "shim/gnm_record_table.h"
 
 namespace {
+
+/// BB_PASS_RECORD_WORKERS: what the pass record received, in the order it received it. The fold
+/// queues the stream, the pool publishes it at the settle with the draw's admitted bit.
+struct Delivered {
+    bool draw = false;
+    std::uint64_t stamp = 0;
+    std::uint64_t packet = 0;
+    bool ready = false;
+};
+std::mutex g_delivered_mutex;
+std::vector<Delivered> g_delivered;
+std::atomic<int> g_delivered_after_done{0};
+
+/// The submission's done signal and its settled stamp must not be visible while its pass stream
+/// is still being published: stage B is released by that signal and joins the draws at once.
+void NoteDeliveryOrder(std::uint64_t stamp) {
+    if (BbGnmReady::AdmitSettledStamp() >= stamp) {
+        g_delivered_after_done.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void TestDrawSink(const BbGnmShadow::PassDraw& draw) {
+    NoteDeliveryOrder(draw.stamp);
+    std::lock_guard lock{g_delivered_mutex};
+    g_delivered.push_back({true, draw.stamp, draw.packet, draw.ready});
+}
+void TestEventSink(const BbGnmShadow::PassEvent& event) {
+    NoteDeliveryOrder(event.stamp);
+    std::lock_guard lock{g_delivered_mutex};
+    g_delivered.push_back({false, event.stamp, event.packet, false});
+}
+
+std::vector<Delivered> DeliveredSoFar() {
+    std::lock_guard lock{g_delivered_mutex};
+    return g_delivered;
+}
 
 std::atomic<bool> g_first_go{false};
 std::atomic<bool> g_later_entered{false};
@@ -99,10 +137,39 @@ int main() {
     expect(BbGnmReady::AdmitSettledStamp() == 5, "an empty submission settles at its close");
     expect(!BbGnmReady::AdmitPending(5), "a settled submission is not pending");
 
+    // BB_PASS_RECORD_WORKERS: the fold's pass stream. Events and draws are queued in stream
+    // order (an event before/between draws, a draw, an event); the pool must deliver exactly
+    // that order and each draw's own admitted bit when the submission settles.
+    BbGnmShadow::SetPassSink(&TestDrawSink, &TestEventSink);
+    BbGnmShadow::PassEvent event;
+    event.stamp = 10;
+    event.packet = 0x900;
+    event.op = 0x12;
+    event.cls = 1;
+    BbGnmShadow::QueuePassEventForTest(10, event);
+    BbGnmShadow::PassDraw pass_draw;
+    pass_draw.stamp = 10;
+    pass_draw.packet = 0x1000;
+    BbGnmShadow::QueuePassDrawForTest(10, pass_draw);
+    event.packet = 0x901;
+    BbGnmShadow::QueuePassEventForTest(10, event);
+    pass_draw.packet = 0x1001;
+    BbGnmShadow::QueuePassDrawForTest(10, pass_draw);
+    pass_draw.stamp = 11;
+    pass_draw.packet = 0x2000;
+    BbGnmShadow::QueuePassDrawForTest(11, pass_draw);
+
     // Two submissions, the later one's draw finishing first. The earlier draw is held, so nothing
     // may settle: the done value the waiters read would then name a submission still open.
-    BbGnmReady::SubmitAdmitDraw(Job(10, 0x1000));
-    BbGnmReady::SubmitAdmitDraw(Job(11, 0x2000));
+    auto first = Job(10, 0x1000);
+    first.pass_draw_index = 0;
+    auto second = Job(10, 0x1001);
+    second.pass_draw_index = 1;
+    auto later = Job(11, 0x2000);
+    later.pass_draw_index = 0;
+    BbGnmReady::SubmitAdmitDraw(first);
+    BbGnmReady::SubmitAdmitDraw(second);
+    BbGnmReady::SubmitAdmitDraw(later);
     BbGnmReady::EndAdmitSubmission(10, true);
     BbGnmReady::EndAdmitSubmission(11, true);
     expect(WaitFlag(g_later_entered, std::chrono::seconds(2)),
@@ -126,6 +193,29 @@ int main() {
     expect(BbGnmReady::AdmitSettledStamp() == 11, "both submissions settle in order");
     expect(!BbGnmReady::AdmitPending(10) && !BbGnmReady::AdmitPending(11),
            "nothing is pending after the settle");
+    {
+        const std::vector<Delivered> delivered = DeliveredSoFar();
+        expect(delivered.size() == 5, "the pass stream is published once, in full");
+        if (delivered.size() == 5) {
+            expect(!delivered[0].draw && delivered[0].stamp == 10 &&
+                       delivered[0].packet == 0x900,
+                   "the event before the first draw keeps its place");
+            expect(delivered[1].draw && delivered[1].stamp == 10 &&
+                       delivered[1].packet == 0x1000 && delivered[1].ready,
+                   "the first draw follows its event with its admitted bit");
+            expect(!delivered[2].draw && delivered[2].stamp == 10 &&
+                       delivered[2].packet == 0x901,
+                   "the event between the draws keeps its place");
+            expect(delivered[3].draw && delivered[3].stamp == 10 &&
+                       delivered[3].packet == 0x1001 && delivered[3].ready,
+                   "the second draw keeps its place");
+            expect(delivered[4].draw && delivered[4].stamp == 11 &&
+                       delivered[4].packet == 0x2000 && delivered[4].ready,
+                   "the later submission follows in submission order");
+        }
+        expect(g_delivered_after_done.load(std::memory_order_relaxed) == 0,
+               "the pass stream is published before the submission's done signal");
+    }
     expect(BbGnmShadow::RecordTable::SubmissionCaptured(10) &&
                BbGnmShadow::RecordTable::SubmissionCaptured(11),
            "the settled notes name both submissions captured");
@@ -143,14 +233,27 @@ int main() {
     expect(!BbGnmShadow::RecordTable::SubmissionCaptured(20),
            "a failed record publish is a refused submission, not a silent capture");
 
-    // A refused admission owes no record, so the submission's note is not a table refusal.
+    // A refused admission owes no record, so the submission's note is not a table refusal. Its
+    // pass draw must carry ready=false (the fold does not guess the verdict).
     g_mode.store(2, std::memory_order_release);
-    BbGnmReady::SubmitAdmitDraw(Job(21, 0x4000));
+    BbGnmShadow::PassDraw refused_draw;
+    refused_draw.stamp = 21;
+    refused_draw.packet = 0x4000;
+    BbGnmShadow::QueuePassDrawForTest(21, refused_draw);
+    auto refused_job = Job(21, 0x4000);
+    refused_job.pass_draw_index = 0;
+    BbGnmReady::SubmitAdmitDraw(refused_job);
     BbGnmReady::EndAdmitSubmission(21, true);
     BbGnmReady::DrainAdmitWorkers();
     expect(BbGnmReady::AdmitSettledStamp() == 21, "the plain refusal settles");
     expect(BbGnmShadow::RecordTable::SubmissionCaptured(21),
            "a draw refused by the admission is not a record-publish failure");
+    {
+        const std::vector<Delivered> delivered = DeliveredSoFar();
+        expect(!delivered.empty() && delivered.back().draw && delivered.back().stamp == 21 &&
+                   delivered.back().packet == 0x4000 && !delivered.back().ready,
+               "a refused draw reaches the pass record with ready=false");
+    }
 
     BbGnmReady::SetAdmitVerdictForTest(nullptr);
     BbGnmReady::SetAdmitWorkersForTest(-1);

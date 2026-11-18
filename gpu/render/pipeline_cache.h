@@ -147,6 +147,7 @@ struct PipelineSelection {
     /// BB_V2_TABLE_DRAW_ID: both table modules add gl_DrawID to the pushed row.
     bool v2_table_draw_id = false;
     std::array<u64, MaxShaderStages> v2_ready_stage_states{};
+    std::array<u64, MaxShaderStages> v2_ready_gate_states{};
     std::array<u16, MaxShaderStages> v2_ready_root_masks{};
     std::array<std::array<u32, 16>, MaxShaderStages> v2_ready_root_bytes{};
     /// BB_V2_READY_TSHARP_INDEX: the stage's software-degamma flag, as baked into the module's
@@ -332,6 +333,7 @@ private:
         /// BB_V2_READY_PLAIN_UPGRADE: the admission slot (BbGnmReady::AdmittedSlotSeq) the last
         /// per-draw upgrade probe ran on. The same slot is not asked again (memo).
         u64 admit_asked_seq = 0;
+        ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
         bool ready_checked = false;
         bool gnm_ready_checked = false;
     };
@@ -373,6 +375,7 @@ private:
         u64 pub_gen = 0;
         /// The admission slot the last per-draw upgrade probe ran on (RememberedVariant).
         u64 admit_asked_seq = 0;
+        ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
         bool ready_checked = false;
         bool gnm_ready_checked = false;
     };
@@ -424,7 +427,9 @@ private:
                              u64 bine_fetch, const GraphicsPipeline* bine_pipeline, u32 bine_vsPerm,
                              u32 bine_psPerm, bool bine_motion, u64 bine_tableFormats,
                              bool bine_readyChecked = false, bool bine_gnmReadyChecked = false,
-                             u64 bine_vsV2State = 0, u64 bine_psV2State = 0);
+                             u64 bine_vsGateState = 0, u64 bine_psGateState = 0,
+                             ShaderV2::ReadyRefusal bine_readyRefusal =
+                                 ShaderV2::ReadyRefusal::Unknown);
     /// BB_V2_READY_PLAIN_UPGRADE: a Ready variant of this stage was published (the program's
     /// generation moves, so a remembered plain selection for it re-asks the admission once).
     void NoteReadyStagePublished(u64 bine_pgmHash, u32 bine_swStage);

@@ -110,6 +110,7 @@ enum PassEventClass : std::uint32_t {
     PassEventDispatch = 5, ///< a dispatch, no task
     PassEventZpass = 6,    ///< ZPASS_DONE: a task only while the port translates occlusion queries
     PassEventIndirect = 7, ///< an indirect draw (S3: the recorded pass cannot replay it)
+    PassEventSubmitEnd = 8,///< end of one submitted buffer (S4b: closes the open recorded subpass)
 };
 
 struct PassDraw {

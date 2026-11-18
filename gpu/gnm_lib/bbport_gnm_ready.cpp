@@ -688,11 +688,18 @@ bool CaptureKeyOnce() noexcept {
         if (value != nullptr && std::strcmp(value, "shadow") == 0) {
             return true;
         }
-        // BB_V2_READY_DRAW_POOL=shadow reads the same admission slot (the key and the exact
-        // admitted variant): the record needs the vertex stage's image-less variants and the
-        // fetch spec exactly as the key capture does.
+        // BB_V2_READY_DRAW_POOL=shadow and the pass record (BB_PASS_RECORD_DECIDE / SKIP) read the
+        // same admission slot (the key and the exact admitted variant): the record needs the
+        // vertex stage's image-less variants and the fetch spec exactly as the key capture does.
         const char* pool = bb_env("BB_V2_READY_DRAW_POOL");
-        return pool != nullptr && std::strcmp(pool, "shadow") == 0;
+        if (pool != nullptr && std::strcmp(pool, "shadow") == 0) {
+            return true;
+        }
+        if (bb_env_on("BB_PASS_RECORD_SKIP") != 0) {
+            return true;
+        }
+        const char* record = bb_env("BB_PASS_RECORD_DECIDE");
+        return record != nullptr && (std::strcmp(record, "shadow") == 0 || record[0] == '1');
     }();
     return wanted;
 }
