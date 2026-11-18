@@ -627,6 +627,18 @@ public:
         return S().secondary;
     }
 
+    /// BB_VK_GAME_SECONDARIES: a command that a RENDER_PASS_CONTINUE secondary cannot hold (a copy,
+    /// a barrier, a raw command buffer) refuses the capture. The recording is abandoned before the
+    /// command's own host state (pending barriers, accesses) is consumed, so the inline replay of
+    /// the pass does the whole work again.
+    void RefuseSecondary(VkGameSecondaries::AbortReason bine_reason) noexcept {
+        if (!S().secondary) {
+            return;
+        }
+        VkGameSecondaries::NoteAbort(bine_reason);
+        S().secondary_abort = true;
+    }
+
     /// BB_VK_GAME_SECONDARIES: the open pass's tail was recorded into `bine_secondary`. Vulkan 1.3
     /// without VK_KHR_maintenance7 forbids mixing inline draws and executeCommands in one
     /// rendering instance, so the pass that held only the opening inline draw is closed, the same
