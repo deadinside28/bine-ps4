@@ -404,11 +404,16 @@ bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlo
 /// twin: pushing ReadyNoIndex for it would make the shader look up a GPU table entry that was
 /// cleared with the mirror entry (NoteImageDeleted, an epoch reset), i.e. a verify miss.
 bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx) {
+    ctx.ready_flat_row = {};
     if (pipeline.IsMultiStageReady() && !V2Ready::FlatRootsUsable()) {
         return false;
     }
     if (!V2Ready::IndexUsable()) {
-        return !pipeline.IsMultiStageReady();
+        if (!pipeline.IsMultiStageReady()) {
+            return true;
+        }
+        return V2Ready::ReserveMultiStageFlatRow(buffer_cache, scheduler.CurrentTick(),
+                                                 ctx.ready_flat_row);
     }
     const u32 epoch = V2Ready::PublishedEpoch();
     const u64 generation = V2Ready::IndexGeneration();
@@ -433,10 +438,13 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
     }
     ctx.ready_aux_index = {};
     if (pipeline.IsMultiStageReady()) {
-        if (FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index)) {
+        if (FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index) ||
+            !V2Ready::ReserveMultiStageFlatRow(buffer_cache, scheduler.CurrentTick(),
+                                               ctx.ready_flat_row)) {
             BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);
             ctx.ready_index = {};
             ctx.ready_aux_index = {};
+            ctx.ready_flat_row = {};
             return false;
         }
     }
@@ -598,8 +606,15 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
                 BbStats::v2_ready_index_record_missing.fetch_add(1u, std::memory_order_relaxed);
             }
         }
-        flat = V2Ready::RecordMultiStageFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
-                                                 ctx.ready_aux_index, scheduler.CurrentTick());
+        if (ctx.ready_flat_row.data != nullptr) {
+            flat = V2Ready::CommitMultiStageFlatRow(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
+                                                    ctx.ready_aux_index, ctx.ready_flat_row);
+            ctx.ready_flat_row = {};
+        } else {
+            flat = V2Ready::RecordMultiStageFlatArgs(buffer_cache, pipeline, push.vs_ud,
+                                                     push.ps_ud, ctx.ready_aux_index,
+                                                     scheduler.CurrentTick());
+        }
     } else {
         flat = V2Ready::RecordFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
                                        scheduler.CurrentTick());

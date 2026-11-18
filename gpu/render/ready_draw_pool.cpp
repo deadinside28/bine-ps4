@@ -306,10 +306,15 @@ Slot& SlotFor(std::uint64_t packet, std::uint64_t stamp) {
 }
 
 bool KeyIsReady(const ReadyKeyShadow::RecordKey& key) {
-    constexpr u32 kBothStages = (1u << u32(Shader::SwStage::Vertex)) |
-                                (1u << u32(Shader::SwStage::Fragment));
+    constexpr u32 kVertexBit = 1u << u32(Shader::SwStage::Vertex);
+    constexpr u32 kFragmentBit = 1u << u32(Shader::SwStage::Fragment);
+    constexpr u32 kMultiStageBits = (1u << u32(Shader::SwStage::TessellationControl)) |
+                                    (1u << u32(Shader::SwStage::TessellationEval)) |
+                                    (1u << u32(Shader::SwStage::Geometry));
     const u32 active_v2_stages = key.key.v2_stages & ((1u << MaxShaderStages) - 1u);
-    return key.valid && (key.admitted & kBothStages) == kBothStages &&
+    const u32 required_stages =
+        (active_v2_stages & kMultiStageBits) != 0 ? kVertexBit : (kVertexBit | kFragmentBit);
+    return key.valid && (key.admitted & required_stages) == required_stages &&
            (key.admitted & active_v2_stages) == active_v2_stages &&
            (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
 }

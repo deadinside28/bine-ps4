@@ -1051,6 +1051,7 @@ private:
         /// mirror generation still match, and otherwise walks the descriptors as before.
         Vulkan::V2Ready::IndexBlock ready_index{};
         Vulkan::V2Ready::AuxIndexBlock ready_aux_index{};
+        Vulkan::V2Ready::ReservedFlatRow ready_flat_row{};
         // Every stage of the draw appends to the same arrays until the descriptor set is
         // written, and each stage may bind up to one array's worth (Shader::NUM_*): the caps
         // cover all of them, not one stage. The v2 binder's SRT-table V#s add more buffer
