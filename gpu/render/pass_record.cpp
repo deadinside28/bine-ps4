@@ -31,6 +31,7 @@
 #include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/pass_light.h"
+#include "render/pipeline_rendering_formats.h"
 #include "render/pipeline.h"
 #include "render/pipeline_cache.h"
 #include "render/rasterizer.h"
@@ -38,6 +39,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_index_block.h"
+#include "render/vk_game_secondaries.h"
 #include "render/vk_frame_capture.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
@@ -1072,6 +1074,49 @@ void FlushOpenSkip() {
     FlushOpenSkipLocked();
 }
 
+/// BB_VK_GAME_SECONDARIES: the pass layouts the pipeline creation uses, computed from the
+/// draws' keys without the texture cache.
+struct SecondaryPlan {
+    bool ok = false;
+    PipelineRenderingFormats formats{};
+};
+
+SecondaryPlan PlanSecondaries(const PassSlot& pass, u32 limit, Scheduler& scheduler) {
+    SecondaryPlan plan;
+    // The opening draw stays inline, so at least three tail draws must pay for the pass break.
+    if (!VkGameSecondaries::Enabled() || limit < 4) {
+        return plan;
+    }
+    // The opening draw must open the pass itself: a pass already open was begun without the
+    // secondary-contents flag, and a prelude would run commands out of order.
+    if (scheduler.IsRendering() || scheduler.PreludeOpen()) {
+        return plan;
+    }
+    if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync()) {
+        return plan;
+    }
+    const auto* first = reinterpret_cast<const GraphicsPipeline*>(pass.draws[0].pipeline);
+    if (first == nullptr || !first->UsesReady() || !first->VertexPulled()) {
+        return plan;
+    }
+    for (u32 d = 1; d < limit; ++d) {
+        const DrawEntry& entry = pass.draws[d];
+        const auto* pipeline = reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+        if (pipeline == nullptr || !pipeline->UsesReady() || !pipeline->VertexPulled() ||
+            !ReplayableStages(*pipeline) ||
+            !SameRenderingFormats(first->GetGraphicsKey(), pipeline->GetGraphicsKey()) ||
+            entry.index_epoch != V2Ready::PublishedEpoch()) {
+            return plan;
+        }
+        if ((entry.op == 0x27 || entry.op == 0x35) && !entry.index_valid) {
+            return plan;
+        }
+    }
+    FillPipelineRenderingFormats(scheduler.GetInstance(), first->GetGraphicsKey(), plan.formats);
+    plan.ok = true;
+    return plan;
+}
+
 u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     if (!Enabled()) {
         return 0;
@@ -1125,12 +1170,20 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
         skip_counters.replay_fail.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    Scheduler& scheduler = rasterizer.GetScheduler();
     // The register epoch the dynamic-state cache compares: unique per replay, advanced when the
     // replayed deltas touch a word UpdateDynamicState reads (the tracker belongs to stage A).
     static std::atomic<u64> replay_epoch{1ull << 62};
     u64 dyn_epoch = replay_epoch.fetch_add(1, std::memory_order_relaxed);
     u32 replayed = 0;
-    for (u32 d = 0; d < limit; ++d) {
+    // BB_VK_GAME_SECONDARIES: the pass's opening draw resolves the render targets and begins the
+    // pass on the primary; every later draw of the pass may be recorded into one native
+    // secondary command buffer. Nothing is declared on the primary's opening pass: Vulkan 1.3
+    // without VK_KHR_maintenance7 forbids mixing inline draws and executeCommands in one
+    // rendering instance, so a successful capture closes that pass and re-begins it for the
+    // secondary only (VkGameSecondaries::Execute).
+    const SecondaryPlan secondary_plan = PlanSecondaries(*pass, limit, rasterizer.GetScheduler());
+    const auto replay_one = [&](u32 d) -> bool {
         const DrawEntry& entry = pass->draws[d];
         const GraphicsPipeline* pipeline =
             reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
@@ -1160,16 +1213,16 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
             }
         }
         if (pipeline == nullptr) {
-            break;
+            return false;
         }
         if (!ReplayableStages(*pipeline)) {
-            break;
+            return false;
         }
         if (d != 0) {
             bool watched_changed = false;
             for (u32 b = entry.dyn_begin; b < entry.dyn_end && b < tls_blocks.size(); ++b) {
                 if ((size_t(b) + 1) * Gcn::RegDirty::BlockWords > tls_words.size()) {
-                    break;
+                    return false;
                 }
                 const u16 block = tls_blocks[b];
                 u32* const dst =
@@ -1237,7 +1290,7 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
         if (entry.vsharp_count != 0) {
             const size_t begin = entry.vsharp_begin;
             if (begin + entry.vsharp_count > pass->vsharps.size()) {
-                break; // the snapshot is gone: the rest of the pass has no record to replay
+                return false; // the snapshot is gone: the rest of the pass has no record to replay
             }
             vsharps = std::span<const Gcn::Buffer>{pass->vsharps.data() + begin,
                                                    entry.vsharp_count};
@@ -1247,8 +1300,54 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
                                       entry.op == 0x35 ? entry.index_offset : 0,
                                       entry.ready_inv_epoch, entry.ready_req_seq, dyn_epoch,
                                       light, vsharps);
+        return true;
+    };
+    if (limit != 0 && replay_one(0)) {
         ++replayed;
     }
+    u32 next = replayed != 0 ? 1u : limit;
+    if (next == 1 && secondary_plan.ok && scheduler.IsRendering() &&
+        !Vulkan::V2Ready::HasPendingWork() && !Vulkan::V2Ready::NeedsEpochSync()) {
+        const RenderState primary_state = scheduler.GetRenderState();
+        if (Vulkan::VkGameSecondaries::Begin(scheduler, scheduler.GetInstance(),
+                                             secondary_plan.formats)) {
+            const Gcn::Regs regs_before_capture = regs;
+            const u32 replayed_before_capture = replayed;
+            u32 d = 1;
+            for (; d < limit; ++d) {
+                const DrawEntry& entry = pass->draws[d];
+                const GraphicsPipeline* pipeline =
+                    reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+                // PreparePass inside the capture would record its dispatches into the
+                // discarded secondary and clear the pending flags: refuse before that can
+                // happen (the inline replay prepares on the primary).
+                if (pipeline == nullptr || !pipeline->UsesReady() || !pipeline->VertexPulled() ||
+                    entry.index_epoch != Vulkan::V2Ready::PublishedEpoch() ||
+                    Vulkan::V2Ready::HasPendingWork() || Vulkan::V2Ready::NeedsEpochSync() ||
+                    !ReplayableStages(*pipeline) || !replay_one(d)) {
+                    break;
+                }
+                ++replayed;
+            }
+            if (d == limit &&
+                Vulkan::VkGameSecondaries::Execute(scheduler, primary_state, limit - 1)) {
+                next = limit;
+            } else {
+                // Nothing was recorded on the primary for these draws: put the registers back
+                // where the opening draw left them and replay the tail inline.
+                Vulkan::VkGameSecondaries::Abort(scheduler, primary_state);
+                regs = regs_before_capture;
+                replayed = replayed_before_capture;
+            }
+        }
+    }
+    for (u32 d = next; d < limit; ++d) {
+        if (!replay_one(d)) {
+            break;
+        }
+        ++replayed;
+    }
+    scheduler.SetNextPassSecondaryContents(false);
     Shader::Info::num_ud_snapshots = 0;
     ++Shader::Info::ud_snapshot_epoch;
     pass->pinned.store(false, std::memory_order_release);
@@ -1683,6 +1782,7 @@ void Report() {
                 (unsigned long long)counters.passes_certified, (unsigned long long)counters.dropped,
                 (unsigned long long)passes_overflow, (unsigned long long)passes_seen,
                 (unsigned long long)passes_sound, producer_ns, search_ns, join_ns);
+    VkGameSecondaries::Report();
     std::printf("  certified passes: %llu sound (%.1f%% of retained closed), %llu draws; pointer "
                 "equal %llu of %llu joined (%.2f%%), key hash equal %llu; gate %.1f%%: %s\n",
                 (unsigned long long)passes_sound, pct(passes_sound, passes_seen),

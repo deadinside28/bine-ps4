@@ -93,6 +93,10 @@ public:
         return (runtime);
     }
 
+    [[nodiscard]] Scheduler& GetScheduler() noexcept {
+        return scheduler;
+    }
+
     [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
         return (buffer_cache);
     }
