@@ -105,6 +105,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .typed_fast = ShaderV2::ReadyTypedFastWanted(),
         .cost = ShaderV2::ReadyCostMode(),
         .tsharp_index = V2Ready::IndexUsable(),
+        .flat_roots = V2Ready::FlatRootsUsable(),
         .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),

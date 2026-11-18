@@ -846,6 +846,11 @@ bool ReadyUniformReadsWanted() {
     return on;
 }
 
+bool ReadyFlatRootsWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_FLAT_ROOTS"); }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {

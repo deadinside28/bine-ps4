@@ -250,6 +250,13 @@ inline std::atomic<std::uint64_t> v2_ready_draws{0};
 /// (a pushed index that disagreed with the hash lookup).
 inline std::atomic<std::uint64_t> v2_ready_index_pushed{0}, v2_ready_index_fallback{0},
     v2_ready_index_mismatch{0};
+/// BB_V2_READY_FLAT_ROOTS: root words and typed elements the GPU verify read both ways, and the
+/// ones where the flat device address disagreed with the page-table reader.
+inline std::atomic<std::uint64_t> v2_ready_flat_mismatch{0};
+/// BB_V2_READY_FLAT_ROOTS: rows carved for Ready draws, root/V# entries that got a device address,
+/// draws with no flat row (nothing to resolve) and the resolution memo's hits.
+inline std::atomic<std::uint64_t> v2_ready_flat_rows{0}, v2_ready_flat_roots{0},
+    v2_ready_flat_vsharp{0}, v2_ready_flat_empty{0}, v2_ready_flat_memo_hits{0};
 /// BB_V2_READY_TSHARP_INDEX fallback reasons: the descriptor's sharp could not be resolved, the
 /// live T#/S# did not reproduce the module's specialization, or the mirror had no entry under the
 /// published epoch. The shader hashes in all three cases; the split tells which path to fix.
