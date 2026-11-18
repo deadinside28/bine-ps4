@@ -41,20 +41,26 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     std::span<const u32> code, u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
     const GcnV2::Spirv::FragmentStageInfo* fragment,
     const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key,
-    ShaderV2::ReadyRefusal* out_reason, bool pulled) {
+    ShaderV2::ReadyRefusal* out_reason, bool pulled,
+    const GcnV2::Spirv::TessellationInfo* tess,
+    const GcnV2::Spirv::GeometryInfo* geometry, bool multistage) {
     if (out_reason != nullptr) {
         *out_reason = ShaderV2::ReadyRefusal::None;
     }
-    if (suppress_ready_ || !V2Ready::Available() || !ShaderV2::Allowed(info.pgm_hash) ||
-        info.pgm_hash == 0x38d65b32ull) {
+    const bool multistage_unavailable =
+        multistage && (!ShaderV2::ReadyGeomTessWanted() || !V2Ready::FlatRootsUsable());
+    if (suppress_ready_ || !V2Ready::Available() || multistage_unavailable ||
+        !ShaderV2::Allowed(info.pgm_hash) || info.pgm_hash == 0x38d65b32ull) {
         if (out_reason != nullptr) {
-            *out_reason = !V2Ready::Available() ? ShaderV2::ReadyRefusal::ReadyUnavailable
+            *out_reason = (!V2Ready::Available() || multistage_unavailable)
+                            ? ShaderV2::ReadyRefusal::ReadyUnavailable
                         : !ShaderV2::Allowed(info.pgm_hash) ? ShaderV2::ReadyRefusal::NotAllowed
                                                             : ShaderV2::ReadyRefusal::KnownBad;
         }
         if (!worker && !suppress_ready_) {
             V2ReadyCensus::NoteProgram(info.pgm_base, info.pgm_hash, u32(info.sw_stage),
-                !V2Ready::Available() ? V2ReadyCensus::ProgramStatus::Unavailable
+                (!V2Ready::Available() || multistage_unavailable)
+                    ? V2ReadyCensus::ProgramStatus::Unavailable
                 : !ShaderV2::Allowed(info.pgm_hash) ? V2ReadyCensus::ProgramStatus::NotAllowed
                                                     : V2ReadyCensus::ProgramStatus::KnownBad,
                 {});
@@ -62,11 +68,11 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         return nullptr;
     }
     state = V2Ready::StageState(state, profile.sparse_page_shift, ShaderV2::ReadyImagesWanted(),
-                                ShaderV2::ReadyVerifyWanted());
+                                ShaderV2::ReadyVerifyWanted(), multistage);
     key = PipelineStore::ShaderV2ModuleKey(
         ShaderV2::StageHash(info.pgm_hash, u32(info.sw_stage), state));
     if (!worker) CompileV2Module(info, code, state, vertex, fragment, modes,
-        nullptr, false, false, nullptr, nullptr, false, true);
+        nullptr, false, false, tess, geometry, multistage, true);
     const auto* module = FindV2ModuleByKey(key);
     if (!module || !module->ready) {
         if (out_reason != nullptr) {

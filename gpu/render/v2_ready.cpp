@@ -886,7 +886,9 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     }
 
     const vk::ShaderStageFlags ready_stages =
-        vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+        ShaderV2::ReadyGeomTessWanted()
+            ? AllGraphicsStageBits
+            : (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment);
     const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
         {.binding = ReadyPageTableBinding,
          .descriptorType = vk::DescriptorType::eStorageBuffer,

@@ -260,6 +260,10 @@ enum class ReadyResourceDetail : u8 {
 /// flag is not module content: it only relaxes the pair gate. Off keeps the old refusal.
 [[nodiscard]] bool ReadyRectQuadWanted();
 
+/// BB_V2_READY_GEOM_TESS: hardware tessellation (LsHs) and geometry (EsGs) pipelines may take
+/// the Ready path, reading HS/DS/GS user data, roots, V#s and T#/S# indices from flat_bda + 512.
+[[nodiscard]] bool ReadyGeomTessWanted();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.

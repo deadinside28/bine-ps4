@@ -208,6 +208,12 @@ public:
     [[nodiscard]] bool UsesReady() const noexcept {
         return (v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
     }
+    [[nodiscard]] bool IsMultiStageReady() const noexcept {
+        constexpr u32 kAuxStagesMask = (1u << u32(Shader::SwStage::TessellationControl)) |
+                                       (1u << u32(Shader::SwStage::TessellationEval)) |
+                                       (1u << u32(Shader::SwStage::Geometry));
+        return UsesReady() && (v2_stages & kAuxStagesMask) != 0;
+    }
     [[nodiscard]] bool VertexPulled() const noexcept {
         return (v2_stages & Shader::AbiV2::VertexPullStageBit) != 0;
     }

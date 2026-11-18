@@ -89,6 +89,7 @@ struct RecordedDraw {
     std::uint64_t key_hash = 0;
     std::uint64_t vs_pgm = 0; ///< program addresses the key's stage hashes were named from
     std::uint64_t ps_pgm = 0;
+    std::array<std::uint64_t, 2> aux_pgm{};
     std::uint32_t conditions = 0;   ///< ReadyKeyShadow::ConditionsOfDraw
     std::uint32_t op = 0;           ///< the draw packet's PM4 opcode
     std::uint32_t count = 0;        ///< its index/vertex count
@@ -307,7 +308,9 @@ Slot& SlotFor(std::uint64_t packet, std::uint64_t stamp) {
 bool KeyIsReady(const ReadyKeyShadow::RecordKey& key) {
     constexpr u32 kBothStages = (1u << u32(Shader::SwStage::Vertex)) |
                                 (1u << u32(Shader::SwStage::Fragment));
+    const u32 active_v2_stages = key.key.v2_stages & ((1u << MaxShaderStages) - 1u);
     return key.valid && (key.admitted & kBothStages) == kBothStages &&
+           (key.admitted & active_v2_stages) == active_v2_stages &&
            (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
 }
 
@@ -328,8 +331,24 @@ bool OracleKeyEquals(const RecordedDraw& record, const GraphicsPipelineKey& stag
             continue;
         }
         BbGnmReady::ChosenStageInfo published;
-        const u64 address =
-            stage == u32(Shader::SwStage::Vertex) ? record.vs_pgm : record.ps_pgm;
+        u64 address = 0;
+        switch (Shader::SwStage(stage)) {
+        case Shader::SwStage::Vertex:
+            address = record.vs_pgm;
+            break;
+        case Shader::SwStage::Fragment:
+            address = record.ps_pgm;
+            break;
+        case Shader::SwStage::TessellationControl:
+        case Shader::SwStage::Geometry:
+            address = record.aux_pgm[0];
+            break;
+        case Shader::SwStage::TessellationEval:
+            address = record.aux_pgm[1];
+            break;
+        default:
+            break;
+        }
         if (!BbGnmReady::PublishedChosenStage(address, stage, conditions, ready, published)) {
             // Without a publication for this class the record's own field is the only name: for a
             // Ready answer that is the admission's per-draw variant (the measurement then still
@@ -569,6 +588,7 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) 
     entry.key_hash = std::hash<GraphicsPipelineKey>{}(key.key);
     entry.vs_pgm = draw.vs_pgm;
     entry.ps_pgm = draw.ps_pgm;
+    entry.aux_pgm = draw.aux_pgm;
     entry.conditions = ReadyKeyShadow::ConditionsOfDraw(draw);
     entry.found_state = FoundInvalid;
     if (key.valid) {

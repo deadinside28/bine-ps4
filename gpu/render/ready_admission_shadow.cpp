@@ -233,6 +233,12 @@ void NoteRecorded(const PassDraw& draw) {
     state.ps_valid = draw.ps_ud_valid;
     state.vs_lib = draw.vs_ud_lib;
     state.ps_lib = draw.ps_ud_lib;
+    state.stage_enable = draw.stage_enable;
+    state.stage_enable_known = draw.stage_enable_known;
+    state.aux_pgm = draw.aux_pgm;
+    state.aux_ud = draw.aux_ud;
+    state.aux_valid = draw.aux_ud_valid;
+    state.aux_lib = draw.aux_ud_lib;
     const BbResources::StageVariantSource source{&BbGnmReady::VisitRecordedStages};
     const AdmissionVerdict verdict = BbResources::Admit(state, source);
     g_f.verdicts.fetch_add(1, std::memory_order_relaxed);
