@@ -115,11 +115,14 @@ public:
     /// of a pass replayed from the record. The recorded user data becomes the draw's stage table
     /// (pass_light.h), then the light recorder (a pool worker) or the ordinary one (the
     /// sequencer's in-order fallback) records it. `stages` points into the pinned pass.
+    /// `vsharps` is the producer's V# snapshot (BB_PASS_RECORD_VSHARP); empty when the record has
+    /// none, and installed as W().packet_vsharps only for the duration of this draw.
     void ReplayRecordedDraw(const GraphicsPipeline* bine_pipeline,
                             const Shader::Info::UdSnapshot* bine_stages, u32 bine_numStages,
                             const Vulkan::V2Ready::IndexBlock* bine_index, bool bine_isIndexed,
                             u32 bine_indexOffset, u64 bine_readyInvEpoch, u64 bine_readyReqSeq,
-                            u64 bine_dynEpoch, bool bine_light);
+                            u64 bine_dynEpoch, bool bine_light,
+                            std::span<const Gcn::Buffer> bine_vsharps);
 
     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
     DrawPreparation& GetDrawPreparation() {
