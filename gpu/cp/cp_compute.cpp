@@ -409,6 +409,8 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     case Op::MemSemaphore: {
         const auto semaphore = MemSemaphore::From(body);
         if (semaphore.Signals()) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(semaphore.Address()),
+                                                     sizeof(u64));
             if (census) {
                 NoteAsc(work.queue, BbStats::asc_sem_signals, BbStats::asc_queue_sem_signals);
             }
@@ -487,6 +489,11 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         const auto release = ReleaseMem::From(body);
         if (census) {
             NoteAsc(work.queue, BbStats::asc_releases, BbStats::asc_queue_releases);
+        }
+        if (release.Data() != DataSel::None && release.Data() != DataSel::GdsStore) {
+            // The pipelined path below never reaches ReleaseMemory().
+            BbGnmAdmitContracts::NoteGpuCommandWrite(release.Address(),
+                                                     release.Data() == DataSel::Data32 ? 4 : 8);
         }
         if (release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64) {
             Diagnostics::NoteLabel(Diagnostics::LabelStep::ComputeDecoded, release.Address(),

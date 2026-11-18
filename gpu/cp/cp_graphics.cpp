@@ -923,6 +923,8 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     case Op::MemSemaphore: {
         const auto semaphore = MemSemaphore::From(body);
         if (semaphore.Signals()) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(semaphore.Address()),
+                                                     sizeof(u64));
             if (rasterizer && MemSemaphoreInOrder()) {
                 rasterizer->RunInOrder(&Tasks::MemSemaphoreSignalTask, &semaphore,
                                        sizeof(semaphore), BbToggle::PipelinedTasks, false);
@@ -1453,10 +1455,9 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
                 rasterizer->FlushPostThread(); // queued draws snapshot the tables first
                 rasterizer->NoteConstRamDump();
                 // BB_GNM_LIB_ADMIT_CONTRACTS: the submission's CCB walk already tainted this
-                // range, before the submission's draws were admitted.
-                if (!work.ccb_prescanned) {
-                    rasterizer->NoteReadyCeDump(address, bytes);
-                }
+                // range before the submission's draws were admitted; the call is still made
+                // (the taint is idempotent) for the wait it implies without a draw pipe.
+                rasterizer->NoteReadyCeDump(address, bytes);
                 rasterizer->WaitForPendingReads(address, bytes);
             }
             WatchCommandWrite("DumpConstRam", address, bytes, from);

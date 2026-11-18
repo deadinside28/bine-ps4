@@ -110,7 +110,7 @@ std::atomic<u64> g_mapping_generation{0};
 //   bits [63:56] (8 bits):  arena epoch the slice was recorded in (1..255; 0 = empty)
 //   bits [55:28] (28 bits): 4 KiB page number (slice_begin >> 12); guest VA is below 2^40
 //   bits [27:18] (10 bits): dword offset within that 4 KiB page ((slice_begin & 0xFFF) >> 2)
-//   bits [17:0]  (18 bits): slice length in dwords ((bytes + 3) >> 2, 1..262143 => up to ~1 MiB)
+//   bits [17:0]  (18 bits): slice length in whole dwords (bytes >> 2, 1..262143 => up to ~1 MiB)
 // A slice spanning multiple 4 KiB pages (up to kMaxSpanPages) inserts the same packed descriptor
 // into each covered page's 8-way set so any sub-range lookup hashes `address >> 12` in O(1).
 //
@@ -174,13 +174,31 @@ void UnpackSlice(u64 word, u64& out_begin, u64& out_end) noexcept {
     out_end = out_begin + (len_dw << 2);
 }
 
+/// Removes `word` from the set of every page it covers: a slice that a newer one overlaps must
+/// not keep vouching for the pages the newer one does not reach.
+void EraseCbEntryEverywhere(u64 word) noexcept {
+    u64 b = 0;
+    u64 e = 0;
+    UnpackSlice(word, b, e);
+    if (e <= b) {
+        return;
+    }
+    for (u64 page = b >> 12; page <= ((e - 1) >> 12); ++page) {
+        CbSet& set = CbTable()[HashPage(page)];
+        for (auto& slot : set.slots) {
+            u64 expected = word;
+            slot.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+        }
+    }
+}
+
 void InsertCbPageEntry(u64 query_page, u64 packed, u64 begin, u64 end) noexcept {
     const u32 epoch = EpochOfWord(packed);
     const u32 now = g_epoch.load(std::memory_order_acquire);
     CbSet& set = CbTable()[HashPage(query_page)];
     u32 stale = kCbWays;
     u32 stored = kCbWays;
-    for (u32 w = 0; w < kCbWays && stored == kCbWays; ++w) {
+    for (u32 w = 0; w < kCbWays; ++w) {
         const u64 cur = set.slots[w].load(std::memory_order_relaxed);
         if (cur == packed) {
             return;
@@ -198,8 +216,12 @@ void InsertCbPageEntry(u64 query_page, u64 packed, u64 begin, u64 end) noexcept 
         u64 cur_e = 0;
         UnpackSlice(cur, cur_b, cur_e);
         if (cur_b < end && begin < cur_e) {
-            set.slots[w].store(packed, std::memory_order_release);
-            stored = w;
+            // Every overlapped entry goes, not only the first one found.
+            EraseCbEntryEverywhere(cur);
+            if (stored == kCbWays) {
+                set.slots[w].store(packed, std::memory_order_release);
+                stored = w;
+            }
         }
     }
     for (u32 w = 0; w < kCbWays && stored == kCbWays; ++w) {
@@ -282,16 +304,17 @@ std::atomic<u64>* TaintBits() noexcept {
 }
 
 void MarkGpuTaint(u64 address, u64 bytes) noexcept {
-    g_any_gpu_taint.store(true, std::memory_order_release);
     std::atomic<u64>* const bits = TaintBits();
-    if (bits == nullptr) {
-        return;
+    if (bits != nullptr) {
+        const u64 first_page = address >> 12;
+        const u64 last_page = (address + bytes - 1) >> 12;
+        for (u64 word = first_page >> 6; word <= (last_page >> 6); ++word) {
+            bits[word].fetch_or(PageMask(word, first_page, last_page),
+                                std::memory_order_release);
+        }
     }
-    const u64 first_page = address >> 12;
-    const u64 last_page = (address + bytes - 1) >> 12;
-    for (u64 word = first_page >> 6; word <= (last_page >> 6); ++word) {
-        bits[word].fetch_or(PageMask(word, first_page, last_page), std::memory_order_release);
-    }
+    // The bits first: a reader that sees the flag finds them.
+    g_any_gpu_taint.store(true, std::memory_order_release);
     // The taint is visible before the write it announces can be.
     std::atomic_thread_fence(std::memory_order_release);
 }
@@ -667,6 +690,7 @@ void ResetForTest() noexcept {
     g_ccb_walks_incomplete.store(0, std::memory_order_relaxed);
     g_prewarm_image_hits.store(0, std::memory_order_relaxed);
     g_prewarm_sampler_hits.store(0, std::memory_order_relaxed);
+    g_mapping_generation.fetch_add(1, std::memory_order_acq_rel);
     {
         CcbShadowState& st = CcbState();
         std::scoped_lock lock{st.mutex};
