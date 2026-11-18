@@ -3674,6 +3674,18 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     // here waits for a verdict.
     const FoldRecordHooks* const hooks = FoldRecordHooksInstalled();
     const bool admit_workers = AdmitWorkersOn(hooks);
+    if (PassEventSink const event_sink = pass_event_sink.load(std::memory_order_relaxed);
+        event_sink != nullptr) {
+        PassEvent submit_end{};
+        submit_end.stamp = stamp;
+        submit_end.cls = PassEventSubmitEnd;
+        if (admit_workers && pass_draw_sink.load(std::memory_order_relaxed) != nullptr) {
+            QueuePassEvent(stamp, submit_end);
+        } else {
+            event_sink(submit_end);
+            pass_events_published.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (!admit_workers) {
         RecordTable::NoteSubmission(stamp, u32(std::min<u64>(published.ready, 0xFFFFFFFFu)),
                                     u32(std::min<u64>(published.records, 0xFFFFFFFFu)),
@@ -4485,6 +4497,7 @@ bool PassWanted() {
         return (pass != nullptr && std::strcmp(pass, "shadow") == 0) ||
                (key != nullptr && std::strcmp(key, "shadow") == 0) || // the key needs the same record
                (pool != nullptr && std::strcmp(pool, "shadow") == 0) || // the draw pool cuts them
+               bb_env_on("BB_PASS_RECORD_SKIP") != 0 ||
                (record != nullptr &&
                 (record[0] == '1' || std::strcmp(record, "shadow") == 0)) || // S2/S3's record
                AdmitWanted(); // the record admission shadow reads the same pass record

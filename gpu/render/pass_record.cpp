@@ -26,6 +26,7 @@
 #include "common/types.h"
 #include "gcn/regs.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/pass_light.h"
 #include "render/pipeline.h"
@@ -741,8 +742,14 @@ SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirt
         return decision;
     }
     const SkipDrawSlot& slot = g_skip_draws[DrawSlotIndex(packet, stamp)];
-    const bool known = slot.packet.load(std::memory_order_acquire) == packet &&
-                       slot.stamp.load(std::memory_order_relaxed) == stamp;
+    bool known = slot.packet.load(std::memory_order_acquire) == packet &&
+                 slot.stamp.load(std::memory_order_relaxed) == stamp;
+    if (!known && !skip_active.load(std::memory_order_acquire) &&
+        BbGnmReady::OverlapPendingForStamp(stamp)) {
+        (void)BbGnmReady::WaitOverlapSubmission(stamp);
+        known = slot.packet.load(std::memory_order_acquire) == packet &&
+                slot.stamp.load(std::memory_order_relaxed) == stamp;
+    }
     // The cheap answer: no skip is open and this draw cannot start one (unknown packet, a pass
     // the fold did not close certified, or not its first draw). No g_passes walk, no mutex.
     if (!skip_active.load(std::memory_order_acquire) &&
@@ -1004,7 +1011,7 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
     }
     const u64 t0 = __rdtsc();
     ++counters.draws;
-    if (!cut.open || signature != cut.signature) {
+    if (!cut.open || signature != cut.signature || (SkipEnabled() && draw.stamp != cut.stamp)) {
         StartPass(signature, draw);
     }
     PassSlot* pass = PassOf(cut.number);
@@ -1079,7 +1086,7 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
             ++counters.search_calls;
             if (busy) {
                 entry.draw_class = ClassBusy;
-            } else if (found == nullptr) {
+            } else if (found == nullptr || found->NonReadyFallback() == nullptr) {
                 entry.draw_class = ClassMissing;
             } else if (!found->UsesReady()) {
                 entry.draw_class = ClassNotReadyPipeline;
@@ -1103,7 +1110,7 @@ void TestRecordDraw(u64 packet, u64 stamp, u64 signature, u8 draw_class) {
     draw.packet = packet;
     draw.stamp = stamp;
     draw.op = 0x2D; // a direct draw: the record's own cut, without the pipeline lookup
-    if (!cut.open || signature != cut.signature) {
+    if (!cut.open || signature != cut.signature || (SkipEnabled() && draw.stamp != cut.stamp)) {
         StartPass(signature, draw);
     }
     PassSlot* pass = PassOf(cut.number);
@@ -1148,6 +1155,11 @@ void NoteRecordedEvent(const PassEvent& event) {
             if (MixedAllowed()) {
                 ClosePass(false);
             }
+        }
+        break;
+    case BbGnmShadow::PassEventSubmitEnd:
+        if (SkipEnabled()) {
+            ClosePass(false);
         }
         break;
     default:

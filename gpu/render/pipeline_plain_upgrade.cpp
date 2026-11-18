@@ -37,10 +37,14 @@ bool PlainUpgradeAdmissionDue(u64& asked, u64 slot_seq) {
 }
 
 bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_gate_state,
-                               u64 ps_gate_state) {
+                               u64 ps_gate_state, ShaderV2::ReadyRefusal refusal) {
     // Only the admission refusal can be lifted by this draw's slot: a module or memory refusal
     // has no Ready variant to take, and the draw-time gates are asked by the full selection.
-    if (pipeline.UsesReady() || pipeline.ReadyRefusal() != ShaderV2::ReadyRefusal::GateGnm) {
+    // A warm-cache plain pipeline starts with Unknown until its refusal is recorded, so the
+    // remembered selection's own refusal takes precedence when known.
+    const ShaderV2::ReadyRefusal effective =
+        refusal != ShaderV2::ReadyRefusal::Unknown ? refusal : pipeline.ReadyRefusal();
+    if (pipeline.UsesReady() || effective != ShaderV2::ReadyRefusal::GateGnm) {
         return false;
     }
     // The draw-time gate asks admission only of the stages with Ready resources (sampled images
