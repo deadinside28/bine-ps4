@@ -12,6 +12,10 @@ namespace Vulkan::ShaderV2 {
 struct ReadyResourceSlot;
 } // namespace Vulkan::ShaderV2
 
+namespace Gcn {
+struct Buffer;
+} // namespace Gcn
+
 namespace BbGnmReady {
 
 enum SharpHookBit : u32 {
@@ -321,6 +325,20 @@ bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 /// slots). Reads the immutable slot under its seqlock; never the shared Shader::Info.
 bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
                          std::span<AdmittedStageInfo> out, u32& count) noexcept;
+
+/// The vertex stage's V#s for the pass record's replay (BB_PASS_RECORD_VSHARP): read on the fold
+/// thread while the draw's admission slot is still the draw's, so a pool worker never reads the
+/// game's SRT tables after the ring was reused (issue #44). `draw` supplies the admission slot,
+/// the vertex program address and the fold's user data with its valid-word mask. kMissing: no
+/// admitted vertex stage, no published Ready variant with that (hash, state), a snapshot whose
+/// hash differs from the admission's ReadyFetchSpec (the game rewrote the table since), or an
+/// attribute that cannot be read safely; no partial snapshot is returned. kPulled: the module
+/// loads its own fetch attributes (BB_V2_READY_VERTEX_PULL); `count` stays 0 and `out` is unused.
+/// kReady: out[0..count) holds the V#s in fetch-attribute order.
+enum class VertexSharpState : std::uint8_t { kMissing, kReady, kPulled };
+[[nodiscard]] VertexSharpState ReadVertexSharpsForRecord(const BbGnmShadow::PassDraw& draw,
+                                                         std::span<Gcn::Buffer> out,
+                                                         std::uint32_t& count) noexcept;
 
 /// BB_V2_READY_INDEX_ON_WORKERS: the T#/S# index block of the draw the calling thread holds
 /// (BeginDraw/ScopedDraw), copied under the slot's seqlock. False when there is no slot, the
