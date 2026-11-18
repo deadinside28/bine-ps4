@@ -2039,6 +2039,8 @@ BbResources::RecordedDrawState RecordedStateOf(const State& state, u64 dcb_lo = 
         admission.ib_lo = ib_lo;
         admission.ib_hi = ib_hi;
     }
+#else
+    (void)dcb_lo, (void)dcb_hi, (void)ib_lo, (void)ib_hi;
 #endif
     return admission;
 }
