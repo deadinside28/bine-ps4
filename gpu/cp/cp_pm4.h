@@ -78,6 +78,7 @@ enum class Op : std::uint8_t {
     WaitOnDeCounterDiff = 0x88u,
     GetLodStats = 0x8Eu,
     DrawIndexIndirectCountMulti = 0x9Du,
+    DumpConstRamOffset = 0x9Eu,
 };
 
 /// The first dword of a packet.

@@ -25,6 +25,7 @@
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_tasks.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "platform/gnm/gnm.h"
 #include "platform/kernel.h"
 #include "platform/interrupts.h"
@@ -214,6 +215,9 @@ void DmaDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // not overtake the copies and fences deferred to the recording thread: the guest, seeing it,
     // frees objects whose labels an earlier fence still writes. Recorded as a GPU fill or copy it
     // lands after the submission goes out, after those: no wait.
+    if (dma.DstIsMemory()) {
+        BbGnmAdmitContracts::NoteGpuCommandWrite(dma.DstAddress(), dma.Bytes());
+    }
     const bool cpu_dst = dma.DstIsMemory() && rasterizer.DmaMayWriteOnCpu(dma.DstAddress(), dma.Bytes());
     if (Vulkan::DrawPipe::InPassWorker()) {
         // A pass worker runs a DMA in place only on the GPU path (PassTasks::RunsInPass); the
@@ -285,6 +289,9 @@ void ZpassDoneTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
 void CopyDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     CopyTask task;
     std::memcpy(&task, data, sizeof(task));
+    if (!task.dst_gds) {
+        BbGnmAdmitContracts::NoteGpuCommandWrite(task.dst, task.num_bytes);
+    }
     if (!task.dst_gds && rasterizer.DmaMayWriteOnCpu(task.dst, task.num_bytes)) {
         rasterizer.WaitHostCopiesFor(task.dst, task.num_bytes);
     }
@@ -344,6 +351,7 @@ void WriteDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const VAddr address = WriteData::Address(body);
     const u32 bytes = WriteData::Bytes(body_words);
     const u32* values = WriteData::Data(body);
+    BbGnmAdmitContracts::NoteGpuCommandWrite(address, bytes);
     // The GPU writes it in stream order, as the command processor does. A CPU
     // store now lands before the GPU has run the work before it, which may still read the old
     // value (the game orders such writes after its own fences, taken as met in stream order).

@@ -34,6 +34,7 @@
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
@@ -741,21 +742,23 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             return true;
         }();
         (void)fold_installed;
+        const u64 guest_dcb_addr =
+            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data());
+        if (!force_copy && !ccb.empty()) {
+            work->ccb_prescanned = BbGnmAdmitContracts::ObservePairedCcb(
+                ccb, guest_dcb_addr, guest_dcb_addr + dcb.size_bytes(),
+                work->copy ? reinterpret_cast<u8*>(work->copy->data.data()) : nullptr);
+        }
         BbGameAsync::ObserveSubmission(
-            dcb.data(), dcb.size(),
-            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
-            work->stamp);
+            dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
         BbGnmReady::ObserveSubmission(
-            dcb.data(), dcb.size(),
-            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
-            work->stamp, work->copy);
+            dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
         // previous submission left, in this same submission order. With the async flag only the
         // job is queued here; the command processor's copy keeps the words alive for the worker.
         BbGnmShadow::ObserveSubmission(
             dcb.data(), static_cast<std::uint32_t>(dcb.size()),
-            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()), work->stamp,
-            &BbGnmReady::HasPublishedDraw, work->copy);
+            guest_dcb_addr, work->stamp, &BbGnmReady::HasPublishedDraw, work->copy);
         std::scoped_lock lock{queue.mutex};
         if (draw_prep) {
             work->seq = gfx_submit_seq++;

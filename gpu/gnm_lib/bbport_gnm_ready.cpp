@@ -25,6 +25,7 @@
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_queue.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
@@ -1038,6 +1039,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     (u64(ud[src]) | (u64(ud[src + 1]) << 32)) & kAddressMask;
                 if (ptr != 0) {
                     const u64 table = ptr + slot.binding.table_offset[i];
+                    if (BbGnmAdmitContracts::IsOneShotCbRange(buf_start, buf_end, 0, 0, table,
+                                                              sizeof(u32))) {
+                        BbGnmAdmitContracts::NoteCbArenaHit();
+                        continue;
+                    }
+                    if (BbGnmAdmitContracts::Enabled()) {
+                        BbGnmAdmitContracts::NoteCbArenaOutside();
+                    }
                     if (!draw_chunks.Add(table, sizeof(u32))) {
                         return false;
                     }
@@ -1608,7 +1617,8 @@ const DrawSlot* LookupSlot(u64 addr, u64 stamp, u64* out_seq, bool* out_mismatch
 
 /// Whether the slot a submission published is still safe to record (the checks BeginDraw does).
 bool SlotStillAdmissible(const DrawSlot& slot, u64 seq) noexcept {
-    return (BbGameAsync::GpuWriteSeq() & 0xFFFFull) == 0 &&
+    const bool need_gpu_seq = slot.chunk_count != 0 || !BbGnmAdmitContracts::Enabled();
+    return (!need_gpu_seq || (BbGameAsync::GpuWriteSeq() & 0xFFFFull) == 0) &&
            ChunksTrappedAndHold(slot.chunks, slot.chunk_count, slot.chunk_epoch) &&
            slot.invalidation_epoch == Vulkan::V2Ready::InvalidationEpoch() &&
            !Vulkan::V2Ready::ContextUnavailable() &&
@@ -2184,9 +2194,11 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
         g_record_refused_hooks.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const bool admit_contracts = BbGnmAdmitContracts::Enabled();
     const u64 inv_epoch = Vulkan::V2Ready::InvalidationEpoch();
     const u64 gpu_seq = BbGameAsync::GpuWriteSeq();
-    if ((gpu_seq & 0xFFFFull) != 0 || Vulkan::V2Ready::ContextUnavailable()) {
+    if (Vulkan::V2Ready::ContextUnavailable() ||
+        (!admit_contracts && (gpu_seq & 0xFFFFull) != 0)) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -2237,11 +2249,15 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     for (u32 i = 0; i < chunks.count; ++i) {
         chunks.chunks[i] = verdict.chunks[i];
     }
+    const bool need_gpu_seq = chunks.count != 0 || !admit_contracts;
     // The scan's late check, at the fold's own moment: the trap set and the two counters may have
-    // moved while the verdict ran.
+    // moved while the verdict ran. Draws whose SRT slices all lie in immutable one-shot CB arenas
+    // (`chunks.count == 0` under BB_GNM_LIB_ADMIT_CONTRACTS=1) are unaffected by unrelated
+    // host-side GPU label/CE writes.
     if (!ChunksTrappedAndHold(chunks.chunks.data(), chunks.count, verdict.chunk_epoch) ||
         Vulkan::V2Ready::InvalidationEpoch() != inv_epoch ||
-        BbGameAsync::GpuWriteSeq() != gpu_seq || Vulkan::V2Ready::ContextUnavailable()) {
+        (need_gpu_seq && ((gpu_seq & 0xFFFFull) != 0 || BbGameAsync::GpuWriteSeq() != gpu_seq)) ||
+        Vulkan::V2Ready::ContextUnavailable()) {
         mark(BbGnmShadow::kFoldVerdictLate);
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
@@ -2935,6 +2951,12 @@ Summary GetSummary() noexcept {
         .record_uncaptured_submissions =
             g_record_uncaptured_submissions.load(std::memory_order_relaxed),
         .record_mirror_updates = g_record_mirror_updates.load(std::memory_order_relaxed),
+        .cb_arena_hits = BbGnmAdmitContracts::CbArenaHits(),
+        .cb_arena_outside = BbGnmAdmitContracts::CbArenaOutside(),
+        .ccb_oneshot_dumps = BbGnmAdmitContracts::CcbOneShotDumps(),
+        .ccb_tainted_dumps = BbGnmAdmitContracts::CcbTaintedDumps(),
+        .prewarm_image_hits = BbGnmAdmitContracts::PrewarmImageHits(),
+        .prewarm_sampler_hits = BbGnmAdmitContracts::PrewarmSamplerHits(),
         .sharp_hooks_mask = g_sharp_hooks_mask.load(std::memory_order_relaxed),
     };
 }
@@ -3023,6 +3045,17 @@ void Report() noexcept {
             static_cast<unsigned long long>(s.record_refused_nostage),
             static_cast<unsigned long long>(s.record_refused_nocandidate),
             static_cast<unsigned long long>(s.record_mirror_updates));
+    }
+    if (BbGnmAdmitContracts::Enabled() || s.cb_arena_hits != 0 || s.cb_arena_outside != 0) {
+        std::printf(
+            "BbGnmReady contracts: cb_arena_hits=%llu cb_arena_Outside=%llu "
+            "ccb(oneshot=%llu tainted=%llu) prewarm(img=%llu smp=%llu)\n",
+            static_cast<unsigned long long>(s.cb_arena_hits),
+            static_cast<unsigned long long>(s.cb_arena_outside),
+            static_cast<unsigned long long>(s.ccb_oneshot_dumps),
+            static_cast<unsigned long long>(s.ccb_tainted_dumps),
+            static_cast<unsigned long long>(s.prewarm_image_hits),
+            static_cast<unsigned long long>(s.prewarm_sampler_hits));
     }
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();

@@ -255,16 +255,21 @@ void NoteTableInvalidated(State& s) noexcept {
 }
 
 void UpdatePendingFlushFlagLocked(State& s) noexcept {
-    const bool work = s.dirty_any || s.epoch_dirty || s.mask_dirty || s.table_needs_zero ||
-                      s.image_table_needs_realloc || s.sampler_table_needs_realloc ||
-                      s.dirty_max_seq != 0 || s.staged_published_seq != 0 ||
+    const bool table_dirty = s.dirty_any || s.epoch_dirty || s.mask_dirty || s.table_needs_zero ||
+                             s.image_table_needs_realloc || s.sampler_table_needs_realloc ||
+                             s.dirty_max_seq != 0;
+    const bool work = table_dirty || s.staged_published_seq != 0 ||
                       !s.pending_images.empty() || !s.pending_samplers.empty();
     if (s.dirty_or_pending_flush.exchange(work, std::memory_order_acq_rel) == work) {
         return;
     }
     // A quiet<->busy transition changes what a memo may trust: while a dirty bucket or an epoch
     // sync waits for its publish the direct PreRegister answers Pending, so the stamp moves.
-    BbResources::ReadyValues::NoteMemoEpoch();
+    // Under BB_GNM_LIB_ADMIT_CONTRACTS=1, merely appending a new pending slot while no shadow
+    // bucket/epoch is dirty leaves every existing PublishedEligible and Pending memo unchanged.
+    if (!BbGnmAdmitContracts::Enabled() || table_dirty || !work) {
+        BbResources::ReadyValues::NoteMemoEpoch();
+    }
 }
 
 /// A bucket becomes dirty while the flush flag may already be set for another reason: the memo of a
@@ -282,7 +287,9 @@ void NoteBucketDirty(std::vector<u8>& buckets, u32 bucket) noexcept {
 u64 NextRegSeq(State& s) noexcept {
     const u64 seq = ++s.reg_seq;
     s.reg_seq_published.store(seq, std::memory_order_release);
-    BbResources::ReadyValues::NoteMemoEpoch();
+    if (!BbGnmAdmitContracts::Enabled()) {
+        BbResources::ReadyValues::NoteMemoEpoch();
+    }
     return seq;
 }
 
@@ -1653,6 +1660,20 @@ bool NoteCeDump(VAddr dst_va, u64 size) noexcept {
     return Available() && state->ce.Note(dst_va, size);
 }
 
+bool NoteCeDumpContract(VAddr dst_va, u64 size, bool one_shot_cb) noexcept {
+    return Available() && state->ce.NoteContract(dst_va, size, one_shot_cb);
+}
+
+bool TouchesCeRange(VAddr dst_va, u64 size) noexcept {
+    return Available() && state->ce.Touches(dst_va, size);
+}
+
+void ResetCeForUnitTest() noexcept {
+    if (Available()) {
+        state->ce.ResetForUnitTest();
+    }
+}
+
 bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
                     std::span<const u32> root_read_bytes) noexcept {
     if (!Available() || !state->ce.Any()) {
@@ -2492,6 +2513,13 @@ void PrintSummary() {
                         std::memory_order_relaxed),
                     (unsigned long long)BbStats::v2_ready_flat_mismatch.load(
                         std::memory_order_relaxed));
+    }
+    if (BbGnmAdmitContracts::Enabled()) {
+        std::printf("  V2 ready admit contracts: cb_oneshot_exempt=%llu ccb_paired=%llu early_prep=%llu\n",
+                    (unsigned long long)BbGnmAdmitContracts::CbArenaHits(),
+                    (unsigned long long)BbGnmAdmitContracts::CcbOneShotDumps(),
+                    (unsigned long long)(BbGnmAdmitContracts::PrewarmImageHits() +
+                                         BbGnmAdmitContracts::PrewarmSamplerHits()));
     }
     if (ShaderV2::ReadyLog()) {
         std::scoped_lock lock{reason_mutex};

@@ -153,6 +153,9 @@ void MarkBoundThisPass() noexcept;
 
 /// Tracks CE DumpConstRam writes to guest virtual ranges (for Ready draw fallback).
 [[nodiscard]] bool NoteCeDump(VAddr dst_va, u64 size) noexcept;
+[[nodiscard]] bool NoteCeDumpContract(VAddr dst_va, u64 size, bool one_shot_cb) noexcept;
+[[nodiscard]] bool TouchesCeRange(VAddr dst_va, u64 size) noexcept;
+void ResetCeForUnitTest() noexcept;
 [[nodiscard]] bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
                                    std::span<const u32> root_read_bytes = {}) noexcept;
 

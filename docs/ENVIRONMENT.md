@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (349)
+## Tuning (350)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -202,6 +202,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_PRESSURE_IDLE_SECONDS` | =N (default 5): the same under memory pressure |
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
 | `BB_GNM_DIRECT_CONSTS` | =0: off; =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B), forced on discrete GPUs too; =uma (default): the same only where small reads are in place (integrated/UMA); =shadow keeps the ring copy and samples the decision |
+| `BB_GNM_LIB_ADMIT_CONTRACTS` | =0/1 (default 0, with BB_V2_READY): O(1) Ready draw admission contracts from intercepted libGnm and libc; one-shot SRT slices inside the submitted command buffer or dcb.allocateFromCommandBuffer bypass 64 KiB mprotect traps and ChunkEpoch/GpuWriteSeq rejections while external pointers keep full trap protection, libGnm user-data provenance covers chunk rollovers and multi-packet wrappers, paired CCB WRITE_CONST_RAM/DUMP_CONST_RAM tracks fine-grained one-shot vs reused slices, and game-thread T#/S# hooks prewarm pure derivations without registration-sequence memo churn; =0 keeps the exact prior path |
 | `BB_GNM_SUBEOP_RECOVER` | =1 (default off): a constant slab flagged as wrapping faster than the GPU (copied for the rest of the session) learns again from the start ~600 submissions after the tick it was flagged at is done |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
