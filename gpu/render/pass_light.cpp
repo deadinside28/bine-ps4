@@ -456,7 +456,8 @@ void Rasterizer::ReplayRecordedDraw(const GraphicsPipeline* pipeline,
                                     const Shader::Info::UdSnapshot* stages, u32 num_stages,
                                     const Vulkan::V2Ready::IndexBlock* index, bool is_indexed,
                                     u32 index_offset, u64 ready_inv_epoch, u64 ready_req_seq,
-                                    u64 dyn_epoch, bool light) {
+                                    u64 dyn_epoch, bool light,
+                                    std::span<const Gcn::Buffer> vsharps) {
     ASSERT(num_stages <= Shader::Info::MaxUdSnapshots);
     for (u32 i = 0; i < num_stages; ++i) {
         Shader::Info::ud_snapshots[i] = stages[i];
@@ -464,9 +465,11 @@ void Rasterizer::ReplayRecordedDraw(const GraphicsPipeline* pipeline,
     Shader::Info::num_ud_snapshots = num_stages;
     // The per-draw user data is rewritten every draw: the cached snapshot lookup must see it.
     ++Shader::Info::ud_snapshot_epoch;
-    // The record carries the draws' user data itself: no ring entries, no V# packets.
+    // The record carries the draws' user data itself: no ring entries. The V# snapshot was read
+    // on the producer (BB_PASS_RECORD_VSHARP); the worker must not touch the game's SRT (issue
+    // #44), so it is the packet's V#s for exactly this draw and cleared afterwards.
     W().num_ring_stages = 0;
-    W().packet_vsharps = {};
+    W().packet_vsharps = vsharps;
     W().packet_dyn_state_epoch = dyn_epoch;
     if (light) {
         PassLight::NoteDraw(true);
@@ -476,6 +479,7 @@ void Rasterizer::ReplayRecordedDraw(const GraphicsPipeline* pipeline,
         DrawRecord(pipeline, nullptr, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
                    index);
     }
+    W().packet_vsharps = {};
 }
 
 bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindingContext& ctx,
