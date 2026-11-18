@@ -507,6 +507,139 @@ void TestReadySrtDirect() {
     }
 }
 
+void TestReadyFlatRoots() {
+    // BB_V2_READY_FLAT_ROOTS: the module reads root SRT words and a typed V# straight from the
+    // pushed ReadyFlatArgs row's device addresses behind their non-zero guards, and keeps the
+    // page-table reader for anything the CPU did not resolve (also in the verify comparison).
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const auto generate = [&](const std::vector<GcnInst>& insts, Spirv::Stage stage,
+                              bool verify, std::string_view what,
+                              std::string_view refusal = {}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.tsharp_index = true;
+        mode.flat_roots = true;
+        mode.verify = verify;
+        const bool ok = Generate(insts, stage, words, error, nullptr, nullptr, 64, nullptr,
+                                 nullptr, !refusal.empty(), nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        if (!refusal.empty()) {
+            Expect(!ok && error.reason == refusal,
+                   std::string("flat roots refuse ") + std::string(refusal));
+            return;
+        }
+        Expect(ok, "flat roots module generates: " + error.reason + " " + error.detail);
+        if (!ok) {
+            return;
+        }
+        Expect(Validate(words), std::string(what) + ": flat roots module validates for Vulkan 1.1");
+        Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                    Shader::AbiV2::ReadyPageTableBinding),
+               "flat roots bind the guest page table");
+        // The push block carries the flat row's BDA as members 28..29 (232 and 236).
+        const auto has_member_offset = [](std::span<const u32> module_words, u32 offset) {
+            for (size_t at = 5; at + 1 < module_words.size();) {
+                const u32 length = module_words[at] >> 16;
+                if (length == 0 || at + length > module_words.size()) {
+                    break;
+                }
+                if ((module_words[at] & 0xffffu) == u32(spv::Op::OpMemberDecorate) &&
+                    length >= 5 && module_words[at + 3] == u32(spv::Decoration::Offset) &&
+                    module_words[at + 4] == offset) {
+                    return true;
+                }
+                at += length;
+            }
+            return false;
+        };
+        Expect(has_member_offset(words, 232) && has_member_offset(words, 236),
+               "flat roots extend the push block with members 28..29");
+        ExpectEq(CountStorageBufferVariables(words), verify ? 2u : 1u,
+                 verify ? std::string(what) +
+                              ": flat verify binds the page table and the control buffer"
+                        : std::string(what) + ": flat roots bind only the page table");
+        if (verify) {
+            Expect(CountOpcode(words, spv::Op::OpAtomicIAdd) != 0,
+                   std::string(what) +
+                       ": flat verify reports a mismatch through the control buffer");
+        }
+    };
+
+    // A root S_LOAD_DWORDX4 (s0/s1) and a scalar root S_LOAD_DWORD: the wide run reads four
+    // words per 16-byte load, the scalar read one dword.
+    GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+    scalar.control.smrd.imm = 1;
+    scalar.control.smrd.count = 4;
+    Src(scalar, 0, OperandField::ScalarGPR, 0);
+    Dst(scalar, 0, OperandField::ScalarGPR, 8);
+    GcnInst dword = Make("S_LOAD_DWORD", Encoding::SMRD, InstCategory::ScalarMemory);
+    dword.control.smrd.imm = 1;
+    dword.control.smrd.count = 1;
+    Src(dword, 0, OperandField::ScalarGPR, 0);
+    Dst(dword, 0, OperandField::ScalarGPR, 12);
+    for (auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+        const std::string prefix =
+            (stage == Spirv::Stage::Vertex ? std::string("vs") : std::string("ps"));
+        for (const bool verify : {false, true}) {
+            const std::string what = prefix + (verify ? " verify" : "");
+            generate({scalar, end}, stage, verify, what + " root dwordx4");
+            generate({dword, end}, stage, verify, what + " root dword");
+            generate({scalar, dword, end}, stage, verify, what + " root dwordx4+dword");
+        }
+    }
+
+    // An untyped BUFFER_LOAD_DWORD whose V# is a pushed user-data pair (s4..s7) and a typed
+    // TBUFFER_LOAD_FORMAT_XYZW (32_32_32_32 float) through the shared element decoder.
+    GcnInst buffer = Make("BUFFER_LOAD_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+    buffer.control.mubuf.count = 1;
+    buffer.control.mubuf.size = 4;
+    Src(buffer, 0, OperandField::VectorGPR, 0);
+    Src(buffer, 1, OperandField::VectorGPR, 4);
+    Src(buffer, 2, OperandField::ScalarGPR, 1); // s4..s7
+    Src(buffer, 3, OperandField::ScalarGPR, 8);
+    Dst(buffer, 0, OperandField::VectorGPR, 4);
+    for (const bool verify : {false, true}) {
+        generate({buffer, end}, Spirv::Stage::Fragment, verify,
+                 verify ? "ps verify buffer dword" : "ps buffer dword");
+    }
+    {
+        struct Env {
+            Env() { ::setenv("BB_V2_READY_TYPED", "1", 1); }
+            ~Env() { ::unsetenv("BB_V2_READY_TYPED"); }
+        } env;
+        GcnInst typed = Make("TBUFFER_LOAD_FORMAT_XYZW", Encoding::MTBUF,
+                             InstCategory::VectorMemory);
+        typed.control.mtbuf.count = 4;
+        typed.control.mtbuf.dfmt = 14;
+        typed.control.mtbuf.nfmt = 7;
+        Src(typed, 0, OperandField::VectorGPR, 0);
+        Src(typed, 1, OperandField::VectorGPR, 4);
+        Src(typed, 2, OperandField::ScalarGPR, 1); // s4..s7
+        Dst(typed, 0, OperandField::VectorGPR, 4);
+        for (const bool verify : {false, true}) {
+            generate({typed, end}, Spirv::Stage::Fragment, verify,
+                     verify ? "ps verify typed xyzw" : "ps typed xyzw");
+        }
+    }
+
+    // The flat row sits after the T#/S# index block: without that block the push layout would
+    // disagree with the pipeline's 240-byte range.
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.flat_roots = true;
+        const std::vector<GcnInst> code{scalar, end};
+        const bool ok = Generate(code, Spirv::Stage::Vertex, words, error, nullptr,
+                                 nullptr, 64, nullptr, nullptr, true, nullptr, nullptr, nullptr,
+                                 false, nullptr, nullptr, false, 0, &mode);
+        Expect(!ok && error.reason == "ready_flat",
+               "flat roots without the index push block are refused");
+    }
+}
+
 void TestReadyModules() {
     using namespace GcnV2;
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
@@ -542,6 +675,7 @@ void TestReadyModules() {
     TestReadyPageCache();
     TestReadyOneWalk();
     TestReadySrtDirect();
+    TestReadyFlatRoots();
     TestReadyVertexPull();
     TestReadyTypedLoads();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);

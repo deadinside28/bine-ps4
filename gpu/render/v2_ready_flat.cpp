@@ -51,6 +51,11 @@ struct ThreadState {
     u8* data = nullptr;
     u64 offset = 0;
     u64 base_bda = 0;
+    /// The ring lap the slab was carved in and the submission tick of its rows' newest user.
+    /// Touch extends the slab's section hold when a later draw of the same slab lands in a
+    /// newer tick, so a lap wrap cannot reuse memory a queued draw still reads.
+    u64 lap = 0;
+    u64 tick = 0;
     u32 rows = 0;
     std::unique_ptr<MemoEntry[]> memo;
 };
@@ -155,6 +160,10 @@ void FillVSharp(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, 
         if (size == 0 || size > BbLayer::WholeLimit) {
             continue;
         }
+        const u32 resolved_dwords = static_cast<u32>(std::min<u64>(size >> 2, 0xFFFFFFull));
+        if (resolved_dwords == 0) {
+            continue;
+        }
         const u64 bda = ResolveBda(buffer_cache, sharp.base_address & 0xFFFFFFFFFFFFull, size);
         if (bda == 0) {
             continue;
@@ -163,30 +172,44 @@ void FillVSharp(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, 
         slot_out.bda_lo = u32(bda);
         slot_out.bda_hi = u32(bda >> 32);
         slot_out.d0 = words[0];
-        // The module compares the low 8 address bits; bit 31 marks a filled slot.
-        slot_out.d1_tag = (words[1] & 0xFFu) | (1u << 31);
+        // Low 8 address bits in 0..7; resolved dword count (non-zero = filled) in 8..31.
+        slot_out.d1_tag = (words[1] & 0xFFu) | (resolved_dwords << 8);
         BbStats::v2_ready_flat_vsharp.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
 /// A row of this thread's slab, or null when the ring has no room (the draw then keeps the
 /// page-table reader). `offset` is the row's byte offset in the stream buffer.
-u8* CarveRow(VideoCore::BufferCache& buffer_cache, u64& offset) noexcept {
+u8* CarveRow(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offset) noexcept {
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
     ThreadState& t = *thread_state;
+    VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
+    if (t.data != nullptr && t.rows < SlabRows && t.tick != current_tick) {
+        // The rows carved before this tick were committed in an older submission. If the ring
+        // wrapped since, the slab may already belong to another allocation and Touch refuses.
+        if (!stream.Touch(t.offset, SlabBytes, t.lap, current_tick)) {
+            t.data = nullptr;
+        } else {
+            t.tick = current_tick;
+        }
+    }
     if (t.data == nullptr || t.rows == SlabRows) {
-        VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
         // A full ring waits for the GPU here (once per 128 draws); a refused wait would silently
         // turn the flat path off for the rest of the session, so the wait is allowed.
         const auto [data, slab_offset] = stream.Map(SlabBytes, RowAlign, true);
         if (data == nullptr) {
             return nullptr;
         }
+        // Commit closes the Map's thread-local range at once; the per-row Flush below publishes
+        // the bytes actually written (a no-op on coherent memory).
+        stream.Commit();
         t.data = data;
         t.offset = slab_offset;
         t.base_bda = stream.BufferDeviceAddress() + slab_offset;
+        t.lap = stream.Lap();
+        t.tick = current_tick;
         t.rows = 0;
     }
     const u32 row = t.rows++;
@@ -196,7 +219,7 @@ u8* CarveRow(VideoCore::BufferCache& buffer_cache, u64& offset) noexcept {
 } // namespace
 
 u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
-                   std::span<const u32> vs_ud, std::span<const u32> ps_ud) {
+                   std::span<const u32> vs_ud, std::span<const u32> ps_ud, u64 current_tick) {
     if (!FlatRootsUsable()) {
         return 0;
     }
@@ -217,7 +240,7 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
         }
     }
     u64 offset = 0;
-    u8* row = CarveRow(buffer_cache, offset);
+    u8* row = CarveRow(buffer_cache, current_tick, offset);
     if (row == nullptr) {
         return 0;
     }
