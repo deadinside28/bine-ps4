@@ -226,7 +226,8 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
                                         u64 fetch, const GraphicsPipeline* pipeline, u32 vs_perm,
                                         u32 ps_perm, bool motion, u64 table_formats,
                                         bool ready_checked, bool gnm_ready_checked,
-                                        u64 vs_v2_state, u64 ps_v2_state) {
+                                        u64 vs_gate_state, u64 ps_gate_state,
+                                        ShaderV2::ReadyRefusal ready_refusal) {
     RememberedVariant* slot = nullptr;
     for (size_t way = 0; way < RememberedDrawVariants; ++way) {
         RememberedVariant& candidate = header.variants[way];
@@ -256,12 +257,6 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
     // BB_V2_READY_PLAIN_UPGRADE off: the upgrade fields stay zero, so remembering a variant does
     // no hash and no atomic load the off path never reads. The flag is process-constant.
     const bool upgrade = PlainUpgradeWanted();
-    const auto gate_state = [this](u64 raw) {
-        return raw != 0 ? V2Ready::StageState(raw, profile.sparse_page_shift,
-                                              ShaderV2::ReadyImagesWanted(),
-                                              ShaderV2::ReadyVerifyWanted())
-                        : 0;
-    };
     *slot = {.vs_spec = vs_spec,
              .ps_spec = ps_spec,
              .fetch = fetch,
@@ -270,9 +265,10 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .ps_perm = ps_perm,
              .motion = u8(motion),
              .table_formats = table_formats,
-             .vs_gate_state = upgrade ? gate_state(vs_v2_state) : 0,
-             .ps_gate_state = upgrade ? gate_state(ps_v2_state) : 0,
+             .vs_gate_state = upgrade ? vs_gate_state : 0,
+             .ps_gate_state = upgrade ? ps_gate_state : 0,
              .pub_gen = upgrade ? ReadyPublishGeneration(header.vs, header.ps) : 0,
+             .ready_refusal = ready_refusal,
              .ready_checked = pipeline->UsesReady() || ready_checked,
              .gnm_ready_checked = pipeline->UsesReady() || gnm_ready_checked};
     if (pipeline->UsesReady()) {
@@ -597,7 +593,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                                                      BbGnmReady::AdmittedSlotSeq())) {
                             ++plain_upgrade_probes;
                             due = PlainUpgradeAdmissionOpen(*v.pipeline, v.vs_gate_state,
-                                                            v.ps_gate_state);
+                                                            v.ps_gate_state, v.ready_refusal);
                             plain_upgrade_opens += due ? 1 : 0;
                         }
                         if (due) {
@@ -731,7 +727,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                                                          BbGnmReady::AdmittedSlotSeq())) {
                         ++plain_upgrade_probes;
                         due = PlainUpgradeAdmissionOpen(*chosen->pipeline, chosen->vs_gate_state,
-                                                        chosen->ps_gate_state);
+                                                        chosen->ps_gate_state,
+                                                        chosen->ready_refusal);
                         plain_upgrade_opens += due ? 1 : 0;
                     }
                     if (due) {
@@ -756,8 +753,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             if (have_spec) {
                 RememberDrawVariant(h, vs_spec, ps_spec, fetch_spec, chosen->pipeline, vs_perm,
                                     ps_perm, motion, table_formats, chosen->ready_checked,
-                                    chosen->gnm_ready_checked, chosen->vs_v2_state,
-                                    chosen->ps_v2_state);
+                                    chosen->gnm_ready_checked, chosen->vs_gate_state,
+                                    chosen->ps_gate_state, chosen->ready_refusal);
             }
             return chosen->pipeline;
         }
@@ -910,16 +907,27 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
                                               ShaderV2::ReadyVerifyWanted())
                         : 0;
     };
-    const u64 vs_gate_state = upgrade ? gate_state(vs_v2_state) : 0;
-    const u64 ps_gate_state = upgrade ? gate_state(ps_v2_state) : 0;
+    const u64 vs_gate_state =
+        upgrade ? (sel.v2_ready_gate_states[u32(SwStage::Vertex)] != 0
+                       ? sel.v2_ready_gate_states[u32(SwStage::Vertex)]
+                       : gate_state(vs_v2_state))
+                : 0;
+    const u64 ps_gate_state =
+        upgrade ? (sel.v2_ready_gate_states[u32(SwStage::Fragment)] != 0
+                       ? sel.v2_ready_gate_states[u32(SwStage::Fragment)]
+                       : gate_state(ps_v2_state))
+                : 0;
+    const ShaderV2::ReadyRefusal refusal =
+        sel.ready_refusal != ShaderV2::ReadyRefusal::Unknown ? sel.ready_refusal
+                                                             : pipeline->ReadyRefusal();
     if (DrawMemoMode() != 0) {
         // The draw memo's next hit takes these stage states straight to `pipeline`.
         const u64 vs_spec = StageDrawSpec(vs_prog->info, nullptr);
         const u64 ps_spec = ps_prog != nullptr ? StageDrawSpec(ps_prog->info, nullptr) : 0;
         const u64 fetch_spec = FetchDrawSpec(Shader::Gcn::ParseFetchShaderRef(vs_prog->info));
         RememberDrawVariant(*header, vs_spec, ps_spec, fetch_spec, pipeline, vs_perm, ps_perm,
-                            motion, table_formats, ready_checked, gnm_ready_checked, vs_v2_state,
-                            ps_v2_state);
+                            motion, table_formats, ready_checked, gnm_ready_checked, vs_gate_state,
+                            ps_gate_state, refusal);
     }
     const size_t entry_set = PermEntrySet(select_key, vs_perm, ps_perm, motion);
     const size_t entry_base = entry_set * RememberedEntryWays;
@@ -935,6 +943,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
             e.admit_asked_seq = 0;
             e.vs_gate_state = vs_gate_state;
             e.ps_gate_state = ps_gate_state;
+            e.ready_refusal = refusal;
             e.ready_checked = ready_checked;
             e.gnm_ready_checked = gnm_ready_checked;
             return;
@@ -955,6 +964,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .ps_gate_state = ps_gate_state,
          .pipeline = pipeline,
          .pub_gen = upgrade ? ReadyPublishGeneration(vs_prog, ps_prog) : 0,
+         .ready_refusal = refusal,
          .ready_checked = ready_checked,
          .gnm_ready_checked = gnm_ready_checked};
 }

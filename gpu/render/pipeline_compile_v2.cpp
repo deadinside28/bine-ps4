@@ -217,6 +217,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_elided_tcs_factors = 0;
     selection.v2_mod_params = {};
     selection.v2_ready_stage_states.fill(0);
+    selection.v2_ready_gate_states.fill(0);
     selection.v2_ready_root_masks.fill(0);
     selection.v2_ready_root_bytes = {};
     selection.v2_ready_force_degamma.fill(false);

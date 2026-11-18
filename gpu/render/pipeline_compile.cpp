@@ -367,6 +367,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
             std::printf("Pipeline selection check: remembered %p, full selection %p\n",
                         (const void*)fast, (const void*)found->second.get());
         }
+        if (!suppress_ready_ && !found->second->UsesReady() &&
+            sel.ready_refusal != ShaderV2::ReadyRefusal::Unknown) {
+            found->second->SetReadyRefusal(sel.ready_refusal, sel.ready_refusal_stage);
+        }
         // A shared pipeline names the draw's stages, not the images/samplers the CP admitted
         // for this draw: a cache hit must pass the same draw-time gate as a remembered one.
         // Remember first: building the non-Ready twin recurses into the selection and rewrites
@@ -418,7 +422,15 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
         pending_graphics.erase(sel.graphics_key);
         // An imported pipeline the driver rejected is compiled the usual way below.
         if (job->pipeline || !job->saved) {
-            return GateReadySelection(FinishPipeline(sel.graphics_key, *job), params, indirect);
+            if (!suppress_ready_ && job->pipeline && !job->pipeline->UsesReady() &&
+                sel.ready_refusal != ShaderV2::ReadyRefusal::Unknown) {
+                job->pipeline->SetReadyRefusal(sel.ready_refusal, sel.ready_refusal_stage);
+            }
+            const GraphicsPipeline* finished = FinishPipeline(sel.graphics_key, *job);
+            if (finished && remember && !suppress_ready_) {
+                RememberSelection(finished);
+            }
+            return GateReadySelection(finished, params, indirect);
         }
     }
     if (skippable) {

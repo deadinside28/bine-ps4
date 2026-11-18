@@ -6,6 +6,7 @@
 // path for the rest of the session (the 3a-2 record admits ~99 % of those draws).
 #pragma once
 #include "common/types.h"
+#include "render/shader_v2.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan {
@@ -40,7 +41,8 @@ bool PlainUpgradeAdmissionDue(u64& asked, u64 slot_seq);
 /// above catches the other order: a Ready variant published after the plain pipeline was
 /// remembered); the probe does not count as an admission refusal. The gate states are the ones
 /// the variant remembered (V2Ready::StageState), so a plain hit only compares them.
-[[nodiscard]] bool PlainUpgradeAdmissionOpen(const GraphicsPipeline& pipeline, u64 vs_gate_state,
-                                             u64 ps_gate_state);
+[[nodiscard]] bool PlainUpgradeAdmissionOpen(
+    const GraphicsPipeline& pipeline, u64 vs_gate_state, u64 ps_gate_state,
+    ShaderV2::ReadyRefusal refusal = ShaderV2::ReadyRefusal::Unknown);
 
 } // namespace Vulkan

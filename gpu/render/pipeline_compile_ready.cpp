@@ -182,6 +182,9 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
             NoteReadyStagePublished(info.pgm_hash, u32(info.sw_stage));
         }
     }
+    if (!worker) {
+        sel.v2_ready_gate_states[u32(info.sw_stage)] = state;
+    }
     if (!module->ready_resources.empty() &&
         !BbGnmReady::IsStageAdmitted(u32(info.sw_stage), info.pgm_hash, state)) {
         if (!worker) V2Ready::NoteReadySelection(false, "gnm_unadmitted");
@@ -207,8 +210,12 @@ const V2ProgramModule* PipelineCache::ReadyVertexModule(const Shader::Info& info
         // Keyed under the plain state too: the plain state names the current V# formats, which
         // the pulled module does not depend on, so this only adds variants, never aliases.
         const u64 pulled_hash = HashCombine(state, ShaderV2::VertexStageHash(pulled_state));
+        ShaderV2::ReadyRefusal pulled_refusal = ShaderV2::ReadyRefusal::Unknown;
         if (const auto* module = ReadyModule(info, code, pulled_hash, &pulled_state, nullptr,
-                                             modes, worker, key, out_reason, true)) {
+                                             modes, worker, key, &pulled_refusal, true)) {
+            if (out_reason != nullptr) {
+                *out_reason = pulled_refusal;
+            }
             pulled = true;
             static std::atomic<u32> told{0};
             if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -216,6 +223,15 @@ const V2ProgramModule* PipelineCache::ReadyVertexModule(const Shader::Info& info
                             (unsigned long long)info.pgm_hash, pulled_state.pulled.size());
             }
             return module;
+        }
+        // The pulled variant passed every module/memory gate and published itself under
+        // pulled_hash, only waiting for a submission admission: keep its published gate state for
+        // PlainUpgradeAdmissionOpen instead of double-publishing an unpulled variant too.
+        if (pulled_refusal == ShaderV2::ReadyRefusal::GateGnm) {
+            if (out_reason != nullptr) {
+                *out_reason = pulled_refusal;
+            }
+            return nullptr;
         }
     }
     return ReadyModule(info, code, state, &vertex, nullptr, modes, worker, key, out_reason);
