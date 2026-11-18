@@ -2727,6 +2727,9 @@ struct PendingPassEntry {
 struct PendingPassSubmission {
     u64 stamp = 0;
     std::uint32_t draws = 0;
+    /// BB_PASS_RECORD_STREAM: the entries before `cursor` are already published; a prefix flush
+    /// moves the next run and advances the cursor instead of erasing from the vector's head.
+    std::size_t cursor = 0;
     std::vector<PendingPassEntry> entries;
 };
 std::mutex pass_pending_mutex;
@@ -2915,7 +2918,7 @@ void PublishCaptureAt(CaptureGen& gen, u64 packet, u32 op, u64 stamp, bool ready
 
 /// BB_PASS_RECORD_WORKERS: the fold queues its pass events and draws per submission instead of
 /// publishing them; the admission pool publishes them in submission order, each draw with its
-/// verdict, right before the done signal (see FlushPassSubmission).
+/// verdict, right before the done signal (see FlushPassPrefix).
 bool PassRecordWorkersOn() noexcept {
     static const bool on = bb_env_on("BB_PASS_RECORD_WORKERS") != 0;
     return on;
@@ -4552,17 +4555,39 @@ bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept {
     return !refused;
 }
 
-void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
-                         std::size_t count) noexcept {
+void FlushPassPrefix(std::uint64_t stamp, const std::uint8_t* draw_states,
+                     std::size_t first_draw, std::size_t ready_draws,
+                     bool finish_submission) noexcept {
     std::vector<PendingPassEntry> entries;
     {
         std::lock_guard lock{pass_pending_mutex};
         for (auto it = pass_pending.begin(); it != pass_pending.end(); ++it) {
-            if (it->stamp == stamp) {
-                entries = std::move(it->entries);
-                pass_pending.erase(it);
-                break;
+            if (it->stamp != stamp) {
+                continue;
             }
+            std::vector<PendingPassEntry>& all = it->entries;
+            std::size_t end = all.size();
+            if (!finish_submission) {
+                // The stream is in fold order and the draw indices only grow: the first draw the
+                // pool has not decided yet ends the ready prefix.
+                end = it->cursor;
+                while (end < all.size()) {
+                    const PendingPassEntry& entry = all[end];
+                    if (entry.is_draw && entry.draw_index >= ready_draws) {
+                        break;
+                    }
+                    ++end;
+                }
+            }
+            entries.reserve(end - it->cursor);
+            for (std::size_t i = it->cursor; i < end; ++i) {
+                entries.push_back(std::move(all[i]));
+            }
+            it->cursor = end;
+            if (finish_submission) {
+                pass_pending.erase(it);
+            }
+            break;
         }
     }
     if (entries.empty()) {
@@ -4577,8 +4602,9 @@ void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
                 continue;
             }
             // The verdict the pool published for this draw; the record's class and the pass's
-            // cut read it as if the fold had computed it.
-            entry.draw.ready = entry.draw_index < count && admitted[entry.draw_index] != 0;
+            // cut read it as if the fold had computed it (1 rejected, 2 admitted).
+            entry.draw.ready = entry.draw_index >= first_draw && entry.draw_index < ready_draws &&
+                               draw_states[entry.draw_index - first_draw] == 2;
             const u64 t_sink = __rdtsc();
             draw_sink(entry.draw);
             pass_sink_cycles.fetch_add(__rdtsc() - t_sink, std::memory_order_relaxed);
@@ -4588,6 +4614,11 @@ void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
             pass_events_published.fetch_add(1, std::memory_order_relaxed);
         }
     }
+}
+
+void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
+                         std::size_t count) noexcept {
+    FlushPassPrefix(stamp, admitted, 0, count, true);
 }
 
 void QueuePassEventForTest(std::uint64_t stamp, const PassEvent& event) noexcept {
