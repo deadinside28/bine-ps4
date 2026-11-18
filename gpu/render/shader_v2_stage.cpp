@@ -1026,20 +1026,20 @@ bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_d
 }
 
 bool MatchReadySamplerSlot(std::span<const u32, 4> raw_dwords, u16 usage, u32 sampler_edits,
-                           u32& out_spec_key, bool& out_is_null) {
+                           u32& out_spec_key, bool& out_is_null, bool apply_scene_mip_bias) {
     GcnV2::Plan::Resource tmp_res{};
     tmp_res.usage = usage;
     tmp_res.sampler_edits = sampler_edits;
     if (Shader::AbiV2::ReadyIsNullSSharp(raw_dwords[0], raw_dwords[1], raw_dwords[2],
                                          raw_dwords[3])) {
-        out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, nullptr);
+        out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, nullptr, apply_scene_mip_bias);
         out_is_null = true;
         return true;
     }
     ::Gcn::Sampler sharp{};
     std::memcpy(&sharp, raw_dwords.data(), sizeof(sharp));
     if (!sharp) {
-        out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, nullptr);
+        out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, nullptr, apply_scene_mip_bias);
         out_is_null = true;
         return true;
     }
@@ -1049,7 +1049,7 @@ bool MatchReadySamplerSlot(std::span<const u32, 4> raw_dwords, u16 usage, u32 sa
     GcnV2::Spirv::SamplerSpecialization spec{};
     spec.force_unnormalized = sharp.force_unnormalized != 0;
     spec.force_degamma = sharp.force_degamma != 0;
-    out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, &spec);
+    out_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(tmp_res, &spec, apply_scene_mip_bias);
     out_is_null = false;
     return true;
 }

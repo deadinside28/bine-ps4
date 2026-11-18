@@ -15,6 +15,7 @@
 #include "render/shader_v2.h"
 #include "resources/ready_bindless_index.h"
 #include "resources/ready_index_memo.h"
+#include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/v2/plan/plan.h"
 #include "shim/bbport_toggles.h"
@@ -135,7 +136,7 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                                                                    force_degamma, epoch, memo)
                                        : V2Ready::RecallSamplerIndex(
                                              s4, descriptor.usage, descriptor.sampler_edits,
-                                             epoch, memo);
+                                             epoch, memo, descriptor.apply_scene_mip_bias);
                 }
                 if (memo_state == V2Ready::IndexMemoResult::Miss) {
                     if (image) {
@@ -147,7 +148,8 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                     } else {
                         bool is_null = false;
                         matched = ShaderV2::MatchReadySamplerSlot(
-                            s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null);
+                            s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null,
+                            descriptor.apply_scene_mip_bias);
                     }
                 } else {
                     // Hit or IndexStale: the derivation was remembered, and a stale index still
@@ -181,7 +183,7 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                             } else {
                                 V2Ready::RememberSamplerIndex(
                                     s4, descriptor.usage, descriptor.sampler_edits, epoch,
-                                    generation, answer);
+                                    generation, answer, descriptor.apply_scene_mip_bias);
                             }
                         }
                     }
@@ -309,30 +311,135 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
 void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingContext& ctx) {
     ctx.ClearDescriptorWrites();
     ctx.pipeline_is_compute = false;
-    // The camera remains a CPU reader; only its two known plan slots are resolved, rather
-    // than enumerating and binding every V#. CE roots never reach this path.
-    const auto* plan = pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex));
-    if (!universal_camera_draw || !V2MotionWanted() || !plan || !plan->Valid()) return;
+    if (pipeline.IsCompute()) {
+        return;
+    }
     const auto& stage = pipeline.GetStage(Shader::SwStage::Vertex);
+    const auto ud = stage.UserData();
     const auto descriptors = pipeline.V2Descriptors(u32(stage.sw_stage));
-    for (u32 slot : {plan->camera_slot, plan->projection_slot}) {
-        if (slot >= descriptors.size()) continue;
-        const auto& descriptor = descriptors[slot];
-        if (descriptor.kind == ShaderV2::DescriptorKind::Constants) {
-            const auto ud = stage.UserData();
-            const u32 root = descriptor.source[0];
-            if (root + 1 >= ud.size()) continue;
-            const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
-            NoteV2Motion(pipeline, stage, descriptor, address,
-                         descriptor.immediate[0] + descriptor.dwords * 4u, 0, true);
-        } else if (descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+
+    // Bloodborne's 864-byte scene camera constants: read once per G-buffer pass when a Ready
+    // draw runs in place of BindV2Buffer.
+    if (gbuffer_draw && !camera_motion->HasPassCamera() && !camera_motion->IsSidePass()) {
+        for (const auto& descriptor : descriptors) {
+            if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                continue;
+            }
             std::array<u32, 8> words{};
-            if (!V2BindTables::Resolve(descriptor, stage.UserData(), words)) continue;
-            Gcn::Buffer sharp;
+            if (!V2BindTables::Resolve(descriptor, ud, words)) {
+                continue;
+            }
+            Gcn::Buffer sharp{};
             std::memcpy(&sharp, words.data(), sizeof(sharp));
-            NoteV2Motion(pipeline, stage, descriptor, sharp.base_address, sharp.GetSize(),
-                         sharp.GetStride(), false);
+            if (sharp.GetSize() != 864 || sharp.base_address == 0) {
+                continue;
+            }
+            const VAddr address = sharp.base_address;
+            if (memory->IsValidGpuMapping(address, 0) &&
+                memory->ClampRangeSize(address, 864) == 864) {
+                camera_motion->OnConstants(reinterpret_cast<const float*>(address));
+                break;
+            }
         }
+    }
+
+    // Object motion geometry identity for VertexPulled Ready draws (non-pulled Ready draws still
+    // run ResolveVertexBuffers, which computes W().motion_geometry from the bound streams).
+    if (W().motion_draw && pipeline.VertexPulled()) {
+        const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
+        if (fetch && !fetch->attributes.empty()) {
+            if (W().packet_vsharps.size() == fetch->attributes.size()) {
+                W().motion_geometry = XXH3_64bits(W().packet_vsharps.data(),
+                                                  W().packet_vsharps.size() * sizeof(Gcn::Buffer));
+            } else {
+                std::array<Gcn::Buffer, MaxVertexBufferCount> pulled_sharps{};
+                const u32 count =
+                    u32(std::min<size_t>(fetch->attributes.size(), pulled_sharps.size()));
+                for (u32 i = 0; i < count; ++i) {
+                    const auto& attr = fetch->attributes[i];
+                    std::array<u32, 4> words{};
+                    if (attr.sgpr_base == Shader::IR::NumScalarRegs) {
+                        for (u32 w = 0; w < 4 && attr.dword_offset + w < ud.size(); ++w) {
+                            words[w] = ud[attr.dword_offset + w];
+                        }
+                    } else if (attr.sgpr_base + 1u < ud.size()) {
+                        const VAddr table =
+                            u64(ud[attr.sgpr_base]) | (u64(ud[attr.sgpr_base + 1u] & 0xFFFFu) << 32);
+                        V2BindTables::Snapshot(table + u64(attr.dword_offset) * 4u, 16u, words);
+                    }
+                    Gcn::Buffer sharp{};
+                    std::memcpy(&sharp, words.data(), sizeof(sharp));
+                    sharp.base_address += attr.inst_offset;
+                    if (attr.data_format) {
+                        sharp.data_format = attr.data_format;
+                        sharp.num_format = attr.num_format;
+                    }
+                    pulled_sharps[i] = sharp;
+                }
+                if (count != 0) {
+                    W().motion_geometry =
+                        XXH3_64bits(pulled_sharps.data(), count * sizeof(Gcn::Buffer));
+                }
+            }
+        }
+        if (W().motion_geometry == 0) {
+            W().motion_geometry = stage.pgm_hash | 1ull;
+        }
+    }
+
+    const auto* plan = pipeline.V2MotionPlan(u32(Shader::SwStage::Vertex));
+    if (!V2MotionWanted() || !plan) {
+        return;
+    }
+    const bool want_camera = universal_camera_draw && plan->Valid() && !v2_motion.camera_sent;
+    const bool want_instance = W().motion_draw && Regs().num_instances.NumInstances() > 1 &&
+                               object_motion->Enabled() && plan->has_instance_matrix &&
+                               plan->instance_slot != GcnV2::Plan::NoSlot;
+    if (!want_camera && !want_instance) {
+        return;
+    }
+    const auto resolve_motion_slot = [&](u32 slot) {
+        if (slot == GcnV2::Plan::NoSlot) {
+            return;
+        }
+        const u32 target_binding = Shader::AbiV2::ResourceBinding(true, slot);
+        for (const auto& descriptor : descriptors) {
+            if (descriptor.binding != target_binding) {
+                continue;
+            }
+            if (descriptor.kind == ShaderV2::DescriptorKind::Constants) {
+                const u32 root = descriptor.source[0];
+                if (root + 1 < ud.size()) {
+                    const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
+                    NoteV2Motion(pipeline, stage, descriptor, address,
+                                 descriptor.immediate[0] + descriptor.dwords * 4u, 0, true);
+                }
+            } else if (descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+                std::array<u32, 8> words{};
+                if (V2BindTables::Resolve(descriptor, ud, words)) {
+                    Gcn::Buffer sharp{};
+                    std::memcpy(&sharp, words.data(), sizeof(sharp));
+                    const u64 clamped =
+                        sharp.base_address != 0 && sharp.GetSize() != 0
+                            ? memory->ClampRangeSize(sharp.base_address, sharp.GetSize())
+                            : 0;
+                    NoteV2Motion(pipeline, stage, descriptor, sharp.base_address, clamped,
+                                 sharp.GetStride(), false);
+                }
+            }
+            break;
+        }
+    };
+    if (want_camera) {
+        resolve_motion_slot(plan->camera_slot);
+        if (plan->projection_slot != plan->camera_slot) {
+            resolve_motion_slot(plan->projection_slot);
+        }
+    }
+    if (want_instance &&
+        (!want_camera || (plan->instance_slot != plan->camera_slot &&
+                          plan->instance_slot != plan->projection_slot))) {
+        resolve_motion_slot(plan->instance_slot);
     }
 }
 
@@ -436,7 +543,8 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
                     u32 spec_key = 0;
                     bool is_null = false;
                     if (ShaderV2::MatchReadySamplerSlot(s4, desc.usage, desc.sampler_edits,
-                                                        spec_key, is_null)) {
+                                                        spec_key, is_null,
+                                                        desc.apply_scene_mip_bias)) {
                         V2Ready::TraceSamplerKey("record", stage->pgm_hash,
                                                  u32(stage->sw_stage), index, s4, spec_key,
                                                  is_null ? -2 : 0);
@@ -460,8 +568,8 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
 }
 
 void Rasterizer::UpdateReadyMipBias() {
-    V2Ready::SetSceneMipBiasActive(!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler &&
-                                   upscaler->SceneMipBias() != 0.0f);
+    V2Ready::SetSceneMipBias(
+        (!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler) ? upscaler->SceneMipBias() : 0.0f);
 }
 
 u32 Rasterizer::PublishReadyResources() {

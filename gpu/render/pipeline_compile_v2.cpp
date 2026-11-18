@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -31,9 +32,11 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_ready_gate.h"
+#include "shader/runtime_info.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
+#include "upscale/upscaler_hints.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 
@@ -95,6 +98,14 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     if (!v2_checked.insert(key).second) {
         return;
     }
+    const u32 eff_mrt =
+        u32(info.mrt_mask) |
+        (fragment != nullptr && fragment->motion_vectors ? (1u << Shader::MotionVectors::Output)
+                                                         : 0u);
+    const bool stage_scene_mip_bias = ready && info.sw_stage == Shader::SwStage::Fragment &&
+                                      std::popcount(eff_mrt & 0xffu) >= 5 &&
+                                      ShaderV2::ReadyMipBiasWanted() &&
+                                      V2Ready::SceneMipBiasActive();
     const GcnV2::Spirv::ReadyInfo ready_info{
         .page_shift = profile.sparse_page_shift,
         .allow_images = ShaderV2::ReadyImagesWanted(),
@@ -108,6 +119,9 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .flat_roots = V2Ready::FlatRootsUsable(),
         .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
         .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
+        .scene_mip_bias = stage_scene_mip_bias,
+        .smart_mip_bias = UpscalerHints::SmartMipBias(),
+        .allow_motion = ShaderV2::ReadyMotionWanted(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
@@ -192,6 +206,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.ready_root_bytes = generated.ready_root_bytes;
     compiled.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
     compiled.ready_force_degamma = generated.ready_force_degamma;
+    compiled.ready_scene_mip_bias = generated.ready_scene_mip_bias;
     compiled.ready_resources = std::move(generated.ready_resources);
     compiled.elided_tcs_factors = generated.elided_tcs_factors;
     // BB_GNM_READY_CAPTURE_KEY / BB_V2_READY_DRAW_POOL: publication is not here. Translation
@@ -224,6 +239,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_ready_root_bytes = {};
     selection.v2_ready_force_degamma.fill(false);
     selection.v2_ready_has_images = false;
+    selection.v2_ready_scene_mip_bias = false;
     selection.ready_refusal = ShaderV2::ReadyRefusal::NotV2;
     selection.ready_refusal_stage = 0xFF;
     selection.ready_refusal_detail = 0;
@@ -432,12 +448,12 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
         // The generated tessellation stages do not read the Ready push block, so the Ready
         // vertex module alone is a valid producer for them (BB_V2_READY_RECT_QUAD).
-        const bool ready_attempt = !selection.motion && !selection.indirect &&
-                                   injection == nullptr &&
+        const bool ready_attempt = (!selection.motion || ShaderV2::ReadyMotionWanted()) &&
+                                   !selection.indirect && injection == nullptr &&
                                    (!row_crosses_generated_tessellation ||
                                     ShaderV2::ReadyRectQuadWanted());
         if (!ready_attempt) {
-            if (selection.motion) {
+            if (selection.motion && !ShaderV2::ReadyMotionWanted()) {
                 selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
             } else if (selection.indirect) {
                 selection.ready_refusal = ShaderV2::ReadyRefusal::Indirect;
@@ -681,7 +697,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     // BB_V2_READY_RECT_QUAD: the generated RectListTCS/QuadListTCS/PassthroughTES stages only
     // interpolate gl_PerVertex and the fragment inputs; the Ready pair needs neither the push
     // row nor a synthetic varying between its own VS and FS, so a rect/quad draw may take it.
-    const bool ready_attempt = vs_state_ok && fs_state_ok && !selection.motion &&
+    const bool ready_attempt = vs_state_ok && fs_state_ok &&
+                               (!selection.motion || ShaderV2::ReadyMotionWanted()) &&
                                !selection.indirect && injection == nullptr &&
                                (!row_crosses_generated_tessellation ||
                                 ShaderV2::ReadyRectQuadWanted());
@@ -713,7 +730,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
                 ShaderV2::ModuleRefusal(ready_fs_key)));
         }
     } else if (vs_state_ok && fs_state_ok) {
-        if (selection.motion) {
+        if (selection.motion && !ShaderV2::ReadyMotionWanted()) {
             selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
         } else if (selection.indirect) {
             selection.ready_refusal = ShaderV2::ReadyRefusal::Indirect;
@@ -803,6 +820,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             fs_module->ready_force_degamma;
         selection.v2_ready_has_images =
             !vs_module->ready_resources.empty() || !fs_module->ready_resources.empty();
+        selection.v2_ready_scene_mip_bias = fs_module->ready_scene_mip_bias;
     }
     selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = vs_module != nullptr
                                                                  ? &vs_module->descriptors

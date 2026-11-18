@@ -402,7 +402,12 @@ bool Rasterizer::PassLightWants(PassLight::Refusal& refusal, const GraphicsPipel
         // The gate refreshes this before it reads it (review 4.2); so does the light decision.
         UpdateReadyMipBias();
     }
-    const bool mip_bias = big_mrt && V2Ready::SceneMipBiasActive();
+    const bool mip_bias =
+        big_mrt &&
+        (V2Ready::SceneMipBiasActive()
+             ? (!ShaderV2::ReadyMipBiasWanted() || !pipeline->UsesReadySceneMipBias() ||
+                pipeline->StageHasReadyResources(u32(Shader::SwStage::Vertex)))
+             : pipeline->UsesReadySceneMipBias());
     const bool available = V2Ready::Available();
     const bool pending = available && V2Ready::HasPendingWork();
     const bool epoch_ok = available && !V2Ready::NeedsEpochSync();
@@ -609,6 +614,26 @@ bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state
     ctx.attachment_feedback_loop = pass.feedback_loop;
     // BeginRendering's memo path sets the scene size it resolved; this pass keeps it.
     ctx.push_data.scene_size = pass.scene_size;
+    gbuffer_draw =
+        camera_motion->Enabled() && std::popcount(bine_key.mrt_mask) >= 5 && bool(pass.db_id);
+    v2_motion = {};
+    universal_camera_draw = false;
+    if (pass.db_id && camera_motion->Enabled()) {
+        const auto cam_mode = V2Camera::GetMode();
+        if (cam_mode == V2Camera::Mode::Verify) {
+            universal_camera_draw = gbuffer_draw;
+        } else if (cam_mode == V2Camera::Mode::On && !camera_motion->LegacyCameraSeen() &&
+                   std::popcount(bine_key.mrt_mask) >= 1 && !camera_motion->HasPassCamera()) {
+            const auto* cam_plan = bine_pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+            universal_camera_draw = cam_plan != nullptr && cam_plan->Valid();
+        }
+        if (universal_camera_draw) {
+            const auto& vp = regs.viewports[0];
+            universal_depth = pass.db_id;
+            universal_x_sign = vp.xscale < 0.0f ? -1.0f : 1.0f;
+            universal_y_sign = vp.yscale < 0.0f ? -1.0f : 1.0f;
+        }
+    }
     state = pass.state;
     return true;
 }

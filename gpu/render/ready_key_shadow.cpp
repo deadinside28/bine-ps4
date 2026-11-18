@@ -196,7 +196,9 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     // instead of letting the last published entry win.
     std::array<u32, MaxShaderStages> chosen{};
     std::array<bool, MaxShaderStages> has_chosen{};
+    bool any_motion = false;
     for (u32 i = 0; i < stage_count; ++i) {
+        any_motion |= (stages[i].flags & BbGnmReady::kStageMotion) != 0;
         const u32 sw_stage = stages[i].sw_stage;
         if (sw_stage >= MaxShaderStages) {
             continue;
@@ -209,6 +211,9 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
             chosen[sw_stage] = i;
             has_chosen[sw_stage] = true;
         }
+    }
+    if (any_motion) {
+        out.key.motion_vectors = 1;
     }
     const u32 conditions = ConditionsOfDraw(draw);
     std::array<bool, MaxShaderStages> from_publication{};

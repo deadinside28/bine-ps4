@@ -103,6 +103,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
+    UpdateReadyMipBias();
     inf_taa_fsr = std::make_unique<InfTaaFsr>(instance, scheduler, texture_cache, runtime);
     scene_jitter_source = inf_taa_fsr.get();
     inf_display_fsr1 =
@@ -268,6 +269,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
     }
     const u64 slots_ticks = slots_start ? V2Ready::CpuNow() - slots_start : 0;
+    if (ShaderV2::ReadyWanted()) {
+        UpdateReadyMipBias();
+    }
     const u64 pipeline_start = ready_cpu.enabled ? V2Ready::CpuNow() : 0;
     const GraphicsPipeline* pipeline =
         pipeline_cache.GetGraphicsPipeline({}, prepared, false);

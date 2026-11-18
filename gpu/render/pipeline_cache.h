@@ -115,6 +115,7 @@ struct V2ProgramModule {
     std::array<u32, 16> ready_root_bytes{};
     u16 ready_sharp_ud_mask = 0;
     bool ready_force_degamma = false;
+    bool ready_scene_mip_bias = false;
     std::vector<ShaderV2::ReadyResourceSlot> ready_resources;
     u32 elided_tcs_factors = 0; ///< store-only Hull tess-factor V# descriptors elided
 };
@@ -154,6 +155,7 @@ struct PipelineSelection {
     /// image spec keys; the record path reproduces that key from the draw's T#.
     std::array<bool, MaxShaderStages> v2_ready_force_degamma{};
     bool v2_ready_has_images = false;
+    bool v2_ready_scene_mip_bias = false;
     u32 v2_elided_tcs_factors = 0;
     std::array<float, 16> v2_mod_params{};
     /// BB_V2_READY_CENSUS: why the pair gate did not produce a Ready pipeline (set by
