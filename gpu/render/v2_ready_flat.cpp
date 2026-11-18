@@ -118,14 +118,11 @@ void CacheStore(RangeSet& set, u32 index, const ResolveKey& key, u64 base, u64 e
                 u64 bda) noexcept {
     RangeEntry* ways = &set.entries[2 * index];
     RangeEntry* victim = &ways[0];
-    for (u32 way = 0; way < 2; ++way) {
-        if (!ways[way].Live(key)) {
-            victim = &ways[way];
-            break;
-        }
-    }
-    // Both ways still answer for this version: replace the one the MRU fingers do not hold.
-    if (victim == &ways[0] && (set.mru[0] == &ways[0] || set.mru[1] == &ways[0])) {
+    if (!ways[0].Live(key)) {
+        victim = &ways[0];
+    } else if (!ways[1].Live(key)) {
+        victim = &ways[1];
+    } else if (set.mru[0] == &ways[0]) {
         victim = &ways[1];
     }
     *victim = RangeEntry{.base = base,
@@ -173,27 +170,7 @@ ResolveKey CurrentKey(VideoCore::BufferCache& buffer_cache) noexcept {
     };
 }
 
-/// The device address of one CPU-aligned window when one source holds all of it; 0 otherwise.
-u64 ResolveWindow(u64 window) noexcept {
-    const auto& memory = BbLayer::GpuMemory::Get();
-    const BbLayer::Resolution resolution = memory.Resolve(window, WindowBytes);
-    if (resolution.kind == BbLayer::Resolution::Kind::Mirror) {
-        const auto mirror = memory.MirrorAt(window);
-        if (mirror && window >= mirror->base &&
-            window + WindowBytes <= mirror->base + mirror->size &&
-            mirror->device_address != 0) {
-            return mirror->device_address + (window - mirror->base);
-        }
-        return 0;
-    }
-    if (resolution.kind == BbLayer::Resolution::Kind::InPlace &&
-        resolution.span.source != nullptr && resolution.span.source->device_address != 0) {
-        return resolution.span.source->device_address + resolution.span.offset;
-    }
-    return 0;
-}
-
-/// The device address of exactly [va, va + size) when one source holds it whole; 0 otherwise.
+/// The device address of [va, va + size) when one source holds it whole; 0 otherwise.
 u64 ResolveExact(VAddr va, u64 size) noexcept {
     const BbLayer::Resolution resolution = BbLayer::GpuMemory::Get().Resolve(va, size);
     if (resolution.kind == BbLayer::Resolution::Kind::Mirror) {
@@ -248,10 +225,22 @@ u64 ResolveBda(RowContext& ctx, VAddr va, u64 size) noexcept {
         // A request that crosses the window edge is rare (an allocation on a 1 MiB boundary);
         // resolve it exactly instead of splitting it.
         if (va + size <= window + WindowBytes) {
-            const u64 window_bda = ResolveWindow(window);
+            const u64 window_bda = ResolveExact(window, WindowBytes);
             if (window_bda != 0) {
                 CacheStore(cache, index, ctx.key, window, window + WindowBytes, window_bda);
                 return window_bda + (va - window);
+            }
+            // A 1 MiB window that straddles a partial mirror or chunk still holds whole 64 KiB
+            // blocks: caching the block covers the bump allocations inside it without re-probing
+            // the 1 MiB window on every draw.
+            constexpr u64 BlockBytes = u64{64} << 10;
+            const u64 block = va & ~(BlockBytes - 1);
+            if (va + size <= block + BlockBytes) {
+                const u64 block_bda = ResolveExact(block, BlockBytes);
+                if (block_bda != 0) {
+                    CacheStore(cache, index, ctx.key, block, block + BlockBytes, block_bda);
+                    return block_bda + (va - block);
+                }
             }
         }
     }
