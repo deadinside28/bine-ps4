@@ -5,6 +5,7 @@
 
 #include "render/v2_ready_ce.h"
 #include "render/v2_ready_gate.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/v2/spirv/spirv_aux.h"
 
 void TestReadyCeTracker() {
@@ -1347,6 +1348,178 @@ bool ValidateVulkan13(const std::vector<u32>& words) {
     return true;
 }
 #endif
+
+/// BB_V2_GPU_FLAT_PREP: the compact 52-byte push block and the compute-prepared row. The ABI half
+/// pins every byte offset ready_flat_prep.comp mirrors with its named word constants; the SPIR-V
+/// half builds compact VS/FS modules, checks the push block's member offsets and validates the
+/// compute shader the renderer ships.
+void TestReadyGpuFlatPrep() {
+    using namespace GcnV2;
+    using namespace Shader::AbiV2;
+    // Input record: the compute shader reads plan_id/flags/epoch/masks at word 0..3, the user
+    // data at 32/96/160 and the verify row at 352/356.
+    ExpectEq(sizeof(ReadyGpuPrepInput), 384, "gpu prep input size");
+    ExpectEq(offsetof(ReadyGpuPrepInput, vs_ud), 32, "gpu prep input vs_ud");
+    ExpectEq(offsetof(ReadyGpuPrepInput, ps_ud), 96, "gpu prep input ps_ud");
+    ExpectEq(offsetof(ReadyGpuPrepInput, aux_ud), 160, "gpu prep input aux_ud");
+    ExpectEq(offsetof(ReadyGpuPrepInput, verify_row_bda_lo), 352, "gpu prep input verify row");
+    // Plan: the shader's 104/108/120/717-word strides and the 16-byte header.
+    ExpectEq(sizeof(ReadyGpuPrepResolve), 104, "gpu prep resolve stride");
+    ExpectEq(sizeof(ReadyGpuPrepVSharp), 108, "gpu prep V# stride");
+    ExpectEq(sizeof(ReadyGpuPrepIndexSlot), 120, "gpu prep T#/S# slot stride");
+    ExpectEq(sizeof(ReadyGpuPrepStage), 2868, "gpu prep stage stride");
+    ExpectEq(offsetof(ReadyGpuPrepStage, images), 944, "gpu prep image slots offset");
+    ExpectEq(offsetof(ReadyGpuPrepStage, samplers), 1908, "gpu prep sampler slots offset");
+    ExpectEq(ReadyGpuPrepStagesOffset, 16, "gpu prep stages offset");
+    ExpectEq(ReadyGpuPrepPlanStride, 16384, "gpu prep plan stride");
+    ExpectEq(sizeof(ReadyGpuPrepDispatchPush), 32, "gpu prep dispatch push");
+    ExpectEq(sizeof(ReadyGpuPrepControl), 32, "gpu prep verify control");
+    // Rows: ReadyFlatArgs first, then the user data and packed index halves.
+    ExpectEq(sizeof(ReadyGpuDrawRow), 704, "gpu prep single row size");
+    ExpectEq(ReadyGpuRowBytes(false), 704, "gpu prep single row stride");
+    ExpectEq(ReadyGpuRowVsUdOffset(false), 512, "gpu prep single vs_ud");
+    ExpectEq(ReadyGpuRowPsUdOffset(false), 576, "gpu prep single ps_ud");
+    ExpectEq(ReadyGpuRowImageIndexOffset(false), 640, "gpu prep single image_index");
+    ExpectEq(ReadyGpuRowSamplerIndexOffset(false), 672, "gpu prep single sampler_index");
+    ExpectEq(sizeof(ReadyGpuMultiDrawRow), 1856, "gpu prep multistage row size");
+    ExpectEq(ReadyGpuRowBytes(true), 1856, "gpu prep multistage row stride");
+    ExpectEq(ReadyGpuRowVsUdOffset(true), 1664, "gpu prep multistage vs_ud");
+    ExpectEq(ReadyGpuRowImageIndexOffset(true), 1792, "gpu prep multistage image_index");
+    ExpectEq(ReadyGpuRowSamplerIndexOffset(true), 1824, "gpu prep multistage sampler_index");
+    // Compact push: 48 bytes of pass constants, the draw id at 48.
+    ExpectEq(sizeof(ReadyCompactPassPush), 48, "gpu prep compact pass block");
+    ExpectEq(ReadyCompactDrawIdOffset, 48, "gpu prep draw id offset");
+    ExpectEq(ReadyCompactPushBytes, 52, "gpu prep compact push size");
+    // The hash the compute shader repeats must stay the CPU's (an independent loop here).
+    const auto hash_ref = [](std::span<const u32> words, u32 spec) {
+        u32 h = 0x811C9DC5u;
+        for (const u32 word : words) {
+            h ^= word;
+            h *= 0x9E3779B1u;
+            h ^= h >> 16;
+        }
+        h ^= spec;
+        h *= 0x9E3779B1u;
+        h ^= h >> 16;
+        return h;
+    };
+    const std::array<std::array<u32, 8>, 2> tsharps{{
+        {0x12345678u, 0x9ABCDEF0u, 0x00000080u, 0x80100400u, 0xDEADBEEFu, 0u, 7u, 0xFFFFFFFFu},
+        {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u},
+    }};
+    for (const auto& sharp : tsharps) {
+        ExpectEq(ReadyHashTSharp(sharp, 17u), hash_ref(sharp, 17u), "gpu prep T# hash");
+        const std::array<u32, 4> ssharp{sharp[0], sharp[1], sharp[2], sharp[3]};
+        ExpectEq(ReadyHashSSharp(ssharp, 17u), hash_ref(ssharp, 17u), "gpu prep S# hash");
+    }
+
+    // The compact modules: the push block shrinks to 13 members and the row BDA is computed from
+    // the pass base and the draw id (one OpConvertUToPtr at least).
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const auto member_offsets = [](std::span<const u32> words, std::vector<u32>& out) {
+        for (size_t at = 5; at + 1 < words.size();) {
+            const u32 length = words[at] >> 16;
+            if (length == 0 || at + length > words.size()) {
+                break;
+            }
+            if ((words[at] & 0xffffu) == u32(spv::Op::OpMemberDecorate) && length >= 5 &&
+                words[at + 3] == u32(spv::Decoration::Offset)) {
+                out.push_back(words[at + 4]);
+            }
+            at += length;
+        }
+    };
+    Spirv::ReadyInfo mode{16};
+    mode.tsharp_index = true;
+    mode.flat_roots = true;
+    mode.gpu_flat_prep = true;
+    // The fragment case samples an image; the vertex case carries none and gets no extra
+    // bindings from the flag.
+    mode.allow_images = true;
+    {
+        GcnInst root = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+        root.control.smrd.imm = 1;
+        root.control.smrd.count = 4;
+        Src(root, 0, OperandField::ScalarGPR, 0);
+        Dst(root, 0, OperandField::ScalarGPR, 8);
+        GcnInst position = MakeExp(12, 0xF);
+        for (u32 i = 0; i < 4; ++i) {
+            Src(position, i, OperandField::VectorGPR, 8 + i);
+        }
+        std::vector<u32> words;
+        Spirv::Error error;
+        const std::vector<GcnInst> code{root, position, end};
+        const bool ok = Generate(code, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "gpu prep compact vertex module builds: " + error.reason);
+        if (ok) {
+            Expect(Validate(words), "gpu prep compact vertex module validates");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                        Shader::AbiV2::ReadyPageTableBinding),
+                   "gpu prep compact module binds the Ready page table");
+            Expect(!HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                         Shader::AbiV2::ReadyGpuPrepControlBinding),
+                   "gpu prep graphics module declares no verify control binding");
+            Expect(CountOpcode(words, spv::Op::OpConvertUToPtr) >= 1,
+                   "gpu prep compact module converts the row BDA");
+            std::vector<u32> offsets;
+            member_offsets(words, offsets);
+            const auto has_offset = [&offsets](u32 want) {
+                return std::ranges::find(offsets, want) != offsets.end();
+            };
+            Expect(has_offset(0) && has_offset(48), "gpu prep push block offsets 0..48");
+            Expect(!has_offset(52) && !has_offset(232),
+                   "gpu prep compact push block stops at the draw id");
+        }
+    }
+    {
+        // A fragment module reading a sampled image: the row's index half is used without the
+        // old push members 12..27.
+        GcnInst image = MakeImage("IMAGE_SAMPLE_LZ", MimgModifier::Level0);
+        // The Ready block holds 16 user-data words: keep T# in s0..s7 and S# in s8..s11.
+        Src(image, 2, OperandField::ScalarGPR, 0); // s0..s7 T#
+        Src(image, 3, OperandField::ScalarGPR, 2); // s8..s11 S#
+        std::vector<u32> words;
+        Spirv::Error error;
+        const std::vector<GcnInst> code{image, end};
+        const bool ok = Generate(code, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "gpu prep compact fragment module builds: " + error.reason + " " + error.detail);
+        if (ok) {
+            Expect(Validate(words), "gpu prep compact fragment module validates");
+            ExpectEq(CountOpcode(words, spv::Op::OpImageSampleExplicitLod), 1,
+                     "gpu prep compact fragment samples one image");
+        }
+    }
+    {
+        // The compact block needs the flat row and the index block it replaces.
+        Spirv::ReadyInfo broken{16};
+        broken.tsharp_index = true;
+        broken.flat_roots = false;
+        broken.gpu_flat_prep = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        const std::vector<GcnInst> code{end};
+        const bool ok = Generate(code, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, true, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &broken);
+        Expect(!ok && error.reason == "ready_gpu_prep",
+               "gpu prep without flat roots is refused");
+    }
+    {
+        const std::vector<u32> comp(std::begin(READY_FLAT_PREP_COMP),
+                                    std::end(READY_FLAT_PREP_COMP));
+        Expect(ValidateVulkan13(comp), "gpu prep compute shader validates for Vulkan 1.3");
+        Expect(HasDescriptorBinding(comp, Shader::AbiV2::ReadySet,
+                                    Shader::AbiV2::ReadyGpuPrepControlBinding),
+               "gpu prep compute shader binds the verify control block");
+        Expect(HasDescriptorBinding(comp, Shader::AbiV2::ReadySet,
+                                    Shader::AbiV2::ReadyImageTableBinding),
+               "gpu prep compute shader binds the image table");
+    }
+}
 
 } // namespace
 
