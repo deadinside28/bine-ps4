@@ -45,6 +45,11 @@
 #include "shim/bbport_toggles.h"
 #include "shim/gnm_state.h"
 
+// runtime_memory.c: the guest mapping table's clamped length (gpu_traps.c). The record's V#
+// snapshot reads an SRT the game may have unmapped since the submission, so it checks the
+// mapping first and still guards the copy against a page the GPU thread has read-protected.
+extern "C" std::uint64_t runtime_memory_clamp(std::uintptr_t address, std::uint64_t size);
+
 namespace BbGnmReady {
 
 /// Names the V2Ready status as the registry's own; a switch, so reordering either enum fails the
@@ -708,8 +713,10 @@ bool CaptureKeyOnce() noexcept {
 /// data: FetchDrawSpec's mix of the parsed attributes, then each attribute's V# word3
 /// (num_records and type) and number format/conversion. Must stay equal to the selection's
 /// formula (pipeline_select_ready.cpp); reimplemented here because the admission has the user
-/// data, not the shared Shader::Info.
-u64 ReadyFetchSpecHash(const FetchSpecDesc& f, const std::array<u32, kUserDataDwords>& ud) noexcept {
+/// data, not the shared Shader::Info. The V# half also names a snapshot the pass record read
+/// later: the admission's `ready_fetch` and the snapshot's hash must agree.
+u64 ReadyFetchSpecSharpHash(const FetchSpecDesc& f,
+                            std::span<const Gcn::Buffer> sharps) noexcept {
     u64 hash = 0x4645544348444154ull; // "FETCHDAT"
     if (!f.has_fetch) {
         return HashCombine(hash, 0x4E4F4E45ull); // "NONE"
@@ -727,6 +734,26 @@ u64 ReadyFetchSpecHash(const FetchSpecDesc& f, const std::array<u32, kUserDataDw
                                      (u64(a.data_format) << 56));
         hash = HashCombine(hash, u64(a.num_format));
     }
+    for (u32 i = 0; i < count; ++i) {
+        Gcn::Buffer sharp{};
+        if (i < sharps.size()) {
+            sharp = sharps[i];
+        }
+        u32 word3 = 0;
+        std::memcpy(&word3, reinterpret_cast<const u8*>(&sharp) + 12, 4);
+        hash = HashCombine(hash, u64(word3));
+        hash = HashCombine(hash,
+                           u64(sharp.GetNumberFmt()) | (u64(sharp.GetNumberConversion()) << 32));
+    }
+    return hash;
+}
+
+u64 ReadyFetchSpecHash(const FetchSpecDesc& f, const std::array<u32, kUserDataDwords>& ud) noexcept {
+    if (!f.has_fetch) {
+        return ReadyFetchSpecSharpHash(f, {});
+    }
+    const u32 count = std::min<u32>(f.count, u32(f.attributes.size()));
+    std::array<Gcn::Buffer, 16> sharps{};
     for (u32 i = 0; i < count; ++i) {
         const auto& a = f.attributes[i];
         Gcn::Buffer sharp{};
@@ -752,13 +779,9 @@ u64 ReadyFetchSpecHash(const FetchSpecDesc& f, const std::array<u32, kUserDataDw
             sharp.data_format = a.data_format;
             sharp.num_format = a.num_format;
         }
-        u32 word3 = 0;
-        std::memcpy(&word3, reinterpret_cast<const u8*>(&sharp) + 12, 4);
-        hash = HashCombine(hash, u64(word3));
-        hash = HashCombine(hash,
-                           u64(sharp.GetNumberFmt()) | (u64(sharp.GetNumberConversion()) << 32));
+        sharps[i] = sharp;
     }
-    return hash;
+    return ReadyFetchSpecSharpHash(f, sharps);
 }
 
 /// The scan's classes live in the header (DrawDecisionReason): the record's shadow joins them
@@ -2203,12 +2226,41 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     std::array<AdmittedStage, kMaxAdmittedPerDraw> stages{};
     const u32 count = std::min<u32>(verdict.admitted_count, kMaxAdmittedPerDraw);
     for (u32 i = 0; i < count; ++i) {
+        // BB_PASS_RECORD_VSHARP: the Ready fetch hash is the key capture's field
+        // (BB_GNM_READY_CAPTURE_KEY) and the scan path derives it from the draw's user data.
+        // The record admission replaces the scan, so it must derive it too: the pass record's V#
+        // snapshot refuses a draw whose admitted stage names no hash, which would leave
+        // BB_PASS_RECORD_VSHARP certifying nothing in the BB_V2_READY_ADMIT_RECORD=1 setup. The
+        // published variant is the one this verdict chose (same pgm hash and stage state, unique
+        // in the map), so the formula stays the scan's.
+        u64 ready_fetch = 0;
+        if (verdict.admitted[i].sw_stage == u32(Shader::SwStage::Vertex) &&
+            (verdict.admitted[i].flags & kStageVertexPulled) == 0 && CaptureKeyOnce()) {
+            FetchSpecDesc fetch{};
+            bool found = false;
+            {
+                std::scoped_lock lock{g_publish_mutex};
+                const auto it = g_published_stages.find(
+                    StageKey{draw.vs_pgm & kAddressMask, u32(Shader::SwStage::Vertex)});
+                if (it != g_published_stages.end()) {
+                    for (const PublishedVariant& variant : it->second) {
+                        if (variant.pgm_hash == verdict.admitted[i].pgm_hash &&
+                            variant.stage_state == verdict.admitted[i].stage_state) {
+                            fetch = variant.fetch;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (found) {
+                ready_fetch = ReadyFetchSpecHash(fetch, draw.vs_ud);
+            }
+        }
         stages[i] = AdmittedStage{
             .pgm_hash = verdict.admitted[i].pgm_hash,
             .stage_state = verdict.admitted[i].stage_state,
-            // The Ready fetch hash is the key capture's field (BB_GNM_READY_CAPTURE_KEY); the
-            // record admission does not derive it, so the key/pool shadow sees 0 here.
-            .ready_fetch = 0,
+            .ready_fetch = ready_fetch,
             .sw_stage = verdict.admitted[i].sw_stage,
             .flags = verdict.admitted[i].flags,
             .mrt_mask = verdict.admitted[i].mrt_mask,
@@ -2484,6 +2536,112 @@ bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
     }
     count = copied;
     return true;
+}
+
+VertexSharpState ReadVertexSharpsForRecord(const BbGnmShadow::PassDraw& draw,
+                                           std::span<Gcn::Buffer> out, u32& count) noexcept {
+    count = 0;
+    if (draw.packet == 0 || draw.vs_pgm == 0) {
+        return VertexSharpState::kMissing;
+    }
+    std::array<AdmittedStageInfo, 8> stages{};
+    u32 stage_count = 0;
+    if (!PublishedDrawStages(draw.packet, draw.stamp, stages, stage_count)) {
+        return VertexSharpState::kMissing;
+    }
+    const AdmittedStageInfo* vertex = nullptr;
+    for (u32 i = 0; i < stage_count; ++i) {
+        if (stages[i].sw_stage != u32(Shader::SwStage::Vertex)) {
+            continue;
+        }
+        // The record takes the pulled variant when the admission names both (ReadyKeyShadow).
+        if ((stages[i].flags & kStageVertexPulled) != 0) {
+            return VertexSharpState::kPulled;
+        }
+        vertex = &stages[i];
+    }
+    if (vertex == nullptr) {
+        return VertexSharpState::kMissing;
+    }
+    FetchSpecDesc fetch{};
+    {
+        std::scoped_lock lock{g_publish_mutex};
+        const auto it = g_published_stages.find(
+            StageKey{draw.vs_pgm & kAddressMask, u32(Shader::SwStage::Vertex)});
+        if (it == g_published_stages.end()) {
+            return VertexSharpState::kMissing;
+        }
+        const PublishedVariant* variant = nullptr;
+        for (const PublishedVariant& v : it->second) {
+            if (v.pgm_hash == vertex->pgm_hash && v.stage_state == vertex->stage_state) {
+                variant = &v;
+                break;
+            }
+        }
+        if (variant == nullptr) {
+            return VertexSharpState::kMissing;
+        }
+        if ((variant->flags & kStageVertexPulled) != 0) {
+            return VertexSharpState::kPulled;
+        }
+        fetch = variant->fetch;
+    }
+    const u32 total = std::min<u32>(fetch.count, u32(fetch.attributes.size()));
+    if (total > out.size() || total > kUserDataDwords) {
+        return VertexSharpState::kMissing; // never a partial snapshot the replay would misread
+    }
+    if (total == 0) {
+        return VertexSharpState::kReady; // nothing to bind
+    }
+    for (u32 i = 0; i < total; ++i) {
+        const FetchAttrDesc& a = fetch.attributes[i];
+        Gcn::Buffer sharp{};
+        if (a.inline_ud) {
+            if (u64(a.dword_offset) + sizeof(sharp) / sizeof(u32) > kUserDataDwords) {
+                return VertexSharpState::kMissing;
+            }
+            const u16 words = u16(0xFu << a.dword_offset);
+            if ((draw.vs_ud_valid & words) != words) {
+                return VertexSharpState::kMissing;
+            }
+            std::memcpy(&sharp, draw.vs_ud.data() + a.dword_offset, sizeof(sharp));
+        } else {
+            if (u64(a.sgpr_base) + 1 >= kUserDataDwords) {
+                return VertexSharpState::kMissing;
+            }
+            const u16 words = u16((1u << a.sgpr_base) | (1u << (a.sgpr_base + 1)));
+            if ((draw.vs_ud_valid & words) != words) {
+                return VertexSharpState::kMissing;
+            }
+            const u64 table = (u64(draw.vs_ud[a.sgpr_base]) |
+                               (u64(draw.vs_ud[a.sgpr_base + 1]) << 32)) & kAddressMask;
+            if (table != 0) {
+                const u64 at = table + u64(a.dword_offset) * sizeof(u32);
+                if (at < table ||
+                    runtime_memory_clamp(uintptr_t(at), sizeof(sharp)) != sizeof(sharp) ||
+                    !Guarded([&] {
+                        std::memcpy(&sharp, reinterpret_cast<const void*>(at), sizeof(sharp));
+                    })) {
+                    return VertexSharpState::kMissing;
+                }
+            }
+            // A null table supplies an empty descriptor, as Shader::Info::ReadUdReg does.
+        }
+        sharp.base_address += a.inst_offset;
+        if (a.data_format != 0) {
+            sharp.data_format = a.data_format;
+            sharp.num_format = a.num_format;
+        }
+        out[i] = sharp;
+    }
+    // The admission hashed these V#s at the submission. A different hash means the game rewrote
+    // the SRT in the meantime: the replay must not bind bytes this draw never used.
+    if (vertex->ready_fetch == 0 ||
+        ReadyFetchSpecSharpHash(fetch, out.first(total)) != vertex->ready_fetch) {
+        return VertexSharpState::kMissing;
+    }
+    count = total;
+    return VertexSharpState::kReady;
 }
 
 bool CurrentIndexBlock(Vulkan::V2Ready::IndexBlock& out) noexcept {
