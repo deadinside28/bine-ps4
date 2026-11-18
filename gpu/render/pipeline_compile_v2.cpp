@@ -400,6 +400,12 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::Injection;
         selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
     }
+    // A rect/quad list is drawn through generated tessellation stages. They are the reason
+    // BB_V2_TABLE_DRAW_ID cannot pass its flat row varying through the vertex stage, and the
+    // Ready pair admits the configuration only behind BB_V2_READY_RECT_QUAD.
+    const bool row_crosses_generated_tessellation =
+        key.prim_type == Gcn::PrimitiveType::RectList ||
+        key.prim_type == Gcn::PrimitiveType::QuadList;
     if (fs == nullptr) {
         // A draw with no fragment program: the old pipeline has no fragment stage either, and a
         // v2 vertex module alone can drive the same depth-only pass. The absent stage is the old
@@ -424,10 +430,12 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         const auto* vs_module =
             ShaderV2::Allowed(vs->pgm_hash) ? FindV2ModuleByKey(vs_key) : nullptr;
         ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
+        // The generated tessellation stages do not read the Ready push block, so the Ready
+        // vertex module alone is a valid producer for them (BB_V2_READY_RECT_QUAD).
         const bool ready_attempt = !selection.motion && !selection.indirect &&
                                    injection == nullptr &&
-                                   key.prim_type != Gcn::PrimitiveType::RectList &&
-                                   key.prim_type != Gcn::PrimitiveType::QuadList;
+                                   (!row_crosses_generated_tessellation ||
+                                    ShaderV2::ReadyRectQuadWanted());
         if (!ready_attempt) {
             if (selection.motion) {
                 selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
@@ -584,9 +592,6 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     // not declare the row's varying, so the fragment input at TableRowLocation would have no
     // producer in front of it (VUID-RuntimeSpirv-OpEntryPoint-08743). Such a pair keeps the
     // pushed row.
-    const bool row_crosses_generated_tessellation =
-        key.prim_type == Gcn::PrimitiveType::RectList ||
-        key.prim_type == Gcn::PrimitiveType::QuadList;
     const bool table_draw_id = table && profile.supports_shader_draw_parameters &&
                                !bb_env_off("BB_V2_TABLE_DRAW_ID") && !selection.indirect &&
                                !row_crosses_generated_tessellation;
@@ -673,9 +678,13 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         fs_key = fs_table_key;
     }
     bool ready_pair = false;
+    // BB_V2_READY_RECT_QUAD: the generated RectListTCS/QuadListTCS/PassthroughTES stages only
+    // interpolate gl_PerVertex and the fragment inputs; the Ready pair needs neither the push
+    // row nor a synthetic varying between its own VS and FS, so a rect/quad draw may take it.
     const bool ready_attempt = vs_state_ok && fs_state_ok && !selection.motion &&
                                !selection.indirect && injection == nullptr &&
-                               !row_crosses_generated_tessellation;
+                               (!row_crosses_generated_tessellation ||
+                                ShaderV2::ReadyRectQuadWanted());
     if (ready_attempt) {
         u64 ready_vs_key = 0, ready_fs_key = 0;
         ShaderV2::ReadyRefusal vs_refusal = ShaderV2::ReadyRefusal::Unknown;
