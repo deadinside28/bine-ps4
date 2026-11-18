@@ -379,7 +379,8 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     V2Ready::MarkBoundThisPass();
     // BB_V2_READY_FLAT_ROOTS: the row goes last, after the push block is complete; a draw with
     // nothing to resolve (or a device without the room) keeps flat_bda 0 and the page-table reader.
-    const u64 flat = V2Ready::RecordFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud);
+    const u64 flat = V2Ready::RecordFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
+                                             scheduler.CurrentTick());
     push.flat_bda_lo = u32(flat);
     push.flat_bda_hi = u32(flat >> 32);
     V2Ready::RecordPushes(scheduler, push);
