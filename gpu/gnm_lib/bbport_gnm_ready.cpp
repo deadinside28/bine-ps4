@@ -79,14 +79,19 @@ constexpr u32 kShWords = 0x200;
 constexpr u32 kShBitsetWords = kShWords / 64;
 constexpr u32 kPsBlock = 0x08;
 constexpr u32 kVsBlock = 0x48;
+constexpr u32 kGsBlock = 0x88;
+constexpr u32 kEsBlock = 0xC8;
+constexpr u32 kHsBlock = 0x108;
+constexpr u32 kLsBlock = 0x148;
 constexpr u32 kStageHeaderWords = 4;
 constexpr u32 kUserDataDwords = 16;
 constexpr u32 kComputeShOffset = 0x200;
+constexpr u32 kStageEnableContextOffset = 0x02D5;
 
 constexpr u32 kMaxIndirectDepth = 4;
 constexpr u32 kMaxNopRunDwords = 16;
 constexpr u32 kMaxReadyChunks = 32;
-constexpr u32 kMaxAdmittedPerDraw = 8;
+constexpr u32 kMaxAdmittedPerDraw = 16;
 
 constexpr u32 kRingSlots = 32768;
 constexpr u32 kIndexSlots = 131072;
@@ -194,6 +199,12 @@ struct CpMirror {
     std::array<u64, kShBitsetWords> valid{};
     u16 ps_ud_lib_mask = 0;
     u16 vs_ud_lib_mask = 0;
+    u16 gs_ud_lib_mask = 0;
+    u16 es_ud_lib_mask = 0;
+    u16 hs_ud_lib_mask = 0;
+    u16 ls_ud_lib_mask = 0;
+    u32 stage_enable = 0;
+    bool stage_enable_known = true;
     bool lib_nop_pending = false;
     bool from_rollover = false;
     bool cp_rollover_pending = false;
@@ -499,6 +510,12 @@ void ClearMirror(CpMirror& m) noexcept {
     m.valid.fill(0);
     m.ps_ud_lib_mask = 0;
     m.vs_ud_lib_mask = 0;
+    m.gs_ud_lib_mask = 0;
+    m.es_ud_lib_mask = 0;
+    m.hs_ud_lib_mask = 0;
+    m.ls_ud_lib_mask = 0;
+    m.stage_enable = 0;
+    m.stage_enable_known = false;
     m.lib_nop_pending = false;
     m.from_rollover = false;
     m.cp_rollover_pending = false;
@@ -510,6 +527,12 @@ void ApplyClearState(CpMirror& m) noexcept {
     m.valid.fill(~u64{0});
     m.ps_ud_lib_mask = 0xFFFFu;
     m.vs_ud_lib_mask = 0xFFFFu;
+    m.gs_ud_lib_mask = 0xFFFFu;
+    m.es_ud_lib_mask = 0xFFFFu;
+    m.hs_ud_lib_mask = 0xFFFFu;
+    m.ls_ud_lib_mask = 0xFFFFu;
+    m.stage_enable = 0;
+    m.stage_enable_known = true;
     m.lib_nop_pending = false;
     m.from_rollover = false;
     m.cp_rollover_pending = false;
@@ -525,6 +548,10 @@ void InvalidateSh(CpMirror& m) noexcept {
     m.valid.fill(0);
     m.ps_ud_lib_mask = 0;
     m.vs_ud_lib_mask = 0;
+    m.gs_ud_lib_mask = 0;
+    m.es_ud_lib_mask = 0;
+    m.hs_ud_lib_mask = 0;
+    m.ls_ud_lib_mask = 0;
 }
 
 void SetValid(CpMirror& m, u32 index) noexcept {
@@ -937,18 +964,74 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         ForgetSlot(guest_draw_addr, submit_stamp);
     }
 
-    u64 vs_pgm = 0;
-    u64 ps_pgm = 0;
-    std::array<u32, kUserDataDwords> vs_ud{};
-    std::array<u32, kUserDataDwords> ps_ud{};
-    const bool have_vs = ReadStageHeader(m, kVsBlock, vs_pgm, vs_ud);
-    const bool have_ps = ReadStageHeader(m, kPsBlock, ps_pgm, ps_ud);
+    const bool geom_tess = Vulkan::ShaderV2::ReadyGeomTessWanted();
+    using Vgt = Gcn::ShaderStageEnable::VgtStages;
+    if (geom_tess && !m.stage_enable_known) {
+        decision.reason = u8(Decision::NoStageHeader);
+        return;
+    }
+    const auto mode = static_cast<Vgt>(geom_tess ? m.stage_enable : 0u);
+    if (geom_tess && mode != Vgt::Vs && mode != Vgt::LsHs && mode != Vgt::EsGs) {
+        decision.reason = u8(Decision::NoStageHeader);
+        return;
+    }
+
+    struct ActiveStage {
+        u32 sw_stage = 0;
+        u32 block = 0;
+        u16 ud_lib_mask = 0;
+        bool required_header = false;
+        u64 pgm = 0;
+        std::array<u32, kUserDataDwords> ud{};
+        u16 valid_ud = 0;
+        bool have_header = false;
+        std::array<PublishedVariant, 8> variants{};
+        u32 variant_count = 0;
+    };
+    std::array<ActiveStage, 4> active{};
+    u32 active_count = 0;
+    if (mode == Vgt::LsHs) {
+        active[active_count++] = {u32(Shader::SwStage::Vertex), kLsBlock, m.ls_ud_lib_mask, true};
+        active[active_count++] = {u32(Shader::SwStage::TessellationControl), kHsBlock,
+                                  m.hs_ud_lib_mask, true};
+        active[active_count++] = {u32(Shader::SwStage::TessellationEval), kVsBlock,
+                                  m.vs_ud_lib_mask, true};
+        active[active_count++] = {u32(Shader::SwStage::Fragment), kPsBlock, m.ps_ud_lib_mask,
+                                  false};
+    } else if (mode == Vgt::EsGs) {
+        active[active_count++] = {u32(Shader::SwStage::Vertex), kEsBlock, m.es_ud_lib_mask, true};
+        active[active_count++] = {u32(Shader::SwStage::Geometry), kGsBlock, m.gs_ud_lib_mask,
+                                  true};
+        active[active_count++] = {u32(Shader::SwStage::Fragment), kPsBlock, m.ps_ud_lib_mask,
+                                  false};
+    } else {
+        active[active_count++] = {u32(Shader::SwStage::Vertex), kVsBlock, m.vs_ud_lib_mask, false};
+        active[active_count++] = {u32(Shader::SwStage::Fragment), kPsBlock, m.ps_ud_lib_mask,
+                                  false};
+    }
+
+    bool any_header = false;
+    bool missing_required_header = false;
+    for (u32 i = 0; i < active_count; ++i) {
+        ActiveStage& st = active[i];
+        st.have_header = ReadStageHeader(m, st.block, st.pgm, st.ud);
+        st.valid_ud = st.have_header ? ValidUdMask(m, st.block + kStageHeaderWords) : 0;
+        any_header = any_header || st.have_header;
+        if (st.required_header && !st.have_header) {
+            missing_required_header = true;
+        }
+    }
+    const u64 vs_pgm = active[0].pgm;
+    const u64 ps_pgm = active[active_count - 1].pgm;
+    const auto& vs_ud = active[0].ud;
+    const bool have_vs = active[0].have_header;
+    const bool have_ps = active[active_count - 1].have_header;
     const bool capture_key = count && CaptureKeyOnce();
     if (capture_key) {
         if (have_vs) g_cp_have_vs_header.fetch_add(1, std::memory_order_relaxed);
         if (have_ps) g_cp_have_ps_header.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!have_vs && !have_ps) {
+    if (!any_header || missing_required_header) {
         if (count) {
             Vulkan::V2ReadyCensus::NoteNoStageHeader(vs_pgm, ps_pgm);
         }
@@ -956,7 +1039,6 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         return;
     }
 
-    DrawCandidates cand;
     // BB_V2_READY_IMAGELESS_CP (default 0): image-less Ready variants are candidates too. The
     // CP then publishes a slot for a draw the Ready selection can already take on its own, so
     // the draw-time retry heuristics and the admission record agree instead of missing it.
@@ -967,19 +1049,24 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     // same way BB_V2_READY_IMAGELESS_CP does (the modules stay image-less: no image slot is
     // registered for them).
     const bool want_imageless = imageless_cp || capture_key;
-    if (have_vs) {
-        LookupPublishedCandidates(vs_pgm, static_cast<u32>(Shader::SwStage::Vertex), want_imageless,
-                                  cand.vs_variants, cand.vs_count);
-    }
-    if (have_ps) {
-        LookupPublishedCandidates(ps_pgm, static_cast<u32>(Shader::SwStage::Fragment),
-                                  want_imageless, cand.ps_variants, cand.ps_count);
+    u32 total_candidates = 0;
+    for (u32 i = 0; i < active_count; ++i) {
+        ActiveStage& st = active[i];
+        if (st.have_header) {
+            LookupPublishedCandidates(st.pgm, st.sw_stage, want_imageless, st.variants,
+                                      st.variant_count);
+            total_candidates += st.variant_count;
+        }
     }
     if (capture_key) {
-        if (cand.vs_count != 0) g_cp_vs_candidates.fetch_add(1, std::memory_order_relaxed);
-        if (cand.ps_count != 0) g_cp_ps_candidates.fetch_add(1, std::memory_order_relaxed);
+        if (active[0].variant_count != 0) {
+            g_cp_vs_candidates.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (active[active_count - 1].variant_count != 0) {
+            g_cp_ps_candidates.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    if (cand.vs_count == 0 && cand.ps_count == 0) {
+    if (total_candidates == 0) {
         if (count && Vulkan::V2ReadyCensus::Enabled()) {
             Vulkan::V2ReadyCensus::NoteNoCandidate(vs_pgm, ps_pgm, {}, {});
         }
@@ -1024,8 +1111,6 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     // own into the table contents faults instead of landing unseen.
     ChunkList lib_chunks;
     static const bool trap_tables = Vulkan::V2ReadyTableTraps::Enabled();
-    const u16 vs_valid_ud = have_vs ? ValidUdMask(m, kVsBlock + kStageHeaderWords) : 0;
-    const u16 ps_valid_ud = have_ps ? ValidUdMask(m, kPsBlock + kStageHeaderWords) : 0;
     const bool census = Vulkan::V2ReadyCensus::Enabled();
     constexpr u32 kMaxCensusEntries = 64;
     std::array<Vulkan::V2ReadyCensus::UntrappedEntry, kMaxCensusEntries> census_entries{};
@@ -1097,22 +1182,16 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         return true;
     };
 
-    for (u32 i = 0; i < cand.vs_count; ++i) {
-        if (!collect_chunks(cand.vs_variants[i], vs_ud, vs_valid_ud, m.vs_ud_lib_mask)) {
-            if (count) {
-                g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+    for (u32 s = 0; s < active_count; ++s) {
+        const ActiveStage& st = active[s];
+        for (u32 i = 0; i < st.variant_count; ++i) {
+            if (!collect_chunks(st.variants[i], st.ud, st.valid_ud, st.ud_lib_mask)) {
+                if (count) {
+                    g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
+                }
+                decision.reason = u8(Decision::Resolve);
+                return;
             }
-            decision.reason = u8(Decision::Resolve);
-            return;
-        }
-    }
-    for (u32 i = 0; i < cand.ps_count; ++i) {
-        if (!collect_chunks(cand.ps_variants[i], ps_ud, ps_valid_ud, m.ps_ud_lib_mask)) {
-            if (count) {
-                g_cp_draws_rejected_resolve.fetch_add(1, std::memory_order_relaxed);
-            }
-            decision.reason = u8(Decision::Resolve);
-            return;
         }
     }
 
@@ -1366,11 +1445,19 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
     };
 
-    for (u32 i = 0; i < cand.vs_count; ++i) {
-        evaluate_variant(cand.vs_variants[i], vs_ud, m.vs_ud_lib_mask, vs_valid_ud);
+    bool stage_failed = false;
+    for (u32 s = 0; s < active_count; ++s) {
+        const ActiveStage& st = active[s];
+        const u32 admitted_before = admitted_count;
+        for (u32 i = 0; i < st.variant_count; ++i) {
+            evaluate_variant(st.variants[i], st.ud, st.ud_lib_mask, st.valid_ud);
+        }
+        if (st.variant_count > 0 && admitted_count == admitted_before) {
+            stage_failed = true;
+        }
     }
-    for (u32 i = 0; i < cand.ps_count; ++i) {
-        evaluate_variant(cand.ps_variants[i], ps_ud, m.ps_ud_lib_mask, ps_valid_ud);
+    if (stage_failed) {
+        admitted_count = 0;
     }
 
     if (admitted_count == 0) {
@@ -1536,25 +1623,24 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
                         }
                         m.sh[idx] = body[1 + i];
                         SetValid(m, idx);
-                        if (idx >= kPsBlock + kStageHeaderWords &&
-                            idx < kPsBlock + kStageHeaderWords + kUserDataDwords) {
-                            const u16 bit = static_cast<u16>(
-                                1u << (idx - (kPsBlock + kStageHeaderWords)));
-                            if (from_lib) {
-                                m.ps_ud_lib_mask |= bit;
-                            } else {
-                                m.ps_ud_lib_mask &= static_cast<u16>(~bit);
+                        const auto update_ud_lib = [from_lib](u32 idx, u32 block, u16& mask) {
+                            if (idx >= block + kStageHeaderWords &&
+                                idx < block + kStageHeaderWords + kUserDataDwords) {
+                                const u16 bit =
+                                    static_cast<u16>(1u << (idx - (block + kStageHeaderWords)));
+                                if (from_lib) {
+                                    mask |= bit;
+                                } else {
+                                    mask &= static_cast<u16>(~bit);
+                                }
                             }
-                        } else if (idx >= kVsBlock + kStageHeaderWords &&
-                                   idx < kVsBlock + kStageHeaderWords + kUserDataDwords) {
-                            const u16 bit = static_cast<u16>(
-                                1u << (idx - (kVsBlock + kStageHeaderWords)));
-                            if (from_lib) {
-                                m.vs_ud_lib_mask |= bit;
-                            } else {
-                                m.vs_ud_lib_mask &= static_cast<u16>(~bit);
-                            }
-                        }
+                        };
+                        update_ud_lib(idx, kPsBlock, m.ps_ud_lib_mask);
+                        update_ud_lib(idx, kVsBlock, m.vs_ud_lib_mask);
+                        update_ud_lib(idx, kGsBlock, m.gs_ud_lib_mask);
+                        update_ud_lib(idx, kEsBlock, m.es_ud_lib_mask);
+                        update_ud_lib(idx, kHsBlock, m.hs_ud_lib_mask);
+                        update_ud_lib(idx, kLsBlock, m.ls_ud_lib_mask);
                     }
                 }
             }
@@ -1600,6 +1686,19 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
             InvalidateSh(m);
             at += 1 + body_words;
             continue;
+        }
+        if (Vulkan::ShaderV2::ReadyGeomTessWanted()) {
+            if (op == Op::SetContextReg && body_words >= 1) {
+                const u32 first = body[0] & 0xFFFFu;
+                const u32 count = body_words - 1;
+                if (first <= kStageEnableContextOffset &&
+                    kStageEnableContextOffset < first + count) {
+                    m.stage_enable = body[1 + (kStageEnableContextOffset - first)];
+                    m.stage_enable_known = true;
+                }
+            } else if (op == Op::LoadContextReg || op == Op::SetContextRegIndirect) {
+                m.stage_enable_known = false;
+            }
         }
         if (op == Op::CondExec) {
             if (body_words < 3) {
@@ -2097,7 +2196,8 @@ bool PublishedChosenStage(u64 pgm_addr, u32 sw_stage, u32 conditions, bool want_
         }
     }
     if (pick == nullptr) {
-        constexpr u32 kKnown = 0x1Fu | kChosenHasPs | kChosenIndirect;
+        constexpr u32 kKnown =
+            0x1Fu | kChosenHasPs | kChosenIndirect | kChosenLsHs | kChosenEsGs;
         for (const auto& entry : it->second) {
             if ((entry.conditions & kKnown) == (conditions & kKnown) && of_class(entry)) {
                 pick = &entry;
@@ -2205,9 +2305,31 @@ void NoteFoldContext(const BbGnmShadow::FoldContext& context) noexcept {
             g_mirror.sh[kVsBlock + i] = context.vs_words[i];
             SetValid(g_mirror, kVsBlock + i);
         }
+        if ((context.gs_valid & (1u << i)) != 0) {
+            g_mirror.sh[kGsBlock + i] = context.gs_words[i];
+            SetValid(g_mirror, kGsBlock + i);
+        }
+        if ((context.es_valid & (1u << i)) != 0) {
+            g_mirror.sh[kEsBlock + i] = context.es_words[i];
+            SetValid(g_mirror, kEsBlock + i);
+        }
+        if ((context.hs_valid & (1u << i)) != 0) {
+            g_mirror.sh[kHsBlock + i] = context.hs_words[i];
+            SetValid(g_mirror, kHsBlock + i);
+        }
+        if ((context.ls_valid & (1u << i)) != 0) {
+            g_mirror.sh[kLsBlock + i] = context.ls_words[i];
+            SetValid(g_mirror, kLsBlock + i);
+        }
     }
     g_mirror.ps_ud_lib_mask = context.ps_lib;
     g_mirror.vs_ud_lib_mask = context.vs_lib;
+    g_mirror.gs_ud_lib_mask = context.gs_lib;
+    g_mirror.es_ud_lib_mask = context.es_lib;
+    g_mirror.hs_ud_lib_mask = context.hs_lib;
+    g_mirror.ls_ud_lib_mask = context.ls_lib;
+    g_mirror.stage_enable = context.stage_enable;
+    g_mirror.stage_enable_known = context.stage_enable_known;
     g_mirror.lib_nop_pending = false;
     g_mirror.from_rollover = false;
     g_mirror.cp_rollover_pending = false;
@@ -2245,6 +2367,17 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
         hash = (hash ^ draw.vs_pgm) * 0x100000001B3ull;
         hash = (hash ^ (u64(draw.ps_valid) << 32 | draw.ps_lib)) * 0x100000001B3ull;
         hash = (hash ^ (u64(draw.vs_valid) << 32 | draw.vs_lib)) * 0x100000001B3ull;
+        if (draw.stage_enable != 0) {
+            hash = (hash ^ draw.stage_enable) * 0x100000001B3ull;
+            for (u32 i = 0; i < draw.aux_pgm.size(); ++i) {
+                hash = (hash ^ draw.aux_pgm[i]) * 0x100000001B3ull;
+                hash = (hash ^ (u64(draw.aux_valid[i]) << 32 | draw.aux_lib[i])) *
+                       0x100000001B3ull;
+                for (const u32 word : draw.aux_ud[i]) {
+                    hash = (hash ^ word) * 0x100000001B3ull;
+                }
+            }
+        }
         BbGnmShadow::NoteFoldVerdictInput(hash);
         mark_at = __rdtsc(); // the hash is the profiler's own cost, not the verdict's
     }
@@ -2652,7 +2785,7 @@ VertexSharpState ReadVertexSharpsForRecord(const BbGnmShadow::PassDraw& draw,
     if (draw.packet == 0 || draw.vs_pgm == 0) {
         return VertexSharpState::kMissing;
     }
-    std::array<AdmittedStageInfo, 8> stages{};
+    std::array<AdmittedStageInfo, kMaxAdmittedPerDraw> stages{};
     u32 stage_count = 0;
     if (!PublishedDrawStages(draw.packet, draw.stamp, stages, stage_count)) {
         return VertexSharpState::kMissing;

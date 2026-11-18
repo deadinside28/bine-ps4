@@ -21,11 +21,26 @@ namespace BbGnmShadow {
 struct FoldContext {
     std::array<std::uint32_t, 20> ps_words{}; ///< SPI_SHADER_PGM_LO_PS..USER_DATA_PS_15
     std::array<std::uint32_t, 20> vs_words{}; ///< SPI_SHADER_PGM_LO_VS..USER_DATA_VS_15
+    std::array<std::uint32_t, 20> gs_words{}; ///< SPI_SHADER_PGM_LO_GS..USER_DATA_GS_15
+    std::array<std::uint32_t, 20> es_words{}; ///< SPI_SHADER_PGM_LO_ES..USER_DATA_ES_15
+    std::array<std::uint32_t, 20> hs_words{}; ///< SPI_SHADER_PGM_LO_HS..USER_DATA_HS_15
+    std::array<std::uint32_t, 20> ls_words{}; ///< SPI_SHADER_PGM_LO_LS..USER_DATA_LS_15
     std::uint32_t ps_valid = 0;               ///< bit i: the fold has ps_words[i]
     std::uint32_t vs_valid = 0;
+    std::uint32_t gs_valid = 0;
+    std::uint32_t es_valid = 0;
+    std::uint32_t hs_valid = 0;
+    std::uint32_t ls_valid = 0;
+    std::uint32_t stage_enable = 0;           ///< VGT_SHADER_STAGES_EN
+    std::uint32_t stage_enable_known = 1;     ///< 1 when stage_enable is known (u32: zero padding)
     std::uint16_t ps_lib = 0; ///< bit i: the packet that wrote ps_words[4 + i] was a libGnm call
     std::uint16_t vs_lib = 0;
+    std::uint16_t gs_lib = 0;
+    std::uint16_t es_lib = 0;
+    std::uint16_t hs_lib = 0;
+    std::uint16_t ls_lib = 0;
 };
+static_assert(sizeof(FoldContext) == 524);
 
 /// One draw's admission inputs, snapshotted by the fold for BB_V2_READY_ADMIT_WORKERS. The fold
 /// thread fills it and hands it off; the marker fields of the compact record are copied here

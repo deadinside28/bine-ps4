@@ -54,8 +54,13 @@ using u64 = std::uint64_t;
 
 constexpr u32 kShProgramPs = 0x2C08;
 constexpr u32 kShProgramVs = 0x2C48;
+constexpr u32 kShProgramGs = 0x2C88;
+constexpr u32 kShProgramEs = 0x2CC8;
+constexpr u32 kShProgramHs = 0x2D08;
+constexpr u32 kShProgramLs = 0x2D48;
 constexpr u32 kShBlockWords = 20; // SPI_SHADER_PGM_LO_xS..USER_DATA_xS_15
 constexpr u32 kShTracked = kShBlockWords * 2;
+constexpr u32 kShAuxTracked = kShBlockWords * 4; // GS, ES, HS, LS
 
 constexpr u32 kColorBase = 0xA318;
 constexpr u32 kColorStride = 0xF;
@@ -100,7 +105,12 @@ enum Index : u32 {
     IPsInputs = IPsConfig + kPsConfigTracked,          // 32
     IVgt = IPsInputs + kPsInputTracked,                // 9
     IScissorExtra = IVgt + kVgtTracked,                // 9
-    ITracked = IScissorExtra + kScissorExtraTracked,
+    IShGs = IScissorExtra + kScissorExtraTracked,      // 20
+    IShEs = IShGs + kShBlockWords,                     // 20
+    IShHs = IShEs + kShBlockWords,                     // 20
+    IShLs = IShHs + kShBlockWords,                     // 20
+    ILsHsConfig = IShLs + kShBlockWords,               // 1 (VGT_LS_HS_CONFIG, 0xA2D6)
+    ITracked = ILsHsConfig + 1,
 };
 constexpr u32 kValidWords = (ITracked + 63) / 64;
 
@@ -224,10 +234,25 @@ u32 TrackedWord(u32 index) {
         };
         return Words[index - IVgt];
     }
-    static constexpr u32 Words[kScissorExtraTracked] = {
-        0xA094, 0xA095, 0xA0B4, 0xA0B5, 0xA080, 0xA081, 0xA082, 0xA090, 0xA091,
-    };
-    return Words[index - IScissorExtra];
+    if (index < IShGs) {
+        static constexpr u32 Words[kScissorExtraTracked] = {
+            0xA094, 0xA095, 0xA0B4, 0xA0B5, 0xA080, 0xA081, 0xA082, 0xA090, 0xA091,
+        };
+        return Words[index - IScissorExtra];
+    }
+    if (index < IShEs) {
+        return kShProgramGs + (index - IShGs);
+    }
+    if (index < IShHs) {
+        return kShProgramEs + (index - IShEs);
+    }
+    if (index < IShLs) {
+        return kShProgramHs + (index - IShHs);
+    }
+    if (index < ILsHsConfig) {
+        return kShProgramLs + (index - IShLs);
+    }
+    return 0xA2D6;
 }
 
 int ShIndex(u32 word) {
@@ -236,6 +261,18 @@ int ShIndex(u32 word) {
     }
     if (word >= kShProgramVs && word < kShProgramVs + kShBlockWords) {
         return int(kShBlockWords + word - kShProgramVs);
+    }
+    if (word >= kShProgramGs && word < kShProgramGs + kShBlockWords) {
+        return int(IShGs + word - kShProgramGs);
+    }
+    if (word >= kShProgramEs && word < kShProgramEs + kShBlockWords) {
+        return int(IShEs + word - kShProgramEs);
+    }
+    if (word >= kShProgramHs && word < kShProgramHs + kShBlockWords) {
+        return int(IShHs + word - kShProgramHs);
+    }
+    if (word >= kShProgramLs && word < kShProgramLs + kShBlockWords) {
+        return int(IShLs + word - kShProgramLs);
     }
     return -1;
 }
@@ -303,6 +340,8 @@ int ContextIndex(u32 word) {
         return int(IDepthExtra + 6);
     case 0xA2D5:
         return int(IDepthExtra + 7);
+    case 0xA2D6:
+        return int(ILsHsConfig);
     case 0xA204:
         return int(IRaster + 0);
     case 0xA205:
@@ -399,6 +438,11 @@ struct State {
     /// hooks named (the scan's lib mask, kept without its one-shot Consume).
     u16 ps_ud_lib = 0xFFFF;
     u16 vs_ud_lib = 0xFFFF;
+    u16 gs_ud_lib = 0xFFFF;
+    u16 es_ud_lib = 0xFFFF;
+    u16 hs_ud_lib = 0xFFFF;
+    u16 ls_ud_lib = 0xFFFF;
+    bool stage_enable_invalidated = false;
     /// A CLEAR_STATE packet reset the context on this buffer: the hardware now has zeros the
     /// API never saw, so an API-only recorder must not inherit values from another buffer.
     bool cleared{};
@@ -407,10 +451,15 @@ struct State {
         value.fill(0);
         valid.fill(0);
         origin.fill(0);
-        // The scan's ApplyClearState marks both masks as lib: the words are valid again only
+        // The scan's ApplyClearState marks all masks as lib: the words are valid again only
         // when something writes them, and a CLEAR_STATE'd word counts as library-written there.
         ps_ud_lib = 0xFFFF;
         vs_ud_lib = 0xFFFF;
+        gs_ud_lib = 0xFFFF;
+        es_ud_lib = 0xFFFF;
+        hs_ud_lib = 0xFFFF;
+        ls_ud_lib = 0xFFFF;
+        stage_enable_invalidated = false;
         cleared = true;
     }
     bool Has(u32 index) const {
@@ -420,6 +469,9 @@ struct State {
         value[index] = v;
         valid[index / 64] |= u64(1) << (index % 64);
         origin[index] = 1;
+        if (index == IDepthExtra + 7) {
+            stage_enable_invalidated = false;
+        }
     }
 };
 
@@ -894,10 +946,16 @@ bool SummaryFoldReady() noexcept {
     return ready;
 }
 
+bool GeomTessOn() noexcept {
+    static const bool on = bb_env_on("BB_V2_READY_GEOM_TESS") != 0;
+    return on;
+}
+
 /// The register effects of one PM4 packet. The command processor applies a register packet
 /// whether or not the header is predicated.
 void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool defaults_on_clear = false) {
     const bool admit_only = AdmitOnlyApply();
+    const bool geom_tess = GeomTessOn();
     if (op == 0x12) { // CLEAR_STATE: the command processor resets every register.
         if (defaults_on_clear) {
             for (u32 i = 0; i < ITracked; ++i) {
@@ -907,6 +965,11 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
             }
             state.ps_ud_lib = 0xFFFF;
             state.vs_ud_lib = 0xFFFF;
+            state.gs_ud_lib = 0xFFFF;
+            state.es_ud_lib = 0xFFFF;
+            state.hs_ud_lib = 0xFFFF;
+            state.ls_ud_lib = 0xFFFF;
+            state.stage_enable_invalidated = false;
             return;
         }
         CaptureNoteClear();
@@ -918,17 +981,24 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
         state.valid.fill(0);
         state.ps_ud_lib = 0;
         state.vs_ud_lib = 0;
+        state.gs_ud_lib = 0;
+        state.es_ud_lib = 0;
+        state.hs_ud_lib = 0;
+        state.ls_ud_lib = 0;
+    } else if (record_admission_masks && geom_tess && (op == 0x61 || op == 0x73)) {
+        // LOAD_CONTEXT_REG / SET_CONTEXT_REG_INDIRECT: VGT_SHADER_STAGES_EN may have changed.
+        state.stage_enable_invalidated = true;
     } else if (op == 0x76 || op == 0x69 || op == 0x79) {
         const u32 bank = op == 0x76 ? 0x2C00 : op == 0x69 ? 0xA000 : 0xC000;
-        if (admit_only && bank != 0x2C00) {
-            return; // context/uconfig writes never reach the admission's two SH blocks
+        if (admit_only && bank != 0x2C00 && !(geom_tess && bank == 0xA000)) {
+            return; // context/uconfig writes outside VGT_SHADER_STAGES_EN do not reach admission
         }
         for (u32 k = 0; k < count; ++k) {
             const u32 offset = words[1] + k;
             if (admit_only) {
                 const u32 word = offset < 0x2000 ? bank + offset : offset;
-                if (ShIndex(word) < 0) {
-                    continue; // a SH register outside SPI_SHADER_PGM/USER_DATA_xS
+                if (bank == 0x2C00 ? ShIndex(word) < 0 : word != 0xA2D5) {
+                    continue; // outside SPI_SHADER_PGM/USER_DATA_xS and VGT_SHADER_STAGES_EN
                 }
             }
             WriteBanked(state, bank, offset, words[2 + k]);
@@ -1039,14 +1109,22 @@ thread_local u32 tls_fold_lib_nop_dwords = 0;
 /// The bank-relative location of a SET_SH_REG word in the Ready scan's 0x200-word mirror: the
 /// two 16-word user-data blocks after each stage's four-word program header.
 void NoteRecordedLibWord(State& state, u32 index, bool from_lib) {
+    const auto update = [&](u16& mask, u32 base) {
+        const u16 bit = static_cast<u16>(1u << (index - base));
+        mask = from_lib ? u16(mask | bit) : u16(mask & ~bit);
+    };
     if (index >= 0x0C && index < 0x0C + 16) {
-        const u16 bit = static_cast<u16>(1u << (index - 0x0C));
-        state.ps_ud_lib = from_lib ? u16(state.ps_ud_lib | bit)
-                                   : u16(state.ps_ud_lib & ~bit);
+        update(state.ps_ud_lib, 0x0C);
     } else if (index >= 0x4C && index < 0x4C + 16) {
-        const u16 bit = static_cast<u16>(1u << (index - 0x4C));
-        state.vs_ud_lib = from_lib ? u16(state.vs_ud_lib | bit)
-                                   : u16(state.vs_ud_lib & ~bit);
+        update(state.vs_ud_lib, 0x4C);
+    } else if (index >= 0x8C && index < 0x8C + 16) {
+        update(state.gs_ud_lib, 0x8C);
+    } else if (index >= 0xCC && index < 0xCC + 16) {
+        update(state.es_ud_lib, 0xCC);
+    } else if (index >= 0x10C && index < 0x10C + 16) {
+        update(state.hs_ud_lib, 0x10C);
+    } else if (index >= 0x14C && index < 0x14C + 16) {
+        update(state.ls_ud_lib, 0x14C);
     }
 }
 
@@ -2002,36 +2080,64 @@ void ApplyCaptureEntry(State& state, u64 entry) {
             state.valid[i / 64] |= u64(1) << (i % 64);
             state.origin[i] = 1;
         }
+        state.stage_enable_invalidated = false;
         return;
     }
     if (index >= ITracked) {
         return;
     }
-    state.value[index] = u32(entry);
-    state.valid[index / 64] |= u64(1) << (index % 64);
-    state.origin[index] = 1;
+    state.Set(index, u32(entry));
 }
 
-/// The admission verdict's inputs of one draw: both stages' program addresses and user data with
+void CopyRecordedStageUd(const State& state, u32 sh_base, u16 lib, std::array<u32, 16>& ud,
+                         u16& valid_out, u16& lib_out) {
+    valid_out = 0;
+    for (u32 i = 0; i < 16; ++i) {
+        if (state.Has(sh_base + 4 + i)) {
+            ud[i] = state.value[sh_base + 4 + i];
+            valid_out |= static_cast<std::uint16_t>(1u << i);
+        }
+    }
+    lib_out = lib;
+}
+
+/// The admission verdict's inputs of one draw: active stages' program addresses and user data with
 /// the fold's valid bits and the libGnm provenance mask. Shared by the compact record and the
 /// record admission (BB_V2_READY_SCAN_OFF_CAPTURED), so both read the same words.
 BbResources::RecordedDrawState RecordedStateOf(const State& state, u64 dcb_lo = 0, u64 dcb_hi = 0,
                                                u64 ib_lo = 0, u64 ib_hi = 0) {
     BbResources::RecordedDrawState admission;
-    admission.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
     admission.ps_pgm = RecordedProgramAddress(state, ISh);
-    for (u32 i = 0; i < 16; ++i) {
-        if (state.Has(ISh + 4 + i)) {
-            admission.ps_ud[i] = state.value[ISh + 4 + i];
-            admission.ps_valid |= static_cast<std::uint16_t>(1u << i);
-        }
-        if (state.Has(ISh + kShBlockWords + 4 + i)) {
-            admission.vs_ud[i] = state.value[ISh + kShBlockWords + 4 + i];
-            admission.vs_valid |= static_cast<std::uint16_t>(1u << i);
-        }
+    CopyRecordedStageUd(state, ISh, state.ps_ud_lib, admission.ps_ud, admission.ps_valid,
+                        admission.ps_lib);
+    const bool geom_tess = GeomTessOn();
+    admission.stage_enable =
+        geom_tess && state.Has(IDepthExtra + 7) ? state.value[IDepthExtra + 7] : 0u;
+    admission.stage_enable_known = !geom_tess || !state.stage_enable_invalidated;
+    using Vgt = Gcn::ShaderStageEnable::VgtStages;
+    const auto mode = static_cast<Vgt>(admission.stage_enable);
+    if (geom_tess && mode == Vgt::LsHs) {
+        admission.vs_pgm = RecordedProgramAddress(state, IShLs);
+        CopyRecordedStageUd(state, IShLs, state.ls_ud_lib, admission.vs_ud, admission.vs_valid,
+                            admission.vs_lib);
+        admission.aux_pgm[0] = RecordedProgramAddress(state, IShHs);
+        CopyRecordedStageUd(state, IShHs, state.hs_ud_lib, admission.aux_ud[0],
+                            admission.aux_valid[0], admission.aux_lib[0]);
+        admission.aux_pgm[1] = RecordedProgramAddress(state, ISh + kShBlockWords);
+        CopyRecordedStageUd(state, ISh + kShBlockWords, state.vs_ud_lib, admission.aux_ud[1],
+                            admission.aux_valid[1], admission.aux_lib[1]);
+    } else if (geom_tess && mode == Vgt::EsGs) {
+        admission.vs_pgm = RecordedProgramAddress(state, IShEs);
+        CopyRecordedStageUd(state, IShEs, state.es_ud_lib, admission.vs_ud, admission.vs_valid,
+                            admission.vs_lib);
+        admission.aux_pgm[0] = RecordedProgramAddress(state, IShGs);
+        CopyRecordedStageUd(state, IShGs, state.gs_ud_lib, admission.aux_ud[0],
+                            admission.aux_valid[0], admission.aux_lib[0]);
+    } else {
+        admission.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
+        CopyRecordedStageUd(state, ISh + kShBlockWords, state.vs_ud_lib, admission.vs_ud,
+                            admission.vs_valid, admission.vs_lib);
     }
-    admission.ps_lib = state.ps_ud_lib;
-    admission.vs_lib = state.vs_ud_lib;
 #if !defined(BB_GNM_STATE_TEST)
     if (BbGnmAdmitContracts::Enabled()) {
         admission.dcb_lo = dcb_lo;
@@ -2327,7 +2433,15 @@ void RecordCallSummary(CaptureGen& gen, u64 before, u64 after) {
                 const u32 word = first_raw < 0x2000 ? 0x2C00u + raw : raw;
                 const int index = ShIndex(word);
                 if (index < 0) {
-                    continue; // a SH register outside the two recorded blocks
+                    continue; // a SH register outside the recorded blocks
+                }
+                if (index >= 40) {
+                    if (GeomTessOn()) {
+                        MarkSummaryBad(gen, kSummaryBadType);
+                        ok = false;
+                        break;
+                    }
+                    continue;
                 }
                 vals[index] = body[k];
                 have |= u64(1) << index;
@@ -2350,6 +2464,19 @@ void RecordCallSummary(CaptureGen& gen, u64 before, u64 after) {
                     }
                 }
             }
+        } else if (GeomTessOn() && op == 0x69 && words >= 2) { // SET_CONTEXT_REG: check 0xA2D5
+            const u32 first_raw = *reinterpret_cast<const u32*>(at + 4) & 0xFFFFu;
+            const u32 count = words - 2;
+            const u32 first_word = first_raw < 0x2000 ? 0xA000u + first_raw : first_raw;
+            if (first_word <= 0xA2D5u && 0xA2D5u < first_word + count) {
+                MarkSummaryBad(gen, kSummaryBadType);
+                ok = false;
+                break;
+            }
+        } else if (GeomTessOn() && (op == 0x61 || op == 0x73)) {
+            MarkSummaryBad(gen, kSummaryBadType);
+            ok = false;
+            break;
         } else if (op == 0x12) { // CLEAR_STATE
             if (!flush_sh() || !emit_simple(3)) {
                 ok = false;
@@ -2727,8 +2854,25 @@ void BuildPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u32*
     draw.packet = packet;
     draw.stamp = stamp;
     draw.ready = ready;
-    draw.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
     draw.ps_pgm = RecordedProgramAddress(state, ISh);
+    const bool geom_tess = GeomTessOn();
+    draw.stage_enable = state.Has(IDepthExtra + 7) ? state.value[IDepthExtra + 7] : 0u;
+    draw.ls_hs_config = state.Has(ILsHsConfig) ? state.value[ILsHsConfig] : 0u;
+    draw.stage_enable_known = !geom_tess || !state.stage_enable_invalidated;
+    using Vgt = Gcn::ShaderStageEnable::VgtStages;
+    const auto mode = static_cast<Vgt>(draw.stage_enable);
+    if (geom_tess && mode == Vgt::LsHs) {
+        draw.vs_pgm = RecordedProgramAddress(state, IShLs);
+        draw.aux_pgm[0] = RecordedProgramAddress(state, IShHs);
+        draw.aux_pgm[1] = RecordedProgramAddress(state, ISh + kShBlockWords);
+    } else if (geom_tess && mode == Vgt::EsGs) {
+        draw.vs_pgm = RecordedProgramAddress(state, IShEs);
+        draw.aux_pgm[0] = RecordedProgramAddress(state, IShGs);
+        draw.aux_pgm[1] = 0;
+    } else {
+        draw.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
+        draw.aux_pgm = {};
+    }
     draw.color_mask = state.Has(ITargetMask) ? state.value[ITargetMask] : 0;
     for (u32 i = 0; i < 8 * 11; ++i) {
         draw.color[i] = state.Has(IColor + i) ? state.value[IColor + i] : 0;
@@ -2750,6 +2894,7 @@ void BuildPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u32*
         draw.color_export_format = word(IPsConfig + 7); // SPI_SHADER_COL_FORMAT
         draw.depth_render_override = word(IDepthExtra + 1); // DB_RENDER_OVERRIDE
         draw.stage_enable = word(IDepthExtra + 7);          // VGT_SHADER_STAGES_EN
+        draw.ls_hs_config = word(ILsHsConfig);              // VGT_LS_HS_CONFIG
         for (u32 i = 0; i < 8; ++i) {
             draw.depth_extra[i] = word(IDepthExtra + i);
             draw.ps_config[i] = word(IPsConfig + i);
@@ -2775,23 +2920,27 @@ void BuildPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u32*
         }
     }
     if (pass_admit.load(std::memory_order_relaxed)) {
-        // BB_V2_READY_ADMIT_RECORD: the verdict reads both stages' user data and provenance. The
-        // valid bit is the fold's own (a hooked call wrote the word on some buffer); the lib bit
-        // is the set*InUserData hook's ticket for the packet that wrote it.
-        draw.ps_ud_valid = 0;
-        draw.vs_ud_valid = 0;
-        for (u32 i = 0; i < 16; ++i) {
-            if (state.Has(ISh + 4 + i)) {
-                draw.ps_ud[i] = state.value[ISh + 4 + i];
-                draw.ps_ud_valid |= static_cast<std::uint16_t>(1u << i);
-            }
-            if (state.Has(ISh + kShBlockWords + 4 + i)) {
-                draw.vs_ud[i] = state.value[ISh + kShBlockWords + 4 + i];
-                draw.vs_ud_valid |= static_cast<std::uint16_t>(1u << i);
-            }
+        // BB_V2_READY_ADMIT_RECORD: the verdict reads active stages' user data and provenance.
+        CopyRecordedStageUd(state, ISh, state.ps_ud_lib, draw.ps_ud, draw.ps_ud_valid,
+                            draw.ps_ud_lib);
+        draw.aux_ud_valid = {};
+        draw.aux_ud_lib = {};
+        if (geom_tess && mode == Vgt::LsHs) {
+            CopyRecordedStageUd(state, IShLs, state.ls_ud_lib, draw.vs_ud, draw.vs_ud_valid,
+                                draw.vs_ud_lib);
+            CopyRecordedStageUd(state, IShHs, state.hs_ud_lib, draw.aux_ud[0], draw.aux_ud_valid[0],
+                                draw.aux_ud_lib[0]);
+            CopyRecordedStageUd(state, ISh + kShBlockWords, state.vs_ud_lib, draw.aux_ud[1],
+                                draw.aux_ud_valid[1], draw.aux_ud_lib[1]);
+        } else if (geom_tess && mode == Vgt::EsGs) {
+            CopyRecordedStageUd(state, IShEs, state.es_ud_lib, draw.vs_ud, draw.vs_ud_valid,
+                                draw.vs_ud_lib);
+            CopyRecordedStageUd(state, IShGs, state.gs_ud_lib, draw.aux_ud[0], draw.aux_ud_valid[0],
+                                draw.aux_ud_lib[0]);
+        } else {
+            CopyRecordedStageUd(state, ISh + kShBlockWords, state.vs_ud_lib, draw.vs_ud,
+                                draw.vs_ud_valid, draw.vs_ud_lib);
         }
-        draw.ps_ud_lib = state.ps_ud_lib;
-        draw.vs_ud_lib = state.vs_ud_lib;
     }
 }
 
@@ -2898,8 +3047,19 @@ void CompareCaptureDraw(const CaptureRecord& record, const u32* words, const u32
             }
             capture_stat.words_ok[PGProgram].fetch_add(1, std::memory_order_relaxed);
         };
+        using Vgt = Gcn::ShaderStageEnable::VgtStages;
+        const auto mode = static_cast<Vgt>(admission.stage_enable);
         check_pgm(admission.ps_pgm, ISh);
-        check_pgm(admission.vs_pgm, ISh + kShBlockWords);
+        if (mode == Vgt::LsHs) {
+            check_pgm(admission.vs_pgm, IShLs);
+            check_pgm(admission.aux_pgm[0], IShHs);
+            check_pgm(admission.aux_pgm[1], ISh + kShBlockWords);
+        } else if (mode == Vgt::EsGs) {
+            check_pgm(admission.vs_pgm, IShEs);
+            check_pgm(admission.aux_pgm[0], IShGs);
+        } else {
+            check_pgm(admission.vs_pgm, ISh + kShBlockWords);
+        }
         if (!ok) {
             full = false;
         } else {
@@ -2909,14 +3069,28 @@ void CompareCaptureDraw(const CaptureRecord& record, const u32* words, const u32
             strict = false;
         }
     }
-    { // Both stages' user data: the words the verdict resolves T#/S# from.
+    { // Active stages' user data: the words the verdict resolves T#/S# and roots from.
         bool ok = true;
         bool ok_strict = true;
+        using Vgt = Gcn::ShaderStageEnable::VgtStages;
+        const auto mode = static_cast<Vgt>(admission.stage_enable);
+        const u32 vs_sh = mode == Vgt::LsHs   ? IShLs
+                          : mode == Vgt::EsGs ? IShEs
+                                              : (ISh + kShBlockWords);
         for (u32 i = 0; i < 16; ++i) {
             CheckCaptureWord((admission.ps_valid >> i) & 1u, admission.ps_ud[i], ISh + 4 + i, regs,
                              PGUserData, ok, ok_strict);
-            CheckCaptureWord((admission.vs_valid >> i) & 1u, admission.vs_ud[i],
-                             ISh + kShBlockWords + 4 + i, regs, PGUserData, ok, ok_strict);
+            CheckCaptureWord((admission.vs_valid >> i) & 1u, admission.vs_ud[i], vs_sh + 4 + i,
+                             regs, PGUserData, ok, ok_strict);
+            if (mode == Vgt::LsHs) {
+                CheckCaptureWord((admission.aux_valid[0] >> i) & 1u, admission.aux_ud[0][i],
+                                 IShHs + 4 + i, regs, PGUserData, ok, ok_strict);
+                CheckCaptureWord((admission.aux_valid[1] >> i) & 1u, admission.aux_ud[1][i],
+                                 ISh + kShBlockWords + 4 + i, regs, PGUserData, ok, ok_strict);
+            } else if (mode == Vgt::EsGs) {
+                CheckCaptureWord((admission.aux_valid[0] >> i) & 1u, admission.aux_ud[0][i],
+                                 IShGs + 4 + i, regs, PGUserData, ok, ok_strict);
+            }
         }
         if (!ok) {
             full = false;
@@ -3302,18 +3476,29 @@ SubmissionDraws ScanSubmissionDraws(u64 guest_dcb, u32 dwords, u64 stamp, ReadyL
 /// scan's mirror would have kept: 20 words per stage, a valid bit per word.
 FoldContext FoldContextOf(const State& state) {
     FoldContext out;
-    for (u32 i = 0; i < kShBlockWords; ++i) {
-        if (state.Has(ISh + i)) {
-            out.ps_words[i] = state.value[ISh + i];
-            out.ps_valid |= 1u << i;
+    const auto copy_sh = [&](u32 sh_base, std::array<u32, 20>& words, u32& valid) {
+        for (u32 i = 0; i < kShBlockWords; ++i) {
+            if (state.Has(sh_base + i)) {
+                words[i] = state.value[sh_base + i];
+                valid |= 1u << i;
+            }
         }
-        if (state.Has(ISh + kShBlockWords + i)) {
-            out.vs_words[i] = state.value[ISh + kShBlockWords + i];
-            out.vs_valid |= 1u << i;
-        }
-    }
+    };
+    copy_sh(ISh, out.ps_words, out.ps_valid);
+    copy_sh(ISh + kShBlockWords, out.vs_words, out.vs_valid);
+    copy_sh(IShGs, out.gs_words, out.gs_valid);
+    copy_sh(IShEs, out.es_words, out.es_valid);
+    copy_sh(IShHs, out.hs_words, out.hs_valid);
+    copy_sh(IShLs, out.ls_words, out.ls_valid);
     out.ps_lib = state.ps_ud_lib;
     out.vs_lib = state.vs_ud_lib;
+    out.gs_lib = state.gs_ud_lib;
+    out.es_lib = state.es_ud_lib;
+    out.hs_lib = state.hs_ud_lib;
+    out.ls_lib = state.ls_ud_lib;
+    out.stage_enable =
+        GeomTessOn() && state.Has(IDepthExtra + 7) ? state.value[IDepthExtra + 7] : 0u;
+    out.stage_enable_known = (!GeomTessOn() || !state.stage_enable_invalidated) ? 1u : 0u;
     return out;
 }
 
@@ -3326,7 +3511,7 @@ FoldContext FoldContextOf(const State& state) {
 
 void ApplySummaryClear(State& state) {
     // The word walk calls ApplyPacket(..., defaults_on_clear=true): the command processor's own
-    // defaults, a valid bit per word, and both user-data masks set to "library wrote it".
+    // defaults, a valid bit per word, and all user-data masks set to "library wrote it".
     for (u32 i = 0; i < ITracked; ++i) {
         state.value[i] = capture_defaults[i];
         state.valid[i / 64] |= u64(1) << (i % 64);
@@ -3334,6 +3519,11 @@ void ApplySummaryClear(State& state) {
     }
     state.ps_ud_lib = 0xFFFF;
     state.vs_ud_lib = 0xFFFF;
+    state.gs_ud_lib = 0xFFFF;
+    state.es_ud_lib = 0xFFFF;
+    state.hs_ud_lib = 0xFFFF;
+    state.ls_ud_lib = 0xFFFF;
+    state.stage_enable_invalidated = false;
 }
 
 void ApplySummaryLib(State& state, u32 written, u32 lib) {
@@ -3394,10 +3584,11 @@ void ShadowCompareDraw(u64 at, u32 op, const BbResources::RecordedDrawState& dra
         capture_summary_draw_diff[3].fetch_add(1, std::memory_order_relaxed);
     }
     const auto& a = expected.draw;
-    if (a.vs_pgm != draw.vs_pgm || a.ps_pgm != draw.ps_pgm) {
+    if (a.vs_pgm != draw.vs_pgm || a.ps_pgm != draw.ps_pgm || a.aux_pgm != draw.aux_pgm ||
+        a.stage_enable != draw.stage_enable || a.stage_enable_known != draw.stage_enable_known) {
         capture_summary_draw_diff[2].fetch_add(1, std::memory_order_relaxed);
     }
-    bool ud = false;
+    bool ud = a.aux_ud != draw.aux_ud;
     for (u32 k = 0; k < 16; ++k) {
         ud |= a.vs_ud[k] != draw.vs_ud[k] || a.ps_ud[k] != draw.ps_ud[k];
     }
@@ -3405,7 +3596,8 @@ void ShadowCompareDraw(u64 at, u32 op, const BbResources::RecordedDrawState& dra
         capture_summary_draw_diff[2].fetch_add(1, std::memory_order_relaxed);
     }
     if (a.vs_valid != draw.vs_valid || a.ps_valid != draw.ps_valid ||
-        a.vs_lib != draw.vs_lib || a.ps_lib != draw.ps_lib) {
+        a.vs_lib != draw.vs_lib || a.ps_lib != draw.ps_lib || a.aux_valid != draw.aux_valid ||
+        a.aux_lib != draw.aux_lib) {
         capture_summary_draw_diff[2].fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -3542,6 +3734,10 @@ bool FoldSummaryRange(CaptureGen& fold, const CaptureSummaryLog& log, u32& pos, 
                     fold.state.valid.fill(0);
                     fold.state.ps_ud_lib = 0;
                     fold.state.vs_ud_lib = 0;
+                    fold.state.gs_ud_lib = 0;
+                    fold.state.es_ud_lib = 0;
+                    fold.state.hs_ud_lib = 0;
+                    fold.state.ls_ud_lib = 0;
                 }
                 if (prof) {
                     AddFoldPart(kFoldApply, __rdtsc() - t_apply);

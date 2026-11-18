@@ -132,6 +132,7 @@ struct PassDraw {
     std::uint32_t color_export_format = 0;    ///< SPI_SHADER_COL_FORMAT
     std::uint32_t depth_render_override = 0;  ///< DB_RENDER_OVERRIDE
     std::uint32_t stage_enable = 0;           ///< VGT_SHADER_STAGES_EN
+    std::uint32_t ls_hs_config = 0;           ///< VGT_LS_HS_CONFIG
     std::array<std::uint32_t, 8> depth_extra{}; ///< DB_RENDER_CONTROL..VGT_SHADER_STAGES_EN
     std::array<std::uint32_t, 8> ps_config{};   ///< SPI_VS_OUT_CONFIG..SPI_SHADER_COL_FORMAT
     std::array<std::uint32_t, 9> vgt{};         ///< VGT_INDX_OFFSET..VGT_INSTANCE_STEP_RATE_1
@@ -145,6 +146,11 @@ struct PassDraw {
     std::uint16_t ps_ud_valid = 0;
     std::uint16_t vs_ud_lib = 0;
     std::uint16_t ps_ud_lib = 0;
+    std::array<std::uint64_t, 2> aux_pgm{};   ///< LsHs: [HS, DS]; EsGs: [GS, 0]
+    std::array<std::array<std::uint32_t, 16>, 2> aux_ud{};
+    std::array<std::uint16_t, 2> aux_ud_valid{};
+    std::array<std::uint16_t, 2> aux_ud_lib{};
+    bool stage_enable_known = true;
     std::uint32_t op = 0;      ///< the draw packet's PM4 opcode
     std::uint32_t count = 0;   ///< its index/vertex count
     std::uint32_t index_offset = 0; ///< DRAW_INDEX_OFFSET_2's offset into the bound buffer

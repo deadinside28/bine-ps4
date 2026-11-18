@@ -316,9 +316,13 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     if (!suppress_ready_) {
         NoteDrawTarget(liverpool->regs);
     }
-    if (!suppress_ready_ && prepared &&
-        (!V2Ready::Available() ||
-         liverpool->regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs)) {
+    const auto stage_mode = liverpool->regs.stage_enable.raw;
+    const bool ready_handles_stage_mode =
+        stage_mode == Gcn::ShaderStageEnable::VgtStages::Vs ||
+        (ShaderV2::ReadyGeomTessWanted() &&
+         (stage_mode == Gcn::ShaderStageEnable::VgtStages::LsHs ||
+          stage_mode == Gcn::ShaderStageEnable::VgtStages::EsGs));
+    if (!suppress_ready_ && prepared && (!V2Ready::Available() || !ready_handles_stage_mode)) {
         // The workers apply the same v2 pair gate to the modules they can see, so their key
         // carries v2_stages when the pipeline it names was built that way. When BB_V2_READY is
         // enabled on Vs draws we let TryRememberedSelection / full selection handle Ready
