@@ -1653,6 +1653,16 @@ bool NoteCeDump(VAddr dst_va, u64 size) noexcept {
     return Available() && state->ce.Note(dst_va, size);
 }
 
+bool TouchesCeRange(VAddr dst_va, u64 size) noexcept {
+    return Available() && state->ce.Touches(dst_va, size);
+}
+
+void ResetCeForUnitTest() noexcept {
+    if (Available()) {
+        state->ce.ResetForUnitTest();
+    }
+}
+
 bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
                     std::span<const u32> root_read_bytes) noexcept {
     if (!Available() || !state->ce.Any()) {
@@ -1676,6 +1686,8 @@ bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
 }
 
 void NotePageTableUnmapped() noexcept {
+    // Command-buffer arena contracts name addresses, not mappings: a remapped VA is a new object.
+    BbGnmAdmitContracts::NoteAddressSpaceChanged();
     if (!Available()) {
         return;
     }
@@ -2147,6 +2159,9 @@ void PrintPassTrace() {
 }
 
 void OnFrameBoundary(Rasterizer& rasterizer) {
+    // The guest reuses command-buffer memory only after the GPU retired the frame that used it:
+    // slices registered before this boundary age out of the arena contracts.
+    BbGnmAdmitContracts::AdvanceEpoch();
     if (!Available()) {
         return;
     }
@@ -2492,6 +2507,13 @@ void PrintSummary() {
                         std::memory_order_relaxed),
                     (unsigned long long)BbStats::v2_ready_flat_mismatch.load(
                         std::memory_order_relaxed));
+    }
+    if (BbGnmAdmitContracts::Enabled()) {
+        std::printf("  V2 ready admit contracts: cb_oneshot_exempt=%llu ccb_dumps=%llu early_prep=%llu\n",
+                    (unsigned long long)BbGnmAdmitContracts::CbArenaHits(),
+                    (unsigned long long)BbGnmAdmitContracts::CcbDumpsNoted(),
+                    (unsigned long long)(BbGnmAdmitContracts::PrewarmImageHits() +
+                                         BbGnmAdmitContracts::PrewarmSamplerHits()));
     }
     if (ShaderV2::ReadyLog()) {
         std::scoped_lock lock{reason_mutex};

@@ -16,6 +16,7 @@
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
@@ -318,6 +319,7 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     }
     const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
     if (sharp_ptr != 0) {
+        BbGnmAdmitContracts::PrewarmImageFromGuest(sharp_ptr);
         Gcn::Image img{};
         std::memcpy(&img, reinterpret_cast<const void*>(sharp_ptr), sizeof(img));
         if (img.Valid() && img.Address() != 0) {
@@ -336,12 +338,18 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     FinishSample(sampled, start);
 }
 
-void ObserveSetSsharpCore(u64 rdi) {
+void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetSsharpInUserData);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
+    }
+    if (BbGnmAdmitContracts::Enabled()) {
+        const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
+        if (sharp_ptr != 0) {
+            BbGnmAdmitContracts::PrewarmSamplerFromGuest(sharp_ptr);
+        }
     }
     g_userdata_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
@@ -371,7 +379,8 @@ void ObserveSetPointerCore(u64 rdi, u64 pointer) {
 
 void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
     if (!BbGnmObjects::Enabled()) {
-        if (BbGnmConsts::SliceTracking() && rdi != 0 && (rdi & 0x7u) == 0) {
+        if ((BbGnmConsts::SliceTracking() || BbGnmAdmitContracts::Enabled()) && rdi != 0 &&
+            (rdi & 0x7u) == 0) {
             const u32 bytes = u32(rsi);
             const u32 align_pow2 = u32(rdx);
             u64 endptr = 0, cmdptr = 0;
@@ -381,7 +390,10 @@ void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
                 const u64 align = u64(1) << align_pow2;
                 const u64 slice = (cmdptr + 8 + align - 1) & ~(align - 1);
                 if (slice + bytes <= endptr) {
-                    BbGnmConsts::NoteSlice(slice, bytes, BbGnmConsts::Origin::CbAlloc);
+                    BbGnmAdmitContracts::NoteCbAllocSlice(slice, bytes);
+                    if (BbGnmConsts::SliceTracking()) {
+                        BbGnmConsts::NoteSlice(slice, bytes, BbGnmConsts::Origin::CbAlloc);
+                    }
                 }
             }
         }
@@ -396,6 +408,7 @@ void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
         const u64 align = u64(1) << align_pow2;
         const u64 slice = (st.cmdptr + 8 + align - 1) & ~(align - 1);
         if (slice + bytes <= st.endptr) {
+            BbGnmAdmitContracts::NoteCbAllocSlice(slice, bytes);
             BbGnmObjects::PublishTransientBuffer(slice, bytes);
             if (BbGnmConsts::SliceTracking()) {
                 BbGnmConsts::NoteSlice(slice, bytes, BbGnmConsts::Origin::CbAlloc);
@@ -462,6 +475,9 @@ void ObserveSetTsharpGfx4Core(u64 rdi, u64 rcx) {
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
         NoteLibTicket(cmdptr);
     }
+    if (rcx != 0) {
+        BbGnmAdmitContracts::PrewarmImageFromGuest(rcx);
+    }
     if (!BbGnmObjects::Enabled() || rcx == 0) {
         return;
     }
@@ -477,6 +493,17 @@ void ObserveSetTsharpGfx4Core(u64 rdi, u64 rcx) {
         } else {
             BbGnmVerify::RecordTextureShape(addr, w, h);
         }
+    }
+}
+
+void ObserveSetSsharpGfx4Core(u64 rdi, u64 rcx) {
+    u64 cmdptr = 0;
+    u64 endptr = 0;
+    if (BbGnmReady::Wanted() && ReadDcbPointers(rdi, cmdptr, endptr) && cmdptr != 0) {
+        NoteLibTicket(cmdptr);
+    }
+    if (rcx != 0) {
+        BbGnmAdmitContracts::PrewarmSamplerFromGuest(rcx);
     }
 }
 
@@ -663,11 +690,11 @@ void __attribute__((sysv_abi)) ObserveSetTsharpFast(u64 tag, const Core::FastEnt
     ObserveSetTsharpCore(tag, a->rdi, a->rdx, a->rcx);
 }
 
-void ObserveSetSsharp(u32, const Core::GuestRegisterSnapshot& r) {
-    ObserveSetSsharpCore(r.rdi);
+void ObserveSetSsharp(u32 tag, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetSsharpCore(tag, r.rdi, r.rdx, r.rcx);
 }
-void __attribute__((sysv_abi)) ObserveSetSsharpFast(u64, const Core::FastEntryArgs* a) {
-    ObserveSetSsharpCore(a->rdi);
+void __attribute__((sysv_abi)) ObserveSetSsharpFast(u64 tag, const Core::FastEntryArgs* a) {
+    ObserveSetSsharpCore(tag, a->rdi, a->rdx, a->rcx);
 }
 
 void ObserveSetPointer(u32, const Core::GuestRegisterSnapshot& r) {
@@ -698,6 +725,13 @@ void __attribute__((sysv_abi)) ObserveSetTsharpGfx4Fast(u64, const Core::FastEnt
     ObserveSetTsharpGfx4Core(a->rdi, a->rcx);
 }
 
+void ObserveSetSsharpGfx4(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetSsharpGfx4Core(r.rdi, r.rcx);
+}
+void __attribute__((sysv_abi)) ObserveSetSsharpGfx4Fast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetSsharpGfx4Core(a->rdi, a->rcx);
+}
+
 void ObserveSetLibOnly(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
 }
@@ -713,6 +747,13 @@ void __attribute__((sysv_abi)) ObserveSetLibOnlyFast(u64, const Core::FastEntryA
 } // namespace
 
 void RegisterImplementations() {
+    // Without BB_GNM_LIB_ADMIT_CONTRACTS this is the hook it always was: the S# is never read.
+    const BbGnmLib::Implementation ssharp_gfx4 =
+        BbGnmAdmitContracts::Enabled()
+            ? BbGnmLib::Implementation{"dcb.setSsharpInUserDataGfx4", ObserveSetSsharpGfx4,
+                                       nullptr, 0, ObserveSetSsharpGfx4Fast}
+            : BbGnmLib::Implementation{"dcb.setSsharpInUserDataGfx4", ObserveSetLibOnly, nullptr,
+                                       0, ObserveSetLibOnlyFast};
     const BbGnmLib::Implementation list[] = {
         {"dcb.drawIndex", ObserveDrawIndex, nullptr, 0, ObserveDrawIndexFast},
         {"dcb.drawIndexAuto", ObserveDrawIndexAuto, nullptr, 0, ObserveDrawIndexAutoFast},
@@ -760,7 +801,7 @@ void RegisterImplementations() {
          ObserveFlushShaderCachesAndWaitFast},
         {"dcb.setVsharpInUserDataGfx4", ObserveSetVsharpGfx4, nullptr, 0, ObserveSetVsharpGfx4Fast},
         {"dcb.setTsharpInUserDataGfx4", ObserveSetTsharpGfx4, nullptr, 0, ObserveSetTsharpGfx4Fast},
-        {"dcb.setSsharpInUserDataGfx4", ObserveSetLibOnly, nullptr, 0, ObserveSetLibOnlyFast},
+        ssharp_gfx4,
         {"dcb.setUserData", ObserveSetLibOnly, nullptr, 0, ObserveSetLibOnlyFast},
         {"dcb.setUserDataRegion", ObserveSetLibOnly, nullptr, 0, ObserveSetLibOnlyFast},
     };

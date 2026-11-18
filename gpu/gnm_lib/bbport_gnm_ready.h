@@ -169,6 +169,12 @@ struct Summary {
     u64 record_captured_submissions = 0;
     u64 record_uncaptured_submissions = 0;
     u64 record_mirror_updates = 0;
+    u64 cb_arena_hits = 0;
+    u64 cb_arena_outside = 0;
+    u64 ccb_dumps_noted = 0;
+    u64 ccb_walks_incomplete = 0;
+    u64 prewarm_image_hits = 0;
+    u64 prewarm_sampler_hits = 0;
     u32 sharp_hooks_mask = 0;
 };
 

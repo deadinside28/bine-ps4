@@ -19,6 +19,7 @@
 #include "cp/cp_packets.h"
 #include "cp/cp_tasks.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "memory/chunk_epoch.h"
 #include "platform/interrupts.h"
@@ -286,6 +287,10 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
                 break;
             }
         }
+        if (dma.DstIsMemory()) {
+            // Before the write is queued: BB_GNM_LIB_ADMIT_CONTRACTS never admits a table over it.
+            BbGnmAdmitContracts::NoteGpuCommandWrite(dma.DstAddress(), dma.Bytes());
+        }
         if (dma.SrcIsMemory()) {
             rasterizer->NotePendingRead(dma.SrcAddress(), dma.Bytes());
         }
@@ -377,6 +382,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         const VAddr address = WriteData::Address(body);
         const u32 bytes = WriteData::Bytes(body_words);
         const u32* values = WriteData::Data(body);
+        BbGnmAdmitContracts::NoteGpuCommandWrite(address, bytes);
         if (!rasterizer) {
             BbFreeCheck::Check(address, bytes, values, BbFreeCheck::ComputeWriteData);
             // The same write as the graphics queue's: a BB_GAME_ASYNC snapshot over the range is
@@ -403,6 +409,8 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     case Op::MemSemaphore: {
         const auto semaphore = MemSemaphore::From(body);
         if (semaphore.Signals()) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(semaphore.Address()),
+                                                     sizeof(u64));
             if (census) {
                 NoteAsc(work.queue, BbStats::asc_sem_signals, BbStats::asc_queue_sem_signals);
             }
@@ -482,6 +490,11 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         if (census) {
             NoteAsc(work.queue, BbStats::asc_releases, BbStats::asc_queue_releases);
         }
+        if (release.Data() != DataSel::None && release.Data() != DataSel::GdsStore) {
+            // The pipelined path below never reaches ReleaseMemory().
+            BbGnmAdmitContracts::NoteGpuCommandWrite(release.Address(),
+                                                     release.Data() == DataSel::Data32 ? 4 : 8);
+        }
         if (release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64) {
             Diagnostics::NoteLabel(Diagnostics::LabelStep::ComputeDecoded, release.Address(),
                                    release.Value64(), release.Data() == DataSel::Data32 ? 4 : 8);
@@ -514,6 +527,11 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
 }
 
 void CommandProcessor::ReleaseMemory(const ReleaseMem& release, u32 pipe_id) {
+    if (release.Data() != DataSel::None && release.Data() != DataSel::GdsStore) {
+        // A label, a clock or a counter lands at this address, by whichever path below.
+        BbGnmAdmitContracts::NoteGpuCommandWrite(release.Address(),
+                                                 release.Data() == DataSel::Data32 ? 4 : 8);
+    }
     const auto irq = [pipe_id] { BbIrq::Raise(static_cast<BbIrq::Line>(pipe_id)); };
     const bool interrupts = release.Int() != IntSel::None;
     // Written once the GPU has finished the work before it (a GDS store needs

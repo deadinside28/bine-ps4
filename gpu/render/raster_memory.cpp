@@ -11,6 +11,7 @@
 #include "render/raster_internal.h"
 #include "bbgpu.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_census.h"
 #include "memory/chunk_epoch.h"
 #include "memory/writer_census.h"
@@ -35,6 +36,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     DrainDrawPipe();
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
+    if (!is_gds) {
+        BbGnmAdmitContracts::NoteGpuCommandWrite(address, num_bytes);
+    }
     if (!is_gds) {
         const bool meta = texture_cache.ClearMeta(address);
         if (FrameCapture::Active()) {
@@ -90,6 +94,9 @@ bool Rasterizer::DmaMayCopyOnCpu(VAddr dst, VAddr src, u32 num_bytes) {
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     DrainDrawPipe();
+    if (!dst_gds) {
+        BbGnmAdmitContracts::NoteGpuCommandWrite(dst, num_bytes);
+    }
     if (!dst_gds && !src_gds && DmaMayCopyOnCpu(dst, src, num_bytes)) {
         WaitForReadyReadsOf(dst, num_bytes);
         BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
