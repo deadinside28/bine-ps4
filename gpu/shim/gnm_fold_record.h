@@ -7,9 +7,11 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 #include "resources/ready_draw_admission.h"
+#include "shim/gnm_state.h"
 
 namespace BbGnmShadow {
 
@@ -36,6 +38,9 @@ struct FoldDrawJob {
     std::uint32_t count = 0;
     std::uint32_t op = 0;
     std::uint32_t kind = 0; ///< the libGnm call kind; 0 when the packet's marker was evicted
+    /// BB_PASS_RECORD_WORKERS: the index of this draw in the submission's queued pass stream,
+    /// filled by the worker with the verdict's `admitted` when the submission settles.
+    std::uint32_t pass_draw_index = ~0u;
     bool record = false;
     BbResources::RecordedDrawState draw;
 };
@@ -75,6 +80,19 @@ void SetFoldRecordHooks(const FoldRecordHooks* hooks) noexcept;
 /// admitted and its packet is in the submission's publish range, the unready note otherwise.
 /// Returns whether a record was published (a draw the table could not hold is a refusal).
 bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept;
+
+/// BB_PASS_RECORD_WORKERS, pool thread at the settle: the fold queued this submission's pass
+/// events and draws in stream order (it published no `ready` itself); `admitted[i]` is the
+/// verdict of the submission's i-th draw. Called before the submission's done signal, so stage B
+/// finds the record when it joins the same draws.
+void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
+                         std::size_t count) noexcept;
+
+/// Unit test (tests/test_ready_admit_workers.cpp): queue one event/draw for `stamp` as the fold
+/// does with BB_PASS_RECORD_WORKERS; returns the draw's index in the submission. Never called by
+/// the port.
+void QueuePassEventForTest(std::uint64_t stamp, const PassEvent& event) noexcept;
+std::uint32_t QueuePassDrawForTest(std::uint64_t stamp, const PassDraw& draw) noexcept;
 
 /// Once, from the command processor (the only layer that links both): installs the Ready
 /// module's callbacks when the two flags ask for the record admission. No-op otherwise.

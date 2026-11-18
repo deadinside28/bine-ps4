@@ -229,6 +229,47 @@ OverlapWait WaitOverlapDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     }
 }
 
+OverlapWait WaitOverlapSubmission(u64 submit_stamp) noexcept {
+    if (!OverlapPendingForStamp(submit_stamp)) {
+        return OverlapWait::NotNeeded;
+    }
+    if (g_done_max.load(std::memory_order_acquire) >= submit_stamp) {
+        return OverlapWait::SubmissionDone;
+    }
+    const u64 budget = BudgetCycles();
+    if (g_overlap_waited.load(std::memory_order_relaxed) >= budget) {
+        return OverlapWait::Timeout;
+    }
+    const u64 start = Now();
+    if (start == 0) {
+        g_stat_timeouts.fetch_add(1, std::memory_order_relaxed);
+        return OverlapWait::Timeout;
+    }
+    u64 spins = 0;
+    for (;;) {
+        if (g_done_max.load(std::memory_order_acquire) >= submit_stamp) {
+            const u64 waited = Now() - start;
+            g_overlap_waited.fetch_add(waited, std::memory_order_relaxed);
+            g_stat_waits.fetch_add(1, std::memory_order_relaxed);
+            g_stat_wait_cycles.fetch_add(waited, std::memory_order_relaxed);
+            return OverlapWait::SubmissionDone;
+        }
+        const u64 waited = Now() - start;
+        if (g_overlap_waited.load(std::memory_order_relaxed) + waited >= budget) {
+            g_overlap_waited.fetch_add(waited, std::memory_order_relaxed);
+            g_stat_waits.fetch_add(1, std::memory_order_relaxed);
+            g_stat_wait_cycles.fetch_add(waited, std::memory_order_relaxed);
+            g_stat_timeouts.fetch_add(1, std::memory_order_relaxed);
+            return OverlapWait::Timeout;
+        }
+        if (++spins < 256) {
+            Pause();
+        } else {
+            std::this_thread::yield();
+        }
+    }
+}
+
 void NoteOverlapDraw(u64 guest_draw_addr, u64 submit_stamp, bool admitted) noexcept {
     if (!StitchOverlapWanted() || guest_draw_addr == 0 || submit_stamp == 0) {
         return;

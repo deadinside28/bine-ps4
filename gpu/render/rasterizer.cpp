@@ -209,6 +209,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // bbport: with the draw pipeline this thread only selects the pipeline and hands the draw
     // to the recording thread (DrawRecord there); draws FilterDraw handles itself run here.
     const bool pipelined = UseDrawPipe();
+    // BB_PASS_RECORD_SKIP: the draw that does not go through SkipDraw below (a filtered,
+    // prepared or post-thread draw, no pool worker) ends an open skip here. Otherwise a drain
+    // waits for the replay worker's 50 ms timeout, or a special draw overtakes the skipped tail.
+    const bool skip_site = prepared == nullptr && pipelined && FilterDrawPasses() &&
+                           !PostThreadTakes() && PassPool::WorkerEnabled();
+    if (PassRecord::SkipEnabled() && !skip_site) {
+        PassRecord::FlushOpenSkip();
+    }
     if (pipelined && !FilterDrawPasses() &&
         !BbToggle::Disabled(BbToggle::PipelinedMemoryWrites)) {
         SkipCensus::NoteDraw(SkipCensus::Site::PassPacket);
@@ -238,8 +246,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // decision comes before the pipeline selection and the admission slot: stage A neither picks
     // the pipeline nor packs a draw packet for these draws (the marker packet, sent on the first
     // draw, carries the pass's starting registers). The post thread's path keeps its own records.
-    if (prepared == nullptr && pipelined && FilterDrawPasses() && !PostThreadTakes() &&
-        PassPool::WorkerEnabled() && PassRecord::SkipEnabled()) {
+    if (skip_site && PassRecord::SkipEnabled()) {
         const PassRecord::SkipDecision skip =
             PassRecord::SkipDraw(guest_draw_addr, submit_stamp, liverpool->regs,
                                  liverpool->pipe_dirty, ready_epoch_at_draw);
