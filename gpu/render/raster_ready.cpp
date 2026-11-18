@@ -386,18 +386,26 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
                                                 std::memory_order_relaxed);
             V2Ready::index_copy_samples.fetch_add(1u, std::memory_order_relaxed);
         }
+    } else if (V2Ready::IndexUsable()) {
+        // The prepare-phase gate always parks a block for a Ready draw; this counts the draws it
+        // did not see (a path that records without DrawRecord) for the diagnostics.
+        BbStats::v2_ready_index_worker_no_block.fetch_add(1u, std::memory_order_relaxed);
     }
-    // BB_SECTIONS=1 publishes the block's own cost (the flag is off in ordinary runs).
+    // BB_SECTIONS=1 publishes the block's own cost (the flag is off in ordinary runs). The walk
+    // here runs only when the gate's block went stale between prepare and record; a matched
+    // sharp it cannot find is the residual race the counters must expose in a verify run.
     if (index_copied) {
         // The block already carries ReadyNoIndex for every entry the worker could not answer.
     } else if (V2Ready::CpuEnabled() && V2Ready::IndexUsable()) {
         const u64 start = V2Ready::CpuNow();
-        FillReadyIndexPush(pipeline, push, push.table_epoch, nullptr);
+        if (FillReadyIndexPush(pipeline, push, push.table_epoch, nullptr)) {
+            BbStats::v2_ready_index_record_missing.fetch_add(1u, std::memory_order_relaxed);
+        }
         V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
                                             std::memory_order_relaxed);
         V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
-    } else {
-        FillReadyIndexPush(pipeline, push, push.table_epoch, nullptr);
+    } else if (FillReadyIndexPush(pipeline, push, push.table_epoch, nullptr)) {
+        BbStats::v2_ready_index_record_missing.fetch_add(1u, std::memory_order_relaxed);
     }
     if (V2Ready::TraceImageWanted() || V2Ready::TraceSamplerWanted()) {
         // BB_V2_READY_TRACE_*: resolve the same T#/S# the module will look up, from the pushed

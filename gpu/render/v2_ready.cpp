@@ -2441,7 +2441,7 @@ void PrintSummary() {
     if (IndexRequested()) {
         std::printf("  V2 ready T#/S# index: usable=%d entries=%llu/%llu pushed=%llu "
                     "hash_fallback=%llu (resolve %llu, spec %llu, no entry %llu) "
-                    "mismatches=%llu gate=%llu gate_plain=%llu\n",
+                    "mismatches=%llu gate=%llu gate_plain=%llu record_missing=%llu\n",
                     int(IndexUsable()),
                     (unsigned long long)ImageIndexEntries(),
                     (unsigned long long)SamplerIndexEntries(),
@@ -2460,6 +2460,8 @@ void PrintSummary() {
                     (unsigned long long)BbStats::v2_ready_index_gate_used.load(
                         std::memory_order_relaxed),
                     (unsigned long long)BbStats::v2_ready_index_gate_plain.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)BbStats::v2_ready_index_record_missing.load(
                         std::memory_order_relaxed));
     }
     if (bb_env_on("BB_V2_READY_INDEX_ON_WORKERS") != 0) {
