@@ -262,6 +262,12 @@ enum class ReadyResourceDetail : u8 {
 /// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
 [[nodiscard]] bool ReadyMotionWanted();
 
+/// BB_V2_READY_RECT_QUAD: a RectList/QuadList draw may take the Ready pair. The generated
+/// RectListTCS/QuadListTCS and PassthroughTES stages neither read the Ready push block nor
+/// declare the table row varying, and the Ready modules do not name the primitive type, so the
+/// flag is not module content: it only relaxes the pair gate. Off keeps the old refusal.
+[[nodiscard]] bool ReadyRectQuadWanted();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.
