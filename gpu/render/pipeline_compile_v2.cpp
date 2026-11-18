@@ -108,13 +108,15 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .flat_roots = V2Ready::FlatRootsUsable(),
         .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
         .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
+        .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
-                                        vertex, fragment, profile.needs_buffer_offsets,
+                                        vertex, fragment,
+                                        ready ? false : profile.needs_buffer_offsets,
                                         &float_modes, injection, table, table_draw_id,
                                         ready ? std::optional<bool>{false} : std::nullopt,
                                         profile.SubgroupSize(u32(info.sw_stage)), tess, geometry,
-                                        multistage, ready ? &ready_info : nullptr);
+                                        ready ? false : multistage, ready ? &ready_info : nullptr);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
         // BB_V2_READY_CENSUS: keep the detail too - ready_resource has one class per resource

@@ -133,13 +133,19 @@ bool EnabledOnce() {
 }
 
 u64 StageAddress(const BbGnmShadow::PassDraw& draw, u32 sw_stage) {
-    if (sw_stage == u32(Shader::SwStage::Vertex)) {
+    switch (Shader::SwStage(sw_stage)) {
+    case Shader::SwStage::Vertex:
         return draw.vs_pgm;
-    }
-    if (sw_stage == u32(Shader::SwStage::Fragment)) {
+    case Shader::SwStage::Fragment:
         return draw.ps_pgm;
+    case Shader::SwStage::TessellationControl:
+    case Shader::SwStage::Geometry:
+        return draw.aux_pgm[0];
+    case Shader::SwStage::TessellationEval:
+        return draw.aux_pgm[1];
+    default:
+        return 0;
     }
-    return 0;
 }
 
 } // namespace
@@ -148,6 +154,15 @@ u32 ConditionsOfDraw(const BbGnmShadow::PassDraw& draw) {
     u32 conditions = draw.primitive & 0x1Fu;
     if (draw.ps_pgm != 0) {
         conditions |= BbGnmReady::kChosenHasPs;
+    }
+    if (ShaderV2::ReadyGeomTessWanted()) {
+        using Vgt = Gcn::ShaderStageEnable::VgtStages;
+        const auto mode = static_cast<Vgt>(draw.stage_enable);
+        if (mode == Vgt::LsHs) {
+            conditions |= BbGnmReady::kChosenLsHs;
+        } else if (mode == Vgt::EsGs) {
+            conditions |= BbGnmReady::kChosenEsGs;
+        }
     }
     switch (BbCp::Op(draw.op)) {
     case BbCp::Op::DrawIndirect:
@@ -185,7 +200,7 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
 
     // The admission slot: the stages the draw was admitted with, with the state their module was
     // compiled for. Only immutable publications are read here, never the shared program info.
-    std::array<BbGnmReady::AdmittedStageInfo, 8> stages{};
+    std::array<BbGnmReady::AdmittedStageInfo, 16> stages{};
     u32 stage_count = 0;
     if (!BbGnmReady::PublishedDrawStages(draw.packet, draw.stamp, stages, stage_count)) {
         counters.build_cycles += __rdtsc() - t0;
@@ -301,10 +316,30 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     out.known |= KfStageHashes;
 
     const auto flags = FromWord<Gcn::ShaderStageEnable>(draw.stage_enable);
+    if (flags.hs_en || flags.gs_en || flags.es_en || flags.ls_en) {
+        using Vgt = Gcn::ShaderStageEnable::VgtStages;
+        u32 required_aux = 0;
+        if (ShaderV2::ReadyGeomTessWanted() && flags.raw == Vgt::LsHs) {
+            required_aux = (1u << u32(Shader::SwStage::TessellationControl)) |
+                           (1u << u32(Shader::SwStage::TessellationEval));
+        } else if (ShaderV2::ReadyGeomTessWanted() && flags.raw == Vgt::EsGs) {
+            required_aux = 1u << u32(Shader::SwStage::Geometry);
+        } else {
+            out.key.v2_stages &= ~Shader::AbiV2::ReadyStageBit;
+        }
+        if (required_aux != 0 && (out.admitted & required_aux) != required_aux) {
+            out.key.v2_stages &= ~Shader::AbiV2::ReadyStageBit;
+        }
+    }
     out.key.patch_control_points = 0;
-    out.known |= KfPatchPoints; // no tessellation in the recorded draws of this port so far
+    out.known |= KfPatchPoints;
     if (flags.hs_en) {
-        out.known &= ~KfPatchPoints; // LS_HS_CONFIG is not in the tracked state
+        if (ShaderV2::ReadyGeomTessWanted()) {
+            out.key.patch_control_points =
+                FromWord<Gcn::LsHsConfig>(draw.ls_hs_config).hs_input_control_points;
+        } else {
+            out.known &= ~KfPatchPoints; // LS_HS_CONFIG is not in the tracked state
+        }
     }
 
     const Gcn::DepthBuffer db = DepthTarget(draw);

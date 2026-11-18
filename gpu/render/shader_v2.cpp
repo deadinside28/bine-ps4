@@ -861,6 +861,11 @@ bool ReadyRectQuadWanted() {
     return on;
 }
 
+bool ReadyGeomTessWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_GEOM_TESS"); }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {
@@ -1122,6 +1127,16 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         if (writable_on && !translation.table &&
             VsharpBind::IsElidedHullFactorResource(resource, stage)) {
             ++result.elided_tcs_factors;
+            continue;
+        }
+        // BB_V2_READY_GEOM_TESS: ES/GS ring loads & stores (and Hull factor stores) lower
+        // directly to stage I/O and never read or write guest memory through ReadyLoad.
+        if (ready != nullptr && ready->multistage &&
+            GcnV2::Spirv::IsLoweredStageBufferResource(translation.ir, translation.plan, stage,
+                                                       resource.slot)) {
+            if (stage == GcnV2::Spirv::Stage::Hull) {
+                ++result.elided_tcs_factors;
+            }
             continue;
         }
         DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot, ordinal);

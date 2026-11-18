@@ -38,6 +38,7 @@ struct Entry {
     const Pipeline* pipeline = nullptr;
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
+    std::array<std::array<u32, 16>, 3> aux_ud{}; ///< HS (0), DS (1), GS (2)
 };
 
 /// The read ranges of resolved draws, hashed per granule: 256 bytes for ranges up to 64 KiB (SRT
@@ -157,10 +158,26 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
             continue;
         }
         const bool vertex = stage->sw_stage == Shader::SwStage::Vertex;
-        if (!vertex && stage->sw_stage != Shader::SwStage::Fragment) {
+        std::span<const u32> ud;
+        switch (stage->sw_stage) {
+        case Shader::SwStage::Vertex:
+            ud = e.vs_ud;
+            break;
+        case Shader::SwStage::Fragment:
+            ud = e.ps_ud;
+            break;
+        case Shader::SwStage::TessellationControl:
+            ud = e.aux_ud[0];
+            break;
+        case Shader::SwStage::TessellationEval:
+            ud = e.aux_ud[1];
+            break;
+        case Shader::SwStage::Geometry:
+            ud = e.aux_ud[2];
+            break;
+        default:
             return false;
         }
-        const std::span<const u32> ud = vertex ? std::span<const u32>(e.vs_ud) : std::span<const u32>(e.ps_ud);
         const u32 st = u32(stage->sw_stage);
         const auto& summary = e.pipeline->GetV2StageSummary(st);
         const u32 mask = u32(e.pipeline->ReadyRootMask(st)) | summary.pending_read_mask;
@@ -325,6 +342,21 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
     e.pipeline = &pipeline;
     e.vs_ud = vs_ud;
     e.ps_ud = ps_ud;
+    if (pipeline.IsMultiStageReady()) {
+        constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
+            {Shader::SwStage::TessellationControl, 0u},
+            {Shader::SwStage::TessellationEval, 1u},
+            {Shader::SwStage::Geometry, 2u},
+        }};
+        for (const auto& [sw, aux] : kAuxMap) {
+            e.aux_ud[aux] = {};
+            if (const Shader::Info* st = pipeline.GetStages()[u32(sw)]) {
+                const auto src = st->UserData();
+                std::copy_n(src.begin(), std::min(e.aux_ud[aux].size(), src.size()),
+                            e.aux_ud[aux].begin());
+            }
+        }
+    }
     // Before the entry is published: a ring overflow raises `unknown` to the newest tick noted,
     // which must cover every entry it may have lost.
     u64 max = s.max_noted.load(std::memory_order_relaxed);
