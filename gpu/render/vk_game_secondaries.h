@@ -67,6 +67,7 @@ enum class AbortReason : u32 {
     Submission,  ///< a submission was requested inside the pass
     PendingOps,  ///< deferred operations (dead images/buffers) had to run
     Ordered,     ///< an ordered task (a copy or a fence signal)
+    Transfer,    ///< a buffer/image transfer or a barrier inside the pass
     Count,
 };
 

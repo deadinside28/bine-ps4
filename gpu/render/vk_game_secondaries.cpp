@@ -50,6 +50,7 @@ const char* ReasonName(AbortReason reason) noexcept {
     case AbortReason::Submission: return "submission";
     case AbortReason::PendingOps: return "pending ops";
     case AbortReason::Ordered: return "ordered task";
+    case AbortReason::Transfer: return "transfer";
     case AbortReason::Count: break;
     }
     return "?";
