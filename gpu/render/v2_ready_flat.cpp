@@ -1,0 +1,401 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/v2_ready_flat.h"
+
+#include <array>
+#include <cstring>
+#include <memory>
+#include <utility>
+
+#include "buffers/buffer_cache.h"
+#include "gcn/sharps.h"
+#include "layer/bblayer_gpu_memory.h"
+#include "render/pipeline.h"
+#include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
+#include "render/v2_ready.h"
+#include "shader/abi_v2/ready.h"
+#include "shim/bbport_toggles.h"
+
+namespace Vulkan::V2Ready {
+namespace {
+using Shader::AbiV2::ReadyFlatArgs;
+using Shader::AbiV2::ReadyFlatBufferSlot;
+
+constexpr u32 RowBytes = sizeof(ReadyFlatArgs);
+constexpr u32 RowAlign = 64;
+constexpr u32 SlabRows = 128;
+constexpr u32 SlabBytes = RowBytes * SlabRows;
+/// The window a small range is resolved in. Root SRTs and constant buffers are bump allocations
+/// of a few dozen bytes in one large source; resolving their whole 1 MiB window once turns
+/// thousands of per-allocation resolutions into one per window.
+constexpr u64 WindowBytes = u64{1} << 20;
+constexpr u32 WindowSets = 256; ///< two-way: 512 windows
+constexpr u32 LargeSets = 128;  ///< two-way: 256 exact ranges for V# buffers above a window
+static_assert(sizeof(ReadyFlatArgs) == 512);
+static_assert((SlabBytes % RowAlign) == 0);
+
+/// The layer counters that change what a resolution answers: a promotion/demotion
+/// (BufferCache::LayerGeneration), a mirror block made valid or invalid
+/// (GpuMemory::ValidVersion), a source added or removed (SourceVersion) and a Ready invalidation
+/// (unmap, table drop).
+struct ResolveKey {
+    u64 layer = 0;
+    u64 valid = 0;
+    u64 source = 0;
+    u64 inv = 0;
+};
+
+/// One cached answer for a guest range while nothing moved. A non-zero `bda` covers
+/// [base, end) contiguously, so a request inside it is `bda + (va - base)`; a zero `bda` is an
+/// exact range the layer could not resolve whole (any request inside it stays on the page-table
+/// reader, which is always correct).
+struct RangeEntry {
+    u64 base = 0; ///< 0: empty (a resolved guest range never starts at 0)
+    u64 end = 0;
+    u64 bda = 0;
+    u64 layer = 0;
+    u64 valid = 0;
+    u64 source = 0;
+    u64 inv = 0;
+
+    [[nodiscard]] bool Live(const ResolveKey& key) const noexcept {
+        return base != 0 && layer == key.layer && valid == key.valid &&
+               source == key.source && inv == key.inv;
+    }
+    [[nodiscard]] bool Holds(u64 va, u64 size, const ResolveKey& key) const noexcept {
+        return Live(key) && va >= base && va <= end && size <= end - va;
+    }
+};
+
+/// One 2-way cache. Windows and exact large ranges have their own instance so the bump
+/// allocations of a frame cannot evict the static V# buffers (and the other way around).
+struct RangeSet {
+    std::array<RangeEntry, 2 * WindowSets> entries;
+    std::array<RangeEntry*, 2> mru{};
+};
+
+void Promote(RangeSet& set, RangeEntry* entry) noexcept {
+    if (set.mru[0] == entry) {
+        return;
+    }
+    if (set.mru[1] == entry) {
+        std::swap(set.mru[0], set.mru[1]);
+        return;
+    }
+    set.mru[1] = set.mru[0];
+    set.mru[0] = entry;
+}
+
+RangeSet& CacheOf(std::unique_ptr<RangeSet>& cache) {
+    if (!cache) {
+        cache = std::make_unique<RangeSet>();
+    }
+    return *cache;
+}
+
+bool CacheLookup(RangeSet& set, u32 index, u64 va, u64 size, const ResolveKey& key,
+                 u64& bda) noexcept {
+    for (RangeEntry* entry : set.mru) {
+        if (entry != nullptr && entry->Holds(va, size, key)) {
+            bda = entry->bda != 0 ? entry->bda + (va - entry->base) : 0;
+            Promote(set, entry);
+            return true;
+        }
+    }
+    RangeEntry* ways = &set.entries[2 * index];
+    for (u32 way = 0; way < 2; ++way) {
+        if (ways[way].Holds(va, size, key)) {
+            bda = ways[way].bda != 0 ? ways[way].bda + (va - ways[way].base) : 0;
+            Promote(set, &ways[way]);
+            return true;
+        }
+    }
+    return false;
+}
+
+void CacheStore(RangeSet& set, u32 index, const ResolveKey& key, u64 base, u64 end,
+                u64 bda) noexcept {
+    RangeEntry* ways = &set.entries[2 * index];
+    RangeEntry* victim = &ways[0];
+    if (!ways[0].Live(key)) {
+        victim = &ways[0];
+    } else if (!ways[1].Live(key)) {
+        victim = &ways[1];
+    } else if (set.mru[0] == &ways[0]) {
+        victim = &ways[1];
+    }
+    *victim = RangeEntry{.base = base,
+                         .end = end,
+                         .bda = bda,
+                         .layer = key.layer,
+                         .valid = key.valid,
+                         .source = key.source,
+                         .inv = key.inv};
+    Promote(set, victim);
+}
+
+/// One thread's bump allocation of rows out of a 64 KiB stream-ring slab. A row is never handed
+/// out twice: a draw recorded now may run long after the next one is recorded, so reusing its row
+/// would let a later write change what the queued draw reads. The slab is dropped when it is full
+/// and the next draw carves a new one; the ring's section holds the old one until the GPU is done
+/// with the draws that read it.
+struct ThreadState {
+    u8* data = nullptr;
+    u64 offset = 0;
+    u64 base_bda = 0;
+    /// The ring lap the slab was carved in and the submission tick of its rows' newest user.
+    /// Touch extends the slab's section hold when a later draw of the same slab lands in a
+    /// newer tick, so a lap wrap cannot reuse memory a queued draw still reads.
+    u64 lap = 0;
+    u64 tick = 0;
+    u32 rows = 0;
+    std::unique_ptr<RangeSet> windows;
+    std::unique_ptr<RangeSet> large;
+};
+
+thread_local std::unique_ptr<ThreadState> thread_state;
+
+u64 RangeKey(VAddr va, u64 size) noexcept {
+    return (va * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
+}
+
+ResolveKey CurrentKey(VideoCore::BufferCache& buffer_cache) noexcept {
+    const auto& memory = BbLayer::GpuMemory::Get();
+    return ResolveKey{
+        .layer = buffer_cache.LayerGeneration(),
+        .valid = memory.ValidVersion(),
+        .source = memory.SourceVersion(),
+        .inv = V2Ready::InvalidationEpoch(),
+    };
+}
+
+/// The device address of [va, va + size) when one source holds it whole; 0 otherwise.
+u64 ResolveExact(VAddr va, u64 size) noexcept {
+    const BbLayer::Resolution resolution = BbLayer::GpuMemory::Get().Resolve(va, size);
+    if (resolution.kind == BbLayer::Resolution::Kind::Mirror) {
+        // Resolve's span points into the layer's mirror map; another thread may merge or drop
+        // that mirror before the pointer is read. MirrorAt returns a copy under the layer's lock;
+        // a mirror that no longer covers the range leaves the page-table reader (0).
+        const auto mirror = BbLayer::GpuMemory::Get().MirrorAt(va);
+        if (mirror && va >= mirror->base && va + size <= mirror->base + mirror->size &&
+            mirror->device_address != 0) {
+            return mirror->device_address + (va - mirror->base);
+        }
+        return 0;
+    }
+    if (resolution.kind == BbLayer::Resolution::Kind::InPlace &&
+        resolution.span.source != nullptr && resolution.span.source->device_address != 0) {
+        // A guest source stays allocated when its owner goes (RemoveGuestSource keeps the record),
+        // so its device address is safe to read from the span.
+        return resolution.span.source->device_address + resolution.span.offset;
+    }
+    return 0;
+}
+
+/// This draw's resolution state: the layer version read once, and the counters bumped once at
+/// the end (the recording thread is hot; a per-rich-resolution atomic would cost more than the
+/// lookup).
+struct RowContext {
+    ResolveKey key;
+    u32 roots = 0;
+    u32 vsharp = 0;
+    u32 hits = 0;
+};
+
+/// The device address of [va, va + size): a window one source holds whole (any request inside it
+/// is the window's BDA plus the offset), an exact answer for a larger V#, or 0 when nothing holds
+/// it whole (the read keeps the page-table reader).
+u64 ResolveBda(RowContext& ctx, VAddr va, u64 size) noexcept {
+    if (va == 0 || size == 0) {
+        return 0;
+    }
+    ThreadState& t = *thread_state;
+    const bool large = size > WindowBytes;
+    RangeSet& cache = CacheOf(large ? t.large : t.windows);
+    const u32 index = large ? u32((RangeKey(va, size) >> 57) & (LargeSets - 1))
+                            : u32((va >> 20) & (WindowSets - 1));
+    u64 bda = 0;
+    if (CacheLookup(cache, index, va, size, ctx.key, bda)) {
+        ++ctx.hits;
+        return bda;
+    }
+    if (!large) {
+        const u64 window = va & ~(WindowBytes - 1);
+        // A request that crosses the window edge is rare (an allocation on a 1 MiB boundary);
+        // resolve it exactly instead of splitting it.
+        if (va + size <= window + WindowBytes) {
+            const u64 window_bda = ResolveExact(window, WindowBytes);
+            if (window_bda != 0) {
+                CacheStore(cache, index, ctx.key, window, window + WindowBytes, window_bda);
+                return window_bda + (va - window);
+            }
+            // A 1 MiB window that straddles a partial mirror or chunk still holds whole 64 KiB
+            // blocks: caching the block covers the bump allocations inside it without re-probing
+            // the 1 MiB window on every draw.
+            constexpr u64 BlockBytes = u64{64} << 10;
+            const u64 block = va & ~(BlockBytes - 1);
+            if (va + size <= block + BlockBytes) {
+                const u64 block_bda = ResolveExact(block, BlockBytes);
+                if (block_bda != 0) {
+                    CacheStore(cache, index, ctx.key, block, block + BlockBytes, block_bda);
+                    return block_bda + (va - block);
+                }
+            }
+        }
+    }
+    bda = ResolveExact(va, size);
+    CacheStore(cache, index, ctx.key, va, va + size, bda);
+    return bda;
+}
+
+/// The guest pointer a user-data root pair names, as a 40-bit address (the module's mask).
+VAddr RootAddress(std::span<const u32> ud, u32 root) noexcept {
+    if (root + 1 >= ud.size()) {
+        return 0;
+    }
+    return (u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFull;
+}
+
+void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
+               std::span<u64> out) noexcept {
+    const u16 mask = pipeline.ReadyRootMask(stage);
+    const auto bytes = pipeline.ReadyRootBytes(stage);
+    if (mask == 0 || bytes.empty()) {
+        return;
+    }
+    for (u32 root = 0; root < out.size() && root < bytes.size(); ++root) {
+        if ((mask & (1u << root)) == 0 || bytes[root] == 0) {
+            continue;
+        }
+        out[root] = ResolveBda(ctx, RootAddress(ud, root), bytes[root]);
+        if (out[root] != 0) {
+            ++ctx.roots;
+        }
+    }
+}
+
+void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
+                std::span<ReadyFlatBufferSlot> out) noexcept {
+    for (const auto& descriptor : pipeline.V2Descriptors(stage)) {
+        if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+            continue;
+        }
+        const u32 slot = descriptor.table_index;
+        if (slot >= out.size()) {
+            continue;
+        }
+        std::array<u32, 8> words{};
+        if (!V2BindTables::Resolve(descriptor, ud, words)) {
+            continue;
+        }
+        Gcn::Buffer sharp;
+        std::memcpy(&sharp, words.data(), sizeof(sharp));
+        const u64 size = sharp.GetSize();
+        if (size == 0 || size > BbLayer::WholeLimit) {
+            continue;
+        }
+        const u32 resolved_dwords = static_cast<u32>(std::min<u64>(size >> 2, 0xFFFFFFull));
+        if (resolved_dwords == 0) {
+            continue;
+        }
+        const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, size);
+        if (bda == 0) {
+            continue;
+        }
+        ReadyFlatBufferSlot& slot_out = out[slot];
+        slot_out.bda_lo = u32(bda);
+        slot_out.bda_hi = u32(bda >> 32);
+        slot_out.d0 = words[0];
+        // Low 8 address bits in 0..7; resolved dword count (non-zero = filled) in 8..31.
+        slot_out.d1_tag = (words[1] & 0xFFu) | (resolved_dwords << 8);
+        ++ctx.vsharp;
+    }
+}
+
+/// A row of this thread's slab, or null when the ring has no room (the draw then keeps the
+/// page-table reader). `offset` is the row's byte offset in the stream buffer.
+u8* CarveRow(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offset) noexcept {
+    if (!thread_state) {
+        thread_state = std::make_unique<ThreadState>();
+    }
+    ThreadState& t = *thread_state;
+    VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
+    if (t.data != nullptr && t.rows < SlabRows && t.tick != current_tick) {
+        // The rows carved before this tick were committed in an older submission. If the ring
+        // wrapped since, the slab may already belong to another allocation and Touch refuses.
+        if (!stream.Touch(t.offset, SlabBytes, t.lap, current_tick)) {
+            t.data = nullptr;
+        } else {
+            t.tick = current_tick;
+        }
+    }
+    if (t.data == nullptr || t.rows == SlabRows) {
+        // A full ring waits for the GPU here (once per 128 draws); a refused wait would silently
+        // turn the flat path off for the rest of the session, so the wait is allowed.
+        const auto [data, slab_offset] = stream.Map(SlabBytes, RowAlign, true);
+        if (data == nullptr) {
+            return nullptr;
+        }
+        // Commit closes the Map's thread-local range at once; the per-row Flush below publishes
+        // the bytes actually written (a no-op on coherent memory).
+        stream.Commit();
+        t.data = data;
+        t.offset = slab_offset;
+        t.base_bda = stream.BufferDeviceAddress() + slab_offset;
+        t.lap = stream.Lap();
+        t.tick = current_tick;
+        t.rows = 0;
+    }
+    const u32 row = t.rows++;
+    offset = t.offset + u64(row) * RowBytes;
+    return t.data + u64(row) * RowBytes;
+}
+} // namespace
+
+u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                   std::span<const u32> vs_ud, std::span<const u32> ps_ud, u64 current_tick) {
+    if (!FlatRootsUsable()) {
+        return 0;
+    }
+    if (!thread_state) {
+        // ResolveBda caches per thread, and the row is filled before a slab is carved.
+        thread_state = std::make_unique<ThreadState>();
+    }
+    const u32 vertex = u32(Shader::SwStage::Vertex);
+    const u32 fragment = u32(Shader::SwStage::Fragment);
+    // The row is built on the stack and copied to the stream ring in one go: the ring is WC
+    // memory, where a field-by-field write would flush partial cache lines per root and V#.
+    ReadyFlatArgs local{};
+    RowContext ctx{.key = CurrentKey(buffer_cache)};
+    FillRoots(ctx, pipeline, vertex, vs_ud, local.vs_root_bda);
+    FillRoots(ctx, pipeline, fragment, ps_ud, local.ps_root_bda);
+    FillVSharp(ctx, pipeline, vertex, vs_ud, local.vs_vsharp);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, local.ps_vsharp);
+    if (ctx.hits != 0) {
+        BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
+    }
+    if (ctx.roots != 0) {
+        BbStats::v2_ready_flat_roots.fetch_add(ctx.roots, std::memory_order_relaxed);
+    }
+    if (ctx.vsharp != 0) {
+        BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
+    }
+    if (ctx.roots == 0 && ctx.vsharp == 0) {
+        // Nothing to read flat: a zero row BDA leaves every root and V# on the page-table reader,
+        // exactly like a row of zeros would, so the carve and the push block can be skipped.
+        BbStats::v2_ready_flat_empty.fetch_add(1u, std::memory_order_relaxed);
+        return 0;
+    }
+    u64 offset = 0;
+    u8* row = CarveRow(buffer_cache, current_tick, offset);
+    if (row == nullptr) {
+        return 0;
+    }
+    std::memcpy(row, &local, sizeof(local));
+    VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
+    stream.Flush(offset, RowBytes);
+    BbStats::v2_ready_flat_rows.fetch_add(1u, std::memory_order_relaxed);
+    return stream.BufferDeviceAddress() + offset;
+}
+} // namespace Vulkan::V2Ready
