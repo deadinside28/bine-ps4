@@ -574,6 +574,20 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // BB_DYNAMIC_STATE_ALWAYS=1 (diagnostics): all dynamic state again at every draw.
     static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
     const bool pass_starts = scheduler.WillBeginRendering(draw_state);
+    if (ctx.gpu_prep.enabled) {
+        // BB_V2_GPU_FLAT_PREP must dispatch after PreparePass (the page/image/sampler tables it
+        // reads are published) and before BeginRendering: a compute dispatch inside an open
+        // render pass is invalid. A pass that only ends in the call below therefore takes the
+        // host-row fallback, as does every draw after the pass's first one.
+        if (pass_starts && !scheduler.IsRendering() && pipeline != nullptr) {
+            if (!V2Ready::GpuPrepDispatch(*this, scheduler, pipeline->IsMultiStageReady(),
+                                          ctx.gpu_prep)) {
+                ctx.gpu_prep.gpu = false;
+            }
+        } else {
+            ctx.gpu_prep.gpu = false;
+        }
+    }
     if (pass_starts && v2_jitter_shader && V2JitterShader::Enabled()) {
         const auto& jregs = Regs();
         const auto& jctl = jregs.viewport_control;

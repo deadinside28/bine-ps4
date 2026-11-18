@@ -876,6 +876,29 @@ bool ReadyGeomTessWanted() {
     return on;
 }
 
+bool ReadyGpuFlatPrepWanted() {
+    static const bool on = [] {
+        if (!ReadyWanted()) {
+            return false;
+        }
+        const char* value = bb_env("BB_V2_GPU_FLAT_PREP");
+        return value != nullptr && (std::strcmp(value, "1") == 0 ||
+                                    std::strcmp(value, "verify") == 0);
+    }();
+    return on;
+}
+
+bool ReadyGpuFlatPrepVerify() {
+    static const bool on = [] {
+        if (!ReadyGpuFlatPrepWanted()) {
+            return false;
+        }
+        const char* value = bb_env("BB_V2_GPU_FLAT_PREP");
+        return value != nullptr && std::strcmp(value, "verify") == 0;
+    }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {

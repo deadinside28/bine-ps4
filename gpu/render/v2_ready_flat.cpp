@@ -358,10 +358,11 @@ u8* CarveRows(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offse
 }
 } // namespace
 
-u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
-                   std::span<const u32> vs_ud, std::span<const u32> ps_ud, u64 current_tick) {
+bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                   std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                   Shader::AbiV2::ReadyFlatArgs& out) noexcept {
     if (!FlatRootsUsable()) {
-        return 0;
+        return false;
     }
     if (!thread_state) {
         // ResolveBda caches per thread, and the row is filled before a slab is carved.
@@ -369,14 +370,12 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     }
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
-    // The row is built on the stack and copied to the stream ring in one go: the ring is WC
-    // memory, where a field-by-field write would flush partial cache lines per root and V#.
-    ReadyFlatArgs local{};
+    out = {};
     RowContext ctx{.key = CurrentKey(buffer_cache)};
-    FillRoots(ctx, pipeline, vertex, vs_ud, local.vs_root_bda);
-    FillRoots(ctx, pipeline, fragment, ps_ud, local.ps_root_bda);
-    FillVSharp(ctx, pipeline, vertex, vs_ud, local.vs_vsharp);
-    FillVSharp(ctx, pipeline, fragment, ps_ud, local.ps_vsharp);
+    FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda);
+    FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda);
+    FillVSharp(ctx, pipeline, vertex, vs_ud, out.vs_vsharp);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, out.ps_vsharp);
     if (ctx.hits != 0) {
         BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
     }
@@ -386,7 +385,18 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     if (ctx.vsharp != 0) {
         BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
     }
-    if (ctx.roots == 0 && ctx.vsharp == 0) {
+    return ctx.roots != 0 || ctx.vsharp != 0;
+}
+
+u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                   std::span<const u32> vs_ud, std::span<const u32> ps_ud, u64 current_tick) {
+    if (!FlatRootsUsable()) {
+        return 0;
+    }
+    // The row is built on the stack and copied to the stream ring in one go: the ring is WC
+    // memory, where a field-by-field write would flush partial cache lines per root and V#.
+    ReadyFlatArgs local{};
+    if (!BuildFlatArgs(buffer_cache, pipeline, vs_ud, ps_ud, local)) {
         // Nothing to read flat: a zero row BDA leaves every root and V# on the page-table reader,
         // exactly like a row of zeros would, so the carve and the push block can be skipped.
         BbStats::v2_ready_flat_empty.fetch_add(1u, std::memory_order_relaxed);
@@ -430,29 +440,28 @@ bool ReserveMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, u64 current_
     return true;
 }
 
-u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
-                              std::span<const u32> vs_ud, std::span<const u32> ps_ud,
-                              const AuxIndexBlock& aux_index,
-                              const ReservedFlatRow& reserved) noexcept {
-    if (reserved.data == nullptr || reserved.bda == 0 || reserved.rows == 0) {
-        return 0;
+bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                             std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                             const AuxIndexBlock& aux_index,
+                             Shader::AbiV2::ReadyMultiStageFlatArgs& out) noexcept {
+    if (!FlatRootsUsable()) {
+        return false;
     }
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
-    using Shader::AbiV2::ReadyMultiStageFlatArgs;
-    ReadyMultiStageFlatArgs local{};
-    for (u32 s = 0; s < local.aux.size(); ++s) {
-        local.aux[s].image_index = aux_index.aux[s].image;
-        local.aux[s].sampler_index = aux_index.aux[s].sampler;
+    out = {};
+    for (u32 s = 0; s < out.aux.size(); ++s) {
+        out.aux[s].image_index = aux_index.aux[s].image;
+        out.aux[s].sampler_index = aux_index.aux[s].sampler;
     }
     RowContext ctx{.key = CurrentKey(buffer_cache)};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
-    FillRoots(ctx, pipeline, vertex, vs_ud, local.base.vs_root_bda);
-    FillRoots(ctx, pipeline, fragment, ps_ud, local.base.ps_root_bda);
-    FillVSharp(ctx, pipeline, vertex, vs_ud, local.base.vs_vsharp);
-    FillVSharp(ctx, pipeline, fragment, ps_ud, local.base.ps_vsharp);
+    FillRoots(ctx, pipeline, vertex, vs_ud, out.base.vs_root_bda);
+    FillRoots(ctx, pipeline, fragment, ps_ud, out.base.ps_root_bda);
+    FillVSharp(ctx, pipeline, vertex, vs_ud, out.base.vs_vsharp);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, out.base.ps_vsharp);
 
     constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
         {Shader::SwStage::TessellationControl, Shader::AbiV2::ReadyAuxSlotHull},
@@ -464,7 +473,7 @@ u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
         if (stage == nullptr) {
             continue;
         }
-        auto& dst = local.aux[aux_slot];
+        auto& dst = out.aux[aux_slot];
         const auto src_ud = stage->UserData();
         std::copy_n(src_ud.begin(), std::min(dst.ud.size(), src_ud.size()), dst.ud.begin());
         FillRoots(ctx, pipeline, u32(sw), dst.ud, dst.root_bda);
@@ -478,6 +487,21 @@ u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
     }
     if (ctx.vsharp != 0) {
         BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                              std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                              const AuxIndexBlock& aux_index,
+                              const ReservedFlatRow& reserved) noexcept {
+    if (reserved.data == nullptr || reserved.bda == 0 || reserved.rows == 0) {
+        return 0;
+    }
+    using Shader::AbiV2::ReadyMultiStageFlatArgs;
+    ReadyMultiStageFlatArgs local{};
+    if (!BuildMultiStageFlatArgs(buffer_cache, pipeline, vs_ud, ps_ud, aux_index, local)) {
+        return 0;
     }
     std::memcpy(reserved.data, &local, sizeof(local));
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();

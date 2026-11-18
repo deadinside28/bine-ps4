@@ -42,6 +42,23 @@ struct ReservedFlatRow {
     u32 rows = 0;
 };
 
+/// Fills one ReadyFlatArgs value (roots and V# slots) in ordinary memory, with no stream-ring
+/// carve. Returns false when the draw has no resolvable root and no V# slot (a row of zeros is
+/// equivalent to no row). Used by BB_V2_GPU_FLAT_PREP for the CPU reference row and the host
+/// fallback row; RecordFlatArgs below uses the same fill.
+[[nodiscard]] bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                                 std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                                 Shader::AbiV2::ReadyFlatArgs& out) noexcept;
+
+/// The multistage variant: fills ReadyMultiStageFlatArgs (base + HS/DS/GS aux blocks) in
+/// ordinary memory, including the aux user data and T#/S# indices.
+[[nodiscard]] bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache,
+                                           const Pipeline& pipeline,
+                                           std::span<const u32> vs_ud,
+                                           std::span<const u32> ps_ud,
+                                           const AuxIndexBlock& aux_index,
+                                           Shader::AbiV2::ReadyMultiStageFlatArgs& out) noexcept;
+
 /// Fills and publishes this draw's ReadyFlatArgs row, returning its device address (0: the draw
 /// needs no row - no root and no V# of either stage - or the device cannot push the block). Rows
 /// are unique for the life of the ring section, so a later draw never rewrites bytes a queued

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2: GPU-side "ready" draw state manager (BB_V2_READY).
 #include "render/v2_ready.h"
+#include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_ce.h"
 
 #include <algorithm>
@@ -40,6 +41,7 @@
 #include "resources/ready_value_epoch.h"
 #include "resources/ready_value_registry.h"
 #include "shader/abi_v2/ready.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/info.h"
 #include "shader/profile.h"
 #include "shim/bb_env.h"
@@ -129,6 +131,10 @@ struct State {
     u32 image_sets = ReadyImageSets;
     u32 sampler_sets = ReadySamplerSets;
     bool context_unavailable = false;
+    bool gpu_flat_usable = false;
+    /// BB_V2_GPU_FLAT_PREP: the compute prep's verify control buffer; binding 4 is rewritten with
+    /// every Set 2 reallocation, when the descriptor set itself changes.
+    const VideoCore::Buffer* gpu_prep_control = nullptr;
     bool dirty_any = false;
     bool epoch_dirty = false;
     bool mask_dirty = false;
@@ -652,15 +658,19 @@ vk::DescriptorSet AllocateReadySetLocked(State& s, vk::Device device, vk::Descri
 void UpdateSet4Bindings(vk::Device device, vk::DescriptorSet dst_set,
                         const VideoCore::Buffer* pt_buf, const VideoCore::Buffer* img_buf,
                         const VideoCore::Buffer* smp_buf, const VideoCore::Buffer* ctrl_buf,
-                        u64 img_bytes, u64 smp_bytes) {
-    const std::array<vk::DescriptorBufferInfo, 4> buf_infos{{
+                        u64 img_bytes, u64 smp_bytes,
+                        const VideoCore::Buffer* gpu_prep_ctrl = nullptr) {
+    const std::array<vk::DescriptorBufferInfo, 5> buf_infos{{
         {.buffer = pt_buf->Handle(), .offset = 0, .range = pt_buf->SizeBytes() / 2},
         {.buffer = img_buf->Handle(), .offset = 0, .range = img_bytes},
         {.buffer = smp_buf->Handle(), .offset = 0, .range = smp_bytes},
         {.buffer = ctrl_buf->Handle(), .offset = 0, .range = sizeof(ReadyControlBuffer)},
+        {.buffer = gpu_prep_ctrl != nullptr ? gpu_prep_ctrl->Handle() : ctrl_buf->Handle(),
+         .offset = 0,
+         .range = sizeof(ReadyGpuPrepControl)},
     }};
-    std::array<vk::WriteDescriptorSet, 4> writes{};
-    for (u32 i = 0; i < 4; ++i) {
+    std::array<vk::WriteDescriptorSet, 5> writes{};
+    for (u32 i = 0; i < 5; ++i) {
         writes[i] = vk::WriteDescriptorSet{
             .dstSet = dst_set,
             .dstBinding = i,
@@ -674,6 +684,23 @@ void UpdateSet4Bindings(vk::Device device, vk::DescriptorSet dst_set,
 }
 
 } // namespace
+
+void SetGpuPrepControl(const VideoCore::Buffer* buffer) noexcept {
+    if (!Available() || buffer == nullptr) {
+        return;
+    }
+    const vk::DescriptorBufferInfo info{
+        .buffer = buffer->Handle(), .offset = 0, .range = sizeof(ReadyGpuPrepControl)};
+    const vk::WriteDescriptorSet write{
+        .dstSet = state->set,
+        .dstBinding = Shader::AbiV2::ReadyGpuPrepControlBinding,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = vk::DescriptorType::eStorageBuffer,
+        .pBufferInfo = &info,
+    };
+    state->instance->GetDevice().updateDescriptorSets(write, {});
+}
 
 void NotePassEnd(void* caller) noexcept {
     NotePassEndImpl(caller);
@@ -864,6 +891,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         IndexRequested() && instance.MaxPushConstants() >= Shader::AbiV2::ReadyIndexPushBytes;
     created->flat_usable = created->index_usable && ShaderV2::ReadyFlatRootsWanted() &&
                            instance.MaxPushConstants() >= Shader::AbiV2::ReadyFlatPushBytes;
+    created->gpu_flat_usable = created->flat_usable && ShaderV2::ReadyGpuFlatPrepWanted();
     if (ShaderV2::ReadyFlatRootsWanted() && !created->flat_usable) {
         std::printf("V2 ready: flat roots off (index=%d, maxPushConstantsSize %u < %u)\n",
                     int(created->index_usable), instance.MaxPushConstants(),
@@ -887,10 +915,12 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     }
 
     const vk::ShaderStageFlags ready_stages =
-        ShaderV2::ReadyGeomTessWanted()
-            ? AllGraphicsStageBits
-            : (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment);
-    const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
+        (ShaderV2::ReadyGeomTessWanted()
+             ? AllGraphicsStageBits
+             : (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment)) |
+        (ShaderV2::ReadyGpuFlatPrepWanted() ? vk::ShaderStageFlagBits::eCompute
+                                             : vk::ShaderStageFlags{});
+    const std::array<vk::DescriptorSetLayoutBinding, 5> bindings{{
         {.binding = ReadyPageTableBinding,
          .descriptorType = vk::DescriptorType::eStorageBuffer,
          .descriptorCount = 1,
@@ -907,6 +937,13 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
          .descriptorType = vk::DescriptorType::eStorageBuffer,
          .descriptorCount = 1,
          .stageFlags = ready_stages},
+        // BB_V2_GPU_FLAT_PREP: the compute prep's verify counters; a graphics module has no such
+        // binding, and the binding stays declared (with a placeholder descriptor) when the flag
+        // is off.
+        {.binding = ReadyGpuPrepControlBinding,
+         .descriptorType = vk::DescriptorType::eStorageBuffer,
+         .descriptorCount = 1,
+         .stageFlags = vk::ShaderStageFlagBits::eCompute},
     }};
     {
         auto [res, layout] = device.createDescriptorSetLayoutUnique({
@@ -923,7 +960,9 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         *created->layout,
     };
     const vk::PushConstantRange push_range{
-        .stageFlags = AllGraphicsStageBits,
+        .stageFlags = AllGraphicsStageBits |
+                      (ShaderV2::ReadyGpuFlatPrepWanted() ? vk::ShaderStageFlagBits::eCompute
+                                                         : vk::ShaderStageFlags{}),
         .offset = 0,
         .size = created->flat_usable
                     ? u32(Shader::AbiV2::ReadyFlatPushBytes)
@@ -988,6 +1027,12 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     created->backed_memo = std::make_unique<std::atomic<u64>[]>(State::kBackedMemoSlots);
     created->ready = true;
     state = created.release();
+    if (state->gpu_flat_usable) {
+        state->gpu_flat_usable =
+            GpuPrepInitialize(instance, scheduler, *state->layout, state->zero_bda);
+        state->gpu_prep_control =
+            state->gpu_flat_usable ? GpuPrepControlBuffer() : nullptr;
+    }
     Scheduler::SetPassEndObserver(+[](void* caller) { NotePassEnd(caller); });
 
     static const bool atexit_reg = [] {
@@ -1030,6 +1075,14 @@ bool FlatRootsRequested() noexcept {
 
 bool FlatRootsUsable() noexcept {
     return Available() && state->flat_usable;
+}
+
+bool GpuFlatPrepRequested() noexcept {
+    return ShaderV2::ReadyGpuFlatPrepWanted();
+}
+
+bool GpuFlatPrepUsable() noexcept {
+    return Available() && state->gpu_flat_usable;
 }
 
 bool IndexOnWorkersWanted() noexcept {
@@ -1251,6 +1304,9 @@ void Shutdown() noexcept {
     if (state == nullptr) {
         return;
     }
+    // BB_V2_GPU_FLAT_PREP: the compute prep's buffers, pipeline and pipeline layout must be gone
+    // before the Ready pipeline layout and the device that own them.
+    GpuPrepShutdown();
     if (state->ready && state->scheduler != nullptr && ShaderV2::ReadyVerifyWanted()) {
         state->scheduler->Finish();
         (void)HarvestVerifyMisses();
@@ -1527,7 +1583,7 @@ bool FlushDirtyTables(bool inside_pass) {
         VideoCore::Buffer* pt_buf = s.buffer_cache->GetBdaPageTableBuffer();
         UpdateSet4Bindings(device, s.set, pt_buf, s.image_table_buffer.get(),
                            s.sampler_table_buffer.get(), s.control_buffer.get(), image_bytes,
-                           sampler_bytes);
+                           sampler_bytes, s.gpu_prep_control);
         s.image_table_needs_realloc = false;
         s.sampler_table_needs_realloc = false;
     }
@@ -1825,6 +1881,9 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
         s.image_tags[slot] = {};
         s.dirty_image_buckets[slot / ReadyImageWays] = 1;
     }
+    // BB_V2_GPU_FLAT_PREP: only a real mirror removal can make a compute lookup miss an entry the
+    // CPU reference still pushes; an image without slots must not keep the GPU path off.
+    GpuPrepNoteImageDeleted();
     s.image_refs.erase(found);
     s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
     // BB_V2_READY_TSHARP_INDEX: the GPU entries above are cleared without an epoch change, so
@@ -1978,6 +2037,11 @@ bool PreparePass(Rasterizer& rasterizer) {
     const u64 t2 = counters ? CpuNow() : 0;
     const bool flush_work = !step_gate || HasTableFlushWork();
     const bool flushed = flush_work ? FlushDirtyTables(false) : false;
+    if (flushed) {
+        // BB_V2_GPU_FLAT_PREP: the published tables now hold every mirror entry the deletion
+        // guard made the compute path avoid (a flush with no work publishes nothing).
+        GpuPrepNoteTablesPublished();
+    }
     const u64 t3 = counters ? CpuNow() : 0;
     // The barrier is the coarse-coherence contract of Ready writes: a page-table upload or a
     // shader write through the table must be visible before the next draw reads it.
@@ -2169,6 +2233,7 @@ void PrintPassTrace() {
 }
 
 void OnFrameBoundary(Rasterizer& rasterizer) {
+    GpuPrepFrameBoundaryReport();
     // The guest reuses command-buffer memory only after the GPU retired the frame that used it:
     // slices registered before this boundary age out of the arena contracts.
     BbGnmAdmitContracts::AdvanceEpoch();
@@ -2459,6 +2524,7 @@ void BumpInvalidationEpochForUnitTest() noexcept {
 }
 
 void PrintSummary() {
+    GpuPrepPrintSummary();
     if (!ShaderV2::ReadyWanted()) {
         return;
     }
