@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_ready_flat.h"
 
+#include <array>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 #include "buffers/buffer_cache.h"
 #include "gcn/sharps.h"
@@ -24,23 +26,117 @@ constexpr u32 RowBytes = sizeof(ReadyFlatArgs);
 constexpr u32 RowAlign = 64;
 constexpr u32 SlabRows = 128;
 constexpr u32 SlabBytes = RowBytes * SlabRows;
-constexpr u32 MemoSlots = 128;
+/// The window a small range is resolved in. Root SRTs and constant buffers are bump allocations
+/// of a few dozen bytes in one large source; resolving their whole 1 MiB window once turns
+/// thousands of per-allocation resolutions into one per window.
+constexpr u64 WindowBytes = u64{1} << 20;
+constexpr u32 WindowSets = 256; ///< two-way: 512 windows
+constexpr u32 LargeSets = 128;  ///< two-way: 256 exact ranges for V# buffers above a window
 static_assert(sizeof(ReadyFlatArgs) == 512);
 static_assert((SlabBytes % RowAlign) == 0);
 
-/// A guest range's device address while nothing moved. The key carries every counter the layer
-/// bumps when a resolution may change: a promotion/demotion (BufferCache::LayerGeneration), a
-/// mirror block made valid or invalid (GpuMemory::ValidVersion), a source added or removed
-/// (SourceVersion) and a Ready invalidation (unmap, table drop).
-struct MemoEntry {
-    u64 va = 0;
-    u64 size = 0;
+/// The layer counters that change what a resolution answers: a promotion/demotion
+/// (BufferCache::LayerGeneration), a mirror block made valid or invalid
+/// (GpuMemory::ValidVersion), a source added or removed (SourceVersion) and a Ready invalidation
+/// (unmap, table drop).
+struct ResolveKey {
     u64 layer = 0;
     u64 valid = 0;
     u64 source = 0;
     u64 inv = 0;
-    u64 bda = 0;
 };
+
+/// One cached answer for a guest range while nothing moved. A non-zero `bda` covers
+/// [base, end) contiguously, so a request inside it is `bda + (va - base)`; a zero `bda` is an
+/// exact range the layer could not resolve whole (any request inside it stays on the page-table
+/// reader, which is always correct).
+struct RangeEntry {
+    u64 base = 0; ///< 0: empty (a resolved guest range never starts at 0)
+    u64 end = 0;
+    u64 bda = 0;
+    u64 layer = 0;
+    u64 valid = 0;
+    u64 source = 0;
+    u64 inv = 0;
+
+    [[nodiscard]] bool Live(const ResolveKey& key) const noexcept {
+        return base != 0 && layer == key.layer && valid == key.valid &&
+               source == key.source && inv == key.inv;
+    }
+    [[nodiscard]] bool Holds(u64 va, u64 size, const ResolveKey& key) const noexcept {
+        return Live(key) && va >= base && va <= end && size <= end - va;
+    }
+};
+
+/// One 2-way cache. Windows and exact large ranges have their own instance so the bump
+/// allocations of a frame cannot evict the static V# buffers (and the other way around).
+struct RangeSet {
+    std::array<RangeEntry, 2 * WindowSets> entries;
+    std::array<RangeEntry*, 2> mru{};
+};
+
+void Promote(RangeSet& set, RangeEntry* entry) noexcept {
+    if (set.mru[0] == entry) {
+        return;
+    }
+    if (set.mru[1] == entry) {
+        std::swap(set.mru[0], set.mru[1]);
+        return;
+    }
+    set.mru[1] = set.mru[0];
+    set.mru[0] = entry;
+}
+
+RangeSet& CacheOf(std::unique_ptr<RangeSet>& cache) {
+    if (!cache) {
+        cache = std::make_unique<RangeSet>();
+    }
+    return *cache;
+}
+
+bool CacheLookup(RangeSet& set, u32 index, u64 va, u64 size, const ResolveKey& key,
+                 u64& bda) noexcept {
+    for (RangeEntry* entry : set.mru) {
+        if (entry != nullptr && entry->Holds(va, size, key)) {
+            bda = entry->bda != 0 ? entry->bda + (va - entry->base) : 0;
+            Promote(set, entry);
+            return true;
+        }
+    }
+    RangeEntry* ways = &set.entries[2 * index];
+    for (u32 way = 0; way < 2; ++way) {
+        if (ways[way].Holds(va, size, key)) {
+            bda = ways[way].bda != 0 ? ways[way].bda + (va - ways[way].base) : 0;
+            Promote(set, &ways[way]);
+            return true;
+        }
+    }
+    return false;
+}
+
+void CacheStore(RangeSet& set, u32 index, const ResolveKey& key, u64 base, u64 end,
+                u64 bda) noexcept {
+    RangeEntry* ways = &set.entries[2 * index];
+    RangeEntry* victim = &ways[0];
+    for (u32 way = 0; way < 2; ++way) {
+        if (!ways[way].Live(key)) {
+            victim = &ways[way];
+            break;
+        }
+    }
+    // Both ways still answer for this version: replace the one the MRU fingers do not hold.
+    if (victim == &ways[0] && (set.mru[0] == &ways[0] || set.mru[1] == &ways[0])) {
+        victim = &ways[1];
+    }
+    *victim = RangeEntry{.base = base,
+                         .end = end,
+                         .bda = bda,
+                         .layer = key.layer,
+                         .valid = key.valid,
+                         .source = key.source,
+                         .inv = key.inv};
+    Promote(set, victim);
+}
 
 /// One thread's bump allocation of rows out of a 64 KiB stream-ring slab. A row is never handed
 /// out twice: a draw recorded now may run long after the next one is recorded, so reusing its row
@@ -57,21 +153,15 @@ struct ThreadState {
     u64 lap = 0;
     u64 tick = 0;
     u32 rows = 0;
-    std::unique_ptr<MemoEntry[]> memo;
+    std::unique_ptr<RangeSet> windows;
+    std::unique_ptr<RangeSet> large;
 };
 
 thread_local std::unique_ptr<ThreadState> thread_state;
 
-u64 MemoKey(VAddr va, u64 size) noexcept {
+u64 RangeKey(VAddr va, u64 size) noexcept {
     return (va * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
 }
-
-struct ResolveKey {
-    u64 layer = 0;
-    u64 valid = 0;
-    u64 source = 0;
-    u64 inv = 0;
-};
 
 ResolveKey CurrentKey(VideoCore::BufferCache& buffer_cache) noexcept {
     const auto& memory = BbLayer::GpuMemory::Get();
@@ -83,24 +173,29 @@ ResolveKey CurrentKey(VideoCore::BufferCache& buffer_cache) noexcept {
     };
 }
 
-/// The device address of [va, va + size) when one source holds it whole; 0 otherwise.
-u64 ResolveBda(VideoCore::BufferCache& buffer_cache, VAddr va, u64 size) noexcept {
-    if (va == 0 || size == 0) {
+/// The device address of one CPU-aligned window when one source holds all of it; 0 otherwise.
+u64 ResolveWindow(u64 window) noexcept {
+    const auto& memory = BbLayer::GpuMemory::Get();
+    const BbLayer::Resolution resolution = memory.Resolve(window, WindowBytes);
+    if (resolution.kind == BbLayer::Resolution::Kind::Mirror) {
+        const auto mirror = memory.MirrorAt(window);
+        if (mirror && window >= mirror->base &&
+            window + WindowBytes <= mirror->base + mirror->size &&
+            mirror->device_address != 0) {
+            return mirror->device_address + (window - mirror->base);
+        }
         return 0;
     }
-    ThreadState& t = *thread_state;
-    if (!t.memo) {
-        t.memo = std::make_unique<MemoEntry[]>(MemoSlots);
+    if (resolution.kind == BbLayer::Resolution::Kind::InPlace &&
+        resolution.span.source != nullptr && resolution.span.source->device_address != 0) {
+        return resolution.span.source->device_address + resolution.span.offset;
     }
-    const ResolveKey key = CurrentKey(buffer_cache);
-    MemoEntry& entry = t.memo[(MemoKey(va, size) >> 57) & (MemoSlots - 1)];
-    if (entry.va == va && entry.size == size && entry.layer == key.layer &&
-        entry.valid == key.valid && entry.source == key.source && entry.inv == key.inv) {
-        BbStats::v2_ready_flat_memo_hits.fetch_add(1u, std::memory_order_relaxed);
-        return entry.bda;
-    }
+    return 0;
+}
+
+/// The device address of exactly [va, va + size) when one source holds it whole; 0 otherwise.
+u64 ResolveExact(VAddr va, u64 size) noexcept {
     const BbLayer::Resolution resolution = BbLayer::GpuMemory::Get().Resolve(va, size);
-    u64 bda = 0;
     if (resolution.kind == BbLayer::Resolution::Kind::Mirror) {
         // Resolve's span points into the layer's mirror map; another thread may merge or drop
         // that mirror before the pointer is read. MirrorAt returns a copy under the layer's lock;
@@ -108,17 +203,60 @@ u64 ResolveBda(VideoCore::BufferCache& buffer_cache, VAddr va, u64 size) noexcep
         const auto mirror = BbLayer::GpuMemory::Get().MirrorAt(va);
         if (mirror && va >= mirror->base && va + size <= mirror->base + mirror->size &&
             mirror->device_address != 0) {
-            bda = mirror->device_address + (va - mirror->base);
+            return mirror->device_address + (va - mirror->base);
         }
-    } else if (resolution.kind == BbLayer::Resolution::Kind::InPlace) {
+        return 0;
+    }
+    if (resolution.kind == BbLayer::Resolution::Kind::InPlace &&
+        resolution.span.source != nullptr && resolution.span.source->device_address != 0) {
         // A guest source stays allocated when its owner goes (RemoveGuestSource keeps the record),
         // so its device address is safe to read from the span.
-        if (resolution.span.source != nullptr && resolution.span.source->device_address != 0) {
-            bda = resolution.span.source->device_address + resolution.span.offset;
+        return resolution.span.source->device_address + resolution.span.offset;
+    }
+    return 0;
+}
+
+/// This draw's resolution state: the layer version read once, and the counters bumped once at
+/// the end (the recording thread is hot; a per-rich-resolution atomic would cost more than the
+/// lookup).
+struct RowContext {
+    ResolveKey key;
+    u32 roots = 0;
+    u32 vsharp = 0;
+    u32 hits = 0;
+};
+
+/// The device address of [va, va + size): a window one source holds whole (any request inside it
+/// is the window's BDA plus the offset), an exact answer for a larger V#, or 0 when nothing holds
+/// it whole (the read keeps the page-table reader).
+u64 ResolveBda(RowContext& ctx, VAddr va, u64 size) noexcept {
+    if (va == 0 || size == 0) {
+        return 0;
+    }
+    ThreadState& t = *thread_state;
+    const bool large = size > WindowBytes;
+    RangeSet& cache = CacheOf(large ? t.large : t.windows);
+    const u32 index = large ? u32((RangeKey(va, size) >> 57) & (LargeSets - 1))
+                            : u32((va >> 20) & (WindowSets - 1));
+    u64 bda = 0;
+    if (CacheLookup(cache, index, va, size, ctx.key, bda)) {
+        ++ctx.hits;
+        return bda;
+    }
+    if (!large) {
+        const u64 window = va & ~(WindowBytes - 1);
+        // A request that crosses the window edge is rare (an allocation on a 1 MiB boundary);
+        // resolve it exactly instead of splitting it.
+        if (va + size <= window + WindowBytes) {
+            const u64 window_bda = ResolveWindow(window);
+            if (window_bda != 0) {
+                CacheStore(cache, index, ctx.key, window, window + WindowBytes, window_bda);
+                return window_bda + (va - window);
+            }
         }
     }
-    entry = MemoEntry{.va = va, .size = size, .layer = key.layer, .valid = key.valid,
-                      .source = key.source, .inv = key.inv, .bda = bda};
+    bda = ResolveExact(va, size);
+    CacheStore(cache, index, ctx.key, va, va + size, bda);
     return bda;
 }
 
@@ -130,8 +268,8 @@ VAddr RootAddress(std::span<const u32> ud, u32 root) noexcept {
     return (u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFull;
 }
 
-void FillRoots(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, u32 stage,
-               std::span<const u32> ud, std::span<u64> out) noexcept {
+void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
+               std::span<u64> out) noexcept {
     const u16 mask = pipeline.ReadyRootMask(stage);
     const auto bytes = pipeline.ReadyRootBytes(stage);
     if (mask == 0 || bytes.empty()) {
@@ -141,15 +279,15 @@ void FillRoots(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, u
         if ((mask & (1u << root)) == 0 || bytes[root] == 0) {
             continue;
         }
-        out[root] = ResolveBda(buffer_cache, RootAddress(ud, root), bytes[root]);
+        out[root] = ResolveBda(ctx, RootAddress(ud, root), bytes[root]);
         if (out[root] != 0) {
-            BbStats::v2_ready_flat_roots.fetch_add(1u, std::memory_order_relaxed);
+            ++ctx.roots;
         }
     }
 }
 
-void FillVSharp(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, u32 stage,
-                std::span<const u32> ud, std::span<ReadyFlatBufferSlot> out) noexcept {
+void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
+                std::span<ReadyFlatBufferSlot> out) noexcept {
     for (const auto& descriptor : pipeline.V2Descriptors(stage)) {
         if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
             continue;
@@ -172,7 +310,7 @@ void FillVSharp(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, 
         if (resolved_dwords == 0) {
             continue;
         }
-        const u64 bda = ResolveBda(buffer_cache, sharp.base_address & 0xFFFFFFFFFFFFull, size);
+        const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, size);
         if (bda == 0) {
             continue;
         }
@@ -182,7 +320,7 @@ void FillVSharp(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, 
         slot_out.d0 = words[0];
         // Low 8 address bits in 0..7; resolved dword count (non-zero = filled) in 8..31.
         slot_out.d1_tag = (words[1] & 0xFFu) | (resolved_dwords << 8);
-        BbStats::v2_ready_flat_vsharp.fetch_add(1u, std::memory_order_relaxed);
+        ++ctx.vsharp;
     }
 }
 
@@ -231,33 +369,41 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     if (!FlatRootsUsable()) {
         return 0;
     }
+    if (!thread_state) {
+        // ResolveBda caches per thread, and the row is filled before a slab is carved.
+        thread_state = std::make_unique<ThreadState>();
+    }
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
-    const bool has_roots = pipeline.ReadyRootMask(vertex) != 0 ||
-                           pipeline.ReadyRootMask(fragment) != 0;
-    bool has_buffers = false;
-    if (!has_roots) {
-        for (const u32 stage : {vertex, fragment}) {
-            for (const auto& descriptor : pipeline.V2Descriptors(stage)) {
-                has_buffers |= descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer;
-            }
-        }
-        if (!has_buffers) {
-            BbStats::v2_ready_flat_empty.fetch_add(1u, std::memory_order_relaxed);
-            return 0;
-        }
+    // The row is built on the stack and copied to the stream ring in one go: the ring is WC
+    // memory, where a field-by-field write would flush partial cache lines per root and V#.
+    ReadyFlatArgs local{};
+    RowContext ctx{.key = CurrentKey(buffer_cache)};
+    FillRoots(ctx, pipeline, vertex, vs_ud, local.vs_root_bda);
+    FillRoots(ctx, pipeline, fragment, ps_ud, local.ps_root_bda);
+    FillVSharp(ctx, pipeline, vertex, vs_ud, local.vs_vsharp);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, local.ps_vsharp);
+    if (ctx.hits != 0) {
+        BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
+    }
+    if (ctx.roots != 0) {
+        BbStats::v2_ready_flat_roots.fetch_add(ctx.roots, std::memory_order_relaxed);
+    }
+    if (ctx.vsharp != 0) {
+        BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
+    }
+    if (ctx.roots == 0 && ctx.vsharp == 0) {
+        // Nothing to read flat: a zero row BDA leaves every root and V# on the page-table reader,
+        // exactly like a row of zeros would, so the carve and the push block can be skipped.
+        BbStats::v2_ready_flat_empty.fetch_add(1u, std::memory_order_relaxed);
+        return 0;
     }
     u64 offset = 0;
     u8* row = CarveRow(buffer_cache, current_tick, offset);
     if (row == nullptr) {
         return 0;
     }
-    auto* args = reinterpret_cast<ReadyFlatArgs*>(row);
-    std::memset(args, 0, sizeof(*args));
-    FillRoots(buffer_cache, pipeline, vertex, vs_ud, args->vs_root_bda);
-    FillRoots(buffer_cache, pipeline, fragment, ps_ud, args->ps_root_bda);
-    FillVSharp(buffer_cache, pipeline, vertex, vs_ud, args->vs_vsharp);
-    FillVSharp(buffer_cache, pipeline, fragment, ps_ud, args->ps_vsharp);
+    std::memcpy(row, &local, sizeof(local));
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
     stream.Flush(offset, RowBytes);
     BbStats::v2_ready_flat_rows.fetch_add(1u, std::memory_order_relaxed);
