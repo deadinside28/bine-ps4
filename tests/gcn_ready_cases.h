@@ -515,7 +515,7 @@ void TestReadyFlatRoots() {
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
     const auto generate = [&](const std::vector<GcnInst>& insts, Spirv::Stage stage,
                               bool verify, std::string_view what,
-                              std::string_view refusal = {}) {
+                              std::string_view refusal = {}) -> std::vector<u32> {
         std::vector<u32> words;
         Spirv::Error error;
         Spirv::ReadyInfo mode{16};
@@ -528,11 +528,11 @@ void TestReadyFlatRoots() {
         if (!refusal.empty()) {
             Expect(!ok && error.reason == refusal,
                    std::string("flat roots refuse ") + std::string(refusal));
-            return;
+            return {};
         }
         Expect(ok, "flat roots module generates: " + error.reason + " " + error.detail);
         if (!ok) {
-            return;
+            return {};
         }
         Expect(Validate(words), std::string(what) + ": flat roots module validates for Vulkan 1.1");
         Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
@@ -565,6 +565,7 @@ void TestReadyFlatRoots() {
                    std::string(what) +
                        ": flat verify reports a mismatch through the control buffer");
         }
+        return words;
     };
 
     // A root S_LOAD_DWORDX4 (s0/s1) and a scalar root S_LOAD_DWORD: the wide run reads four
@@ -603,6 +604,87 @@ void TestReadyFlatRoots() {
     for (const bool verify : {false, true}) {
         generate({buffer, end}, Spirv::Stage::Fragment, verify,
                  verify ? "ps verify buffer dword" : "ps buffer dword");
+    }
+    // BB_V2_READY_FLAT_ROOTS wide reads: an S_BUFFER_LOAD_DWORDX4 through a pushed V# (s4..s7)
+    // and an untyped BUFFER_LOAD_DWORDX4 lower to one vec4 PhysicalStorageBuffer load behind one
+    // guard. The per-word reader has no vec4 physical load at all; the prologue's slot load is
+    // the other one, so a module with the wide arm has two.
+    {
+        const auto physical_vec4_loads = [](std::span<const u32> module_words) {
+            std::vector<u32> vec4, physical_ptr_types, physical_ptrs;
+            u32 loads = 0;
+            for (size_t at = 5; at + 1 < module_words.size();) {
+                const u32 length = module_words[at] >> 16;
+                if (length == 0 || at + length > module_words.size()) {
+                    break;
+                }
+                switch (module_words[at] & 0xffffu) {
+                case u32(spv::Op::OpTypeVector):
+                    if (length >= 4 && module_words[at + 3] == 4) {
+                        vec4.push_back(module_words[at + 1]);
+                    }
+                    break;
+                case u32(spv::Op::OpTypePointer):
+                    if (length >= 4 &&
+                        module_words[at + 2] ==
+                            u32(spv::StorageClass::PhysicalStorageBuffer)) {
+                        physical_ptr_types.push_back(module_words[at + 1]);
+                    }
+                    break;
+                case u32(spv::Op::OpConvertUToPtr):
+                case u32(spv::Op::OpBitcast):
+                case u32(spv::Op::OpAccessChain):
+                case u32(spv::Op::OpInBoundsAccessChain):
+                    if (length >= 4 &&
+                        std::ranges::find(physical_ptr_types, module_words[at + 1]) !=
+                            physical_ptr_types.end()) {
+                        physical_ptrs.push_back(module_words[at + 2]);
+                    }
+                    break;
+                case u32(spv::Op::OpLoad):
+                    if (length >= 4 && std::ranges::find(vec4, module_words[at + 1]) != vec4.end() &&
+                        std::ranges::find(physical_ptrs, module_words[at + 3]) !=
+                            physical_ptrs.end()) {
+                        ++loads;
+                    }
+                    break;
+                default:
+                    break;
+                }
+                at += length;
+            }
+            return loads;
+        };
+        GcnInst scalar_buffer =
+            Make("S_BUFFER_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+        scalar_buffer.control.smrd.imm = 1;
+        scalar_buffer.control.smrd.count = 4;
+        Src(scalar_buffer, 0, OperandField::ScalarGPR, 2); // V# at s4..s7
+        Dst(scalar_buffer, 0, OperandField::ScalarGPR, 8);
+        GcnInst buffer4 = Make("BUFFER_LOAD_DWORDX4", Encoding::MUBUF, InstCategory::VectorMemory);
+        buffer4.control.mubuf.count = 4;
+        buffer4.control.mubuf.size = 4;
+        Src(buffer4, 0, OperandField::VectorGPR, 0);
+        Src(buffer4, 1, OperandField::VectorGPR, 4);
+        Src(buffer4, 2, OperandField::ScalarGPR, 1); // V# at s4..s7
+        Src(buffer4, 3, OperandField::ScalarGPR, 8);
+        Dst(buffer4, 0, OperandField::VectorGPR, 4);
+        for (const bool verify : {false, true}) {
+            const std::string suffix = verify ? " verify" : "";
+            const auto scalar_words =
+                generate({scalar_buffer, end}, Spirv::Stage::Vertex, verify,
+                         "vs" + suffix + " s_buffer dwordx4");
+            Expect(physical_vec4_loads(scalar_words) >= 2,
+                   "vs" + suffix + " s_buffer dwordx4 reads the flat V# with one vec4 load; vec4=" +
+                       std::to_string(physical_vec4_loads(scalar_words)) + " loads=" +
+                       std::to_string(CountOpcode(scalar_words, spv::Op::OpLoad)));
+            const auto buffer_words = generate({buffer4, end}, Spirv::Stage::Fragment, verify,
+                                               "ps" + suffix + " buffer dwordx4");
+            Expect(physical_vec4_loads(buffer_words) >= 2,
+                   "ps" + suffix + " buffer dwordx4 reads the flat V# with one vec4 load; vec4=" +
+                       std::to_string(physical_vec4_loads(buffer_words)) + " loads=" +
+                       std::to_string(CountOpcode(buffer_words, spv::Op::OpLoad)));
+        }
     }
     {
         struct Env {
