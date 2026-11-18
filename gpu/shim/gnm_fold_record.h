@@ -81,10 +81,11 @@ void SetFoldRecordHooks(const FoldRecordHooks* hooks) noexcept;
 /// Returns whether a record was published (a draw the table could not hold is a refusal).
 bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept;
 
-/// BB_PASS_RECORD_WORKERS, pool thread at the settle: the fold queued this submission's pass
-/// events and draws in stream order (it published no `ready` itself); `admitted[i]` is the
-/// verdict of the submission's i-th draw. Called before the submission's done signal, so stage B
-/// finds the record when it joins the same draws.
+/// BB_PASS_RECORD_WORKERS, pool thread at the settle (one-shot form): the fold queued this
+/// submission's pass events and draws in stream order (it published no `ready` itself);
+/// `admitted[i]` is the verdict of the submission's i-th draw (1 rejected, 2 admitted). Called
+/// before the submission's done signal, so stage B finds the record when it joins the same draws.
+/// The pool now publishes through FlushPassPrefix (streaming prefixes or the final tail).
 void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
                          std::size_t count) noexcept;
 
