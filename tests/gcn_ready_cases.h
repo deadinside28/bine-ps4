@@ -25,6 +25,42 @@ void TestReadyCeTracker() {
     Expect(!ce.Touches(limit, ~u64{0}), "outside-window roots do not index the bitmap");
 }
 
+void TestReadyLaneOps() {
+    // BB_V2_READY_LANE_OPS: DS_SWIZZLE_B32 permutes lanes through subgroup shuffles, so it
+    // touches no guest memory and a Ready fragment may carry it. By default the same program
+    // keeps the old path, and the refusal names the kind so a run can tell which relaxation
+    // would move it.
+    using namespace GcnV2;
+    GcnInst swizzle = MakeDs("DS_SWIZZLE_B32", 4, 0x39, 0x80); // quad selects 1,2,3,0
+    Src(swizzle, 0, OperandField::VectorGPR, 4);
+    Src(swizzle, 1, OperandField::VectorGPR, 5);
+    Dst(swizzle, 0, OperandField::VectorGPR, 0);
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{swizzle, end};
+    std::vector<u32> words;
+    Spirv::Error error;
+    Spirv::ReadyInfo off{};
+    off.page_shift = 16;
+    const bool refused = !Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr,
+                                   64, nullptr, nullptr, true, nullptr, nullptr, nullptr, false,
+                                   nullptr, nullptr, false, 0, &off);
+    Expect(refused && error.reason == "ready_memory" &&
+               error.detail.find("swizzle") != std::string::npos,
+           "DS_SWIZZLE_B32 stays outside Ready by default and the refusal names the kind");
+    Spirv::ReadyInfo on = off;
+    on.lane_ops = true;
+    if (!Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64, nullptr,
+                  nullptr, false, nullptr, nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                  &on)) {
+        return;
+    }
+    Expect(Validate(words), "Ready module with DS_SWIZZLE_B32 validates for Vulkan 1.1");
+    ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformShuffle), 1,
+             "the lane permutation lowers to one subgroup shuffle in Ready");
+    Expect(HasDescriptorBinding(words, 2, 0),
+           "the lane-op Ready module binds the guest page table");
+}
+
 void TestReadyVertexPull() {
     // BB_V2_READY_VERTEX_PULL: a Ready vertex module whose position comes from a pulled
     // attribute loads it through the page table, with no vertex input, and one decoder.
@@ -758,6 +794,7 @@ void TestReadyModules() {
     TestReadyOneWalk();
     TestReadySrtDirect();
     TestReadyFlatRoots();
+    TestReadyLaneOps();
     TestReadyVertexPull();
     TestReadyTypedLoads();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);

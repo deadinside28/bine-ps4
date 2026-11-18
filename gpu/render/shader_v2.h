@@ -248,6 +248,11 @@ enum class ReadyResourceDetail : u8 {
 /// push block (members 12..27) and a push limit of 240 bytes.
 [[nodiscard]] bool ReadyFlatRootsWanted();
 
+/// BB_V2_READY_LANE_OPS: a Ready module may carry DS_SWIZZLE_B32 and the cache operations, the
+/// two lowered kinds that touch no guest memory, so a fragment program using them keeps the
+/// Ready path instead of falling back to the plain v2/v1 module.
+[[nodiscard]] bool ReadyLaneOpsWanted();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.
