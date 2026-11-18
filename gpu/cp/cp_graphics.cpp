@@ -32,9 +32,11 @@
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "gnm_lib/bbport_hot_consts.h"
+#include "render/v2_ready.h"
 #include "shim/bbport_contributors.h"
 #include "shim/gnm_state.h"
 #include "platform/interrupts.h"
@@ -857,6 +859,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         // BB_GAME_ASYNC: a draw's resource tables may live in this memory; a snapshot taken by
         // the game's threads before the write is stale once it lands (and while it lands).
         if (dma.DstIsMemory()) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(dma.DstAddress(), dma.Bytes());
             BbGameAsync::BeginGpuMemWrite();
             BbMem::ChunkEpoch::Bump(dma.DstAddress(), dma.Bytes());
         }
@@ -880,6 +883,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         const VAddr address = WriteData::Address(body);
         const u32 bytes = WriteData::Bytes(body_words);
         const u32* values = WriteData::Data(body);
+        BbGnmAdmitContracts::NoteGpuCommandWrite(address, bytes);
         if (!rasterizer) {
             BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
             BbGameAsync::BeginGpuMemWrite();
@@ -1254,6 +1258,7 @@ void CommandProcessor::CopyData(const u32* body) {
         break;
     }
     if (to_memory) {
+        BbGnmAdmitContracts::NoteGpuCommandWrite(copy.DstAddress(), bytes);
         BbGameAsync::BeginGpuMemWrite();
         BbMem::ChunkEpoch::Bump(copy.DstAddress(), bytes);
     }
@@ -1404,12 +1409,24 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
         switch (Header{header}.Opcode()) {
         case Op::Nop:
             break;
+        case Op::SetBase: {
+            if (body_words >= 3) {
+                const auto set = SetBase::From(body);
+                if (set.Index() == 2u) {
+                    cblock.ce_dst_base = set.Address() & ~u64(3);
+                }
+            }
+            break;
+        }
         case Op::WriteConstRam:
             std::memcpy(constant_ram.data() + ConstRam::WriteOffset(body), body + 1,
                         (body_words - 1) * sizeof(u32));
             break;
-        case Op::DumpConstRam: {
-            const VAddr address = ConstRam::DumpAddress(body);
+        case Op::DumpConstRam:
+        case Op::DumpConstRamOffset: {
+            const bool by_offset = Header{header}.Opcode() == Op::DumpConstRamOffset;
+            const VAddr address = by_offset ? VAddr(cblock.ce_dst_base + u64(body[2]))
+                                            : ConstRam::DumpAddress(body);
             const u32 bytes = ConstRam::DumpBytes(body);
             const u8* from = constant_ram.data() + ConstRam::DumpOffset(body);
             if (BbCeStats::Enabled()) {
@@ -1424,18 +1441,27 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
                 // before the dump overwrites them.
                 rasterizer->FlushPostThread(); // queued draws snapshot the tables first
                 rasterizer->NoteConstRamDump();
-                rasterizer->NoteReadyCeDump(address, bytes);
+                if (!work.ccb_prescanned) {
+                    rasterizer->NoteReadyCeDump(address, bytes);
+                }
                 rasterizer->WaitForPendingReads(address, bytes);
             }
             WatchCommandWrite("DumpConstRam", address, bytes, from);
             BbFreeCheck::Check(address, bytes, from, BbFreeCheck::ConstRam);
-            BbGameAsync::BeginGpuMemWrite();
-            std::memcpy(reinterpret_cast<void*>(address), from, bytes);
-            BbGameAsync::EndGpuMemWrite();
+            const bool pre_materialized =
+                work.ccb_prescanned && BbGnmAdmitContracts::Enabled() &&
+                !Vulkan::V2Ready::TouchesCeRange(address, bytes) &&
+                (bytes == 0 ||
+                 std::memcmp(reinterpret_cast<const void*>(address), from, bytes) == 0);
+            if (!pre_materialized) {
+                BbGameAsync::BeginGpuMemWrite();
+                std::memcpy(reinterpret_cast<void*>(address), from, bytes);
+                BbGameAsync::EndGpuMemWrite();
+                BbMem::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
+            }
             // BB_HOT_CONSTS_CENSUS: the constant engine's data is where a small binding may
             // read it (and, later, where the port can write it straight into its ring).
             BbHotConsts::NoteConstRamWrite(address, bytes);
-            BbMem::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
             // The caches hear of it (in order, on the recording thread). The ring memo hears of it
             // here: a copy made before this write must not be reused for a later draw.
             if (rasterizer) {
