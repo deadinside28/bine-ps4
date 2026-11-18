@@ -2226,12 +2226,41 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     std::array<AdmittedStage, kMaxAdmittedPerDraw> stages{};
     const u32 count = std::min<u32>(verdict.admitted_count, kMaxAdmittedPerDraw);
     for (u32 i = 0; i < count; ++i) {
+        // BB_PASS_RECORD_VSHARP: the Ready fetch hash is the key capture's field
+        // (BB_GNM_READY_CAPTURE_KEY) and the scan path derives it from the draw's user data.
+        // The record admission replaces the scan, so it must derive it too: the pass record's V#
+        // snapshot refuses a draw whose admitted stage names no hash, which would leave
+        // BB_PASS_RECORD_VSHARP certifying nothing in the BB_V2_READY_ADMIT_RECORD=1 setup. The
+        // published variant is the one this verdict chose (same pgm hash and stage state, unique
+        // in the map), so the formula stays the scan's.
+        u64 ready_fetch = 0;
+        if (verdict.admitted[i].sw_stage == u32(Shader::SwStage::Vertex) &&
+            (verdict.admitted[i].flags & kStageVertexPulled) == 0 && CaptureKeyOnce()) {
+            FetchSpecDesc fetch{};
+            bool found = false;
+            {
+                std::scoped_lock lock{g_publish_mutex};
+                const auto it = g_published_stages.find(
+                    StageKey{draw.vs_pgm & kAddressMask, u32(Shader::SwStage::Vertex)});
+                if (it != g_published_stages.end()) {
+                    for (const PublishedVariant& variant : it->second) {
+                        if (variant.pgm_hash == verdict.admitted[i].pgm_hash &&
+                            variant.stage_state == verdict.admitted[i].stage_state) {
+                            fetch = variant.fetch;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (found) {
+                ready_fetch = ReadyFetchSpecHash(fetch, draw.vs_ud);
+            }
+        }
         stages[i] = AdmittedStage{
             .pgm_hash = verdict.admitted[i].pgm_hash,
             .stage_state = verdict.admitted[i].stage_state,
-            // The Ready fetch hash is the key capture's field (BB_GNM_READY_CAPTURE_KEY); the
-            // record admission does not derive it, so the key/pool shadow sees 0 here.
-            .ready_fetch = 0,
+            .ready_fetch = ready_fetch,
             .sw_stage = verdict.admitted[i].sw_stage,
             .flags = verdict.admitted[i].flags,
             .mrt_mask = verdict.admitted[i].mrt_mask,
