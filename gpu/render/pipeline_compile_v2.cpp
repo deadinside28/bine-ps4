@@ -107,6 +107,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .tsharp_index = V2Ready::IndexUsable(),
         .flat_roots = V2Ready::FlatRootsUsable(),
         .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
+        .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment, profile.needs_buffer_offsets,
