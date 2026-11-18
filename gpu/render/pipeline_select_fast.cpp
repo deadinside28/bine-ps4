@@ -6,6 +6,7 @@
 // permutation's specialization is compared with the draw's resources, as GetProgram does.
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -579,7 +580,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 }
                 if (suppress_ready_ && v.pipeline->UsesReady()) continue;
                 if (!V2Ready::PipelineAllowed(*v.pipeline)) continue;
-                if (!suppress_ready_ && !v.pipeline->UsesReady() && !motion && V2Ready::Available()) {
+                if (!suppress_ready_ && !v.pipeline->UsesReady() &&
+                    (!motion || ShaderV2::ReadyMotionWanted()) && V2Ready::Available()) {
                     // BB_V2_READY_PLAIN_UPGRADE: a Ready variant of one of the pair's stages was
                     // published after this plain pipeline was remembered, or this draw's own
                     // admission already names both v2 stages: run the full selection once, whose
@@ -715,8 +717,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             }
         }
         if (RememberedEntry* chosen = ready_entry != nullptr ? ready_entry : fallback_entry) {
-            if (!suppress_ready_ && !chosen->pipeline->UsesReady() && !motion &&
-                V2Ready::Available()) {
+            if (!suppress_ready_ && !chosen->pipeline->UsesReady() &&
+                (!motion || ShaderV2::ReadyMotionWanted()) && V2Ready::Available()) {
                 // The same re-ask as a remembered variant: a Ready publication of either stage
                 // since this entry was built, or this draw's admission, runs the full selection
                 // once (see the variant loop).
@@ -893,29 +895,34 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     // The same pipeline selected again (the common case) updates its entry in place; otherwise
     // round-robin within the set keeps the pairs that share a select_key.
     const bool motion = sel.motion;
-    const bool ready_checked = pipeline->UsesReady() || (!motion && V2Ready::Available());
+    const bool ready_eligible = !motion || ShaderV2::ReadyMotionWanted();
+    const bool ready_checked = pipeline->UsesReady() || (ready_eligible && V2Ready::Available());
     const bool gnm_ready_checked =
-        pipeline->UsesReady() || (!motion && V2Ready::Available() && BbGnmReady::HasAdmittedDraw());
+        pipeline->UsesReady() ||
+        (ready_eligible && V2Ready::Available() && BbGnmReady::HasAdmittedDraw());
     // The upgrade probe asks the admission with the same state the Ready module gated: the gate
     // state is a process-constant transform of the stage state, so the entry remembers it and a
     // plain hit does not rehash per draw. With the flag off the field stays zero and remembering
     // pays neither the hash nor the publication load.
     const bool upgrade = PlainUpgradeWanted();
-    const auto gate_state = [this](u64 raw) {
+    const auto gate_state = [this](u64 raw, bool scene_mip_bias) {
         return raw != 0 ? V2Ready::StageState(raw, profile.sparse_page_shift,
                                               ShaderV2::ReadyImagesWanted(),
-                                              ShaderV2::ReadyVerifyWanted())
+                                              ShaderV2::ReadyVerifyWanted(), scene_mip_bias)
                         : 0;
     };
+    const bool ps_scene_mip_bias =
+        std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5 &&
+        ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive();
     const u64 vs_gate_state =
         upgrade ? (sel.v2_ready_gate_states[u32(SwStage::Vertex)] != 0
                        ? sel.v2_ready_gate_states[u32(SwStage::Vertex)]
-                       : gate_state(vs_v2_state))
+                       : gate_state(vs_v2_state, false))
                 : 0;
     const u64 ps_gate_state =
         upgrade ? (sel.v2_ready_gate_states[u32(SwStage::Fragment)] != 0
                        ? sel.v2_ready_gate_states[u32(SwStage::Fragment)]
-                       : gate_state(ps_v2_state))
+                       : gate_state(ps_v2_state, ps_scene_mip_bias))
                 : 0;
     const ShaderV2::ReadyRefusal refusal =
         sel.ready_refusal != ShaderV2::ReadyRefusal::Unknown ? sel.ready_refusal

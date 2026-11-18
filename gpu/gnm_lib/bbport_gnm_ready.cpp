@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
@@ -113,6 +114,7 @@ struct PublishedVariant {
     u32 mrt_mask = 0;
     FetchSpecDesc fetch{};
     bool force_degamma = false;
+    bool uses_scene_mip_bias = false;
     bool has_images = false;
     std::vector<Vulkan::ShaderV2::ReadyResourceSlot> resources;
 };
@@ -1157,6 +1159,13 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     const auto evaluate_variant = [&](const PublishedVariant& v,
                                       std::span<const u32> ud_span,
                                       u16 ud_lib_mask, u16 valid_ud_mask) {
+        if (v.sw_stage == u32(Shader::SwStage::Fragment) &&
+            std::popcount(v.mrt_mask & 0xffu) >= 5 &&
+            Vulkan::ShaderV2::ReadyMipBiasWanted() &&
+            v.uses_scene_mip_bias != Vulkan::V2Ready::SceneMipBiasActive()) {
+            note_reject(RejectReason::Resolve);
+            return;
+        }
         const u16 need_ud = v.sharp_ud_mask | ExpandPairMask(v.root_ptr_mask);
         if ((valid_ud_mask & need_ud) != need_ud) {
             note_reject(RejectReason::Prov);
@@ -1237,13 +1246,15 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 }
             } else if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::Sampler) {
                 std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
+                const bool apply_mip_bias = ((slot.expected_spec_key >> 8) & 1u) != 0;
                 u32 spec_key = 0;
                 bool is_null = false;
                 const bool direct_ok = Vulkan::ShaderV2::MatchReadySamplerSlot(
-                    raw4, slot.binding.usage, slot.binding.sampler_edits, spec_key, is_null);
+                    raw4, slot.binding.usage, slot.binding.sampler_edits, spec_key, is_null,
+                    apply_mip_bias);
                 BbResources::ReadyValues::ShadowSamplerDerived(
                     raw4, slot.binding.usage, slot.binding.sampler_edits, direct_ok, spec_key,
-                    is_null);
+                    is_null, apply_mip_bias);
                 if (!direct_ok) {
                     note_reject(RejectReason::Resolve);
                     return;
@@ -1265,7 +1276,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 sampler_fill.required_seq = res.required_seq;
                 sampler_fill.epoch = sampler_epoch;
                 BbResources::ReadyValues::ShadowSamplerMemo(
-                    raw4, slot.binding.usage, slot.binding.sampler_edits, sampler_fill);
+                    raw4, slot.binding.usage, slot.binding.sampler_edits, sampler_fill,
+                    apply_mip_bias);
                 if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
                     res.status != Vulkan::V2Ready::RegStatus::Pending) {
                     note_reject(RejectReason::Register);
@@ -1866,6 +1878,7 @@ bool PublishReadyStage(const StagePublishInfo& info) noexcept {
     var.root_read_bytes = info.root_read_bytes;
     var.sharp_ud_mask = info.sharp_ud_mask;
     var.force_degamma = info.force_degamma;
+    var.uses_scene_mip_bias = info.uses_scene_mip_bias;
     var.flags = info.flags;
     var.mrt_mask = info.mrt_mask;
     var.fetch = info.fetch;
@@ -1928,6 +1941,7 @@ void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
         view.root_ptr_mask = v.root_ptr_mask;
         view.sharp_ud_mask = v.sharp_ud_mask;
         view.force_degamma = v.force_degamma;
+        view.uses_scene_mip_bias = v.uses_scene_mip_bias;
         view.root_read_bytes = v.root_read_bytes;
         view.resources = v.resources;
         visit(ctx, view);

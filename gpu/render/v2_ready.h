@@ -219,6 +219,7 @@ void PrintPassTrace();
 [[nodiscard]] bool HasPublishWork() noexcept;
 [[nodiscard]] bool HasTableFlushWork() noexcept;
 
+void SetSceneMipBias(float bias) noexcept;
 void SetSceneMipBiasActive(bool active) noexcept;
 [[nodiscard]] bool SceneMipBiasActive() noexcept;
 

@@ -123,6 +123,7 @@ struct State {
     std::atomic<bool> has_pending_admissions{false};
     std::atomic<bool> dirty_or_pending_flush{false};
     std::atomic<bool> scene_mip_bias_active{false};
+    std::atomic<u32> scene_mip_bias_bits{0};
     std::atomic<u64> published_seq{0};
 
     u32 image_sets = ReadyImageSets;
@@ -1217,11 +1218,18 @@ bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
     }
     State& s = *state;
     if (pipeline.UsesReadyImages() &&
-        std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0xffu) >= 5 && SceneMipBiasActive()) {
-        if (out_reason != nullptr) {
-            *out_reason = "scene_mip_bias";
+        std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0xffu) >= 5) {
+        const bool mismatch =
+            SceneMipBiasActive()
+                ? (!ShaderV2::ReadyMipBiasWanted() || !pipeline.UsesReadySceneMipBias() ||
+                   pipeline.StageHasReadyResources(u32(Shader::SwStage::Vertex)))
+                : pipeline.UsesReadySceneMipBias();
+        if (mismatch) {
+            if (out_reason != nullptr) {
+                *out_reason = "scene_mip_bias";
+            }
+            return false;
         }
-        return false;
     }
     if (s.has_unready_programs.load(std::memory_order_acquire)) {
         std::scoped_lock lock{s.mutex};
@@ -2175,10 +2183,29 @@ void OnFrameBoundary(Rasterizer& rasterizer) {
     }
 }
 
-void SetSceneMipBiasActive(bool active) noexcept {
-    if (state != nullptr) {
-        state->scene_mip_bias_active.store(active, std::memory_order_release);
+void SetSceneMipBias(float bias) noexcept {
+    if (state == nullptr) {
+        return;
     }
+    State& s = *state;
+    const u32 bits = bias != 0.0f ? std::bit_cast<u32>(bias) : 0u;
+    const u32 prev = s.scene_mip_bias_bits.exchange(bits, std::memory_order_acq_rel);
+    s.scene_mip_bias_active.store(bits != 0u, std::memory_order_release);
+    if (prev == bits) {
+        return;
+    }
+    BbResources::ReadyValues::NoteMemoEpoch();
+    // Changing between two non-zero upscaler presets keeps spec_key bit 8 = 1 while changing the
+    // VkSampler mipLodBias magnitude: advance the Ready table epoch so biased entries republish.
+    if (prev != 0u && bits != 0u && ShaderV2::ReadyMipBiasWanted()) {
+        std::scoped_lock lock{s.mutex};
+        s.extra_epoch_salt.fetch_add(1, std::memory_order_release);
+        EnsureEpochLocked(s);
+    }
+}
+
+void SetSceneMipBiasActive(bool active) noexcept {
+    SetSceneMipBias(active ? -1.0f : 0.0f);
 }
 
 bool SceneMipBiasActive() noexcept {

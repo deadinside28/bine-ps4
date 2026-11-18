@@ -91,6 +91,7 @@ enum StageFlag : u32 {
     kStageFlatUd = 1u << 1,
     kStageVertexPulled = 1u << 2,
     kStageTable = 1u << 3,
+    kStageMotion = 1u << 4,
 };
 
 struct StagePublishInfo {
@@ -102,6 +103,7 @@ struct StagePublishInfo {
     std::array<u32, 16> root_read_bytes{};
     u16 sharp_ud_mask = 0;
     bool force_degamma = false;
+    bool uses_scene_mip_bias = false;
     bool has_images = false;
     bool ready = false;
     u32 flags = kStageReady;   ///< StageFlag
