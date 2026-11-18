@@ -296,7 +296,7 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_,
     std::array<bool, MaxShaderStages> ready_force_degamma_,
     ShaderV2::ReadyRefusal ready_refusal_, u32 ready_refusal_stage_,
-    u8 ready_refusal_detail_)
+    u8 ready_refusal_detail_, bool uses_ready_scene_mip_bias_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
       fetch_shader{std::move(initial_fetch)} {
     v2_stages = key.v2_stages;
@@ -309,6 +309,7 @@ GraphicsPipeline::GraphicsPipeline(
     has_mod_push = mod_push;
     mod_params = mod_params_;
     uses_ready_images = UsesReady() && uses_ready_images_;
+    uses_ready_scene_mip_bias = UsesReady() && uses_ready_scene_mip_bias_;
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         if (v2_descriptors_[stage] != nullptr) {
             v2_descriptors[stage] = *v2_descriptors_[stage];

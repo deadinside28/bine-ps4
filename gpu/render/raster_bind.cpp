@@ -390,8 +390,8 @@ bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext
             std::printf("Upscaler: scene texture LOD bias %.2f\n", bine_samplerLodBias);
         }
     }
-    V2Ready::SetSceneMipBiasActive(!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler &&
-                                   upscaler->SceneMipBias() != 0.0f);
+    V2Ready::SetSceneMipBias(
+        (!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler) ? upscaler->SceneMipBias() : 0.0f);
     bine_ctx.ClearDescriptorWrites();
     if (bine_pipeline->UsesTable()) {
         // Entries a stage's plan does not use (or a V# that failed below) must not name the

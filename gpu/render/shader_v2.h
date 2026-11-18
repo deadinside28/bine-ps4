@@ -254,6 +254,14 @@ enum class ReadyResourceDetail : u8 {
 /// Ready path instead of falling back to the plain v2/v1 module.
 [[nodiscard]] bool ReadyLaneOpsWanted();
 
+/// BB_V2_READY_MIP_BIAS: G-buffer Ready draws bake sampler spec-key bit 8 (apply_scene_mip_bias)
+/// when the temporal upscaler's scene LOD bias is active instead of failing the scene_mip_bias gate.
+[[nodiscard]] bool ReadyMipBiasWanted();
+
+/// BB_V2_READY_MOTION: Ready VS/PS and VertexPull modules may carry object motion vectors
+/// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
+[[nodiscard]] bool ReadyMotionWanted();
+
 /// BB_V2_READY_RECT_QUAD: a RectList/QuadList draw may take the Ready pair. The generated
 /// RectListTCS/QuadListTCS and PassthroughTES stages neither read the Ready push block nor
 /// declare the table row varying, and the Ready modules do not name the primitive type, so the
@@ -333,6 +341,9 @@ struct DescriptorBinding {
     /// (UpscaleHints::sampler_surface_mask): only those get the upscaler's negative LOD bias
     /// under BB_V2_SMART_MIP_BIAS. True for every other descriptor (the unchanged behaviour).
     bool surface_uv = true;
+    /// BB_V2_READY_MIP_BIAS: this Ready sampler bakes bit 8 (apply_scene_mip_bias) into its
+    /// expected ReadySamplerSpecKey, index push/memo and sampler publication.
+    bool apply_scene_mip_bias = false;
 };
 
 inline constexpr u32 UserDataBindingVertex = 65534;
@@ -390,6 +401,7 @@ struct Generated {
     /// Bit s: user-data SGPR s feeds a T#, S#, or SRT pointer used by a Ready image/sampler slot.
     u16 ready_sharp_ud_mask = 0;
     bool ready_force_degamma = false;
+    bool ready_scene_mip_bias = false;
     std::vector<ReadyResourceSlot> ready_resources;
     /// The module declares the flat user-data record (Translation::uses_flat_ud): only then do
     /// stage A copy it and stage B bind it.
@@ -432,7 +444,8 @@ struct Generated {
 /// FillSamplerSpecs and packs ReadySamplerSpecKey(usage, sampler_edits, ...).
 [[nodiscard]] bool MatchReadySamplerSlot(std::span<const u32, 4> raw_dwords, u16 usage,
                                          u32 sampler_edits, u32& out_spec_key,
-                                         bool& out_is_null);
+                                         bool& out_is_null,
+                                         bool apply_scene_mip_bias = false);
 
 /// The vertex program's draw state as the v2 VS module needs it: the fetch shader's attributes
 /// (locations, types, conversions), the old prologue's VGPR ids and the old epilogue's flags.

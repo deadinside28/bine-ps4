@@ -856,6 +856,16 @@ bool ReadyLaneOpsWanted() {
     return on;
 }
 
+bool ReadyMipBiasWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MIP_BIAS"); }();
+    return on;
+}
+
+bool ReadyMotionWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MOTION"); }();
+    return on;
+}
+
 bool ReadyRectQuadWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_RECT_QUAD"); }();
     return on;
@@ -1093,9 +1103,12 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     const auto* stage_samplers = fragment_class && fragment_info != nullptr
                                      ? &fragment_info->samplers
                                      : (vertex_info != nullptr ? &vertex_info->samplers : nullptr);
-    if (ready != nullptr && stage_samplers != nullptr) {
-        result.ready_force_degamma =
-            std::ranges::any_of(*stage_samplers, [](const auto& s) { return s.force_degamma; });
+    if (ready != nullptr) {
+        result.ready_scene_mip_bias = ready->scene_mip_bias;
+        if (stage_samplers != nullptr) {
+            result.ready_force_degamma =
+                std::ranges::any_of(*stage_samplers, [](const auto& s) { return s.force_degamma; });
+        }
     }
     for (const auto& resource : translation.plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
@@ -1125,8 +1138,15 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             continue;
         }
         DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot, ordinal);
-        if (descriptor.kind == DescriptorKind::Sampler && fragment_class) {
-            descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
+        if (descriptor.kind == DescriptorKind::Sampler) {
+            if (fragment_class) {
+                descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
+            }
+            if (ready != nullptr) {
+                descriptor.apply_scene_mip_bias = GcnV2::Spirv::ResourceAppliesSceneMipBias(
+                    resource, ready->scene_mip_bias, fragment_class, &translation.upscale,
+                    ready->smart_mip_bias);
+            }
         }
         if (descriptor.kind == DescriptorKind::StorageBuffer) {
             // BB_V2_TABLE: the shader's dense buffer ordinal, the order of the row's entries
@@ -1211,7 +1231,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                     stage_samplers != nullptr
                         ? GcnV2::Spirv::FindSamplerSpecialization(stage_samplers, resource.slot)
                         : nullptr;
-                slot.expected_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(resource, sampler_spec);
+                slot.expected_spec_key = GcnV2::Spirv::ReadySamplerSpecKey(
+                    resource, sampler_spec, descriptor.apply_scene_mip_bias);
                 slot.is_depth = (descriptor.usage & u16(GcnV2::Plan::UsageCompare)) != 0;
             }
             result.ready_resources.push_back(std::move(slot));

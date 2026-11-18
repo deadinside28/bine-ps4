@@ -214,6 +214,9 @@ public:
     [[nodiscard]] bool UsesReadyImages() const noexcept {
         return uses_ready_images;
     }
+    [[nodiscard]] bool UsesReadySceneMipBias() const noexcept {
+        return uses_ready_scene_mip_bias;
+    }
     [[nodiscard]] u64 ReadyStageState(u32 stage) const noexcept {
         return v2_ready_stage_states[stage];
     }
@@ -330,6 +333,7 @@ protected:
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
     vk::PipelineLayout ready_layout{}; ///< owned by V2Ready for the whole session
     bool uses_ready_images = false;
+    bool uses_ready_scene_mip_bias = false;
     std::array<u64, Shader::MaxStageTypes> v2_ready_stage_states{};
     std::array<bool, Shader::MaxStageTypes> v2_ready_stage_has_resources{};
     std::array<u16, Shader::MaxStageTypes> v2_ready_root_masks{};
@@ -482,7 +486,8 @@ public:
                      std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_ = {},
                      std::array<bool, MaxShaderStages> ready_force_degamma_ = {},
                      ShaderV2::ReadyRefusal ready_refusal_ = ShaderV2::ReadyRefusal::Unknown,
-                     u32 ready_refusal_stage_ = 0xFF, u8 ready_refusal_detail_ = 0);
+                     u32 ready_refusal_stage_ = 0xFF, u8 ready_refusal_detail_ = 0,
+                     bool uses_ready_scene_mip_bias_ = false);
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()

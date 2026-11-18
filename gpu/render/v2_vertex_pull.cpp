@@ -61,7 +61,8 @@ bool Wanted() {
 
 bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
                 GcnV2::Spirv::VertexStageInfo& out) {
-    if (!Wanted() || !vs.has_fetch_shader || in.motion_vectors) {
+    if (!Wanted() || !vs.has_fetch_shader ||
+        (in.motion_vectors && !ShaderV2::ReadyMotionWanted())) {
         return false;
     }
     const Shader::Gcn::FetchShaderData* fetch = Shader::Gcn::ParseFetchShaderRef(vs);
