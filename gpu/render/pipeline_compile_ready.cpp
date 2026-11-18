@@ -3,6 +3,7 @@
 #include "render/pipeline_cache.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <string_view>
 #include "cp/command_processor.h"
@@ -17,6 +18,7 @@
 #include "common/hash.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
+#include "shader/runtime_info.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace Vulkan {
@@ -61,8 +63,16 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         }
         return nullptr;
     }
+    const u32 eff_mrt =
+        u32(info.mrt_mask) |
+        (fragment != nullptr && fragment->motion_vectors ? (1u << Shader::MotionVectors::Output)
+                                                         : 0u);
+    const bool stage_scene_mip_bias = info.sw_stage == Shader::SwStage::Fragment &&
+                                      std::popcount(eff_mrt & 0xffu) >= 5 &&
+                                      ShaderV2::ReadyMipBiasWanted() &&
+                                      V2Ready::SceneMipBiasActive();
     state = V2Ready::StageState(state, profile.sparse_page_shift, ShaderV2::ReadyImagesWanted(),
-                                ShaderV2::ReadyVerifyWanted());
+                                ShaderV2::ReadyVerifyWanted(), stage_scene_mip_bias);
     key = PipelineStore::ShaderV2ModuleKey(
         ShaderV2::StageHash(info.pgm_hash, u32(info.sw_stage), state));
     if (!worker) CompileV2Module(info, code, state, vertex, fragment, modes,
@@ -125,7 +135,7 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     const bool publish =
         !worker && publish_addr != 0 &&
         !BbGnmReady::ReadyStagePublished(publish_addr, u32(info.sw_stage), info.pgm_hash, state,
-                                         info.mrt_mask);
+                                         eff_mrt);
     if (publish) {
         // What the pipeline key names besides (hash, state): the module flags, the fragment
         // stage's exports, and the vertex fetch attributes the admission resolves into a
@@ -166,13 +176,18 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
             .root_read_bytes = module->ready_root_bytes,
             .sharp_ud_mask = module->ready_sharp_ud_mask,
             .force_degamma = module->ready_force_degamma,
+            .uses_scene_mip_bias = module->ready_scene_mip_bias,
             .has_images = !module->ready_resources.empty(),
             .ready = true,
             .flags = BbGnmReady::kStageReady |
                      (module->uses_flat_ud ? BbGnmReady::kStageFlatUd : 0u) |
                      (module->table ? BbGnmReady::kStageTable : 0u) |
-                     (pulled ? BbGnmReady::kStageVertexPulled : 0u),
-            .mrt_mask = info.mrt_mask,
+                     (pulled ? BbGnmReady::kStageVertexPulled : 0u) |
+                     (((vertex != nullptr && vertex->motion_vectors) ||
+                       (fragment != nullptr && fragment->motion_vectors))
+                          ? BbGnmReady::kStageMotion
+                          : 0u),
+            .mrt_mask = eff_mrt,
             .fetch = fetch,
             .resources = module->ready_resources,
         });

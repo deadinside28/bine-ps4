@@ -6,10 +6,14 @@
 #include "common/hash.h"
 #include "cp/command_processor.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/draw_sharps.h"
+#include "shim/bb_env.h"
+#include "upscale/motion_history.h"
 
 namespace Vulkan {
 u64 PipelineCache::ReadyFetchSpec(const Shader::Info& info,
@@ -38,11 +42,15 @@ u64 PipelineCache::ReadyFetchSpec(const Shader::Info& info,
 const GraphicsPipeline* PipelineCache::TryReadySelection(RememberedHeader& h,
     Shader::DrawSharps* capture) {
     if (suppress_ready_ || !V2Ready::Available() || sel.indirect || !h.vs) return nullptr;
-    bool candidate = false;
-    for (const auto& v : h.variants) candidate |= v.pipeline && v.pipeline->UsesReady();
-    if (!candidate) return nullptr;
+    const GraphicsPipeline* first_ready = nullptr;
+    for (const auto& v : h.variants) {
+        if (v.pipeline && v.pipeline->UsesReady()) {
+            first_ready = v.pipeline;
+            break;
+        }
+    }
+    if (!first_ready) return nullptr;
     const auto& regs = liverpool->regs;
-    if (MotionPossible(regs) && MotionWanted(&h.vs->info)) return nullptr;
     for (auto [program, hash, hw] : {
         std::tuple{h.vs, h.vs_hash, Shader::HwStage::Vertex},
         std::tuple{h.ps, h.ps_hash, Shader::HwStage::Fragment}}) {
@@ -57,6 +65,32 @@ const GraphicsPipeline* PipelineCache::TryReadySelection(RememberedHeader& h,
         program->info.pgm_base = params.Base();
         program->info.user_data = params.user_data;
     }
+    bool motion = false;
+    if (MotionPossible(regs)) {
+        static const bool all_motion = bb_env_on("BB_OBJECT_MOTION_ALL");
+        if (all_motion) {
+            motion = true;
+        } else {
+            const auto ud = h.vs->info.UserData();
+            for (const auto& desc : first_ready->V2Descriptors(u32(Shader::SwStage::Vertex))) {
+                if (desc.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                    continue;
+                }
+                std::array<u32, 8> words{};
+                if (!V2BindTables::Resolve(desc, ud, words)) {
+                    continue;
+                }
+                Gcn::Buffer sharp{};
+                std::memcpy(&sharp, words.data(), sizeof(sharp));
+                if (sharp.Valid() && sharp.GetStride() == 16 &&
+                    Motion::ClassifyBuffer(sharp.GetSize()) != Motion::BufferRole::Other) {
+                    motion = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (motion && !ShaderV2::ReadyMotionWanted()) return nullptr;
     if (h.vs->info.has_fetch_shader && program_write_sync) {
         const auto* code = Shader::Gcn::GetFetchShaderCode(h.vs->info, h.vs->info.fetch_shader_sgpr_base);
         if (!code) return nullptr;
@@ -66,9 +100,9 @@ const GraphicsPipeline* PipelineCache::TryReadySelection(RememberedHeader& h,
     if (h.vs->info.has_fetch_shader && !fetch) return nullptr;
     const auto spec = ReadyFetchSpec(h.vs->info, fetch, capture);
     for (const auto& v : h.variants) {
-        if (!v.pipeline || !v.pipeline->UsesReady() || v.ready_fetch != spec ||
-            !V2Ready::PipelineAllowed(*v.pipeline)) continue;
-        sel.motion = false;
+        if (!v.pipeline || !v.pipeline->UsesReady() || v.motion != u8(motion) ||
+            v.ready_fetch != spec || !V2Ready::PipelineAllowed(*v.pipeline)) continue;
+        sel.motion = motion;
         ++remembered_hits;
         ++draw_memo_hits;
         V2Ready::NoteReadySelection(true);

@@ -300,47 +300,67 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
     bool gated = !all_motion && instance_plan == nullptr;
     u64 palette = 0, instance_data = 0;
     Motion::Anchor anchor{};
+    const auto visit_vs_buffers = [&](auto&& visitor) {
+        if (pipeline->UsesReady()) {
+            const auto ud = vs.UserData();
+            for (const auto& desc : pipeline->V2Descriptors(u32(Shader::SwStage::Vertex))) {
+                if (desc.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                    continue;
+                }
+                std::array<u32, 8> words{};
+                if (!V2BindTables::Resolve(desc, ud, words)) {
+                    continue;
+                }
+                Gcn::Buffer sharp{};
+                std::memcpy(&sharp, words.data(), sizeof(sharp));
+                visitor(sharp);
+            }
+        } else {
+            for (const auto& resource : vs.buffers) {
+                if (resource.IsSpecial()) {
+                    continue;
+                }
+                visitor(resource.GetSharp(vs));
+            }
+        }
+    };
     if (instance_plan == nullptr) {
-    BB_SECTION(MotionHash);
-    for (const auto& resource : vs.buffers) {
-        if (resource.IsSpecial()) continue;
-        const auto buffer = resource.GetSharp(vs);
-        const u32 size = buffer.GetSize();
-        if (!buffer.Valid() || buffer.GetStride() != 16) continue;
-        const auto role = Motion::ClassifyBuffer(size);
-        if (role == Motion::BufferRole::Other) continue;
-        const VAddr address = buffer.base_address;
-        if (!memory->IsValidGpuMapping(address, 0) ||
-            memory->ClampRangeSize(address, size) != size) {
-            continue;
-        }
-        const void* data = reinterpret_cast<const void*>(address);
-        if (!anchor.valid) {
-            const float* bone = static_cast<const float*>(data);
-            anchor = {bone[3], bone[7], bone[11], true};
-        }
-        // The instances' 3x4 world matrices (a 48-byte stride buffer) up to the instance count;
-        // past them and in the other buffers the game leaves per-frame data.
-        if (instances > 1 && size % 48 == 0) {
-            instance_data = XXH3_64bits_withSeed(data, std::min<u64>(size, u64(instances) * 48),
-                                                 instance_data | 1);
-        }
-        if (role == Motion::BufferRole::Skeleton) {
-            gated = false;
-        } else if (gated) {
-            palette = XXH3_64bits_withSeed(data, size, palette);
-        }
-    }
+        BB_SECTION(MotionHash);
+        visit_vs_buffers([&](const Gcn::Buffer& buffer) {
+            const u32 size = buffer.GetSize();
+            if (!buffer.Valid() || buffer.GetStride() != 16) return;
+            const auto role = Motion::ClassifyBuffer(size);
+            if (role == Motion::BufferRole::Other) return;
+            const VAddr address = buffer.base_address;
+            if (!memory->IsValidGpuMapping(address, 0) ||
+                memory->ClampRangeSize(address, size) != size) {
+                return;
+            }
+            const void* data = reinterpret_cast<const void*>(address);
+            if (!anchor.valid) {
+                const float* bone = static_cast<const float*>(data);
+                anchor = {bone[3], bone[7], bone[11], true};
+            }
+            // The instances' 3x4 world matrices (a 48-byte stride buffer) up to the instance count;
+            // past them and in the other buffers the game leaves per-frame data.
+            if (instances > 1 && size % 48 == 0) {
+                instance_data = XXH3_64bits_withSeed(data, std::min<u64>(size, u64(instances) * 48),
+                                                     instance_data | 1);
+            }
+            if (role == Motion::BufferRole::Skeleton) {
+                gated = false;
+            } else if (gated) {
+                palette = XXH3_64bits_withSeed(data, size, palette);
+            }
+        });
     }
     if (object_motion->Tracing()) {
         std::printf("Motion trace: vs %016llx geometry %llx indices %llx count %u inst %u gated %d",
                     (unsigned long long)vs.pgm_hash, (unsigned long long)W().motion_geometry,
                     (unsigned long long)index_address, regs.num_indices,
                     regs.num_instances.NumInstances(), int(gated));
-        for (const auto& resource : vs.buffers) {
-            if (resource.IsSpecial()) continue;
-            const auto buffer = resource.GetSharp(vs);
-            if (!buffer.Valid() || buffer.GetStride() != 16) continue;
+        visit_vs_buffers([&](const Gcn::Buffer& buffer) {
+            if (!buffer.Valid() || buffer.GetStride() != 16) return;
             const u32 size = buffer.GetSize();
             const VAddr address = buffer.base_address;
             std::printf(" | buf %u @%llx", size, (unsigned long long)address);
@@ -351,7 +371,7 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
                 const u32 head = std::min<u32>(size, regs.num_instances.NumInstances() * 48);
                 std::printf(" h %08x/%08x", u32(XXH3_64bits(m, size)), u32(XXH3_64bits(m, head)));
             }
-        }
+        });
         std::printf("\n");
     }
     ctx.push_data.motion_param = 0;

@@ -1195,4 +1195,89 @@ void TestReadyModules() {
         Expect(!live_ok && error.reason == "ready_ud",
                "Ready PS with live s16 ALU/export refuses with ready_ud");
     }
+
+    // BB_V2_READY_MOTION: Ready VS/PS with object motion vectors stay refused by default and
+    // generate valid Vulkan 1.1 SPIR-V (including pulled attributes) when allow_motion is set.
+    {
+        GcnInst pos_exp = MakeExp(12, 0xF);
+        for (u32 i = 0; i < 4; ++i) {
+            Src(pos_exp, i, OperandField::VectorGPR, 4 + i);
+        }
+        Spirv::VertexStageInfo vertex;
+        vertex.pulled.push_back({.dest_vgpr = 4, .sgpr_base = 2, .dword_offset = 0});
+        vertex.num_input_vgprs = 1;
+        vertex.motion_vectors = true;
+        vertex.motion_params_address = 0x100000;
+        vertex.motion_positions_address = 0x200000;
+        const std::vector<GcnInst> vs_insts{pos_exp, end};
+
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode_off{16};
+        const bool refused = !Generate(vs_insts, Spirv::Stage::Vertex, words, error, nullptr,
+                                       nullptr, 64, nullptr, nullptr, true, nullptr, &vertex,
+                                       nullptr, false, nullptr, nullptr, false, 0, &mode_off);
+        Expect(refused && error.reason == "ready_mode",
+               "Ready VS with motion_vectors is refused when allow_motion is false");
+
+        words.clear();
+        error = {};
+        Spirv::ReadyInfo mode_on = mode_off;
+        mode_on.allow_motion = true;
+        const bool vs_ok = Generate(vs_insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr,
+                                    64, nullptr, nullptr, false, nullptr, &vertex, nullptr, false,
+                                    nullptr, nullptr, false, 0, &mode_on);
+        Expect(vs_ok, "Ready VS with motion_vectors and pulled attributes compiles: " +
+                          error.reason + " " + error.detail);
+        if (vs_ok) {
+            Expect(Validate(words), "Ready VS with motion_vectors validates for Vulkan 1.1");
+        }
+
+        GcnInst fs_exp = MakeExp(0, 0xF);
+        for (u32 i = 0; i < 4; ++i) {
+            Src(fs_exp, i, OperandField::VectorGPR, i);
+        }
+        Spirv::FragmentStageInfo fragment;
+        fragment.persp_center = true;
+        fragment.motion_vectors = true;
+        const std::vector<GcnInst> fs_insts{fs_exp, end};
+        words.clear();
+        error = {};
+        const bool fs_ok = Generate(fs_insts, Spirv::Stage::Fragment, words, error, nullptr,
+                                    nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                                    &fragment, false, nullptr, nullptr, false, 0, &mode_on);
+        Expect(fs_ok, "Ready FS with motion_vectors compiles: " + error.reason + " " +
+                          error.detail);
+        if (fs_ok) {
+            Expect(Validate(words), "Ready FS with motion_vectors validates for Vulkan 1.1");
+        }
+    }
+
+    // BB_V2_READY_MIP_BIAS: scene_mip_bias sets bit 8 in the sampler hash lookup key and builds a
+    // valid Ready fragment module with T#/S# indexing enabled.
+    {
+        std::vector<u32> words_off;
+        std::vector<u32> words_on;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode_off{16};
+        mode_off.allow_images = true;
+        mode_off.tsharp_index = true;
+        mode_off.smart_mip_bias = false;
+        Spirv::ReadyInfo mode_on = mode_off;
+        mode_on.scene_mip_bias = true;
+        const std::vector<GcnInst> sample_insts{direct_sample, end};
+        const bool ok_off = Generate(sample_insts, Spirv::Stage::Fragment, words_off, error,
+                                     nullptr, nullptr, 64, nullptr, nullptr, false, nullptr,
+                                     nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                                     &mode_off);
+        const bool ok_on = Generate(sample_insts, Spirv::Stage::Fragment, words_on, error, nullptr,
+                                    nullptr, 64, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                                    false, nullptr, nullptr, false, 0, &mode_on);
+        Expect(ok_off && ok_on, "Ready FS with scene_mip_bias off/on generates");
+        if (ok_off && ok_on) {
+            Expect(Validate(words_on), "Ready FS with scene_mip_bias validates for Vulkan 1.1");
+            Expect(words_off != words_on,
+                   "Ready FS with scene_mip_bias embeds bit 8 into the sampler spec_key");
+        }
+    }
 }
