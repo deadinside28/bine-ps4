@@ -966,8 +966,11 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
 constexpr u32 kRecordLibBucketsBase = 1 << 15;
 constexpr u32 kRecordLibBucketsWide = 1 << 16;
 constexpr u32 kRecordLibWaysBase = 4;
-constexpr u32 kRecordLibWaysMax = 8;
+constexpr u32 kRecordLibWaysWide = 8;
 
+/// BB_GNM_LIB_ADMIT_CONTRACTS records more lib-written packets per draw (one more stage of table
+/// pointers each), so it gets a wider set. The default keeps the table it always had: the wide one
+/// is only ever allocated, or touched, when the flag is on.
 [[nodiscard]] bool RecordLibWide() noexcept {
 #if !defined(BB_GNM_STATE_TEST)
     return BbGnmAdmitContracts::Enabled();
@@ -976,36 +979,58 @@ constexpr u32 kRecordLibWaysMax = 8;
 #endif
 }
 
-struct RecordLibBucket {
-    std::atomic<u64> addrs[kRecordLibWaysMax]{};
+template <u32 Ways>
+struct RecordLibBucketT {
+    std::atomic<u64> addrs[Ways]{};
     std::atomic<u32> next{0};
 };
 
-RecordLibBucket* RecordLibTable() {
-    static RecordLibBucket* table = new RecordLibBucket[kRecordLibBucketsWide]();
-    return table;
-}
+template <u32 Buckets, u32 Ways>
+struct RecordLibSet {
+    using Bucket = RecordLibBucketT<Ways>;
 
-[[nodiscard]] u32 RecordLibHash(u64 addr) {
-    u64 h = (addr >> 2) * 0x9E3779B97F4A7C15ull;
-    h ^= h >> 29;
-    const u32 mask = (RecordLibWide() ? kRecordLibBucketsWide : kRecordLibBucketsBase) - 1u;
-    return static_cast<u32>(h >> 32) & mask;
-}
+    static Bucket* Table() {
+        static Bucket* table = new Bucket[Buckets]();
+        return table;
+    }
+
+    [[nodiscard]] static Bucket& At(u64 addr) {
+        u64 h = (addr >> 2) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+        return Table()[static_cast<u32>(h >> 32) & (Buckets - 1)];
+    }
+
+    [[nodiscard]] static bool Noted(u64 addr) {
+        const Bucket& bucket = At(addr);
+        for (u32 w = 0; w < Ways; ++w) {
+            if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void Note(u64 addr) {
+        Bucket& bucket = At(addr);
+        for (u32 w = 0; w < Ways; ++w) {
+            if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
+                return;
+            }
+        }
+        const u32 way = bucket.next.fetch_add(1, std::memory_order_relaxed) % Ways;
+        bucket.addrs[way].store(addr, std::memory_order_release);
+    }
+};
+
+using RecordLibBase = RecordLibSet<kRecordLibBucketsBase, kRecordLibWaysBase>;
+using RecordLibWideSet = RecordLibSet<kRecordLibBucketsWide, kRecordLibWaysWide>;
 
 [[nodiscard]] bool RecordLibNoted(u64 guest_write_addr) {
     const u64 addr = guest_write_addr & 0xFFFFFFFFFFFFull;
     if (addr == 0) {
         return false;
     }
-    const u32 ways = RecordLibWide() ? kRecordLibWaysMax : kRecordLibWaysBase;
-    const RecordLibBucket& bucket = RecordLibTable()[RecordLibHash(addr)];
-    for (u32 w = 0; w < ways; ++w) {
-        if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
-            return true;
-        }
-    }
-    return false;
+    return RecordLibWide() ? RecordLibWideSet::Noted(addr) : RecordLibBase::Noted(addr);
 }
 
 thread_local bool tls_fold_lib_nop = false;
@@ -2007,10 +2032,14 @@ BbResources::RecordedDrawState RecordedStateOf(const State& state, u64 dcb_lo = 
     }
     admission.ps_lib = state.ps_ud_lib;
     admission.vs_lib = state.vs_ud_lib;
-    admission.dcb_lo = dcb_lo;
-    admission.dcb_hi = dcb_hi;
-    admission.ib_lo = ib_lo;
-    admission.ib_hi = ib_hi;
+#if !defined(BB_GNM_STATE_TEST)
+    if (BbGnmAdmitContracts::Enabled()) {
+        admission.dcb_lo = dcb_lo;
+        admission.dcb_hi = dcb_hi;
+        admission.ib_lo = ib_lo;
+        admission.ib_hi = ib_hi;
+    }
+#endif
     return admission;
 }
 
@@ -4748,15 +4777,11 @@ void NoteLibSetReg(std::uint64_t guest_write_addr) {
     if (addr == 0) {
         return;
     }
-    const u32 ways = RecordLibWide() ? kRecordLibWaysMax : kRecordLibWaysBase;
-    RecordLibBucket& bucket = RecordLibTable()[RecordLibHash(addr)];
-    for (u32 w = 0; w < ways; ++w) {
-        if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
-            return;
-        }
+    if (RecordLibWide()) {
+        RecordLibWideSet::Note(addr);
+    } else {
+        RecordLibBase::Note(addr);
     }
-    const u32 way = bucket.next.fetch_add(1, std::memory_order_relaxed) % ways;
-    bucket.addrs[way].store(addr, std::memory_order_release);
 }
 
 void Init(unsigned char* image, std::uint64_t size) {
