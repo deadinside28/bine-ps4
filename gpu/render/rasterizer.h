@@ -993,6 +993,10 @@ private:
     [[nodiscard]] bool V2MotionWanted() const;
     void PrepareReadyResources(const Pipeline& pipeline, DrawBindingContext& ctx);
     void RecordReadyBindings(const Pipeline& pipeline, DrawBindingContext& ctx);
+    /// BB_V2_READY_TSHARP_INDEX: resolves the draw's T#/S# index in the prepare phase (or takes
+    /// the admission worker's block) and returns false when a matched descriptor has no mirror
+    /// entry: the caller must draw the non-Ready twin, before anything is bound.
+    [[nodiscard]] bool GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx);
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     /// bbport: FSR 3 in place of inFAMOUS's own TAA resolve (BB_INF_TAA_FSR).
     std::unique_ptr<InfTaaFsr> inf_taa_fsr;

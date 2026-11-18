@@ -136,6 +136,7 @@ enum class ReadyRefusal : u8 {
     GatePending,      ///< a Ready pipeline existed, but at record its resources were not published
     GateRecordUnready, ///< a Ready pipeline existed, but a stage program is on the unready list
     GateContext,      ///< a Ready pipeline existed, but bindless/context was unavailable
+    GateIndex,        ///< a Ready pipeline existed, but a matched sharp had no mirror index entry
     PublishedImageless, ///< a Ready variant exists, but it has no T#/S# (CP skips it)
     NotAttempted,     ///< no Ready attempt reached the program registry
     Count

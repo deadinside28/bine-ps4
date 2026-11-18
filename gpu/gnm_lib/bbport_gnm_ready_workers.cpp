@@ -154,7 +154,7 @@ struct DrainPlan {
 };
 
 /// BB_PASS_RECORD_STREAM: the ready prefix is published as it forms; off, the pool keeps the old
-/// one-shot flush at the submission's end (now also outside the lock).
+/// one-shot flush at the submission's end, under its own mutex (the S7 path).
 bool PassStreamOn() noexcept {
     const int forced = g_test_stream.load(std::memory_order_acquire);
     if (forced >= 0) {
@@ -162,6 +162,35 @@ bool PassStreamOn() noexcept {
     }
     static const bool on = bb_env_on("BB_PASS_RECORD_STREAM") != 0;
     return on;
+}
+
+/// Publishes the notes of the finished submissions from the front. The pool's mutex is held.
+/// BB_PASS_RECORD_STREAM=0: the S7 path, byte for byte: the whole submission's verdict array is
+/// flushed under the pool's lock when its last job and the fold's end are in.
+void SettleLocked(Pool& pool) noexcept {
+    while (!pool.submissions.empty()) {
+        SubmissionJobs& head = pool.submissions.front();
+        if (!head.closed || head.published < head.submitted) {
+            break;
+        }
+        // BB_PASS_RECORD_WORKERS: every draw has its verdict now and the pass record's draws
+        // carry it. Published before the done signal so stage B, released by that signal, finds
+        // the same draws in the record when it joins them.
+        BbGnmShadow::FlushPassSubmission(head.stamp, head.draw_admitted.data(),
+                                         head.draw_admitted.size());
+        BbGnmShadow::RecordTable::NoteSubmission(head.stamp, u32(std::min<u64>(head.admitted, 0xFFFFFFFFu)),
+                                                 u32(std::min<u64>(head.records, 0xFFFFFFFFu)),
+                                                 head.refused, head.complete);
+        CountSettledSubmission(!head.refused && head.complete && head.records >= head.admitted);
+        // The waiter's done value must move only after the note: a draw that observes done
+        // without a decision is a draw the fold never published a verdict for.
+        NoteOverlapSubmissionDone(head.stamp);
+        pool.settled.store(std::max(pool.settled.load(std::memory_order_relaxed), head.stamp),
+                           std::memory_order_release);
+        g_settles.fetch_add(1, std::memory_order_relaxed);
+        pool.submissions.pop_front();
+        pool.idle_cv.notify_all();
+    }
 }
 
 /// Under `mutex`: is there anything of the front submission to publish, and is this the end?
@@ -172,14 +201,6 @@ bool DrainTargetLocked(const Pool& pool, u32& target, bool& finish) noexcept {
     const SubmissionJobs& head = pool.submissions.front();
     const bool complete = head.closed && head.published >= head.submitted;
     const size_t size = head.draw_admitted.size();
-    if (!PassStreamOn()) {
-        if (!complete) {
-            return false;
-        }
-        target = u32(size);
-        finish = true;
-        return true;
-    }
     target = u32(std::min<size_t>(head.ready_prefix, size));
     finish = complete && target == size;
     if (finish) {
@@ -332,7 +353,11 @@ void RunJob(const BbGnmShadow::FoldDrawJob& job) noexcept {
                 }
             }
         }
-        drain = ClaimDrainLocked(*pool);
+        if (PassStreamOn()) {
+            drain = ClaimDrainLocked(*pool);
+        } else {
+            SettleLocked(*pool);
+        }
     }
     if (drain) {
         DrainSubmissions(*pool);
@@ -503,7 +528,11 @@ void EndAdmitSubmission(u64 stamp, bool complete) noexcept {
         }
         submission->closed = true;
         submission->complete = complete;
-        drain = ClaimDrainLocked(pool);
+        if (PassStreamOn()) {
+            drain = ClaimDrainLocked(pool);
+        } else {
+            SettleLocked(pool);
+        }
     }
     if (drain) {
         DrainSubmissions(pool);

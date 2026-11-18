@@ -31,6 +31,9 @@ struct IndexBlock {
     u32 epoch = 0;      ///< V2Ready::PublishedEpoch() the lookups ran under (push member 10)
     u64 generation = 0; ///< V2Ready::IndexGeneration() read before the lookups
     bool valid = false; ///< the worker built it with the switch on
+    /// The prepare-phase walk built this block (not the admission worker): the record phase may
+    /// still copy it, but the counters keep the worker's share apart.
+    bool gate_built = false;
 
     /// Every entry ReadyNoIndex: what the recording walk's own setup fills before it starts.
     void ClearEntries() noexcept {
