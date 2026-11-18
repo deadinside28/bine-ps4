@@ -34,6 +34,7 @@
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
@@ -701,10 +702,18 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
     Queue& queue = queues[GfxQueueId];
     auto work = std::make_unique<Work>();
     work->queue = GfxQueueId;
+    // BB_GNM_LIB_ADMIT_CONTRACTS: the CCB walk keeps state in submission order, so a submission
+    // that has a CCB takes the submission order before anything reads or repairs its words, and
+    // holds it to the end. Nothing but the walk's own taint is written here: the constant engine
+    // keeps writing guest memory on the GPU thread (waits and epoch bumps included), and the
+    // submission's copy keeps the words the guest submitted.
+    std::unique_lock<std::mutex> order_lock{submission_order, std::defer_lock};
+    const bool contracts = BbGnmAdmitContracts::Enabled();
     // BB_COPY_GPU_BUFFERS: one copy per submission, alive until it is decoded (the guest reused
     // the memory before this thread got to it: "PM4 type 0" while an area loads).
+    std::shared_ptr<SubmittedCopy> copy;
     if (force_copy || EmulatorSettings.IsCopyGpuBuffers()) {
-        auto copy = std::make_shared<SubmittedCopy>();
+        copy = std::make_shared<SubmittedCopy>();
         copy->data.resize(dcb.size() + ccb.size());
         std::memcpy(copy->data.data(), dcb.data(), dcb.size_bytes());
         std::memcpy(copy->data.data() + dcb.size(), ccb.data(), ccb.size_bytes());
@@ -713,12 +722,19 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         copy->guest_ccb = force_copy ? copy->data.data() + dcb.size() : ccb.data();
         copy->ccb_dwords = ccb.size();
         copy->submitted = std::chrono::steady_clock::now();
+        dcb = {copy->data.data(), copy->dcb_dwords};
+        ccb = {copy->data.data() + copy->dcb_dwords, copy->ccb_dwords};
+    }
+    if (contracts && !ccb.empty()) {
+        order_lock.lock();
+        // A CCB the walk could not follow leaves the constant engine's own accounting to run.
+        work->ccb_prescanned = BbGnmAdmitContracts::ObservePairedCcb(ccb);
+    }
+    if (copy) {
         Diagnostics::InspectSubmittedCopy(*copy);
         Diagnostics::RepairSubmittedCopy(
             *copy, BbStats::guest_submit_stamp.load(std::memory_order_relaxed) + 1);
         Diagnostics::RememberSubmittedCopy(copy);
-        dcb = {copy->data.data(), copy->dcb_dwords};
-        ccb = {copy->data.data() + copy->dcb_dwords, copy->ccb_dwords};
         work->copy = std::move(copy);
     }
     work->dcb = dcb;
@@ -732,7 +748,9 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         // (gnm_lib/bbport_game_async.cpp): it runs under submission_order but OUTSIDE
         // queue.mutex, so it never stalls the GPU thread decoding the queue (or another
         // submitter) for as long as a whole command buffer takes to walk.
-        std::scoped_lock order_lock{submission_order};
+        if (!order_lock.owns_lock()) {
+            order_lock.lock();
+        }
         work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
         // Once: BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1 hand the fold the
         // record admission's callbacks. Installed before the submission that first uses them.
@@ -741,21 +759,18 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             return true;
         }();
         (void)fold_installed;
+        const u64 guest_dcb_addr =
+            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data());
         BbGameAsync::ObserveSubmission(
-            dcb.data(), dcb.size(),
-            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
-            work->stamp);
+            dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
         BbGnmReady::ObserveSubmission(
-            dcb.data(), dcb.size(),
-            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()),
-            work->stamp, work->copy);
+            dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
         // previous submission left, in this same submission order. With the async flag only the
         // job is queued here; the command processor's copy keeps the words alive for the worker.
         BbGnmShadow::ObserveSubmission(
             dcb.data(), static_cast<std::uint32_t>(dcb.size()),
-            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data()), work->stamp,
-            &BbGnmReady::HasPublishedDraw, work->copy);
+            guest_dcb_addr, work->stamp, &BbGnmReady::HasPublishedDraw, work->copy);
         std::scoped_lock lock{queue.mutex};
         if (draw_prep) {
             work->seq = gfx_submit_seq++;
@@ -765,6 +780,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                                 dcb.size_bytes());
         queue.works.push_back(std::move(work));
     }
+    order_lock.unlock();
     std::scoped_lock lock{submit_mutex};
     ++num_submits;
     ++submissions_total;

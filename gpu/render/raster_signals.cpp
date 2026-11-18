@@ -4,6 +4,7 @@
 // when the GPU has done the work before them, and the GPU watchdog.
 
 #include "memory/chunk_epoch.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include <fmt/format.h>
 #include "shim/bb_env.h"
 
@@ -204,6 +205,7 @@ std::string Rasterizer::DescribeSignals() {
 
 
 bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
+    BbGnmAdmitContracts::NoteGpuCommandWrite(address, size);
     if (!CommandWritesOnGpu() || size == 0 || (address | size) % 4 != 0) {
         return false;
     }
@@ -302,6 +304,7 @@ bool Rasterizer::OnVramDataAccess(VAddr addr, bool gpu_thread) {
 }
 
 bool Rasterizer::WriteTimestampOnGpu(VAddr address, bool end_of_pipe) {
+    BbGnmAdmitContracts::NoteGpuCommandWrite(address, sizeof(u64));
     // BB_GPU_TIMESTAMPS=0: written by the CPU (EOP: once the GPU is done; COPY_DATA: when decoded).
     static const bool enabled = !bb_env_off("BB_GPU_TIMESTAMPS");
     if (!enabled || address % 8 != 0) {
@@ -314,6 +317,7 @@ bool Rasterizer::WriteTimestampOnGpu(VAddr address, bool end_of_pipe) {
 }
 
 bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
+    BbGnmAdmitContracts::NoteGpuCommandWrite(address, num_bytes);
     // Off by default on GFX8 (Polaris, RX 4xx/5xx): the guest stalls there with labels written by
     // the GPU (#203, RX 580: nothing submitted for 5 s after the first cutscene; BB_FREE_CHECK=1,
     // which also turns them off, fixes it). BB_GPU_LABELS=1 forces them on.

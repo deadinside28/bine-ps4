@@ -32,6 +32,7 @@
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "gnm_lib/bbport_hot_consts.h"
@@ -796,6 +797,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
              event.Type() != EventWrite::ZpassDone)) {
             break;
         }
+        BbGnmAdmitContracts::NoteGpuCommandWrite(event.Address(), u64(num_counter_pairs) * 16);
         // Occlusion counters: the samples that passed, counted by Vulkan occlusion queries and
         // written by the GPU in stream order (vk_occlusion.h).
         if (rasterizer && Vulkan::Rasterizer::OcclusionTranslated()) {
@@ -823,6 +825,9 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eos.Address(), eos.Value(), packet, packet, work.seq);
         }
+        // The fence label (or the GDS/append store behind the other commands) lands at this
+        // address in stream order: 16 bytes covers every EOS store.
+        BbGnmAdmitContracts::NoteGpuCommandWrite(eos.Address(), 16);
         if (rasterizer && rasterizer->RunInOrder(&Tasks::EventWriteEosTask, &eos, sizeof(eos),
                                                  BbToggle::PipelinedTasks, false)) {
             NotePendingEos(eos);
@@ -833,6 +838,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         const auto eop = EventWriteEop::From(body);
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eop.Address(), eop.Value(), packet, packet, work.seq);
+        }
+        if (eop.Data() != DataSel::None) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(eop.Address(),
+                                                     eop.Data() == DataSel::Data32 ? 4 : 8);
         }
         if (!rasterizer) {
             Tasks::SignalEop(eop, 0);
@@ -857,6 +866,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         // BB_GAME_ASYNC: a draw's resource tables may live in this memory; a snapshot taken by
         // the game's threads before the write is stale once it lands (and while it lands).
         if (dma.DstIsMemory()) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(dma.DstAddress(), dma.Bytes());
             BbGameAsync::BeginGpuMemWrite();
             BbMem::ChunkEpoch::Bump(dma.DstAddress(), dma.Bytes());
         }
@@ -880,6 +890,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         const VAddr address = WriteData::Address(body);
         const u32 bytes = WriteData::Bytes(body_words);
         const u32* values = WriteData::Data(body);
+        BbGnmAdmitContracts::NoteGpuCommandWrite(address, bytes);
         if (!rasterizer) {
             BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
             BbGameAsync::BeginGpuMemWrite();
@@ -912,6 +923,8 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     case Op::MemSemaphore: {
         const auto semaphore = MemSemaphore::From(body);
         if (semaphore.Signals()) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(semaphore.Address()),
+                                                     sizeof(u64));
             if (rasterizer && MemSemaphoreInOrder()) {
                 rasterizer->RunInOrder(&Tasks::MemSemaphoreSignalTask, &semaphore,
                                        sizeof(semaphore), BbToggle::PipelinedTasks, false);
@@ -1254,6 +1267,7 @@ void CommandProcessor::CopyData(const u32* body) {
         break;
     }
     if (to_memory) {
+        BbGnmAdmitContracts::NoteGpuCommandWrite(copy.DstAddress(), bytes);
         BbGameAsync::BeginGpuMemWrite();
         BbMem::ChunkEpoch::Bump(copy.DstAddress(), bytes);
     }
@@ -1404,12 +1418,28 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
         switch (Header{header}.Opcode()) {
         case Op::Nop:
             break;
+        // SET_BASE index 2 / DUMP_CONST_RAM_OFFSET used to end in UNREACHABLE_MSG here, with or
+        // without BB_GNM_LIB_ADMIT_CONTRACTS; they are handled independently of the flag. The
+        // destination base lives in the engine like the register file does (Reset() keeps it), and
+        // the contracts' CCB walk keeps the same value in submission order.
+        case Op::SetBase: {
+            if (body_words >= 3) {
+                const auto set = SetBase::From(body);
+                if (set.Index() == 2u) {
+                    cblock.ce_dst_base = set.Address() & ~u64(3);
+                }
+            }
+            break;
+        }
         case Op::WriteConstRam:
             std::memcpy(constant_ram.data() + ConstRam::WriteOffset(body), body + 1,
                         (body_words - 1) * sizeof(u32));
             break;
-        case Op::DumpConstRam: {
-            const VAddr address = ConstRam::DumpAddress(body);
+        case Op::DumpConstRam:
+        case Op::DumpConstRamOffset: {
+            const bool by_offset = Header{header}.Opcode() == Op::DumpConstRamOffset;
+            const VAddr address = by_offset ? VAddr(cblock.ce_dst_base + u64(body[2]))
+                                            : ConstRam::DumpAddress(body);
             const u32 bytes = ConstRam::DumpBytes(body);
             const u8* from = constant_ram.data() + ConstRam::DumpOffset(body);
             if (BbCeStats::Enabled()) {
@@ -1424,6 +1454,9 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
                 // before the dump overwrites them.
                 rasterizer->FlushPostThread(); // queued draws snapshot the tables first
                 rasterizer->NoteConstRamDump();
+                // BB_GNM_LIB_ADMIT_CONTRACTS: the submission's CCB walk already tainted this
+                // range before the submission's draws were admitted; the call is still made
+                // (the taint is idempotent) for the wait it implies without a draw pipe.
                 rasterizer->NoteReadyCeDump(address, bytes);
                 rasterizer->WaitForPendingReads(address, bytes);
             }

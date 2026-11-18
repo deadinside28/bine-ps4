@@ -13,6 +13,10 @@
 #include "shim/gnm_fold_profile.h"
 #include "shim/gnm_fold_record.h"
 #include "shim/gnm_record_table.h"
+#if !defined(BB_GNM_STATE_TEST)
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
+#include "gnm_lib/bbport_gnm_ready.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -959,37 +963,74 @@ void ApplyPacket(State& state, const u32* words, u32 op, u32 count, bool default
 // and the fold applies the same direct/NOP-run rule to its recorded user data. The set is only
 // consulted while the flag is on.
 
-constexpr u32 kRecordLibBuckets = 1 << 15;
-constexpr u32 kRecordLibWays = 4;
+constexpr u32 kRecordLibBucketsBase = 1 << 15;
+constexpr u32 kRecordLibBucketsWide = 1 << 16;
+constexpr u32 kRecordLibWaysBase = 4;
+constexpr u32 kRecordLibWaysWide = 8;
 
-struct RecordLibBucket {
-    std::atomic<u64> addrs[kRecordLibWays]{};
+/// BB_GNM_LIB_ADMIT_CONTRACTS records more lib-written packets per draw (one more stage of table
+/// pointers each), so it gets a wider set. The default keeps the table it always had: the wide one
+/// is only ever allocated, or touched, when the flag is on.
+[[nodiscard]] bool RecordLibWide() noexcept {
+#if !defined(BB_GNM_STATE_TEST)
+    return BbGnmAdmitContracts::Enabled();
+#else
+    return false;
+#endif
+}
+
+template <u32 Ways>
+struct RecordLibBucketT {
+    std::atomic<u64> addrs[Ways]{};
     std::atomic<u32> next{0};
 };
 
-RecordLibBucket* RecordLibTable() {
-    static RecordLibBucket* table = new RecordLibBucket[kRecordLibBuckets]();
-    return table;
-}
+template <u32 Buckets, u32 Ways>
+struct RecordLibSet {
+    using Bucket = RecordLibBucketT<Ways>;
 
-[[nodiscard]] u32 RecordLibHash(u64 addr) {
-    u64 h = (addr >> 2) * 0x9E3779B97F4A7C15ull;
-    h ^= h >> 29;
-    return static_cast<u32>(h >> 32) & (kRecordLibBuckets - 1);
-}
+    static Bucket* Table() {
+        static Bucket* table = new Bucket[Buckets]();
+        return table;
+    }
+
+    [[nodiscard]] static Bucket& At(u64 addr) {
+        u64 h = (addr >> 2) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+        return Table()[static_cast<u32>(h >> 32) & (Buckets - 1)];
+    }
+
+    [[nodiscard]] static bool Noted(u64 addr) {
+        const Bucket& bucket = At(addr);
+        for (u32 w = 0; w < Ways; ++w) {
+            if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void Note(u64 addr) {
+        Bucket& bucket = At(addr);
+        for (u32 w = 0; w < Ways; ++w) {
+            if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
+                return;
+            }
+        }
+        const u32 way = bucket.next.fetch_add(1, std::memory_order_relaxed) % Ways;
+        bucket.addrs[way].store(addr, std::memory_order_release);
+    }
+};
+
+using RecordLibBase = RecordLibSet<kRecordLibBucketsBase, kRecordLibWaysBase>;
+using RecordLibWideSet = RecordLibSet<kRecordLibBucketsWide, kRecordLibWaysWide>;
 
 [[nodiscard]] bool RecordLibNoted(u64 guest_write_addr) {
     const u64 addr = guest_write_addr & 0xFFFFFFFFFFFFull;
     if (addr == 0) {
         return false;
     }
-    const RecordLibBucket& bucket = RecordLibTable()[RecordLibHash(addr)];
-    for (u32 w = 0; w < kRecordLibWays; ++w) {
-        if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
-            return true;
-        }
-    }
-    return false;
+    return RecordLibWide() ? RecordLibWideSet::Noted(addr) : RecordLibBase::Noted(addr);
 }
 
 thread_local bool tls_fold_lib_nop = false;
@@ -1974,7 +2015,8 @@ void ApplyCaptureEntry(State& state, u64 entry) {
 /// The admission verdict's inputs of one draw: both stages' program addresses and user data with
 /// the fold's valid bits and the libGnm provenance mask. Shared by the compact record and the
 /// record admission (BB_V2_READY_SCAN_OFF_CAPTURED), so both read the same words.
-BbResources::RecordedDrawState RecordedStateOf(const State& state) {
+BbResources::RecordedDrawState RecordedStateOf(const State& state, u64 dcb_lo = 0, u64 dcb_hi = 0,
+                                               u64 ib_lo = 0, u64 ib_hi = 0) {
     BbResources::RecordedDrawState admission;
     admission.vs_pgm = RecordedProgramAddress(state, ISh + kShBlockWords);
     admission.ps_pgm = RecordedProgramAddress(state, ISh);
@@ -1990,6 +2032,16 @@ BbResources::RecordedDrawState RecordedStateOf(const State& state) {
     }
     admission.ps_lib = state.ps_ud_lib;
     admission.vs_lib = state.vs_ud_lib;
+#if !defined(BB_GNM_STATE_TEST)
+    if (BbGnmAdmitContracts::Enabled()) {
+        admission.dcb_lo = dcb_lo;
+        admission.dcb_hi = dcb_hi;
+        admission.ib_lo = ib_lo;
+        admission.ib_hi = ib_hi;
+    }
+#else
+    (void)dcb_lo, (void)dcb_hi, (void)ib_lo, (void)ib_hi;
+#endif
     return admission;
 }
 
@@ -2450,6 +2502,15 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
     if (cb != 0) {
         std::memcpy(&hdr, reinterpret_cast<const void*>(cb), sizeof(hdr));
     }
+#if !defined(BB_GNM_STATE_TEST)
+    const bool admit_contracts = BbGnmAdmitContracts::Enabled();
+    if (admit_contracts && hdr != 0 && after > hdr && after - hdr <= (1u << 18) &&
+        (before < hdr || before > after)) {
+        // libGnm rolled over to a new 256 KiB DCB block inside this method call: the packets
+        // written by the call start at `hdr` (+0x00 beginptr), not at the pre-rollover `before`.
+        before = hdr;
+    }
+#endif
     CaptureGen* const gen = FindCaptureGen(dcb, before, after, hdr);
     if (gen == nullptr) {
         capture_v2_no_gen.fetch_add(1, std::memory_order_relaxed);
@@ -2461,6 +2522,33 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
     if (after > gen->hi) {
         gen->hi = after;
     }
+#if !defined(BB_GNM_STATE_TEST)
+    if (admit_contracts && offset != 0x10760c0) {
+        // Every SET_SH_REG packet emitted by a hooked libGnm CommandBuffer method (including
+        // setVsShader/setPsShader/setUserData/setUserDataRegion and post-rollover packets) is
+        // authored by libGnm, so mark its exact packet address before summary/fold runs.
+        for (u64 at = before; at + 8 <= after;) {
+            const u32 header = *reinterpret_cast<const u32*>(at);
+            if ((header >> 30) == 2) {
+                at += 4;
+                continue;
+            }
+            if ((header >> 30) != 3) {
+                break;
+            }
+            const u32 words = ((header >> 16) & 0x3FFF) + 2;
+            if (words < 2 || at + u64(words) * 4 > after) {
+                break;
+            }
+            const u32 op = (header >> 8) & 0xFF;
+            if (op == 0x76) {
+                NoteLibSetReg(at);
+                BbGnmReady::NoteLibSetReg(at);
+            }
+            at += u64(words) * 4;
+        }
+    }
+#endif
     if (SummaryMode() != 0) {
         RecordCallSummary(*gen, before, after);
     }
@@ -2499,6 +2587,12 @@ void RecordCallCaptureV2(DcbState& dcb, u64 cb, u64 offset, const u64* args, u64
         const u64 size = (u64(args[1]) + 3) & ~u64(3);
         const u64 align = shift <= 16 ? u64(1) << shift : 0;
         const u64 begin = align != 0 ? (before + 8 + align - 1) & ~(align - 1) : 0;
+#if !defined(BB_GNM_STATE_TEST)
+        if (admit_contracts && begin >= before + 8 && size != 0 && size <= (1u << 20) &&
+            begin + size <= after) {
+            BbGnmAdmitContracts::NoteCbAllocSlice(begin, static_cast<u32>(size));
+        }
+#endif
         if (begin >= before + 8 && size != 0 && size <= (1u << 16) && begin + size <= after &&
             gen->extra_count < kCaptureExtras) {
             CaptureExtra& extra = gen->extras[gen->extra_count++];
@@ -3052,6 +3146,10 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             // used to ask. The verdict is published before the draw's pass record, so the draw's
             // `ready` and the admission slot BeginDraw reads name the same answer.
             const u64 t_verdict = prof ? __rdtsc() : 0;
+            const u64 ib_lo = (publish_lo != gen.lo || publish_hi != gen.hi) ? publish_lo : 0;
+            const u64 ib_hi = (publish_lo != gen.lo || publish_hi != gen.hi) ? publish_hi : 0;
+            const BbResources::RecordedDrawState draw_state =
+                RecordedStateOf(gen.state, gen.lo, gen.hi, ib_lo, ib_hi);
             if (admit_workers) {
                 // BB_V2_READY_ADMIT_WORKERS: snapshot the draw's admission inputs and hand them
                 // off. The verdict, the slot and the compact record are the pool's; the fold
@@ -3070,7 +3168,7 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                     // the worker publishes it outside this scope, so the count stays here.
                     capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
                 }
-                job.draw = RecordedStateOf(gen.state);
+                job.draw = draw_state;
                 ShadowCompareDraw(at, op, job.draw);
                 if (pass_workers && executed) {
                     // The pass draw itself, in the fold's stream order. Its `ready` stays false
@@ -3083,10 +3181,9 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
                 hooks->enqueue_draw(hooks->ctx, job);
             } else {
                 const bool ready = hooks != nullptr && hooks->publish != nullptr
-                                       ? hooks->publish(hooks->ctx, at, stamp,
-                                                        RecordedStateOf(gen.state))
+                                       ? hooks->publish(hooks->ctx, at, stamp, draw_state)
                                        : ready_lookup != nullptr && ready_lookup(at, stamp);
-                ShadowCompareDraw(at, op, RecordedStateOf(gen.state));
+                ShadowCompareDraw(at, op, draw_state);
                 if (prof) {
                     AddFoldPart(kFoldVerdict, __rdtsc() - t_verdict);
                 }
@@ -3383,12 +3480,14 @@ bool FoldSummaryRange(CaptureGen& fold, const CaptureSummaryLog& log, u32& pos, 
                 const u64 draw_at = u64(log.words[p]) | (u64(log.words[p + 1]) << 32);
                 const u32 draw_op = log.words[p + 2];
                 p += payload;
+                const BbResources::RecordedDrawState draw_state =
+                    RecordedStateOf(fold.state, fold.lo, fold.hi, 0, 0);
                 if (!publish) {
                     if (shadow != nullptr && shadow->count < kSummaryShadowDraws) {
                         SummaryShadowDraw& out = shadow->draws[shadow->count++];
                         out.at = draw_at;
                         out.op = draw_op;
-                        out.draw = RecordedStateOf(fold.state);
+                        out.draw = draw_state;
                     }
                     continue;
                 }
@@ -3406,12 +3505,11 @@ bool FoldSummaryRange(CaptureGen& fold, const CaptureSummaryLog& log, u32& pos, 
                     } else if (job.record) {
                         capture_v2_nomarker.fetch_add(1, std::memory_order_relaxed);
                     }
-                    job.draw = RecordedStateOf(fold.state);
+                    job.draw = draw_state;
                     hooks->enqueue_draw(hooks->ctx, job);
                 } else {
                     const bool ready = hooks != nullptr && hooks->publish != nullptr
-                                           ? hooks->publish(hooks->ctx, draw_at, stamp,
-                                                            RecordedStateOf(fold.state))
+                                           ? hooks->publish(hooks->ctx, draw_at, stamp, draw_state)
                                            : ready_lookup != nullptr &&
                                                  ready_lookup(draw_at, stamp);
                     if (prof) {
@@ -4681,14 +4779,11 @@ void NoteLibSetReg(std::uint64_t guest_write_addr) {
     if (addr == 0) {
         return;
     }
-    RecordLibBucket& bucket = RecordLibTable()[RecordLibHash(addr)];
-    for (u32 w = 0; w < kRecordLibWays; ++w) {
-        if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
-            return;
-        }
+    if (RecordLibWide()) {
+        RecordLibWideSet::Note(addr);
+    } else {
+        RecordLibBase::Note(addr);
     }
-    const u32 way = bucket.next.fetch_add(1, std::memory_order_relaxed) % kRecordLibWays;
-    bucket.addrs[way].store(addr, std::memory_order_release);
 }
 
 void Init(unsigned char* image, std::uint64_t size) {

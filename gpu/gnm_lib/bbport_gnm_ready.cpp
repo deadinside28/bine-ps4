@@ -25,6 +25,7 @@
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
 #include "gnm_lib/bbport_game_async.h"
+#include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_queue.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
@@ -152,6 +153,9 @@ struct DrawSlot {
     u64 chunk_epoch = 0;
     u32 chunk_count = 0;
     u32 admitted_count = 0;
+    /// BB_GNM_LIB_ADMIT_CONTRACTS: the one-shot command-buffer ranges the admission relied on
+    /// instead of chunks; BeginDraw asks again whether any of them was written meanwhile.
+    BbGnmAdmitContracts::OneShotRanges oneshot{};
     /// The pair gate's answer for this draw: 0 unknown (the selection did not publish), 1 the
     /// Ready pair drew it, 2 the non-Ready twin did. Written after the admission slot, from the
     /// same thread that holds it (PublishPairReady), and read by the record with the slot.
@@ -601,7 +605,8 @@ void ForgetSlot(u64 cmdptr, u64 stamp) noexcept {
 void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_write_seq,
                      u64 required_seq, const ChunkList& chunks, u64 chunk_epoch,
                      std::span<const AdmittedStage> admitted,
-                     const Vulkan::V2Ready::IndexBlock* index = nullptr) noexcept {
+                     const Vulkan::V2Ready::IndexBlock* index = nullptr,
+                     const BbGnmAdmitContracts::OneShotRanges* oneshot = nullptr) noexcept {
     const u32 id = g_next_slot.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);
     DrawSlot& slot = g_slots[id];
     const u64 seq = slot.seq.load(std::memory_order_relaxed);
@@ -618,6 +623,7 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
     for (u32 i = 0; i < chunks.count; ++i) {
         slot.chunks[i] = chunks.chunks[i];
     }
+    slot.oneshot = oneshot != nullptr ? *oneshot : BbGnmAdmitContracts::OneShotRanges{};
     const u32 count = static_cast<u32>(std::min<std::size_t>(admitted.size(), kMaxAdmittedPerDraw));
     slot.admitted_count = count;
     for (u32 i = 0; i < count; ++i) {
@@ -884,7 +890,7 @@ thread_local ScanRecord* tls_consume_log = nullptr;
 thread_local ScanExecution* tls_consume_replay = nullptr;
 
 void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, u64 buf_start,
-                      u64 buf_end, ScanExecution* exec) noexcept {
+                      u64 buf_end, u64 dcb_lo, u64 dcb_hi, ScanExecution* exec) noexcept {
     guest_draw_addr &= kAddressMask;
     if (guest_draw_addr == 0) {
         return;
@@ -994,13 +1000,21 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     decision.inv_epoch0 = inv_epoch0;
     decision.gpu_seq0 = gpu_seq0;
     decision.context0 = context0;
-    if ((gpu_seq0 & 0xFFFFull) != 0 || context0) {
+    // BB_GNM_LIB_ADMIT_CONTRACTS: the global GPU-write counter only matters to a draw that names
+    // chunks; that is known once its tables are collected (below).
+    const bool admit_contracts = BbGnmAdmitContracts::Enabled();
+    if ((!admit_contracts && (gpu_seq0 & 0xFFFFull) != 0) || context0) {
         if (count) {
             g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
         }
         decision.reason = u8(Decision::SeqEarly);
         return;
     }
+    // The called buffer this draw sits in, when it is not the submitted DCB itself.
+    const bool in_called_ib = buf_start != dcb_lo || buf_end != dcb_hi;
+    const u64 ib_lo = in_called_ib ? buf_start : 0;
+    const u64 ib_hi = in_called_ib ? buf_end : 0;
+    BbGnmAdmitContracts::OneShotRanges draw_oneshot;
 
     ChunkList draw_chunks;
     // BB_V2_READY_TRAP_TABLES: the chunks named by an intercepted UD pair (the draw's SRT words
@@ -1038,6 +1052,21 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     (u64(ud[src]) | (u64(ud[src + 1]) << 32)) & kAddressMask;
                 if (ptr != 0) {
                     const u64 table = ptr + slot.binding.table_offset[i];
+                    if (admit_contracts) {
+                        // The span the draw may read from this table: the word and the shader's
+                        // root reads (the hook traps use the same bound).
+                        u64 span = u64(slot.binding.table_offset[i]) + sizeof(u32);
+                        if (src < v.root_read_bytes.size() && (v.root_ptr_mask & (1u << src)) != 0) {
+                            span = std::max<u64>(span, v.root_read_bytes[src]);
+                        }
+                        if (BbGnmAdmitContracts::IsOneShotCbRange(dcb_lo, dcb_hi, ib_lo, ib_hi, ptr,
+                                                                  span) &&
+                            draw_oneshot.Add(ptr, span)) {
+                            BbGnmAdmitContracts::NoteCbArenaHit();
+                            continue;
+                        }
+                        BbGnmAdmitContracts::NoteCbArenaOutside();
+                    }
                     if (!draw_chunks.Add(table, sizeof(u32))) {
                         return false;
                     }
@@ -1101,6 +1130,13 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
     }
 
+    if (admit_contracts && draw_chunks.count != 0 && (gpu_seq0 & 0xFFFFull) != 0) {
+        if (count) {
+            g_cp_draws_rejected_seq.fetch_add(1, std::memory_order_relaxed);
+        }
+        decision.reason = u8(Decision::SeqEarly);
+        return;
+    }
     const bool chunks_all_trapped =
         snap != nullptr ? snap->chunks_trapped0
                         : ChunksAllTrapped(draw_chunks.chunks.data(), draw_chunks.count);
@@ -1368,9 +1404,16 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         const bool chunks_held =
             ChunksTrappedAndHold(draw_chunks.chunks.data(), draw_chunks.count, pre_chunk_epoch);
         decision.chunks_held0 = chunks_held;
-        seq_late = !chunks_held || BbGameAsync::GpuWriteSeq() != gpu_seq0 ||
+        const bool gpu_seq_moved = (draw_chunks.count != 0 || !admit_contracts) &&
+                                   BbGameAsync::GpuWriteSeq() != gpu_seq0;
+        seq_late = !chunks_held || gpu_seq_moved ||
                    Vulkan::V2Ready::InvalidationEpoch() != inv_epoch0 ||
                    Vulkan::V2Ready::ContextUnavailable();
+    }
+    // The one-shot ranges are asked again now that the tables were read, in the replay too.
+    if (!seq_late && draw_oneshot.count != 0 &&
+        !BbGnmAdmitContracts::OneShotRangesClean(draw_oneshot)) {
+        seq_late = true;
     }
     if (seq_late) {
         decision.seq_rejected = true;
@@ -1392,15 +1435,24 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
         PublishDrawSlot(guest_draw_addr, submit_stamp, inv_epoch0, gpu_seq0, max_required_seq,
                         draw_chunks, pre_chunk_epoch,
-                        std::span<const AdmittedStage>{admitted.data(), admitted_count});
+                        std::span<const AdmittedStage>{admitted.data(), admitted_count}, nullptr,
+                        draw_oneshot.count != 0 ? &draw_oneshot : nullptr);
         g_cp_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 guest_dcb,
-                u32 depth, u64 submit_stamp, ScanExecution* exec) noexcept {
+                u32 depth, u64 submit_stamp, ScanExecution* exec, u64 dcb_lo = 0,
+                u64 dcb_hi = 0) noexcept {
     using BbCp::Header;
     using BbCp::Op;
+
+    if (depth == 0) {
+        // The submitted DCB's own bounds ride down into the buffers it calls: a draw in a called
+        // buffer still belongs to this submission's command-buffer memory.
+        dcb_lo = guest_dcb & kAddressMask;
+        dcb_hi = dcb_lo + u64(dword_count) * sizeof(u32);
+    }
 
     if (depth == 0) {
         m.lib_nop_pending = m.cp_rollover_pending;
@@ -1511,7 +1563,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
                 if (!Guarded([&] {
                         ok = ScanBuffer(m, address, ib_dwords,
                                         reinterpret_cast<u64>(address), depth + 1, submit_stamp,
-                                        exec);
+                                        exec, dcb_lo, dcb_hi);
                     }) ||
                     !ok) {
                     return false;
@@ -1560,7 +1612,8 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
         if (op == Op::DrawIndex2 || op == Op::DrawIndexAuto || op == Op::DrawIndexOffset2) {
             const u64 bine_buf_start = guest_dcb & kAddressMask;
             HandleDrawPacket(m, pkt_guest, submit_stamp, bine_buf_start,
-                             bine_buf_start + u64(dword_count) * sizeof(u32), exec);
+                             bine_buf_start + u64(dword_count) * sizeof(u32), dcb_lo, dcb_hi,
+                             exec);
         }
 
         at += 1 + body_words;
@@ -1608,8 +1661,14 @@ const DrawSlot* LookupSlot(u64 addr, u64 stamp, u64* out_seq, bool* out_mismatch
 
 /// Whether the slot a submission published is still safe to record (the checks BeginDraw does).
 bool SlotStillAdmissible(const DrawSlot& slot, u64 seq) noexcept {
-    return (BbGameAsync::GpuWriteSeq() & 0xFFFFull) == 0 &&
+    // Under BB_GNM_LIB_ADMIT_CONTRACTS a draw whose tables are all one-shot command-buffer ranges
+    // does not wait for the global "a GPU write is in flight" counter: what it depends on is the
+    // ranges themselves, asked again here (a GPU write or a CE dump over one of them taints it
+    // before the bytes change).
+    const bool need_gpu_seq = slot.chunk_count != 0 || !BbGnmAdmitContracts::Enabled();
+    return (!need_gpu_seq || (BbGameAsync::GpuWriteSeq() & 0xFFFFull) == 0) &&
            ChunksTrappedAndHold(slot.chunks, slot.chunk_count, slot.chunk_epoch) &&
+           (slot.oneshot.count == 0 || BbGnmAdmitContracts::OneShotRangesClean(slot.oneshot)) &&
            slot.invalidation_epoch == Vulkan::V2Ready::InvalidationEpoch() &&
            !Vulkan::V2Ready::ContextUnavailable() &&
            Vulkan::V2Ready::IsPublishedSeqCovered(slot.required_seq) &&
@@ -2184,9 +2243,11 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
         g_record_refused_hooks.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const bool admit_contracts = BbGnmAdmitContracts::Enabled();
     const u64 inv_epoch = Vulkan::V2Ready::InvalidationEpoch();
     const u64 gpu_seq = BbGameAsync::GpuWriteSeq();
-    if ((gpu_seq & 0xFFFFull) != 0 || Vulkan::V2Ready::ContextUnavailable()) {
+    if (Vulkan::V2Ready::ContextUnavailable() ||
+        (!admit_contracts && (gpu_seq & 0xFFFFull) != 0)) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -2237,11 +2298,17 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     for (u32 i = 0; i < chunks.count; ++i) {
         chunks.chunks[i] = verdict.chunks[i];
     }
+    const bool need_gpu_seq = chunks.count != 0 || !admit_contracts;
     // The scan's late check, at the fold's own moment: the trap set and the two counters may have
-    // moved while the verdict ran.
+    // moved while the verdict ran. Draws whose tables are all one-shot command-buffer ranges
+    // (`chunks.count == 0` under BB_GNM_LIB_ADMIT_CONTRACTS=1) do not depend on the global GPU
+    // write counter: their ranges are asked again now that the verdict has read them.
     if (!ChunksTrappedAndHold(chunks.chunks.data(), chunks.count, verdict.chunk_epoch) ||
+        (verdict.oneshot.count != 0 &&
+         !BbGnmAdmitContracts::OneShotRangesClean(verdict.oneshot)) ||
         Vulkan::V2Ready::InvalidationEpoch() != inv_epoch ||
-        BbGameAsync::GpuWriteSeq() != gpu_seq || Vulkan::V2Ready::ContextUnavailable()) {
+        (need_gpu_seq && ((gpu_seq & 0xFFFFull) != 0 || BbGameAsync::GpuWriteSeq() != gpu_seq)) ||
+        Vulkan::V2Ready::ContextUnavailable()) {
         mark(BbGnmShadow::kFoldVerdictLate);
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
@@ -2295,7 +2362,8 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     }
     PublishDrawSlot(addr, submit_stamp, inv_epoch, gpu_seq, verdict.required_seq, chunks,
                     verdict.chunk_epoch, std::span<const AdmittedStage>{stages.data(), count},
-                    verdict.index.valid ? &verdict.index : nullptr);
+                    verdict.index.valid ? &verdict.index : nullptr,
+                    verdict.oneshot.count != 0 ? &verdict.oneshot : nullptr);
     mark(BbGnmShadow::kFoldVerdictSlot);
     g_record_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -2935,6 +3003,12 @@ Summary GetSummary() noexcept {
         .record_uncaptured_submissions =
             g_record_uncaptured_submissions.load(std::memory_order_relaxed),
         .record_mirror_updates = g_record_mirror_updates.load(std::memory_order_relaxed),
+        .cb_arena_hits = BbGnmAdmitContracts::CbArenaHits(),
+        .cb_arena_outside = BbGnmAdmitContracts::CbArenaOutside(),
+        .ccb_dumps_noted = BbGnmAdmitContracts::CcbDumpsNoted(),
+        .ccb_walks_incomplete = BbGnmAdmitContracts::CcbWalksIncomplete(),
+        .prewarm_image_hits = BbGnmAdmitContracts::PrewarmImageHits(),
+        .prewarm_sampler_hits = BbGnmAdmitContracts::PrewarmSamplerHits(),
         .sharp_hooks_mask = g_sharp_hooks_mask.load(std::memory_order_relaxed),
     };
 }
@@ -3023,6 +3097,17 @@ void Report() noexcept {
             static_cast<unsigned long long>(s.record_refused_nostage),
             static_cast<unsigned long long>(s.record_refused_nocandidate),
             static_cast<unsigned long long>(s.record_mirror_updates));
+    }
+    if (BbGnmAdmitContracts::Enabled() || s.cb_arena_hits != 0 || s.cb_arena_outside != 0) {
+        std::printf(
+            "BbGnmReady contracts: cb_arena_hits=%llu cb_arena_Outside=%llu "
+            "ccb(dumps_noted=%llu walks_incomplete=%llu) prewarm(img=%llu smp=%llu)\n",
+            static_cast<unsigned long long>(s.cb_arena_hits),
+            static_cast<unsigned long long>(s.cb_arena_outside),
+            static_cast<unsigned long long>(s.ccb_dumps_noted),
+            static_cast<unsigned long long>(s.ccb_walks_incomplete),
+            static_cast<unsigned long long>(s.prewarm_image_hits),
+            static_cast<unsigned long long>(s.prewarm_sampler_hits));
     }
     Vulkan::V2ReadyCensus::Report();
     Vulkan::V2ReadyTableTraps::Report();
