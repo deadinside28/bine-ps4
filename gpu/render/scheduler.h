@@ -30,6 +30,7 @@
 #include "render/dynamic_state.h"
 #include "render/record_chunk.h"
 #include "render/vk_breadcrumbs.h"
+#include "render/vk_game_secondaries.h"
 #include "vulkan/command_pool.h"
 #include "vulkan/timeline.h"
 
@@ -744,6 +745,7 @@ private:
     void RecordOrdered(Func&& bine_func) {
         ProducerScope bine_producer{*this, "RecordOrdered"};
         if (S().secondary) [[unlikely]] {
+            VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Ordered);
             S().secondary_abort = true; // ordered tasks (copies, fences) run on the inline replay
             return;
         }

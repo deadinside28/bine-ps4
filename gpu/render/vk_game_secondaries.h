@@ -55,8 +55,27 @@ bool Begin(Scheduler& scheduler, const Instance& instance, const PipelineRenderi
 [[nodiscard]] bool Execute(Scheduler& scheduler, const RenderState& primary_state, u32 draws);
 
 /// Drops the capture before Execute: the buffer is returned to the pool unrecorded-by-the-GPU.
+/// Why a capture was abandoned (Report prints the counts): every one of these is a command that a
+/// RENDER_PASS_CONTINUE secondary cannot hold, so the buffer is discarded and the pass replayed
+/// inline.
+enum class AbortReason : u32 {
+    PassBegin,   ///< a draw began another render pass
+    PassEnd,     ///< a draw ended the pass (a profiler mark before a stamp, a resolve)
+    SegmentCut,  ///< the stream cut a segment (HandOver)
+    Sync,        ///< SyncRecording needed every command in the command buffer
+    Direct,      ///< EnterDirectMode: a raw command buffer was needed
+    Submission,  ///< a submission was requested inside the pass
+    PendingOps,  ///< deferred operations (dead images/buffers) had to run
+    Ordered,     ///< an ordered task (a copy or a fence signal)
+    Count,
+};
+
+/// Drops the recording of `scheduler`'s open capture: the owner discards the buffer and replays the
+/// pass inline.
 void Abort(Scheduler& scheduler, const RenderState& primary_state);
 
+/// Counts one abandoned capture by the command that refused it.
+void NoteAbort(AbortReason bine_reason) noexcept;
 /// Destroys the recorders this scheduler created (Scheduler's destructor, after its threads
 /// stopped; the device is still alive).
 void ReleaseScheduler(const Scheduler& scheduler);
