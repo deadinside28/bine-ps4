@@ -855,6 +855,7 @@ BB_ENV(BB_UI_TEXTURE_LOG, DEBUG, "=file: when it appears, the textures the UI bi
 BB_ENV(BB_UI_TRACE, DEBUG, "set: draws of frames that ended without the output-size UI")
 BB_ENV(BB_UI_TRIGGER_VS, DEBUG, "=hex hash: the vertex shader that starts the UI phase")
 BB_ENV(BB_UPSCALE_BEFORE_CS, DEBUG, "=hex hash: upscale before that compute shader")
+BB_ENV(BB_VK_GAME_SECONDARIES, TUNING, "=1 (default off, with BB_PASS_RECORD_SKIP=1 and BB_V2_READY): the tail of a certified Ready pass (every draw after the pass-opening one) is recorded into one native Vulkan 1.3 secondary command buffer (VK_COMMAND_BUFFER_LEVEL_SECONDARY, RENDER_PASS_CONTINUE, VkCommandBufferInheritanceRenderingInfo taken from the GraphicsPipelineKey) and executed inside the primary's dynamic render pass; the pass-opening draw stays inline because it resolves the render targets. The secondary re-emits the whole dynamic state (secondaries do not inherit it). A draw that is not Ready+VertexPulled, an index buffer that would need a staging upload, a changed table epoch or any unexpected pass command refuses the secondary and replays the pass inline")
 BB_ENV(BB_VK_MARKERS, DEBUG, "=1: the game's debug labels as Vulkan markers")
 BB_ENV(BB_VK_VALIDATION, DEBUG, "=1: Vulkan validation layers")
 BB_ENV(BB_VK_VALIDATION_SYNC, DEBUG, "=1: Vulkan synchronization validation")
