@@ -36,7 +36,6 @@
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "gnm_lib/bbport_hot_consts.h"
-#include "render/v2_ready.h"
 #include "shim/bbport_contributors.h"
 #include "shim/gnm_state.h"
 #include "platform/interrupts.h"
@@ -798,6 +797,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
              event.Type() != EventWrite::ZpassDone)) {
             break;
         }
+        BbGnmAdmitContracts::NoteGpuCommandWrite(event.Address(), u64(num_counter_pairs) * 16);
         // Occlusion counters: the samples that passed, counted by Vulkan occlusion queries and
         // written by the GPU in stream order (vk_occlusion.h).
         if (rasterizer && Vulkan::Rasterizer::OcclusionTranslated()) {
@@ -825,6 +825,9 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eos.Address(), eos.Value(), packet, packet, work.seq);
         }
+        // The fence label (or the GDS/append store behind the other commands) lands at this
+        // address in stream order: 16 bytes covers every EOS store.
+        BbGnmAdmitContracts::NoteGpuCommandWrite(eos.Address(), 16);
         if (rasterizer && rasterizer->RunInOrder(&Tasks::EventWriteEosTask, &eos, sizeof(eos),
                                                  BbToggle::PipelinedTasks, false)) {
             NotePendingEos(eos);
@@ -835,6 +838,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         const auto eop = EventWriteEop::From(body);
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eop.Address(), eop.Value(), packet, packet, work.seq);
+        }
+        if (eop.Data() != DataSel::None) {
+            BbGnmAdmitContracts::NoteGpuCommandWrite(eop.Address(),
+                                                     eop.Data() == DataSel::Data32 ? 4 : 8);
         }
         if (!rasterizer) {
             Tasks::SignalEop(eop, 0);
@@ -1409,6 +1416,10 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
         switch (Header{header}.Opcode()) {
         case Op::Nop:
             break;
+        // SET_BASE index 2 / DUMP_CONST_RAM_OFFSET used to end in UNREACHABLE_MSG here, with or
+        // without BB_GNM_LIB_ADMIT_CONTRACTS; they are handled independently of the flag. The
+        // destination base lives in the engine like the register file does (Reset() keeps it), and
+        // the contracts' CCB walk keeps the same value in submission order.
         case Op::SetBase: {
             if (body_words >= 3) {
                 const auto set = SetBase::From(body);
@@ -1441,6 +1452,8 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
                 // before the dump overwrites them.
                 rasterizer->FlushPostThread(); // queued draws snapshot the tables first
                 rasterizer->NoteConstRamDump();
+                // BB_GNM_LIB_ADMIT_CONTRACTS: the submission's CCB walk already tainted this
+                // range, before the submission's draws were admitted.
                 if (!work.ccb_prescanned) {
                     rasterizer->NoteReadyCeDump(address, bytes);
                 }
@@ -1448,20 +1461,13 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             }
             WatchCommandWrite("DumpConstRam", address, bytes, from);
             BbFreeCheck::Check(address, bytes, from, BbFreeCheck::ConstRam);
-            const bool pre_materialized =
-                work.ccb_prescanned && BbGnmAdmitContracts::Enabled() &&
-                !Vulkan::V2Ready::TouchesCeRange(address, bytes) &&
-                (bytes == 0 ||
-                 std::memcmp(reinterpret_cast<const void*>(address), from, bytes) == 0);
-            if (!pre_materialized) {
-                BbGameAsync::BeginGpuMemWrite();
-                std::memcpy(reinterpret_cast<void*>(address), from, bytes);
-                BbGameAsync::EndGpuMemWrite();
-                BbMem::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
-            }
+            BbGameAsync::BeginGpuMemWrite();
+            std::memcpy(reinterpret_cast<void*>(address), from, bytes);
+            BbGameAsync::EndGpuMemWrite();
             // BB_HOT_CONSTS_CENSUS: the constant engine's data is where a small binding may
             // read it (and, later, where the port can write it straight into its ring).
             BbHotConsts::NoteConstRamWrite(address, bytes);
+            BbMem::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
             // The caches hear of it (in order, on the recording thread). The ring memo hears of it
             // here: a copy made before this write must not be reused for a later draw.
             if (rasterizer) {

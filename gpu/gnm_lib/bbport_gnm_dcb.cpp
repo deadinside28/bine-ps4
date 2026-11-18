@@ -345,9 +345,11 @@ void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
     }
-    const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
-    if (sharp_ptr != 0) {
-        BbGnmAdmitContracts::PrewarmSamplerFromGuest(sharp_ptr);
+    if (BbGnmAdmitContracts::Enabled()) {
+        const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
+        if (sharp_ptr != 0) {
+            BbGnmAdmitContracts::PrewarmSamplerFromGuest(sharp_ptr);
+        }
     }
     g_userdata_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
@@ -745,6 +747,13 @@ void __attribute__((sysv_abi)) ObserveSetLibOnlyFast(u64, const Core::FastEntryA
 } // namespace
 
 void RegisterImplementations() {
+    // Without BB_GNM_LIB_ADMIT_CONTRACTS this is the hook it always was: the S# is never read.
+    const BbGnmLib::Implementation ssharp_gfx4 =
+        BbGnmAdmitContracts::Enabled()
+            ? BbGnmLib::Implementation{"dcb.setSsharpInUserDataGfx4", ObserveSetSsharpGfx4,
+                                       nullptr, 0, ObserveSetSsharpGfx4Fast}
+            : BbGnmLib::Implementation{"dcb.setSsharpInUserDataGfx4", ObserveSetLibOnly, nullptr,
+                                       0, ObserveSetLibOnlyFast};
     const BbGnmLib::Implementation list[] = {
         {"dcb.drawIndex", ObserveDrawIndex, nullptr, 0, ObserveDrawIndexFast},
         {"dcb.drawIndexAuto", ObserveDrawIndexAuto, nullptr, 0, ObserveDrawIndexAutoFast},
@@ -792,7 +801,7 @@ void RegisterImplementations() {
          ObserveFlushShaderCachesAndWaitFast},
         {"dcb.setVsharpInUserDataGfx4", ObserveSetVsharpGfx4, nullptr, 0, ObserveSetVsharpGfx4Fast},
         {"dcb.setTsharpInUserDataGfx4", ObserveSetTsharpGfx4, nullptr, 0, ObserveSetTsharpGfx4Fast},
-        {"dcb.setSsharpInUserDataGfx4", ObserveSetSsharpGfx4, nullptr, 0, ObserveSetSsharpGfx4Fast},
+        ssharp_gfx4,
         {"dcb.setUserData", ObserveSetLibOnly, nullptr, 0, ObserveSetLibOnlyFast},
         {"dcb.setUserDataRegion", ObserveSetLibOnly, nullptr, 0, ObserveSetLibOnlyFast},
     };

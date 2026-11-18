@@ -17,15 +17,18 @@ namespace Vulkan::V2Ready {
 
 /// Monotonic for the session: an address once used by CE must keep snapshot semantics even
 /// after unmap/remap. The CP publishes the bits before it waits for earlier readers.
-/// Under BB_GNM_LIB_ADMIT_CONTRACTS=1, tracks 64-byte sub-chunk lines and distinguishes a
-/// genuine one-shot pre-draw CB-arena dump from reused/overwritten or external CE dumps.
+/// Under BB_GNM_LIB_ADMIT_CONTRACTS=1 the same monotonic answer is kept per 64-byte line instead
+/// of per 64 KiB chunk, so a CE dump no longer condemns the unrelated one-shot command-buffer
+/// slices that share its chunk. The taint is deliberately never aged out: a line CE has written
+/// may be rewritten at any time, and a CE dump is never a "one-shot" the Ready admission can read
+/// ahead of the constant engine (the dump lands in guest memory only when the CP executes it).
 class CeTracker {
 public:
     CeTracker() : bits{std::make_unique<std::atomic<u64>[]>(Shader::AbiV2::ReadyCeBitmapWords)} {}
 
     bool Note(VAddr address, u64 size) noexcept {
         if (BbGnmAdmitContracts::Enabled()) {
-            return NoteContract(address, size, false);
+            return NoteFine(address, size);
         }
         u64 first, end;
         if (!Range(address, size, first, end)) {
@@ -42,24 +45,21 @@ public:
         return changed;
     }
 
-    /// Contract-aware CE dump accounting (BB_GNM_LIB_ADMIT_CONTRACTS=1).
-    /// When `one_shot_cb` is true, the first dump to a 64-byte line records `once` without
-    /// tainting Ready; any second dump to an overlapping 64-byte line promotes the slice to
-    /// `tainted` so StageTouchesCe blocks Ready on overwritten addresses.
-    bool NoteContract(VAddr address, u64 size, bool one_shot_cb) noexcept {
+    /// Line-granular CE dump accounting (BB_GNM_LIB_ADMIT_CONTRACTS=1): every 64-byte line the dump
+    /// covers is tainted for the session. Returns whether a new line was tainted.
+    bool NoteFine(VAddr address, u64 size) noexcept {
         u64 first_line = 0;
         u64 end_line = 0;
         if (!LineRange(address, size, first_line, end_line)) {
             return false;
         }
         EnsureFineTables();
-        bool tainted_changed = false;
+        bool changed = false;
         u64 line = first_line;
         while (line < end_line) {
             const u64 chunk = line >> kLinesPerChunkShift;
             const u64 chunk_end = std::min(end_line, (chunk + 1) << kLinesPerChunkShift);
             SubChunk* const sub = GetOrCreateSubChunk(chunk);
-            bool chunk_tainted = false;
             u64 cur = line;
             while (cur < chunk_end) {
                 const u32 word = u32((cur >> 6) & 15u);
@@ -68,30 +68,16 @@ public:
                 const u32 bit_cnt = u32(word_end - cur);
                 const u64 mask =
                     bit_cnt == 64 ? ~u64{0} : ((u64{1} << bit_cnt) - 1u) << bit_lo;
-                if (!one_shot_cb) {
-                    const u64 prev = sub->tainted[word].fetch_or(mask, std::memory_order_release);
-                    tainted_changed |= (prev & mask) != mask;
-                    chunk_tainted = true;
-                } else {
-                    const u64 prev_once =
-                        sub->once[word].fetch_or(mask, std::memory_order_acq_rel);
-                    if ((prev_once & mask) != 0) {
-                        const u64 prev_taint =
-                            sub->tainted[word].fetch_or(mask, std::memory_order_release);
-                        tainted_changed |= (prev_taint & mask) != mask;
-                        chunk_tainted = true;
-                    }
-                }
+                const u64 prev = sub->tainted[word].fetch_or(mask, std::memory_order_release);
+                changed |= (prev & mask) != mask;
                 cur = word_end;
             }
-            if (chunk_tainted) {
-                const u64 cmask = u64{1} << (chunk % 64);
-                fine_bits[chunk / 64].fetch_or(cmask, std::memory_order_release);
-                fine_any.store(true, std::memory_order_release);
-            }
+            // The chunk summary bit is published after the line bits it summarizes.
+            fine_bits[chunk / 64].fetch_or(u64{1} << (chunk % 64), std::memory_order_release);
+            fine_any.store(true, std::memory_order_release);
             line = chunk_end;
         }
-        return tainted_changed;
+        return changed;
     }
 
     bool Touches(VAddr address, u64 size) const noexcept {
@@ -132,9 +118,6 @@ public:
             }
         }
         for (auto& sub : owned_subchunks) {
-            for (auto& w : sub->once) {
-                w.store(0, std::memory_order_relaxed);
-            }
             for (auto& w : sub->tainted) {
                 w.store(0, std::memory_order_relaxed);
             }
@@ -147,7 +130,6 @@ private:
     static constexpr u32 kLinesPerChunkShift = Shader::AbiV2::ReadyCeChunkShift - kLineShift; // 10
 
     struct SubChunk {
-        std::array<std::atomic<u64>, 16> once{};
         std::array<std::atomic<u64>, 16> tainted{};
     };
 

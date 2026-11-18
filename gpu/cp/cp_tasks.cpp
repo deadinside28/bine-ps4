@@ -124,6 +124,7 @@ void SignalEop(const EventWriteEop& eop, u64 seq) {
     eop.Signal(
         [seq](void* address, u64 value, u32 num_bytes) {
             MaybeDelay(seq);
+            BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(address), num_bytes);
             WriteLabel(address, value, num_bytes, BbFreeCheck::Eop, seq);
             BbStats::eop_written.fetch_add(1, std::memory_order_relaxed);
         },
@@ -161,6 +162,7 @@ void EventWriteEopTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
 
 namespace {
 void WriteEosLabel(void* address, u64 value, u32 num_bytes) {
+    BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(address), num_bytes);
     WriteLabel(address, value, num_bytes, BbFreeCheck::Eos, 0);
 }
 } // namespace
@@ -328,6 +330,7 @@ void FlipTask(Vulkan::Rasterizer& rasterizer, const u8*) {
 void GpuClockCopyTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     VAddr target;
     std::memcpy(&target, data, sizeof(target));
+    BbGnmAdmitContracts::NoteGpuCommandWrite(target, sizeof(u64));
     // The GPU's own clock when it gets there (vk_timestamps.h); else the CPU's, now.
     if (rasterizer.WriteTimestampOnGpu(target, false)) {
         return;
