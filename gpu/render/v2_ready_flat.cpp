@@ -101,8 +101,18 @@ u64 ResolveBda(VideoCore::BufferCache& buffer_cache, VAddr va, u64 size) noexcep
     }
     const BbLayer::Resolution resolution = BbLayer::GpuMemory::Get().Resolve(va, size);
     u64 bda = 0;
-    if (resolution.kind == BbLayer::Resolution::Kind::InPlace ||
-        resolution.kind == BbLayer::Resolution::Kind::Mirror) {
+    if (resolution.kind == BbLayer::Resolution::Kind::Mirror) {
+        // Resolve's span points into the layer's mirror map; another thread may merge or drop
+        // that mirror before the pointer is read. MirrorAt returns a copy under the layer's lock;
+        // a mirror that no longer covers the range leaves the page-table reader (0).
+        const auto mirror = BbLayer::GpuMemory::Get().MirrorAt(va);
+        if (mirror && va >= mirror->base && va + size <= mirror->base + mirror->size &&
+            mirror->device_address != 0) {
+            bda = mirror->device_address + (va - mirror->base);
+        }
+    } else if (resolution.kind == BbLayer::Resolution::Kind::InPlace) {
+        // A guest source stays allocated when its owner goes (RemoveGuestSource keeps the record),
+        // so its device address is safe to read from the span.
         if (resolution.span.source != nullptr && resolution.span.source->device_address != 0) {
             bda = resolution.span.source->device_address + resolution.span.offset;
         }
@@ -140,13 +150,11 @@ void FillRoots(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, u
 
 void FillVSharp(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, u32 stage,
                 std::span<const u32> ud, std::span<ReadyFlatBufferSlot> out) noexcept {
-    u32 buffers = 0;
     for (const auto& descriptor : pipeline.V2Descriptors(stage)) {
         if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
             continue;
         }
         const u32 slot = descriptor.table_index;
-        ++buffers;
         if (slot >= out.size()) {
             continue;
         }
