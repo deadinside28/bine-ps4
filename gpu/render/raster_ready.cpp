@@ -25,11 +25,24 @@ namespace {
 /// the bindless indices publication already registered into the push block. Every entry starts
 /// as ReadyNoIndex; a descriptor the admission did not publish (or a spec key that does not
 /// match the module's) keeps it, and the shader then runs the old hash lookup.
-void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& push,
-                        u32 epoch) {
-    if (!V2Ready::IndexUsable()) {
-        return; // the 168-byte push block has no index members: nothing to fill
+///
+/// Returns true when a descriptor that did match its Ready spec had no mirror entry at `epoch`:
+/// the CPU already knows the GPU hash lookup cannot answer it (NoteImageDeleted and an epoch
+/// reset clear entries without changing the epoch), so the draw must not go Ready at all. When
+/// `block` is not null the walk's answers and stamps are stored there for the record phase.
+bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& push, u32 epoch,
+                        V2Ready::IndexBlock* block) {
+    bool missing_entry = false;
+    if (block != nullptr) {
+        block->ClearEntries();
+        block->epoch = epoch;
     }
+    if (!V2Ready::IndexUsable()) {
+        return false; // the 168-byte push block has no index members: nothing to fill
+    }
+    // Read before the lookups: a mirror write during the walk must leave the block stale, not
+    // looking fresh. The admission worker takes the same stamp before its own lookups.
+    const u64 generation = V2Ready::IndexGeneration();
     const bool timed = V2Ready::CpuEnabled();
     const u64 setup_start = timed ? __rdtsc() : 0;
     push.image_index.fill(Shader::AbiV2::ReadyNoIndex |
@@ -187,6 +200,11 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             }
             if (!resolved) {
                 index = Shader::AbiV2::ReadyNoIndex;
+                if (reason == 3) {
+                    // Matched, but the mirror has no entry at this epoch: the Ready shader's
+                    // ReadyNoIndex would run a hash lookup the GPU table cannot answer.
+                    missing_entry = true;
+                }
             }
             const u64 stats_start = timed ? __rdtsc() : 0;
             if (memo_on) {
@@ -244,8 +262,49 @@ void FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
         V2Ready::index_finish_ticks.fetch_add(__rdtsc() - finish_start,
                                               std::memory_order_relaxed);
     }
+    if (block != nullptr) {
+        block->image = push.image_index;
+        block->sampler = push.sampler_index;
+        block->generation = generation;
+        block->valid = true;
+        block->gate_built = true;
+    }
+    return missing_entry;
 }
 } // namespace
+
+/// BB_V2_READY_TSHARP_INDEX: the prepare-phase gate of the pushed T#/S# index. The admission
+/// worker's block is taken when it is still the mirror's answer; otherwise the descriptors are
+/// walked here (the record phase would walk them anyway) and the answer is parked in the
+/// context. A matched descriptor that the mirror no longer holds sends the draw to its non-Ready
+/// twin: pushing ReadyNoIndex for it would make the shader look up a GPU table entry that was
+/// cleared with the mirror entry (NoteImageDeleted, an epoch reset), i.e. a verify miss.
+bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx) {
+    if (!V2Ready::IndexUsable()) {
+        return true;
+    }
+    const u32 epoch = V2Ready::PublishedEpoch();
+    if (V2Ready::IndexBlockUsable(ctx.ready_index, epoch, V2Ready::IndexGeneration())) {
+        return true;
+    }
+    const bool timed = V2Ready::CpuEnabled();
+    const u64 start = timed ? V2Ready::CpuNow() : 0;
+    Shader::AbiV2::ReadyPushData push;
+    V2Ready::IndexBlock block;
+    const bool missing = FillReadyIndexPush(pipeline, push, epoch, &block);
+    if (start != 0) {
+        V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
+                                            std::memory_order_relaxed);
+        V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (missing) {
+        BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);
+        ctx.ready_index = {};
+        return false;
+    }
+    ctx.ready_index = block;
+    return true;
+}
 
 void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingContext& ctx) {
     ctx.ClearDescriptorWrites();
@@ -300,15 +359,14 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     // BB_V2_READY_INDEX_ON_WORKERS: the admission worker already resolved this draw's T#/S#.
     // Its block replaces the walk only while the epoch it looked under is the one the GPU holds
     // now and no mirror write happened since its generation snapshot: every insert, delete and
-    // drop moves the generation, so a stale index never reaches the push. Every other case is the
-    // old FillReadyIndexPush, with a counter naming why.
+    // drop moves the generation, so a stale index never reaches the push. The prepare-phase gate
+    // (GateReadyIndex) parks the same block when it had to walk the descriptors itself. Every
+    // other case is the old FillReadyIndexPush, with a counter naming why.
     bool index_copied = false;
-    if (V2Ready::IndexOnWorkersWanted()) {
+    if (V2Ready::IndexUsable() && ctx.ready_index.valid) {
         const u64 copy_start = V2Ready::CpuEnabled() ? V2Ready::CpuNow() : 0;
         const V2Ready::IndexBlock& block = ctx.ready_index;
-        if (!block.valid) {
-            BbStats::v2_ready_index_worker_no_block.fetch_add(1u, std::memory_order_relaxed);
-        } else if (block.epoch != push.table_epoch) {
+        if (block.epoch != push.table_epoch) {
             BbStats::v2_ready_index_worker_epoch.fetch_add(1u, std::memory_order_relaxed);
         } else if (!V2Ready::IndexBlockUsable(block, push.table_epoch,
                                               V2Ready::IndexGeneration())) {
@@ -317,25 +375,37 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
             push.image_index = block.image;
             push.sampler_index = block.sampler;
             index_copied = true;
-            BbStats::v2_ready_index_worker_used.fetch_add(1u, std::memory_order_relaxed);
+            if (block.gate_built) {
+                BbStats::v2_ready_index_gate_used.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                BbStats::v2_ready_index_worker_used.fetch_add(1u, std::memory_order_relaxed);
+            }
         }
         if (copy_start != 0) {
             V2Ready::index_copy_ticks.fetch_add(V2Ready::CpuNow() - copy_start,
                                                 std::memory_order_relaxed);
             V2Ready::index_copy_samples.fetch_add(1u, std::memory_order_relaxed);
         }
+    } else if (V2Ready::IndexUsable()) {
+        // The prepare-phase gate always parks a block for a Ready draw; this counts the draws it
+        // did not see (a path that records without DrawRecord) for the diagnostics.
+        BbStats::v2_ready_index_worker_no_block.fetch_add(1u, std::memory_order_relaxed);
     }
-    // BB_SECTIONS=1 publishes the block's own cost (the flag is off in ordinary runs).
+    // BB_SECTIONS=1 publishes the block's own cost (the flag is off in ordinary runs). The walk
+    // here runs only when the gate's block went stale between prepare and record; a matched
+    // sharp it cannot find is the residual race the counters must expose in a verify run.
     if (index_copied) {
         // The block already carries ReadyNoIndex for every entry the worker could not answer.
     } else if (V2Ready::CpuEnabled() && V2Ready::IndexUsable()) {
         const u64 start = V2Ready::CpuNow();
-        FillReadyIndexPush(pipeline, push, push.table_epoch);
+        if (FillReadyIndexPush(pipeline, push, push.table_epoch, nullptr)) {
+            BbStats::v2_ready_index_record_missing.fetch_add(1u, std::memory_order_relaxed);
+        }
         V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
                                             std::memory_order_relaxed);
         V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
-    } else {
-        FillReadyIndexPush(pipeline, push, push.table_epoch);
+    } else if (FillReadyIndexPush(pipeline, push, push.table_epoch, nullptr)) {
+        BbStats::v2_ready_index_record_missing.fetch_add(1u, std::memory_order_relaxed);
     }
     if (V2Ready::TraceImageWanted() || V2Ready::TraceSamplerWanted()) {
         // BB_V2_READY_TRACE_*: resolve the same T#/S# the module will look up, from the pushed

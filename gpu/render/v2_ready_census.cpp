@@ -81,6 +81,7 @@ const char* ReasonName(ReadyRefusal reason) noexcept {
     case ReadyRefusal::GatePending: return "gate_pending";
     case ReadyRefusal::GateRecordUnready: return "gate_record_unready";
     case ReadyRefusal::GateContext: return "gate_context";
+    case ReadyRefusal::GateIndex: return "gate_index";
     case ReadyRefusal::PublishedImageless: return "published_imageless";
     case ReadyRefusal::NotAttempted: return "not_attempted";
     default: return "?";
@@ -111,6 +112,7 @@ ReadyRefusal GateReasonFromText(std::string_view text) noexcept {
     if (text == "ready_unavailable" || text == "context_unavailable") {
         return ReadyRefusal::GateContext;
     }
+    if (text == "index_missing") return ReadyRefusal::GateIndex;
     if (text == "epoch" || text == "sequence") return ReadyRefusal::GatePending;
     return ReadyRefusal::GateContext;
 }

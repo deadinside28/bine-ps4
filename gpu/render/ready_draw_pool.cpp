@@ -1209,6 +1209,7 @@ void Report() {
         {ShaderV2::ReadyRefusal::GatePending, "gate_pending"},
         {ShaderV2::ReadyRefusal::GateRecordUnready, "gate_record_unready"},
         {ShaderV2::ReadyRefusal::GateContext, "gate_context"},
+        {ShaderV2::ReadyRefusal::GateIndex, "gate_index"},
         {ShaderV2::ReadyRefusal::PublishedImageless, "published_imageless"},
         {ShaderV2::ReadyRefusal::NotAttempted, "not_attempted"},
     };

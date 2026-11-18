@@ -31,6 +31,7 @@ struct Delivered {
 };
 std::mutex g_delivered_mutex;
 std::vector<Delivered> g_delivered;
+std::atomic<size_t> g_delivered_count{0};
 std::atomic<int> g_delivered_after_done{0};
 
 /// The submission's done signal and its settled stamp must not be visible while its pass stream
@@ -45,11 +46,13 @@ void TestDrawSink(const BbGnmShadow::PassDraw& draw) {
     NoteDeliveryOrder(draw.stamp);
     std::lock_guard lock{g_delivered_mutex};
     g_delivered.push_back({true, draw.stamp, draw.packet, draw.ready});
+    g_delivered_count.fetch_add(1, std::memory_order_release);
 }
 void TestEventSink(const BbGnmShadow::PassEvent& event) {
     NoteDeliveryOrder(event.stamp);
     std::lock_guard lock{g_delivered_mutex};
     g_delivered.push_back({false, event.stamp, event.packet, false});
+    g_delivered_count.fetch_add(1, std::memory_order_release);
 }
 
 std::vector<Delivered> DeliveredSoFar() {
@@ -59,6 +62,7 @@ std::vector<Delivered> DeliveredSoFar() {
 
 std::atomic<bool> g_first_go{false};
 std::atomic<bool> g_later_entered{false};
+std::atomic<bool> g_stream_go{false};
 std::atomic<int> g_mode{0};
 
 void TestVerdict(const BbGnmShadow::FoldDrawJob& job, bool& admitted, bool& recorded) noexcept {
@@ -70,6 +74,13 @@ void TestVerdict(const BbGnmShadow::FoldDrawJob& job, bool& admitted, bool& reco
     case 2: // the admission itself refused the draw
         admitted = false;
         recorded = false;
+        return;
+    case 3: // the streaming test: one draw is held, the prefix must not wait for it
+        if (job.packet == 0x10028) {
+            g_stream_go.wait(false, std::memory_order_acquire);
+        }
+        admitted = true;
+        recorded = job.record;
         return;
     default:
         break;
@@ -91,6 +102,18 @@ void TestVerdict(const BbGnmShadow::FoldDrawJob& job, bool& admitted, bool& reco
 bool WaitFlag(const std::atomic<bool>& flag, std::chrono::milliseconds limit) {
     const auto start = std::chrono::steady_clock::now();
     while (!flag.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() - start > limit) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+/// Bounded wait for the pass sink to receive `count` entries.
+bool WaitDelivered(size_t count, std::chrono::milliseconds limit) {
+    const auto start = std::chrono::steady_clock::now();
+    while (g_delivered_count.load(std::memory_order_acquire) < count) {
         if (std::chrono::steady_clock::now() - start > limit) {
             return false;
         }
@@ -255,6 +278,77 @@ int main() {
                "a refused draw reaches the pass record with ready=false");
     }
 
+    // BB_PASS_RECORD_STREAM: the pool publishes the decided prefix of a submission's pass stream
+    // while the fold still has not closed it; the tail and the submit-end event come with the
+    // final flush, exactly once, before the done signal.
+    BbGnmReady::ResetAdmitWorkersForTest();
+    BbGnmReady::SetPassStreamForTest(1);
+    expect(BbGnmReady::PassStreamWanted(), "the stream override turns prefix publishing on");
+    const size_t base = DeliveredSoFar().size();
+    const std::uint64_t stream_stamp = 30;
+    constexpr std::uint32_t kStreamDraws = 48;
+    for (std::uint32_t i = 0; i < kStreamDraws; ++i) {
+        BbGnmShadow::PassDraw stream_draw;
+        stream_draw.stamp = stream_stamp;
+        stream_draw.packet = 0x10000 + i;
+        expect(BbGnmShadow::QueuePassDrawForTest(stream_stamp, stream_draw) == i,
+               "the stream draw index follows the fold's order");
+    }
+    BbGnmShadow::PassEvent stream_end;
+    stream_end.stamp = stream_stamp;
+    stream_end.packet = 0x9000;
+    stream_end.cls = BbGnmShadow::PassEventSubmitEnd;
+    BbGnmShadow::QueuePassEventForTest(stream_stamp, stream_end);
+    g_mode.store(3, std::memory_order_release);
+    for (std::uint32_t i = 0; i < kStreamDraws; ++i) {
+        auto stream_job = Job(stream_stamp, 0x10000 + i);
+        stream_job.pass_draw_index = i;
+        BbGnmReady::SubmitAdmitDraw(stream_job);
+    }
+    // Draws 0..31 are decided (two full batches), 32..39 wait for the batch and 40..47 for the
+    // held verdict: the pool must publish the prefix now, with the submission still open.
+    expect(WaitDelivered(base + 32, std::chrono::seconds(2)),
+           "the decided prefix reaches the pass record before the submission closes");
+    expect(BbGnmReady::AdmitPending(stream_stamp) &&
+               BbGnmReady::AdmitSettledStamp() < stream_stamp,
+           "the streamed submission is still open");
+    {
+        const std::vector<Delivered> got = DeliveredSoFar();
+        for (size_t i = 0; i < 32 && base + i < got.size(); ++i) {
+            expect(got[base + i].draw && got[base + i].packet == 0x10000 + i &&
+                       got[base + i].ready,
+                   "the prefix arrives in fold order with its verdicts");
+        }
+        bool end_seen = false;
+        for (size_t i = base; i < got.size(); ++i) {
+            end_seen = end_seen || !got[i].draw;
+        }
+        expect(!end_seen, "the submit-end event waits for the final flush");
+    }
+    g_stream_go.store(true, std::memory_order_release);
+    g_stream_go.notify_all();
+    BbGnmReady::EndAdmitSubmission(stream_stamp, true);
+    BbGnmReady::DrainAdmitWorkers();
+    expect(BbGnmReady::AdmitSettledStamp() >= stream_stamp, "the streamed submission settles");
+    {
+        const std::vector<Delivered> got = DeliveredSoFar();
+        const size_t tail = got.size() - base;
+        expect(tail == kStreamDraws + 1,
+               "the tail and one submit-end event are published exactly once");
+        if (tail == kStreamDraws + 1) {
+            for (size_t i = 0; i < kStreamDraws; ++i) {
+                expect(got[base + i].draw && got[base + i].packet == 0x10000 + i &&
+                           got[base + i].ready,
+                       "the whole stream arrives in order");
+            }
+            expect(!got.back().draw && got.back().packet == 0x9000,
+                   "the submit-end event closes the stream");
+        }
+        expect(g_delivered_after_done.load(std::memory_order_relaxed) == 0,
+               "no part of the stream follows the done signal");
+    }
+    BbGnmReady::SetPassStreamForTest(-1);
+
     BbGnmReady::SetAdmitVerdictForTest(nullptr);
     BbGnmReady::SetAdmitWorkersForTest(-1);
     BbGnmReady::SetOverlapForTest(-1);
@@ -262,8 +356,8 @@ int main() {
     BbGnmReady::SetAdmitRecordForTest(-1);
 
     if (failures == 0) {
-        std::printf("ready admit workers: order, empty submission, table refusal and admission "
-                    "refusal PASS\n");
+        std::printf("ready admit workers: order, empty submission, table refusal, admission "
+                    "refusal and streamed pass prefixes PASS\n");
     }
     return failures == 0 ? 0 : 1;
 }

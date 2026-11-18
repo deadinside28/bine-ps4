@@ -35,6 +35,11 @@ namespace BbGnmReady {
 
 [[nodiscard]] unsigned AdmitWorkerCount() noexcept;
 
+/// BB_PASS_RECORD_STREAM: the pool publishes the pass stream of the front submission in prefixes
+/// as the verdicts of its draws arrive instead of holding the whole stream until the submission
+/// closes. The consumers wait per draw (`WaitOverlapUntil`) rather than per submission.
+[[nodiscard]] bool PassStreamWanted() noexcept;
+
 /// Fold thread: one draw's inputs, in packet order.
 void SubmitAdmitDraw(const BbGnmShadow::FoldDrawJob& job) noexcept;
 
@@ -60,6 +65,8 @@ void ReportAdmitWorkers() noexcept;
 /// `verdict` (null restores the real one) runs instead of the admission to drive order/refusal.
 void ResetAdmitWorkersForTest() noexcept;
 void SetAdmitWorkersForTest(int count) noexcept;
+/// Test-only: BB_PASS_RECORD_STREAM (0/1), -1 restores the env latch.
+void SetPassStreamForTest(int wanted) noexcept;
 using AdmitVerdictForTest = void (*)(const BbGnmShadow::FoldDrawJob& job, bool& admitted,
                                      bool& recorded) noexcept;
 void SetAdmitVerdictForTest(AdmitVerdictForTest verdict) noexcept;
