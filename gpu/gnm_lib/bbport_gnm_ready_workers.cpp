@@ -165,8 +165,9 @@ bool PassStreamOn() noexcept {
 }
 
 /// Publishes the notes of the finished submissions from the front. The pool's mutex is held.
-/// BB_PASS_RECORD_STREAM=0: the S7 path, byte for byte: the whole submission's verdict array is
-/// flushed under the pool's lock when its last job and the fold's end are in.
+/// BB_PASS_RECORD_STREAM=0: the S7 shape — the whole submission's verdict array is flushed in
+/// one call under the pool's lock when its last job and the fold's end are in (the verdict
+/// encoding is the streaming one, 2 admitted / 1 refused, which FlushPassPrefix reads).
 void SettleLocked(Pool& pool) noexcept {
     while (!pool.submissions.empty()) {
         SubmissionJobs& head = pool.submissions.front();
