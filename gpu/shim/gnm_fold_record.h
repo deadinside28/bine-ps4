@@ -88,6 +88,16 @@ bool PublishFoldedDraw(const FoldDrawJob& job, bool admitted) noexcept;
 void FlushPassSubmission(std::uint64_t stamp, const std::uint8_t* admitted,
                          std::size_t count) noexcept;
 
+/// BB_PASS_RECORD_STREAM, pool thread: publishes the ready prefix of `stamp`'s pass stream and
+/// keeps the rest queued. `draw_states[i]` is the verdict of draw `first_draw + i` (1 rejected,
+/// 2 admitted, 0 pending — a prefix never contains a pending draw); entries are published in
+/// stream order up to the first draw at or past `ready_draws`. `finish_submission` takes the
+/// whole tail, including the `PassEventSubmitEnd`, and drops the submission's queue: the caller
+/// then publishes the note and the done signal. The sinks run outside every pool lock.
+void FlushPassPrefix(std::uint64_t stamp, const std::uint8_t* draw_states,
+                     std::size_t first_draw, std::size_t ready_draws,
+                     bool finish_submission) noexcept;
+
 /// Unit test (tests/test_ready_admit_workers.cpp): queue one event/draw for `stamp` as the fold
 /// does with BB_PASS_RECORD_WORKERS; returns the draw's index in the submission. Never called by
 /// the port.

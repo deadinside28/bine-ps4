@@ -44,6 +44,14 @@ enum class OverlapWait : std::uint8_t {
 /// budget. Returns immediately once `submit_stamp` is done or timed out.
 [[nodiscard]] OverlapWait WaitOverlapSubmission(std::uint64_t submit_stamp) noexcept;
 
+/// Stage A (BB_PASS_RECORD_STREAM): wait for one draw's own record decision, not for the whole
+/// submission: `ready_fn(ctx)` re-reads the caller's slot (published and decided), the wait ends
+/// as soon as it says so, when the submission's done signal passes `submit_stamp`, or at the same
+/// per-submission budget. Counted like WaitOverlapSubmission.
+using OverlapReadyFn = bool (*)(const void* ctx);
+[[nodiscard]] OverlapWait WaitOverlapUntil(std::uint64_t submit_stamp, OverlapReadyFn ready_fn,
+                                           const void* ctx) noexcept;
+
 /// Fold thread, per draw it walks: the admission verdict the record produced (a slot or a
 /// refusal) is published for this (address, stamp).
 void NoteOverlapDraw(std::uint64_t guest_draw_addr, std::uint64_t submit_stamp,
