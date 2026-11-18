@@ -376,6 +376,7 @@ struct SkipCounters {
     std::atomic<u64> replay_worker{0};
     std::atomic<u64> replay_sequencer{0};
     std::atomic<u64> replay_fail{0}; ///< replay found the slot gone or not pinned
+    std::atomic<u64> replay_plain{0}; ///< the recorded Ready epoch moved: drew the plain twin
 };
 SkipCounters skip_counters;
 /// Why the record's draws do not reach the light replay (S3): a per-window census.
@@ -910,7 +911,32 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     u32 replayed = 0;
     for (u32 d = 0; d < limit; ++d) {
         const DrawEntry& entry = pass->draws[d];
-        const auto* const pipeline = reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+        const GraphicsPipeline* pipeline =
+            reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+        Vulkan::V2Ready::IndexBlock index{};
+        const Vulkan::V2Ready::IndexBlock* index_ptr = nullptr;
+        if (entry.index_valid) {
+            std::memcpy(index.image.data(), entry.index_image.data(), sizeof(index.image));
+            std::memcpy(index.sampler.data(), entry.index_sampler.data(), sizeof(index.sampler));
+            index.epoch = entry.index_epoch;
+            index.generation = entry.index_generation;
+            index.valid = true;
+            index_ptr = &index;
+            // A skipped draw is not admitted again: its image/sampler entries exist in the Ready
+            // table only at the epoch its admission ran under. After a table-epoch change the
+            // shader's lookup at the push epoch cannot find them, and the replay cannot arm them
+            // (it has no admission). Take the recorded pipeline's non-Ready twin: it reads the
+            // recorded user data through the plain path, as the draw-time gate does for a draw
+            // whose admission no longer names it.
+            if (pipeline != nullptr && index.epoch != Vulkan::V2Ready::PublishedEpoch()) {
+                if (const GraphicsPipeline* fallback = pipeline->NonReadyFallback();
+                    fallback != nullptr) {
+                    pipeline = fallback;
+                    index_ptr = nullptr;
+                    skip_counters.replay_plain.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         if (pipeline == nullptr) {
             break;
         }
@@ -970,16 +996,6 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
             snapshot.flat = snapshot.user_data;
             snapshot.flat_size = 0;
             snapshot.pgm_base = vertex ? entry.vs_pgm : entry.ps_pgm;
-        }
-        Vulkan::V2Ready::IndexBlock index{};
-        const Vulkan::V2Ready::IndexBlock* index_ptr = nullptr;
-        if (entry.index_valid) {
-            std::memcpy(index.image.data(), entry.index_image.data(), sizeof(index.image));
-            std::memcpy(index.sampler.data(), entry.index_sampler.data(), sizeof(index.sampler));
-            index.epoch = entry.index_epoch;
-            index.generation = entry.index_generation;
-            index.valid = true;
-            index_ptr = &index;
         }
         rasterizer.ReplayRecordedDraw(pipeline, snapshots.data(), num_stages, index_ptr,
                                       entry.op == 0x27 || entry.op == 0x35,
@@ -1419,7 +1435,7 @@ void Report() {
         const u64 skip_pin = skip_counters.refused.load(std::memory_order_relaxed);
         std::printf("  skip: %llu pass markers, %llu stage A draws skipped, %llu refused (%llu "
                     "budget, %llu pin), %llu ring slots busy; replay %llu worker + %llu "
-                    "sequencer, %llu failed\n",
+                    "sequencer, %llu failed, %llu plain twin\n",
                     (unsigned long long)skip_counters.passes.load(std::memory_order_relaxed),
                     (unsigned long long)skip_counters.draws.load(std::memory_order_relaxed),
                     (unsigned long long)(skip_budget + skip_pin),
@@ -1428,7 +1444,8 @@ void Report() {
                     (unsigned long long)skip_counters.evicted.load(std::memory_order_relaxed),
                     (unsigned long long)skip_counters.replay_worker.load(std::memory_order_relaxed),
                     (unsigned long long)skip_counters.replay_sequencer.load(std::memory_order_relaxed),
-                    (unsigned long long)skip_counters.replay_fail.load(std::memory_order_relaxed));
+                    (unsigned long long)skip_counters.replay_fail.load(std::memory_order_relaxed),
+                    (unsigned long long)skip_counters.replay_plain.load(std::memory_order_relaxed));
         std::printf("  plain refused:");
         for (u8 r = PlainOp; r < PlainRefusalCount; ++r) {
             const u64 n = plain_refusals[r].load(std::memory_order_relaxed);
@@ -1454,7 +1471,7 @@ void Report() {
     for (auto* const n : {&skip_counters.passes, &skip_counters.draws, &skip_counters.refused,
                           &skip_counters.budget, &skip_counters.evicted,
                           &skip_counters.replay_worker, &skip_counters.replay_sequencer,
-                          &skip_counters.replay_fail}) {
+                          &skip_counters.replay_fail, &skip_counters.replay_plain}) {
         n->store(0, std::memory_order_relaxed);
     }
     for (auto& n : plain_refusals) {
