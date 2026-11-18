@@ -69,7 +69,7 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify) {
     // index, the typed element's wide read, the uniform read and the flat roots all change the
     // emitted module, so each is part of the key, like allow_images/verify. cost is two bits
     // (0..3): bits 11..12; srt_direct is 13, tsharp_index 14, typed_fast 15, uniform_reads 16,
-    // one_walk 17 and flat_roots 18.
+    // one_walk 17, flat_roots 18 and lane_ops 19.
     // IndexUsable() also covers the device's push limit, so a run that turns the flag off keeps
     // the old module shape.
     const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9) |
@@ -80,7 +80,8 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify) {
                       (u64(ShaderV2::ReadyTypedFastWanted()) << 15) |
                       (u64(ShaderV2::ReadyUniformReadsWanted()) << 16) |
                       (u64(ShaderV2::ReadyOneWalkWanted()) << 17) |
-                      (u64(FlatRootsUsable()) << 18);
+                      (u64(FlatRootsUsable()) << 18) |
+                      (u64(ShaderV2::ReadyLaneOpsWanted()) << 19);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 
