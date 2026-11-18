@@ -28,6 +28,7 @@
 #include "gcn/sharps.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
+#include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/pass_light.h"
 #include "render/pipeline.h"
@@ -193,6 +194,9 @@ struct SkipDrawSlot {
     /// Set (release) when the fold closes the draw's pass certified: stage A may start the skip
     /// at draw 0. 0 keeps the draw out of the g_passes lookup and the skip mutex.
     std::atomic<u8> candidate{0};
+    /// BB_PASS_RECORD_STREAM: this draw's record decision is final (its pass closed, certified or
+    /// not). A waiting draw reads it instead of waiting for the whole submission's done signal.
+    std::atomic<u8> decided{0};
 };
 
 PassSlot* g_passes = nullptr;
@@ -590,14 +594,30 @@ bool ShadowOnce() {
     return value != nullptr && std::strcmp(value, "shadow") == 0;
 }
 
-/// BB_PASS_RECORD_SKIP: stage A may start the skip at draw 0 of a closed certified pass. The
-/// flag is published once, when the pass closes, so a draw of a still-open or excluded pass pays
-/// no lookup; the slot still has to name the same (packet, stamp) (a newer pass may reuse it).
-void MarkSkipCandidates(const PassSlot& pass) {
-    if (!pass.certified.load(std::memory_order_relaxed) || g_skip_draws == nullptr ||
-        (pass.task_start && !TasksAllowed()) || pass.has_clear || pass.overflow) {
+/// Marks one (packet, stamp) slot decided without making it a candidate: its pass is known to be
+/// unskippable, so a waiting draw need not wait for the pass to close.
+void MarkDrawDecided(u64 packet, u64 stamp) {
+    if (g_skip_draws == nullptr || packet == 0) {
         return;
     }
+    SkipDrawSlot& slot = g_skip_draws[DrawSlotIndex(packet, stamp)];
+    if (slot.packet.load(std::memory_order_acquire) == packet &&
+        slot.stamp.load(std::memory_order_relaxed) == stamp) {
+        slot.decided.store(1, std::memory_order_release);
+    }
+}
+
+/// BB_PASS_RECORD_SKIP: publishes the pass's final decision to stage A, once, when its draw array
+/// is complete (the close or the cut that starts the next pass). A pass that can still be
+/// skipped becomes a candidate at draw 0; every pass's draws become decided, so
+/// BB_PASS_RECORD_STREAM's per-draw wait ends at the pass's close, not at the submission's.
+void PublishPassDecision(const PassSlot& pass) {
+    if (g_skip_draws == nullptr) {
+        return;
+    }
+    const bool candidate = pass.certified.load(std::memory_order_relaxed) &&
+                           !(pass.task_start && !TasksAllowed()) && !pass.has_clear &&
+                           !pass.overflow;
     for (u32 d = 0; d < pass.num_draws; ++d) {
         const DrawEntry& entry = pass.draws[d];
         if (entry.packet == 0) {
@@ -606,7 +626,10 @@ void MarkSkipCandidates(const PassSlot& pass) {
         SkipDrawSlot& slot = g_skip_draws[DrawSlotIndex(entry.packet, entry.stamp)];
         if (slot.packet.load(std::memory_order_acquire) == entry.packet &&
             slot.stamp.load(std::memory_order_relaxed) == entry.stamp) {
-            slot.candidate.store(1, std::memory_order_release);
+            if (candidate) {
+                slot.candidate.store(1, std::memory_order_release);
+            }
+            slot.decided.store(1, std::memory_order_release);
         }
     }
 }
@@ -621,8 +644,8 @@ void StartPass(u64 signature, const PassDraw& draw) {
         // A new signature cuts the pass without a task: the next pass is not a task start.
         cut.open = false;
         if (PassSlot* const previous = PassOf(cut.number)) {
-            MarkSkipCandidates(*previous);
             previous->closed.store(true, std::memory_order_release);
+            PublishPassDecision(*previous);
         }
     } else if (cut.number != 0 && signature == cut.signature && !cut.after_task) {
         // BB_PASS_RECORD_MIXED: the closed pass of this signature is the same target pass, cut
@@ -724,11 +747,17 @@ bool PlaceDraw(PassSlot*& pass, u64 signature, const PassDraw& draw, DrawEntry& 
             return false;
         }
     }
+    const bool was_certified = pass->certified;
     if (pass->num_draws >= kMaxPassDraws) {
         ++pass->dropped;
         ++counters.dropped;
         pass->overflow = true;
         pass->certified = false;
+        if (was_certified) {
+            // The pass cannot be skipped any more: release stage A's per-draw waiters now, not
+            // at the eventual close (the array is final for them).
+            PublishPassDecision(*pass);
+        }
         return false;
     }
     if (!vsharps.empty()) {
@@ -760,18 +789,29 @@ bool PlaceDraw(PassSlot*& pass, u64 signature, const PassDraw& draw, DrawEntry& 
             stage_a.pass.store(cut.number, std::memory_order_relaxed);
             stage_a.draw.store(pass->num_draws, std::memory_order_relaxed);
             stage_a.candidate.store(0, std::memory_order_release);
+            stage_a.decided.store(0, std::memory_order_relaxed);
             stage_a.packet.store(draw.packet, std::memory_order_release);
         }
     }
     ++pass->num_draws;
     if (!replayable) {
         pass->certified = false;
-        if (MixedAllowed()) {
-            // A one-draw uncertified subpass still names stage A's target pass; closing it lets
-            // the next Ready draw of the same signature start a certified subpass at draw 0.
-            ClosePass(false);
-            return true;
+    }
+    if (!pass->certified) {
+        if (was_certified) {
+            // Every draw of this pass is known unskippable now (this one is not replayable):
+            // stage A's waiters for the earlier draws end here.
+            PublishPassDecision(*pass);
+        } else {
+            // The pass was already unskippable when the draw landed in it.
+            MarkDrawDecided(draw.packet, draw.stamp);
         }
+    }
+    if (!replayable && MixedAllowed()) {
+        // A one-draw uncertified subpass still names stage A's target pass; closing it lets
+        // the next Ready draw of the same signature start a certified subpass at draw 0.
+        ClosePass(false);
+        return true;
     }
     if (!DirectDrawOp(draw.op)) {
         // An indirect or other draw packet the record cannot replay: the pass ends after it, so
@@ -798,8 +838,8 @@ void ClosePass(bool after_task) {
     ++counters.passes_closed;
     if (pass->certified) {
         ++counters.passes_certified;
-        MarkSkipCandidates(*pass);
     }
+    PublishPassDecision(*pass);
 }
 
 } // namespace
@@ -860,6 +900,21 @@ bool VsharpEnabled() {
     return enabled;
 }
 
+/// BB_PASS_RECORD_STREAM: stage A wakes on the draw's own record decision (published when its
+/// pass closes, certified or not) instead of waiting for the whole submission.
+struct SkipWaitContext {
+    const SkipDrawSlot* slot;
+    u64 packet;
+    u64 stamp;
+};
+
+bool SkipWaitReady(const void* ctx) {
+    const SkipWaitContext& wait = *static_cast<const SkipWaitContext*>(ctx);
+    return wait.slot->packet.load(std::memory_order_acquire) == wait.packet &&
+           wait.slot->stamp.load(std::memory_order_relaxed) == wait.stamp &&
+           wait.slot->decided.load(std::memory_order_acquire) != 0;
+}
+
 SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirty& dirty,
                       u64 epoch) {
     SkipDecision decision;
@@ -869,11 +924,22 @@ SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirt
     const SkipDrawSlot& slot = g_skip_draws[DrawSlotIndex(packet, stamp)];
     bool known = slot.packet.load(std::memory_order_acquire) == packet &&
                  slot.stamp.load(std::memory_order_relaxed) == stamp;
-    if (!known && !skip_active.load(std::memory_order_acquire) &&
+    if (!skip_active.load(std::memory_order_acquire) &&
         BbGnmReady::OverlapPendingForStamp(stamp)) {
-        (void)BbGnmReady::WaitOverlapSubmission(stamp);
-        known = slot.packet.load(std::memory_order_acquire) == packet &&
-                slot.stamp.load(std::memory_order_relaxed) == stamp;
+        if (BbGnmReady::PassStreamWanted()) {
+            // The pool publishes the submission's record prefix as its passes close; wait only
+            // for this draw's verdict, bounded by the same per-submission budget.
+            if (!(known && slot.decided.load(std::memory_order_acquire) != 0)) {
+                const SkipWaitContext wait{&slot, packet, stamp};
+                (void)BbGnmReady::WaitOverlapUntil(stamp, &SkipWaitReady, &wait);
+                known = slot.packet.load(std::memory_order_acquire) == packet &&
+                        slot.stamp.load(std::memory_order_relaxed) == stamp;
+            }
+        } else if (!known) {
+            (void)BbGnmReady::WaitOverlapSubmission(stamp);
+            known = slot.packet.load(std::memory_order_acquire) == packet &&
+                    slot.stamp.load(std::memory_order_relaxed) == stamp;
+        }
     }
     // The cheap answer: no skip is open and this draw cannot start one (unknown packet, a pass
     // the fold did not close certified, or not its first draw). No g_passes walk, no mutex.
@@ -1329,8 +1395,13 @@ void NoteRecordedEvent(const PassEvent& event) {
         break;
     case BbGnmShadow::PassEventClear:
         if (PassSlot* const pass = cut.open ? PassOf(cut.number) : nullptr) {
+            const bool was_certified = pass->certified;
             pass->has_clear = true;
             pass->certified = false;
+            if (was_certified) {
+                // The clear makes the pass unskippable: end stage A's per-draw waits now.
+                PublishPassDecision(*pass);
+            }
             // Mixed: the clear invalidates only this subpass; the next Ready draw of the same
             // target pass opens a fresh certified one.
             if (MixedAllowed()) {
