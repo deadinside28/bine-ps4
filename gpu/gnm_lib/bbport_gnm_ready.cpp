@@ -1397,11 +1397,19 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
     };
 
+    bool stage_failed = false;
     for (u32 s = 0; s < active_count; ++s) {
         const ActiveStage& st = active[s];
+        const u32 admitted_before = admitted_count;
         for (u32 i = 0; i < st.variant_count; ++i) {
             evaluate_variant(st.variants[i], st.ud, st.ud_lib_mask, st.valid_ud);
         }
+        if (st.variant_count > 0 && admitted_count == admitted_before) {
+            stage_failed = true;
+        }
+    }
+    if (stage_failed) {
+        admitted_count = 0;
     }
 
     if (admitted_count == 0) {
@@ -2286,6 +2294,17 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
         hash = (hash ^ draw.vs_pgm) * 0x100000001B3ull;
         hash = (hash ^ (u64(draw.ps_valid) << 32 | draw.ps_lib)) * 0x100000001B3ull;
         hash = (hash ^ (u64(draw.vs_valid) << 32 | draw.vs_lib)) * 0x100000001B3ull;
+        if (draw.stage_enable != 0) {
+            hash = (hash ^ draw.stage_enable) * 0x100000001B3ull;
+            for (u32 i = 0; i < draw.aux_pgm.size(); ++i) {
+                hash = (hash ^ draw.aux_pgm[i]) * 0x100000001B3ull;
+                hash = (hash ^ (u64(draw.aux_valid[i]) << 32 | draw.aux_lib[i])) *
+                       0x100000001B3ull;
+                for (const u32 word : draw.aux_ud[i]) {
+                    hash = (hash ^ word) * 0x100000001B3ull;
+                }
+            }
+        }
         BbGnmShadow::NoteFoldVerdictInput(hash);
         mark_at = __rdtsc(); // the hash is the profiler's own cost, not the verdict's
     }

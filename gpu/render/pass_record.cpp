@@ -268,10 +268,15 @@ PassSlot* PassOf(u64 number) {
 /// Both stages admitted by the record and the pair is a Ready one: what the pool's future recorder
 /// can bind without the per-draw admission. Mirrors ReadyDrawPool's KeyIsReady.
 bool KeyReady(const ReadyKeyShadow::RecordKey& key) {
-    constexpr u32 kBothStages = (1u << u32(Shader::SwStage::Vertex)) |
-                                (1u << u32(Shader::SwStage::Fragment));
+    constexpr u32 kVertexBit = 1u << u32(Shader::SwStage::Vertex);
+    constexpr u32 kFragmentBit = 1u << u32(Shader::SwStage::Fragment);
+    constexpr u32 kMultiStageBits = (1u << u32(Shader::SwStage::TessellationControl)) |
+                                    (1u << u32(Shader::SwStage::TessellationEval)) |
+                                    (1u << u32(Shader::SwStage::Geometry));
     const u32 active_v2_stages = key.key.v2_stages & ((1u << MaxShaderStages) - 1u);
-    return key.valid && (key.admitted & kBothStages) == kBothStages &&
+    const u32 required_stages =
+        (active_v2_stages & kMultiStageBits) != 0 ? kVertexBit : (kVertexBit | kFragmentBit);
+    return key.valid && (key.admitted & required_stages) == required_stages &&
            (key.admitted & active_v2_stages) == active_v2_stages &&
            (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
 }
@@ -474,6 +479,9 @@ u8 NoKeyReasonOf(const BbGnmShadow::PassDraw& draw) {
 u8 NotReadyReasonOf(const ReadyKeyShadow::RecordKey& key) {
     constexpr u32 kVertex = 1u << u32(Shader::SwStage::Vertex);
     constexpr u32 kFragment = 1u << u32(Shader::SwStage::Fragment);
+    constexpr u32 kMultiStageBits = (1u << u32(Shader::SwStage::TessellationControl)) |
+                                    (1u << u32(Shader::SwStage::TessellationEval)) |
+                                    (1u << u32(Shader::SwStage::Geometry));
     if (key.key.motion_vectors != 0) {
         return NotReadyMotion;
     }
@@ -483,7 +491,9 @@ u8 NotReadyReasonOf(const ReadyKeyShadow::RecordKey& key) {
     if ((key.admitted & kVertex) == 0) {
         return NotReadyNoVertex;
     }
-    if ((key.admitted & kFragment) == 0) {
+    const bool fragment_required =
+        (key.key.v2_stages & kFragment) != 0 || (key.key.v2_stages & kMultiStageBits) == 0;
+    if (fragment_required && (key.admitted & kFragment) == 0) {
         return NotReadyNoFragment;
     }
     return NotReadyNoReadyPair;
