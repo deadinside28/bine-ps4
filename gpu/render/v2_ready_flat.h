@@ -7,9 +7,11 @@
 // resolve stays zero and that read keeps the page-table reader.
 #pragma once
 
+#include <array>
 #include <span>
 
 #include "common/types.h"
+#include "shader/abi_v2/ready.h"
 
 namespace VideoCore {
 class BufferCache;
@@ -21,6 +23,25 @@ class Pipeline;
 
 namespace V2Ready {
 
+struct AuxStageIndex {
+    std::array<u32, 4> image{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    std::array<u32, 4> sampler{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+};
+
+struct AuxIndexBlock {
+    std::array<AuxStageIndex, Shader::AbiV2::ReadyAuxStageCount> aux{};
+    u32 epoch = 0;
+    u64 generation = 0;
+    bool valid = false;
+};
+
+struct ReservedFlatRow {
+    u8* data = nullptr;
+    u64 bda = 0;
+    u64 offset = 0;
+    u32 rows = 0;
+};
+
 /// Fills and publishes this draw's ReadyFlatArgs row, returning its device address (0: the draw
 /// needs no row - no root and no V# of either stage - or the device cannot push the block). Rows
 /// are unique for the life of the ring section, so a later draw never rewrites bytes a queued
@@ -29,6 +50,26 @@ namespace V2Ready {
 [[nodiscard]] u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                                  std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                                  u64 current_tick);
+
+/// Reserves the ReadyMultiStageFlatArgs slab row at GateReadyIndex time so a stream map failure
+/// falls back to NonReadyFallback() before recording begins.
+[[nodiscard]] bool ReserveMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, u64 current_tick,
+                                            ReservedFlatRow& out) noexcept;
+
+/// Populates a pre-reserved ReadyMultiStageFlatArgs row and flushes it to the GPU.
+[[nodiscard]] u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache,
+                                          const Pipeline& pipeline, std::span<const u32> vs_ud,
+                                          std::span<const u32> ps_ud,
+                                          const AuxIndexBlock& aux_index,
+                                          const ReservedFlatRow& reserved) noexcept;
+
+/// BB_V2_READY_GEOM_TESS: carves and populates ReadyMultiStageFlatArgs (base 512 B + HS/DS/GS
+/// aux stage arguments at +512), returning its device address (always carved for a multistage
+/// Ready draw because HS/DS/GS read their user data and T#/S# indices from flat_bda + 512).
+[[nodiscard]] u64 RecordMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache,
+                                           const Pipeline& pipeline, std::span<const u32> vs_ud,
+                                           std::span<const u32> ps_ud,
+                                           const AuxIndexBlock& aux_index, u64 current_tick);
 
 } // namespace V2Ready
 

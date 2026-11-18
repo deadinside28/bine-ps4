@@ -273,6 +273,130 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
     }
     return missing_entry;
 }
+
+/// BB_V2_READY_GEOM_TESS: resolves HS/DS/GS T#/S# bindless indices into `out` (stored in the
+/// extended flat row at `flat_bda + 512`), returning true when a matched descriptor is missing
+/// from the host mirror at `epoch` (sending the draw to its non-Ready multistage fallback).
+bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlock& out) {
+    out = {};
+    if (!V2Ready::IndexUsable()) {
+        return false;
+    }
+    const u64 generation = V2Ready::IndexGeneration();
+    const bool memo_on = V2Ready::IndexMemoWanted();
+    bool missing_entry = false;
+    constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
+        {Shader::SwStage::TessellationControl, Shader::AbiV2::ReadyAuxSlotHull},
+        {Shader::SwStage::TessellationEval, Shader::AbiV2::ReadyAuxSlotDomain},
+        {Shader::SwStage::Geometry, Shader::AbiV2::ReadyAuxSlotGeometry},
+    }};
+    for (const auto& [sw, aux_slot] : kAuxMap) {
+        const Shader::Info* stage = pipeline.GetStages()[u32(sw)];
+        if (stage == nullptr) {
+            continue;
+        }
+        const u32 st = u32(sw);
+        const auto descriptors = pipeline.V2Descriptors(st);
+        if (descriptors.empty()) {
+            continue;
+        }
+        const auto ud = stage->UserData();
+        const bool force_degamma = pipeline.ReadyForceDegamma(st);
+        auto& dst = out.aux[aux_slot];
+        u32 image_ordinal = 0;
+        u32 sampler_ordinal = 0;
+        for (const auto& descriptor : descriptors) {
+            using ShaderV2::DescriptorKind;
+            const bool image = descriptor.kind == DescriptorKind::SampledImage ||
+                               descriptor.kind == DescriptorKind::StorageImage;
+            const bool sampler = descriptor.kind == DescriptorKind::Sampler;
+            if (!image && !sampler) {
+                continue;
+            }
+            const u32 ordinal = image ? image_ordinal++ : sampler_ordinal++;
+            if (ordinal >= Shader::AbiV2::ReadyIndexPerStage) {
+                continue;
+            }
+            std::array<u32, 8> words{};
+            u32 index = Shader::AbiV2::ReadyNoIndex;
+            u32 reason = 0;
+            bool resolved = false;
+            bool matched = false;
+            if (!V2BindTables::Resolve(descriptor, ud, words)) {
+                reason = 1;
+            } else {
+                const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
+                u32 spec_key = 0;
+                V2Ready::IndexAnswer memo{};
+                V2Ready::IndexMemoResult memo_state = V2Ready::IndexMemoResult::Miss;
+                if (memo_on) {
+                    memo_state = image ? V2Ready::RecallImageIndex(words, descriptor.usage,
+                                                                   force_degamma, epoch, memo)
+                                       : V2Ready::RecallSamplerIndex(
+                                             s4, descriptor.usage, descriptor.sampler_edits,
+                                             epoch, memo);
+                }
+                if (memo_state == V2Ready::IndexMemoResult::Miss) {
+                    if (image) {
+                        u8 bindless_kind = 0;
+                        bool is_null = false;
+                        matched = ShaderV2::MatchReadyImageSlot(
+                            std::span<const u32, 8>{words}, descriptor.usage, force_degamma,
+                            spec_key, bindless_kind, is_null);
+                    } else {
+                        bool is_null = false;
+                        matched = ShaderV2::MatchReadySamplerSlot(
+                            s4, descriptor.usage, descriptor.sampler_edits, spec_key, is_null);
+                    }
+                } else {
+                    matched = true;
+                    spec_key = memo.spec_key;
+                }
+                if (matched) {
+                    if (memo_state == V2Ready::IndexMemoResult::Hit) {
+                        index = memo.index;
+                        resolved = index != Shader::AbiV2::ReadyNoIndex;
+                    } else {
+                        const u64 mem_gen = memo_on ? V2Ready::IndexGeneration() : 0;
+                        resolved = image
+                                       ? V2Ready::LookupImageIndex(words, spec_key, epoch, index)
+                                       : V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                        if (memo_on) {
+                            const V2Ready::IndexAnswer answer{
+                                .matched = matched,
+                                .spec_key = spec_key,
+                                .index = resolved ? index : Shader::AbiV2::ReadyNoIndex};
+                            if (image) {
+                                V2Ready::RememberImageIndex(words, descriptor.usage,
+                                                            force_degamma, epoch, mem_gen, answer);
+                            } else {
+                                V2Ready::RememberSamplerIndex(s4, descriptor.usage,
+                                                              descriptor.sampler_edits, epoch,
+                                                              mem_gen, answer);
+                            }
+                        }
+                    }
+                }
+                if (!resolved) {
+                    reason = matched ? 3 : 2;
+                }
+            }
+            if (!resolved) {
+                index = Shader::AbiV2::ReadyNoIndex;
+                if (reason == 3) {
+                    missing_entry = true;
+                }
+            }
+            u32& word = image ? dst.image[ordinal / 2u] : dst.sampler[ordinal / 2u];
+            const u32 shift = (ordinal % 2u) * 16u;
+            word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+        }
+    }
+    out.epoch = epoch;
+    out.generation = generation;
+    out.valid = true;
+    return missing_entry;
+}
 } // namespace
 
 /// BB_V2_READY_TSHARP_INDEX: the prepare-phase gate of the pushed T#/S# index. The admission
@@ -282,29 +406,50 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
 /// twin: pushing ReadyNoIndex for it would make the shader look up a GPU table entry that was
 /// cleared with the mirror entry (NoteImageDeleted, an epoch reset), i.e. a verify miss.
 bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx) {
-    if (!V2Ready::IndexUsable()) {
-        return true;
-    }
-    const u32 epoch = V2Ready::PublishedEpoch();
-    if (V2Ready::IndexBlockUsable(ctx.ready_index, epoch, V2Ready::IndexGeneration())) {
-        return true;
-    }
-    const bool timed = V2Ready::CpuEnabled();
-    const u64 start = timed ? V2Ready::CpuNow() : 0;
-    Shader::AbiV2::ReadyPushData push;
-    V2Ready::IndexBlock block;
-    const bool missing = FillReadyIndexPush(pipeline, push, epoch, &block);
-    if (start != 0) {
-        V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
-                                            std::memory_order_relaxed);
-        V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
-    }
-    if (missing) {
-        BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);
-        ctx.ready_index = {};
+    ctx.ready_flat_row = {};
+    if (pipeline.IsMultiStageReady() && !V2Ready::FlatRootsUsable()) {
         return false;
     }
-    ctx.ready_index = block;
+    if (!V2Ready::IndexUsable()) {
+        if (!pipeline.IsMultiStageReady()) {
+            return true;
+        }
+        return V2Ready::ReserveMultiStageFlatRow(buffer_cache, scheduler.CurrentTick(),
+                                                 ctx.ready_flat_row);
+    }
+    const u32 epoch = V2Ready::PublishedEpoch();
+    const u64 generation = V2Ready::IndexGeneration();
+    if (!V2Ready::IndexBlockUsable(ctx.ready_index, epoch, generation)) {
+        const bool timed = V2Ready::CpuEnabled();
+        const u64 start = timed ? V2Ready::CpuNow() : 0;
+        Shader::AbiV2::ReadyPushData push;
+        V2Ready::IndexBlock block;
+        const bool missing = FillReadyIndexPush(pipeline, push, epoch, &block);
+        if (start != 0) {
+            V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
+                                                std::memory_order_relaxed);
+            V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (missing) {
+            BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);
+            ctx.ready_index = {};
+            ctx.ready_aux_index = {};
+            return false;
+        }
+        ctx.ready_index = block;
+    }
+    ctx.ready_aux_index = {};
+    if (pipeline.IsMultiStageReady()) {
+        if (FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index) ||
+            !V2Ready::ReserveMultiStageFlatRow(buffer_cache, scheduler.CurrentTick(),
+                                               ctx.ready_flat_row)) {
+            BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);
+            ctx.ready_index = {};
+            ctx.ready_aux_index = {};
+            ctx.ready_flat_row = {};
+            return false;
+        }
+    }
     return true;
 }
 
@@ -447,6 +592,10 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     Shader::AbiV2::ReadyPushData push;
     for (const auto* stage : pipeline.GetStages()) {
         if (!stage) continue;
+        if (stage->sw_stage != Shader::SwStage::Vertex &&
+            stage->sw_stage != Shader::SwStage::Fragment) {
+            continue; // HS/DS/GS user data lives in ReadyMultiStageFlatArgs at flat_bda + 512
+        }
         auto& ud = stage->sw_stage == Shader::SwStage::Vertex ? push.vs_ud : push.ps_ud;
         const auto source = stage->UserData();
         std::copy_n(source.begin(), std::min(ud.size(), source.size()), ud.begin());
@@ -555,10 +704,29 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
         }
     }
     V2Ready::MarkBoundThisPass();
-    // BB_V2_READY_FLAT_ROOTS: the row goes last, after the push block is complete; a draw with
-    // nothing to resolve (or a device without the room) keeps flat_bda 0 and the page-table reader.
-    const u64 flat = V2Ready::RecordFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
-                                             scheduler.CurrentTick());
+    // BB_V2_READY_FLAT_ROOTS / BB_V2_READY_GEOM_TESS: the row goes last, after the push block is
+    // complete; a multistage draw always carves ReadyMultiStageFlatArgs for HS/DS/GS data.
+    u64 flat = 0;
+    if (pipeline.IsMultiStageReady()) {
+        if (!ctx.ready_aux_index.valid || ctx.ready_aux_index.epoch != push.table_epoch ||
+            ctx.ready_aux_index.generation != V2Ready::IndexGeneration()) {
+            if (FillReadyAuxIndex(pipeline, push.table_epoch, ctx.ready_aux_index)) {
+                BbStats::v2_ready_index_record_missing.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (ctx.ready_flat_row.data != nullptr) {
+            flat = V2Ready::CommitMultiStageFlatRow(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
+                                                    ctx.ready_aux_index, ctx.ready_flat_row);
+            ctx.ready_flat_row = {};
+        } else {
+            flat = V2Ready::RecordMultiStageFlatArgs(buffer_cache, pipeline, push.vs_ud,
+                                                     push.ps_ud, ctx.ready_aux_index,
+                                                     scheduler.CurrentTick());
+        }
+    } else {
+        flat = V2Ready::RecordFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
+                                       scheduler.CurrentTick());
+    }
     push.flat_bda_lo = u32(flat);
     push.flat_bda_hi = u32(flat >> 32);
     V2Ready::RecordPushes(scheduler, push);

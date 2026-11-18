@@ -38,6 +38,7 @@ class CommandProcessor;
 #include "upscale/vk_object_motion.h"
 #include "render/pass_target_fastpath.h"
 #include "render/v2_ready_index_block.h"
+#include "render/v2_ready_flat.h"
 #include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
 #include "render/post_draw_thread.h"
@@ -1049,6 +1050,8 @@ private:
         /// block for this draw. RecordReadyBindings uses it only while its table epoch and
         /// mirror generation still match, and otherwise walks the descriptors as before.
         Vulkan::V2Ready::IndexBlock ready_index{};
+        Vulkan::V2Ready::AuxIndexBlock ready_aux_index{};
+        Vulkan::V2Ready::ReservedFlatRow ready_flat_row{};
         // Every stage of the draw appends to the same arrays until the descriptor set is
         // written, and each stage may bind up to one array's worth (Shader::NUM_*): the caps
         // cover all of them, not one stage. The v2 binder's SRT-table V#s add more buffer

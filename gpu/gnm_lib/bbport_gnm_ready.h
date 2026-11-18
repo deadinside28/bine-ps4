@@ -65,6 +65,8 @@ enum ChosenCondition : u32 {
     kChosenHasPs = 1u << 8,
     kChosenIndirect = 1u << 9,
     kChosenMotion = 1u << 10,
+    kChosenLsHs = 1u << 11,
+    kChosenEsGs = 1u << 12,
 };
 
 /// The stage-B variant published for (program address, stage, draw conditions, variant class):

@@ -313,15 +313,19 @@ void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<
     }
 }
 
-/// A row of this thread's slab, or null when the ring has no room (the draw then keeps the
-/// page-table reader). `offset` is the row's byte offset in the stream buffer.
-u8* CarveRow(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offset) noexcept {
+/// `row_count` consecutive 512-byte rows of this thread's slab, or null when the ring has no room
+/// (the draw then keeps the page-table reader). `offset` is the byte offset in the stream buffer.
+u8* CarveRows(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offset,
+              u32 row_count = 1) noexcept {
+    if (row_count == 0 || row_count > SlabRows) {
+        return nullptr;
+    }
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
     ThreadState& t = *thread_state;
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
-    if (t.data != nullptr && t.rows < SlabRows && t.tick != current_tick) {
+    if (t.data != nullptr && t.rows + row_count <= SlabRows && t.tick != current_tick) {
         // The rows carved before this tick were committed in an older submission. If the ring
         // wrapped since, the slab may already belong to another allocation and Touch refuses.
         if (!stream.Touch(t.offset, SlabBytes, t.lap, current_tick)) {
@@ -330,7 +334,7 @@ u8* CarveRow(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offset
             t.tick = current_tick;
         }
     }
-    if (t.data == nullptr || t.rows == SlabRows) {
+    if (t.data == nullptr || t.rows + row_count > SlabRows) {
         // A full ring waits for the GPU here (once per 128 draws); a refused wait would silently
         // turn the flat path off for the rest of the session, so the wait is allowed.
         const auto [data, slab_offset] = stream.Map(SlabBytes, RowAlign, true);
@@ -347,7 +351,8 @@ u8* CarveRow(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offset
         t.tick = current_tick;
         t.rows = 0;
     }
-    const u32 row = t.rows++;
+    const u32 row = t.rows;
+    t.rows += row_count;
     offset = t.offset + u64(row) * RowBytes;
     return t.data + u64(row) * RowBytes;
 }
@@ -388,7 +393,7 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
         return 0;
     }
     u64 offset = 0;
-    u8* row = CarveRow(buffer_cache, current_tick, offset);
+    u8* row = CarveRows(buffer_cache, current_tick, offset, 1u);
     if (row == nullptr) {
         return 0;
     }
@@ -397,5 +402,97 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     stream.Flush(offset, RowBytes);
     BbStats::v2_ready_flat_rows.fetch_add(1u, std::memory_order_relaxed);
     return stream.BufferDeviceAddress() + offset;
+}
+
+bool ReserveMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, u64 current_tick,
+                                ReservedFlatRow& out) noexcept {
+    out = {};
+    if (!FlatRootsUsable()) {
+        return false;
+    }
+    if (!thread_state) {
+        thread_state = std::make_unique<ThreadState>();
+    }
+    constexpr u32 kMultiStageRows =
+        (sizeof(Shader::AbiV2::ReadyMultiStageFlatArgs) + RowBytes - 1u) / RowBytes;
+    static_assert(kMultiStageRows * RowBytes >= sizeof(Shader::AbiV2::ReadyMultiStageFlatArgs));
+    u64 offset = 0;
+    u8* row = CarveRows(buffer_cache, current_tick, offset, kMultiStageRows);
+    if (row == nullptr) {
+        return false;
+    }
+    out = ReservedFlatRow{
+        .data = row,
+        .bda = buffer_cache.GetStreamBuffer().BufferDeviceAddress() + offset,
+        .offset = offset,
+        .rows = kMultiStageRows,
+    };
+    return true;
+}
+
+u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                              std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                              const AuxIndexBlock& aux_index,
+                              const ReservedFlatRow& reserved) noexcept {
+    if (reserved.data == nullptr || reserved.bda == 0 || reserved.rows == 0) {
+        return 0;
+    }
+    if (!thread_state) {
+        thread_state = std::make_unique<ThreadState>();
+    }
+    using Shader::AbiV2::ReadyMultiStageFlatArgs;
+    ReadyMultiStageFlatArgs local{};
+    for (u32 s = 0; s < local.aux.size(); ++s) {
+        local.aux[s].image_index = aux_index.aux[s].image;
+        local.aux[s].sampler_index = aux_index.aux[s].sampler;
+    }
+    RowContext ctx{.key = CurrentKey(buffer_cache)};
+    const u32 vertex = u32(Shader::SwStage::Vertex);
+    const u32 fragment = u32(Shader::SwStage::Fragment);
+    FillRoots(ctx, pipeline, vertex, vs_ud, local.base.vs_root_bda);
+    FillRoots(ctx, pipeline, fragment, ps_ud, local.base.ps_root_bda);
+    FillVSharp(ctx, pipeline, vertex, vs_ud, local.base.vs_vsharp);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, local.base.ps_vsharp);
+
+    constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
+        {Shader::SwStage::TessellationControl, Shader::AbiV2::ReadyAuxSlotHull},
+        {Shader::SwStage::TessellationEval, Shader::AbiV2::ReadyAuxSlotDomain},
+        {Shader::SwStage::Geometry, Shader::AbiV2::ReadyAuxSlotGeometry},
+    }};
+    for (const auto& [sw, aux_slot] : kAuxMap) {
+        const Shader::Info* stage = pipeline.GetStages()[u32(sw)];
+        if (stage == nullptr) {
+            continue;
+        }
+        auto& dst = local.aux[aux_slot];
+        const auto src_ud = stage->UserData();
+        std::copy_n(src_ud.begin(), std::min(dst.ud.size(), src_ud.size()), dst.ud.begin());
+        FillRoots(ctx, pipeline, u32(sw), dst.ud, dst.root_bda);
+        FillVSharp(ctx, pipeline, u32(sw), dst.ud, dst.vsharp);
+    }
+    if (ctx.hits != 0) {
+        BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
+    }
+    if (ctx.roots != 0) {
+        BbStats::v2_ready_flat_roots.fetch_add(ctx.roots, std::memory_order_relaxed);
+    }
+    if (ctx.vsharp != 0) {
+        BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
+    }
+    std::memcpy(reserved.data, &local, sizeof(local));
+    VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
+    stream.Flush(reserved.offset, reserved.rows * RowBytes);
+    BbStats::v2_ready_flat_rows.fetch_add(reserved.rows, std::memory_order_relaxed);
+    return reserved.bda;
+}
+
+u64 RecordMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                             std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                             const AuxIndexBlock& aux_index, u64 current_tick) {
+    ReservedFlatRow reserved;
+    if (!ReserveMultiStageFlatRow(buffer_cache, current_tick, reserved)) {
+        return 0;
+    }
+    return CommitMultiStageFlatRow(buffer_cache, pipeline, vs_ud, ps_ud, aux_index, reserved);
 }
 } // namespace Vulkan::V2Ready

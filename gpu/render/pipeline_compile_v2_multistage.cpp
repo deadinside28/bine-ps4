@@ -17,10 +17,16 @@
 #include <fmt/format.h>
 
 #include "common/hash.h"
+#include "gnm_lib/bbport_gnm_ready.h"
+#include "render/pass_record.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_store.h"
+#include "render/ready_draw_pool.h"
+#include "render/ready_key_shadow.h"
 #include "render/shader_v2.h"
 #include "render/v2_float_modes.h"
+#include "render/v2_ready.h"
+#include "shader/abi_v2/ready.h"
 #include "shader/ir/attribute.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
@@ -190,11 +196,17 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
     // fragment motion emitter is off by default too), and a mod injection rewrites one stage's
     // code against a layout the other stages do not know: both keep the whole configuration old.
     if (key.motion_vectors != 0) {
+        if (ShaderV2::ReadyGeomTessWanted()) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
+        }
         refuse("multistage_motion");
         return;
     }
     GcnV2::Inject::Poll();
     if (!GcnV2::Inject::Empty()) {
+        if (ShaderV2::ReadyGeomTessWanted()) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::Injection;
+        }
         refuse("multistage_mod");
         return;
     }
@@ -395,10 +407,90 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                         (profile.needs_buffer_offsets ? (1ull << 63) : 0);
     }
 
+    GcnV2::Spirv::FragmentStageInfo fs_state{};
+    u64 fs_state_hash = 0;
+    if (fs != nullptr) {
+        const auto fs_code = Gcn::GetParams(regs.ps_program).code;
+        if (!ShaderV2::BuildFragmentStageInfo(*fs,
+                                              selection.runtime_infos[u32(Shader::SwStage::Fragment)],
+                                              profile, fs_code, fs_state, state_reason)) {
+            refuse("multistage_stage_state: " + state_reason);
+            return;
+        }
+        fs_state_hash = ShaderV2::FragmentStageHash(fs_state) ^
+                        (profile.needs_buffer_offsets ? (1ull << 63) : 0);
+    }
+
+    const auto stage_addr_of = [&](Shader::SwStage sw) -> u64 {
+        switch (sw) {
+        case Shader::SwStage::Vertex:
+            return reinterpret_cast<u64>(
+                tess_mode ? regs.ls_program.Address() : regs.es_program.Address());
+        case Shader::SwStage::TessellationControl:
+            return reinterpret_cast<u64>(regs.hs_program.Address());
+        case Shader::SwStage::TessellationEval:
+            return reinterpret_cast<u64>(regs.vs_program.Address());
+        case Shader::SwStage::Geometry:
+            return reinterpret_cast<u64>(regs.gs_program.Address());
+        case Shader::SwStage::Fragment:
+            return reinterpret_cast<u64>(regs.ps_program.Address());
+        default:
+            return 0;
+        }
+    };
+    const auto publish_multistage_chosen = [&](std::span<const Shader::SwStage> sw_list,
+                                               std::span<const V2ProgramModule* const> mods,
+                                               std::span<const u64> states, bool ready_set) {
+        if (worker || (!ReadyKeyShadow::Enabled() && !ReadyDrawPool::Enabled() &&
+                       !PassRecord::Enabled())) {
+            return;
+        }
+        const u32 conditions = (u32(key.prim_type) & 0x1Fu) |
+                               (fs != nullptr ? BbGnmReady::kChosenHasPs : 0u) |
+                               (selection.indirect ? BbGnmReady::kChosenIndirect : 0u) |
+                               (selection.motion ? BbGnmReady::kChosenMotion : 0u) |
+                               (tess_mode ? BbGnmReady::kChosenLsHs : BbGnmReady::kChosenEsGs);
+        for (size_t i = 0; i < sw_list.size(); ++i) {
+            const u32 st = u32(sw_list[i]);
+            if (key.stage_hashes[st] == 0) {
+                continue;
+            }
+            const V2ProgramModule* mod = mods[i];
+            const Shader::Info* info = selection.infos[st];
+            u32 flags = 0;
+            u32 bits = 0;
+            if (mod != nullptr) {
+                bits |= 1u << st;
+                if (mod->ready) {
+                    flags |= BbGnmReady::kStageReady;
+                }
+                if (mod->uses_flat_ud) {
+                    flags |= BbGnmReady::kStageFlatUd;
+                    bits |= Shader::AbiV2::FlatStageBit(st);
+                }
+            }
+            if (ready_set) {
+                bits |= Shader::AbiV2::ReadyStageBit;
+            }
+            BbGnmReady::PublishChosenStage({
+                .pgm_addr = stage_addr_of(sw_list[i]),
+                .pgm_hash = info != nullptr ? info->pgm_hash : 0,
+                .stage_state = mod != nullptr ? mod->stage_state : states[i],
+                .stage_hash = u64(key.stage_hashes[st]),
+                .sw_stage = st,
+                .flags = flags,
+                .v2_bits = bits,
+                .conditions = conditions,
+                .valid = true,
+            });
+        }
+    };
+
     struct PlannedStage {
         Shader::SwStage sw;
         const V2ProgramModule* module{};
         u64 key{};
+        u64 state{};
     };
     std::array<PlannedStage, 4> planned{};
     u32 planned_count = 0;
@@ -422,7 +514,7 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                                     ShaderV2::Allowed(info.pgm_hash)
                                         ? FindV2ModuleByKey(stage_key)
                                         : nullptr,
-                                    stage_key};
+                                    stage_key, hash};
     };
 
     plan(Shader::SwStage::Vertex, vs_code, vs_state_hash, &vs_state, nullptr, /*bindless=*/true);
@@ -435,19 +527,9 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
         plan(Shader::SwStage::Geometry, Gcn::GetParams(regs.gs_program).code, gs_state_hash,
              &gs_carrier, nullptr, /*bindless=*/false);
     }
-    GcnV2::Spirv::FragmentStageInfo fs_state{};
     if (fs != nullptr) {
-        const auto fs_code = Gcn::GetParams(regs.ps_program).code;
-        if (!ShaderV2::BuildFragmentStageInfo(*fs,
-                                              selection.runtime_infos[u32(Shader::SwStage::Fragment)],
-                                              profile, fs_code, fs_state, state_reason)) {
-            refuse("multistage_stage_state: " + state_reason);
-            return;
-        }
-        const u64 fs_state_hash = ShaderV2::FragmentStageHash(fs_state) ^
-                                  (profile.needs_buffer_offsets ? (1ull << 63) : 0);
-        plan(Shader::SwStage::Fragment, fs_code, fs_state_hash, nullptr, &fs_state,
-             /*bindless=*/true);
+        plan(Shader::SwStage::Fragment, Gcn::GetParams(regs.ps_program).code, fs_state_hash,
+             nullptr, &fs_state, /*bindless=*/true);
     }
 
     for (u32 index = 0; index < planned_count; ++index) {
@@ -479,8 +561,113 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
         }
     }
 
+    // BB_V2_READY_GEOM_TESS: compile and gate Ready variants for every active stage of the
+    // configuration after the Set 0 multistage modules are ready (so EnsureNonReadyFallback hits
+    // pre-compiled non-Ready v2 modules). Every stage runs ReadyModule so its StagePublishInfo is
+    // published on the first frame even if an image-bearing stage still awaits its first admission
+    // scan.
+    if (ShaderV2::ReadyGeomTessWanted() && V2Ready::FlatRootsUsable() && !suppress_ready_) {
+        if (selection.motion) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
+            selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+        } else if (selection.indirect) {
+            selection.ready_refusal = ShaderV2::ReadyRefusal::Indirect;
+            selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
+        } else {
+            struct ReadyPlanned {
+                Shader::SwStage sw;
+                const V2ProgramModule* module{};
+                u64 key{};
+                ShaderV2::ReadyRefusal refusal = ShaderV2::ReadyRefusal::None;
+            };
+            std::array<ReadyPlanned, 4> ready_planned{};
+            u32 ready_count = 0;
+            const auto plan_ready = [&](Shader::SwStage sw, std::span<const u32> code, u64 state,
+                                        const GcnV2::Spirv::VertexStageInfo* vertex,
+                                        const GcnV2::Spirv::FragmentStageInfo* fragment) {
+                const Shader::Info& info = *selection.infos[u32(sw)];
+                u64 hash = stage_state(info, code, state, pipeline_state);
+                hash = HashCombine(hash, u64(profile.SubgroupSize(u32(sw))));
+                u64 ready_key = 0;
+                ShaderV2::ReadyRefusal refusal = ShaderV2::ReadyRefusal::Unknown;
+                const V2ProgramModule* mod = ReadyModule(
+                    info, code, hash, vertex, fragment, float_modes_for(sw), worker, ready_key,
+                    &refusal, /*pulled=*/false, tess_ptr, geometry_ptr, /*multistage=*/true);
+                ready_planned[ready_count++] = {sw, mod, ready_key, refusal};
+            };
+            plan_ready(Shader::SwStage::Vertex, vs_code, vs_state_hash, &vs_state, nullptr);
+            if (tess_mode) {
+                plan_ready(Shader::SwStage::TessellationControl,
+                           Gcn::GetParams(regs.hs_program).code, hs_state_hash, &hs_carrier,
+                           nullptr);
+                plan_ready(Shader::SwStage::TessellationEval,
+                           Gcn::GetParams(regs.vs_program).code, ds_state_hash, &ds_state, nullptr);
+            } else {
+                plan_ready(Shader::SwStage::Geometry, Gcn::GetParams(regs.gs_program).code,
+                           gs_state_hash, &gs_carrier, nullptr);
+            }
+            if (fs != nullptr) {
+                plan_ready(Shader::SwStage::Fragment, Gcn::GetParams(regs.ps_program).code,
+                           fs_state_hash, nullptr, &fs_state);
+            }
+            bool all_ready = true;
+            for (u32 i = 0; i < ready_count; ++i) {
+                if (ready_planned[i].module == nullptr) {
+                    if (all_ready) {
+                        selection.ready_refusal = ready_planned[i].refusal;
+                        selection.ready_refusal_stage = u32(ready_planned[i].sw);
+                        selection.ready_refusal_detail = u8(ShaderV2::ReadyResourceDetailOf(
+                            ShaderV2::ModuleRefusal(ready_planned[i].key)));
+                    }
+                    all_ready = false;
+                }
+            }
+            if (all_ready) {
+                u32 stages = Shader::AbiV2::ReadyStageBit;
+                std::array<Shader::SwStage, 4> sw_list{};
+                std::array<const V2ProgramModule*, 4> mod_list{};
+                std::array<u64, 4> state_list{};
+                for (u32 i = 0; i < ready_count; ++i) {
+                    const auto& st = ready_planned[i];
+                    const u32 slot = u32(st.sw);
+                    selection.modules[slot] = st.module->module;
+                    key.stage_hashes[slot] = st.key;
+                    selection.v2_backing[slot] = old_hashes[slot];
+                    selection.v2_descriptors[slot] = &st.module->descriptors;
+                    selection.v2_motion[slot] = &st.module->motion;
+                    selection.v2_upscale[slot] = st.module->upscale;
+                    selection.v2_ready_stage_states[slot] = st.module->stage_state;
+                    selection.v2_ready_root_masks[slot] = st.module->ready_root_mask;
+                    selection.v2_ready_root_bytes[slot] = st.module->ready_root_bytes;
+                    selection.v2_ready_force_degamma[slot] = st.module->ready_force_degamma;
+                    selection.v2_ready_has_images |= !st.module->ready_resources.empty();
+                    if (st.sw == Shader::SwStage::TessellationControl) {
+                        selection.v2_elided_tcs_factors = st.module->elided_tcs_factors;
+                    }
+                    stages |= 1u << slot;
+                    sw_list[i] = st.sw;
+                    mod_list[i] = st.module;
+                    state_list[i] = st.module->stage_state;
+                }
+                key.v2_stages = stages;
+                selection.ready_refusal = ShaderV2::ReadyRefusal::None;
+                selection.ready_refusal_stage = 0xFF;
+                publish_multistage_chosen(std::span{sw_list.data(), ready_count},
+                                          std::span{mod_list.data(), ready_count},
+                                          std::span{state_list.data(), ready_count}, true);
+                if (!worker) {
+                    ShaderV2::NotePair(true, {});
+                }
+                return;
+            }
+        }
+    }
+
     // All stages or none: the selection and the pipeline key are only touched here.
     u32 stages = 0;
+    std::array<Shader::SwStage, 4> plain_sw{};
+    std::array<const V2ProgramModule*, 4> plain_mods{};
+    std::array<u64, 4> plain_states{};
     for (u32 index = 0; index < planned_count; ++index) {
         const auto& stage = planned[index];
         const u32 slot = u32(stage.sw);
@@ -497,8 +684,14 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
         if (stage.module->uses_flat_ud) {
             stages |= Shader::AbiV2::FlatStageBit(slot);
         }
+        plain_sw[index] = stage.sw;
+        plain_mods[index] = stage.module;
+        plain_states[index] = stage.state;
     }
     key.v2_stages = stages;
+    publish_multistage_chosen(std::span{plain_sw.data(), planned_count},
+                              std::span{plain_mods.data(), planned_count},
+                              std::span{plain_states.data(), planned_count}, false);
     if (!worker) {
         ShaderV2::NotePair(true, {});
     }

@@ -1454,3 +1454,304 @@ void TestReadyRectQuad() {
     Expect(InterfaceLocations(tes, spv::StorageClass::Output) == fs_inputs,
            "passthrough TES outputs are the Ready fragment inputs");
 }
+
+inline GcnInst MakeBufferLoad(u32 count, bool idxen) {
+    GcnInst buffer = Make(count == 4   ? "BUFFER_LOAD_DWORDX4"
+                          : count == 2 ? "BUFFER_LOAD_DWORDX2"
+                                       : "BUFFER_LOAD_DWORD",
+                          Encoding::MUBUF, InstCategory::VectorMemory);
+    buffer.control.mubuf.count = count;
+    buffer.control.mubuf.size = count * 4;
+    buffer.control.mubuf.idxen = idxen ? 1 : 0;
+    Src(buffer, 0, OperandField::VectorGPR, 0);
+    Src(buffer, 1, OperandField::VectorGPR, 4);
+    Src(buffer, 2, OperandField::ScalarGPR, 1); // s4..s7
+    Src(buffer, 3, OperandField::ScalarGPR, 8);
+    Dst(buffer, 0, OperandField::VectorGPR, 4);
+    return buffer;
+}
+
+void TestReadyMultiStageTess() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    Spirv::TessellationInfo tess{};
+    tess.constants.ls_stride = 128;
+    tess.constants.hs_cp_stride = 128;
+    tess.constants.num_patches = 1;
+    tess.constants.hs_output_base = 0;
+    tess.constants.patch_const_size = 32;
+    tess.constants.patch_const_base = 512;
+    tess.constants.patch_output_size = 512;
+    tess.input_control_points = 3;
+    tess.output_control_points = 4;
+
+    Spirv::ReadyInfo ready_no_ms{};
+    ready_no_ms.page_shift = 16;
+    ready_no_ms.flat_roots = true;
+    ready_no_ms.multistage = false;
+    {
+        std::vector<u32> refused;
+        Spirv::Error err;
+        const std::vector<GcnInst> bare{end};
+        Expect(!Generate(bare, Spirv::Stage::Local, refused, err, nullptr, nullptr, 64, nullptr,
+                         nullptr, true, &tess, nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                         &ready_no_ms) &&
+                   err.reason == "ready_mode",
+               "Ready Local stage is refused when multistage is false");
+        err = {};
+        Expect(!Generate(bare, Spirv::Stage::Hull, refused, err, nullptr, nullptr, 64, nullptr,
+                         nullptr, true, &tess, nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                         &ready_no_ms) &&
+                   err.reason == "ready_mode",
+               "Ready Hull stage is refused when multistage is false");
+        err = {};
+        Expect(!Generate(bare, Spirv::Stage::Domain, refused, err, nullptr, nullptr, 64, nullptr,
+                         nullptr, true, &tess, nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                         &ready_no_ms) &&
+                   err.reason == "ready_mode",
+               "Ready Domain stage is refused when multistage is false");
+    }
+
+    Spirv::ReadyInfo ready{};
+    ready.page_shift = 16;
+    ready.verify = true;
+    ready.tsharp_index = true;
+    ready.flat_roots = true;
+    ready.multistage = true;
+
+    // 1. Stage::Local (LS): buffer load + constant-offset LDS write.
+    {
+        const GcnInst buf_load = MakeBufferLoad(1, false);
+        GcnInst addr_mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(addr_mov, 0, OperandField::LiteralConst, 0u);
+        Dst(addr_mov, 0, OperandField::VectorGPR, 0);
+        GcnInst ds_write = MakeDs("DS_WRITE_B32", 4);
+        Src(ds_write, 0, OperandField::VectorGPR, 0);
+        Src(ds_write, 1, OperandField::VectorGPR, 4);
+        const std::vector<GcnInst> ls_insts{buf_load, addr_mov, ds_write, end};
+        Spirv::VertexStageInfo vs_info{};
+        vs_info.num_input_vgprs = 2;
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Generate(ls_insts, Spirv::Stage::Local, words, error, nullptr, nullptr, 64, nullptr,
+                     nullptr, false, &tess, &vs_info, nullptr, false, nullptr, nullptr, false, 0,
+                     &ready);
+        Expect(ok, "Ready Local stage builds: " + error.reason);
+        if (ok) {
+            Expect(ValidateVulkan13(words), "Ready Local stage validates (Vulkan 1.3)");
+            Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+                   "Ready Local stage declares PhysicalStorageBufferAddresses");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                        Shader::AbiV2::ReadyPageTableBinding),
+                   "Ready Local stage binds ReadySet page table");
+        }
+    }
+
+    // 2. Stage::Hull (HS): buffer load (reads ReadyAuxStageArgs at flat_bda + 512) + LDS write.
+    {
+        const GcnInst buf_load = MakeBufferLoad(1, false);
+        GcnInst addr_mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(addr_mov, 0, OperandField::LiteralConst, 512u);
+        Dst(addr_mov, 0, OperandField::VectorGPR, 0);
+        GcnInst ds_write = MakeDs("DS_WRITE_B32", 4);
+        Src(ds_write, 0, OperandField::VectorGPR, 0);
+        Src(ds_write, 1, OperandField::VectorGPR, 4);
+        const std::vector<GcnInst> hs_insts{buf_load, addr_mov, ds_write, end};
+        Spirv::VertexStageInfo hs_carrier{};
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Generate(hs_insts, Spirv::Stage::Hull, words, error, nullptr, nullptr, 64, nullptr,
+                     nullptr, false, &tess, &hs_carrier, nullptr, false, nullptr, nullptr, false, 0,
+                     &ready);
+        Expect(ok, "Ready Hull stage builds: " + error.reason);
+        if (ok) {
+            Expect(ValidateVulkan13(words), "Ready Hull stage validates (Vulkan 1.3)");
+            Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+                   "Ready Hull stage declares PhysicalStorageBufferAddresses");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                        Shader::AbiV2::ReadyPageTableBinding),
+                   "Ready Hull stage binds ReadySet page table");
+        }
+    }
+
+    // 3. Stage::Domain (DS): buffer load (reads ReadyAuxStageArgs at flat_bda + 512 + 384) +
+    //    LDS read + position export.
+    {
+        const GcnInst buf_load = MakeBufferLoad(1, false);
+        GcnInst point_read = MakeDs("DS_READ_B32", 4, 0x10);
+        Src(point_read, 0, OperandField::VectorGPR, 1);
+        Dst(point_read, 0, OperandField::VectorGPR, 5);
+        GcnInst exp = MakeExp(12, 0xF);
+        for (u32 i = 0; i < 4; ++i) {
+            Src(exp, i, OperandField::VectorGPR, 4);
+        }
+        const std::vector<GcnInst> ds_insts{buf_load, point_read, exp, end};
+        Spirv::VertexStageInfo ds_info{};
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Generate(ds_insts, Spirv::Stage::Domain, words, error, nullptr, nullptr, 64, nullptr,
+                     nullptr, false, &tess, &ds_info, nullptr, false, nullptr, nullptr, false, 0,
+                     &ready);
+        Expect(ok, "Ready Domain stage builds: " + error.reason);
+        if (ok) {
+            Expect(ValidateVulkan13(words), "Ready Domain stage validates (Vulkan 1.3)");
+            Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+                   "Ready Domain stage declares PhysicalStorageBufferAddresses");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                        Shader::AbiV2::ReadyPageTableBinding),
+                   "Ready Domain stage binds ReadySet page table");
+        }
+    }
+}
+
+void TestReadyMultiStageGs() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const Spirv::GeometryOutput outputs[] = {
+        {0, 0, 0, true},
+        {192, 0, 1, false},
+    };
+    Spirv::GeometryInfo geo{};
+    geo.input_vertices = 3;
+    geo.output_vertices = 3;
+    geo.ring_vertices = 3;
+    geo.dwords_per_vertex = 16;
+    geo.outputs = outputs;
+
+    Spirv::ReadyInfo ready_no_ms{};
+    ready_no_ms.page_shift = 16;
+    ready_no_ms.flat_roots = true;
+    ready_no_ms.multistage = false;
+    {
+        std::vector<u32> refused;
+        Spirv::Error err;
+        const std::vector<GcnInst> bare{end};
+        Expect(!Generate(bare, Spirv::Stage::Export, refused, err, nullptr, nullptr, 64, nullptr,
+                         &geo, true, nullptr, nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                         &ready_no_ms) &&
+                   err.reason == "ready_mode",
+               "Ready Export stage is refused when multistage is false");
+        err = {};
+        Expect(!Generate(bare, Spirv::Stage::Geometry, refused, err, nullptr, nullptr, 64, nullptr,
+                         &geo, true, nullptr, nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                         &ready_no_ms) &&
+                   err.reason == "ready_mode",
+               "Ready Geometry stage is refused when multistage is false");
+    }
+
+    Spirv::ReadyInfo ready{};
+    ready.page_shift = 16;
+    ready.verify = true;
+    ready.tsharp_index = true;
+    ready.flat_roots = true;
+    ready.multistage = true;
+
+    // 1. Stage::Export (ES): buffer load (s[4:7]) + ESGS ring store (s[8:11], swizzled/offen).
+    {
+        const GcnInst buf_load = MakeBufferLoad(1, false);
+        GcnInst ring_store = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+        ring_store.control.mubuf.count = 1;
+        ring_store.control.mubuf.offen = 0;
+        ring_store.control.mubuf.glc = 1;
+        ring_store.control.mubuf.slc = 1;
+        ring_store.control.mubuf.offset = 0;
+        Src(ring_store, 0, OperandField::VectorGPR, 0);
+        Src(ring_store, 1, OperandField::VectorGPR, 4);
+        Src(ring_store, 2, OperandField::ScalarGPR, 8);
+        Src(ring_store, 3, OperandField::ScalarGPR, 3);
+        const std::vector<GcnInst> es_insts{buf_load, ring_store, end};
+        Spirv::VertexStageInfo es_info{};
+        es_info.num_input_vgprs = 2;
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Generate(es_insts, Spirv::Stage::Export, words, error, nullptr, nullptr, 64, nullptr,
+                     &geo, false, nullptr, &es_info, nullptr, false, nullptr, nullptr, false, 0,
+                     &ready);
+        Expect(ok, "Ready Export stage builds: " + error.reason);
+        if (ok) {
+            Expect(Validate(words), "Ready Export stage validates");
+            Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+                   "Ready Export stage declares PhysicalStorageBufferAddresses");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                        Shader::AbiV2::ReadyPageTableBinding),
+                   "Ready Export stage binds ReadySet page table");
+        }
+    }
+
+    // 2. Stage::Geometry (GS): buffer load (s[4:7] via ReadyAuxStageArgs slot 2) + ESGS ring load +
+    //    GSVS ring store + Emit/Cut.
+    {
+        const GcnInst buf_load = MakeBufferLoad(1, false);
+        const auto ring_load = [](u32 vaddr, u32 vdata, u32 soffset) {
+            GcnInst load = Make("BUFFER_LOAD_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+            load.control.mubuf.count = 1;
+            load.control.mubuf.offen = 1;
+            load.control.mubuf.glc = 1;
+            load.control.mubuf.slc = 1;
+            Src(load, 0, OperandField::VectorGPR, vaddr);
+            Src(load, 1, OperandField::VectorGPR, vdata);
+            Src(load, 2, OperandField::ScalarGPR, 8);
+            Src(load, 3, OperandField::ScalarGPR, soffset);
+            Dst(load, 0, OperandField::VectorGPR, vdata);
+            return load;
+        };
+        const auto ring_store = [](u32 offset) {
+            GcnInst store = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+            store.control.mubuf.count = 1;
+            store.control.mubuf.offen = 1;
+            store.control.mubuf.glc = 1;
+            store.control.mubuf.slc = 1;
+            store.control.mubuf.offset = u16(offset);
+            Src(store, 0, OperandField::VectorGPR, 1);
+            Src(store, 1, OperandField::VectorGPR, 4);
+            Src(store, 2, OperandField::ScalarGPR, 12);
+            Src(store, 3, OperandField::ScalarGPR, 0);
+            return store;
+        };
+        const auto vertex = [](u32 vgpr, u32 index) {
+            GcnInst mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+            Src(mov, 0, OperandField::LiteralConst, index << 2);
+            Dst(mov, 0, OperandField::VectorGPR, vgpr);
+            return mov;
+        };
+        const auto positive = [](u32 value) { return 128 + value; };
+        GcnInst param_bucket = Make("S_LSHL_B32", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(param_bucket, 0, OperandField::SignedConstIntPos, positive(4));
+        Src(param_bucket, 1, OperandField::SignedConstIntPos, positive(8));
+        Dst(param_bucket, 0, OperandField::ScalarGPR, 0);
+        GcnInst position_bucket = Make("S_LSHL_B32", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(position_bucket, 0, OperandField::SignedConstIntPos, positive(1));
+        Src(position_bucket, 1, OperandField::SignedConstIntPos, positive(8));
+        Dst(position_bucket, 0, OperandField::ScalarGPR, 1);
+        GcnInst emit = Make("S_SENDMSG", Encoding::SOPP, InstCategory::FlowControl);
+        emit.control.sopp.simm = 2 | (2 << 4);
+        GcnInst cut = Make("S_SENDMSG", Encoding::SOPP, InstCategory::FlowControl);
+        cut.control.sopp.simm = 2 | (1 << 4);
+        const std::vector<GcnInst> gs_insts{
+            buf_load,       param_bucket,      position_bucket, vertex(1, 2),
+            vertex(3, 1),   ring_load(1, 2, 0), ring_load(3, 5, 1), ring_store(0),
+            ring_store(12), emit,              cut,             end};
+        Spirv::VertexStageInfo gs_carrier{};
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok =
+            Generate(gs_insts, Spirv::Stage::Geometry, words, error, nullptr, nullptr, 64, nullptr,
+                     &geo, false, nullptr, &gs_carrier, nullptr, false, nullptr, nullptr, false, 0,
+                     &ready);
+        Expect(ok, "Ready Geometry stage builds: " + error.reason);
+        if (ok) {
+            Expect(Validate(words), "Ready Geometry stage validates");
+            Expect(HasCapability(words, spv::Capability::PhysicalStorageBufferAddresses),
+                   "Ready Geometry stage declares PhysicalStorageBufferAddresses");
+            Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
+                                        Shader::AbiV2::ReadyPageTableBinding),
+                   "Ready Geometry stage binds ReadySet page table");
+            ExpectEq(CountOpcode(words, spv::Op::OpEmitVertex), 1,
+                     "Ready Geometry stage emits one vertex");
+            ExpectEq(CountOpcode(words, spv::Op::OpEndPrimitive), 1,
+                     "Ready Geometry stage ends one primitive");
+        }
+    }
+}

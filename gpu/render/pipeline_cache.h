@@ -478,7 +478,10 @@ private:
         u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
         const GcnV2::Spirv::FragmentStageInfo* fragment,
         const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key,
-        ShaderV2::ReadyRefusal* refusal = nullptr, bool pulled = false);
+        ShaderV2::ReadyRefusal* refusal = nullptr, bool pulled = false,
+        const GcnV2::Spirv::TessellationInfo* tess = nullptr,
+        const GcnV2::Spirv::GeometryInfo* geometry = nullptr,
+        bool multistage = false);
     /// ReadyModule of a vertex program, as its pulled form first (BB_V2_READY_VERTEX_PULL,
     /// pipeline_compile_ready.cpp); `pulled` says which one was found.
     const V2ProgramModule* ReadyVertexModule(const Shader::Info& info, std::span<const u32> code,

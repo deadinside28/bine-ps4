@@ -112,6 +112,7 @@ struct DrawEntry {
     u64 key_hash = 0;
     u64 vs_pgm = 0; ///< the recorded stage's ProgramBase (the replay's snapshot)
     u64 ps_pgm = 0;
+    std::array<u64, 2> aux_pgm{};
     u64 b_pipeline = 0; ///< stage B's choice, once it joined
     u64 b_key_hash = 0;
     u32 op = 0;
@@ -119,6 +120,7 @@ struct DrawEntry {
     u32 index_offset = 0;
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
+    std::array<std::array<u32, 16>, 2> aux_ud{};
     std::array<u32, 8> index_image{};   ///< Ready push members 12..19
     std::array<u32, 8> index_sampler{}; ///< Ready push members 20..27
     u64 ready_req_seq = 0;
@@ -266,9 +268,16 @@ PassSlot* PassOf(u64 number) {
 /// Both stages admitted by the record and the pair is a Ready one: what the pool's future recorder
 /// can bind without the per-draw admission. Mirrors ReadyDrawPool's KeyIsReady.
 bool KeyReady(const ReadyKeyShadow::RecordKey& key) {
-    constexpr u32 kBothStages = (1u << u32(Shader::SwStage::Vertex)) |
-                                (1u << u32(Shader::SwStage::Fragment));
-    return key.valid && (key.admitted & kBothStages) == kBothStages &&
+    constexpr u32 kVertexBit = 1u << u32(Shader::SwStage::Vertex);
+    constexpr u32 kFragmentBit = 1u << u32(Shader::SwStage::Fragment);
+    constexpr u32 kMultiStageBits = (1u << u32(Shader::SwStage::TessellationControl)) |
+                                    (1u << u32(Shader::SwStage::TessellationEval)) |
+                                    (1u << u32(Shader::SwStage::Geometry));
+    const u32 active_v2_stages = key.key.v2_stages & ((1u << MaxShaderStages) - 1u);
+    const u32 required_stages =
+        (active_v2_stages & kMultiStageBits) != 0 ? kVertexBit : (kVertexBit | kFragmentBit);
+    return key.valid && (key.admitted & required_stages) == required_stages &&
+           (key.admitted & active_v2_stages) == active_v2_stages &&
            (key.key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
 }
 
@@ -344,14 +353,25 @@ u8 PlainRefusalOf(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) {
     return key.key.motion_vectors != 0 ? PlainMotion : PlainOk;
 }
 
-/// The replay installs the recorded user data for the vertex and fragment stages only; a Ready
-/// pipeline with another stage has no record to replay it from.
+/// The replay installs the recorded user data for the vertex, fragment, and (when
+/// BB_V2_READY_GEOM_TESS is enabled) tessellation/geometry stages.
 bool ReplayableStages(const GraphicsPipeline& pipeline) {
+    const bool allow_multistage = ShaderV2::ReadyGeomTessWanted();
     for (const Shader::Info* const stage : pipeline.GetStages()) {
-        if (stage != nullptr && stage->sw_stage != Shader::SwStage::Vertex &&
-            stage->sw_stage != Shader::SwStage::Fragment) {
-            return false;
+        if (stage == nullptr) {
+            continue;
         }
+        if (stage->sw_stage == Shader::SwStage::Vertex ||
+            stage->sw_stage == Shader::SwStage::Fragment) {
+            continue;
+        }
+        if (allow_multistage &&
+            (stage->sw_stage == Shader::SwStage::TessellationControl ||
+             stage->sw_stage == Shader::SwStage::TessellationEval ||
+             stage->sw_stage == Shader::SwStage::Geometry)) {
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -442,7 +462,13 @@ u8 NoKeyReasonOf(const BbGnmShadow::PassDraw& draw) {
     Gcn::ShaderStageEnable stages{};
     std::memcpy(&stages, &draw.stage_enable, sizeof(stages));
     if (stages.hs_en || stages.gs_en || stages.es_en || stages.ls_en) {
-        return NoKeyGeometry;
+        using Vgt = Gcn::ShaderStageEnable::VgtStages;
+        const bool supported =
+            ShaderV2::ReadyGeomTessWanted() &&
+            (stages.raw == Vgt::LsHs || stages.raw == Vgt::EsGs);
+        if (!supported) {
+            return NoKeyGeometry;
+        }
     }
     if (!DirectDrawOp(draw.op)) {
         return NoKeyIndirect;
@@ -453,6 +479,9 @@ u8 NoKeyReasonOf(const BbGnmShadow::PassDraw& draw) {
 u8 NotReadyReasonOf(const ReadyKeyShadow::RecordKey& key) {
     constexpr u32 kVertex = 1u << u32(Shader::SwStage::Vertex);
     constexpr u32 kFragment = 1u << u32(Shader::SwStage::Fragment);
+    constexpr u32 kMultiStageBits = (1u << u32(Shader::SwStage::TessellationControl)) |
+                                    (1u << u32(Shader::SwStage::TessellationEval)) |
+                                    (1u << u32(Shader::SwStage::Geometry));
     if (key.key.motion_vectors != 0) {
         return NotReadyMotion;
     }
@@ -462,7 +491,9 @@ u8 NotReadyReasonOf(const ReadyKeyShadow::RecordKey& key) {
     if ((key.admitted & kVertex) == 0) {
         return NotReadyNoVertex;
     }
-    if ((key.admitted & kFragment) == 0) {
+    const bool fragment_required =
+        (key.key.v2_stages & kFragment) != 0 || (key.key.v2_stages & kMultiStageBits) == 0;
+    if (fragment_required && (key.admitted & kFragment) == 0) {
         return NotReadyNoFragment;
     }
     return NotReadyNoReadyPair;
@@ -1131,15 +1162,7 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
         if (pipeline == nullptr) {
             break;
         }
-        bool stages_ok = true;
-        for (const Shader::Info* const stage : pipeline->GetStages()) {
-            if (stage != nullptr && stage->sw_stage != Shader::SwStage::Vertex &&
-                stage->sw_stage != Shader::SwStage::Fragment) {
-                stages_ok = false;
-                break;
-            }
-        }
-        if (!stages_ok) {
+        if (!ReplayableStages(*pipeline)) {
             break;
         }
         if (d != 0) {
@@ -1179,14 +1202,34 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
             if (info == nullptr) {
                 continue;
             }
-            const bool vertex = info->sw_stage == Shader::SwStage::Vertex;
             Shader::Info::UdSnapshot& snapshot = snapshots[num_stages++];
             snapshot.info = info;
-            snapshot.user_data = vertex ? entry.vs_ud.data() : entry.ps_ud.data();
+            switch (info->sw_stage) {
+            case Shader::SwStage::Vertex:
+                snapshot.user_data = entry.vs_ud.data();
+                snapshot.pgm_base = entry.vs_pgm;
+                break;
+            case Shader::SwStage::Fragment:
+                snapshot.user_data = entry.ps_ud.data();
+                snapshot.pgm_base = entry.ps_pgm;
+                break;
+            case Shader::SwStage::TessellationControl:
+            case Shader::SwStage::Geometry:
+                snapshot.user_data = entry.aux_ud[0].data();
+                snapshot.pgm_base = entry.aux_pgm[0];
+                break;
+            case Shader::SwStage::TessellationEval:
+                snapshot.user_data = entry.aux_ud[1].data();
+                snapshot.pgm_base = entry.aux_pgm[1];
+                break;
+            default:
+                snapshot.user_data = entry.ps_ud.data();
+                snapshot.pgm_base = 0;
+                break;
+            }
             snapshot.user_data_size = 16;
             snapshot.flat = snapshot.user_data;
             snapshot.flat_size = 0;
-            snapshot.pgm_base = vertex ? entry.vs_pgm : entry.ps_pgm;
         }
         // BB_PASS_RECORD_VSHARP: the draw's V#s were read when the record was built; the worker
         // installs them as the packet's V#s instead of reading the game's SRT (issue #44).
@@ -1251,8 +1294,10 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
     entry.ps_lib = draw.ps_ud_lib;
     entry.vs_ud = draw.vs_ud;
     entry.ps_ud = draw.ps_ud;
+    entry.aux_ud = draw.aux_ud;
     entry.vs_pgm = draw.vs_pgm;
     entry.ps_pgm = draw.ps_pgm;
+    entry.aux_pgm = draw.aux_pgm;
     if (entry.vs_valid == 0 && entry.ps_valid == 0) {
         ++counters.no_ud;
     }

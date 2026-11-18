@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/assert.h"
+#include "render/pipeline.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "resources/ready_value_epoch.h"
@@ -165,7 +166,9 @@ bool Initialize(const Instance& instance) {
 
     const vk::ShaderStageFlags stage_flags =
         ShaderV2::ReadyWanted()
-            ? (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment)
+            ? (ShaderV2::ReadyGeomTessWanted()
+                   ? AllGraphicsStageBits
+                   : (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment))
             : vk::ShaderStageFlags(vk::ShaderStageFlagBits::eFragment);
     std::array<vk::DescriptorSetLayoutBinding, BindlessImageKindCount + 1> bindings{};
     std::array<vk::DescriptorBindingFlags, BindlessImageKindCount + 1> binding_flags{};
