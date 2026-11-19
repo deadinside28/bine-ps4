@@ -650,7 +650,9 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
     }
     // The same additions TryV2Stages makes to the module key, in its order: a device that needs
     // PushData::buf_offsets, the FP execution modes, the formatted V#'s formats, the formats read
-    // from a constant table, and the fragment stage's bindless switch.
+    // from a constant table, and the fragment stage's bindless switch. The format halves stay in
+    // the Ready key (BB_V2_READY_FORMATTED's runtime decoder changes the values, not the key) so
+    // the selection and admission match the non-Ready path's per-format state.
     state ^= profile.needs_buffer_offsets ? (1ull << 63) : 0;
     state = HashCombine(state, FloatModesHash(modes));
     state = HashCombine(state, BufferFormatsState(info));

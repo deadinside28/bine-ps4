@@ -850,6 +850,17 @@ bool ReadySrtDirectWanted() {
     return on;
 }
 
+bool ReadyFormattedWanted() {
+    // A Ready formatted read decodes the draw's V# format at run time, so the switch changes
+    // the emitted decoder and belongs to the stage state. ModuleStageState still hashes
+    // BufferFormatsState as well: the Ready selection keeps the non-Ready path's per-format
+    // key, so the descriptor format and the module admission stay in step.
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_FORMATTED");
+    }();
+    return on;
+}
+
 bool ReadyTypedFastWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_FAST"); }();
     return on;
