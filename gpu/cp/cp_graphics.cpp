@@ -397,8 +397,11 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     };
 
     while (at < end) {
-        // Commands and a packet waiting to be tried again are the regular walk's work.
-        if (num_commands.load(std::memory_order_relaxed) != 0 || at == work.waiting_at) {
+        // Commands and a packet waiting to be tried again are the regular walk's work. A recorded
+        // span under verification also needs the regular walk: it owns the end pointer the verifier
+        // compares against, and FastPackets must not step past it.
+        if (num_commands.load(std::memory_order_relaxed) != 0 || at == work.waiting_at ||
+            Vulkan::GameVkDirect::VerifyArmed()) {
             break;
         }
         const u32 header = *at;

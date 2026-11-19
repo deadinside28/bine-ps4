@@ -448,12 +448,25 @@ std::span<const DepthFormatInfo> DepthFormats() {
     return formats;
 }
 
-vk::Format DepthFormat(Gcn::DepthBuffer::ZFormat z_format,
-                       Gcn::DepthBuffer::StencilFormat stencil_format) {
+vk::Format TryDepthFormat(Gcn::DepthBuffer::ZFormat z_format,
+                          Gcn::DepthBuffer::StencilFormat stencil_format) {
     for (const auto& entry : DepthFormats()) {
         if (entry.z_format == z_format && entry.stencil_format == stencil_format) {
             return entry.vk_format;
         }
+    }
+    return vk::Format::eUndefined;
+}
+
+vk::Format DepthFormat(Gcn::DepthBuffer::ZFormat z_format,
+                       Gcn::DepthBuffer::StencilFormat stencil_format) {
+    if (z_format == Gcn::DepthBuffer::ZFormat::Invalid &&
+        stencil_format == Gcn::DepthBuffer::StencilFormat::Invalid) {
+        return vk::Format::eUndefined;
+    }
+    const vk::Format format = TryDepthFormat(z_format, stencil_format);
+    if (format != vk::Format::eUndefined) {
+        return format;
     }
     UNREACHABLE_MSG("Unknown z_format={} and stencil_format={}", u32(z_format),
                     u32(stencil_format));

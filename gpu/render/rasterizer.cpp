@@ -378,22 +378,22 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 
 
 bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
-    const auto reject = [&span] {
-        GameVkDirect::NoteSpanFailed(true);
+    const auto reject = [&span](GameVkDirect::ExecuteReject reason) {
+        GameVkDirect::NoteExecuteReject(reason);
         GameVkDirect::ReleaseUnusedSpan(span);
         return false;
     };
     const GameVkDirect::PublishedPipeline* const published = span.published;
     if (FrameCapture::Active() || !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr) {
-        return reject();
+        return reject(GameVkDirect::ExecuteReject::Other);
     }
     const auto& regs = Regs();
     // The display pass is the frame boundary (V2Ready::OnFrameBoundary and the profiler run
     // there); the game's own recorded draws do not describe it.
     if ((regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {
-        return reject();
+        return reject(GameVkDirect::ExecuteReject::Other);
     }
     const GraphicsPipeline* const pipeline = published->pipeline;
     // Resolve the targets and begin the pass exactly as the draw's own path would: the clear,
@@ -404,7 +404,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     PrepareRenderState(pipeline, ctx);
     const RenderState state = BeginRendering(pipeline, ctx);
     if (scheduler.SecondaryAborted()) {
-        return reject();
+        return reject(GameVkDirect::ExecuteReject::Other);
     }
     // The secondary was recorded with its own inheritance info; executing it inside this pass
     // is only legal while the live instance names exactly the same attachments (VUIDs
@@ -412,7 +412,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     PipelineRenderingFormats live_formats{};
     if (!FillInheritanceRenderingFormats(instance, pipeline->GetGraphicsKey(), state, live_formats) ||
         !GameVkDirect::SameRenderingFormats(live_formats, span.formats)) {
-        return reject();
+        GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Formats, span,
+                                          span.formats_hash,
+                                          GameVkDirect::HashRenderingFormats(live_formats));
+        return reject(GameVkDirect::ExecuteReject::Formats);
     }
     // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
     // neither of which a render pass instance may hold.
