@@ -403,6 +403,22 @@ bool GpuPrepAvailable() noexcept {
     return me != nullptr && me->pipeline;
 }
 
+vk::Pipeline GpuPrepComputePipeline() noexcept {
+    return GpuPrepAvailable() ? *me->pipeline : vk::Pipeline{};
+}
+
+vk::PipelineLayout GpuPrepComputeLayout() noexcept {
+    return GpuPrepAvailable() ? *me->compute_layout : vk::PipelineLayout{};
+}
+
+u64 GpuPrepPlanBufferBda() noexcept {
+    return GpuPrepAvailable() ? me->plans->BufferDeviceAddress() : 0;
+}
+
+bool GpuPrepEnsurePlanId(const Pipeline& pipeline, u32& out_plan_id) {
+    return GpuPrepAvailable() && PlanId(pipeline, out_plan_id);
+}
+
 const VideoCore::Buffer* GpuPrepControlBuffer() noexcept {
     return me != nullptr ? me->control.get() : nullptr;
 }

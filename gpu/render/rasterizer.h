@@ -84,6 +84,10 @@ bool V2InstanceMotionEnabled();
 class PassRunner;
 struct PassJob;
 
+namespace GameVkDirect {
+struct RecordedSpan;
+}
+
 class Rasterizer {
 public:
     explicit Rasterizer(const Instance& bine_instance, Scheduler& bine_scheduler, Runtime& bine_runtime,
@@ -97,6 +101,14 @@ public:
     [[nodiscard]] Scheduler& GetScheduler() noexcept {
         return scheduler;
     }
+
+    [[nodiscard]] const Instance& GetInstance() const noexcept {
+        return instance;
+    }
+
+    /// BB_GAME_VK_DIRECT: the GPU thread executes a span the game thread recorded in place of its
+    /// draw packets. False (and the span is recycled) when the live pass no longer fits.
+    [[nodiscard]] bool ExecuteGameVkSpan(GameVkDirect::RecordedSpan& bine_span);
 
     [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
         return (buffer_cache);

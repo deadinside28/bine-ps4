@@ -168,6 +168,39 @@ std::optional<Span> GpuMemory::ResolveInPlace(std::uint64_t va, std::uint64_t si
     return prefix;
 }
 
+bool GpuMemory::ResolveInPlaceNoPopulate(std::uint64_t va, std::uint64_t size,
+                                         InPlaceBinding& out) noexcept {
+    out = {};
+    if (!translate || size == 0) {
+        return false;
+    }
+    std::uint64_t phys = 0, map_end = 0;
+    if (!translate(va, &phys, &map_end) || map_end <= va) {
+        return false;
+    }
+    // One physically contiguous run: a split mapping (a protection change) must continue the
+    // same physical range; nothing here faults in or waits on a writer.
+    std::uint64_t covered = map_end - va;
+    while (covered < size) {
+        const std::uint64_t at = va + covered;
+        std::uint64_t next_phys = 0, next_end = 0;
+        if (!translate(at, &next_phys, &next_end) || next_phys != phys + covered ||
+            next_end <= at) {
+            return false;
+        }
+        covered = next_end - va;
+    }
+    const MemorySource* source = FindSource(phys, size);
+    if (source == nullptr || source->device_address == 0 ||
+        source->base + source->size < phys + size) {
+        return false;
+    }
+    out.buffer = source->buffer;
+    out.offset = phys - source->base;
+    out.valid_version = ValidVersion();
+    return true;
+}
+
 
 namespace {
 /// BB_ZERO_SCAN (diagnostics): 16 MiB granules of guest addresses the GPU resolved, from the

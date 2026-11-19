@@ -7,6 +7,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_signatures.h"
+#include "render/game_vk_recorder.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_code_hooks.h"
@@ -350,8 +351,8 @@ bool Enabled() {
 }
 
 bool AnyHooksWanted() {
-    static const bool wanted =
-        Enabled() || BbGameAsync::ProducerWanted() || BbGnmReady::Wanted();
+    static const bool wanted = Enabled() || BbGameAsync::ProducerWanted() || BbGnmReady::Wanted() ||
+                               Vulkan::GameVkDirect::Enabled();
     return wanted;
 }
 
