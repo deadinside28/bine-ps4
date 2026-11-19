@@ -37,6 +37,7 @@
 #include "render/rasterizer.h"
 #include "render/ready_key_shadow.h"
 #include "render/shader_v2.h"
+#include "render/v2_jitter_shader.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_index_block.h"
@@ -358,7 +359,7 @@ const char* PlainRefusalName(u8 refusal) {
 }
 
 /// The first reason PlainDraw refuses the draw (PlainOk: the light recorder takes it).
-u8 PlainRefusalOf(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) {
+u8 PlainRefusalOf(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, bool allow_motion) {
     if (!DirectDrawOp(draw.op)) {
         return PlainOp;
     }
@@ -396,8 +397,10 @@ u8 PlainRefusalOf(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key) {
         return PlainDisplay;
     }
     // Motion vectors feed the upscaler's history; the pass record's admission does not exclude
-    // them, the light recorder does.
-    return key.key.motion_vectors != 0 ? PlainMotion : PlainOk;
+    // them, the light recorder does. With BB_PASS_RECORD_MOTION the replay takes them: stage B
+    // draws such a draw on the ordinary recorder, which selects the motion attachment itself and
+    // binds the pass's jitter buffer, so no stage A state is lost by skipping it.
+    return key.key.motion_vectors != 0 && !allow_motion ? PlainMotion : PlainOk;
 }
 
 /// The replay installs the recorded user data for the vertex, fragment, and (when
@@ -932,6 +935,15 @@ bool Enabled() {
         }
         return enabled;
     }();
+    return on;
+}
+
+bool MotionAllowed() {
+    // Both prerequisites are what make a skipped motion draw safe: Ready motion draws exist only
+    // with BB_V2_READY_MOTION, and without the jitter shader stage A still probes the scene camera
+    // per draw (the packet carries that state, a skipped draw would not).
+    static const bool on = bb_env_on("BB_PASS_RECORD_MOTION") != 0 &&
+                           ShaderV2::ReadyMotionWanted() && V2JitterShader::Enabled();
     return on;
 }
 
@@ -1572,7 +1584,7 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
         // The admission the draw names is not readable any more (a reused slot): the replay
         // would have no table sequence to admit its draws with.
         entry.draw_class = ClassNoSlot;
-    } else if (const u8 refusal = PlainRefusalOf(draw, key); refusal != PlainOk) {
+    } else if (const u8 refusal = PlainRefusalOf(draw, key, MotionAllowed()); refusal != PlainOk) {
         // Indirect/clear/resolve/display/motion: stage A does not hand it to the light recorder,
         // and the whole pass must stay on the ordinary path.
         plain_refusals[refusal].fetch_add(1, std::memory_order_relaxed);
@@ -1631,6 +1643,11 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
     }
     (void)PlaceDraw(pass, signature, draw, entry, vsharps);
     counters.producer_cycles += __rdtsc() - t0;
+}
+
+const char* TestPlainRefusal(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key,
+                             bool allow_motion) {
+    return PlainRefusalName(PlainRefusalOf(draw, key, allow_motion));
 }
 
 void TestRecordDraw(u64 packet, u64 stamp, u64 signature, u8 draw_class) {
