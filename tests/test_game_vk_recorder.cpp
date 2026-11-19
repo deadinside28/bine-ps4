@@ -18,6 +18,7 @@
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_state.h"
+#include "render/game_vk_stream.h"
 
 namespace GVK = Vulkan::GameVkDirect;
 
@@ -241,12 +242,78 @@ void TestFormatsMatchKey() {
     Check(GVK::HashRenderingFormats(other) != GVK::HashRenderingFormats(from_regs),
           "the attachment count changes the formats hash");
 
-    // No attachment at all is a refusal, not an empty pass.
+    // No attachment at all is a refusal, not an empty pass, and not corrupt state.
     Gcn::Regs empty;
     empty.SetDefaults();
     Vulkan::PipelineRenderingFormats none;
-    Check(!GVK::BuildFormatsFromRegsImpl(instance, empty, none),
-          "registers without a target name no pass");
+    bool empty_invalid = true;
+    Check(!GVK::BuildFormatsFromRegsImpl(instance, empty, none, &empty_invalid) && !empty_invalid,
+          "registers without a target name no pass and are not corrupt");
+}
+
+/// A DCB corrupted by the game may name a format the port has never seen: the walkers must
+/// refuse the draw, not stop the port with an assertion deep in the format table.
+void TestFormatsSafeOnCorruptState() {
+    const MockInstance instance;
+    Gcn::Regs regs;
+    regs.SetDefaults();
+    regs.color_control.mode = Gcn::ColorControl::OperationMode::Normal;
+    regs.color_target_mask.raw = 1;
+    regs.color_shader_mask.raw = 1;
+    regs.color_buffers[0].base_address = 0x100;
+    regs.color_buffers[0].info.format = 28; // not a DataFormat at all (the live crash)
+    regs.color_buffers[0].info.number_type = u32(Gcn::NumberFormat::Uint);
+    Vulkan::PipelineRenderingFormats out;
+    bool invalid = false;
+    Check(!GVK::BuildFormatsFromRegsImpl(instance, regs, out, &invalid) && invalid,
+          "an unknown colour format is refused as corrupt without asserting");
+
+    // A valid colour target and a depth buffer without samples: one sample, not NumSamples(0).
+    Gcn::Regs valid;
+    std::memcpy(&valid, &regs, sizeof(valid));
+    valid.color_buffers[0].info.format = u32(Gcn::DataFormat::Format8_8_8_8);
+    valid.color_buffers[0].info.number_type = u32(Gcn::NumberFormat::Unorm);
+    valid.depth_buffer.z_info.num_samples = 0;
+    valid.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Invalid;
+    valid.depth_buffer.stencil_info.format = Gcn::DepthBuffer::StencilFormat::Invalid;
+    invalid = true;
+    Check(GVK::BuildFormatsFromRegsImpl(instance, valid, out, &invalid) && !invalid,
+          "a zero depth sample count means one sample");
+    Check(out.sample_counts.depthStencilAttachmentSamples == vk::SampleCountFlagBits::e1,
+          "the depth attachment says one sample");
+    Check(out.rasterization_samples == vk::SampleCountFlagBits::e1,
+          "the rasterization samples say one");
+
+    // An unknown depth format (the 2-bit field has an unused value 2) is a refused draw, not an
+    // UNREACHABLE.
+    Gcn::Regs bad_depth;
+    std::memcpy(&bad_depth, &valid, sizeof(bad_depth));
+    bad_depth.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat(2);
+    invalid = false;
+    Check(!GVK::BuildFormatsFromRegsImpl(instance, bad_depth, out, &invalid) && invalid,
+          "an unknown depth format is refused as corrupt");
+    Gcn::Regs depth_no_stencil;
+    std::memcpy(&depth_no_stencil, &valid, sizeof(depth_no_stencil));
+    depth_no_stencil.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    depth_no_stencil.depth_buffer.stencil_info.format =
+        Gcn::DepthBuffer::StencilFormat::Invalid;
+    invalid = true;
+    Check(GVK::BuildFormatsFromRegsImpl(instance, depth_no_stencil, out, &invalid) && !invalid,
+          "a depth target without stencil still builds");
+    Check(out.depth_format != vk::Format::eUndefined &&
+              out.stencil_format == vk::Format::eUndefined,
+          "only the depth aspect is exported");
+
+    // The device refusing a format is also a refusal, not an eUndefined attachment.
+    struct NoFormatInstance : MockInstance {
+        [[nodiscard]] vk::Format GetSupportedFormat(vk::Format,
+                                                    vk::FormatFeatureFlags2) const {
+            return vk::Format::eUndefined;
+        }
+    } no_format;
+    invalid = false;
+    Check(!GVK::BuildFormatsFromRegsImpl(no_format, valid, out, &invalid) && invalid,
+          "a device without the format refuses the pass as corrupt");
 }
 
 void TestKnownState() {
@@ -412,6 +479,154 @@ void TestDirectory() {
     Check(!GVK::ReadPassEnv(after_shutdown), "shutdown makes the pass environment unreadable");
 }
 
+/// Plan ids are 0-based: plan 0 is the first plan the GPU prep publishes, so only ~0u may mean
+/// "no plan". The directory must keep both apart.
+void TestPlanIdSentinel() {
+    Check(GVK::kInvalidPlanId == ~0u, "the invalid plan id is the top value");
+    GVK::PublishedPipeline fresh;
+    Check(fresh.plan_id == GVK::kInvalidPlanId, "a fresh entry names no plan");
+    Check(u32(0) != GVK::kInvalidPlanId, "plan 0 is distinct from the sentinel");
+
+    GVK::Initialize();
+    auto zero = MakeEntry(0x51000, 0x52000, 0x51, 0x52, 0x53, 0x54, 0x55, true);
+    zero->plan_id = 0;
+    const GVK::PublishedPipeline* const zero_raw = zero.get();
+    GVK::PublishPipeline(std::move(zero));
+    Check(GVK::FindPipeline(0x51000, 0x52000, 0x51) == zero_raw &&
+              zero_raw->plan_id == 0,
+          "plan 0 is published and found");
+
+    auto missing = MakeEntry(0x53000, 0x54000, 0x61, 0x62, 0x63, 0x64, 0x65, false);
+    missing->plan_id = GVK::kInvalidPlanId;
+    const GVK::PublishedPipeline* const missing_raw = missing.get();
+    GVK::PublishPipeline(std::move(missing));
+    Check(GVK::FindPipeline(0x53000, 0x54000, 0x61) == missing_raw &&
+              missing_raw->plan_id == GVK::kInvalidPlanId,
+          "an entry without a plan keeps the sentinel");
+    GVK::Shutdown();
+}
+
+/// A span longer than one prep chunk must keep every completed chunk: 70 draws are 32 + 32 + 6,
+/// and only the 26 unused slots of the last chunk are given back.
+void TestSpanSlotChunks() {
+    GVK::SpanSlots slots;
+    Check(slots.NeedsChunk(), "an empty build needs a chunk");
+    Check(slots.Tail() == 0, "no chunk means no tail");
+    std::vector<GVK::SlotChunk> chunks;
+    u32 next_first = 100;
+    for (u32 draw = 0; draw < 70; ++draw) {
+        if (slots.NeedsChunk()) {
+            if (slots.held) {
+                chunks.push_back(slots.CompleteFull());
+            }
+            slots.Begin(next_first);
+            next_first += GVK::SpanSlots::kChunkSlots;
+        }
+        slots.Advance();
+    }
+    Check(chunks.size() == 2, "70 draws completed two full chunks");
+    Check(chunks.size() == 2 && chunks[0].first_slot == 100 && chunks[0].count == 32,
+          "the first chunk is 32 slots");
+    Check(chunks.size() == 2 && chunks[1].first_slot == 132 && chunks[1].count == 32,
+          "the second chunk is 32 slots");
+    Check(slots.Tail() == 26, "the last chunk has 26 slots left to discard");
+    GVK::SlotChunk tail{};
+    Check(slots.SealTail(tail) && tail.first_slot == 164 && tail.count == 6,
+          "the last chunk holds the remaining 6 draws");
+    chunks.push_back(tail);
+    Check(!slots.held && slots.Tail() == 0, "a sealed build has no current chunk");
+    Check(chunks.size() == 3, "the span publishes three chunks");
+
+    GVK::SpanSlots partial;
+    partial.Begin(500);
+    partial.Advance();
+    partial.Advance();
+    Check(partial.Tail() == 30, "an abandoned tail returns its unused slots");
+    partial.Release();
+    Check(!partial.held && partial.Tail() == 0, "release forgets the chunk");
+}
+
+/// Two DCBs of the same thread interleave: switching back must not reset the first one's cursor
+/// or shadow, and the table must evict rather than grow without a bound.
+void TestDcbStreamsInterleave() {
+    GVK::DcbStreamTable table;
+    bool created = false;
+    GVK::DcbStream* const a = table.Select(0x1000, &created);
+    Check(created && &table.Active() == a, "a new DCB becomes the active stream");
+    a->walk_begin = 0x1000;
+    a->walk_cursor = 0x1010;
+    a->shadow.reg_array[0xA000] = 0x1234;
+    Check(!GVK::StreamCursorNeedsReset(*a, 0x1000, 0x1020, false),
+          "a DCB continuing forward keeps its cursor");
+    Check(GVK::StreamCursorNeedsReset(*a, 0x2000, 0x1020, false),
+          "a DCB reusing its buffer from a new beginptr resets");
+
+    GVK::DcbStream* const b = table.Select(0x2000, &created);
+    Check(created && b != a && &table.Active() == b, "the second DCB has its own stream");
+    b->walk_begin = 0x2000;
+    b->walk_cursor = 0x2010;
+    b->shadow.reg_array[0xA000] = 0x5678;
+
+    GVK::DcbStream* const a_again = table.Select(0x1000);
+    Check(a_again == a && &table.Active() == a, "switching back finds the same stream");
+    Check(a_again->walk_cursor == 0x1010 && a_again->shadow.reg_array[0xA000] == 0x1234,
+          "alternating DCBs keep the first stream's cursor and shadow");
+
+    GVK::ResetStreamCursor(*a_again, 0x3000, 0x4000, 0x3010);
+    Check(a_again->walk_begin == 0x3000 && a_again->walk_cursor == 0x3000 &&
+              a_again->walk_end == 0x4000,
+          "a reset starts at the new beginptr");
+    Check(a_again->shadow.reg_array[0xA000] == 0 && a_again->Has(0xA000),
+          "a reset returns to the defaults with every word known");
+
+    // More DCBs than the table tracks: the least recently used one goes, the active one stays.
+    for (u32 i = 0; i < GVK::kMaxTrackedDcbs + 4; ++i) {
+        table.Select(0x30000 + u64(i) * 0x100);
+        Check(table.streams.size() <= GVK::kMaxTrackedDcbs,
+              "the stream table evicts instead of growing");
+        Check(&table.Active() == table.Find(0x30000 + u64(i) * 0x100),
+              "the selected stream is the active one");
+    }
+    Check(table.Active().dcb == 0x30000 + u64(GVK::kMaxTrackedDcbs + 3) * 0x100 &&
+              table.Find(0x1000) == nullptr,
+          "the oldest stream was evicted, the newest is active");
+}
+
+/// The packet classification is what the walker uses to stop on a partially written tail, and
+/// only the patched-flip NOP payload ends a span.
+void TestPacketClassification() {
+    const u32 patched = BbCp::NopPayload::PatchedFlip;
+    const u32 padding = 0;
+    Check(GVK::BreaksSpan(BbCp::Op::Nop, &patched, 1),
+          "the patched flip breaks the span");
+    Check(!GVK::BreaksSpan(BbCp::Op::Nop, &padding, 1),
+          "plain padding does not break the span");
+    Check(!GVK::BreaksSpan(BbCp::Op::Nop, nullptr, 0), "a bare NOP does not break it");
+    const u32 other_marker = BbCp::NopPayload::MarkerPush;
+    Check(!GVK::BreaksSpan(BbCp::Op::Nop, &other_marker, 1),
+          "the marker push does not break the span");
+
+    const u32 type0[2] = {0x0000A000u, 0x11111111u};
+    u32 body_words = 0;
+    Check(GVK::ClassifyPacket(type0, type0, body_words) == GVK::PacketClass::Stop,
+          "an empty window holds no packet");
+    Check(GVK::ClassifyPacket(type0, type0 + 1, body_words) == GVK::PacketClass::Stop,
+          "a type-0 write with only its header is not read");
+    Check(GVK::ClassifyPacket(type0, type0 + 2, body_words) == GVK::PacketClass::Register,
+          "a type-0 register write needs two words");
+
+    const u32 type3[3] = {(3u << 30) | (u32(BbCp::Op::Nop) << 8) | (2u - 1u) << 16,
+                          BbCp::NopPayload::MarkerPush, 0};
+    Check(GVK::ClassifyPacket(type3, type3 + 2, body_words) == GVK::PacketClass::Stop,
+          "a type-3 packet is not read before its body is written");
+    Check(GVK::ClassifyPacket(type3, type3 + 3, body_words) == GVK::PacketClass::Packet &&
+              body_words == 2,
+          "a complete type-3 packet is walked");
+    const u32 filler = 2u << 30;
+    Check(GVK::ClassifyPacket(&filler, &filler + 1, body_words) == GVK::PacketClass::Filler,
+          "a padding dword is skipped");
+}
+
 void TestPrepArenaWithoutDevice() {
     GVK::PrepArenaShutdown(); // idempotent; the arena is uninitialized either way
     Check(!GVK::PrepArenaAvailable(), "the prep arena is unavailable without an Instance");
@@ -459,8 +674,13 @@ int main() {
 #endif
     TestStaticHashes();
     TestFormatsMatchKey();
+    TestFormatsSafeOnCorruptState();
     TestKnownState();
     TestDirectory();
+    TestPlanIdSentinel();
+    TestSpanSlotChunks();
+    TestDcbStreamsInterleave();
+    TestPacketClassification();
     TestPrepArenaWithoutDevice();
     TestRecorderHooksWithoutDevice();
     if (failures != 0) {

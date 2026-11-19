@@ -5,6 +5,7 @@
 // lock or records a command, so an answer is a pure function of the register file.
 #pragma once
 
+#include <bit>
 #include <span>
 
 #include "common/types.h"
@@ -49,8 +50,18 @@ namespace GameVkDirect {
 /// Instance overload below.
 template <typename InstanceLike>
 bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& regs,
-                              PipelineRenderingFormats& out) noexcept {
+                              PipelineRenderingFormats& out,
+                              bool* out_invalid = nullptr) noexcept {
     out = {};
+    if (out_invalid != nullptr) {
+        *out_invalid = false;
+    }
+    const auto fail_invalid = [out_invalid] {
+        if (out_invalid != nullptr) {
+            *out_invalid = true;
+        }
+        return false;
+    };
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const u32 shader_mask = regs.color_shader_mask.raw;
@@ -66,40 +77,71 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
         }
         num_color = i + 1;
         const Gcn::ColorBuffer& cb = regs.color_buffers[i];
+        const vk::Format color_vk_format =
+            GcnToVk::TrySurfaceFormat(cb.GetDataFmt(), cb.GetNumberFmt());
+        if (color_vk_format == vk::Format::eUndefined) {
+            return fail_invalid(); // a corrupted format must not stop the game's walk
+        }
         out.color_formats[i] = instance.GetSupportedFormat(
-            GcnToVk::SurfaceFormat(cb.GetDataFmt(), cb.GetNumberFmt()),
-            vk::FormatFeatureFlagBits2::eColorAttachment);
+            color_vk_format, vk::FormatFeatureFlagBits2::eColorAttachment);
+        if (out.color_formats[i] == vk::Format::eUndefined) {
+            return fail_invalid();
+        }
+        const u32 cb_samples = cb.NumSamples();
+        if (cb_samples != 0 && (!std::has_single_bit(cb_samples) || cb_samples > 16u)) {
+            return fail_invalid();
+        }
         out.color_samples[i] =
-            cb.NumSamples() ? GcnToVk::NumSamples(cb.NumSamples(), instance.GetColorSampleCounts())
-                            : vk::SampleCountFlagBits::e1;
+            cb_samples != 0
+                ? GcnToVk::NumSamples(cb_samples, instance.GetColorSampleCounts())
+                : vk::SampleCountFlagBits::e1;
     }
     out.num_color_attachments = num_color;
     out.sample_counts = vk::AttachmentSampleCountInfoAMD{};
     out.sample_counts.colorAttachmentCount = num_color;
     out.sample_counts.pColorAttachmentSamples = out.color_samples.data();
     const Gcn::DepthBuffer& db = regs.depth_buffer;
-    const auto depth_vk_format = GcnToVk::DepthFormat(db.z_info.format, db.stencil_info.format);
-    out.sample_counts.depthStencilAttachmentSamples =
-        GcnToVk::NumSamples(db.NumSamples(), instance.GetDepthSampleCounts());
+    const u32 db_samples = db.NumSamples();
+    if (db_samples != 0 && (!std::has_single_bit(db_samples) || db_samples > 16u)) {
+        return fail_invalid();
+    }
+    const vk::Format depth_vk_format =
+        GcnToVk::TryDepthFormat(db.z_info.format, db.stencil_info.format);
+    if ((db.z_info.format != Gcn::DepthBuffer::ZFormat::Invalid ||
+         db.stencil_info.format != Gcn::DepthBuffer::StencilFormat::Invalid) &&
+        depth_vk_format == vk::Format::eUndefined) {
+        return fail_invalid(); // a corrupted depth/stencil pair must not stop the game's walk
+    }
+    out.sample_counts.depthStencilAttachmentSamples = GcnToVk::NumSamples(
+        db_samples != 0 ? db_samples : 1u, instance.GetDepthSampleCounts());
     out.mixed_depth_samples = instance.IsMixedDepthSamplesSupported();
     out.rasterization_samples = GcnToVk::NumSamples(
-        db.NumSamples() != 0 ? db.NumSamples() : 1u,
+        db_samples != 0 ? db_samples : 1u,
         instance.GetColorSampleCounts() & instance.GetDepthSampleCounts());
     out.depth_format = db.z_info.format != Gcn::DepthBuffer::ZFormat::Invalid
                            ? instance.GetSupportedFormat(
                                  depth_vk_format, vk::FormatFeatureFlagBits2::eDepthStencilAttachment)
                            : vk::Format::eUndefined;
+    if (db.z_info.format != Gcn::DepthBuffer::ZFormat::Invalid &&
+        out.depth_format == vk::Format::eUndefined) {
+        return fail_invalid();
+    }
     out.stencil_format =
         db.stencil_info.format != Gcn::DepthBuffer::StencilFormat::Invalid
             ? instance.GetSupportedFormat(depth_vk_format,
                                           vk::FormatFeatureFlagBits2::eDepthStencilAttachment)
             : vk::Format::eUndefined;
+    if (db.stencil_info.format != Gcn::DepthBuffer::StencilFormat::Invalid &&
+        out.stencil_format == vk::Format::eUndefined) {
+        return fail_invalid();
+    }
     return num_color != 0 || out.depth_format != vk::Format::eUndefined ||
            out.stencil_format != vk::Format::eUndefined;
 }
 
 [[nodiscard]] bool BuildFormatsFromRegs(const Instance& instance, const Gcn::Regs& regs,
-                                       PipelineRenderingFormats& out) noexcept;
+                                       PipelineRenderingFormats& out,
+                                       bool* out_invalid = nullptr) noexcept;
 
 /// Hash of the attachment formats/samples of a pass (the formats hash Compare passes use).
 [[nodiscard]] u64 HashRenderingFormats(const PipelineRenderingFormats& formats) noexcept;
