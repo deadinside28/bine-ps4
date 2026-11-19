@@ -58,6 +58,10 @@ struct DepthFormatInfo {
     vk::FormatFeatureFlags2 flags;
 };
 std::span<const DepthFormatInfo> DepthFormats();
+/// eUndefined for a pair the table does not name (speculative callers: the draw preparation
+/// workers and the game's own DCB walkers must not stop the port).
+[[nodiscard]] vk::Format TryDepthFormat(Gcn::DepthBuffer::ZFormat z_format,
+                                        Gcn::DepthBuffer::StencilFormat stencil_format);
 vk::Format DepthFormat(Gcn::DepthBuffer::ZFormat z_format,
                        Gcn::DepthBuffer::StencilFormat stencil_format);
 

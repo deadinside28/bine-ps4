@@ -874,7 +874,17 @@ bool ReadyUniformReadsWanted() {
 }
 
 bool ReadyFlatRootsWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_FLAT_ROOTS"); }();
+    static const bool on = [] {
+        if (!ReadyWanted()) {
+            return false;
+        }
+        if (bb_env_on("BB_V2_READY_FLAT_ROOTS")) {
+            return true;
+        }
+        // The GPU flat prep (and so BB_GAME_VK_DIRECT) needs the flat-root module; an explicit
+        // BB_V2_READY_FLAT_ROOTS=0 still wins.
+        return ReadyGpuFlatPrepWanted() && !bb_env_off("BB_V2_READY_FLAT_ROOTS");
+    }();
     return on;
 }
 
@@ -909,8 +919,19 @@ bool ReadyGpuFlatPrepWanted() {
             return false;
         }
         const char* value = bb_env("BB_V2_GPU_FLAT_PREP");
-        return value != nullptr && (std::strcmp(value, "1") == 0 ||
-                                    std::strcmp(value, "verify") == 0);
+        if (value != nullptr && (std::strcmp(value, "1") == 0 ||
+                                 std::strcmp(value, "verify") == 0)) {
+            return true;
+        }
+        // BB_GAME_VK_DIRECT publishes plan ids from this prep: without it every span would be
+        // rejected as a pipeline miss. An explicit BB_V2_GPU_FLAT_PREP=0 still wins.
+        const char* direct = bb_env("BB_GAME_VK_DIRECT");
+        const bool direct_on = direct != nullptr &&
+                               (std::strcmp(direct, "1") == 0 ||
+                                std::strcmp(direct, "on") == 0 ||
+                                std::strcmp(direct, "true") == 0 ||
+                                std::strcmp(direct, "verify") == 0);
+        return direct_on && !bb_env_off("BB_V2_GPU_FLAT_PREP");
     }();
     return on;
 }

@@ -28,12 +28,14 @@ namespace GameVkDirect {
 
 inline constexpr u32 kDirectorySlots = 4096;
 inline constexpr u32 kTemplateSlots = 1024;
+/// plan ids are 0-based: an entry without one must not be mistaken for plan 0.
+inline constexpr u32 kInvalidPlanId = ~0u;
 
 /// What a published pipeline names; immutable after publication.
 struct PublishedPipeline {
     vk::Pipeline handle{};
     const GraphicsPipeline* pipeline = nullptr;
-    u32 plan_id = 0;
+    u32 plan_id = kInvalidPlanId;
     bool multistage = false;
     bool eligible = false; ///< no fixed-function vertex bindings, single-stage Ready
     PipelineRenderingFormats formats{};

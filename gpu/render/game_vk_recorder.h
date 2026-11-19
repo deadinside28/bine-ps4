@@ -116,7 +116,6 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords);
 /// static/dynamic hashes, formats, write masks) and publishes it to the directory.
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
                          const Gcn::Regs& regs) noexcept;
-
 /// GPU thread, per draw: publishes the current Set 1/Set 2, table epoch and pass constants.
 /// `jitter_zero` is false while the port shifts scene viewports (the secondary's dynamic state
 /// cannot express that shift, so no span may be recorded then).
@@ -127,6 +126,13 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
 /// Statistics from the execute side (game_vk_execute.cpp).
 void NoteSpanExecuted() noexcept;
 void NoteSpanFailed(bool execute_side) noexcept;
+/// Why the GPU thread refused to execute a recorded span; Report prints the breakdown.
+enum class ExecuteReject : u8 { Other, Hash, Mem, Epoch, Formats };
+void NoteExecuteReject(ExecuteReject reason) noexcept;
+/// BB_GAME_VK_DIRECT_REPORT: prints one sample (at most 8) of an execute reject, with the span's
+/// draw count and, for hash/format mismatches, the expected and live hashes.
+void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 expected_hash,
+                         u64 live_hash) noexcept;
 void NoteVerify(bool mismatch) noexcept;
 
 /// Prints the span counters (BB_GAME_VK_DIRECT_REPORT or at shutdown).

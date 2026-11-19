@@ -92,24 +92,31 @@ void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
 bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Regs& regs,
                     RecordedSpan& span) noexcept {
     (void)cp;
+    const auto reject = [&span](ExecuteReject reason) {
+        NoteExecuteReject(reason);
+        ReleaseUnusedSpan(span);
+        return false;
+    };
     if (FrameCapture::Active() || !span.secondary_cmdbuf || span.published == nullptr ||
         span.published->pipeline == nullptr) {
-        NoteSpanFailed(true);
-        ReleaseUnusedSpan(span);
-        return false;
+        return reject(ExecuteReject::Other);
     }
-    if (HashInheritedPassState(regs) != span.expected_inherited_hash ||
-        HashDynamicBaseState(regs) != span.expected_dynamic_base_hash) {
-        NoteSpanFailed(true);
-        ReleaseUnusedSpan(span);
-        return false;
+    const u64 live_inherited = HashInheritedPassState(regs);
+    if (live_inherited != span.expected_inherited_hash) {
+        ReportExecuteReject(ExecuteReject::Hash, span, span.expected_inherited_hash,
+                            live_inherited);
+        return reject(ExecuteReject::Hash);
+    }
+    const u64 live_dynamic = HashDynamicBaseState(regs);
+    if (live_dynamic != span.expected_dynamic_base_hash) {
+        ReportExecuteReject(ExecuteReject::Hash, span, span.expected_dynamic_base_hash,
+                            live_dynamic);
+        return reject(ExecuteReject::Hash);
     }
     const BbLayer::GpuMemory& memory = BbLayer::GpuMemory::Get();
     if (memory.ValidVersion() != span.gpu_mem_valid_version ||
         memory.SourceVersion() != span.gpu_write_seq) {
-        NoteSpanFailed(true);
-        ReleaseUnusedSpan(span);
-        return false;
+        return reject(ExecuteReject::Mem);
     }
 
     Scheduler& scheduler = rasterizer.GetScheduler();
@@ -117,24 +124,18 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     rasterizer.DrainDrawPipe();
     scheduler.PopPendingOperations();
     if (scheduler.HasCarriedScope()) {
-        NoteSpanFailed(true);
-        ReleaseUnusedSpan(span);
-        return false;
+        return reject(ExecuteReject::Other);
     }
     if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync()) {
         if (!V2Ready::PreparePass(rasterizer)) {
-            NoteSpanFailed(true);
-            ReleaseUnusedSpan(span);
-            return false;
+            return reject(ExecuteReject::Other);
         }
     }
     const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
     if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
         span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
-        NoteSpanFailed(true);
-        ReleaseUnusedSpan(span);
-        return false;
+        return reject(ExecuteReject::Epoch);
     }
     return rasterizer.ExecuteGameVkSpan(span);
 }
