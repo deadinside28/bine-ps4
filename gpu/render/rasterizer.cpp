@@ -730,6 +730,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // hash lookup that was cleared with it (verify miss). The gate walks the descriptors here,
     // in the prepare phase, and parks the block for the record phase; a miss takes the plain
     // twin before BindResources prepares this draw's bindings.
+    ctx.gpu_prep = {};
     if (pipeline->UsesReady() && !GateReadyIndex(*pipeline, ctx)) {
         V2ReadyCensus::NoteRecordFallback("index_missing");
         if (use_non_ready_twin()) {

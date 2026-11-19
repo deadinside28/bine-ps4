@@ -79,7 +79,8 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
     // (0..3): bits 11..12; srt_direct is 13, tsharp_index 14, typed_fast 15, uniform_reads 16,
     // one_walk 17, flat_roots 18, lane_ops 19, scene_mip_bias 20, allow_motion 21, multistage 22.
     // IndexUsable() also covers the device's push limit, so a run that turns the flag off keeps
-    // the old module shape.
+    // the old module shape. gpu_flat_prep (23) selects the compact 52-byte push block and the
+    // compute-prepared row.
     const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9) |
                       (u64(ShaderV2::ReadyPageCacheWanted()) << 10) |
                       (u64(ShaderV2::ReadyCostMode()) << 11) |
@@ -92,7 +93,8 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(ShaderV2::ReadyLaneOpsWanted()) << 19) |
                       (u64(scene_mip_bias) << 20) |
                       (u64(ShaderV2::ReadyMotionWanted()) << 21) |
-                      (u64(multistage) << 22);
+                      (u64(multistage) << 22) |
+                      (u64(GpuFlatPrepUsable()) << 23);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

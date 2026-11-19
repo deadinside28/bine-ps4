@@ -34,6 +34,13 @@ struct MultiDrawHeader {
     };
 };
 
+struct MultiDrawState;
+
+/// Drops the cached set-0 writes (state.v2_set0_count, last count and slot validity). A new
+/// pass, command-buffer segment or pipeline layout invalidates the dedup key even when it is
+/// the same descriptor set: the command buffer no longer holds those writes.
+void ForgetV2Set0(MultiDrawState& state) noexcept;
+
 struct MultiDrawState {
     static constexpr u32 MaxDedupWrites = 64;
     /// The widest v2 push-constant range (PushData, then the mod or bindless block at offset

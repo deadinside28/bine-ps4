@@ -16,12 +16,16 @@
 #include "vulkan/vk_common.h"
 
 namespace VideoCore {
+class Buffer;
 class BufferCache;
 }
 namespace Vulkan::ShaderV2 {
 struct DescriptorBinding;
 }
-namespace Shader::AbiV2 { struct ReadyPushData; }
+namespace Shader::AbiV2 {
+struct ReadyPushData;
+struct ReadyCompactPassPush;
+}
 
 namespace Vulkan {
 
@@ -137,6 +141,15 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept;
 [[nodiscard]] bool FlatRootsRequested() noexcept;
 [[nodiscard]] bool FlatRootsUsable() noexcept;
 
+/// BB_V2_GPU_FLAT_PREP: the env switch, and whether this run has the compute prep module (flat
+/// roots and the index block are prerequisites; the compact block is 52 bytes). Both the module
+/// key (StageState bit 23) and the row transport depend on the answer.
+[[nodiscard]] bool GpuFlatPrepRequested() noexcept;
+[[nodiscard]] bool GpuFlatPrepUsable() noexcept;
+
+/// BB_V2_GPU_FLAT_PREP: binds the compute prep's verify control buffer to Set 2 binding 4.
+void SetGpuPrepControl(const VideoCore::Buffer* buffer) noexcept;
+
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id = {}, bool written_target = false,
                    bool allow_zero = false);
@@ -248,8 +261,12 @@ void NoteReadySelection(bool ready, std::string_view reason = {}) noexcept;
 void NoteReadyDraw(bool ready) noexcept;
 void NoteRecordFallback() noexcept;
 void NoteMissHandled() noexcept;
-void PrintSummary();
+void PrintSummary(bool final = false);
 void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push);
+/// BB_V2_GPU_FLAT_PREP: the 48-byte pass block once (or when it changes) and the 4-byte row id
+/// per draw; descriptor set binds keep the same command-buffer memo as RecordPushes.
+void RecordCompactPushes(Scheduler& scheduler,
+                         const Shader::AbiV2::ReadyCompactPassPush& pass, u32 draw_id);
 
 } // namespace V2Ready
 

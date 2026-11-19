@@ -272,6 +272,11 @@ enum class ReadyResourceDetail : u8 {
 /// the Ready path, reading HS/DS/GS user data, roots, V#s and T#/S# indices from flat_bda + 512.
 [[nodiscard]] bool ReadyGeomTessWanted();
 
+/// BB_V2_GPU_FLAT_PREP: Ready draws use the compact 52-byte push block and a compute-prepared
+/// row; `Verify` additionally builds and compares the CPU reference row.
+[[nodiscard]] bool ReadyGpuFlatPrepWanted();
+[[nodiscard]] bool ReadyGpuFlatPrepVerify();
+
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
 /// stays), 3 no T#/S# hash lookup. Values are wrong in these variants; change no other path.
@@ -348,6 +353,11 @@ struct DescriptorBinding {
     /// BB_V2_READY_MIP_BIAS: this Ready sampler bakes bit 8 (apply_scene_mip_bias) into its
     /// expected ReadySamplerSpecKey, index push/memo and sampler publication.
     bool apply_scene_mip_bias = false;
+    /// BB_V2_GPU_FLAT_PREP: the ReadyImageSpecKey/ReadySamplerSpecKey the module was specialized
+    /// with. The compute plan is immutable per pipeline, so it must use this compile-time key
+    /// rather than guessing one from whichever draw happened to build the plan first.
+    u32 ready_spec_key = 0;
+    bool has_ready_spec_key = false;
 };
 
 inline constexpr u32 UserDataBindingVertex = 65534;

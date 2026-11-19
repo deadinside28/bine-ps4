@@ -118,6 +118,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
                                     const IndirectDraw& indirect) {
     auto& ctx = W().draw_bindings;
+    // Indirect draws do not run DrawRecord's gate: without this reset a context reused after a
+    // Ready draw would carry its prep state (usually already consumed) into BeginDraw.
+    ctx.gpu_prep = {};
     const bool split_verify = draw_split_verify;
     ++work_after_early;
     ++work_total;
@@ -574,6 +577,25 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // BB_DYNAMIC_STATE_ALWAYS=1 (diagnostics): all dynamic state again at every draw.
     static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
     const bool pass_starts = scheduler.WillBeginRendering(draw_state);
+    if (ctx.gpu_prep.enabled && pipeline != nullptr && pipeline->UsesReady()) {
+        // BB_V2_GPU_FLAT_PREP must dispatch after PreparePass (the page/image/sampler tables it
+        // reads are published) and before BeginRendering: a compute dispatch inside an open
+        // render pass is invalid. A pass that only ends in the call below therefore takes the
+        // host-row fallback, as does every draw after the pass's first one.
+        if (pass_starts && !scheduler.IsRendering() && pipeline != nullptr) {
+            if (ctx.gpu_prep.verify) {
+                // Build the CPU reference row before the dispatch publishes its input record:
+                // the record must be complete before the command buffer may read it.
+                (void)PrepareVerifyReferenceRow(*pipeline, ctx);
+            }
+            if (!V2Ready::GpuPrepDispatch(*this, scheduler, pipeline->IsMultiStageReady(),
+                                          ctx.gpu_prep)) {
+                ctx.gpu_prep.gpu = false;
+            }
+        } else {
+            ctx.gpu_prep.gpu = false;
+        }
+    }
     if (pass_starts && v2_jitter_shader && V2JitterShader::Enabled()) {
         const auto& jregs = Regs();
         const auto& jctl = jregs.viewport_control;
