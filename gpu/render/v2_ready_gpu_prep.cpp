@@ -21,7 +21,6 @@
 #include "render/rasterizer.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
-#include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_flat.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
@@ -50,17 +49,19 @@ constexpr u32 PlanCount = 1024;
 constexpr u32 InputCount = 8192;
 constexpr u32 DeviceRowsSingle = 16384;
 constexpr u32 DeviceRowsMulti = 4096;
-constexpr u32 HostRowsSingle = 4096;
-constexpr u32 HostRowsMulti = 1024;
+constexpr u32 HostRowsSingle = 16384;
+constexpr u32 HostRowsMulti = 4096;
 
-/// One front-to-back ring: a row/input is only reused when the submission that read it finished.
-/// The GPU must be idle at the wrap; Rasterizer::FlushGpuForReadyPrep is a once-per-lap wait.
+/// One front-to-back ring: a slot is only reused when the submission that read it finished. The
+/// wait is per slot and never flushes: a host row may be reserved inside an open render pass,
+/// where no submission can be recorded.
 struct Ring {
     std::unique_ptr<VideoCore::Buffer> buffer;
     u32 count = 0;
     u32 bytes = 0;
     u32 cursor = 0;
     std::vector<u64> ticks;
+    std::mutex mutex;
 
     bool Valid() const noexcept { return buffer != nullptr && buffer->Valid(); }
     u64 BaseBda() const noexcept { return buffer->BufferDeviceAddress(); }
@@ -69,6 +70,8 @@ struct Ring {
 struct Me {
     const Instance* instance = nullptr;
     Scheduler* scheduler = nullptr;
+    vk::UniqueDescriptorSetLayout empty_layout;
+    vk::UniquePipelineLayout compute_layout;
     vk::UniquePipeline pipeline;
     std::unique_ptr<VideoCore::Buffer> plans;
     std::unique_ptr<VideoCore::Buffer> control;
@@ -91,9 +94,8 @@ struct Me {
 
 std::unique_ptr<Me> me;
 
-Ring MakeRing(const Instance& instance, u32 count, u32 bytes, VideoCore::MemoryType type,
-              std::string_view name) {
-    Ring ring;
+void MakeRing(Ring& ring, const Instance& instance, u32 count, u32 bytes,
+              VideoCore::MemoryType type, std::string_view name) {
     ring.count = count;
     ring.bytes = bytes;
     ring.ticks.assign(count, 0);
@@ -104,29 +106,34 @@ Ring MakeRing(const Instance& instance, u32 count, u32 bytes, VideoCore::MemoryT
         ring.ticks.clear();
         ring.count = 0;
     }
-    return ring;
 }
 
-/// O(1) bookkeeping: the cursor only restarts after the whole lap's oldest submission finished.
-bool Alloc(Ring& ring, Rasterizer* rasterizer, Scheduler& scheduler, u32& index) {
+/// O(1) per slot: the previous submission that read it is waited for, and a slot the current
+/// tick still reads is refused (a wrap there would overwrite a row an already-recorded dispatch
+/// has not executed yet). No flush: host rows are reserved inside open render passes.
+bool Alloc(Ring& ring, Scheduler& scheduler, u32& index) {
     if (!ring.Valid() || ring.count == 0) {
         return false;
     }
-    if (ring.cursor >= ring.count) {
-        u64 oldest = ring.ticks[0];
-        for (u64 tick : ring.ticks) {
-            oldest = std::min(oldest, tick);
-        }
-        if (oldest != 0 && !scheduler.IsFree(oldest)) {
-            if (rasterizer == nullptr) {
-                return false;
-            }
-            rasterizer->FlushGpuForReadyPrep();
-        }
-        ring.cursor = 0;
+    std::scoped_lock lock{ring.mutex};
+    const u64 current_tick = scheduler.CurrentTick();
+    u32 slot = 0;
+    u64 wait_tick = 0;
+    if (!GpuPrepRingSlotForUnitTest(ring.cursor, ring.count, ring.ticks.data(), current_tick,
+                                    slot, wait_tick)) {
+        return false;
     }
-    index = ring.cursor++;
-    ring.ticks[index] = scheduler.CurrentTick();
+    if (wait_tick != 0) {
+        if (!scheduler.IsFree(wait_tick)) {
+            scheduler.Wait(wait_tick);
+        }
+        if (!scheduler.IsFree(wait_tick)) {
+            return false;
+        }
+    }
+    index = slot;
+    ring.cursor = (slot + 1u) % ring.count;
+    ring.ticks[slot] = current_tick;
     return true;
 }
 
@@ -166,7 +173,6 @@ bool BuildPlan(const Pipeline& pipeline, ReadyGpuPrepPlan& plan) {
         } else if (sw == u32(Shader::SwStage::Geometry)) {
             stage.aux_slot = ReadyAuxSlotGeometry;
         }
-        const auto ud = info->UserData();
         const bool force_degamma = pipeline.ReadyForceDegamma(sw);
         u32 image_ordinal = 0;
         u32 sampler_ordinal = 0;
@@ -197,27 +203,11 @@ bool BuildPlan(const Pipeline& pipeline, ReadyGpuPrepPlan& plan) {
             auto& slot = slots[count++];
             slot.ordinal = ordinal;
             FillResolve(descriptor, slot.resolve);
-            std::array<u32, 8> words{};
-            if (!V2BindTables::Resolve(descriptor, ud, words)) {
-                continue;
-            }
-            if (image) {
-                u8 kind = 0;
-                bool is_null = false;
-                u32 spec = 0;
-                if (ShaderV2::MatchReadyImageSlot(std::span<const u32, 8>{words}, descriptor.usage,
-                                                  force_degamma, spec, kind, is_null)) {
-                    slot.spec_key = spec;
-                }
-            } else {
-                const std::array<u32, 4> s4{words[0], words[1], words[2], words[3]};
-                bool is_null = false;
-                u32 spec = 0;
-                if (ShaderV2::MatchReadySamplerSlot(s4, descriptor.usage,
-                                                    descriptor.sampler_edits, spec, is_null,
-                                                    descriptor.apply_scene_mip_bias)) {
-                    slot.spec_key = spec;
-                }
+            // The module's specialization key is fixed at compile time; resolving the first
+            // draw's live T#/S# here used to freeze a null or unresolved key into the immutable
+            // plan for every later draw of the pipeline.
+            if (descriptor.has_ready_spec_key) {
+                slot.spec_key = descriptor.ready_spec_key;
             }
             if (descriptor.apply_scene_mip_bias) {
                 slot.flags |= Shader::AbiV2::ReadyGpuPrepIndexApplySceneMipBias;
@@ -244,26 +234,29 @@ bool PlanId(const Pipeline& pipeline, u32& out_id) {
         }
     }
     ReadyGpuPrepPlan plan;
-    if (!BuildPlan(pipeline, plan) || me->plan_count >= PlanCount) {
+    if (!BuildPlan(pipeline, plan)) {
         return false;
     }
-    u32 id = 0;
-    {
-        std::scoped_lock lock{me->plan_mutex};
-        const auto it = me->plan_ids.find(&pipeline);
-        if (it != me->plan_ids.end()) {
-            out_id = it->second;
-            return true;
-        }
-        id = me->plan_count++;
-        me->plan_ids.emplace(&pipeline, id);
+    // The plan becomes visible only with the buffer contents: another thread reading the id
+    // after emplace must never see a slot that has not been written and flushed yet.
+    std::scoped_lock lock{me->plan_mutex};
+    const auto it = me->plan_ids.find(&pipeline);
+    if (it != me->plan_ids.end()) {
+        out_id = it->second;
+        return true;
     }
+    if (me->plan_count >= PlanCount) {
+        return false;
+    }
+    const u32 id = me->plan_count;
     const u64 offset = u64(id) * ReadyGpuPrepPlanStride;
     if (me->plans->mapped_data.size() < offset + sizeof(plan)) {
         return false;
     }
     std::memcpy(me->plans->mapped_data.data() + offset, &plan, sizeof(plan));
     me->plans->Flush(offset, sizeof(plan));
+    me->plan_ids.emplace(&pipeline, id);
+    me->plan_count = id + 1u;
     out_id = id;
     return true;
 }
@@ -294,7 +287,6 @@ u64 VerifySnapshot(VideoCore::BufferCache& buffer_cache, u32 epoch, u32 masks) n
 
 bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
                 vk::DescriptorSetLayout ready_set_layout, vk::DeviceAddress zero_bda) {
-    (void)ready_set_layout;
     (void)zero_bda;
     if (me) {
         return true;
@@ -311,18 +303,16 @@ bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
     created->control = std::make_unique<VideoCore::Buffer>(
         instance, 0, sizeof(Shader::AbiV2::ReadyGpuPrepControl),
         VideoCore::MemoryType::HostCached, "v2 gpu prep verify");
-    created->inputs = MakeRing(instance, InputCount, sizeof(ReadyGpuPrepInput),
-                               VideoCore::MemoryType::HostCached, "v2 gpu prep inputs");
-    created->device_single = MakeRing(instance, DeviceRowsSingle,
-                                      sizeof(ReadyGpuDrawRow), VideoCore::MemoryType::DeviceLocal,
-                                      "v2 gpu prep rows");
-    created->device_multi = MakeRing(instance, DeviceRowsMulti,
-                                     sizeof(ReadyGpuMultiDrawRow), VideoCore::MemoryType::DeviceLocal,
-                                     "v2 gpu prep multi rows");
-    created->host_single = MakeRing(instance, HostRowsSingle, sizeof(ReadyGpuDrawRow),
-                                    VideoCore::MemoryType::Stream, "v2 gpu prep host rows");
-    created->host_multi = MakeRing(instance, HostRowsMulti, sizeof(ReadyGpuMultiDrawRow),
-                                   VideoCore::MemoryType::Stream, "v2 gpu prep multi host rows");
+    MakeRing(created->inputs, instance, InputCount, sizeof(ReadyGpuPrepInput),
+             VideoCore::MemoryType::HostCached, "v2 gpu prep inputs");
+    MakeRing(created->device_single, instance, DeviceRowsSingle, sizeof(ReadyGpuDrawRow),
+             VideoCore::MemoryType::DeviceLocal, "v2 gpu prep rows");
+    MakeRing(created->device_multi, instance, DeviceRowsMulti, sizeof(ReadyGpuMultiDrawRow),
+             VideoCore::MemoryType::DeviceLocal, "v2 gpu prep multi rows");
+    MakeRing(created->host_single, instance, HostRowsSingle, sizeof(ReadyGpuDrawRow),
+             VideoCore::MemoryType::Stream, "v2 gpu prep host rows");
+    MakeRing(created->host_multi, instance, HostRowsMulti, sizeof(ReadyGpuMultiDrawRow),
+             VideoCore::MemoryType::Stream, "v2 gpu prep multi host rows");
     if (!created->plans->Valid() || !created->control->Valid() || !created->inputs.Valid() ||
         !created->device_single.Valid() || !created->device_multi.Valid() ||
         !created->host_single.Valid() || !created->host_multi.Valid()) {
@@ -337,6 +327,40 @@ bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
                 created->inputs.buffer->mapped_data.size());
 
     const vk::Device device = instance.GetDevice();
+    {
+        auto [res, empty] = device.createDescriptorSetLayoutUnique({});
+        if (res != vk::Result::eSuccess) {
+            std::printf("V2 GPU flat prep: disabled (empty layout: %s)\n",
+                        vk::to_string(res).c_str());
+            return false;
+        }
+        created->empty_layout = std::move(empty);
+    }
+    // The compute block is 32 bytes and must not share the graphics push range: a single range
+    // covering AllGraphicsStageBits|eCompute makes every graphics push violate the compute
+    // range's end (VUID-vkCmdPushConstants-offset-01796). Set 2 is the same descriptor set
+    // layout; sets 0 and 1 are unused by the shader.
+    const vk::PushConstantRange compute_push{
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        .offset = 0,
+        .size = u32(sizeof(ReadyGpuPrepDispatchPush)),
+    };
+    const std::array<vk::DescriptorSetLayout, 3> compute_sets{
+        *created->empty_layout, *created->empty_layout, ready_set_layout};
+    {
+        auto [res, layout] = device.createPipelineLayoutUnique({
+            .setLayoutCount = static_cast<u32>(compute_sets.size()),
+            .pSetLayouts = compute_sets.data(),
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &compute_push,
+        });
+        if (res != vk::Result::eSuccess) {
+            std::printf("V2 GPU flat prep: disabled (compute layout: %s)\n",
+                        vk::to_string(res).c_str());
+            return false;
+        }
+        created->compute_layout = std::move(layout);
+    }
     const vk::ShaderModule module = CompileSPV(READY_FLAT_PREP_COMP, device);
     if (!module) {
         std::printf("V2 GPU flat prep: disabled (compute shader module failed)\n");
@@ -347,7 +371,7 @@ bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
                 .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
                           .module = module,
                           .pName = "main"},
-                .layout = V2Ready::PipelineLayout(),
+                .layout = *created->compute_layout,
             });
     device.destroyShaderModule(module);
     if (res != vk::Result::eSuccess) {
@@ -390,15 +414,14 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
         return false;
     }
     u32 slot = 0;
-    if (!Alloc(me->inputs, &rasterizer, *me->scheduler, slot)) {
+    if (!Alloc(me->inputs, *me->scheduler, slot)) {
         me->prepare_failures.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     ReadyGpuPrepInput input{};
     input.plan_id = plan_id;
-    // Verify is raised only once the CPU reference row exists and its fingerprint is known to
-    // match the dispatch's (GpuPrepSetVerifyReference): the shader must never compare against a
-    // row the record phase has not built yet.
+    // Verify is raised by GpuPrepDispatch once the CPU reference row exists and its fingerprint
+    // matches the dispatch's: the shader must never compare against a row that was not built.
     input.flags = 0u;
     input.table_epoch = table_epoch;
     input.table_masks = table_masks;
@@ -430,36 +453,32 @@ bool GpuPrepNoteRecordState(VideoCore::BufferCache& buffer_cache, GpuPrepDraw& o
     if (!GpuPrepAvailable() || !out.enabled) {
         return false;
     }
-    // Host-side only: the comparison happens in GpuPrepSetVerifyReference once the CPU reference
-    // row exists, so this must not publish anything into the input record.
+    // Host-side only: the reference row was built before the dispatch, so the comparison's flag
+    // is already in the input record. This fingerprint only feeds the diagnostics.
     out.record_snapshot = VerifySnapshot(buffer_cache, epoch, masks);
     return true;
 }
 
-bool GpuPrepSetVerifyReference(const Pipeline& pipeline, u64 current_tick, GpuPrepDraw& out,
-                               u64 reference_bda) {
-    (void)pipeline;
-    if (!GpuPrepAvailable() || !out.enabled || !out.gpu) {
+u64 GpuPrepLookupSnapshot(VideoCore::BufferCache& buffer_cache, u32 epoch,
+                          u32 masks) noexcept {
+    return VerifySnapshot(buffer_cache, epoch, masks);
+}
+
+bool GpuPrepRingSlotForUnitTest(u32 cursor, u32 count, const u64* ticks, u64 current_tick,
+                                u32& slot, u64& wait_tick) {
+    wait_tick = 0;
+    if (count == 0 || ticks == nullptr) {
         return false;
     }
-    // The reference row answers the record-time question, the compute row the dispatch-time one.
-    // A tick boundary in between means the dispatch may already have been submitted and the
-    // tables republished: keep the row out of the comparison instead of reporting a disagreement
-    // the CPU path shares.
-    if (out.dispatch_tick != current_tick ||
-        (out.dispatch_snapshot != 0 && out.record_snapshot != 0 &&
-         out.dispatch_snapshot != out.record_snapshot)) {
-        me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
-        return false;
+    slot = cursor % count;
+    const u64 slot_tick = ticks[slot];
+    if (slot_tick == 0) {
+        return true;
     }
-    const u64 offset = u64(out.input) * sizeof(ReadyGpuPrepInput);
-    auto* input = reinterpret_cast<ReadyGpuPrepInput*>(
-        me->inputs.buffer->mapped_data.data() + offset);
-    input->flags |= Shader::AbiV2::ReadyGpuPrepInputVerify;
-    input->verify_row_bda_lo = u32(reference_bda);
-    input->verify_row_bda_hi = u32(reference_bda >> 32);
-    me->inputs.buffer->Flush(offset, sizeof(*input));
-    out.reference_bda = reference_bda;
+    if (slot_tick >= current_tick) {
+        return false; // still read by a dispatch of the tick being recorded
+    }
+    wait_tick = slot_tick;
     return true;
 }
 
@@ -473,7 +492,7 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     }
     Ring& rows = multistage ? me->device_multi : me->device_single;
     u32 row_id = 0;
-    if (!Alloc(rows, &rasterizer, scheduler, row_id)) {
+    if (!Alloc(rows, scheduler, row_id)) {
         me->dispatch_failures.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -489,14 +508,20 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     input->table_epoch = epoch;
     input->table_masks = masks;
     if (out.verify) {
-        // Only a verifying draw pays for the fingerprint. In the future reverse order (the CPU
-        // reference already recorded) an unequal snapshot leaves the row out of the comparison;
-        // in the normal order the record phase decides in GpuPrepSetVerifyReference.
+        // Only a verifying draw pays for the fingerprint. The reference row was built before
+        // this dispatch (PrepareVerifyReferenceRow); the input record is complete before its
+        // flush, so nothing rewrites this slot after the command buffer may read it.
         const u64 snapshot = VerifySnapshot(rasterizer.GetBufferCache(), epoch, masks);
         out.dispatch_snapshot = snapshot;
         out.dispatch_tick = scheduler.CurrentTick();
-        if (out.record_snapshot != 0 && out.record_snapshot != snapshot) {
-            me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
+        if (out.reference_bda != 0) {
+            if (out.reference_snapshot == snapshot) {
+                input->flags |= Shader::AbiV2::ReadyGpuPrepInputVerify;
+                input->verify_row_bda_lo = u32(out.reference_bda);
+                input->verify_row_bda_hi = u32(out.reference_bda >> 32);
+            } else {
+                me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     me->inputs.buffer->Flush(input_offset, sizeof(*input));
@@ -519,10 +544,20 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
         .num_draws = 1,
         .first_input = out.input,
     };
+    const bool verify = out.verify;
+    vk::PipelineStageFlags2 after_stages = vk::PipelineStageFlagBits2::eAllGraphics;
+    vk::AccessFlags2 after_access = vk::AccessFlagBits2::eShaderRead |
+                                    vk::AccessFlagBits2::eUniformRead;
+    if (verify) {
+        // The host reads the verify counters and the reference row: make the dispatched writes
+        // available to host reads too.
+        after_stages |= vk::PipelineStageFlagBits2::eHost;
+        after_access |= vk::AccessFlagBits2::eHostRead;
+    }
     const vk::Pipeline pipeline = *me->pipeline;
-    const vk::PipelineLayout layout = V2Ready::PipelineLayout();
+    const vk::PipelineLayout layout = *me->compute_layout;
     const vk::DescriptorSet set = V2Ready::Set();
-    scheduler.Record([pipeline, layout, set, push](vk::CommandBuffer cmd) {
+    scheduler.Record([pipeline, layout, set, push, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
@@ -541,14 +576,13 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
         const vk::MemoryBarrier2 after{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                             vk::AccessFlagBits2::eUniformRead,
+            .dstStageMask = after_stages,
+            .dstAccessMask = after_access,
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
-    // The dispatch pushes its 32-byte block through the same VkPipelineLayout the graphics push
-    // uses: push-constant state is shared per layout, so the cached mask no longer describes what
+    // The compute pipeline has its own layout now, but push constants are one block per command
+    // buffer: after this 32-byte compute push the cached graphics words no longer describe what
     // the command buffer holds. Force the next RecordCompactPushes to rewrite the pass block.
     scheduler.GetMultiDrawState().v2_push_mask = 0;
     out.gpu = true;
@@ -587,7 +621,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     const u64 rows_bda = rows.BaseBda();
     std::vector<u32> row_ids(batch.draws.size());
     for (size_t i = 0; i < batch.draws.size(); ++i) {
-        if (!Alloc(rows, &rasterizer, scheduler, row_ids[i])) {
+        if (!Alloc(rows, scheduler, row_ids[i])) {
             me->dispatch_failures.fetch_add(u32(batch.draws.size()), std::memory_order_relaxed);
             return false;
         }
@@ -606,8 +640,14 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
             const u64 snapshot = VerifySnapshot(rasterizer.GetBufferCache(), epoch, masks);
             draw.dispatch_snapshot = snapshot;
             draw.dispatch_tick = scheduler.CurrentTick();
-            if (draw.record_snapshot != 0 && draw.record_snapshot != snapshot) {
-                me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
+            if (draw.reference_bda != 0) {
+                if (draw.reference_snapshot == snapshot) {
+                    input->flags |= Shader::AbiV2::ReadyGpuPrepInputVerify;
+                    input->verify_row_bda_lo = u32(draw.reference_bda);
+                    input->verify_row_bda_hi = u32(draw.reference_bda >> 32);
+                } else {
+                    me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
         me->inputs.buffer->Flush(offset, sizeof(*input));
@@ -639,10 +679,19 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         push.rows_bda_lo = u32(rows_bda);
         push.rows_bda_hi = u32(rows_bda >> 32);
     }
+    const bool verify = std::any_of(batch.draws.begin(), batch.draws.end(),
+                                    [](const GpuPrepDraw* draw) { return draw->verify; });
+    vk::PipelineStageFlags2 after_stages = vk::PipelineStageFlagBits2::eAllGraphics;
+    vk::AccessFlags2 after_access = vk::AccessFlagBits2::eShaderRead |
+                                    vk::AccessFlagBits2::eUniformRead;
+    if (verify) {
+        after_stages |= vk::PipelineStageFlagBits2::eHost;
+        after_access |= vk::AccessFlagBits2::eHostRead;
+    }
     const vk::Pipeline pipeline = *me->pipeline;
-    const vk::PipelineLayout layout = V2Ready::PipelineLayout();
+    const vk::PipelineLayout layout = *me->compute_layout;
     const vk::DescriptorSet set = V2Ready::Set();
-    scheduler.Record([pipeline, layout, set, pushes](vk::CommandBuffer cmd) {
+    scheduler.Record([pipeline, layout, set, pushes, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
@@ -663,9 +712,8 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         const vk::MemoryBarrier2 after{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                             vk::AccessFlagBits2::eUniformRead,
+            .dstStageMask = after_stages,
+            .dstAccessMask = after_access,
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
@@ -680,13 +728,13 @@ void GpuPrepBatchReset(GpuPrepBatch& batch) noexcept {
     batch.draws.clear();
 }
 
-bool GpuPrepReserveHostRow(Rasterizer& rasterizer, Scheduler& scheduler, bool multistage,
-                           u32& row_id, u64& rows_base) {
+bool GpuPrepReserveHostRow(Scheduler& scheduler, bool multistage, u32& row_id,
+                           u64& rows_base) {
     if (!GpuPrepAvailable()) {
         return false;
     }
     Ring& rows = multistage ? me->host_multi : me->host_single;
-    if (!Alloc(rows, &rasterizer, scheduler, row_id)) {
+    if (!Alloc(rows, scheduler, row_id)) {
         return false;
     }
     rows_base = rows.BaseBda();
@@ -726,10 +774,13 @@ void GpuPrepNoteImageDeleted() noexcept {
     }
 }
 
-void GpuPrepNoteTablesPublished() noexcept {
+u64 GpuPrepDeletedSnapshot() noexcept {
+    return me != nullptr ? me->deleted.load(std::memory_order_acquire) : 0;
+}
+
+void GpuPrepNoteTablesPublished(u64 seen_deleted) noexcept {
     if (me) {
-        me->published.store(me->deleted.load(std::memory_order_acquire),
-                            std::memory_order_release);
+        me->published.store(seen_deleted, std::memory_order_release);
     }
 }
 
@@ -756,10 +807,14 @@ void GpuPrepFrameBoundaryReport() {
     }
 }
 
-void GpuPrepPrintSummary() {
-    if (!me) {
+void GpuPrepPrintSummary(bool final) {
+    static std::atomic<bool> printed{false};
+    if (!me || (!final && printed.exchange(true, std::memory_order_acq_rel))) {
         return;
     }
+    // A periodic print must not hide the shutdown one: the shutdown counters are read after the
+    // scheduler finished, so they are the ones a verify run is judged by.
+    printed.store(true, std::memory_order_release);
     const auto* control = reinterpret_cast<const Shader::AbiV2::ReadyGpuPrepControl*>(
         me->control->mapped_data.data());
     me->control->Invalidate(0, sizeof(Shader::AbiV2::ReadyGpuPrepControl));

@@ -5,6 +5,7 @@
 
 #include "render/v2_ready_ce.h"
 #include "render/v2_ready_gate.h"
+#include "render/v2_ready_gpu_prep.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/v2/spirv/spirv_aux.h"
 
@@ -1472,6 +1473,30 @@ void TestReadyGpuFlatPrep() {
             Expect(!has_offset(52) && !has_offset(232),
                    "gpu prep compact push block stops at the draw id");
         }
+        // BB_V2_READY_GEOM_TESS: the multistage pipelines take the compact block too; the row
+        // stride and the flat block offsets come from ReadyGpuRowBytes/ReadyAuxRootsOffset.
+        Spirv::ReadyInfo multi = mode;
+        multi.multistage = true;
+        std::vector<u32> multi_words;
+        Spirv::Error multi_error;
+        const bool multi_ok = Generate(code, Spirv::Stage::Vertex, multi_words, multi_error,
+                                       nullptr, nullptr, 64, nullptr, nullptr, false, nullptr,
+                                       nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                                       &multi);
+        Expect(multi_ok, "gpu prep compact multistage module builds: " + multi_error.reason);
+        if (multi_ok) {
+            Expect(Validate(multi_words), "gpu prep compact multistage module validates");
+            std::vector<u32> multi_offsets;
+            member_offsets(multi_words, multi_offsets);
+            const auto multi_has = [&multi_offsets](u32 want) {
+                return std::ranges::find(multi_offsets, want) != multi_offsets.end();
+            };
+            Expect(multi_has(0) && multi_has(48),
+                   "gpu prep multistage push block offsets 0..48");
+            Expect(!multi_has(52), "gpu prep multistage push block stops at the draw id");
+            Expect(CountOpcode(multi_words, spv::Op::OpConvertUToPtr) >= 1,
+                   "gpu prep multistage module converts the row BDA");
+        }
     }
     {
         // A fragment module reading a sampled image: the row's index half is used without the
@@ -1518,6 +1543,29 @@ void TestReadyGpuFlatPrep() {
         Expect(HasDescriptorBinding(comp, Shader::AbiV2::ReadySet,
                                     Shader::AbiV2::ReadyImageTableBinding),
                "gpu prep compute shader binds the image table");
+    }
+    // Ring bookkeeping: a slot the tick being recorded still reads must be refused instead of
+    // wrapped onto (the row would be overwritten before its dispatch executes); an older busy
+    // submission is only reported for a wait.
+    {
+        std::array<u64, 4> ticks{0, 0, 0, 0};
+        u32 slot = 0;
+        u64 wait = 0;
+        Expect(Vulkan::V2Ready::GpuPrepRingSlotForUnitTest(0, 4, ticks.data(), 7, slot, wait),
+               "gpu prep ring takes a fresh slot");
+        ExpectEq(slot, 0, "gpu prep ring fresh slot index");
+        ExpectEq(wait, 0, "gpu prep ring fresh slot needs no wait");
+        ticks[0] = 7;
+        Expect(!Vulkan::V2Ready::GpuPrepRingSlotForUnitTest(0, 4, ticks.data(), 7, slot, wait),
+               "gpu prep ring refuses an intra-tick wrap");
+        Expect(Vulkan::V2Ready::GpuPrepRingSlotForUnitTest(0, 4, ticks.data(), 8, slot, wait),
+               "gpu prep ring reuses a slot of an older tick");
+        ExpectEq(wait, 7, "gpu prep ring waits for the previous tick");
+        ticks[1] = 8;
+        Expect(!Vulkan::V2Ready::GpuPrepRingSlotForUnitTest(1, 4, ticks.data(), 8, slot, wait),
+               "gpu prep ring refuses the same-tick slot");
+        Expect(!Vulkan::V2Ready::GpuPrepRingSlotForUnitTest(0, 0, ticks.data(), 8, slot, wait),
+               "gpu prep ring without slots is unusable");
     }
 }
 

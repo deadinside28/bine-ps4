@@ -353,6 +353,11 @@ struct DescriptorBinding {
     /// BB_V2_READY_MIP_BIAS: this Ready sampler bakes bit 8 (apply_scene_mip_bias) into its
     /// expected ReadySamplerSpecKey, index push/memo and sampler publication.
     bool apply_scene_mip_bias = false;
+    /// BB_V2_GPU_FLAT_PREP: the ReadyImageSpecKey/ReadySamplerSpecKey the module was specialized
+    /// with. The compute plan is immutable per pipeline, so it must use this compile-time key
+    /// rather than guessing one from whichever draw happened to build the plan first.
+    u32 ready_spec_key = 0;
+    bool has_ready_spec_key = false;
 };
 
 inline constexpr u32 UserDataBindingVertex = 65534;

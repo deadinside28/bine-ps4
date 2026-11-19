@@ -94,14 +94,6 @@ bool SameSet0Key(const MultiDrawState::Set0Slot& a, const MultiDrawState::Set0Sl
            a.type == b.type && a.is_buffer == b.is_buffer;
 }
 
-void ForgetV2Set0(MultiDrawState& state) noexcept {
-    state.v2_set0_count = 0;
-    state.v2_set0_last_count = 0;
-    for (MultiDrawState::V2Slot& slot : state.v2_set0_slots) {
-        slot.valid = false;
-    }
-}
-
 /// BB_V2_PUSH_DEDUP: records only what the command buffer does not already hold for this exact
 /// pipeline layout. Push-descriptor updates are cumulative: a skipped write names a binding whose
 /// identical content was pushed earlier in this command buffer, and a layout/pass/segment change
@@ -315,6 +307,14 @@ void V2RecordPushes(Scheduler& scheduler, const Pipeline& pipeline, bool uses_pu
 }
 
 } // namespace
+
+void ForgetV2Set0(MultiDrawState& state) noexcept {
+    state.v2_set0_count = 0;
+    state.v2_set0_last_count = 0;
+    for (MultiDrawState::V2Slot& slot : state.v2_set0_slots) {
+        slot.valid = false;
+    }
+}
 
 bool CmdDedupEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_CMD_DEDUP");

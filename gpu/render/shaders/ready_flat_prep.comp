@@ -134,7 +134,13 @@ uint64_t ResolveRange(uint64_t address, uint64_t size, uint page_shift) {
     if (address == 0 || size == 0 || size > MaxResolveBytes) {
         return 0;
     }
-    if (address < PageTableBase || address + size > PageTableBase + PageTableSpan) {
+    if (page_shift < 12u || page_shift >= 36u) {
+        return 0;
+    }
+    // Overflow-safe end check: `address + size` wraps for an address near UINT64_MAX, and the
+    // truncated page index below would then read the table out of bounds.
+    if (address < PageTableBase || address >= PageTableBase + PageTableSpan ||
+        size > PageTableBase + PageTableSpan - address) {
         return 0;
     }
     const uint64_t page_size = uint64_t(1) << page_shift;
@@ -143,7 +149,7 @@ uint64_t ResolveRange(uint64_t address, uint64_t size, uint page_shift) {
     if (last - first + 1 > uint64_t(MaxResolvePages)) {
         return 0;
     }
-    if (uint(first) >= uint((PageTableSpan >> page_shift))) {
+    if (first >= (PageTableSpan >> page_shift)) {
         return 0;
     }
     const uint64_t base = page_table.entries[uint(first)];
@@ -163,6 +169,9 @@ uint64_t ResolveRange(uint64_t address, uint64_t size, uint page_shift) {
 // returning false. The page size is the profile's sparse page shift, not a 64 KiB constant.
 uint GuestWord(uint64_t address, uint page_shift, out bool mapped) {
     mapped = false;
+    if ((address & 3ul) != 0ul || page_shift < 12u || page_shift >= 36u) {
+        return 0; // WordRef claims 4-byte alignment; a garbage table pointer may not hold it
+    }
     if (address == 0 || address < PageTableBase ||
         address >= PageTableBase + PageTableSpan) {
         return 0;
@@ -191,8 +200,8 @@ bool ResolveDescriptor(PlanRef plan, uint resolve_word, uint ud[16], uint page_s
     for (uint i = 0u; i < dwords && i < 8u; ++i) {
         if ((mask & (1u << i)) != 0u) {
             const uint root = plan.words[resolve_word + RsSource + i];
-            if (root + 1u >= 16u) {
-                return false;
+            if (root >= 15u) {
+                return false; // FlatNone (0xFFFFFFFF) must not wrap past this check
             }
             const uint64_t table = (uint64_t(ud[root]) |
                                     (uint64_t(ud[root + 1u] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFul;
@@ -314,6 +323,9 @@ void Main() {
         const uint stage_word = PlanStages + stage * StageStride;
         const uint aux_slot = plan.words[stage_word + StAuxSlot];
         const bool aux = aux_slot != AuxSlotNone;
+        if (aux && aux_slot >= 3u) {
+            continue; // the plan only has the three HS/DS/GS aux blocks
+        }
         uint ud[16];
         if (aux) {
             for (uint i = 0u; i < 16u; ++i) {
@@ -417,7 +429,7 @@ void Main() {
             }
             const uint index = LookupEntry(0u, 8u, plan.words[entry_word + IsSpecKey], words,
                                            epoch, masks);
-            const uint entry = image_entry_base + ordinal;
+            const uint entry = aux ? ordinal : image_entry_base + ordinal;
             const uint word = entry / 2u;
             const uint shift = (entry % 2u) * 16u;
             const uint at = aux ? image_base + word : main_image + word;
@@ -450,7 +462,6 @@ void Main() {
                                    (uint64_t(in_rec.words[InVerifyHi]) << 32);
         if (reference != 0) {
             atomicAdd(prep_control.words[7], 1u); // invocations that had a reference row
-            memoryBarrierBuffer();
             RowRef expected = RowRef(reference);
             const uint total = row_stride / 4u;
             uint mismatch = 0u;
@@ -468,12 +479,16 @@ void Main() {
                 mismatch += want != got ? 1u : 0u;
             }
             if (mismatch != 0u) {
-                atomicAdd(prep_control.words[0], 1u);
+                // Only the first mismatch writes the details: concurrent draws must not
+                // interleave row/id words that then describe no single row.
+                const uint first = atomicAdd(prep_control.words[0], 1u);
                 atomicAdd(prep_control.words[1], 1u);
-                prep_control.words[2] = row_id;
-                prep_control.words[3] = first_word;
-                prep_control.words[4] = expected_word;
-                prep_control.words[5] = actual_word;
+                if (first == 0u) {
+                    prep_control.words[2] = row_id;
+                    prep_control.words[3] = first_word;
+                    prep_control.words[4] = expected_word;
+                    prep_control.words[5] = actual_word;
+                }
             } else {
                 atomicAdd(prep_control.words[1], 1u);
             }

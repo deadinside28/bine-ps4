@@ -261,7 +261,7 @@ void NoteReadySelection(bool ready, std::string_view reason = {}) noexcept;
 void NoteReadyDraw(bool ready) noexcept;
 void NoteRecordFallback() noexcept;
 void NoteMissHandled() noexcept;
-void PrintSummary();
+void PrintSummary(bool final = false);
 void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push);
 /// BB_V2_GPU_FLAT_PREP: the 48-byte pass block once (or when it changes) and the 4-byte row id
 /// per draw; descriptor set binds keep the same command-buffer memo as RecordPushes.

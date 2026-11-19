@@ -25,7 +25,7 @@ void RecordCompactPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyCompact
         state.v2_push_mask = 0;
         state.v2_bound_set2 = VK_NULL_HANDLE;
         state.v2_bound_set1 = VK_NULL_HANDLE;
-        state.v2_set0_count = 0;
+        ForgetV2Set0(state);
     }
     state.push_pass_epoch = state.set0_pass_epoch = 0;
     constexpr u32 kPassWords = sizeof(Shader::AbiV2::ReadyCompactPassPush) / sizeof(u32);
@@ -95,7 +95,7 @@ void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push
         state.v2_push_mask = 0;
         state.v2_bound_set2 = VK_NULL_HANDLE;
         state.v2_bound_set1 = VK_NULL_HANDLE;
-        state.v2_set0_count = 0;
+        ForgetV2Set0(state);
     }
     state.push_pass_epoch = state.set0_pass_epoch = 0;
     struct Batch {
