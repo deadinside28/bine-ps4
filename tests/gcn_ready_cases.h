@@ -238,6 +238,134 @@ void TestReadyTypedLoads() {
     generate(1, 0, false, "ready_resource");
 }
 
+void TestReadyFormattedLoads() {
+    // BB_V2_READY_FORMATTED: BUFFER_LOAD_FORMAT_* takes dfmt, nfmt and DST_SEL from word 3 of
+    // the V# the draw binds, so a Ready module decodes them at run time through the shared
+    // decoder (override_fmt 0) and the draw's format is not module content. Without the flag the
+    // read stays on the old path; a formatted store and a TFE status word stay there with it.
+    using namespace GcnV2;
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    struct Variant {
+        const char* name;
+        u32 count;
+        u32 soffset; ///< 0x7F is the no-scalar-offset encoding
+        u32 offset;
+        bool idxen;
+        bool offen;
+        bool tfe;
+        bool store;
+    };
+    const auto access_of = [&](const Variant& v) {
+        GcnInst access = Make(v.name, Encoding::MUBUF, InstCategory::VectorMemory);
+        access.control.mubuf.count = v.count;
+        access.control.mubuf.offset = v.offset;
+        access.control.mubuf.idxen = v.idxen ? 1 : 0;
+        access.control.mubuf.offen = v.offen ? 1 : 0;
+        access.control.mubuf.tfe = v.tfe ? 1 : 0;
+        Src(access, 0, OperandField::VectorGPR, 0); // vaddr, or the index with idxen
+        Src(access, 1, OperandField::VectorGPR, 4); // vdata
+        Src(access, 2, OperandField::ScalarGPR, 1); // s4..s7, the V# (the field is a x4 index)
+        Src(access, 3, OperandField::ScalarGPR, v.soffset);
+        if (!v.store) {
+            Dst(access, 0, OperandField::VectorGPR, 4);
+        }
+        return access;
+    };
+    // The instruction's component count is independent of the descriptor's format: the runtime
+    // decoder always builds four components and the emitter stores mem.words of them.
+    const Variant variants[] = {
+        {"BUFFER_LOAD_FORMAT_X", 1, 8, 0, false, false, false, false},
+        {"BUFFER_LOAD_FORMAT_XY", 2, 8, 0, false, false, false, false},
+        {"BUFFER_LOAD_FORMAT_XYZ", 3, 0x7F, 4, false, true, false, false},
+        {"BUFFER_LOAD_FORMAT_XYZW", 4, 8, 12, true, false, false, false},
+        {"BUFFER_LOAD_FORMAT_XYZW", 4, 0x7F, 0, true, true, false, false},
+        {"BUFFER_STORE_FORMAT_XYZW", 4, 8, 0, false, false, false, true},
+        {"BUFFER_LOAD_FORMAT_XYZW", 4, 8, 0, false, false, true, false},
+    };
+    // Whether a call to `fn` passes the literal zero as its `arg`th argument: the runtime
+    // decoder's override_fmt (a translation-time format would be a non-zero constant).
+    const auto has_zero_arg = [](std::span<const u32> words, u32 fn, u32 arg) {
+        for (const SpvOp& call : FindOps(words, spv::Op::OpFunctionCall)) {
+            if (call.count >= 4 && call.operands[2] == fn && arg < call.count - 3 &&
+                ConstantWord(words, call.operands[3 + arg]) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto generate = [&](const Variant& v, const Spirv::ReadyInfo& mode,
+                              std::string_view refusal, u32 functions) {
+        const std::vector<GcnInst> insts{access_of(v), end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, !refusal.empty(), nullptr, nullptr, nullptr,
+                                 false, nullptr, nullptr, false, 0, &mode);
+        const std::string label = std::string("formatted ") + v.name +
+                                  (v.tfe ? " tfe" : "");
+        if (!refusal.empty()) {
+            Expect(!ok && error.reason == refusal, label + ": refuses " + std::string(refusal));
+            return;
+        }
+        if (!ok) {
+            Expect(false, label + ": generates: " + error.reason + " " + error.detail);
+            return;
+        }
+        Expect(Validate(words), label + ": module validates for Vulkan 1.1");
+        Expect(!error.uses_flat_ud, label + ": does not read flattened user data");
+        ExpectEq(CountStorageBufferVariables(words), 1, label + ": binds only the page table");
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), functions,
+                 label + ": main, page reader, layout and element decoders");
+        // The descriptor's word 3 is the only format source: both decoder calls carry a zero
+        // override, so dfmt/nfmt (and the V# swizzle) are read per invocation.
+        const u32 layout_fn = FunctionIdByName(words, "ready_typed_layout");
+        const u32 element_fn = FunctionIdByName(words, "ready_typed_element");
+        Expect(layout_fn != 0 && element_fn != 0, label + ": carries the shared decoder");
+        if (layout_fn != 0 && element_fn != 0) {
+            Expect(has_zero_arg(words, layout_fn, 1),
+                   label + ": layout decodes the V#'s own dfmt");
+            Expect(has_zero_arg(words, element_fn, 6),
+                   label + ": element decodes the V#'s own dfmt/nfmt");
+        }
+    };
+    // Without the flag every one of those reads keeps the old path and the refusal names the
+    // V#-format class; with it the load generates and the store/TFE stay refused.
+    Spirv::ReadyInfo off{};
+    off.page_shift = 16;
+    Spirv::ReadyInfo on = off;
+    on.allow_formatted = true;
+    Spirv::ReadyInfo wide = on;
+    wide.typed_fast = true;
+    for (const Variant& v : variants) {
+        const bool allowed = !v.store && !v.tfe;
+        generate(v, off, "ready_resource", 0);
+        generate(v, on, allowed ? std::string_view{} : "ready_resource", allowed ? 4 : 0);
+        if (allowed) {
+            generate(v, wide, {}, 5); // the wide element read adds the vec reader
+        }
+    }
+    // BB_V2_READY_FLAT_ROOTS: the element comes from the CPU-resolved V# address when the pushed
+    // row carries one, and keeps the page-table window for everything else.
+    Spirv::ReadyInfo flat = on;
+    flat.tsharp_index = true;
+    flat.flat_roots = true;
+    generate(variants[3], flat, {}, 5); // the flat arm reads its window through the vec reader
+    Spirv::ReadyInfo flat_wide = flat;
+    flat_wide.typed_fast = true;
+    generate(variants[3], flat_wide, {}, 5);
+    // The mixed program: one formatted load and a store to the same read-only V# is a write,
+    // so the whole stage keeps the old path even though the load alone would be admitted.
+    {
+        const std::vector<GcnInst> insts{access_of(variants[3]), access_of(variants[5]), end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, true, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &on);
+        Expect(!ok && error.reason == "ready_resource", "formatted load+store: refuses");
+    }
+}
+
 void TestReadyPageCache() {
     // BB_V2_READY_PAGE_CACHE: the reader loads the page table as one 64-bit word and keeps the
     // resolved base in an entry-block variable. Both stages must still validate and bind only
@@ -800,6 +928,7 @@ void TestReadyModules() {
     TestReadyLaneOps();
     TestReadyVertexPull();
     TestReadyTypedLoads();
+    TestReadyFormattedLoads();
     GcnInst scalar = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
     scalar.control.smrd.imm = 1;
     scalar.control.smrd.count = 4;
