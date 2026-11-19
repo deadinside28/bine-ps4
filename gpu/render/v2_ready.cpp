@@ -1067,7 +1067,13 @@ bool Available() noexcept {
 }
 
 bool IndexRequested() noexcept {
-    static const bool on = bb_env_on("BB_V2_READY_TSHARP_INDEX");
+    static const bool on = [] {
+        if (bb_env_on("BB_V2_READY_TSHARP_INDEX")) {
+            return true;
+        }
+        return (ShaderV2::ReadyFlatRootsWanted() || ShaderV2::ReadyGpuFlatPrepWanted()) &&
+               !bb_env_off("BB_V2_READY_TSHARP_INDEX");
+    }();
     return on;
 }
 
