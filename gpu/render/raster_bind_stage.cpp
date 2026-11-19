@@ -736,6 +736,7 @@ void Rasterizer::ResolveIndexBuffer(u32 bine_indexOffset, DrawBindingContext& bi
                 return;
             }
             std::tie(buffer, offset) = *bine_readOnly;
+            buffer_cache.NoteBoundBufferRead(buffer, bine_address, bine_size);
         } else {
             const auto bine_preStamp = bine_ibMemo ? BbMem::ChunkEpoch::CaptureStamp(bine_address, bine_size)
                                                    : BbMem::ChunkEpoch::Stamp{};
