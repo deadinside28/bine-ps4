@@ -36,7 +36,8 @@ constexpr uint32_t kKnownContextFlags =
     FFX_VK_PORTABLE_CONTEXT_DEPTH_INFINITE |
     FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE |
     FFX_VK_PORTABLE_CONTEXT_DYNAMIC_RESOLUTION |
-    FFX_VK_PORTABLE_CONTEXT_DEBUG_CHECKING;
+    FFX_VK_PORTABLE_CONTEXT_DEBUG_CHECKING |
+    FFX_VK_PORTABLE_CONTEXT_NO_OPTICAL_FLOW;
 
 struct OwnedImage {
     VkImage image = VK_NULL_HANDLE;
@@ -653,6 +654,7 @@ struct FfxVkPortableFrameGenerationContext {
     bool opticalFlowCreated = false;
     bool interpolationCreated = false;
     bool sharedResourcesInitialized = false;
+    bool opticalFlowCleared = false;
     bool prepared = false;
     bool dispatched = false;
     uint64_t preparedFrameId = 0;
@@ -838,6 +840,41 @@ extern "C" FfxVkPortableResult ffxVkPortableFrameGenerationContextCreate(
     return FFX_VK_PORTABLE_OK;
 }
 
+static void clearOpticalFlowImages(
+    FfxVkPortableFrameGenerationContext* context, VkCommandBuffer commandBuffer)
+{
+    const OwnedImage* const images[] = {&context->opticalFlowVector, &context->opticalFlowScd};
+    VkImageMemoryBarrier barriers[2]{};
+    for (size_t i = 0; i < 2; ++i) {
+        barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barriers[i].srcAccessMask = 0;
+        barriers[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[i].image = images[i]->image;
+        barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                        VK_REMAINING_ARRAY_LAYERS};
+    }
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
+    const VkClearColorValue zero{};
+    const VkImageSubresourceRange range = barriers[0].subresourceRange;
+    for (const OwnedImage* image : images)
+        vkCmdClearColorImage(commandBuffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             &zero, 1, &range);
+    for (size_t i = 0; i < 2; ++i) {
+        barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2,
+                         barriers);
+}
+
 extern "C" FfxVkPortableResult ffxVkPortableFrameGenerationContextPrepare(
     FfxVkPortableFrameGenerationContext* context,
     const FfxVkPortableFrameGenerationPrepareInfo* prepareInfo,
@@ -855,22 +892,34 @@ extern "C" FfxVkPortableResult ffxVkPortableFrameGenerationContextPrepare(
         return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
 
     std::lock_guard<std::mutex> lock(context->mutex);
-    FfxOpticalflowDispatchDescription opticalFlowDispatch{};
-    opticalFlowDispatch.commandList = ffxGetCommandListVK(prepareInfo->commandBuffer);
-    opticalFlowDispatch.color = externalResource(*interpolationSource,
-                                                  L"portable FSR3 FI interpolation source");
-    opticalFlowDispatch.opticalFlowVector = ownedResource(
-        context->opticalFlowVector, !context->sharedResourcesInitialized);
-    opticalFlowDispatch.opticalFlowSCD = ownedResource(
-        context->opticalFlowScd, !context->sharedResourcesInitialized);
-    opticalFlowDispatch.reset = prepareInfo->reset != VK_FALSE;
-    opticalFlowDispatch.backbufferTransferFunction = static_cast<int>(
-        toFfxTransferFunction(prepareInfo->transferFunction));
-    opticalFlowDispatch.minMaxLuminance = {prepareInfo->minLuminance, prepareInfo->maxLuminance};
-    FfxErrorCode ffxResult = ffxOpticalflowContextDispatch(
-        &context->opticalFlowContext, &opticalFlowDispatch);
-    if (ffxResult != FFX_OK)
-        return fromFfxResult(ffxResult);
+    FfxErrorCode ffxResult = FFX_OK;
+    if (context->createInfo.flags & FFX_VK_PORTABLE_CONTEXT_NO_OPTICAL_FLOW) {
+        // No optical-flow pass: interpolation still reads the two images, so they are cleared once
+        // (zero flow vector, scene-change history 0 = no change) and left in the layout the
+        // frame-interpolation dispatch registers them in (UNORDERED_ACCESS = GENERAL). Nothing
+        // writes them afterwards.
+        if (!context->opticalFlowCleared) {
+            clearOpticalFlowImages(context, prepareInfo->commandBuffer);
+            context->opticalFlowCleared = true;
+        }
+    } else {
+        FfxOpticalflowDispatchDescription opticalFlowDispatch{};
+        opticalFlowDispatch.commandList = ffxGetCommandListVK(prepareInfo->commandBuffer);
+        opticalFlowDispatch.color = externalResource(*interpolationSource,
+                                                      L"portable FSR3 FI interpolation source");
+        opticalFlowDispatch.opticalFlowVector = ownedResource(
+            context->opticalFlowVector, !context->sharedResourcesInitialized);
+        opticalFlowDispatch.opticalFlowSCD = ownedResource(
+            context->opticalFlowScd, !context->sharedResourcesInitialized);
+        opticalFlowDispatch.reset = prepareInfo->reset != VK_FALSE;
+        opticalFlowDispatch.backbufferTransferFunction = static_cast<int>(
+            toFfxTransferFunction(prepareInfo->transferFunction));
+        opticalFlowDispatch.minMaxLuminance = {prepareInfo->minLuminance, prepareInfo->maxLuminance};
+        ffxResult = ffxOpticalflowContextDispatch(
+            &context->opticalFlowContext, &opticalFlowDispatch);
+        if (ffxResult != FFX_OK)
+            return fromFfxResult(ffxResult);
+    }
 
     FfxFrameInterpolationPrepareDescription interpolationPrepare{};
     interpolationPrepare.commandList = ffxGetCommandListVK(prepareInfo->commandBuffer);

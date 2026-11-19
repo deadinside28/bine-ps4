@@ -48,6 +48,9 @@ namespace PassRecord {
 /// BB_PASS_RECORD_MIXED=1: a draw the record cannot replay no longer excludes the whole target
 /// pass; the certified Ready runs on both sides of it are their own subpasses (one stage B pass).
 [[nodiscard]] bool MixedAllowed();
+/// BB_PASS_RECORD_MOTION=1 with BB_V2_READY_MOTION=1 and BB_V2_JITTER_SHADER=1 (read once): draws
+/// with object motion vectors stay in the record's replay instead of being refused as `motion`.
+[[nodiscard]] bool MotionAllowed();
 
 enum class SkipAction : std::uint8_t {
     None,    ///< the draw takes the ordinary stage A path
@@ -106,6 +109,12 @@ void Report();
 /// admission/cache lookup those tests cannot provide. Never called by the port.
 void TestRecordDraw(std::uint64_t packet, std::uint64_t stamp, std::uint64_t signature,
                     std::uint8_t draw_class);
+
+/// Unit test: the name of the first reason the light replay refuses `draw` ("ok": none), with the
+/// motion admission given instead of read from the environment.
+[[nodiscard]] const char* TestPlainRefusal(const BbGnmShadow::PassDraw& draw,
+                                           const ReadyKeyShadow::RecordKey& key,
+                                           bool allow_motion);
 
 } // namespace PassRecord
 } // namespace Vulkan
