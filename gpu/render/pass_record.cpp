@@ -31,6 +31,7 @@
 #include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "render/dynamic_state_epoch.h"
 #include "render/pass_light.h"
+#include "render/pass_target_fastpath.h"
 #include "render/pipeline_rendering_formats.h"
 #include "render/pipeline.h"
 #include "render/pipeline_cache.h"
@@ -43,6 +44,7 @@
 #include "render/v2_ready_index_block.h"
 #include "render/vk_game_secondaries.h"
 #include "render/vk_frame_capture.h"
+#include "resources/ready_bindless_index.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
@@ -1140,47 +1142,169 @@ struct SecondaryPlan {
     bool ok = false;
 };
 
-SecondaryPlan PlanSecondaries(const PassSlot& pass, u32 limit, Scheduler& scheduler) {
+/// The register words PassTargetFastPath::Matches compares against the pass-opening draw's
+/// snapshot: a change to any of them on a tail draw forces TryFastPassTargets and
+/// FastPassBeginUsable off the fast path and aborts a secondary capture with PassBegin.
+const DynamicStateWordMask& FastPassTargetWords() {
+    static const DynamicStateWordMask mask = [] {
+        const auto regs = std::make_unique<Gcn::Regs>();
+        DynamicStateWordMask words;
+        const auto* const base = reinterpret_cast<const u8*>(regs->reg_array.data());
+        const auto mark = [&](const auto& field) {
+            const size_t first = size_t(reinterpret_cast<const u8*>(&field) - base) / sizeof(u32);
+            const size_t count = (sizeof(field) + sizeof(u32) - 1) / sizeof(u32);
+            for (size_t word = first; word < first + count; ++word) {
+                words.set(word);
+            }
+        };
+        mark(regs->color_buffers);
+        mark(regs->color_control);
+        mark(regs->color_target_mask);
+        mark(regs->depth_render_control);
+        mark(regs->depth_control);
+        mark(regs->depth_buffer);
+        mark(regs->depth_view);
+        mark(regs->depth_htile_data_base);
+        mark(regs->viewports[0]);
+        mark(regs->viewport_control);
+        mark(regs->clipper_control);
+        return words;
+    }();
+    return mask;
+}
+
+const DynamicStateBlockMask& FastPassTargetBlocks() {
+    static const DynamicStateBlockMask mask = [] {
+        const DynamicStateWordMask& words = FastPassTargetWords();
+        DynamicStateBlockMask blocks;
+        for (size_t word = 0; word < Gcn::Regs::NumRegs; ++word) {
+            if (words.test(word)) {
+                blocks.set(word / Gcn::RegDirty::BlockWords);
+            }
+        }
+        return blocks;
+    }();
+    return mask;
+}
+
+SecondaryPlan PlanSecondaries(const PassSlot& pass, u32 limit, Rasterizer& rasterizer,
+                              Scheduler& scheduler, const Gcn::Regs& regs,
+                              std::span<const u16> dyn_blocks, std::span<const u32> dyn_words,
+                              bool prep_ran, const V2Ready::GpuPrepBatch& prep_batch,
+                              std::span<const u32> prep_index) {
     SecondaryPlan plan;
-    // Pass pool workers (BB_PASS_POOL=worker/record) record their packets out of order in their
-    // own streams, while a secondary buffer executes on the sequencer: a capture may only be
-    // planned for a pass that runs there, in order. The target configuration records no pass
-    // packets on workers, so every pass is here.
-    if (scheduler.InStream()) {
+    if (!VkGameSecondaries::Enabled() || scheduler.InStream() || limit < 4 ||
+        limit != pass.num_draws) {
         return plan;
     }
-    // The opening draw stays inline, so at least three tail draws must pay for the pass break,
-    // and the whole pass must be in the capture: a part of it left for the ordinary path would
-    // continue the pass with its own clear/load state, which the reopened instance cannot mix.
-    if (!VkGameSecondaries::Enabled() || limit < 4 || limit != pass.num_draws) {
+    const auto refuse = [&]() {
+        VkGameSecondaries::NoteRefused();
         return plan;
-    }
-    // The opening draw must open the pass itself: a pass already open was begun without the
-    // secondary-contents flag, and a prelude would run commands out of order.
-    if (scheduler.IsRendering() || scheduler.PreludeOpen()) {
-        return plan;
-    }
-    // An open carried scope (an occlusion segment) is recorded around the pass instance: the
-    // reopened secondary-contents instance would take its query commands inline, which it may
-    // hold only from a secondary (VUID-vkCmdBeginQuery-...).
-    if (scheduler.HasCarriedScope()) {
-        return plan;
+    };
+    if (!scheduler.IsRendering() || scheduler.PreludeOpen() || scheduler.HasCarriedScope() ||
+        scheduler.SecondaryAborted()) {
+        return refuse();
     }
     if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync()) {
-        return plan;
+        return refuse();
+    }
+    auto& buffer_cache = rasterizer.GetBufferCache();
+    if (buffer_cache.HasPendingMaintenanceForSecondary()) {
+        return refuse();
     }
     const auto* first = reinterpret_cast<const GraphicsPipeline*>(pass.draws[0].pipeline);
-    if (first == nullptr || !first->UsesReady() || !first->VertexPulled()) {
-        return plan;
+    if (first == nullptr || !first->UsesReady() || !first->VertexPulled() ||
+        !ReplayableStages(*first) || !rasterizer.FastPassBeginUsable(first) ||
+        !V2Ready::RecordAllowed(*first, pass.draws[0].ready_inv_epoch,
+                                pass.draws[0].ready_req_seq)) {
+        return refuse();
     }
+    if (regs.color_control.degamma_enable || regs.depth_render_control.depth_clear_enable ||
+        regs.depth_render_control.stencil_clear_enable ||
+        (regs.color_buffers[0] &&
+         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address()))) {
+        return refuse();
+    }
+    const u32 published_epoch = V2Ready::PublishedEpoch();
+    const u64 index_generation = V2Ready::IndexGeneration();
+    const bool gpu_prep_usable = V2Ready::GpuFlatPrepUsable();
+    const bool index_usable = V2Ready::IndexUsable();
+    const auto* const reg_base = reinterpret_cast<const u8*>(regs.reg_array.data());
+    const size_t index_type_word =
+        size_t(reinterpret_cast<const u8*>(&regs.index_buffer_type) - reg_base) / sizeof(u32);
+    const size_t index_base_word =
+        size_t(reinterpret_cast<const u8*>(&regs.index_base_address) - reg_base) / sizeof(u32);
+    Gcn::IndexBufferType index_buffer_type = regs.index_buffer_type;
+    Gcn::IndexBufferBase index_base_address = regs.index_base_address;
+    const DynamicStateWordMask& target_words = FastPassTargetWords();
+    const DynamicStateBlockMask& target_blocks = FastPassTargetBlocks();
+
     for (u32 d = 1; d < limit; ++d) {
         const DrawEntry& entry = pass.draws[d];
         const auto* pipeline = reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
         if (pipeline == nullptr || !pipeline->UsesReady() || !pipeline->VertexPulled() ||
             !ReplayableStages(*pipeline) ||
             !SameRenderingFormats(first->GetGraphicsKey(), pipeline->GetGraphicsKey()) ||
-            entry.index_epoch != V2Ready::PublishedEpoch()) {
-            return plan;
+            first->GetGraphicsKey().motion_vectors != pipeline->GetGraphicsKey().motion_vectors ||
+            entry.index_epoch != published_epoch ||
+            !V2Ready::RecordAllowed(*pipeline, entry.ready_inv_epoch, entry.ready_req_seq)) {
+            return refuse();
+        }
+        const bool has_pre_gpu =
+            prep_ran && d < prep_index.size() && prep_index[d] != ~0u &&
+            prep_batch.draws[prep_index[d]].enabled && prep_batch.draws[prep_index[d]].gpu &&
+            prep_batch.draws[prep_index[d]].table_epoch == published_epoch;
+        if (gpu_prep_usable) {
+            if (!has_pre_gpu) {
+                return refuse();
+            }
+        } else if (index_usable) {
+            if (!entry.index_valid || entry.index_generation != index_generation) {
+                return refuse();
+            }
+        }
+        for (u32 b = entry.dyn_begin; b < entry.dyn_end; ++b) {
+            if (b >= dyn_blocks.size() ||
+                (size_t(b) + 1) * Gcn::RegDirty::BlockWords > dyn_words.size()) {
+                return refuse();
+            }
+            const u16 block = dyn_blocks[b];
+            const size_t first_word = size_t(block) * Gcn::RegDirty::BlockWords;
+            const u32* const dst = regs.reg_array.data() + first_word;
+            const u32* const src = dyn_words.data() + size_t(b) * Gcn::RegDirty::BlockWords;
+            if (target_blocks.test(block)) {
+                for (u32 w = 0; w < Gcn::RegDirty::BlockWords; ++w) {
+                    if (target_words.test(first_word + w) && dst[w] != src[w]) {
+                        return refuse();
+                    }
+                }
+            }
+            if (index_type_word >= first_word &&
+                index_type_word < first_word + Gcn::RegDirty::BlockWords) {
+                std::memcpy(&index_buffer_type, &src[index_type_word - first_word],
+                            sizeof(index_buffer_type));
+            }
+            for (size_t w = 0; w < sizeof(index_base_address) / sizeof(u32); ++w) {
+                const size_t word = index_base_word + w;
+                if (word >= first_word && word < first_word + Gcn::RegDirty::BlockWords) {
+                    reinterpret_cast<u32*>(&index_base_address)[w] = src[word - first_word];
+                }
+            }
+        }
+        if (entry.op == 0x27) {
+            index_base_address.base_addr_lo = u32(entry.index_addr);
+            index_base_address.base_addr_hi = u8(entry.index_addr >> 32);
+        }
+        if (entry.op == 0x27 || entry.op == 0x35) {
+            const bool index16 = index_buffer_type.index_type == Gcn::IndexType::Index16;
+            const u32 index_size = index16 ? sizeof(u16) : sizeof(u32);
+            const u32 index_offset = entry.op == 0x35 ? entry.index_offset : 0;
+            const VAddr index_addr =
+                index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
+            const u32 byte_size = entry.count * index_size;
+            if (byte_size == 0 || !buffer_cache.TryObtainReadOnly(index_addr, byte_size)) {
+                return refuse();
+            }
         }
     }
     plan.ok = true;
@@ -1256,15 +1380,21 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     V2Ready::GpuPrepBatch& prep_batch = tls_prep_batch;
     std::vector<u32>& prep_index = tls_prep_index;
     bool prep_ran = false;
-    const bool prep_wanted = V2Ready::GpuFlatPrepUsable() && !light && limit > 0 &&
-                             !scheduler.IsRendering() && !scheduler.PreludeOpen() &&
-                             !scheduler.InSecondary() && !scheduler.InStream() &&
-                             !scheduler.SecondaryAborted();
-    if (prep_wanted) {
-        // The compute shader reads the Ready Set 2 tables; publish what is pending before any
-        // draw of the pass is recorded (the caller only reaches this with no pass open, so the
-        // prepare's dispatches and barriers cannot land inside one).
+    const bool at_pass_boundary = !scheduler.IsRendering() && !scheduler.PreludeOpen() &&
+                                  !scheduler.InSecondary() && !scheduler.InStream() &&
+                                  !scheduler.SecondaryAborted();
+    const bool prep_wanted = V2Ready::GpuFlatPrepUsable() && limit > 0 && at_pass_boundary;
+    const bool secondaries_candidate =
+        VkGameSecondaries::Enabled() && limit >= 4 && limit == pass->num_draws && at_pass_boundary;
+    if (prep_wanted || secondaries_candidate) {
+        // Settle deferred operations, residency housekeeping and the Ready Set 2 tables before
+        // any draw of the pass is recorded (no pass is open yet, so dispatches, uploads and
+        // barriers land on the primary outside the render pass).
+        scheduler.PopPendingOperations();
+        rasterizer.GetBufferCache().PrepareBindingLookups();
         (void)V2Ready::PreparePass(rasterizer);
+    }
+    if (prep_wanted) {
         if (!scheduler.SecondaryAborted() && !V2Ready::HasPendingWork() &&
             !V2Ready::NeedsEpochSync()) {
             V2Ready::GpuPrepBatchBegin(prep_batch);
@@ -1346,7 +1476,6 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     // without VK_KHR_maintenance7 forbids mixing inline draws and executeCommands in one
     // rendering instance, so a successful capture closes that pass and re-begins it for the
     // secondary only (VkGameSecondaries::Execute).
-    const SecondaryPlan secondary_plan = PlanSecondaries(*pass, limit, rasterizer.GetScheduler());
     const auto replay_one = [&](u32 d) -> bool {
         const DrawEntry& entry = pass->draws[d];
         const GraphicsPipeline* pipeline =
@@ -1444,55 +1573,66 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
         ++replayed;
     }
     u32 next = replayed != 0 ? 1u : limit;
-    if (next == 1 && secondary_plan.ok && scheduler.IsRendering() &&
-        !Vulkan::V2Ready::HasPendingWork() && !Vulkan::V2Ready::NeedsEpochSync()) {
-        const RenderState primary_state = scheduler.GetRenderState();
-        // The inheritance info repeats the pass the opening draw opened, not the pipeline key's
-        // idea of it: the live state knows which colour slots have a view and whether the
-        // instance has depth/stencil at all (06774/06775).
-        const auto* first = reinterpret_cast<const GraphicsPipeline*>(pass->draws[0].pipeline);
-        PipelineRenderingFormats formats{};
-        const bool formats_fit =
-            first != nullptr && Vulkan::FillInheritanceRenderingFormats(
-                                    scheduler.GetInstance(), first->GetGraphicsKey(),
-                                    primary_state, formats);
-        if (formats_fit &&
-            Vulkan::VkGameSecondaries::Begin(scheduler, scheduler.GetInstance(), formats)) {
-            const Gcn::Regs regs_before_capture = regs;
-            const u32 replayed_before_capture = replayed;
-            u32 d = 1;
-            for (; d < limit; ++d) {
-                // A command the secondary cannot hold (a copy, a barrier, a target change) has
-                // already refused the capture: nothing after it may be recorded.
-                if (scheduler.SecondaryAborted()) {
-                    break;
+    if (next == 1 && secondaries_candidate) {
+        // The opening draw bumped the buffer cache's packet epoch; settle it before preflight
+        // and the capture's index-buffer lookups check HasPendingMaintenanceForSecondary().
+        scheduler.PopPendingOperations();
+        rasterizer.GetBufferCache().PrepareBindingLookups();
+        const SecondaryPlan secondary_plan =
+            PlanSecondaries(*pass, limit, rasterizer, scheduler, regs, tls_blocks, tls_words,
+                            prep_ran, prep_batch, prep_index);
+        if (secondary_plan.ok) {
+            const RenderState primary_state = scheduler.GetRenderState();
+            // The inheritance info repeats the pass the opening draw opened, not the pipeline key's
+            // idea of it: the live state knows which colour slots have a view and whether the
+            // instance has depth/stencil at all (06774/06775).
+            const auto* first = reinterpret_cast<const GraphicsPipeline*>(pass->draws[0].pipeline);
+            PipelineRenderingFormats formats{};
+            const bool formats_fit =
+                first != nullptr && Vulkan::FillInheritanceRenderingFormats(
+                                        scheduler.GetInstance(), first->GetGraphicsKey(),
+                                        primary_state, formats);
+            if (!formats_fit) {
+                Vulkan::VkGameSecondaries::NoteRefused();
+            } else if (Vulkan::VkGameSecondaries::Begin(scheduler, scheduler.GetInstance(),
+                                                        formats)) {
+                const Gcn::Regs regs_before_capture = regs;
+                const u32 replayed_before_capture = replayed;
+                u32 d = 1;
+                for (; d < limit; ++d) {
+                    // A command the secondary cannot hold (a copy, a barrier, a target change) has
+                    // already refused the capture: nothing after it may be recorded.
+                    if (scheduler.SecondaryAborted()) {
+                        break;
+                    }
+                    const DrawEntry& entry = pass->draws[d];
+                    const GraphicsPipeline* pipeline =
+                        reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+                    // PlanSecondaries already verified RecordAllowed and pre-dispatched rows for
+                    // every draw of this pass after PreparePass; stage A queuing admissions for
+                    // future passes in the background must not abort an active capture unless the
+                    // bindless epoch itself moved (NeedsEpochSync).
+                    if (pipeline == nullptr || !pipeline->UsesReady() ||
+                        !pipeline->VertexPulled() ||
+                        entry.index_epoch != Vulkan::V2Ready::PublishedEpoch() ||
+                        Vulkan::V2Ready::NeedsEpochSync() || !ReplayableStages(*pipeline) ||
+                        !replay_one(d) || scheduler.SecondaryAborted() ||
+                        Vulkan::V2Ready::NeedsEpochSync()) {
+                        break;
+                    }
+                    ++replayed;
                 }
-                const DrawEntry& entry = pass->draws[d];
-                const GraphicsPipeline* pipeline =
-                    reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
-                // PreparePass inside the capture would record its dispatches into the
-                // discarded secondary and clear the pending flags: refuse before that can
-                // happen (the inline replay prepares on the primary).
-                if (pipeline == nullptr || !pipeline->UsesReady() || !pipeline->VertexPulled() ||
-                    entry.index_epoch != Vulkan::V2Ready::PublishedEpoch() ||
-                    Vulkan::V2Ready::HasPendingWork() || Vulkan::V2Ready::NeedsEpochSync() ||
-                    !ReplayableStages(*pipeline) || !replay_one(d) ||
-                    scheduler.SecondaryAborted() ||
-                    Vulkan::V2Ready::HasPendingWork() || Vulkan::V2Ready::NeedsEpochSync()) {
-                    break;
+                if (d == limit && !scheduler.SecondaryAborted() &&
+                    !Vulkan::V2Ready::NeedsEpochSync() &&
+                    Vulkan::VkGameSecondaries::Execute(scheduler, primary_state, limit - 1)) {
+                    next = limit;
+                } else {
+                    // Nothing was recorded on the primary for these draws: put the registers back
+                    // where the opening draw left them and replay the tail inline.
+                    Vulkan::VkGameSecondaries::Abort(scheduler, primary_state);
+                    regs = regs_before_capture;
+                    replayed = replayed_before_capture;
                 }
-                ++replayed;
-            }
-            if (d == limit && !scheduler.SecondaryAborted() &&
-                !Vulkan::V2Ready::HasPendingWork() && !Vulkan::V2Ready::NeedsEpochSync() &&
-                Vulkan::VkGameSecondaries::Execute(scheduler, primary_state, limit - 1)) {
-                next = limit;
-            } else {
-                // Nothing was recorded on the primary for these draws: put the registers back
-                // where the opening draw left them and replay the tail inline.
-                Vulkan::VkGameSecondaries::Abort(scheduler, primary_state);
-                regs = regs_before_capture;
-                replayed = replayed_before_capture;
             }
         }
     }
