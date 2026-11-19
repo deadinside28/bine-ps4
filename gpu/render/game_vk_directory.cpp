@@ -43,8 +43,10 @@ struct EntrySlot {
 struct TemplateSlot {
     std::atomic<u64> vs{0};
     std::atomic<u64> ps{0};
-    std::atomic<const PublishedPipeline*> value{nullptr};
+    std::array<std::atomic<const PublishedPipeline*>, kMaxTemplateVariants> variants{};
+    std::atomic<u32> variant_count{0};
     std::atomic<u8> ambiguous{0};
+    std::atomic<u8> overflowed{0};
     std::atomic<u8> used{0};
 };
 
@@ -98,7 +100,11 @@ void Shutdown() noexcept {
         slot.key.store(0, std::memory_order_release);
     }
     for (auto& slot : me.templates) {
-        slot.value.store(nullptr, std::memory_order_release);
+        for (auto& variant : slot.variants) {
+            variant.store(nullptr, std::memory_order_release);
+        }
+        slot.variant_count.store(0, std::memory_order_release);
+        slot.overflowed.store(0, std::memory_order_release);
         slot.used.store(0, std::memory_order_release);
         slot.ambiguous.store(0, std::memory_order_release);
     }
@@ -189,7 +195,8 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
     }
 
     // The (vs, ps) template table learns from every kept publication, including the ones that
-    // are not eligible for direct recording.
+    // are not eligible for direct recording. Distinct variants stay selectable as candidates: a
+    // sliced DCB picks the one whose static words its slice actually wrote.
     const u64 template_key = Mix(raw->vs_pgm_addr, raw->ps_pgm_addr);
     u32 at = u32(template_key) & (kTemplateSlots - 1);
     for (u32 probe = 0; probe < kTemplateSlots; ++probe, at = (at + 1) & (kTemplateSlots - 1)) {
@@ -197,8 +204,10 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
         if (slot.used.load(std::memory_order_relaxed) == 0) {
             slot.vs.store(raw->vs_pgm_addr, std::memory_order_relaxed);
             slot.ps.store(raw->ps_pgm_addr, std::memory_order_relaxed);
-            slot.value.store(raw, std::memory_order_relaxed);
+            slot.variants[0].store(raw, std::memory_order_relaxed);
+            slot.variant_count.store(1, std::memory_order_release);
             slot.ambiguous.store(0, std::memory_order_relaxed);
+            slot.overflowed.store(0, std::memory_order_relaxed);
             slot.used.store(1, std::memory_order_release);
             me.template_count.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -207,15 +216,21 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             slot.ps.load(std::memory_order_relaxed) != raw->ps_pgm_addr) {
             continue;
         }
-        const PublishedPipeline* const seen = slot.value.load(std::memory_order_relaxed);
-        if (seen != nullptr &&
-            (seen->formats_hash != raw->formats_hash ||
-             seen->inherited_state_hash != raw->inherited_state_hash ||
-             seen->dynamic_base_hash != raw->dynamic_base_hash ||
-             seen->static_regs_hash != raw->static_regs_hash)) {
-            if (slot.ambiguous.exchange(1, std::memory_order_relaxed) == 0) {
+        const u32 count = slot.variant_count.load(std::memory_order_acquire);
+        for (u32 i = 0; i < count; ++i) {
+            if (slot.variants[i].load(std::memory_order_relaxed) == raw) {
+                return; // the exact key was already published; the new copy is dropped
+            }
+        }
+        if (count < kMaxTemplateVariants) {
+            slot.variants[count].store(raw, std::memory_order_relaxed);
+            slot.variant_count.store(count + 1, std::memory_order_release);
+            // Kept as a diagnostic (and for FindTemplate, which needs a unique answer).
+            if (count >= 1 && slot.ambiguous.exchange(1, std::memory_order_relaxed) == 0) {
                 me.ambiguous.fetch_add(1, std::memory_order_relaxed);
             }
+        } else {
+            slot.overflowed.store(1, std::memory_order_release);
         }
         return;
     }
@@ -258,10 +273,12 @@ const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
             slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr) {
             continue;
         }
-        if (slot.ambiguous.load(std::memory_order_acquire) != 0) {
+        if (slot.ambiguous.load(std::memory_order_acquire) != 0 ||
+            slot.overflowed.load(std::memory_order_acquire) != 0 ||
+            slot.variant_count.load(std::memory_order_acquire) != 1) {
             return nullptr;
         }
-        const PublishedPipeline* const value = slot.value.load(std::memory_order_acquire);
+        const PublishedPipeline* const value = slot.variants[0].load(std::memory_order_acquire);
         if (value == nullptr || !value->eligible ||
             value->plain_static_hash != plain_static_hash) {
             return nullptr;
@@ -269,6 +286,38 @@ const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
         return value;
     }
     return nullptr;
+}
+
+u32 FindCandidates(u64 vs_pgm_addr, u64 ps_pgm_addr,
+                   std::array<const PublishedPipeline*, kMaxTemplateVariants>& out) noexcept {
+    Me& me = State();
+    const u64 key = Mix(vs_pgm_addr, ps_pgm_addr);
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots; ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        const TemplateSlot& slot = me.templates[index];
+        if (slot.used.load(std::memory_order_acquire) == 0) {
+            return 0;
+        }
+        if (slot.vs.load(std::memory_order_relaxed) != vs_pgm_addr ||
+            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr) {
+            continue;
+        }
+        if (slot.overflowed.load(std::memory_order_acquire) != 0) {
+            return 0;
+        }
+        const u32 count = slot.variant_count.load(std::memory_order_acquire);
+        if (count > kMaxTemplateVariants) {
+            return 0;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            out[i] = slot.variants[i].load(std::memory_order_acquire);
+            if (out[i] == nullptr) {
+                return 0;
+            }
+        }
+        return count;
+    }
+    return 0;
 }
 
 DirectoryCounters GetDirectoryCounters() noexcept {

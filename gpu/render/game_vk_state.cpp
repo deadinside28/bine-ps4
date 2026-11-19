@@ -26,6 +26,17 @@ inline u64 Mix(u64 hash, u64 value) noexcept {
     return hash;
 }
 
+/// CB_COLOR*_INFO.format occupies bits 2..6 (after the two endian bits): ColorBuffer's
+/// `operator bool` requires both an address and a non-zero format.
+constexpr u32 kColorInfoFormatShift = 2;
+constexpr u32 kColorInfoFormatMask = 0x1F;
+
+u32 SnapshotWord(const PipelineRegSnapshot& snap, u32 word) noexcept {
+    const s32 slot = SnapshotSlotForWord(word);
+    return slot >= 0 ? snap.words[std::size_t(slot)] : 0;
+}
+
+
 /// The register word a field lives in. The generator only gives bitfield structs, so the whole
 /// word (what a pipeline key compares) comes from the raw file, not from a `.raw` member.
 template <typename T>
@@ -170,6 +181,98 @@ u32 StencilReference(bool op, Gcn::CompareFunc func, const Gcn::StencilRefMask& 
 }
 
 } // namespace
+
+void CaptureRegSnapshot(const Gcn::Regs& regs, PipelineRegSnapshot& out) noexcept {
+    u32 slot = 0;
+    for (const SnapshotRange& range : kSnapshotRanges) {
+        for (u32 word = range.first; word < range.last; ++word) {
+            out.words[slot++] = regs.reg_array[word];
+        }
+    }
+}
+
+void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept {
+    u32 slot = 0;
+    for (const SnapshotRange& range : kSnapshotRanges) {
+        for (u32 word = range.first; word < range.last; ++word) {
+            dst.reg_array[word] = snap.words[slot++];
+        }
+    }
+}
+
+bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,
+                                   std::span<const u64> written,
+                                   u32 written_words) noexcept {
+    if (written.empty()) {
+        return true;
+    }
+    const auto writes = [&](u32 word) {
+        return word < written_words && (written[word / 64] & (u64{1} << (word % 64))) != 0;
+    };
+    const auto same = [&](u32 word) {
+        return !writes(word) || shadow.reg_array[word] == SnapshotWord(snap, word);
+    };
+    // The non-address words HashStatics consumes whole.
+    static constexpr std::array<u32, 10> kStaticWords{{
+        0xA2D5, // VGT_SHADER_STAGES_EN
+        0xC242, // VGT_PRIMITIVE_TYPE
+        0xA205, // PA_SU_SC_MODE_CNTL
+        0xA204, // PA_CL_CLIP_CNTL
+        0xA003, // DB_RENDER_OVERRIDE
+        0xA202, // CB_COLOR_CONTROL
+        0xA2D6, // VGT_LS_HS_CONFIG
+        0xA08E, // CB_TARGET_MASK
+        0xA08F, // CB_SHADER_MASK
+        0xA1C5, // SPI_SHADER_COL_FORMAT
+    }};
+    for (const u32 word : kStaticWords) {
+        if (!same(word)) {
+            return false;
+        }
+    }
+    for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+        if (!same(0xA1E0 + i)) { // CB_BLEND<i>_CONTROL
+            return false;
+        }
+    }
+    const u32 snap_color_control = SnapshotWord(snap, 0xA202);
+    const bool snap_color_disabled = ((snap_color_control >> 4) & 0x7) == 0; // Disable
+    const u32 snap_target_mask = SnapshotWord(snap, 0xA08E);
+    for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+        const u32 base = 0xA318 + i * 15; // one CB_COLOR<i> block
+        const u32 snap_base = SnapshotWord(snap, base);
+        const u32 snap_info = SnapshotWord(snap, base + 4);
+        const bool snap_bound =
+            snap_base != 0 && ((snap_info >> kColorInfoFormatShift) & kColorInfoFormatMask) != 0;
+        if (!same(base + 4)) { // info: format, number type, swizzle, blend bypass
+            return false;
+        }
+        // attrib carries the fragment/sample counts; formats are part of the pipeline.
+        if (writes(base + 5) && snap_bound && bool(shadow.color_buffers[i]) &&
+            shadow.reg_array[base + 5] != SnapshotWord(snap, base + 5)) {
+            return false;
+        }
+        // A written base address changes only `bound`: the address itself is inherited state.
+        if (writes(base) && !snap_color_disabled &&
+            ((snap_target_mask >> (i * 4)) & 0xF) != 0 &&
+            (shadow.color_buffers[i].base_address != 0) != (snap_base != 0)) {
+            return false;
+        }
+    }
+    if (!same(0xA010) || !same(0xA011)) { // DB_Z_INFO, DB_STENCIL_INFO
+        return false;
+    }
+    // DepthValid/StencilValid require a non-zero read base; the address is inherited state.
+    if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) !=
+                              (SnapshotWord(snap, 0xA012) != 0)) {
+        return false;
+    }
+    if (writes(0xA013) && (shadow.depth_buffer.stencil_read_base != 0) !=
+                              (SnapshotWord(snap, 0xA013) != 0)) {
+        return false;
+    }
+    return true;
+}
 
 u64 HashGamePipelineStaticState(const Gcn::Regs& regs, u32 prim_topology) noexcept {
     return HashStatics(regs, prim_topology, true);
@@ -324,12 +427,11 @@ bool DynamicStateKnown(std::span<const u64> known, u32 known_words) noexcept {
         }
         return true;
     };
-    // Viewport/scissor and the rasterizer state every draw reads.
-    if (!range(0xA000, 1) || !range(0xA008, 2) || !range(0xA00C, 2) || !range(0xA080, 2) ||
-        !range(0xA090, 1) || !range(0xA094, 0x40) || !range(0xA0D4, 0x20) ||
-        !range(0xA105, 0x0C) || !range(0xA10F, 0x78) || !range(0xA1E0, 0x0A) ||
-        !range(0xA200, 0x07) || !range(0xA282, 1) || !range(0xA292, 1) ||
-        !range(0xA29F, 0x07) || !range(0xA2D5, 0x0E)) {
+    // Viewport/scissor and the rasterizer state every draw reads (exact populated ranges; no holes).
+    if (!range(0xA000, 1) || !range(0xA008, 2) || !range(0xA00C, 2) || !range(0xA080, 3) ||
+        !range(0xA090, 2) || !range(0xA094, 0x40) || !range(0xA105, 4) || !range(0xA10B, 3) ||
+        !range(0xA10F, 0x60) || !range(0xA200, 1) || !range(0xA202, 5) || !range(0xA282, 1) ||
+        !range(0xA292, 1) || !range(0xA2A5, 1) || !range(0xA2DF, 5)) {
         return false;
     }
     return true;
@@ -477,7 +579,12 @@ void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
     if (caps.color_write_mask && write_masks != nullptr) {
         cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, write_masks);
     }
-    static_cast<void>(caps.dynamic_vertex_input);
+    if (caps.dynamic_vertex_input) {
+        // Every pipeline GameVkDirect records declares no fixed-function vertex input (it pulls
+        // its attributes or has no fetch shader); dynamic state may not stay unset between a
+        // pipeline bind and the draw (VUID-vkCmdDraw-None-04914 / -Input-07939).
+        cmd.setVertexInputEXT({}, {});
+    }
 }
 
 } // namespace Vulkan::GameVkDirect

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 
 #include "render/multi_draw.h"
 #include "render/pass_light.h"
@@ -43,6 +44,18 @@ VAddr TablePointer(std::span<const u32> ud, u32 sgpr_base) {
     return u64(ud[sgpr_base]) | (u64(ud[sgpr_base + 1] & 0xFFFFu) << 32);
 }
 
+/// BB_GAME_VK_DIRECT=1/on/true/verify: the recorder's secondaries bind pulled pipelines only
+/// (a fixed-function vertex input would make the draw ineligible), so the switch follows it.
+bool GameVkDirectRequested() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_GAME_VK_DIRECT");
+        return value != nullptr &&
+               (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
+                std::strcmp(value, "true") == 0 || std::strcmp(value, "verify") == 0);
+    }();
+    return on;
+}
+
 /// Each guest range the pulled module of `pipeline` reads for this user data; stops at the
 /// first `visit` returning false. False also when a range cannot be bounded.
 bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
@@ -53,9 +66,15 @@ bool Wanted() {
     // BB_PASS_LIGHT_VERTEX=pull is the pass-light experiment's way in: the pulled module is the
     // only draw form that makes a light draw's vertex cost disappear. A pulled pipeline keeps the
     // kStageVertexPulled flag in the Ready key, not a StageState bit, so the gate sees it as the
-    // module it is.
-    static const bool on =
-        (bb_env_on("BB_V2_READY_VERTEX_PULL") || PassLight::VertexPull()) && ShaderV2::ReadyWanted();
+    // module it is. BB_GAME_VK_DIRECT records secondaries only for pipelines without a
+    // fixed-function vertex input, so it pulls unless BB_V2_READY_VERTEX_PULL=0 says otherwise.
+    static const bool on = [] {
+        if (!ShaderV2::ReadyWanted()) {
+            return false;
+        }
+        return bb_env_on("BB_V2_READY_VERTEX_PULL") || PassLight::VertexPull() ||
+               (GameVkDirectRequested() && !bb_env_off("BB_V2_READY_VERTEX_PULL"));
+    }();
     return on;
 }
 

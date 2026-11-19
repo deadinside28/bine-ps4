@@ -576,8 +576,9 @@ void TestDcbStreamsInterleave() {
     Check(a_again->walk_begin == 0x3000 && a_again->walk_cursor == 0x3000 &&
               a_again->walk_end == 0x4000,
           "a reset starts at the new beginptr");
-    Check(a_again->shadow.reg_array[0xA000] == 0 && a_again->Has(0xA000),
-          "a reset returns to the defaults with every word known");
+    Check(a_again->shadow.reg_array[0xA000] == 0 && !a_again->clear_state_seen &&
+              !a_again->Has(0xA000) && a_again->written_snapshot_words.empty(),
+          "a reset is a guess: the defaults are not known until the walk sees a write");
 
     // More DCBs than the table tracks: the least recently used one goes, the active one stays.
     for (u32 i = 0; i < GVK::kMaxTrackedDcbs + 4; ++i) {
@@ -625,6 +626,232 @@ void TestPacketClassification() {
     const u32 filler = 2u << 30;
     Check(GVK::ClassifyPacket(&filler, &filler + 1, body_words) == GVK::PacketClass::Filler,
           "a padding dword is skipped");
+}
+
+/// The snapshot must cover every word the six state functions read; a fresh register file with
+/// only the snapshot (and the program pointers the recorder copies separately) gives the same
+/// static/inherited/dynamic hashes and the same attachment formats.
+void TestPipelineRegSnapshot() {
+    const MockInstance instance;
+    Gcn::Regs regs;
+    regs.SetDefaults();
+    regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::Vs;
+    regs.vs_program.address = 0x123456;
+    regs.ps_program.address = 0x654321;
+    regs.primitive_type = Gcn::PrimitiveType::TriangleList;
+    regs.reg_array[0xA205] = 0x00032445; // PA_SU_SC_MODE_CNTL (polygon mode, culling)
+    regs.reg_array[0xA204] = 0x00003F7F; // PA_CL_CLIP_CNTL
+    regs.reg_array[0xA003] = 0x1;        // DB_RENDER_OVERRIDE
+    regs.color_control.mode = Gcn::ColorControl::OperationMode::Normal;
+    regs.color_control.rop3 = Gcn::ColorControl::LogicOp::Copy;
+    regs.color_control.degamma_enable = true;
+    regs.reg_array[0xA2D6] = 0x3; // VGT_LS_HS_CONFIG
+    regs.reg_array[0xA1C5] = 0x5; // SPI_SHADER_COL_FORMAT
+    regs.color_target_mask.raw = 0xFF;
+    regs.color_shader_mask.raw = 0xFF;
+    for (u32 i = 0; i < 2; ++i) {
+        Gcn::ColorBuffer& cb = regs.color_buffers[i];
+        cb.base_address = 0x100 + i;
+        cb.info.format = u32(Gcn::DataFormat::Format8_8_8_8);
+        cb.info.number_type = u32(Gcn::NumberFormat::Unorm);
+        cb.attrib.num_fragments_log2 = 2; // 4 samples
+        cb.pitch.tile_max = 0xFF;
+        cb.slice.tile_max = 0xFF;
+        cb.cmask_base_address = 0x200 + i;
+        cb.fmask_base_address = 0x300 + i;
+    }
+    regs.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    regs.depth_buffer.z_info.num_samples = 2;
+    regs.depth_buffer.z_read_base = 0x1000;
+    regs.depth_buffer.stencil_info.format = Gcn::DepthBuffer::StencilFormat::Stencil8;
+    regs.depth_buffer.stencil_read_base = 0x2000;
+    regs.depth_buffer.depth_size.pitch_tile_max = 0xFF;
+    regs.depth_buffer.depth_size.height_tile_max = 0xFF;
+    regs.screen_scissor.top_left_x = -8;
+    regs.screen_scissor.top_left_y = -4;
+    regs.screen_scissor.bottom_right_x = 1920;
+    regs.screen_scissor.bottom_right_y = 1080;
+    regs.window_offset.window_x_offset = 16;
+    regs.window_offset.window_y_offset = 8;
+    regs.window_scissor.top_left_x = 1;
+    regs.window_scissor.top_left_y = 2;
+    regs.window_scissor.bottom_right_x = 1919;
+    regs.window_scissor.bottom_right_y = 1079;
+    regs.generic_scissor.top_left_x = 3;
+    regs.generic_scissor.top_left_y = 4;
+    regs.generic_scissor.bottom_right_x = 1918;
+    regs.generic_scissor.bottom_right_y = 1078;
+    regs.viewports[0].xscale = 960.0f;
+    regs.viewports[0].xoffset = 960.0f;
+    regs.viewports[0].yscale = -540.0f;
+    regs.viewports[0].yoffset = 540.0f;
+    regs.viewports[0].zscale = 0.5f;
+    regs.viewports[0].zoffset = 0.5f;
+    regs.viewports[1].xscale = 320.0f;
+    regs.viewports[1].xoffset = 320.0f;
+    regs.viewport_scissors[0].top_left_x = 5;
+    regs.viewport_scissors[0].top_left_y = 6;
+    regs.viewport_scissors[0].bottom_right_x = 1917;
+    regs.viewport_scissors[0].bottom_right_y = 1077;
+    regs.viewport_depths[0].zmin = 0.25f;
+    regs.viewport_depths[0].zmax = 0.75f;
+    regs.reg_array[0xA206] = 0x73; // PA_CL_VTE_CNTL
+    regs.reg_array[0xA292] = 0x2;  // PA_SC_MODE_CNTL_0
+    regs.reg_array[0xA200] = 0x1F; // DB_DEPTH_CONTROL
+    regs.depth_render_control.depth_clear_enable = true;
+    regs.depth_render_control.stencil_clear_enable = true;
+    regs.depth_bounds_min = 0.125f;
+    regs.depth_bounds_max = 0.875f;
+    regs.reg_array[0xA282] = 0x10; // PA_SU_LINE_CNTL
+    regs.poly_offset.depth_bias = 1.5f;
+    regs.poly_offset.front_scale = 2.0f;
+    regs.poly_offset.front_offset = 3.0f;
+    regs.poly_offset.back_scale = 4.0f;
+    regs.poly_offset.back_offset = 5.0f;
+    regs.stencil_control.stencil_fail_front = Gcn::StencilFunc::Keep;
+    regs.stencil_control.stencil_zpass_front = Gcn::StencilFunc::ReplaceOp;
+    regs.stencil_ref_front.stencil_test_val = 0x11;
+    regs.stencil_ref_front.stencil_mask = 0x22;
+    regs.stencil_ref_front.stencil_write_mask = 0x33;
+    regs.stencil_ref_front.stencil_op_val = 0x44;
+    regs.stencil_ref_back.stencil_test_val = 0x55;
+    regs.stencil_ref_back.stencil_mask = 0x66;
+    regs.stencil_ref_back.stencil_write_mask = 0x77;
+    regs.stencil_ref_back.stencil_op_val = 0x88;
+    regs.blend_constants = {0.1f, 0.2f, 0.3f, 0.4f};
+    regs.enable_primitive_restart = 1;
+    regs.primitive_restart_index = 0xFFFF;
+
+    const u32 prim = u32(regs.primitive_type);
+    const u64 statics = GVK::HashGamePipelineStaticState(regs, prim);
+    const u64 plain = GVK::HashGamePipelineStaticStateNoFormats(regs, prim);
+    const u64 inherited = GVK::HashInheritedPassState(regs);
+    const u64 dynamic = GVK::HashDynamicBaseState(regs);
+
+    GVK::PipelineRegSnapshot snap;
+    GVK::CaptureRegSnapshot(regs, snap);
+    Check(GVK::InSnapshotRanges(0xA000) && GVK::InSnapshotRanges(0xC242) &&
+              GVK::InSnapshotRanges(0xA318) && !GVK::InSnapshotRanges(0xA0FF),
+          "the snapshot ranges name the state words and leave the gaps between them alone");
+
+    Gcn::Regs applied;
+    applied.SetDefaults();
+    GVK::ApplyRegSnapshot(snap, applied);
+    applied.vs_program = regs.vs_program;
+    applied.ps_program = regs.ps_program;
+    Check(GVK::HashGamePipelineStaticState(applied, prim) == statics,
+          "the snapshot reproduces the static hash");
+    Check(GVK::HashGamePipelineStaticStateNoFormats(applied, prim) == plain,
+          "the snapshot reproduces the no-formats hash");
+    Check(GVK::HashInheritedPassState(applied) == inherited,
+          "the snapshot reproduces the inherited pass hash");
+    Check(GVK::HashDynamicBaseState(applied) == dynamic,
+          "the snapshot reproduces the dynamic base hash");
+    Vulkan::PipelineRenderingFormats from_regs;
+    Vulkan::PipelineRenderingFormats from_snap;
+    Check(GVK::BuildFormatsFromRegsImpl(instance, regs, from_regs) &&
+              GVK::BuildFormatsFromRegsImpl(instance, applied, from_snap) &&
+              GVK::SameRenderingFormats(from_regs, from_snap),
+          "the snapshot reproduces the attachment formats");
+
+    // Written words the static hash consumes must agree; unwritten ones come from the snapshot.
+    std::array<u64, kKnownWords> written{};
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, regs, written, Gcn::Regs::NumRegs),
+          "an empty written set never contradicts the snapshot");
+    written[0xA1E0 / 64] |= u64{1} << (0xA1E0 % 64);
+    written[0xC242 / 64] |= u64{1} << (0xC242 % 64);
+    written[0xA318 / 64] |= u64{1} << (0xA318 % 64);
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, regs, written, Gcn::Regs::NumRegs),
+          "matching written statics agree with the snapshot");
+    Gcn::Regs mutated;
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.reg_array[0xA1E0] ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs),
+          "a written blend control that differs breaks the match");
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.reg_array[0xC242] ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs),
+          "a written primitive type that differs breaks the match");
+    // An unwritten differing word is supplied by the snapshot and must not reject.
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.reg_array[0xA204] ^= 0xFF;
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs),
+          "an unwritten static word is not compared");
+}
+
+void TestDirectoryMultiVariant() {
+    GVK::Initialize();
+    constexpr u64 vs = 0x60000;
+    constexpr u64 ps = 0x70000;
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> published{};
+    for (u32 i = 0; i < GVK::kMaxTemplateVariants; ++i) {
+        auto entry = MakeEntry(vs, ps, 0x1000 + i, 0x2000 + i, 0x3000 + i, 0x4000 + i,
+                               0x5000 + i, true);
+        published[i] = entry.get();
+        GVK::PublishPipeline(std::move(entry));
+    }
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> found{};
+    Check(GVK::FindCandidates(vs, ps, found) == GVK::kMaxTemplateVariants,
+          "every distinct variant is a candidate");
+    for (u32 i = 0; i < GVK::kMaxTemplateVariants; ++i) {
+        Check(found[i] == published[i], "the candidates keep publication order");
+    }
+    Check(GVK::FindTemplate(vs, ps, 0x2000) == nullptr,
+          "a multi-variant pair is not a unique template");
+
+    auto ninth = MakeEntry(vs, ps, 0x1008, 0x2008, 0x3008, 0x4008, 0x5008, true);
+    GVK::PublishPipeline(std::move(ninth));
+    Check(GVK::FindCandidates(vs, ps, found) == 0,
+          "an overflowed pair refuses every candidate");
+    Check(GVK::FindTemplate(vs, ps, 0x2000) == nullptr,
+          "an overflowed pair is not a unique template");
+    GVK::Shutdown();
+}
+
+/// The span delta is committed at accepted draws only: writes after the last draw (or of a
+/// rejected one) belong to the GPU thread's own walk, and last-write-wins must dedupe.
+void TestSpanDeltaTracker() {
+    GVK::SpanDeltaTracker delta;
+    std::vector<std::pair<u32, u32>> out;
+    bool has_index_base = false;
+    u64 index_base = 0;
+    bool has_index_type = false;
+    u32 index_type = 0;
+    bool has_num_instances = false;
+    u32 num_instances = 1;
+    delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
+                   has_num_instances, num_instances);
+    Check(out.empty() && !has_index_base && !has_index_type && !has_num_instances,
+          "an empty tracker finalizes to nothing");
+
+    delta.RecordWrite(0xA200, 1);
+    delta.RecordWrite(0xA1E0, 5);
+    delta.RecordWrite(0xA200, 2); // last write wins
+    delta.NoteIndexBase(0x123456789ull);
+    delta.CommitDraw();
+    // After the last accepted draw: these are outside the span.
+    delta.RecordWrite(0xA200, 3);
+    delta.NoteIndexType(1);
+    delta.NoteNumInstances(7);
+
+    delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
+                   has_num_instances, num_instances);
+    Check(out.size() == 2, "only committed writes are replayed");
+    Check(out.size() == 2 && out[0].first == 0xA1E0 && out[0].second == 5 &&
+              out[1].first == 0xA200 && out[1].second == 2,
+          "the delta is last-write-wins and word-ordered");
+    Check(has_index_base && index_base == 0x123456789ull,
+          "a committed draw commits the index base");
+    Check(!has_index_type && !has_num_instances,
+          "pending index type/instances after the last draw are not committed");
+
+    delta.Clear();
+    delta.RecordWrite(0xA282, 9);
+    delta.CommitDraw();
+    delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
+                   has_num_instances, num_instances);
+    Check(out.size() == 1 && out[0].first == 0xA282 && out[0].second == 9 && !has_index_base,
+          "Clear forgets the previous span's state");
 }
 
 void TestPrepArenaWithoutDevice() {
@@ -676,9 +903,12 @@ int main() {
     TestFormatsMatchKey();
     TestFormatsSafeOnCorruptState();
     TestKnownState();
+    TestPipelineRegSnapshot();
     TestDirectory();
+    TestDirectoryMultiVariant();
     TestPlanIdSentinel();
     TestSpanSlotChunks();
+    TestSpanDeltaTracker();
     TestDcbStreamsInterleave();
     TestPacketClassification();
     TestPrepArenaWithoutDevice();
