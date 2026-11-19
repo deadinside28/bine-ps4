@@ -91,6 +91,14 @@ void Semaphore::Wait(u64 tick) {
             ASSERT_MSG(false, "Device lost while waiting for a submission");
         }
     }
+    // waitSemaphores proved the GPU passed `tick`, but Refresh may return without an ioctl (the
+    // poll throttle) and leave the known tick low: the caller's IsFree(tick) right after the wait
+    // must not see that. Raise to the waited value here; other threads may have read past it.
+    u64 known = gpu_tick.load(std::memory_order_acquire);
+    while (known < tick &&
+           !gpu_tick.compare_exchange_weak(known, tick, std::memory_order_release,
+                                           std::memory_order_acquire)) {
+    }
     Refresh();
 }
 

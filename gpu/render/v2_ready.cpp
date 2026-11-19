@@ -197,6 +197,12 @@ std::atomic<u64> stat_misses{0};
 std::mutex reason_mutex;
 std::map<std::string, u64> fallback_reasons;
 ReadyVerifyMiss last_verify_miss{};
+/// Serialises PrintSummary with Shutdown: the window thread prints on close and then calls
+/// std::_Exit, while the main thread may be tearing down the state and the prep buffers both
+/// of them read.
+std::mutex summary_mutex;
+/// Guards last_verify_miss between HarvestVerifyMisses (render thread) and PrintSummary.
+std::mutex verify_miss_mutex;
 
 // BB_V2_READY_B_COUNTERS: the cost of PreparePass and why each call happened. The atomics are
 // only touched behind BCounters(); Print exchanges them per frame-stats window.
@@ -1302,6 +1308,7 @@ bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
 }
 
 void Shutdown() noexcept {
+    std::scoped_lock summary_lock{summary_mutex};
     if (state == nullptr) {
         return;
     }
@@ -1524,11 +1531,16 @@ bool FlushDirtyTables(bool inside_pass) {
     std::scoped_lock lock{s.mutex};
     ReclaimRetiredLocked(s);
     EnsureEpochLocked(s);
+    // BB_V2_GPU_FLAT_PREP: NoteImageDeleted bumps its counter under this same mutex after marking
+    // the bucket dirty, so every deletion seen here is covered by this flush. Publishing the
+    // snapshot below releases the compute path (SafeForGpu) even when the flush has no work left.
+    const u64 seen_deleted = GpuPrepDeletedSnapshot();
     if (s.context_unavailable) {
         return false;
     }
     if (!s.dirty_any && !s.epoch_dirty && !s.mask_dirty && !s.table_needs_zero &&
         !s.image_table_needs_realloc && !s.sampler_table_needs_realloc) {
+        GpuPrepNoteTablesPublished(seen_deleted);
         const u64 flushed_seq = std::exchange(s.dirty_max_seq, 0);
         const u64 staged_seq = std::exchange(s.staged_published_seq, 0);
         UpdatePendingFlushFlagLocked(s);
@@ -1709,6 +1721,7 @@ bool FlushDirtyTables(bool inside_pass) {
     if (commit_seq != 0 && s.pending_images.empty() && s.pending_samplers.empty()) {
         CommitPublishedSeq(commit_seq);
     }
+    GpuPrepNoteTablesPublished(seen_deleted);
     return true;
 }
 
@@ -2041,15 +2054,8 @@ bool PreparePass(Rasterizer& rasterizer) {
     const u32 slots = publish_work ? rasterizer.PublishReadyResources() : 0;
     const u64 t2 = counters ? CpuNow() : 0;
     const bool flush_work = !step_gate || HasTableFlushWork();
-    // Sample the deletion counter before the flush: a deletion that lands in the flush window
-    // must keep the GPU path off, not be hidden by the published snapshot.
-    const u64 seen_deleted = GpuPrepDeletedSnapshot();
+    // BB_V2_GPU_FLAT_PREP: the flush publishes its own deletion snapshot (under s.mutex).
     const bool flushed = flush_work ? FlushDirtyTables(false) : false;
-    if (flushed) {
-        // BB_V2_GPU_FLAT_PREP: the published tables now hold every mirror entry the deletion
-        // guard made the compute path avoid (a flush with no work publishes nothing).
-        GpuPrepNoteTablesPublished(seen_deleted);
-    }
     const u64 t3 = counters ? CpuNow() : 0;
     // The barrier is the coarse-coherence contract of Ready writes: a page-table upload or a
     // shader write through the table must be visible before the next draw reads it.
@@ -2305,13 +2311,14 @@ bool SceneMipBiasActive() noexcept {
 ReadyVerifyMiss HarvestVerifyMisses() {
     if (!Available() || !state->control_buffer ||
         state->control_buffer->mapped_data.size() < sizeof(ReadyControlBuffer)) {
+        std::scoped_lock miss_lock{verify_miss_mutex};
         return last_verify_miss;
     }
     State& s = *state;
     s.control_buffer->Invalidate(0, sizeof(ReadyControlBuffer));
     ReadyControlBuffer ctrl{};
     std::memcpy(&ctrl, s.control_buffer->mapped_data.data(), sizeof(ctrl));
-    std::scoped_lock lock{s.mutex};
+    std::scoped_lock lock{s.mutex, verify_miss_mutex};
     const bool new_miss_key =
         ctrl.miss_kind != 0 &&
         (ctrl.miss_kind != last_verify_miss.kind || ctrl.miss_word0 != last_verify_miss.word0 ||
@@ -2532,6 +2539,17 @@ void BumpInvalidationEpochForUnitTest() noexcept {
 }
 
 void PrintSummary(bool final) {
+    std::scoped_lock summary_lock{summary_mutex};
+    // On close the window thread prints and then calls std::_Exit: no Flush()/Finish() may be
+    // recorded from here, but the counters are only meaningful once the GPU has finished the
+    // submissions already in flight. Shutdown() does Finish() and takes the same mutex.
+    if (final && (ShaderV2::ReadyVerifyWanted() || ShaderV2::ReadyGpuFlatPrepVerify()) &&
+        state != nullptr && state->ready && state->scheduler != nullptr) {
+        const u64 sub = state->scheduler->SubmittedTick();
+        if (sub != 0 && state->scheduler->GetWorkSemaphore() != nullptr) {
+            state->scheduler->GetWorkSemaphore()->Wait(sub);
+        }
+    }
     GpuPrepPrintSummary(final);
     if (!ShaderV2::ReadyWanted()) {
         return;
@@ -2549,12 +2567,16 @@ void PrintSummary(bool final) {
                 (unsigned long long)stat_selections_fallback.load(std::memory_order_relaxed),
                 (unsigned long long)rec_fb, (unsigned long long)miss,
                 (unsigned long long)Bindless::ReleaseEpoch());
-    if (miss != 0 && last_verify_miss.kind != 0) {
+    ReadyVerifyMiss verify_miss{};
+    {
+        std::scoped_lock miss_lock{verify_miss_mutex};
+        verify_miss = last_verify_miss;
+    }
+    if (miss != 0 && verify_miss.kind != 0) {
         std::printf("  V2 ready first miss: kind=%u w0=%#x w1=%#x w2=%#x w3=%#x spec=%#x "
                     "push_epoch=%u\n",
-                    last_verify_miss.kind, last_verify_miss.word0, last_verify_miss.word1,
-                    last_verify_miss.word2, last_verify_miss.word3, last_verify_miss.spec_key,
-                    last_verify_miss.push_epoch);
+                    verify_miss.kind, verify_miss.word0, verify_miss.word1, verify_miss.word2,
+                    verify_miss.word3, verify_miss.spec_key, verify_miss.push_epoch);
     }
     if (IndexRequested()) {
         std::printf("  V2 ready T#/S# index: usable=%d entries=%llu/%llu pushed=%llu "

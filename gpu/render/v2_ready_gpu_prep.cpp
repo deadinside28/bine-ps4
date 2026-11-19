@@ -443,19 +443,7 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
     out.plan_id = plan_id;
     out.input = slot;
     out.dispatch_snapshot = 0;
-    out.record_snapshot = 0;
     out.dispatch_tick = 0;
-    return true;
-}
-
-bool GpuPrepNoteRecordState(VideoCore::BufferCache& buffer_cache, GpuPrepDraw& out, u32 epoch,
-                            u32 masks) {
-    if (!GpuPrepAvailable() || !out.enabled) {
-        return false;
-    }
-    // Host-side only: the reference row was built before the dispatch, so the comparison's flag
-    // is already in the input record. This fingerprint only feeds the diagnostics.
-    out.record_snapshot = VerifySnapshot(buffer_cache, epoch, masks);
     return true;
 }
 
