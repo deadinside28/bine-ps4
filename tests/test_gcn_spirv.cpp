@@ -7,6 +7,7 @@
 // typed-buffer and unsupported-memory gates. Vulkan validation runs when SPIRV-Tools is linked.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -6362,6 +6364,9 @@ void TestFrontEndCacheAndTranslateOptions() {
     Expect(BuildProgramPlan(code, plan_uncached, reason, detail, Spirv::Stage::Fragment,
                             &uncached_req_w64),
            "FrontEnd cache off: BuildProgramPlan succeeds");
+    Expect(!uncached_req_w64, "FrontEnd cache off: simple VINTRP program is Wave32-eligible");
+    Expect(plan_req_w64 == uncached_req_w64,
+           "FrontEnd cache: cached and uncached RequiresWave64 agree");
     const Translation uncached_fix = Translate(code, Spirv::Stage::Fragment, opt_fix);
     const Translation uncached_nofix = Translate(code, Spirv::Stage::Fragment, opt_nofix);
     const Translation uncached_w32 = Translate(code, Spirv::Stage::Fragment, opt_w32);
@@ -6379,6 +6384,135 @@ void TestFrontEndCacheAndTranslateOptions() {
     Expect(cached_w32.spirv == uncached_w32.spirv &&
                cached_w32.requires_wave64 == uncached_w32.requires_wave64,
            "FrontEnd cache: bitwise-identical SPIR-V and requires_wave64 for subgroup_size=32");
+
+    // 3. The bounded LRU: the 4097th distinct program evicts the least recently used entry, and
+    //    touching an entry protects it from that eviction.
+    setenv("BB_V2_FRONTEND_CACHE", "1", 1);
+    ResetFrontEndCache();
+    constexpr u32 kFrontEndMaxEntries = 4096; // FrontEndCache::MaxEntries
+    const auto make_distinct = [&](u32 id) {
+        return std::array<u32, 2>{vop1(CvtU32F32, vgpr(id & 0xFFu), (id >> 8) & 0xFFu), EndPgm};
+    };
+    bool filled = true;
+    for (u32 i = 0; i < kFrontEndMaxEntries; ++i) {
+        const auto words = make_distinct(i);
+        const std::shared_ptr<const FrontEnd> fe = AcquireFrontEnd(words);
+        if (!fe->ok) {
+            filled = false;
+            break;
+        }
+    }
+    Expect(filled, "FrontEnd cache LRU: 4096 distinct programs cached");
+    FrontEndCacheStats lru_stats = GetFrontEndCacheStats();
+    ExpectEq(lru_stats.entries, kFrontEndMaxEntries,
+             "FrontEnd cache LRU: entries reach MaxEntries");
+    {
+        const auto words = make_distinct(0);
+        (void)AcquireFrontEnd(words);
+    }
+    ExpectEq(GetFrontEndCacheStats().hits, 1, "FrontEnd cache LRU: touching the oldest entry hits");
+    {
+        const auto words = make_distinct(kFrontEndMaxEntries); // the 4097th distinct program
+        (void)AcquireFrontEnd(words);
+    }
+    lru_stats = GetFrontEndCacheStats();
+    ExpectEq(lru_stats.entries, kFrontEndMaxEntries,
+             "FrontEnd cache LRU: eviction keeps the entry bound");
+    {
+        const auto words = make_distinct(0);
+        (void)AcquireFrontEnd(words);
+    }
+    ExpectEq(GetFrontEndCacheStats().hits, 2,
+             "FrontEnd cache LRU: the recently touched entry survived eviction");
+    {
+        const auto words = make_distinct(1);
+        (void)AcquireFrontEnd(words);
+    }
+    lru_stats = GetFrontEndCacheStats();
+    ExpectEq(lru_stats.misses, kFrontEndMaxEntries + 2,
+             "FrontEnd cache LRU: the least recently used entry was evicted");
+
+    // 4. Concurrent acquisition and translation: one entry per distinct program, every caller
+    //    gets a complete FrontEnd, and hits + misses account for every acquisition.
+    ResetFrontEndCache();
+    constexpr u32 kThreads = 4;
+    constexpr u32 kIterations = 50;
+    constexpr u32 kConcurrentCodes = 4;
+    std::atomic<u32> acquired{0};
+    std::atomic<u32> translated{0};
+    std::atomic<u32> failed{0};
+    TranslateOptions opt_concurrent{};
+    opt_concurrent.subgroup_size = 64;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (u32 t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (u32 i = 0; i < kIterations; ++i) {
+                const auto words = make_distinct((t + i) % kConcurrentCodes);
+                const std::shared_ptr<const FrontEnd> fe = AcquireFrontEnd(words);
+                if (!fe->ok) {
+                    failed.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                acquired.fetch_add(1, std::memory_order_relaxed);
+                if ((i & 1) == 0) {
+                    const Translation out =
+                        Translate(words, Spirv::Stage::Fragment, opt_concurrent);
+                    if (!out.ok) {
+                        failed.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    translated.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    ExpectEq(failed.load(), 0, "FrontEnd cache concurrency: no failed acquisition or translation");
+    ExpectEq(acquired.load(), kThreads * kIterations,
+             "FrontEnd cache concurrency: every acquisition returned a program");
+    ExpectEq(translated.load(), (kThreads * kIterations) / 2,
+             "FrontEnd cache concurrency: every Translate succeeded");
+    const FrontEndCacheStats concurrent = GetFrontEndCacheStats();
+    ExpectEq(concurrent.entries, kConcurrentCodes,
+             "FrontEnd cache concurrency: one entry per distinct program");
+    // Translate also acquires the FrontEnd, so every explicit acquisition and every successful
+    // Translate (each of which takes the same cached entry) counts exactly once.
+    ExpectEq(concurrent.hits + concurrent.misses, kThreads * kIterations + translated.load(),
+             "FrontEnd cache concurrency: one hit or miss per acquisition");
+    Expect(concurrent.misses >= kConcurrentCodes &&
+               concurrent.misses <= kThreads * kConcurrentCodes,
+           "FrontEnd cache concurrency: a bounded number of builds");
+
+    // 5. Translate resolves V# formats on its own copy: the cached FrontEnd plan stays
+    //    unresolved, so a later draw without a fetcher is still refused with buffer_form.
+    ResetFrontEndCache();
+    constexpr u32 BufferLoadFormatXyzw = 0xE00C0000u; // MUBUF, opcode 3, offset 0
+    const u32 mubuf_hi = (4u << 8) | (4u << 16) | (8u << 24); // vdata v4, V# s4:7, soffset s8
+    const std::array<u32, 3> format_code{BufferLoadFormatXyzw, mubuf_hi, EndPgm};
+    const Gcn::Buffer sharp = FormatSharp(14, 7); // 32_32_32_32 float
+    const Plan::BufferFormatFetcher fetch = [&sharp](const Plan::Resource&, Gcn::Buffer& out) {
+        out = sharp;
+        return true;
+    };
+    TranslateOptions opt_formats{};
+    opt_formats.subgroup_size = 64;
+    opt_formats.formats = &fetch;
+    const Translation with_format = Translate(format_code, Spirv::Stage::Fragment, opt_formats);
+    Expect(with_format.ok,
+           "FrontEnd cache: formatted buffer translation with a fetcher succeeds");
+    if (with_format.ok) {
+        Expect(Validate(with_format.spirv),
+               "FrontEnd cache: formatted buffer module validates");
+    }
+    ExpectEq(GetFrontEndCacheStats().entries, 1,
+             "FrontEnd cache: the formatted program is cached");
+    const Translation without_format =
+        Translate(format_code, Spirv::Stage::Fragment, TranslateOptions{});
+    Expect(!without_format.ok && without_format.reason == "buffer_form",
+           "FrontEnd cache: ResolveBufferFormats does not mutate the shared FrontEnd plan");
 
     unsetenv("BB_V2_FRONTEND_CACHE");
     ResetFrontEndCache();
