@@ -18,6 +18,7 @@
 
 namespace VideoCore {
 class Buffer;
+class BufferCache;
 }
 
 namespace Vulkan {
@@ -40,6 +41,13 @@ struct GpuPrepDraw {
     u32 row_id = 0;       ///< row id inside the arena
     u64 rows_base = 0;    ///< BDA of the arena the row id indexes
     u64 reference_bda = 0; ///< verify: the CPU reference row the compute shader compares against
+    /// Verify, normal order (Dispatch before Record): the lookup fingerprint seen by the dispatch
+    /// and the scheduler tick it was recorded in. The record phase notes its own fingerprint and
+    /// the same tick must still be current: only then does the CPU reference row answer the same
+    /// question the compute dispatch asked. Both stay zero when the draw is not verified.
+    u64 dispatch_snapshot = 0;
+    u64 record_snapshot = 0;
+    u64 dispatch_tick = 0;
 };
 
 /// Creates the plan/input/row arenas and the compute pipeline. `ready_set_layout` is Set 2 (the
@@ -95,10 +103,20 @@ void GpuPrepBatchReset(GpuPrepBatch& batch) noexcept;
 void GpuPrepFlushHostRow(u32 row_id, bool multistage);
 [[nodiscard]] u64 GpuPrepRowBda(u64 rows_base, u32 row_id, bool multistage) noexcept;
 
+/// Verify: the layer, bindless-mirror and table state the draw's CPU reference row was resolved
+/// under, and the tick it was recorded in. Recorded only in the host-side draw state: the compute
+/// dispatch compares it with the state it saw and keeps the row out of the comparison when the
+/// two differ. Call it in the record phase, where the compact push's epoch/masks are fixed.
+[[nodiscard]] bool GpuPrepNoteRecordState(VideoCore::BufferCache& buffer_cache, GpuPrepDraw& out,
+                                          u32 epoch, u32 masks);
+
 /// Verify: point this draw's input record at the CPU reference row (built from the same final
 /// push block) the compute shader compares against. Safe after the dispatch was recorded: the
 /// shader reads the input when the command buffer executes, after the host wrote and flushed it.
-[[nodiscard]] bool GpuPrepSetVerifyReference(const Pipeline& pipeline, GpuPrepDraw& out, u64 reference_bda);
+/// The flag is raised only when the dispatch and the reference were recorded in the same tick
+/// with equal lookup fingerprints; a row that raced a publication is drawn but not compared.
+[[nodiscard]] bool GpuPrepSetVerifyReference(const Pipeline& pipeline, u64 current_tick,
+                                             GpuPrepDraw& out, u64 reference_bda);
 
 /// A deleted T#/S# clears a mirror entry without moving the table epoch; the next published
 /// pass restores the guarantee that a GPU lookup cannot miss an entry the CPU reference would

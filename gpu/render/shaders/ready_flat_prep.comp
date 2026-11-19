@@ -33,6 +33,9 @@ layout(push_constant) uniform Push {
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer InputRef { uint words[96]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer PlanRef { uint words[3589]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer RowRef { uint words[]; };
+// Guest words are arbitrary 4-byte addresses: a 64-byte aligned reference here would claim an
+// alignment the page-table reader does not hold.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer WordRef { uint words[]; };
 
 const uint InputStride = 384u;
 const uint PlanStride = 16384u;
@@ -172,12 +175,14 @@ uint GuestWord(uint64_t address, uint page_shift, out bool mapped) {
     }
     mapped = true;
     const uint64_t device = base + (relative & (page_size - 1));
-    RowRef ref = RowRef(device);
+    WordRef ref = WordRef(device);
     return ref.words[0];
 }
 
+// `out` is load-bearing: a GLSL array parameter without it is an `in` copy, so every
+// resolved word stayed in the callee and the callers hashed/published zeros.
 bool ResolveDescriptor(PlanRef plan, uint resolve_word, uint ud[16], uint page_shift,
-                       uint words[8]) {
+                       out uint words[8]) {
     const uint dwords = plan.words[resolve_word + RsDwords];
     const uint mask = plan.words[resolve_word + RsTableMask];
     for (uint i = 0u; i < 8u; ++i) {
@@ -440,9 +445,11 @@ void Main() {
     }
 
     if ((in_flags & InVerifyFlag) != 0u) {
+        atomicAdd(prep_control.words[6], 1u); // verify-flagged invocations
         const uint64_t reference = uint64_t(in_rec.words[InVerifyLo]) |
                                    (uint64_t(in_rec.words[InVerifyHi]) << 32);
         if (reference != 0) {
+            atomicAdd(prep_control.words[7], 1u); // invocations that had a reference row
             memoryBarrierBuffer();
             RowRef expected = RowRef(reference);
             const uint total = row_stride / 4u;

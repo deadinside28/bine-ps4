@@ -473,6 +473,7 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
             BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);
             ctx.ready_index = {};
             ctx.ready_aux_index = {};
+            ctx.gpu_prep = {};
             return false;
         }
         ctx.ready_index = block;
@@ -487,6 +488,7 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
             ctx.ready_index = {};
             ctx.ready_aux_index = {};
             ctx.ready_flat_row = {};
+            ctx.gpu_prep = {};
             return false;
         }
     }
@@ -688,6 +690,10 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.zero_bda_hi = u32(zero >> 32);
     push.table_epoch = V2Ready::PublishedEpoch();
     push.table_masks = V2Ready::PublishedTableMasks();
+    if (ctx.gpu_prep.enabled && ctx.gpu_prep.verify) {
+        V2Ready::GpuPrepNoteRecordState(buffer_cache, ctx.gpu_prep, push.table_epoch,
+                                        push.table_masks);
+    }
     // BB_V2_GPU_FLAT_PREP: a draw whose row the compute shader built needs no CPU index walk or
     // flat-args resolve at all; the compact push block below names its row.
     const bool compact = V2Ready::GpuFlatPrepUsable();
@@ -826,9 +832,9 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
             row_id = ctx.gpu_prep.row_id;
             rows_base = ctx.gpu_prep.rows_base;
         } else if (FillReadyCompactHostRow(pipeline, ctx, push, row_id, rows_base)) {
-            if (verify) {
+            if (verify && gpu_row) {
                 V2Ready::GpuPrepSetVerifyReference(
-                    pipeline, ctx.gpu_prep,
+                    pipeline, scheduler.CurrentTick(), ctx.gpu_prep,
                     V2Ready::GpuPrepRowBda(rows_base, row_id, multistage));
             }
         } else {
@@ -842,6 +848,9 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
         V2ReadyReads::NoteDraw(pipeline, push.vs_ud, push.ps_ud, scheduler.CurrentTick());
         BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);
         V2Ready::NoteReadyDraw(true);
+        // The prep state belongs to this draw: a later draw on the same context (including a
+        // non-Ready one that never runs the gate) must not inherit its dispatch or row.
+        ctx.gpu_prep = {};
         return;
     }
     V2Ready::MarkBoundThisPass();
@@ -874,6 +883,7 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     V2ReadyReads::NoteDraw(pipeline, push.vs_ud, push.ps_ud, scheduler.CurrentTick());
     BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);
     V2Ready::NoteReadyDraw(true);
+    ctx.gpu_prep = {};
 }
 
 void Rasterizer::UpdateReadyMipBias() {
