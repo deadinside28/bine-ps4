@@ -39,6 +39,7 @@
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "render/game_vk_recorder.h"
 #include "core/emulator_settings.h"
 #include "bbport_sections.h"
 #include "cp/command_processor.h"
@@ -763,6 +764,11 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data());
         BbGameAsync::ObserveSubmission(
             dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
+        if (Vulkan::GameVkDirect::Enabled()) {
+            // BB_GAME_VK_DIRECT: the game's DCB writers may have stopped before the buffer's end;
+            // walk and publish the tail of what it submitted.
+            Vulkan::GameVkDirect::OnSubmitGfx(guest_dcb_addr, static_cast<u32>(dcb.size()));
+        }
         BbGnmReady::ObserveSubmission(
             dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the

@@ -43,6 +43,8 @@
 #include "render/vk_draw_pipe.h"
 #include "render/vk_draw_prep.h"
 #include "buffers/buffer_cache.h"
+#include "render/game_vk_execute.h"
+#include "render/game_vk_recorder.h"
 #include "render/rasterizer.h"
 
 namespace BbCp {
@@ -507,6 +509,93 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         if (level.at >= level.end) {
             --walk.top;
             continue;
+        }
+        if (Vulkan::GameVkDirect::VerifyMode()) {
+            // The skipped span's packets are walked normally in verify mode; the walk reaching
+            // its end must leave the registers the recorder predicted.
+            Vulkan::GameVkDirect::VerifyCheck(level.at, regs);
+        }
+        if (Vulkan::GameVkDirect::Enabled() && work.waiting_at != level.at &&
+            !Vulkan::GameVkDirect::VerifyArmed() && (level.at[0] >> 30) == 3) {
+            const Op span_op = Header{level.at[0]}.Opcode();
+            if (span_op == Op::DrawIndex2 || span_op == Op::DrawIndexOffset2 ||
+                span_op == Op::DrawIndexAuto) {
+                Vulkan::GameVkDirect::RecordedSpan span;
+                if (Vulkan::GameVkDirect::TryTakeSpan(GuestPacket(level, level.at),
+                                              u32(level.end - level.at), span)) {
+                    if (Vulkan::GameVkDirect::VerifyMode()) {
+                        // Run the packets normally and compare the walk's registers with the
+                        // delta at the span's end.
+                        Vulkan::GameVkDirect::VerifyArm(span, level.at + span.dwords);
+                        Vulkan::GameVkDirect::ReleaseUnusedSpan(span);
+                    } else if (rasterizer == nullptr) {
+                        Vulkan::GameVkDirect::ReleaseUnusedSpan(span);
+                    } else if (Vulkan::GameVkDirect::TryExecuteSpan(*rasterizer, *this, regs, span)) {
+                        // Replay what the skipped packets would have done besides the draw:
+                        // the draw-preparation checksum, the target-extent hints and, from the
+                        // recorder's delta, the register file, dirty/touched masks and the
+                        // index/instance fields.
+                        const bool hash = rasterizer->GetDrawPreparation().Enabled();
+                        const u32* span_at = level.at;
+                        const u32* const span_end = level.at + span.dwords;
+                        while (span_at < span_end) {
+                            const u32 packet_header = *span_at;
+                            if ((packet_header >> 30) == 2) {
+                                ++span_at;
+                                continue;
+                            }
+                            if ((packet_header >> 30) != 3) {
+                                break;
+                            }
+                            const u32 words = Header{packet_header}.BodyWords();
+                            if (span_at + 1 + words > span_end) {
+                                break;
+                            }
+                            if (hash) {
+                                gfx_reg_checksum =
+                                    HashRegisterPacket(gfx_reg_checksum, span_at, words + 1);
+                            }
+                            if (Header{packet_header}.Opcode() == Op::SetContextReg) {
+                                SetContextRegHints(span_at + 1, words);
+                            }
+                            span_at += 1 + words;
+                        }
+                        for (const auto& [word, value] : span.final_regs_delta) {
+                            if (word >= Gcn::Regs::NumRegs || regs.reg_array[word] == value) {
+                                continue;
+                            }
+                            regs.reg_array[word] = value;
+                            FastMarkWords(pipe_dirty, gfx_touched, word, 1);
+                        }
+                        if (span.has_index_base &&
+                            regs.index_base_address.Address<u64>() != span.final_index_base) {
+                            regs.index_base_address.base_addr_hi = u32(span.final_index_base >> 32);
+                            regs.index_base_address.base_addr_lo = u32(span.final_index_base);
+                            FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtDmaBaseHi, 2);
+                        }
+                        if (span.has_index_type &&
+                            u32(regs.index_buffer_type.index_type) != span.final_index_type) {
+                            regs.index_buffer_type.index_type =
+                                Gcn::IndexType(span.final_index_type);
+                            FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtDmaIndexType, 1);
+                        }
+                        if (span.has_num_instances &&
+                            regs.num_instances.NumInstances() != span.final_num_instances) {
+                            regs.num_instances.num_instances = span.final_num_instances;
+                            FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtNumInstances, 1);
+                        }
+                        if (level.prepared) {
+                            // The skipped draws still own their prepared records.
+                            for (u32 draw = 0; draw < span.draws; ++draw) {
+                                (void)rasterizer->GetDrawPreparation().NextDraw();
+                            }
+                        }
+                        level.at += span.dwords;
+                        level.prev_at = nullptr;
+                        continue;
+                    }
+                }
+            }
         }
         if (fast_mode != CpFastPath::Off) {
             bool handled;

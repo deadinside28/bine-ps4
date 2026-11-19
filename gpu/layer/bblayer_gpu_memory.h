@@ -47,6 +47,13 @@ struct Span {
     std::uint64_t size = 0;
 };
 
+/// A guest range bound in one in-place guest source (BB_GAME_VK_DIRECT's lock-free lookup).
+struct InPlaceBinding {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    std::uint64_t offset = 0;
+    std::uint64_t valid_version = 0; ///< ValidVersion() at the answer; stale when it moved
+};
+
 /// Where a guest range is for the GPU.
 struct Resolution {
     enum class Kind : std::uint8_t {
@@ -113,6 +120,11 @@ public:
     /// one buffer range. Empty when part of it is not direct memory in a source, or it spans
     /// two sources or two mappings that are not contiguous in physical memory.
     std::optional<Span> ResolveInPlace(std::uint64_t va, std::uint64_t size) const;
+
+    /// Lock-free: like ResolveInPlace, but never calls GuestPopulate and never takes write_mutex
+    /// (a game thread asks while recording). False: no single guest source holds the range.
+    [[nodiscard]] bool ResolveInPlaceNoPopulate(std::uint64_t va, std::uint64_t size,
+                                                InPlaceBinding& out) noexcept;
 
     /// The longest start of [va, va + size) that ResolveInPlace would take (its span), or empty
     /// when even va is not in a source.

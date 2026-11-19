@@ -72,6 +72,14 @@ struct GpuPrepDraw {
                               vk::DeviceAddress zero_bda);
 void GpuPrepShutdown() noexcept;
 [[nodiscard]] bool GpuPrepAvailable() noexcept;
+/// BB_GAME_VK_DIRECT: the shared prep compute pipeline and its layout (null while off).
+[[nodiscard]] vk::Pipeline GpuPrepComputePipeline() noexcept;
+[[nodiscard]] vk::PipelineLayout GpuPrepComputeLayout() noexcept;
+/// The BDA of the plan buffer a dispatch's plan id indexes (0 while off).
+[[nodiscard]] u64 GpuPrepPlanBufferBda() noexcept;
+/// GPU thread only: the pipeline's immutable plan id, built on first use. False when the plan
+/// cannot be built (the pipeline's draws then stay on the CPU path).
+[[nodiscard]] bool GpuPrepEnsurePlanId(const Pipeline& pipeline, u32& out_plan_id);
 /// The verify control buffer, or null while the feature is off. Set 2 binding 4 must name it
 /// again whenever the descriptor set is reallocated.
 [[nodiscard]] const VideoCore::Buffer* GpuPrepControlBuffer() noexcept;

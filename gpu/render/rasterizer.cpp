@@ -29,6 +29,11 @@
 #include "render/v2_table.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready.h"
+#include "render/game_vk_recorder.h"
+#include "render/game_vk_prep_arena.h"
+#include "render/game_vk_state.h"
+#include "render/pipeline_rendering_formats.h"
+#include "layer/bblayer_gpu_memory.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_series.h"
@@ -70,6 +75,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         (void)V2Table::Initialize(instance, buffer_cache, scheduler);
     }
     V2Ready::Initialize(instance, scheduler, runtime, buffer_cache);
+    GameVkDirect::RecorderInitialize(instance, scheduler, &BbLayer::GpuMemory::Get());
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     // A program (or fetch shader) that does not look like one yet: the game may have copied it
@@ -180,6 +186,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 Rasterizer::~Rasterizer() {
+    GameVkDirect::RecorderShutdown();
     V2Ready::Shutdown();
 }
 
@@ -370,6 +377,66 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 
 
 
+bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
+    const auto reject = [&span] {
+        GameVkDirect::NoteSpanFailed(true);
+        GameVkDirect::ReleaseUnusedSpan(span);
+        return false;
+    };
+    const GameVkDirect::PublishedPipeline* const published = span.published;
+    if (FrameCapture::Active() || !span.secondary_cmdbuf || published == nullptr ||
+        published->pipeline == nullptr) {
+        return reject();
+    }
+    const auto& regs = Regs();
+    // The display pass is the frame boundary (V2Ready::OnFrameBoundary and the profiler run
+    // there); the game's own recorded draws do not describe it.
+    if ((regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
+        !FilterDrawPasses()) {
+        return reject();
+    }
+    const GraphicsPipeline* const pipeline = published->pipeline;
+    // Resolve the targets and begin the pass exactly as the draw's own path would: the clear,
+    // the layout transitions, the target uploads and the pass contents are the primary's. Only
+    // the draw commands come from the secondary.
+    DrawBindingContext& ctx = W().draw_bindings;
+    ctx = {};
+    PrepareRenderState(pipeline, ctx);
+    const RenderState state = BeginRendering(pipeline, ctx);
+    if (scheduler.SecondaryAborted()) {
+        return reject();
+    }
+    // The secondary was recorded with its own inheritance info; executing it inside this pass
+    // is only legal while the live instance names exactly the same attachments (VUIDs
+    // 06774/06775 for depth/stencil, 06053 for the sample count, 06019 for the colour count).
+    PipelineRenderingFormats live_formats{};
+    if (!FillInheritanceRenderingFormats(instance, pipeline->GetGraphicsKey(), state, live_formats) ||
+        !GameVkDirect::SameRenderingFormats(live_formats, span.formats)) {
+        return reject();
+    }
+    // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
+    // neither of which a render pass instance may hold.
+    scheduler.EndRendering();
+    const vk::DescriptorSet ready_set = span.set2;
+    const std::vector<GameVkDirect::SlotChunk> chunks = span.slot_chunks;
+    scheduler.Record([chunks, ready_set](vk::CommandBuffer cmdbuf) {
+        GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
+    });
+    scheduler.ExecutePreRecordedSecondary(state, span.secondary_cmdbuf);
+    const u64 tick = scheduler.CurrentTick();
+    for (const GameVkDirect::SlotChunk& chunk : chunks) {
+        GameVkDirect::TrackSubmittedRange(chunk.first_slot, chunk.count, tick);
+    }
+    GameVkDirect::RecycleSecondary(span.owner, span.secondary_cmdbuf, tick);
+    // Cleanup of a taken span must not recycle it a second time.
+    span.secondary_cmdbuf = nullptr;
+    span.owner = nullptr;
+    span.slot_chunks.clear();
+    GameVkDirect::RetireCompleted(scheduler);
+    GameVkDirect::NoteSpanExecuted();
+    return true;
+}
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset, u64 ready_inv_epoch,
                             u64 ready_req_seq,
@@ -462,6 +529,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // profile's slices never rotated and never printed.
     if (display_pass) {
         V2Ready::OnFrameBoundary(*this);
+        if (GameVkDirect::Enabled()) {
+            GameVkDirect::RetireCompleted(scheduler);
+            static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+            static std::atomic<u64> frames{0};
+            if (report && (frames.fetch_add(1, std::memory_order_relaxed) % 120) == 0) {
+                GameVkDirect::Report();
+            }
+        }
         if (auto* profiler = GpuProfiler::Get()) {
             profiler->BeginFrame();
         }
@@ -1102,6 +1177,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (scheduler.SecondaryAborted()) {
         DiscardAbortedDrawBindings(ctx);
         return;
+    }
+    // BB_GAME_VK_DIRECT: the game's own GX threads find the Ready pipeline and the pass
+    // environment here. Both are the values the draw was prepared and recorded with: the
+    // handle (and the key the directory names) and the pass constants, sets and table epoch.
+    if (GameVkDirect::Enabled() && pipeline->UsesReady()) {
+        GameVkDirect::NotePublishPipeline(*pipeline, *pipeline, regs);
+        GameVkDirect::PublishDrawEnv(instance, scheduler,
+                                     pipeline_cache.GetProfile().sparse_page_shift,
+                                     ctx.push_data.scene_size, ctx.push_data.motion_param,
+                                     target_scale.data(),
+                                     draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f);
     }
     ph_dynamic.End();
     V2Ready::DrawPhases::Phase ph_census{ready_cpu, V2Ready::PhB_Census};

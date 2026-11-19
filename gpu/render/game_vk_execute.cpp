@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/game_vk_execute.h"
+
+#include <array>
+#include <cstdio>
+#include <vector>
+
+#include "cp/command_processor.h"
+// Defines VK_ENABLE_BETA_EXTENSIONS before Vulkan-Hpp; the raw vulkan_core.h in
+// bblayer_gpu_memory.h must see it first or Vulkan-Hpp fails on the beta enumerants.
+#include "vulkan/vk_common.h"
+#include "layer/bblayer_gpu_memory.h"
+#include "render/bindless.h"
+#include "render/game_vk_recorder.h"
+#include "render/pipeline.h"
+#include "render/rasterizer.h"
+#include "render/scheduler.h"
+#include "render/v2_ready.h"
+#include "render/v2_ready_gpu_prep.h"
+#include "render/vk_frame_capture.h"
+
+namespace Vulkan::GameVkDirect {
+namespace {
+
+/// The registers a span's delta must reproduce when its packets are skipped in Verify mode.
+struct VerifyState {
+    const u32* end = nullptr;
+    std::vector<std::pair<u32, u32>> delta{};
+    bool has_index_base = false;
+    u64 index_base = 0;
+    bool has_index_type = false;
+    u32 index_type = 0;
+    bool has_num_instances = false;
+    u32 num_instances = 1;
+    bool armed = false;
+};
+VerifyState g_verify;
+
+} // namespace
+
+void VerifyArm(const RecordedSpan& span, const u32* end) noexcept {
+    g_verify.end = end;
+    g_verify.delta = span.final_regs_delta;
+    g_verify.has_index_base = span.has_index_base;
+    g_verify.index_base = span.final_index_base;
+    g_verify.has_index_type = span.has_index_type;
+    g_verify.index_type = span.final_index_type;
+    g_verify.has_num_instances = span.has_num_instances;
+    g_verify.num_instances = span.final_num_instances;
+    g_verify.armed = true;
+}
+
+bool VerifyArmed() noexcept {
+    return g_verify.armed;
+}
+
+void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
+    if (!g_verify.armed || at != g_verify.end) {
+        return;
+    }
+    bool mismatch = false;
+    for (const auto& [word, value] : g_verify.delta) {
+        if (word < Gcn::Regs::NumRegs && regs.reg_array[word] != value) {
+            mismatch = true;
+            break;
+        }
+    }
+    if (!mismatch && g_verify.has_index_base &&
+        regs.index_base_address.Address<u64>() != g_verify.index_base) {
+        mismatch = true;
+    }
+    if (!mismatch && g_verify.has_index_type &&
+        u32(regs.index_buffer_type.index_type) != g_verify.index_type) {
+        mismatch = true;
+    }
+    if (!mismatch && g_verify.has_num_instances &&
+        regs.num_instances.NumInstances() != g_verify.num_instances) {
+        mismatch = true;
+    }
+    NoteVerify(mismatch);
+    if (mismatch) {
+        static std::atomic<u32> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("Game VK direct verify: the skipped span's registers differ from the "
+                        "executed walk\n");
+        }
+    }
+    g_verify = {};
+}
+
+bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Regs& regs,
+                    RecordedSpan& span) noexcept {
+    (void)cp;
+    if (FrameCapture::Active() || !span.secondary_cmdbuf || span.published == nullptr ||
+        span.published->pipeline == nullptr) {
+        NoteSpanFailed(true);
+        ReleaseUnusedSpan(span);
+        return false;
+    }
+    if (HashInheritedPassState(regs) != span.expected_inherited_hash ||
+        HashDynamicBaseState(regs) != span.expected_dynamic_base_hash) {
+        NoteSpanFailed(true);
+        ReleaseUnusedSpan(span);
+        return false;
+    }
+    const BbLayer::GpuMemory& memory = BbLayer::GpuMemory::Get();
+    if (memory.ValidVersion() != span.gpu_mem_valid_version ||
+        memory.SourceVersion() != span.gpu_write_seq) {
+        NoteSpanFailed(true);
+        ReleaseUnusedSpan(span);
+        return false;
+    }
+
+    Scheduler& scheduler = rasterizer.GetScheduler();
+    rasterizer.FlushPostThread();
+    rasterizer.DrainDrawPipe();
+    scheduler.PopPendingOperations();
+    if (scheduler.HasCarriedScope()) {
+        NoteSpanFailed(true);
+        ReleaseUnusedSpan(span);
+        return false;
+    }
+    if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync()) {
+        if (!V2Ready::PreparePass(rasterizer)) {
+            NoteSpanFailed(true);
+            ReleaseUnusedSpan(span);
+            return false;
+        }
+    }
+    const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
+    if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
+        span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
+        span.set1 != set1 || span.set2 != V2Ready::Set()) {
+        NoteSpanFailed(true);
+        ReleaseUnusedSpan(span);
+        return false;
+    }
+    return rasterizer.ExecuteGameVkSpan(span);
+}
+
+} // namespace Vulkan::GameVkDirect
