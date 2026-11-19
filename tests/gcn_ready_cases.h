@@ -238,11 +238,124 @@ void TestReadyTypedLoads() {
     generate(1, 0, false, "ready_resource");
 }
 
+namespace {
+/// Whether `id` is the result of an OpBitFieldUExtract with the immediate offset and width the
+/// V#'s num_format field is read with (`bits(v[3], 12, 3)`).
+bool IsNfmtExtract(std::span<const u32> words, u32 id) {
+    for (const SpvOp& op : FindOps(words, spv::Op::OpBitFieldUExtract)) {
+        if (op.count >= 5 && op.operands[1] == id &&
+            ConstantWord(words, op.operands[3]) == 12 &&
+            ConstantWord(words, op.operands[4]) == 3) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `id` is the num_format value: the V# extract, or the typed path's OpSelect over it.
+bool IsNfmtValue(std::span<const u32> words, u32 id) {
+    if (IsNfmtExtract(words, id)) {
+        return true;
+    }
+    for (const SpvOp& op : FindOps(words, spv::Op::OpSelect)) {
+        if (op.count >= 5 && op.operands[1] == id &&
+            (IsNfmtExtract(words, op.operands[3]) || IsNfmtExtract(words, op.operands[4]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The `opcode` instructions (OpIEqual/OpINotEqual: <type> <result> <a> <b>) comparing the
+/// V#'s num_format against the constant `value`.
+u32 CountNfmtCompare(std::span<const u32> words, spv::Op opcode, u64 value) {
+    u32 count = 0;
+    for (const SpvOp& op : FindOps(words, opcode)) {
+        if (op.count >= 4 &&
+            ((ConstantWord(words, op.operands[3]) == value &&
+              IsNfmtValue(words, op.operands[2])) ||
+             (ConstantWord(words, op.operands[2]) == value &&
+              IsNfmtValue(words, op.operands[3])))) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// The `opcode` comparisons against the constant `value` whose other operand is the result of
+/// an OpBitFieldUExtract(offset, width): the V# type guard's `(d3 >> 30 & 3) == 0` must be the
+/// compared value, not a dead extract.
+u32 CountExtractCompare(std::span<const u32> words, spv::Op opcode, u64 offset, u64 width,
+                        u64 value) {
+    std::vector<u32> extracts;
+    for (const SpvOp& op : FindOps(words, spv::Op::OpBitFieldUExtract)) {
+        if (op.count >= 5 && ConstantWord(words, op.operands[3]) == offset &&
+            ConstantWord(words, op.operands[4]) == width) {
+            extracts.push_back(op.operands[1]);
+        }
+    }
+    const auto is_extract = [&](u32 id) {
+        return std::find(extracts.begin(), extracts.end(), id) != extracts.end();
+    };
+    u32 count = 0;
+    for (const SpvOp& op : FindOps(words, opcode)) {
+        if (op.count >= 4 &&
+            ((ConstantWord(words, op.operands[3]) == value &&
+              is_extract(op.operands[2])) ||
+             (ConstantWord(words, op.operands[2]) == value &&
+              is_extract(op.operands[3])))) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// Whether `id` names a 32-bit signed OpTypeInt.
+bool IsSignedInt32(std::span<const u32> words, u32 id) {
+    for (const SpvOp& op : FindOps(words, spv::Op::OpTypeInt)) {
+        if (op.count >= 3 && op.operands[0] == id) {
+            return op.operands[1] == 32 && op.operands[2] == 1;
+        }
+    }
+    return false;
+}
+
+/// The OpIAdd instructions computing `2 * x + 1` in signed 32-bit arithmetic: the SnormNz
+/// numerator, one per component. The page reader's `2 * page + 1` index is unsigned, so the
+/// type separates them.
+u32 CountOddNumerators(std::span<const u32> words) {
+    std::vector<u32> doubled;
+    for (const SpvOp& op : FindOps(words, spv::Op::OpIMul)) {
+        if (op.count >= 4 && IsSignedInt32(words, op.operands[0]) &&
+            (ConstantWord(words, op.operands[2]) == 2 ||
+             ConstantWord(words, op.operands[3]) == 2)) {
+            doubled.push_back(op.operands[1]);
+        }
+    }
+    const auto is_doubled = [&](u32 id) {
+        return std::find(doubled.begin(), doubled.end(), id) != doubled.end();
+    };
+    u32 count = 0;
+    for (const SpvOp& op : FindOps(words, spv::Op::OpIAdd)) {
+        if (op.count < 4 || !IsSignedInt32(words, op.operands[0])) {
+            continue;
+        }
+        const bool one = ConstantWord(words, op.operands[2]) == 1 ||
+                         ConstantWord(words, op.operands[3]) == 1;
+        if (one && (is_doubled(op.operands[2]) || is_doubled(op.operands[3]))) {
+            ++count;
+        }
+    }
+    return count;
+}
+} // namespace
+
 void TestReadyFormattedLoads() {
     // BB_V2_READY_FORMATTED: BUFFER_LOAD_FORMAT_* takes dfmt, nfmt and DST_SEL from word 3 of
     // the V# the draw binds, so a Ready module decodes them at run time through the shared
-    // decoder (override_fmt 0) and the draw's format is not module content. Without the flag the
-    // read stays on the old path; a formatted store and a TFE status word stay there with it.
+    // decoder (override_fmt 0); the selection key still hashes the descriptor's format
+    // (ModuleStageState). Without the flag the read stays on the old path; a formatted store
+    // and a TFE status word stay there with it.
     using namespace GcnV2;
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
     struct Variant {
@@ -343,6 +456,45 @@ void TestReadyFormattedLoads() {
         if (allowed) {
             generate(v, wide, {}, 5); // the wide element read adds the vec reader
         }
+    }
+    // SnormNz (nfmt 6, e.g. a dfmt=10 8_8_8_8 descriptor): the module decodes the descriptor's
+    // format at run time, so it must carry the (2v+1)/max arm for the 8/16-bit widths GCN
+    // defines and must not turn nfmt 6 into zeros. The V# type bits (gcn/sharps.h, bits 30..31)
+    // are part of the readable guard, so a sharp whose type is not a buffer reads zeros.
+    {
+        std::vector<u32> words;
+        Spirv::Error error;
+        const std::vector<GcnInst> insts{access_of(variants[3]), end};
+        const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &on);
+        Expect(ok, "formatted SnormNz load generates: " + error.reason + " " + error.detail);
+        if (ok) {
+            Expect(Validate(words), "formatted SnormNz load validates for Vulkan 1.1");
+            ExpectEq(CountOddNumerators(words), 4,
+                     "the decoder computes (2v+1) for all four components");
+            Expect(CountNfmtCompare(words, spv::Op::OpIEqual, 6) != 0,
+                   "the decoder selects SnormNz on nfmt 6");
+            ExpectEq(CountNfmtCompare(words, spv::Op::OpINotEqual, 6), 0,
+                     "the readable guard no longer refuses nfmt 6");
+            ExpectEq(CountExtractCompare(words, spv::Op::OpIEqual, 30, 2, 0), 1,
+                     "the formatted load compares the V# type bits against zero");
+        }
+    }
+    // A formatted MUBUF with LDS set has no guest address: it must leave the Ready path as a
+    // ready_resource refusal, not fail inside the emitter as buffer_form.
+    {
+        GcnInst lds_access = access_of(variants[3]);
+        lds_access.control.mubuf.lds = 1;
+        const std::vector<GcnInst> insts{lds_access, end};
+        std::vector<u32> words;
+        Spirv::Error error;
+        const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, true, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &on);
+        Expect(!ok && error.reason == "ready_resource" &&
+                   error.detail.find("lds") != std::string::npos,
+               "formatted LDS load refuses as ready_resource");
     }
     // BB_V2_READY_FLAT_ROOTS: the element comes from the CPU-resolved V# address when the pushed
     // row carries one, and keeps the page-table window for everything else.

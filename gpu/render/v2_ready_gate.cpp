@@ -80,7 +80,10 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
     // one_walk 17, flat_roots 18, lane_ops 19, scene_mip_bias 20, allow_motion 21, multistage 22.
     // IndexUsable() also covers the device's push limit, so a run that turns the flag off keeps
     // the old module shape. gpu_flat_prep (23) selects the compact 52-byte push block and the
-    // compute-prepared row; a formatted read's runtime decoder is module content too (24).
+    // compute-prepared row; a formatted read's runtime decoder is module content too (24). The
+    // stage hash itself still carries BufferFormatsState/TableFormatsState (ModuleStageState),
+    // so the Ready selection stays per-format like the non-Ready path even though the values
+    // are decoded from the descriptor at run time.
     const u64 flags = u64(page_shift) | (u64(allow_images) << 8) | (u64(verify) << 9) |
                       (u64(ShaderV2::ReadyPageCacheWanted()) << 10) |
                       (u64(ShaderV2::ReadyCostMode()) << 11) |
