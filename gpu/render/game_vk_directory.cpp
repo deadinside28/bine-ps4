@@ -4,9 +4,19 @@
 
 #include <array>
 #include <cstring>
+#include <type_traits>
 
 namespace Vulkan::GameVkDirect {
+
+static_assert(std::is_trivially_copyable_v<PassEnv>,
+              "the seqlock copies PassEnv as plain bytes");
+static_assert(sizeof(PassEnv) % sizeof(u64) == 0, "PassEnv must be a whole number of words");
+
 namespace {
+
+/// The pass environment as plain 64-bit words: the seqlock's payload must be read and written
+/// atomically, so a non-atomic struct copy is not an option (that would be a formal data race).
+constexpr u32 kPassEnvWords = sizeof(PassEnv) / sizeof(u64);
 
 inline u64 Mix(u64 hash, u64 value) noexcept {
     hash ^= value + 0x9E3779B97F4A7C15ull + (hash << 6) + (hash >> 2);
@@ -40,7 +50,7 @@ struct TemplateSlot {
 
 struct EnvSlot {
     std::atomic<u64> seq{0};
-    PassEnv env{};
+    std::array<std::atomic<u64>, kPassEnvWords> words{};
 };
 
 struct Me {
@@ -48,6 +58,9 @@ struct Me {
     std::array<TemplateSlot, kTemplateSlots> templates{};
     EnvSlot env{};
     std::mutex publish_mutex; ///< publications only; readers take no lock
+    /// Serializes environment writers (the draw recording threads); the seqlock itself assumes
+    /// one writer at a time, and reads stay lock-free.
+    std::mutex env_mutex;
     std::vector<std::unique_ptr<PublishedPipeline>> storage;
     std::atomic<u64> published{0};
     std::atomic<u64> template_count{0};
@@ -69,11 +82,16 @@ void Initialize() noexcept {
         return;
     }
     me.env.seq.store(0, std::memory_order_relaxed);
+    for (std::atomic<u64>& word : me.env.words) {
+        word.store(0, std::memory_order_relaxed);
+    }
 }
 
 void Shutdown() noexcept {
     Me& me = State();
     std::scoped_lock lock{me.publish_mutex};
+    // ReadPassEnv stops here; pipeline lookups rely on the caller not racing the clear below.
+    me.initialized.store(false, std::memory_order_release);
     me.storage.clear();
     for (auto& slot : me.entries) {
         slot.value.store(nullptr, std::memory_order_release);
@@ -84,34 +102,50 @@ void Shutdown() noexcept {
         slot.used.store(0, std::memory_order_release);
         slot.ambiguous.store(0, std::memory_order_release);
     }
-    me.initialized.store(false, std::memory_order_release);
 }
 
 void PublishPassEnv(const PassEnv& env) noexcept {
+    std::array<u64, kPassEnvWords> words{};
+    std::memcpy(words.data(), &env, sizeof(env));
     Me& me = State();
     EnvSlot& slot = me.env;
+    // Seqlock: the odd sequence publishes the payload, the even one commits it. The fences pair
+    // with the reader's acquire fence, so a payload read that observes an unchanged sequence is
+    // the one the writer stored. DrawRecord runs on recording workers, so the writers take a
+    // mutex: a seqlock has exactly one writer at a time.
+    std::scoped_lock lock{me.env_mutex};
     const u64 seq = slot.seq.load(std::memory_order_relaxed);
     slot.seq.store(seq + 1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
-    slot.env = env;
+    for (u32 i = 0; i < kPassEnvWords; ++i) {
+        slot.words[i].store(words[i], std::memory_order_relaxed);
+    }
     std::atomic_thread_fence(std::memory_order_release);
     slot.seq.store(seq + 2, std::memory_order_relaxed);
 }
 
 bool ReadPassEnv(PassEnv& out) noexcept {
     Me& me = State();
+    if (!me.initialized.load(std::memory_order_acquire)) {
+        return false;
+    }
     EnvSlot& slot = me.env;
     for (u32 attempt = 0; attempt < 64; ++attempt) {
         const u64 before = slot.seq.load(std::memory_order_acquire);
         if ((before & 1) != 0) {
-            continue;
+            continue; // a publication is in progress
         }
         if (before == 0) {
             return false;
         }
-        out = slot.env;
+        std::array<u64, kPassEnvWords> words{};
+        for (u32 i = 0; i < kPassEnvWords; ++i) {
+            words[i] = slot.words[i].load(std::memory_order_relaxed);
+        }
+        // Pairs with the writer's release fence; also keeps the payload loads above this point.
         std::atomic_thread_fence(std::memory_order_acquire);
         if (slot.seq.load(std::memory_order_relaxed) == before) {
+            std::memcpy(&out, words.data(), sizeof(out));
             return true;
         }
     }

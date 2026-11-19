@@ -29,22 +29,23 @@ namespace Vulkan::GameVkDirect {
 namespace {
 
 constexpr u32 kChunkSlots = 32;
-constexpr u32 kReturnRing = 256; ///< power of two, one entry per in-flight span of a thread
 constexpr u32 kSpanStripes = 64;
 constexpr u32 kSpansPerStripe = 64;
 
 /// Register word ranges a RENDER_PASS_CONTINUE secondary may not change: the targets, the
-/// target masks, the shader stages a pipeline was built from and the depth clear controls.
-/// Word numbers are the ones the register file uses (gcn/regs_gfx7_check.h).
+/// target masks, the depth view/clear controls, the shader stages a pipeline was built from.
+/// Word numbers are the ones the register file uses (gpu/gcn/regs.cpp).
 struct WordRange {
     u32 first;
     u32 last; ///< exclusive
 };
-constexpr std::array<WordRange, 6> kPassRanges{{
+constexpr std::array<WordRange, 7> kPassRanges{{
+    {0xA000, 0xA006}, ///< DB_RENDER_CONTROL, DB_DEPTH_VIEW, DB_RENDER_OVERRIDE,
+                      ///< DB_HTILE_DATA_BASE
     {0xA010, 0xA019}, ///< DB_* info, addresses, size, slice
     {0xA08E, 0xA090}, ///< CB_TARGET_MASK, CB_SHADER_MASK
-    {0xA200, 0xA204}, ///< DB_RENDER_CONTROL, DB_RENDER_OVERRIDE, CB_COLOR_CONTROL
-    {0xA2D5, 0xA2D8}, ///< VGT_SHADER_STAGES_EN, VGT_LS_HS_CONFIG
+    {0xA200, 0xA204}, ///< DB_DEPTH_CONTROL, CB_COLOR_CONTROL, DB_SHADER_CONTROL
+    {0xA2D5, 0xA2D8}, ///< VGT_SHADER_STAGES_EN, VGT_LS_HS_CONFIG, VGT_GS_VERT_ITEMSIZE
     {0xA318, 0xA390}, ///< CB_COLOR0_BASE..CB_COLOR7_*: targets and their views
     {0xC242, 0xC243}, ///< VGT_PRIMITIVE_TYPE (the pipeline's topology)
 }};
@@ -104,15 +105,19 @@ struct Counters {
 
 Counters g_count;
 std::atomic<bool> g_initialized{false};
-std::atomic<bool> g_shutdown{false};
+/// Set before WaitIdle in RecorderShutdown: no thread may create or touch a context afterwards.
+std::atomic<bool> g_recorder_shutting_down{false};
 std::mutex g_registry_mutex;
-std::vector<struct GameThreadCtx*> g_registry;
 const Instance* g_instance = nullptr;
 Scheduler* g_scheduler = nullptr;
 BbLayer::GpuMemory* g_gpu_memory = nullptr;
 DynamicDeviceCaps g_caps{};
 std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
+/// Bumped on every initialize/shutdown: a context cached in another thread's `t_ctx` from an
+/// older session is never dereferenced after that session's contexts were destroyed.
+std::atomic<u64> g_session{0};
 thread_local GameThreadCtx* t_ctx = nullptr;
+thread_local u64 t_ctx_session = 0;
 
 } // namespace
 
@@ -120,13 +125,13 @@ struct GameThreadCtx {
     std::atomic<bool> live{true};
     vk::UniqueCommandPool pool{};
     std::vector<vk::CommandBuffer> owned{};
-    std::vector<vk::CommandBuffer> free_cmds{};
 
-    std::array<ReturnedCmd, kReturnRing> returned{};
-    std::atomic<u32> return_head{0}; ///< written by the GPU thread
-    std::atomic<u32> return_tail{0}; ///< drained by the owning game thread
-    std::mutex overflow_mutex;
-    std::vector<ReturnedCmd> overflow{};
+    /// Both lists live behind `return_mutex`: the GPU thread (and, on bucket eviction, another
+    /// game thread) only pushes into `returned`; the owner drains it once per span close and
+    /// moves an entry into `free_cmds` only after the scheduler says its tick is free.
+    std::mutex return_mutex;
+    std::vector<ReturnedCmd> returned{};
+    std::vector<vk::CommandBuffer> free_cmds{};
 
     Gcn::Regs shadow{};
     std::array<u64, (Gcn::Regs::NumRegs + 63) / 64> known{};
@@ -186,53 +191,31 @@ struct GameThreadCtx {
 
 namespace {
 
+std::vector<std::unique_ptr<GameThreadCtx>> g_registry;
+
 SpanBucket& BucketOf(u64 start_addr) noexcept {
     return (*g_spans)[u32(start_addr >> 2) & (kSpanStripes - 1)];
 }
 
-/// GPU thread: gives a secondary back to its owner. Never touches the owner's pool.
+/// GPU thread (or a game thread evicting an old span): gives a secondary back to its owner.
+/// Never touches the owner's pool; an entry whose tick is still in flight stays in `returned`.
 void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept {
-    const u32 head = ctx.return_head.load(std::memory_order_relaxed);
-    const u32 tail = ctx.return_tail.load(std::memory_order_acquire);
-    if (head - tail >= kReturnRing) {
-        std::scoped_lock lock{ctx.overflow_mutex};
-        ctx.overflow.push_back(entry);
-        return;
-    }
-    ctx.returned[head & (kReturnRing - 1)] = entry;
-    ctx.return_head.store(head + 1, std::memory_order_release);
+    std::scoped_lock lock{ctx.return_mutex};
+    ctx.returned.push_back(entry);
 }
 
 /// Owning game thread: recycles the secondaries the GPU is done with into the free list.
 void DrainReturned(GameThreadCtx& ctx) noexcept {
-    for (;;) {
-        {
-            std::scoped_lock lock{ctx.overflow_mutex};
-            if (!ctx.overflow.empty()) {
-                for (const ReturnedCmd& entry : ctx.overflow) {
-                    if (entry.retire_tick == 0 ||
-                        (g_scheduler != nullptr && g_scheduler->IsFree(entry.retire_tick))) {
-                        ctx.free_cmds.push_back(entry.cmd);
-                    } else {
-                        ctx.free_cmds.push_back(entry.cmd); // still sorted after the ring
-                    }
-                }
-                ctx.overflow.clear();
-            }
+    std::scoped_lock lock{ctx.return_mutex};
+    for (auto it = ctx.returned.begin(); it != ctx.returned.end();) {
+        // A non-zero tick is a submission: the buffer may be re-recorded only after it finished.
+        if (it->retire_tick != 0 &&
+            (g_scheduler == nullptr || !g_scheduler->IsFree(it->retire_tick))) {
+            ++it;
+            continue;
         }
-        const u32 tail = ctx.return_tail.load(std::memory_order_relaxed);
-        const u32 head = ctx.return_head.load(std::memory_order_acquire);
-        if (tail == head) {
-            return;
-        }
-        const ReturnedCmd& entry = ctx.returned[tail & (kReturnRing - 1)];
-        if (entry.retire_tick != 0 && g_scheduler != nullptr &&
-            !g_scheduler->IsFree(entry.retire_tick)) {
-            // The ring is FIFO in submission order: the next entries cannot be freer.
-            return;
-        }
-        ctx.free_cmds.push_back(entry.cmd);
-        ctx.return_tail.store(tail + 1, std::memory_order_release);
+        ctx.free_cmds.push_back(it->cmd);
+        it = ctx.returned.erase(it);
     }
 }
 
@@ -760,28 +743,40 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
 }
 
 GameThreadCtx* CtxForThread() noexcept {
-    if (!g_initialized.load(std::memory_order_acquire) || g_shutdown.load(std::memory_order_relaxed)) {
+    // `t_ctx` is only valid while the session is alive: RecorderShutdown destroys every context
+    // after WaitIdle, so the shutdown flag must be checked before the pointer is dereferenced.
+    if (!g_initialized.load(std::memory_order_acquire) ||
+        g_recorder_shutting_down.load(std::memory_order_acquire)) {
         return nullptr;
     }
+    const u64 session = g_session.load(std::memory_order_acquire);
     GameThreadCtx* ctx = t_ctx;
-    if (ctx != nullptr && ctx->live.load(std::memory_order_acquire)) {
+    if (ctx != nullptr && t_ctx_session == session &&
+        !g_recorder_shutting_down.load(std::memory_order_acquire) &&
+        ctx->live.load(std::memory_order_acquire)) {
         return ctx;
     }
     std::scoped_lock lock{g_registry_mutex};
-    if (g_instance == nullptr || g_shutdown.load(std::memory_order_relaxed)) {
+    if (g_instance == nullptr || g_recorder_shutting_down.load(std::memory_order_acquire)) {
         return nullptr;
     }
-    ctx = new GameThreadCtx();
+    auto owned = std::make_unique<GameThreadCtx>();
+    ctx = owned.get();
     const vk::CommandPoolCreateInfo pool_info{
         .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
         .queueFamilyIndex = g_instance->GetGraphicsQueueFamilyIndex(),
     };
     auto created = g_instance->GetDevice().createCommandPoolUnique(pool_info);
     ctx->pool = std::move(created.value);
+    // A fresh game thread starts from the CLEAR_STATE defaults with every word treated as seen.
+    // The executor re-checks the inherited pass and dynamic state, not the pipeline's static
+    // registers, so this is only safe while a DCB writes the static state its draws use; an
+    // earlier stream's shadow would be just as much of a guess.
     ctx->shadow.SetDefaults();
     ctx->MarkAllKnown();
-    g_registry.push_back(ctx);
+    g_registry.push_back(std::move(owned));
     t_ctx = ctx;
+    t_ctx_session = g_session.load(std::memory_order_acquire);
     return ctx;
 }
 
@@ -966,27 +961,39 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
         g_spans.reset();
         return;
     }
-    g_shutdown.store(false, std::memory_order_relaxed);
+    g_recorder_shutting_down.store(false, std::memory_order_relaxed);
+    g_session.fetch_add(1, std::memory_order_acq_rel);
     g_initialized.store(true, std::memory_order_release);
     std::printf("Game VK direct: %s, prep + directory ready\n", ModeName());
 }
 
+/// The caller must guarantee that no game's GX or draw/recording thread enters a recorder hook:
+/// WaitIdle below only drains the Vulkan queue, and a context is destroyed as soon as the map is
+/// cleared (the draw pipe/post threads stop when their members are destroyed, after this call).
 void RecorderShutdown() noexcept {
     if (!g_initialized.load(std::memory_order_acquire)) {
         return;
     }
-    g_shutdown.store(true, std::memory_order_release);
+    g_recorder_shutting_down.store(true, std::memory_order_release);
     g_initialized.store(false, std::memory_order_release);
-    Report();
+    // Invalidates every thread's cached `t_ctx` before its context is destroyed.
+    g_session.fetch_add(1, std::memory_order_acq_rel);
     if (g_instance != nullptr) {
         (void)g_instance->GetDevice().waitIdle();
     }
+    Report();
     t_ctx = nullptr;
     {
         std::scoped_lock lock{g_registry_mutex};
-        for (GameThreadCtx* ctx : g_registry) {
-            ctx->live.store(false, std::memory_order_release);
+        if (g_spans) {
             // Every span still in the map was never submitted: the buffers go back to the pool.
+            for (SpanBucket& bucket : *g_spans) {
+                std::scoped_lock spans{bucket.mutex};
+                bucket.spans.clear();
+            }
+        }
+        for (const std::unique_ptr<GameThreadCtx>& ctx : g_registry) {
+            ctx->live.store(false, std::memory_order_release);
             if (ctx->build.cmdbuf) {
                 (void)ctx->build.cmdbuf.reset();
             }
@@ -994,19 +1001,12 @@ void RecorderShutdown() noexcept {
                 DiscardChunk(ctx->build.chunk_first, kChunkSlots);
             }
             ctx->build = {};
-            ctx->free_cmds.clear();
+            // The return/free lists only hold command buffers of this pool; destroying the pool
+            // frees them, and the context goes away with the registry entry just below.
             ctx->owned.clear();
-            ctx->overflow.clear();
-            ctx->return_head.store(0, std::memory_order_relaxed);
-            ctx->return_tail.store(0, std::memory_order_relaxed);
             ctx->pool.reset();
         }
-        if (g_spans) {
-            for (SpanBucket& bucket : *g_spans) {
-                std::scoped_lock spans{bucket.mutex};
-                bucket.spans.clear();
-            }
-        }
+        g_registry.clear();
     }
     Shutdown();
     PrepArenaShutdown();
@@ -1077,6 +1077,11 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
             ctx->walk_cursor = cmdptr;
         }
         ctx->walk_lost = false;
+        // Deliberate: a new DCB is treated as self-contained (the game's DCBs normally open with
+        // the state they use) and must not inherit the previous stream's shadow. The defaults
+        // are a guess; the executor's inherited/dynamic hashes reject a span whose pass state
+        // disagrees, but they do not re-check the pipeline's static registers. Continuing inside
+        // the same DCB keeps the shadow.
         ctx->shadow.SetDefaults();
         ctx->MarkAllKnown();
     }
@@ -1101,6 +1106,8 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
         ctx->dcb = ptr;
         ctx->walk_begin = ptr;
         ctx->walk_end = ptr;
+        // An imported driver's buffer usually continues the same GX stream: keep the shadow when
+        // the cursor already reaches it, reset only for an unrelated buffer (or the first one).
         if (ctx->walk_cursor == 0 || ptr < ctx->walk_cursor || ptr > ctx->walk_cursor + 0x10000) {
             ctx->walk_cursor = ptr;
             ctx->shadow.SetDefaults();
