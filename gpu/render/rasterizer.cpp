@@ -211,10 +211,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // to the recording thread (DrawRecord there); draws FilterDraw handles itself run here.
     const bool pipelined = UseDrawPipe();
     // BB_PASS_RECORD_SKIP: the draw that does not go through SkipDraw below (a filtered,
-    // prepared or post-thread draw, no pool worker) ends an open skip here. Otherwise a drain
-    // waits for the replay worker's 50 ms timeout, or a special draw overtakes the skipped tail.
+    // prepared or post-thread draw) ends an open skip here. Otherwise a drain waits for the
+    // replay worker's 50 ms timeout, or a special draw overtakes the skipped tail. A pass pool
+    // worker is not required: without BB_PASS_POOL=worker|record the marker packet is replayed
+    // by the stage B sequencer in submission order (the target workerless path of
+    // BB_VK_GAME_SECONDARIES=1).
     const bool skip_site = prepared == nullptr && pipelined && FilterDrawPasses() &&
-                           !PostThreadTakes() && PassPool::WorkerEnabled();
+                           !PostThreadTakes();
     if (PassRecord::SkipEnabled() && !skip_site) {
         PassRecord::FlushOpenSkip();
     }
@@ -400,11 +403,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             // pass this draw opens (a pass's slices are captured after binding).
             PassMt::NotePassStart(PassGeneration());
         }
-        FlushForIdleGpu();
-        buffer_cache.NewPacket();
+        // A capture keeps the packet's housekeeping out: Maintain records copies a secondary
+        // cannot hold, and the traps and uploads it consumes are what the inline replay needs.
+        if (!scheduler.InSecondary()) {
+            FlushForIdleGpu();
+            buffer_cache.NewPacket();
+        }
         if (DrawPipe::OnStageB()) {
             FrameCapture::Poll();
             scheduler.PopPendingOperations();
+        }
+        // Deferred work (a dead image, an ordered task) had to run: nothing of this draw may
+        // reach the dead secondary, and no binding of it was made yet.
+        if (scheduler.SecondaryAborted()) {
+            return;
         }
     }
     const auto& regs = Regs();
@@ -434,6 +446,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // target is that frame.
     const bool display_pass = regs.color_buffers[0] &&
                               FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address());
+    // BB_VK_GAME_SECONDARIES: the display draw ends the frame (a ready epoch boundary, a
+    // profiler frame, the capture's own frame boundary). Those are host state a pass tail
+    // recorded into a secondary cannot describe: refuse before any of them runs.
+    if (display_pass && scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::PassBegin);
+        return;
+    }
     // BB_GPU_PROFILE: the display pass is the frame boundary. It used to be NoteFrameStart's
     // job, but that runs only with camera motion (an upscaler), so with BB_UPSCALER=none the
     // profile's slices never rotated and never printed.
@@ -593,6 +612,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                     pipeline->V2Upscale(u32(Shader::SwStage::Fragment)));
         }
     }
+    // BB_VK_GAME_SECONDARIES: resolving the state may have refused the capture (a target change,
+    // a publish). Nothing of this draw may reach the dead secondary, and its bindings must not
+    // outlive it for the inline replay.
+    if (scheduler.SecondaryAborted()) {
+        DiscardAbortedDrawBindings(ctx);
+        return;
+    }
     // BB_SKIP_EMPTY_DRAWS=1 (experiment): a draw without a pixel shader, colour targets or a depth
     // or stencil test writes nothing here (the game's depth decompress and resummarize passes:
     // full-screen, a 16384x16384 area; 1.75 ms a frame on a Steam Deck). Their samples still
@@ -736,6 +762,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             V2Ready::NoteRecordFallback();
         }
     }
+    // BB_VK_GAME_SECONDARIES: a capture holds only Ready draws. A draw that fell back to its
+    // non-Ready twin (or never had the snapshot/vertex pull) would record commands whose
+    // descriptors the secondary's own state does not describe; the pass is replayed inline.
+    if (scheduler.InSecondary() && (!pipeline->UsesReady() || !pipeline->VertexPulled())) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::NonReady);
+        DiscardAbortedDrawBindings(ctx);
+        return;
+    }
     NoteUpscalerDraw(pipeline, ctx);
     ph_gate.End();
     V2Ready::DrawPhases::Phase ph_bind{ready_cpu, V2Ready::PhB_Bind};    const PreparedDraw* draw_prepared = ctx.bind_prepared;
@@ -767,7 +801,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     bool inputs_resolved = ctx.draw_inputs.resolved;
     ctx.draw_inputs.pending = false;
     if (!bound) {
-        read_draw = {};
+        DiscardAbortedDrawBindings(ctx);
+        return;
+    }
+    if (scheduler.SecondaryAborted()) {
+        // Binding refused the capture (a target change, a transfer): nothing more goes in.
+        DiscardAbortedDrawBindings(ctx);
         return;
     }
     ph_bind.End();
@@ -868,6 +907,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 light_targets_resolved = !W().fast_pass_hit;
             }
             begun_state = BeginRendering(pipeline, ctx);
+            // BB_VK_GAME_SECONDARIES: the pass beginning refused the capture (its targets belong
+            // to the primary). Nothing after it (a pass cut, a light capture, an index/vertex
+            // resolve, ScaleToTarget) may run for a draw that is dropped, and the replay must
+            // find the host state as the captured draws did not touch it.
+            if (scheduler.SecondaryAborted()) {
+                DiscardAbortedDrawBindings(ctx);
+                return;
+            }
             CutPendingPassBefore(begun_state);
             // The first draw of a pool pass with the light path on remembers the state the Ready
             // draws after it will reuse (one capture a pass, pass_light.h).
@@ -909,6 +956,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             PassLight::StatsScope light_index{PassLight::Stat::Index};
             ResolveIndexBuffer(index_offset, ctx);
         }
+    }
+    // BB_VK_GAME_SECONDARIES: resolving the index range refused the capture (housekeeping
+    // pending, no read-only answer). The range's bindings belong to the inline replay.
+    if (scheduler.SecondaryAborted()) {
+        DiscardAbortedDrawBindings(ctx);
+        return;
     }
     phase(8);
     read_draw = {};
@@ -966,6 +1019,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (ctx.needs_barrier) {
         runtime.FlushBarriers();
         V2SetSkip::Invalidate();
+        // BB_VK_GAME_SECONDARIES: the barrier refused the capture before spending the runtime's
+        // host-side access state; the inline replay records it again.
+        if (scheduler.SecondaryAborted()) {
+            DiscardAbortedDrawBindings(ctx);
+            return;
+        }
     }
 
     ScaleToTarget(pipeline, ctx);
@@ -1009,8 +1068,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_instance = instance_offset;
+    if (scheduler.SecondaryAborted()) {
+        // A prepare step above (a ready publish, a copy) refused the capture.
+        DiscardAbortedDrawBindings(ctx);
+        return;
+    }
     BeginDraw(pipeline, state, is_indexed,
               regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx);
+    // BB_VK_GAME_SECONDARIES: the bind that BeginDraw records can itself refuse the capture (an
+    // indirect argument guard, an ordered task). The census and the draw below belong to a live
+    // capture only; a dropped draw must leave the bindings to the inline replay.
+    if (scheduler.SecondaryAborted()) {
+        DiscardAbortedDrawBindings(ctx);
+        return;
+    }
     ph_dynamic.End();
     V2Ready::DrawPhases::Phase ph_census{ready_cpu, V2Ready::PhB_Census};
 

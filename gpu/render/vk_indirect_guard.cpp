@@ -122,6 +122,12 @@ IndirectGuard::IndirectGuard(const Instance& instance_, Scheduler& scheduler_)
 IndirectGuard::~IndirectGuard() = default;
 
 std::pair<vk::Buffer, u64> IndirectGuard::CheckArgs(const VideoCore::Buffer& args, u64 offset) {
+    if (scheduler.InSecondary()) {
+        // The guard's barriers and dispatch cannot go into a RENDER_PASS_CONTINUE secondary;
+        // the unchecked arguments go through, and the whole capture is replayed inline.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Ordered);
+        return {args.Handle(), offset};
+    }
     // A storage binding starts at a multiple of the device's alignment: the arguments are
     // `first` dwords into it.
     const u64 alignment = instance.StorageMinAlignment();
@@ -173,6 +179,10 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckArgs(const VideoCore::Buffer& arg
 
 std::pair<vk::Buffer, u64> IndirectGuard::CheckDrawArgs(const VideoCore::Buffer& args, u64 offset,
                                                         u32 stride, u32 num_draws, bool indexed) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Ordered);
+        return {args.Handle(), offset};
+    }
     const u32 words = indexed ? 5 : 4;
     num_draws = std::max(1u, std::min(num_draws, NumDrawSlots));
     const u64 alignment = instance.StorageMinAlignment();

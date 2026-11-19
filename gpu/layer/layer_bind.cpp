@@ -948,6 +948,63 @@ bool BufferCache::LayerWatchable(u64 block) {
     return !(prot & 0x2) || vma_end >= address + block_size;
 }
 
+bool BufferCache::HasPendingMaintenanceForSecondary() const {
+    // The epochs move under the pool's cache lock (NewPacket, Maintain), and so do the layer's
+    // flags (PrepareBindingLookups, LayerProcessTraps): read them with it. In the workerless
+    // target configuration the lock is empty and this thread is the only writer.
+    const auto pool_lock = PoolLock();
+    // The per-packet housekeeping (unmaps, demotions, asset imports, late writes) runs before a
+    // binding and records copies: a capture cannot hold them.
+    if (maintained_epoch != packet_epoch) {
+        return true;
+    }
+    if (!LayerActive()) {
+        return false;
+    }
+    // The layer's queued work, in the order PrepareBindingLookups consumes it. Every flag is
+    // cleared only by the step that records its commands, so a set flag means "not safe here".
+    return layer_cpu_written_pending.load(std::memory_order_acquire) ||
+           layer_uploads_pending.load(std::memory_order_acquire) ||
+           unmaps_pending.load(std::memory_order_acquire) ||
+           ready_map_pending.load(std::memory_order_acquire) ||
+           ready_pagetable_dirty.load(std::memory_order_acquire) || LayerHasPendingTraps();
+}
+
+std::optional<std::pair<const Buffer*, u64>> BufferCache::TryObtainReadOnly(VAddr address, u32 size) {
+    // The maintenance flags and the cache epochs move under this lock (PrepareBindingLookups and
+    // LayerBind read them with it): read them, the GPU-written set and Resolve in one critical
+    // section, or housekeeping queued between a check and the binding would be left to the
+    // inline replay while the capture already relied on the range being clean.
+    const auto pool_lock = PoolLock();
+    if (size == 0 || !LayerMode() || HasPendingMaintenanceForSecondary() ||
+        IsRegionGpuModified(address, size)) {
+        return std::nullopt;
+    }
+    using Kind = BbLayer::Resolution::Kind;
+    const auto resolution = Layer().Resolve(address, size);
+    const u64 first = address >> block_shift;
+    const u64 end = ((address + size - 1) >> block_shift) + 1;
+    if (resolution.kind == Kind::Mirror) {
+        // Every block of the range is current in the mirror (Resolve). A volatile block would
+        // need the per-binding refresh, a CPU write the tracker saw has not been uploaded yet,
+        // and the verify mode compares (and re-copies) on every binding.
+        if (resolution.span.source == nullptr || resolution.span.source->owner == nullptr ||
+            layer_volatile.Overlaps(first, end) || LayerVerifyOn() ||
+            memory_tracker->IsRegionCpuModified(address, size)) {
+            return std::nullopt;
+        }
+        const auto* mirror = static_cast<const Buffer*>(resolution.span.source->owner);
+        return std::pair<const Buffer*, u64>{mirror, mirror->Offset(address)};
+    }
+    if (resolution.kind == Kind::InPlace) {
+        // Whole in one guest chunk (Resolve): the lookup takes its per-thread memo and makes the
+        // chunk's buffer wrapper if it is the first binding; it moves no block, sets no trap and
+        // records no command.
+        return LayerInPlace(address, size, true);
+    }
+    return std::nullopt;
+}
+
 void BufferCache::LayerRefreshWatched(u64 block) {
     // The CPU wrote it (a trap hit): uploaded again before the next binding over it (the bound
     // path's SynchronizeMemory; paged bindings: LayerFlushUploads), the trap set again for its

@@ -25,14 +25,12 @@ struct Count {
     std::atomic<u64> draws{0};
     std::atomic<u64> refused{0};
     std::atomic<u64> aborted{0};
-    std::atomic<u64> unreported{0};
 
     void Reset() {
         passes.store(0, std::memory_order_relaxed);
         draws.store(0, std::memory_order_relaxed);
         refused.store(0, std::memory_order_relaxed);
         aborted.store(0, std::memory_order_relaxed);
-        unreported.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -51,6 +49,8 @@ const char* ReasonName(AbortReason reason) noexcept {
     case AbortReason::PendingOps: return "pending ops";
     case AbortReason::Ordered: return "ordered task";
     case AbortReason::Transfer: return "transfer";
+    case AbortReason::Query: return "occlusion query";
+    case AbortReason::NonReady: return "non-ready twin";
     case AbortReason::Count: break;
     }
     return "?";
@@ -121,8 +121,7 @@ Counters Snapshot() {
     return {g_count.passes.load(std::memory_order_relaxed),
             g_count.draws.load(std::memory_order_relaxed),
             g_count.refused.load(std::memory_order_relaxed),
-            g_count.aborted.load(std::memory_order_relaxed),
-            g_count.unreported.load(std::memory_order_relaxed)};
+            g_count.aborted.load(std::memory_order_relaxed)};
 }
 
 void Report() {
@@ -134,11 +133,9 @@ void Report() {
         return;
     }
     g_count.Reset();
-    std::printf("Vk game secondaries: %llu passes, %llu draws, %llu refused, %llu aborted, "
-                "%llu pool waits\n",
+    std::printf("Vk game secondaries: %llu passes, %llu draws, %llu refused, %llu aborted\n",
                 (unsigned long long)before.passes, (unsigned long long)before.draws,
-                (unsigned long long)before.refused, (unsigned long long)before.aborted,
-                (unsigned long long)before.unreported);
+                (unsigned long long)before.refused, (unsigned long long)before.aborted);
     if (before.aborted != 0) {
         std::printf("  Vk game secondaries aborts:");
         for (size_t i = 0; i < g_aborts.size(); ++i) {
@@ -168,6 +165,9 @@ bool Begin(Scheduler& scheduler, const Instance& instance,
     const vk::CommandBuffer buffer = recorder->pool->Commit();
     recorder->buffer = buffer;
     recorder->formats = formats;
+    // The struct's pointers must name the recorder's own storage, not the caller's stack
+    // (PipelineRenderingFormats::operator= rebinds them; said out loud for the AMD chain).
+    recorder->formats.sample_counts.pColorAttachmentSamples = recorder->formats.color_samples.data();
     recorder->rendering = recorder->formats.InheritanceRenderingInfo({});
     recorder->inheritance = vk::CommandBufferInheritanceInfo{};
     recorder->inheritance.renderPass = nullptr;
@@ -208,7 +208,8 @@ bool Execute(Scheduler& scheduler, const RenderState& primary_state, u32 draws) 
     if (!ok) {
         // The recording holds a command a RENDER_PASS_CONTINUE secondary cannot contain: drop
         // it (the buffer was never submitted) and let the caller replay the pass inline.
-        (void)buffer.end();
+        // Reset, not end: a secondary with illegal commands can fail to end.
+        (void)buffer.reset();
         recorder->pool->Release(buffer);
         g_count.aborted.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -236,7 +237,8 @@ void Abort(Scheduler& scheduler, const RenderState& primary_state) {
     (void)scheduler.EndSecondary(primary_state);
     const vk::CommandBuffer buffer = recorder->buffer;
     recorder->buffer = vk::CommandBuffer{};
-    (void)buffer.end();
+    // Reset: the buffer holds commands a secondary may not end with (the abort's reason).
+    (void)buffer.reset();
     recorder->pool->Release(buffer);
     g_count.aborted.fetch_add(1, std::memory_order_relaxed);
 }
@@ -245,6 +247,9 @@ void ReleaseScheduler(const Scheduler& scheduler) {
     std::scoped_lock lock{g_mutex};
     for (auto it = g_recorders.begin(); it != g_recorders.end();) {
         if ((*it)->scheduler == &scheduler) {
+            // The scheduler's threads stopped: a capture still open means a Begin without its
+            // Execute/Abort, and the buffer's pool is about to die under it.
+            ASSERT_MSG(!(*it)->recording, "a secondary capture outlived its scheduler");
             if (tls_recorder == it->get()) {
                 tls_recorder = nullptr;
             }

@@ -32,7 +32,6 @@ struct Counters {
     std::uint64_t draws{0};        ///< draws in them
     std::uint64_t refused{0};      ///< passes whose preflight refused the secondary
     std::uint64_t aborted{0};      ///< captures discarded after an illegal command
-    std::uint64_t unreported{0};   ///< buffers that could not be recorded again after a tick
 };
 [[nodiscard]] Counters Snapshot();
 /// Prints one window's counters when the feature is on (PassRecord::Report's window).
@@ -68,6 +67,8 @@ enum class AbortReason : u32 {
     PendingOps,  ///< deferred operations (dead images/buffers) had to run
     Ordered,     ///< an ordered task (a copy or a fence signal)
     Transfer,    ///< a buffer/image transfer or a barrier inside the pass
+    Query,       ///< an occlusion query command (begin/end/reset/resolve) inside the pass
+    NonReady,    ///< a draw fell back to its non-Ready twin (no V# snapshot for it)
     Count,
 };
 
