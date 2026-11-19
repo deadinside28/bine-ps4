@@ -173,6 +173,17 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
                 }
             }
         }
+        // The motion variant of a vertex program names the V#s whose size says whether a draw of
+        // it wants object motion (the admission resolves them from the draw's user data).
+        const bool motion_variant = vertex != nullptr && vertex->motion_vectors;
+        std::vector<ShaderV2::DescriptorBinding> vertex_sharps;
+        if (motion_variant && info.sw_stage == Shader::SwStage::Vertex) {
+            for (const auto& descriptor : module->descriptors) {
+                if (descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+                    vertex_sharps.push_back(descriptor);
+                }
+            }
+        }
         const bool published_new = BbGnmReady::PublishReadyStage({
             .pgm_addr = publish_addr,
             .pgm_hash = info.pgm_hash,
@@ -196,6 +207,8 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
             .mrt_mask = eff_mrt,
             .fetch = fetch,
             .resources = module->ready_resources,
+            .vertex_sharps = vertex_sharps,
+            .vertex_sharps_known = motion_variant && info.sw_stage == Shader::SwStage::Vertex,
         });
         // A genuinely new variant (a republish of one the table already holds is not): a plain
         // pipeline remembered before it may now find the admission open (pipeline_plain_upgrade.h).

@@ -240,6 +240,26 @@ void ClearMotionGapFormats(const u32 mrt_mask, const bool motion,
     }
 }
 
+void FillMotionTarget(GraphicsPipelineKey& key) {
+    constexpr u32 mv = Shader::MotionVectors::Output;
+    key.motion_vectors = 1;
+    key.mrt_mask |= 1u << mv;
+    key.num_color_attachments = mv + 1;
+    // The targets between the ones the fragment stage writes and the motion attachment are
+    // bound in the registers but not exported: their formats were filled before and would make
+    // the pipeline declare a format for an attachment the draw leaves null
+    // (VUID-vkCmdDrawIndexed-dynamicRenderingUnusedAttachments-08912).
+    ClearMotionGapFormats(key.mrt_mask, true, key.color_buffers);
+    auto& color_buffer = key.color_buffers[mv];
+    // R32G32_UINT: the vector as two halves, the depth with the "written" flag in its sign
+    // (8 bytes a pixel of the G-buffer instead of 16: EmitFragmentMotion).
+    color_buffer.data_format = Gcn::DataFormat::Format32_32;
+    color_buffer.num_format = Gcn::NumberFormat::Uint;
+    color_buffer.swizzle = Gcn::IdentityMapping;
+    key.write_masks[mv] = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG;
+    key.color_samples[mv] = 1;
+}
+
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata) {
     SavePipeline(key, sdata, 1, fmt::format("c_{:#018x}", key.value));
 }

@@ -12,6 +12,7 @@
 
 #include "common/types.h"
 #include "render/pipeline.h"
+#include "resources/ready_vs_motion.h"
 #include "shim/gnm_state.h"
 
 namespace Vulkan::ReadyKeyShadow {
@@ -55,14 +56,38 @@ struct RecordKey {
     u32 published = 0;
     /// Of those, the stages whose published variant is Ready.
     u32 published_ready = 0;
+    /// The admission names both a motion and a plain variant of the vertex program (or only a
+    /// motion fragment): the record cannot tell which one the draw used.
+    bool motion_unknown = false;
     bool valid = false;
 };
+
+/// PipelineCache::MotionPossible evaluated on the record: Unknown when the fold did not track the
+/// stage enable (the plain-VS test needs it).
+enum class MotionPossibility : u8 { No = 0, Yes = 1, Unknown = 2 };
+[[nodiscard]] MotionPossibility MotionPossibleOf(const BbGnmShadow::PassDraw& draw);
+
+/// Whether the draw is a motion draw, from what the admission slot lists: `vs_motion`/`vs_plain`
+/// count the vertex entries of each kind, `other_motion` the motion entries of other stages.
+/// `unknown` marks the draws the record cannot name (they keep motion_vectors set and stay out
+/// of the light replay).
+struct MotionResolution {
+    bool want = false;
+    bool unknown = false;
+};
+[[nodiscard]] MotionResolution ResolveMotion(MotionPossibility possible, u32 vs_motion,
+                                             u32 vs_plain, u32 other_motion,
+                                             BbResources::VsMotionBuf vs_motion_buf);
 
 /// The draw conditions a record can name for the pair gate's variant class: the primitive type,
 /// the presence of a fragment program, an indirect draw. Motion is stage B's selection (it reads
 /// the vertex stage's V# buffers) and has no field in the record, so the publication keeps it
 /// apart and a record lookup prefers the non-motion variant.
 [[nodiscard]] u32 ConditionsOfDraw(const BbGnmShadow::PassDraw& draw);
+
+/// The host's mixed sample-count support (Instance::IsMixedAnySamplesSupported/DepthSamples): the
+/// shadow has no instance, and the key's sample counts depend on it.
+void SetSampleCaps(bool mixed_any, bool mixed_depth);
 
 /// Fold thread: assembles the key of a recorded draw. `draw` is the published record, its packet
 /// and submission identify the admission slot. Returns an invalid key when the draw has no

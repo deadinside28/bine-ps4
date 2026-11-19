@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
 #include <cstdio>
@@ -32,12 +33,18 @@
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/mod_params.h"
 #include "shader/info.h"
+#include "shader/runtime_info.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_settings.h"
 
 extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan::ReadyKeyShadow {
 namespace {
+
+// Host sample-mixing capabilities (Rasterizer publishes them); true until it does.
+std::atomic<bool> sample_caps_any{true};
+std::atomic<bool> sample_caps_depth{true};
 
 #if !defined(__x86_64__) && !defined(_M_X64)
 inline std::uint64_t __rdtsc() {
@@ -178,6 +185,11 @@ u32 ConditionsOfDraw(const BbGnmShadow::PassDraw& draw) {
     return conditions;
 }
 
+void SetSampleCaps(bool mixed_any, bool mixed_depth) {
+    sample_caps_any.store(mixed_any, std::memory_order_relaxed);
+    sample_caps_depth.store(mixed_depth, std::memory_order_relaxed);
+}
+
 bool Enabled() {
     static const bool on = EnabledOnce();
     return on;
@@ -185,6 +197,64 @@ bool Enabled() {
 
 const char* FieldName(u32 index) {
     return index < KfCount ? kFieldNames[index] : "?";
+}
+
+MotionPossibility MotionPossibleOf(const BbGnmShadow::PassDraw& draw) {
+    // PipelineCache::MotionPossible, term by term, on the words the fold tracked.
+    if (!draw.stage_enable_known) {
+        return MotionPossibility::Unknown;
+    }
+    if (Shader::MotionVectors::positions_address == 0 ||
+        BbSettings::IsSpatial(BbSettings::Get().upscaler.load(std::memory_order_relaxed)) ||
+        draw.stage_enable != u32(Gcn::ShaderStageEnable::VgtStages::Vs) ||
+        ColorTarget(draw, Shader::MotionVectors::Output)) {
+        return MotionPossibility::No;
+    }
+    const auto color_control = FromWord<Gcn::ColorControl>(draw.color_control);
+    const bool color_disabled = color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const auto target_mask = Gcn::ColorBufferMask{draw.color_mask};
+    u32 num_bound = 0;
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        num_bound += !color_disabled && static_cast<bool>(ColorTarget(draw, cb)) &&
+                     target_mask.GetMask(cb) != 0;
+    }
+    const Gcn::DepthBuffer db = DepthTarget(draw);
+    const auto clipper = FromWord<Gcn::ClipperControl>(draw.raster[0]);
+    const bool clip_disabled =
+        clipper.clip_disable || Gcn::PrimitiveType(draw.primitive) == Gcn::PrimitiveType::RectList;
+    return num_bound >= 5 && db.DepthValid() && db.NumSamples() == 1 && !clip_disabled
+               ? MotionPossibility::Yes
+               : MotionPossibility::No;
+}
+
+MotionResolution ResolveMotion(MotionPossibility possible, u32 vs_motion, u32 vs_plain,
+                               u32 other_motion, BbResources::VsMotionBuf vs_motion_buf) {
+    static const bool all_motion = bb_env_on("BB_OBJECT_MOTION_ALL");
+    MotionResolution out;
+    if (possible == MotionPossibility::No) {
+        return out; // a draw outside the G-buffer layout is plain whatever the slot lists
+    }
+    if (vs_motion != 0 && vs_plain == 0) {
+        out.want = true;
+    } else if (vs_motion != 0) {
+        // Both twins admitted: the vertex stage's skeleton V# is the draw's own answer.
+        if (all_motion || vs_motion_buf == BbResources::VsMotionBuf::Yes) {
+            out.want = true;
+        } else if (vs_motion_buf == BbResources::VsMotionBuf::Unknown) {
+            out.want = true;
+            out.unknown = true; // refused by the light replay: only the truly unknown ones
+        }
+    } else if (vs_plain == 0 && other_motion != 0) {
+        out.want = true;
+        out.unknown = true; // a motion fragment alone does not say which vertex variant drew it
+    }
+    // The registers were not trusted to say Yes: an Unknown possibility cannot make a plain
+    // twin pair certain.
+    if (possible == MotionPossibility::Unknown && vs_motion != 0 && vs_plain != 0) {
+        out.want = true;
+        out.unknown = true;
+    }
+    return out;
 }
 
 RecordKey Build(const BbGnmShadow::PassDraw& draw) {
@@ -202,35 +272,61 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     // compiled for. Only immutable publications are read here, never the shared program info.
     std::array<BbGnmReady::AdmittedStageInfo, 16> stages{};
     u32 stage_count = 0;
-    if (!BbGnmReady::PublishedDrawStages(draw.packet, draw.stamp, stages, stage_count)) {
+    BbResources::VsMotionBuf vs_motion_buf = BbResources::VsMotionBuf::Unknown;
+    if (!BbGnmReady::PublishedDrawStages(draw.packet, draw.stamp, stages, stage_count,
+                                         &vs_motion_buf)) {
         counters.build_cycles += __rdtsc() - t0;
         return out;
     }
-    // One variant per stage. The admission can name several (a state or a pulled/plain pair);
-    // stage B's ReadyVertexModule takes the pulled variant when there is one, so prefer it here
-    // instead of letting the last published entry win.
+    // One variant per stage. The admission can name several (a state or a pulled/plain pair, a
+    // motion and a plain twin); stage B's ReadyVertexModule takes the pulled variant when there
+    // is one, so prefer it here instead of letting the last published entry win.
     std::array<u32, MaxShaderStages> chosen{};
     std::array<bool, MaxShaderStages> has_chosen{};
-    bool any_motion = false;
+    // The slot lists every variant admitted for the program, the motion one and the plain one
+    // alike (the same animated vertex program draws shadow/depth passes and the G-buffer), so a
+    // flag on one entry does not make the draw a motion draw. The registers decide first
+    // (MotionPossible: no draw outside the G-buffer layout can carry motion), the vertex stage's
+    // skeleton V# second (MotionWanted); see ResolveMotion.
+    u32 vs_motion = 0, vs_plain = 0, other_motion = 0;
     for (u32 i = 0; i < stage_count; ++i) {
-        any_motion |= (stages[i].flags & BbGnmReady::kStageMotion) != 0;
+        const bool entry_motion = (stages[i].flags & BbGnmReady::kStageMotion) != 0;
+        if (stages[i].sw_stage == u32(Shader::SwStage::Vertex)) {
+            ++(entry_motion ? vs_motion : vs_plain);
+        } else {
+            other_motion += entry_motion;
+        }
+    }
+    const MotionResolution motion = ResolveMotion(
+        MotionPossibleOf(draw), vs_motion, vs_plain, other_motion, vs_motion_buf);
+    out.motion_unknown = motion.unknown;
+    const bool any_motion = motion.want && !motion.unknown;
+    for (u32 i = 0; i < stage_count; ++i) {
         const u32 sw_stage = stages[i].sw_stage;
         if (sw_stage >= MaxShaderStages) {
             continue;
         }
-        const bool pulled = (stages[i].flags & BbGnmReady::kStageVertexPulled) != 0;
-        const bool chosen_pulled =
-            has_chosen[sw_stage] &&
-            (stages[chosen[sw_stage]].flags & BbGnmReady::kStageVertexPulled) != 0;
-        if (!has_chosen[sw_stage] || (pulled && !chosen_pulled)) {
+        const auto rank = [&](u32 index) {
+            const u32 flags = stages[index].flags;
+            // A resolved draw takes the entries of its own motion class first (their stage state
+            // and MRT mask are the ones stage B compiled for it), the pulled variant within.
+            const bool class_match =
+                motion.unknown || ((flags & BbGnmReady::kStageMotion) != 0) == motion.want;
+            return (class_match ? 2u : 0u) | ((flags & BbGnmReady::kStageVertexPulled) != 0 ? 1u : 0u);
+        };
+        if (!has_chosen[sw_stage] || rank(i) > rank(chosen[sw_stage])) {
             chosen[sw_stage] = i;
             has_chosen[sw_stage] = true;
         }
     }
-    if (any_motion) {
+    // The mask and the target are filled below, once the register targets are known.
+    if (any_motion || out.motion_unknown) {
         out.key.motion_vectors = 1;
     }
-    const u32 conditions = ConditionsOfDraw(draw);
+    // A motion draw names the motion variant of its programs: the publication keeps the motion and
+    // the plain variant of one program apart, and the plain one would give another stage hash.
+    const u32 conditions =
+        ConditionsOfDraw(draw) | (any_motion ? BbGnmReady::kChosenMotion : 0u);
     std::array<bool, MaxShaderStages> from_publication{};
     for (u32 sw_stage = 0; sw_stage < MaxShaderStages; ++sw_stage) {
         if (!has_chosen[sw_stage]) {
@@ -430,6 +526,12 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
         out.key.color_samples[cb] = color_samples;
         out.key.num_samples = std::max(out.key.num_samples, color_samples);
     }
+    // The motion attachment is the upscaler's selection on stage B, not a register, but the key it
+    // compiled carries the synthetic target: without it the pipeline lookup (a byte compare)
+    // never finds a motion draw's pipeline.
+    if (any_motion) {
+        PipelineStore::FillMotionTarget(out.key);
+    }
     out.known |= KfColorTargets | KfBlendControls | KfWriteMasks;
     // The mixed-sample device fixup is the one thing in the sample counts the record cannot know:
     // it applies only when the targets disagree with each other or with the depth buffer.
@@ -437,9 +539,16 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
         (uniform_color_samples && color_samples == out.key.depth_samples)) {
         out.known |= KfSamples;
     }
-    if (color_samples != 0 && !uniform_color_samples) {
-        out.key.color_samples.fill(out.key.depth_samples);
-        out.key.num_samples = out.key.depth_samples;
+    if (color_samples != 0) {
+        // The device fixup of PipelineCache::RefreshGraphicsKey, with the capabilities the
+        // rasterizer published (the shadow has no instance).
+        const bool depth_mismatch = db_enabled && color_samples != out.key.depth_samples;
+        if ((!uniform_color_samples && !sample_caps_any.load(std::memory_order_relaxed)) ||
+            (uniform_color_samples && depth_mismatch &&
+             !sample_caps_depth.load(std::memory_order_relaxed))) {
+            out.key.color_samples.fill(out.key.depth_samples);
+            out.key.num_samples = out.key.depth_samples;
+        }
     }
 
     // The motion attachment is the upscaler's selection on stage B (a vertex buffer shape rule),

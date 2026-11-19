@@ -58,7 +58,11 @@ typedef enum FfxVkPortableContextFlagBits {
     FFX_VK_PORTABLE_CONTEXT_DEPTH_INFINITE = 1u << 4,
     FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE = 1u << 5,
     FFX_VK_PORTABLE_CONTEXT_DYNAMIC_RESOLUTION = 1u << 6,
-    FFX_VK_PORTABLE_CONTEXT_DEBUG_CHECKING = 1u << 7
+    FFX_VK_PORTABLE_CONTEXT_DEBUG_CHECKING = 1u << 7,
+    /* Frame generation only: the optical-flow pass is never dispatched; the flow vector and the
+     * scene-change image stay cleared (zero flow, no scene change), so interpolation follows the
+     * game's motion vectors and depth. Ignored by the upscaler and by FSR 4. */
+    FFX_VK_PORTABLE_CONTEXT_NO_OPTICAL_FLOW = 1u << 8
 } FfxVkPortableContextFlagBits;
 
 typedef enum FfxVkPortableValidationIssueBits {
