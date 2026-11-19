@@ -75,3 +75,71 @@ vk::CommandBuffer CommandPool::Commit() {
 }
 
 } // namespace Vulkan
+
+namespace Vulkan {
+
+SecondaryCommandPool::SecondaryCommandPool(const Instance& instance_, Semaphore* timeline_)
+    : instance{instance_}, timeline{timeline_} {
+    const vk::Device device = instance.GetDevice();
+    auto [result, created] = device.createCommandPoolUnique({
+        .flags = vk::CommandPoolCreateFlagBits::eTransient |
+                 vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+        .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+    });
+    ASSERT_MSG(result == vk::Result::eSuccess, "secondary command pool: {}",
+               vk::to_string(result));
+    pool = std::move(created);
+    SetObjectName(device, *pool, "SecondaryCommandPool");
+}
+
+SecondaryCommandPool::~SecondaryCommandPool() = default;
+
+void SecondaryCommandPool::Grow() {
+    std::array<vk::CommandBuffer, GrowBy> buffers;
+    const vk::CommandBufferAllocateInfo info{
+        .commandPool = *pool,
+        .level = vk::CommandBufferLevel::eSecondary,
+        .commandBufferCount = GrowBy,
+    };
+    const vk::Device device = instance.GetDevice();
+    ASSERT(device.allocateCommandBuffers(&info, buffers.data()) == vk::Result::eSuccess);
+    for (const vk::CommandBuffer buffer : buffers) {
+        SetObjectName(device, buffer, "SecondaryCommandPool: Command Buffer {}", entries.size());
+        entries.push_back({buffer, 0, true});
+    }
+}
+
+vk::CommandBuffer SecondaryCommandPool::Commit() {
+    timeline->Refresh();
+    const u64 done = timeline->KnownGpuTick();
+    // Free buffers first (a release is reusable at once), then buffers whose submission the GPU
+    // has finished; else grow.
+    for (size_t step = 0; step < entries.size(); ++step) {
+        const size_t i = (next + step) % entries.size();
+        Entry& entry = entries[i];
+        if (entry.free || entry.tick <= done) {
+            entry.free = false;
+            entry.tick = timeline->CurrentTick();
+            next = (i + 1) % entries.size();
+            return entry.buffer;
+        }
+    }
+    const size_t first_new = entries.size();
+    Grow();
+    entries[first_new].free = false;
+    entries[first_new].tick = timeline->CurrentTick();
+    next = (first_new + 1) % entries.size();
+    return entries[first_new].buffer;
+}
+
+void SecondaryCommandPool::Release(vk::CommandBuffer buffer) {
+    for (Entry& entry : entries) {
+        if (entry.buffer == buffer) {
+            entry.free = true;
+            entry.tick = 0;
+            return;
+        }
+    }
+}
+
+} // namespace Vulkan

@@ -36,6 +36,12 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
 }
 
 void GpuProfiler::WriteTimestamp(u64 key, bool end_rendering) {
+    if (scheduler.InSecondary()) {
+        // BB_VK_GAME_SECONDARIES: the stamp would be recorded into the secondary, and a capture
+        // that aborts (a draw it cannot take) discards it while the slice's query stays unwritten:
+        // Collect's eWait then waits for it forever. The enclosing segment's stamps keep the time.
+        return;
+    }
     if (used[slice] + 1 >= SliceQueries) {
         return; // the frame's slice is full: the rest of the frame goes to the last label
     }

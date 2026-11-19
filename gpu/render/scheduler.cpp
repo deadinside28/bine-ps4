@@ -6,6 +6,8 @@
 #include "render/pass_mt.h"
 #include "render/pass_pool.h"
 #include "render/scheduler.h"
+#include "render/v2_set_skip.h"
+#include "render/vk_game_secondaries.h"
 #include "render/vk_low_latency.h"
 
 #include <algorithm>
@@ -177,6 +179,7 @@ Scheduler::~Scheduler() {
             worker->thread.join();
         }
     }
+    VkGameSecondaries::ReleaseScheduler(*this);
 }
 
 MultiDrawState& Scheduler::GetMultiDrawState() {
@@ -187,6 +190,17 @@ MultiDrawState& Scheduler::GetMultiDrawState() {
 }
 
 void Scheduler::BeginRendering(const RenderState& state) {
+    if (S().secondary) [[unlikely]] {
+        // BB_VK_GAME_SECONDARIES: the primary already has this pass open (the recording of the
+        // secondary runs inside it); a different pass cannot be opened from a
+        // RENDER_PASS_CONTINUE secondary, so the capture is abandoned.
+        if (S().is_rendering && S().render_state == state) {
+            return;
+        }
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PassBegin);
+        S().secondary_abort = true;
+        return;
+    }
     if (S().is_rendering && S().render_state == state) {
         return;
     }
@@ -209,6 +223,9 @@ void Scheduler::BeginRendering(const RenderState& state) {
         PassPool::NoteVulkanPass();
     }
     S().resume_rendering = false;
+    // `EndRendering` closes the previous pass and forgets its contents bit; the resume of this
+    // same state keeps it.
+    const bool secondary_contents = S().next_pass_secondary || S().pass_secondary_contents;
     EndRendering();
     // BB_PASS_MT: the previous pass closed; it is handed over whole and the new one starts in a
     // fresh segment (MaybeSplit deferred its cut here). Draws cut earlier, before their dynamic
@@ -219,6 +236,10 @@ void Scheduler::BeginRendering(const RenderState& state) {
     CarrySuspend(false);
     S().is_rendering = true;
     S().render_state = state;
+    // The bit is part of the pass: a cut that closes and re-opens it (resume) must keep it, or
+    // the secondary's executeCommands would sit in a pass begun without it.
+    S().pass_secondary_contents = secondary_contents;
+    S().next_pass_secondary = false;
 
     // Owned by the recorded closure (it may run later, on a recording thread).
     struct Pass {
@@ -258,6 +279,9 @@ void Scheduler::BeginRendering(const RenderState& state) {
     pass.stencil.loadOp = load(ds.stencil_clear);
     pass.stencil.clearValue = vk::ClearValue{.depthStencil = {.stencil = ds.clear_value[1]}};
     pass.info = {
+        .flags = S().pass_secondary_contents
+                     ? vk::RenderingFlagBits::eContentsSecondaryCommandBuffers
+                     : vk::RenderingFlags{},
         .renderArea = {{0, 0}, {state.width, state.height}},
         .layerCount = state.num_layers,
         .colorAttachmentCount = state.num_color_attachments,
@@ -309,8 +333,69 @@ void Scheduler::BeginRendering(const RenderState& state) {
     InvalidatePassDedup();
 }
 
+bool Scheduler::BeginSecondary(vk::CommandBuffer cmdbuf) {
+    // A carried scope (an occlusion segment) records its query commands around the pass
+    // instance itself; the instance reopened for a secondary may hold only the secondary.
+    if (S().secondary || !S().is_rendering || S().prelude || S().prelude_capture ||
+        (S().carried_scope != nullptr && S().carried_scope->QueryActive())) {
+        return false;
+    }
+    S().secondary_cmdbuf = cmdbuf;
+    S().secondary = true;
+    S().secondary_abort = false;
+    // A secondary does not inherit dynamic state: the first draw emits all of it. A set 0 that
+    // a discarded capture memoized must not be skipped when the inline replay draws.
+    S().dynamic_state.Invalidate();
+    InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
+    return true;
+}
+
+bool Scheduler::EndSecondary(const RenderState& state) {
+    if (!S().secondary) {
+        return false;
+    }
+    const bool ok = !S().secondary_abort;
+    S().secondary = false;
+    S().secondary_cmdbuf = vk::CommandBuffer{};
+    S().secondary_abort = false;
+    // The secondary's commands do not describe the primary's state: the pass the primary has
+    // open continues (a failed capture may have ended it in the tracker).
+    S().is_rendering = true;
+    S().render_state = state;
+    S().dynamic_state.Invalidate();
+    InvalidateCommandDedup();
+    // A refused draw may have memoized its descriptor sets in the discarded secondary; the
+    // inline replay of the same pass must write them again.
+    V2SetSkip::Invalidate();
+    return ok;
+}
+
+void Scheduler::ReopenForSecondaries(vk::CommandBuffer secondary) {
+    ASSERT(S().is_rendering && !S().secondary);
+    const RenderState state = S().render_state;
+    // Close the instance that holds the opening inline draw; the logical pass goes on in a new
+    // one. eLoad, not the state's clear ops: the attachments already hold the pass's content.
+    EndRendering();
+    S().resume_rendering = true;
+    SetNextPassSecondaryContents(true);
+    BeginRendering(state);
+    Record([secondary](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(secondary); });
+    EndRendering();
+    // The next draw of this pass (ordinary, not replayed) must not clear what it already holds.
+    S().resume_rendering = true;
+}
+
 void Scheduler::EndRendering() {
     if (!S().is_rendering) {
+        return;
+    }
+    if (S().secondary) [[unlikely]] {
+        // The pass belongs to the primary: ending it from inside the secondary would record an
+        // endRendering into a pass that continues. Abandon the capture; the tracker keeps the
+        // primary's pass open.
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PassEnd);
+        S().secondary_abort = true;
         return;
     }
     if (S().prelude_capture) [[unlikely]] {
@@ -323,6 +408,7 @@ void Scheduler::EndRendering() {
         S().prelude_capture = false;
     }
     S().prelude.reset();
+    S().pass_secondary_contents = false;
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
     if (trace) {
@@ -507,6 +593,9 @@ void Scheduler::WaitHostCopies() {
 
 void Scheduler::KickRecording(bool force) {
     ProducerScope producer{*this, "KickRecording"};
+    if (S().secondary) [[unlikely]] {
+        return; // every command is already in the secondary buffer
+    }
     if (workers.empty()) {
         return;
     }
@@ -703,6 +792,11 @@ void Scheduler::SealStream() {
 }
 
 void Scheduler::HandOver() {
+    if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::SegmentCut);
+        S().secondary_abort = true; // a segment cut cannot happen inside a secondary
+        return;
+    }
     // Entered from inside Record*() on this thread: a fault handler recording mid-command.
     if (const char* inside = producer_scope_where;
         inside && (std::strcmp(inside, "Record") == 0 || std::strcmp(inside, "RecordData") == 0 ||
@@ -838,6 +932,11 @@ bool Scheduler::OrderedReady() const {
 }
 
 void Scheduler::SyncRecording() {
+    if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Sync);
+        S().secondary_abort = true;
+        return;
+    }
     if (workers.empty()) {
         return;
     }
@@ -851,6 +950,11 @@ void Scheduler::SyncRecording() {
 }
 
 void Scheduler::EnterDirectMode() {
+    if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Direct);
+        S().secondary_abort = true;
+        return;
+    }
     if (tls_stream != nullptr) {
         SealStream(); // a pass worker's segment ends before the direct commands
     }
@@ -1020,6 +1124,14 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
 }
 
 void Scheduler::Flush(SubmitInfo& info) {
+    if (S().secondary) [[unlikely]] {
+        // A submission cannot be recorded from inside the secondary: leave the capture first (the
+        // caller's buffer is discarded by its owner) and let the submission be recorded on the
+        // primary as usual.
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Submission);
+        S().secondary_abort = true;
+        (void)EndSecondary(S().render_state);
+    }
     SubmitExecution(info);
 }
 void Scheduler::PaceSubmitDepth() {
@@ -1071,8 +1183,16 @@ void Scheduler::PopPendingOperations() {
     if (tls_pass_worker) {
         return;
     }
+    // Every draw comes here: answer the empty queue before the secondary check, or a capture
+    // with nothing deferred is refused on its first tail draw and the whole pass falls back
+    // inline.
     if (num_pending_ops.load(std::memory_order_acquire) == 0) {
-        return; // every draw comes here
+        return;
+    }
+    if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PendingOps);
+        S().secondary_abort = true; // deferred work records commands; the inline replay runs it
+        return;
     }
     std::scoped_lock lk{pending_ops_mutex};
     if (pending_ops.empty()) {

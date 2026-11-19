@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (354)
+## Tuning (355)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -463,6 +463,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VERTEX_LAYOUT_MEMO` | =0: ResolveVertexBuffers recomputes the draw's vertex input layout (GetVertexInputs, merged stream ranges, stream range indices) at every draw; =verify checks every cache hit against the full computation (default on) |
 | `BB_VERTEX_READ_COPY` | =1 (experimental): vertex data bound in place copied into VRAM for the vertices each draw reads (once per guest submission) |
 | `BB_VERTEX_REBASE` | =0 (default 1): disable rebasing aligned vertex-buffer offsets of one base buffer into the draw's firstVertex (the series then keeps one vertex bind) |
+| `BB_VK_GAME_SECONDARIES` | =1 (default off, with BB_PASS_RECORD_SKIP=1 and BB_V2_READY): the tail of a certified Ready pass (every draw after the pass-opening one) is recorded into one native Vulkan 1.3 secondary command buffer (VK_COMMAND_BUFFER_LEVEL_SECONDARY, RENDER_PASS_CONTINUE, VkCommandBufferInheritanceRenderingInfo taken from the GraphicsPipelineKey) and executed inside the primary's dynamic render pass; the pass-opening draw stays inline because it resolves the render targets. The secondary re-emits the whole dynamic state (secondaries do not inherit it). A draw that is not Ready+VertexPulled, an index buffer that would need a staging upload, a changed table epoch or any unexpected pass command refuses the secondary and replays the pass inline |
 | `BB_VK_RECORD_THREAD` | =0: Vulkan commands recorded on the calling thread |
 | `BB_VK_RECORD_THREADS` | =N (1-8): Vulkan recording threads (default 2 from 8 hardware threads) |
 | `BB_VK_SEGMENT_KB` | =N (default 256): recording segment size in KiB |

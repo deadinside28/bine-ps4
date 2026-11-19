@@ -48,7 +48,16 @@ ButtonPrompts::~ButtonPrompts() = default;
 
 void ButtonPrompts::Update() {
     BbPrompts::Set bine_set;
+    // Called before every draw: the unchanged case is the common one and touches no scheduler
+    // state, so the capture gate goes after it.
     if (!BbPrompts::Update(generation, bine_set)) {
+        return;
+    }
+    if (scheduler.InSecondary()) {
+        // The atlas upload ends the render pass and records copies and a decode dispatch, none
+        // of which a RENDER_PASS_CONTINUE secondary can hold: replay the pass inline. The
+        // generation is not consumed, so the inline replay uploads this same set.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::PassEnd);
         return;
     }
     generation = bine_set.generation;

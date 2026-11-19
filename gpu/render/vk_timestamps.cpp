@@ -134,6 +134,12 @@ void GpuTimestamps::Calibrate() {
 }
 
 bool GpuTimestamps::Write(VAddr address, bool end_of_pipe) {
+    if (scheduler.InSecondary()) {
+        // A timestamp, its results' copy and the dispatch are not commands of a
+        // RENDER_PASS_CONTINUE secondary; the inline replay writes it.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Ordered);
+        return false;
+    }
     std::scoped_lock lk{mutex};
     if (!calibrated && Supported()) {
         Calibrate();

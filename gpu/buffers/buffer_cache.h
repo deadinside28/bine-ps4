@@ -210,6 +210,21 @@ public:
             LayerProcessTraps();
         }
     }
+    /// BB_VK_GAME_SECONDARIES: whether PrepareBindingLookups would do housekeeping now (the
+    /// packet's residency work, or the layer's queued traps, CPU writes, uploads, unmaps and
+    /// page-table rebuilds). A secondary capture cannot hold the copies and barriers that work
+    /// records, and running it there would consume the queues its inline replay still needs: the
+    /// capture refuses instead, before any of it. Takes the pool's cache lock itself: the epochs
+    /// and the layer's flags are written under it by the packet and trap paths.
+    [[nodiscard]] bool HasPendingMaintenanceForSecondary() const;
+    /// BB_VK_GAME_SECONDARIES: where a capture may bind [address, address + size) read-only,
+    /// resolved without housekeeping, promotion, demotion, upload, verify or copy — none of
+    /// which a RENDER_PASS_CONTINUE secondary can carry, and all of which move host state the
+    /// inline replay of a refused pass needs. Empty when no such answer is safe: pending
+    /// maintenance, an unknown or mixed range, a volatile or CPU-written mirror, a GPU-modified
+    /// page, or the verify mode. Never memoized: the caller must not write its bind memo.
+    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> TryObtainReadOnly(VAddr bine_address,
+                                                                                u32 bine_size);
     /// Whether an ObtainBuffer answer for a clean read (!is_written && !is_texel_buffer) may be
     /// memoized across draws while tick, coarse_second, BindingGeneration(), !IsRegionGpuModified
     /// and ChunkEpoch::StampHolds hold.

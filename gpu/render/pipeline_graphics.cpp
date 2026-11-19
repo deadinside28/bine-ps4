@@ -18,6 +18,7 @@
 #include "render/gcn_to_vk.h"
 #include "render/pipeline.h"
 #include "render/pipeline_common.h"
+#include "render/pipeline_rendering_formats.h"
 #include "bine_dev_inspector.h"
 #include "render/scheduler.h"
 #include "render/shader_stats.h"
@@ -504,44 +505,10 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
         add_stage(vk::ShaderStageFlagBits::eFragment, CompileSPV(sdata.fragment, device));
     }
 
-    // Attachments.
-    const auto depth_vk_format = GcnToVk::DepthFormat(key.z_format, key.stencil_format);
-    constexpr auto depth_attachment_usage =
-        vk::FormatFeatureFlagBits2::eDepthStencilAttachment;
-    const auto depth_format =
-        instance.GetSupportedFormat(depth_vk_format, depth_attachment_usage);
-    std::array<vk::Format, Shader::IR::NumRenderTargets> color_attachment_formats;
-    for (u32 i = 0; i < key.num_color_attachments; ++i) {
-        const auto& color = key.color_buffers[i];
-        const auto format = instance.GetSupportedFormat(
-            GcnToVk::SurfaceFormat(color.data_format, color.num_format),
-            vk::FormatFeatureFlagBits2::eColorAttachment);
-        if (!instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eColorAttachment)) {
-            LOG_WARNING(Render_Vulkan, "color buffer format {} does not support COLOR_ATTACHMENT_BIT",
-                        vk::to_string(format));
-        }
-        color_attachment_formats[i] = format;
-    }
-    std::array<vk::SampleCountFlagBits, Gcn::NUM_COLOR_BUFFERS> color_samples;
-    std::ranges::transform(key.color_samples, color_samples.begin(), [this](u8 samples) {
-        return samples ? GcnToVk::NumSamples(samples, instance.GetColorSampleCounts())
-                       : vk::SampleCountFlagBits::e1;
-    });
-    vk::AttachmentSampleCountInfoAMD sample_counts{};
-    sample_counts.colorAttachmentCount = key.num_color_attachments;
-    sample_counts.pColorAttachmentSamples = color_samples.data();
-    sample_counts.depthStencilAttachmentSamples =
-        GcnToVk::NumSamples(key.depth_samples, instance.GetDepthSampleCounts());
-    vk::PipelineRenderingCreateInfo rendering_info{};
-    rendering_info.pNext =
-        instance.IsMixedDepthSamplesSupported() ? &sample_counts : nullptr;
-    rendering_info.colorAttachmentCount = key.num_color_attachments;
-    rendering_info.pColorAttachmentFormats = color_attachment_formats.data();
-    rendering_info.depthAttachmentFormat =
-        key.z_format != Gcn::DepthBuffer::ZFormat::Invalid ? depth_format : vk::Format::eUndefined;
-    rendering_info.stencilAttachmentFormat = key.stencil_format != Gcn::DepthBuffer::StencilFormat::Invalid
-                                                 ? depth_format
-                                                 : vk::Format::eUndefined;
+    // Attachments: the same helper fills a secondary's inheritance info (rendering formats).
+    PipelineRenderingFormats rendering_formats;
+    FillPipelineRenderingFormats(instance, key, rendering_formats);
+    const vk::PipelineRenderingCreateInfo rendering_info = rendering_formats.PipelineCreateInfo();
     std::array<vk::PipelineColorBlendAttachmentState, Gcn::NUM_COLOR_BUFFERS> blend_attachments;
     for (u32 i = 0; i < key.num_color_attachments; i++) {
         blend_attachments[i] = BlendAttachment(instance, key, i);

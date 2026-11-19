@@ -13,6 +13,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/skip_census.h"
+#include "render/vk_game_secondaries.h"
 #include "shim/bb_env.h"
 #include "upscale/upscaler_hints.h"
 #include "upscale/v2_camera_tracker.h"
@@ -315,6 +316,14 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* bine_pipeline, DrawB
     }
     W().fast_pass_hit = false;
     if (!TryFastPassTargets(bine_pipeline, bine_ctx)) {
+        // BB_VK_GAME_SECONDARIES: the full resolution binds attachments, transits layouts and may
+        // clear or upload — host state a RENDER_PASS_CONTINUE secondary cannot carry and the
+        // inline replay still needs. A captured draw must begin from the memoized state the
+        // opening draw left; refuse before any of it runs.
+        if (scheduler.InSecondary()) {
+            scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::PassBegin);
+            return;
+        }
         ResolveTargetsFull(bine_pipeline, bine_ctx);
     }
     ApplyTargetHints(bine_pipeline, bine_ctx);
@@ -703,11 +712,19 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
             RestoreTargetSnapshotDescs(bine_ctx);
         }
     }
+    // BB_VK_GAME_SECONDARIES: a capture begins from the instance its opening draw has, and its
+    // attachment set belongs to the primary. Reaching the full beginning here means the memo and
+    // the fast path did not describe this draw: the pass cannot be captured from it. Refuse
+    // before any host state is spent, and never store an empty state as the memo.
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::PassBegin);
+        return W().current_state;
+    }
     W().fast_pass_hit = false;
     W().begin_memo.valid = false;
     ++W().begin_memo_epoch;
     W().current_state = BeginRenderingFull(bine_pipeline, bine_ctx);
-    if (bine_memoOn && !bine_attachmentFeedbackLoop) {
+    if (bine_memoOn && !scheduler.SecondaryAborted() && !bine_attachmentFeedbackLoop) {
         // (is_clear of the depth attachment shares its bytes with has_depth.)
         bool bine_clears = W().current_state.depth_stencil_attachment.depth_clear ||
                       W().current_state.depth_stencil_attachment.stencil_clear;
@@ -801,6 +818,16 @@ bool Rasterizer::ReducedPass(const GraphicsPipeline* bine_pipeline, const DrawBi
 void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPipelineKey& bine_key,
                                       bool bine_reduced, TargetRedirect& bine_redirect,
                                       DrawBindingContext& bine_ctx) {
+    if (scheduler.InSecondary()) {
+        // A capture records into a RENDER_PASS_CONTINUE secondary: the instance, its attachment
+        // set and their layouts belong to the primary, and are the ones the opening draw left.
+        // Resolving the targets again would touch host state the inline replay still needs
+        // (a meta clear, a sample backing, an upload, a seen target) and then need a layout
+        // transition a secondary cannot hold. The certified pass's later draws begin from the
+        // memoized state; one that needs this path abandons the capture here, before any of it.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::PassBegin);
+        return;
+    }
     auto& bine_cbDescs = bine_ctx.cb_descs;
     auto& bine_boundImages = bine_ctx.bound_images;
     auto& bine_needsBarrier = bine_ctx.needs_barrier;
@@ -904,6 +931,13 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
 
 void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced, TargetRedirect& bine_redirect,
                                     DrawBindingContext& bine_ctx) {
+    if (scheduler.InSecondary()) {
+        // Same as BindColorAttachments: the primary's instance already has (or has not) its
+        // depth/stencil, and the replay's host state (HTile clears, the stencil association)
+        // must not be spent on a capture that will be discarded.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::PassBegin);
+        return;
+    }
     auto& bine_dbDesc = bine_ctx.db_desc;
     auto& bine_needsBarrier = bine_ctx.needs_barrier;
     auto& bine_attachment = bine_state.depth_stencil_attachment;

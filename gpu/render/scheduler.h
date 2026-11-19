@@ -30,6 +30,7 @@
 #include "render/dynamic_state.h"
 #include "render/record_chunk.h"
 #include "render/vk_breadcrumbs.h"
+#include "render/vk_game_secondaries.h"
 #include "vulkan/command_pool.h"
 #include "vulkan/timeline.h"
 
@@ -195,6 +196,12 @@ public:
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         ProducerScope bine_producer{*this, "CommandBuffer"};
+        if (S().secondary) [[unlikely]] {
+            // A secondary pass's recording is not deferred: commands are recorded straight into
+            // the secondary buffer on this thread.
+            InvalidateCommandDedup();
+            return S().secondary_cmdbuf;
+        }
         if (tls_stream != nullptr || tls_pass_worker) {
             // A stream (a pass worker's, or the main thread's in stream mode) has no direct
             // command buffer: entering direct mode here would seal its segment in the middle of
@@ -291,6 +298,17 @@ public:
     template <typename Func>
     void Record(Func&& bine_func) {
         ProducerScope bine_producer{*this, "Record"};
+        if (S().secondary) [[unlikely]] {
+            // BB_VK_GAME_SECONDARIES: the certified pass is recorded into a secondary command
+            // buffer; its commands run at execution time, in order with the primary's. Once a
+            // command refused the capture, nothing more may go into the dead buffer (a
+            // RENDER_PASS_CONTINUE secondary takes no dispatch, copy or barrier: 10672).
+            if (S().secondary_abort) [[unlikely]] {
+                return;
+            }
+            bine_func(S().secondary_cmdbuf);
+            return;
+        }
         if (S().prelude_capture && S().prelude) [[unlikely]] {
             S().prelude->commands.emplace_back(std::forward<Func>(bine_func));
             return;
@@ -323,7 +341,9 @@ public:
     /// (vk_breadcrumbs.h): on a GPU hang they say which one never finished.
     template <typename Func>
     void RecordCrumb(const Breadcrumbs::Crumb& bine_crumb, Func&& bine_func) {
-        if (!Breadcrumbs::Enabled()) {
+        // A crumb's Note names a mark the submission must carry; a discarded secondary never
+        // writes it, and the next submission would wait for a command that is not there.
+        if (!Breadcrumbs::Enabled() || S().secondary) {
             Record(std::forward<Func>(bine_func));
             return;
         }
@@ -388,6 +408,9 @@ public:
 
     /// True when Record() defers commands (and RecordData() copies into chunks).
     [[nodiscard]] bool IsRecordingDeferred() const noexcept {
+        if (S().secondary) [[unlikely]] {
+            return false; // recorded now, into the secondary command buffer
+        }
         // A pass worker's stream always records into its own chunks; direct_mode belongs to the
         // sequencer and must not shorten the lifetime of the worker's recorded data.
         if (tls_stream != nullptr) {
@@ -445,6 +468,9 @@ public:
     /// Bytes recorded into the current chunk (BB_DRAW_SPLIT=verify: did preparation record?).
     /// Producer thread only.
     [[nodiscard]] size_t CurrentRecordBytes() const noexcept {
+        if (S().secondary) [[unlikely]] {
+            return 0;
+        }
         return S().record_chunk ? S().record_chunk->Size() : 0;
     }
 
@@ -490,6 +516,12 @@ public:
     struct CarriedScope {
         virtual void Suspend(bool bine_insideRenderPass) = 0;
         virtual void Resume(bool bine_insideRenderPass) = 0;
+        /// Whether the scope holds commands now. A scope may stay bound for the stream's life
+        /// (the occlusion queries set theirs once) and only matter while a segment is open; a
+        /// secondary capture is refused only by an active one.
+        [[nodiscard]] virtual bool QueryActive() {
+            return true;
+        }
     protected:
         ~CarriedScope() = default;
     };
@@ -581,6 +613,64 @@ public:
     [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
         return std::addressof(work_semaphore);
     }
+
+    /// BB_VK_GAME_SECONDARIES: the next render pass opened on this stream declares that its
+    /// contents are secondary command buffers (VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT).
+    /// Without VK_KHR_maintenance7 such an instance may hold nothing but executeCommands, so this
+    /// is set only for the pass created around a secondary (Scheduler::ReopenForSecondaries).
+    void SetNextPassSecondaryContents(bool bine_on) noexcept {
+        S().next_pass_secondary = bine_on;
+    }
+
+    /// Starts recording this stream's commands into a secondary command buffer. The primary must
+    /// have the same render pass open already; the dynamic state is invalidated because a
+    /// secondary does not inherit it. Returns false (nothing changed) when a prelude is open (a
+    /// prelude command recorded into the secondary would run in the wrong place), when the
+    /// stream already is in a secondary, or when a stream's segment is open (a pass worker).
+    bool BeginSecondary(vk::CommandBuffer bine_cmdbuf);
+
+    /// Ends the secondary capture. `bine_primaryState` is the render pass the primary has open:
+    /// a failed capture may have closed it in the tracker, so it is put back. The dynamic state
+    /// is invalidated either way (the secondary's commands do not describe the primary's state).
+    /// Returns whether nothing illegal was recorded (no pass begin/end, submission, ordered
+    /// task, chunk hand-over or write).
+    [[nodiscard]] bool EndSecondary(const RenderState& bine_primaryState);
+
+    [[nodiscard]] bool InSecondary() const noexcept {
+        return S().secondary;
+    }
+
+    /// BB_VK_GAME_SECONDARIES: the open capture was refused and will be discarded; the caller
+    /// stops recording and replays the pass inline.
+    [[nodiscard]] bool SecondaryAborted() const noexcept {
+        return S().secondary && S().secondary_abort;
+    }
+
+    /// An occlusion segment (or another carried scope) is bound to this stream and active: its
+    /// query commands cannot be moved into a secondary-contents pass instance.
+    [[nodiscard]] bool HasCarriedScope() const noexcept {
+        return S().carried_scope != nullptr && S().carried_scope->QueryActive();
+    }
+
+    /// BB_VK_GAME_SECONDARIES: a command that a RENDER_PASS_CONTINUE secondary cannot hold (a copy,
+    /// a barrier, a raw command buffer) refuses the capture. The recording is abandoned before the
+    /// command's own host state (pending barriers, accesses) is consumed, so the inline replay of
+    /// the pass does the whole work again.
+    void RefuseSecondary(VkGameSecondaries::AbortReason bine_reason) noexcept {
+        if (!S().secondary) {
+            return;
+        }
+        VkGameSecondaries::NoteAbort(bine_reason);
+        S().secondary_abort = true;
+    }
+
+    /// BB_VK_GAME_SECONDARIES: the open pass's tail was recorded into `bine_secondary`. Vulkan 1.3
+    /// without VK_KHR_maintenance7 forbids mixing inline draws and executeCommands in one
+    /// rendering instance, so the pass that held only the opening inline draw is closed, the same
+    /// state is re-begun with the secondary-contents bit and eLoad (no clear), the secondary is
+    /// executed inside it, and it is closed again. The next draw of the same state resumes the
+    /// logical pass without clearing it.
+    void ReopenForSecondaries(vk::CommandBuffer bine_secondary);
 
     /// Runs `func` once the GPU has finished the current tick: at a later submission or
     /// PopPendingOperations, on the recording side.
@@ -691,6 +781,11 @@ private:
     template <typename Func>
     void RecordOrdered(Func&& bine_func) {
         ProducerScope bine_producer{*this, "RecordOrdered"};
+        if (S().secondary) [[unlikely]] {
+            VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Ordered);
+            S().secondary_abort = true; // ordered tasks (copies, fences) run on the inline replay
+            return;
+        }
         if (tls_stream != nullptr) {
             ReportInStream("RecordOrdered");
         }
@@ -853,6 +948,18 @@ public:
         /// commands may still be added to it; null once the pass ended or its chunk was handed over.
         std::shared_ptr<PassPrelude> prelude;
         bool prelude_capture = false; ///< PreludeCapture: Record() goes into `prelude`
+        /// BB_VK_GAME_SECONDARIES: commands go straight into this secondary command buffer; the
+        /// primary has the matching render pass open. `secondary_abort` latches the first
+        /// command that cannot be recorded in a secondary (a pass begin/end, a submission, an
+        /// ordered task): the caller discards the buffer and replays inline.
+        vk::CommandBuffer secondary_cmdbuf{};
+        bool secondary = false;
+        bool secondary_abort = false;
+        /// The next BeginRendering adds VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT.
+        bool next_pass_secondary = false;
+        /// The open pass was begun with that bit: a segment cut re-begins it with the bit too
+        /// (the executeCommands of the secondary may land in the resumed segment).
+        bool pass_secondary_contents = false;
     };
     RecordStream main_stream;
     /// BB_V2_READY_B_PASS_TRACE: EndRendering's caller observer (see SetPassEndObserver).

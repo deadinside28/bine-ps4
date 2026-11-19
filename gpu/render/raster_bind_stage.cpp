@@ -694,8 +694,17 @@ void Rasterizer::ResolveIndexBuffer(u32 bine_indexOffset, DrawBindingContext& bi
     u32 bine_ibSecond = 0;
     u64 bine_ibCacheGen = 0;
     if (bine_ibMemo) {
-        // The v2 buffer memo's order: settle the residency lookups, then read the generation.
-        buffer_cache.PrepareBindingLookups();
+        // The v2 buffer memo's order: settle the residency lookups, then read the generation. A
+        // secondary capture cannot carry the copies that housekeeping records, and running it
+        // here would burn the queues the inline replay needs: it refuses before any of it.
+        if (scheduler.InSecondary()) {
+            if (buffer_cache.HasPendingMaintenanceForSecondary()) {
+                scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+                return;
+            }
+        } else {
+            buffer_cache.PrepareBindingLookups();
+        }
         bine_ibTick = scheduler.CurrentTick();
         bine_ibCacheGen = buffer_cache.BindingGeneration();
         bine_ibSecond = BbStats::coarse_second.load(std::memory_order_relaxed);
@@ -717,25 +726,38 @@ void Rasterizer::ResolveIndexBuffer(u32 bine_indexOffset, DrawBindingContext& bi
         bine_memoHit = true;
     }
     if (!bine_memoHit) {
-        const auto bine_preStamp = bine_ibMemo ? BbMem::ChunkEpoch::CaptureStamp(bine_address, bine_size)
-                                               : BbMem::ChunkEpoch::Stamp{};
-        std::tie(buffer, offset) = buffer_cache.ObtainBuffer(bine_address, bine_size, false);
-        if (bine_entry != nullptr) {
-            // The stream ring is per submission: its offset must not outlive the submission.
-            if (buffer != &buffer_cache.GetStreamBuffer() &&
-                buffer_cache.IsReadBindingReusable(buffer, bine_address, bine_size)) {
-                *bine_entry = {bine_address,
-                               bine_size,
-                               buffer,
-                               offset,
-                               bine_ibPassGen,
-                               bine_ibCacheGen,
-                               bine_preStamp.Finalize(bine_address, bine_size),
-                               bine_ibTick,
-                               bine_ibSecond,
-                               true};
-            } else {
-                bine_entry->valid = false;
+        if (scheduler.InSecondary()) {
+            // No ObtainBuffer in a capture: it may promote, demote, upload or copy, and a refusal
+            // after those moves leaves the cache's CPU state ahead of what the GPU has. Bind the
+            // range read-only where the cache already has it, or abandon the pass.
+            const auto bine_readOnly = buffer_cache.TryObtainReadOnly(bine_address, bine_size);
+            if (!bine_readOnly) {
+                scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+                return;
+            }
+            std::tie(buffer, offset) = *bine_readOnly;
+            buffer_cache.NoteBoundBufferRead(buffer, bine_address, bine_size);
+        } else {
+            const auto bine_preStamp = bine_ibMemo ? BbMem::ChunkEpoch::CaptureStamp(bine_address, bine_size)
+                                                   : BbMem::ChunkEpoch::Stamp{};
+            std::tie(buffer, offset) = buffer_cache.ObtainBuffer(bine_address, bine_size, false);
+            if (bine_entry != nullptr) {
+                // The stream ring is per submission: its offset must not outlive the submission.
+                if (buffer != &buffer_cache.GetStreamBuffer() &&
+                    buffer_cache.IsReadBindingReusable(buffer, bine_address, bine_size)) {
+                    *bine_entry = {bine_address,
+                                   bine_size,
+                                   buffer,
+                                   offset,
+                                   bine_ibPassGen,
+                                   bine_ibCacheGen,
+                                   bine_preStamp.Finalize(bine_address, bine_size),
+                                   bine_ibTick,
+                                   bine_ibSecond,
+                                   true};
+                } else {
+                    bine_entry->valid = false;
+                }
             }
         }
     }
@@ -812,6 +834,24 @@ void Rasterizer::ResetBindings(bool bine_isCompute, DrawBindingContext& bine_ctx
     // BB_V2_GPU_FLAT_PREP: the prep state is consumed by the draw that prepared it; a draw that
     // never runs the Ready gate (or one recorded without DrawRecord) must not inherit it.
     bine_ctx.gpu_prep = {};
+}
+
+void Rasterizer::DiscardAbortedDrawBindings(DrawBindingContext& bine_ctx) {
+    // A capture holds only commands it can end: one that a binding, a publish or a transfer
+    // refused leaves host state describing a draw that was never emitted, and the pass is
+    // replayed inline afterwards. The replay binds its own images, so a leftover binding state
+    // would make it look like a feedback loop (or a transit the replay does not need). The
+    // runtime's accesses and the pass-mt slices are deliberately not touched: no command spent
+    // them, and the replay must record them itself.
+    for (auto& bine_imageId : bine_ctx.bound_images) {
+        texture_cache.GetImage(bine_imageId).BindingState() = {};
+    }
+    bine_ctx.bound_images.clear();
+    bine_ctx.bound_buffers.clear();
+    bine_ctx.needs_barrier = false;
+    bine_ctx.bind_prepared = nullptr;
+    bine_ctx.draw_inputs = {};
+    read_draw = {};
 }
 
 namespace {
