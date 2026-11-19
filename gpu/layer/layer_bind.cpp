@@ -963,11 +963,12 @@ bool BufferCache::HasPendingMaintenanceForSecondary() const {
     }
     // The layer's queued work, in the order PrepareBindingLookups consumes it. Every flag is
     // cleared only by the step that records its commands, so a set flag means "not safe here".
+    // ready_map_pending and ready_pagetable_dirty belong to V2Ready::PreparePass (the Set 2 page
+    // table, already published before the pass opened) and are raised asynchronously by stage A
+    // for future passes: they do not trigger work in PrepareBindingLookups or ResolveIndexBuffer.
     return layer_cpu_written_pending.load(std::memory_order_acquire) ||
            layer_uploads_pending.load(std::memory_order_acquire) ||
-           unmaps_pending.load(std::memory_order_acquire) ||
-           ready_map_pending.load(std::memory_order_acquire) ||
-           ready_pagetable_dirty.load(std::memory_order_acquire) || LayerHasPendingTraps();
+           unmaps_pending.load(std::memory_order_acquire) || LayerHasPendingTraps();
 }
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::TryObtainReadOnly(VAddr address, u32 size) {

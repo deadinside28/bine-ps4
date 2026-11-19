@@ -450,6 +450,7 @@ public:
     /// Recomputes the scene mip-bias flag of the Ready gate (cheap; PublishReadyResources did it).
     void UpdateReadyMipBias();
     void PublishReadySubmissionInOrder();
+    bool FastPassBeginUsable(const GraphicsPipeline* bine_pipeline);
 
 private:
     struct DrawBindingContext;
@@ -465,7 +466,6 @@ private:
     void ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     void ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     bool TryFastPassTargets(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
-    bool FastPassBeginUsable(const GraphicsPipeline* bine_pipeline);
     void StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
     void RestoreTargetSnapshotDescs(DrawBindingContext& bine_ctx) const;
     /// BB_DRAW_CENSUS=1: the bound draw's parts for render/draw_census.

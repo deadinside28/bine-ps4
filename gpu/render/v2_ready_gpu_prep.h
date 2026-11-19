@@ -30,6 +30,13 @@ class Scheduler;
 
 namespace V2Ready {
 
+inline constexpr u32 GpuPrepPlanCapacity = 4096;
+inline constexpr u32 GpuPrepInputCapacity = 32768;
+inline constexpr u32 GpuPrepDeviceSingleCapacity = 32768;
+inline constexpr u32 GpuPrepDeviceMultiCapacity = 8192;
+inline constexpr u32 GpuPrepHostSingleCapacity = 32768;
+inline constexpr u32 GpuPrepHostMultiCapacity = 8192;
+
 /// One draw's GPU-prep state, carried in the draw context from the gate to the record phase.
 struct GpuPrepDraw {
     bool enabled = false; ///< the compact path was prepared for this draw
