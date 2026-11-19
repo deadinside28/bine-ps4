@@ -997,10 +997,16 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::TryObtainReadOnly(VAdd
         return std::pair<const Buffer*, u64>{mirror, mirror->Offset(address)};
     }
     if (resolution.kind == Kind::InPlace) {
-        // Whole in one guest chunk (Resolve): the lookup takes its per-thread memo and makes the
-        // chunk's buffer wrapper if it is the first binding; it moves no block, sets no trap and
-        // records no command.
-        return LayerInPlace(address, size, true);
+        // On discrete GPUs, small non-mirrored read-only bindings go through the stream ring
+        // (snapshot against subsequent CPU writes and avoiding PCIe HostCached reads). Leave them
+        // to inline replay instead of binding InPlace directly.
+        if (size <= STREAM_THRESHOLD && !SmallReadsInPlace(instance.IsIntegrated()) &&
+            !ConstantsInPlace()) {
+            return std::nullopt;
+        }
+        // Whole in one guest chunk (Resolve): pass clamp_huge = false so a range spanning a
+        // huge-chunk boundary is rejected rather than silently clamped below `size`.
+        return LayerInPlace(address, size, false);
     }
     return std::nullopt;
 }
