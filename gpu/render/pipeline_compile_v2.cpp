@@ -123,6 +123,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .smart_mip_bias = UpscalerHints::SmartMipBias(),
         .allow_motion = ShaderV2::ReadyMotionWanted(),
         .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
+        .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
     };
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment,

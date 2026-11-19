@@ -38,6 +38,7 @@ class CommandProcessor;
 #include "upscale/vk_object_motion.h"
 #include "render/pass_target_fastpath.h"
 #include "render/v2_ready_index_block.h"
+#include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_flat.h"
 #include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
@@ -998,6 +999,16 @@ private:
     /// the admission worker's block) and returns false when a matched descriptor has no mirror
     /// entry: the caller must draw the non-Ready twin, before anything is bound.
     [[nodiscard]] bool GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx);
+    /// BB_V2_GPU_FLAT_PREP: fills a host-visible ReadyGpuDrawRow with the CPU-built flat args,
+    /// user data and T#/S# indices; returns the row's arena base and id.
+    [[nodiscard]] bool FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingContext& ctx,
+                                               const Shader::AbiV2::ReadyPushData& push,
+                                               u32& row_id, u64& rows_base);
+    /// BB_V2_GPU_FLAT_PREP=verify: builds the CPU reference row before the compute dispatch
+    /// publishes its input record, so the verify flag and the row BDA are in the record before
+    /// the command buffer can execute it.
+    [[nodiscard]] bool PrepareVerifyReferenceRow(const Pipeline& pipeline,
+                                                 DrawBindingContext& ctx);
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     /// bbport: FSR 3 in place of inFAMOUS's own TAA resolve (BB_INF_TAA_FSR).
     std::unique_ptr<InfTaaFsr> inf_taa_fsr;
@@ -1052,6 +1063,9 @@ private:
         Vulkan::V2Ready::IndexBlock ready_index{};
         Vulkan::V2Ready::AuxIndexBlock ready_aux_index{};
         Vulkan::V2Ready::ReservedFlatRow ready_flat_row{};
+        /// BB_V2_GPU_FLAT_PREP: the compact row this draw reads (a compute dispatch or a host
+        /// row); disabled keeps the pushed-block path.
+        Vulkan::V2Ready::GpuPrepDraw gpu_prep{};
         // Every stage of the draw appends to the same arrays until the descriptor set is
         // written, and each stage may bind up to one array's worth (Shader::NUM_*): the caps
         // cover all of them, not one stage. The v2 binder's SRT-table V#s add more buffer

@@ -876,6 +876,29 @@ bool ReadyGeomTessWanted() {
     return on;
 }
 
+bool ReadyGpuFlatPrepWanted() {
+    static const bool on = [] {
+        if (!ReadyWanted()) {
+            return false;
+        }
+        const char* value = bb_env("BB_V2_GPU_FLAT_PREP");
+        return value != nullptr && (std::strcmp(value, "1") == 0 ||
+                                    std::strcmp(value, "verify") == 0);
+    }();
+    return on;
+}
+
+bool ReadyGpuFlatPrepVerify() {
+    static const bool on = [] {
+        if (!ReadyGpuFlatPrepWanted()) {
+            return false;
+        }
+        const char* value = bb_env("BB_V2_GPU_FLAT_PREP");
+        return value != nullptr && std::strcmp(value, "verify") == 0;
+    }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {
@@ -1250,6 +1273,12 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                     resource, sampler_spec, descriptor.apply_scene_mip_bias);
                 slot.is_depth = (descriptor.usage & u16(GcnV2::Plan::UsageCompare)) != 0;
             }
+            // BB_V2_GPU_FLAT_PREP: the plan key is module content, not a property of the first
+            // draw that happens to build the plan; the compute shader hashes with it.
+            descriptor.ready_spec_key = slot.expected_spec_key;
+            descriptor.has_ready_spec_key = true;
+            slot.binding.ready_spec_key = slot.expected_spec_key;
+            slot.binding.has_ready_spec_key = true;
             result.ready_resources.push_back(std::move(slot));
         }
         result.descriptors.push_back(descriptor);

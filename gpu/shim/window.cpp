@@ -396,8 +396,9 @@ bool WindowSDL::PollEvents() {
             if (is_open) {
                 std::printf("Window: closed (%s): the game ends\n",
                             event.type == SDL_EVENT_QUIT ? "quit" : "close button");
-                if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted()) {
-                    Vulkan::V2Ready::PrintSummary();
+                if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted() ||
+                    Vulkan::ShaderV2::ReadyGpuFlatPrepVerify()) {
+                    Vulkan::V2Ready::PrintSummary(true);
                 }
             }
             is_open = false;
