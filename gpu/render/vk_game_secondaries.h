@@ -78,6 +78,8 @@ void Abort(Scheduler& scheduler, const RenderState& primary_state);
 
 /// Counts one abandoned capture by the command that refused it.
 void NoteAbort(AbortReason bine_reason) noexcept;
+/// Counts one candidate pass whose preflight refused the secondary before Begin.
+void NoteRefused() noexcept;
 /// Destroys the recorders this scheduler created (Scheduler's destructor, after its threads
 /// stopped; the device is still alive).
 void ReleaseScheduler(const Scheduler& scheduler);

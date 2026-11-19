@@ -6,6 +6,7 @@
 #include "bbport_button_prompts.h"
 #include "render/bindless.h"
 #include "render/gcn_to_vk.h"
+#include "render/pass_light.h"
 #include "render/v2_bind_image.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
@@ -415,9 +416,14 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
     // BB_V2_GPU_FLAT_PREP: the plan and the draw's input are ready before the pass boundary; in
     // verify mode the same CPU walk that produced the old block also fills the reference row the
     // compute shader compares against. A failure leaves the ordinary CPU path in charge (the
-    // compact module then reads a host row).
+    // compact module then reads a host row). A draw inside an already open render pass or a pass
+    // worker stream cannot dispatch compute in BeginDraw and will take a host row: do not reserve
+    // an unused input-ring slot or discard the admission worker's IndexBlock for it.
     bool gpu_prepared = false;
-    if (V2Ready::GpuFlatPrepUsable()) {
+    const bool can_dispatch_single =
+        !scheduler.IsRendering() && !scheduler.InStream() && !scheduler.InSecondary() &&
+        (!PassLight::Enabled() || ShaderV2::ReadyGpuFlatPrepVerify());
+    if (V2Ready::GpuFlatPrepUsable() && can_dispatch_single) {
         std::array<u32, 16> vs_ud{};
         std::array<u32, 16> ps_ud{};
         std::array<std::array<u32, 16>, 3> aux_ud{};
@@ -444,7 +450,6 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
             V2Ready::PublishedTableMasks(), pipeline_cache.GetProfile().sparse_page_shift, verify,
             ctx.gpu_prep);
         if (gpu_prepared && !verify) {
-            ctx.ready_index = {};
             ctx.ready_aux_index = {};
             return true;
         }
