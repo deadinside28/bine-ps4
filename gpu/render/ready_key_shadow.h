@@ -55,6 +55,9 @@ struct RecordKey {
     u32 published = 0;
     /// Of those, the stages whose published variant is Ready.
     u32 published_ready = 0;
+    /// The admission names both a motion and a plain variant of the vertex program (or only a
+    /// motion fragment): the record cannot tell which one the draw used.
+    bool motion_unknown = false;
     bool valid = false;
 };
 
