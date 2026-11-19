@@ -300,7 +300,12 @@ public:
         ProducerScope bine_producer{*this, "Record"};
         if (S().secondary) [[unlikely]] {
             // BB_VK_GAME_SECONDARIES: the certified pass is recorded into a secondary command
-            // buffer; its commands run at execution time, in order with the primary's.
+            // buffer; its commands run at execution time, in order with the primary's. Once a
+            // command refused the capture, nothing more may go into the dead buffer (a
+            // RENDER_PASS_CONTINUE secondary takes no dispatch, copy or barrier: 10672).
+            if (S().secondary_abort) [[unlikely]] {
+                return;
+            }
             bine_func(S().secondary_cmdbuf);
             return;
         }
@@ -336,7 +341,9 @@ public:
     /// (vk_breadcrumbs.h): on a GPU hang they say which one never finished.
     template <typename Func>
     void RecordCrumb(const Breadcrumbs::Crumb& bine_crumb, Func&& bine_func) {
-        if (!Breadcrumbs::Enabled()) {
+        // A crumb's Note names a mark the submission must carry; a discarded secondary never
+        // writes it, and the next submission would wait for a command that is not there.
+        if (!Breadcrumbs::Enabled() || S().secondary) {
             Record(std::forward<Func>(bine_func));
             return;
         }
@@ -509,6 +516,12 @@ public:
     struct CarriedScope {
         virtual void Suspend(bool bine_insideRenderPass) = 0;
         virtual void Resume(bool bine_insideRenderPass) = 0;
+        /// Whether the scope holds commands now. A scope may stay bound for the stream's life
+        /// (the occlusion queries set theirs once) and only matter while a segment is open; a
+        /// secondary capture is refused only by an active one.
+        [[nodiscard]] virtual bool QueryActive() {
+            return true;
+        }
     protected:
         ~CarriedScope() = default;
     };
@@ -625,6 +638,18 @@ public:
 
     [[nodiscard]] bool InSecondary() const noexcept {
         return S().secondary;
+    }
+
+    /// BB_VK_GAME_SECONDARIES: the open capture was refused and will be discarded; the caller
+    /// stops recording and replays the pass inline.
+    [[nodiscard]] bool SecondaryAborted() const noexcept {
+        return S().secondary && S().secondary_abort;
+    }
+
+    /// An occlusion segment (or another carried scope) is bound to this stream and active: its
+    /// query commands cannot be moved into a secondary-contents pass instance.
+    [[nodiscard]] bool HasCarriedScope() const noexcept {
+        return S().carried_scope != nullptr && S().carried_scope->QueryActive();
     }
 
     /// BB_VK_GAME_SECONDARIES: a command that a RENDER_PASS_CONTINUE secondary cannot hold (a copy,

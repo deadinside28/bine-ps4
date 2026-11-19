@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 
 #include "common/logging/log.h"
 #include "common/types.h"
@@ -20,9 +21,11 @@
 namespace Vulkan {
 
 class Instance;
+struct RenderState;
 
 /// Storage the rendering structures point at; fill one, then hand it to the create/begin call.
-/// Copying it invalidates the pointers, so it stays where it was filled.
+/// Copying it invalidates the pointers, so it stays where it was filled (the copy hooks rebind
+/// the AMD chain to the copy's own sample array).
 struct PipelineRenderingFormats {
     std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats{};
     std::array<vk::SampleCountFlagBits, Gcn::NUM_COLOR_BUFFERS> color_samples{};
@@ -34,6 +37,28 @@ struct PipelineRenderingFormats {
     bool mixed_depth_samples = false;
     vk::Format depth_format{vk::Format::eUndefined};
     vk::Format stencil_format{vk::Format::eUndefined};
+
+    PipelineRenderingFormats() = default;
+    PipelineRenderingFormats(const PipelineRenderingFormats& other) {
+        *this = other;
+    }
+    /// The sample-chain pointer names the source's array; a copy must name its own
+    /// (BB_VK_GAME_SECONDARIES copies a pass's formats into its recording thread's storage).
+    PipelineRenderingFormats& operator=(const PipelineRenderingFormats& other) {
+        if (this == &other) {
+            return *this;
+        }
+        color_formats = other.color_formats;
+        color_samples = other.color_samples;
+        sample_counts = other.sample_counts;
+        rasterization_samples = other.rasterization_samples;
+        num_color_attachments = other.num_color_attachments;
+        mixed_depth_samples = other.mixed_depth_samples;
+        depth_format = other.depth_format;
+        stencil_format = other.stencil_format;
+        sample_counts.pColorAttachmentSamples = color_samples.data();
+        return *this;
+    }
 
     /// The pipeline's rendering info (pNext chain included; use while `this` is alive).
     [[nodiscard]] vk::PipelineRenderingCreateInfo PipelineCreateInfo() const noexcept;
@@ -86,6 +111,34 @@ void FillPipelineRenderingFormatsImpl(const InstanceLike& instance, const Graphi
 /// The port's overload: the real device answers the format/sample queries.
 void FillPipelineRenderingFormats(const Instance& instance, const GraphicsPipelineKey& key,
                                   PipelineRenderingFormats& out);
+
+/// Masks filled formats by what the primary's rendering instance actually has: a colour slot
+/// without a view and a missing depth or stencil name no format, and the rasterization sample
+/// count follows only the attachments that remain. A secondary's inheritance info must repeat
+/// exactly those (VUID-vkCmdExecuteCommands-pDepthAttachment-06774/-pStencilAttachment-06775,
+/// -colorAttachmentCount/pColorAttachmentFormats).
+void MaskInheritanceRenderingFormats(std::span<const bool> color_present, bool has_depth,
+                                     bool has_stencil, PipelineRenderingFormats& out);
+
+/// Whether a secondary's inheritance info, masked to the primary's live instance, still describes
+/// the pipeline its key was created with: the same colour count and formats, depth and stencil,
+/// and sample count. Also refuses when the live instance has a colour slot the key never named or
+/// a depth/stencil the key never had: the inheritance cannot describe it (06019 for the colour
+/// count), and the draw's pipeline was not created for it. False: replay the pass inline.
+[[nodiscard]] bool InheritanceFormatsFit(const PipelineRenderingFormats& masked,
+                                         const PipelineRenderingFormats& key_formats,
+                                         u32 live_color_attachments, bool live_has_depth,
+                                         bool live_has_stencil) noexcept;
+
+/// The inheritance formats of a secondary that continues the pass whose live state is `state`
+/// (the primary's state after its opening draw began the pass). False: the live instance lacks
+/// an attachment the pipeline was created with, so the pass may not run in a secondary (the
+/// inheritance would either not describe the primary, 06774/06775, or not the pipeline). `out` is
+/// still filled with the masked formats.
+[[nodiscard]] bool FillInheritanceRenderingFormats(const Instance& instance,
+                                                   const GraphicsPipelineKey& key,
+                                                   const RenderState& state,
+                                                   PipelineRenderingFormats& out);
 
 /// Whether two keys name the same rendering pass instance: the attachment formats, sample counts
 /// and per-attachment samples a secondary's inheritance info repeats exactly

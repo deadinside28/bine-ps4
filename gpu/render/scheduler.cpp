@@ -6,6 +6,7 @@
 #include "render/pass_mt.h"
 #include "render/pass_pool.h"
 #include "render/scheduler.h"
+#include "render/v2_set_skip.h"
 #include "render/vk_game_secondaries.h"
 #include "render/vk_low_latency.h"
 
@@ -333,15 +334,20 @@ void Scheduler::BeginRendering(const RenderState& state) {
 }
 
 bool Scheduler::BeginSecondary(vk::CommandBuffer cmdbuf) {
-    if (S().secondary || !S().is_rendering || S().prelude || S().prelude_capture) {
+    // A carried scope (an occlusion segment) records its query commands around the pass
+    // instance itself; the instance reopened for a secondary may hold only the secondary.
+    if (S().secondary || !S().is_rendering || S().prelude || S().prelude_capture ||
+        (S().carried_scope != nullptr && S().carried_scope->QueryActive())) {
         return false;
     }
     S().secondary_cmdbuf = cmdbuf;
     S().secondary = true;
     S().secondary_abort = false;
-    // A secondary does not inherit dynamic state: the first draw emits all of it.
+    // A secondary does not inherit dynamic state: the first draw emits all of it. A set 0 that
+    // a discarded capture memoized must not be skipped when the inline replay draws.
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     return true;
 }
 
@@ -359,6 +365,9 @@ bool Scheduler::EndSecondary(const RenderState& state) {
     S().render_state = state;
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    // A refused draw may have memoized its descriptor sets in the discarded secondary; the
+    // inline replay of the same pass must write them again.
+    V2SetSkip::Invalidate();
     return ok;
 }
 
@@ -1174,13 +1183,16 @@ void Scheduler::PopPendingOperations() {
     if (tls_pass_worker) {
         return;
     }
+    // Every draw comes here: answer the empty queue before the secondary check, or a capture
+    // with nothing deferred is refused on its first tail draw and the whole pass falls back
+    // inline.
+    if (num_pending_ops.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     if (S().secondary) [[unlikely]] {
         VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PendingOps);
         S().secondary_abort = true; // deferred work records commands; the inline replay runs it
         return;
-    }
-    if (num_pending_ops.load(std::memory_order_acquire) == 0) {
-        return; // every draw comes here
     }
     std::scoped_lock lk{pending_ops_mutex};
     if (pending_ops.empty()) {

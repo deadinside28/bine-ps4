@@ -102,4 +102,9 @@ inline bool LayerTrapsOn() {
 
 [[nodiscard]] bool LayerHasPendingTraps() noexcept;
 
+/// bbport BB_LAYER_MEMORY: the layer's memory module binds the game's memory (defined in
+/// buffer_cache.cpp, its configuration from the environment). The same answer as
+/// BufferCache::LayerActive, under the name the binding paths (ObtainBufferImpl, LayerBind) use.
+bool LayerMode();
+
 } // namespace VideoCore

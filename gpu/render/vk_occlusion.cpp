@@ -102,6 +102,12 @@ OcclusionQueries::~OcclusionQueries() {
 }
 
 void OcclusionQueries::BeginSegment(bool inside_render_pass) {
+    if (scheduler.InSecondary()) {
+        // A query command is not a command a RENDER_PASS_CONTINUE secondary may hold: the pass
+        // is replayed inline, where the segment is recorded again.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Query);
+        return;
+    }
     if (begun == reset_until) {
         if (inside_render_pass) {
             ++starved; // no reset can be recorded in a render pass: these samples go uncounted
@@ -132,12 +138,20 @@ void OcclusionQueries::SetPassScale(float area_scale) {
 }
 
 void OcclusionQueries::EndSegment() {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Query);
+        return;
+    }
     const u32 slot = static_cast<u32>((begun - 1) % NumSlots);
     scheduler.Record([pool = *pool, slot](vk::CommandBuffer cmdbuf) { cmdbuf.endQuery(pool, slot); });
     active = false;
 }
 
 void OcclusionQueries::ResetAhead() {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Query);
+        return;
+    }
     // Slots from `resolved` on hold results not copied yet; those below `begun` were used.
     reset_until = std::max(reset_until, begun);
     const u64 target = std::min<u64>(begun + ResetBatch, resolved + NumSlots);
@@ -157,6 +171,10 @@ void OcclusionQueries::ResetAhead() {
 }
 
 void OcclusionQueries::Resolve() {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Query);
+        return;
+    }
     const u64 ended = active ? begun - 1 : begun;
     if (pending.empty() && ended - resolved < NumSlots / 2) {
         return; // nothing to write, and room left
@@ -296,6 +314,10 @@ void OcclusionQueries::Resume(bool inside_render_pass) {
 bool OcclusionQueries::QueryOpen() {
     std::scoped_lock lk{mutex};
     return started && Counting();
+}
+
+bool OcclusionQueries::QueryActive() {
+    return QueryOpen();
 }
 
 bool OcclusionQueries::HasPendingResults() {

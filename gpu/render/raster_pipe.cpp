@@ -228,6 +228,12 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
         return;
     }
     FlushPost();
+    // BB_PASS_RECORD_SKIP: stage A may drain the pipe in the middle of an open skip (a non-draw
+    // command between two draws of the pass). The marker packet then reaches stage B, whose
+    // replay waits 50 ms for this thread to finish the record: close the skipped tail first.
+    if (PassRecord::SkipEnabled()) {
+        PassRecord::FlushOpenSkip();
+    }
     static const bool stats = bb_env("BB_FRAME_STATS") != nullptr;
     if (!stats) {
         draw_pipe->Drain(reason);

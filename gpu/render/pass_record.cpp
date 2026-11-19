@@ -1074,22 +1074,36 @@ void FlushOpenSkip() {
     FlushOpenSkipLocked();
 }
 
-/// BB_VK_GAME_SECONDARIES: the pass layouts the pipeline creation uses, computed from the
-/// draws' keys without the texture cache.
+/// BB_VK_GAME_SECONDARIES: whether the pass after its opening draw may be recorded into a
+/// secondary command buffer (the inheritance formats are taken from the live state later).
 struct SecondaryPlan {
     bool ok = false;
-    PipelineRenderingFormats formats{};
 };
 
 SecondaryPlan PlanSecondaries(const PassSlot& pass, u32 limit, Scheduler& scheduler) {
     SecondaryPlan plan;
-    // The opening draw stays inline, so at least three tail draws must pay for the pass break.
-    if (!VkGameSecondaries::Enabled() || limit < 4) {
+    // Pass pool workers (BB_PASS_POOL=worker/record) record their packets out of order in their
+    // own streams, while a secondary buffer executes on the sequencer: a capture may only be
+    // planned for a pass that runs there, in order. The target configuration records no pass
+    // packets on workers, so every pass is here.
+    if (scheduler.InStream()) {
+        return plan;
+    }
+    // The opening draw stays inline, so at least three tail draws must pay for the pass break,
+    // and the whole pass must be in the capture: a part of it left for the ordinary path would
+    // continue the pass with its own clear/load state, which the reopened instance cannot mix.
+    if (!VkGameSecondaries::Enabled() || limit < 4 || limit != pass.num_draws) {
         return plan;
     }
     // The opening draw must open the pass itself: a pass already open was begun without the
     // secondary-contents flag, and a prelude would run commands out of order.
     if (scheduler.IsRendering() || scheduler.PreludeOpen()) {
+        return plan;
+    }
+    // An open carried scope (an occlusion segment) is recorded around the pass instance: the
+    // reopened secondary-contents instance would take its query commands inline, which it may
+    // hold only from a secondary (VUID-vkCmdBeginQuery-...).
+    if (scheduler.HasCarriedScope()) {
         return plan;
     }
     if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync()) {
@@ -1108,11 +1122,7 @@ SecondaryPlan PlanSecondaries(const PassSlot& pass, u32 limit, Scheduler& schedu
             entry.index_epoch != V2Ready::PublishedEpoch()) {
             return plan;
         }
-        if ((entry.op == 0x27 || entry.op == 0x35) && !entry.index_valid) {
-            return plan;
-        }
     }
-    FillPipelineRenderingFormats(scheduler.GetInstance(), first->GetGraphicsKey(), plan.formats);
     plan.ok = true;
     return plan;
 }
@@ -1309,12 +1319,26 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     if (next == 1 && secondary_plan.ok && scheduler.IsRendering() &&
         !Vulkan::V2Ready::HasPendingWork() && !Vulkan::V2Ready::NeedsEpochSync()) {
         const RenderState primary_state = scheduler.GetRenderState();
-        if (Vulkan::VkGameSecondaries::Begin(scheduler, scheduler.GetInstance(),
-                                             secondary_plan.formats)) {
+        // The inheritance info repeats the pass the opening draw opened, not the pipeline key's
+        // idea of it: the live state knows which colour slots have a view and whether the
+        // instance has depth/stencil at all (06774/06775).
+        const auto* first = reinterpret_cast<const GraphicsPipeline*>(pass->draws[0].pipeline);
+        PipelineRenderingFormats formats{};
+        const bool formats_fit =
+            first != nullptr && Vulkan::FillInheritanceRenderingFormats(
+                                    scheduler.GetInstance(), first->GetGraphicsKey(),
+                                    primary_state, formats);
+        if (formats_fit &&
+            Vulkan::VkGameSecondaries::Begin(scheduler, scheduler.GetInstance(), formats)) {
             const Gcn::Regs regs_before_capture = regs;
             const u32 replayed_before_capture = replayed;
             u32 d = 1;
             for (; d < limit; ++d) {
+                // A command the secondary cannot hold (a copy, a barrier, a target change) has
+                // already refused the capture: nothing after it may be recorded.
+                if (scheduler.SecondaryAborted()) {
+                    break;
+                }
                 const DrawEntry& entry = pass->draws[d];
                 const GraphicsPipeline* pipeline =
                     reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
@@ -1324,12 +1348,15 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
                 if (pipeline == nullptr || !pipeline->UsesReady() || !pipeline->VertexPulled() ||
                     entry.index_epoch != Vulkan::V2Ready::PublishedEpoch() ||
                     Vulkan::V2Ready::HasPendingWork() || Vulkan::V2Ready::NeedsEpochSync() ||
-                    !ReplayableStages(*pipeline) || !replay_one(d)) {
+                    !ReplayableStages(*pipeline) || !replay_one(d) ||
+                    scheduler.SecondaryAborted() ||
+                    Vulkan::V2Ready::HasPendingWork() || Vulkan::V2Ready::NeedsEpochSync()) {
                     break;
                 }
                 ++replayed;
             }
-            if (d == limit &&
+            if (d == limit && !scheduler.SecondaryAborted() &&
+                !Vulkan::V2Ready::HasPendingWork() && !Vulkan::V2Ready::NeedsEpochSync() &&
                 Vulkan::VkGameSecondaries::Execute(scheduler, primary_state, limit - 1)) {
                 next = limit;
             } else {
