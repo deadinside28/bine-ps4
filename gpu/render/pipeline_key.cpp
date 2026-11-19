@@ -461,23 +461,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
 
     if (sel.motion) {
-        constexpr u32 mv = Shader::MotionVectors::Output;
-        graphics_key.motion_vectors = 1;
-        graphics_key.mrt_mask |= 1u << mv;
-        graphics_key.num_color_attachments = mv + 1;
-        // The targets between the ones the fragment stage writes and the motion attachment are
-        // bound in the registers but not exported: their formats were filled above and would
-        // make the pipeline declare a format for an attachment the draw leaves null
-        // (VUID-vkCmdDrawIndexed-dynamicRenderingUnusedAttachments-08912).
-        PipelineStore::ClearMotionGapFormats(graphics_key.mrt_mask, true, graphics_key.color_buffers);
-        auto& color_buffer = graphics_key.color_buffers[mv];
-        // R32G32_UINT: the vector as two halves, the depth with the "written" flag in its sign
-        // (8 bytes a pixel of the G-buffer instead of 16: EmitFragmentMotion).
-        color_buffer.data_format = Gcn::DataFormat::Format32_32;
-        color_buffer.num_format = Gcn::NumberFormat::Uint;
-        color_buffer.swizzle = Gcn::IdentityMapping;
-        graphics_key.write_masks[mv] = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG;
-        graphics_key.color_samples[mv] = 1;
+        PipelineStore::FillMotionTarget(graphics_key);
     }
 
     // Color sample counts the host cannot mix with each other or with the depth buffer's all

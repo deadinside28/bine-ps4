@@ -141,6 +141,12 @@ struct V2Module {
 /// The shader binary version this process writes and accepts (BB_SHADER_OPT picks one).
 [[nodiscard]] u32 CurrentShaderBinaryVersion();
 
+/// The synthetic object-motion target of a graphics key: the attachment bit and count, the gap
+/// formats, and the R32G32_UINT target 7 with its write mask and one sample. The single place
+/// both key builders (PipelineCache::RefreshGraphicsKey and ReadyKeyShadow::Build) fill it, so a
+/// recorded motion draw finds the pipeline stage B compiled (the lookup is a byte compare).
+void FillMotionTarget(GraphicsPipelineKey& key);
+
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata);
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata);
