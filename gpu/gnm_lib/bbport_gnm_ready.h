@@ -10,6 +10,7 @@
 
 namespace Vulkan::ShaderV2 {
 struct ReadyResourceSlot;
+struct DescriptorBinding;
 } // namespace Vulkan::ShaderV2
 
 namespace Gcn {
@@ -112,6 +113,10 @@ struct StagePublishInfo {
     u32 mrt_mask = 0;          ///< the fragment stage's exports (a vertex stage publishes 0)
     FetchSpecDesc fetch{};     ///< the vertex stage's fetch attributes (empty elsewhere)
     std::span<const Vulkan::ShaderV2::ReadyResourceSlot> resources{};
+    /// A vertex stage's storage-buffer descriptors, for the admission's motion-buffer answer
+    /// (BbResources::VsMotionBuf). `vertex_sharps_known` false: the publisher did not name them.
+    std::span<const Vulkan::ShaderV2::DescriptorBinding> vertex_sharps{};
+    bool vertex_sharps_known = false;
 };
 
 /// One admitted stage of a draw: the program and draw state the admission validated.
@@ -333,8 +338,12 @@ bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
 /// program hash, draw state, Ready fetch spec, stage flags and MR T mask that were published at
 /// compilation. False when the slot is gone or belongs to another submission (the ring reuses
 /// slots). Reads the immutable slot under its seqlock; never the shared Shader::Info.
+///
+/// `vs_motion_buf` (optional): the draw's vertex-buffer motion answer the admission took
+/// (BbResources::VsMotionBuf), Unknown when the admission did not look or the slot is gone.
 bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
-                         std::span<AdmittedStageInfo> out, u32& count) noexcept;
+                         std::span<AdmittedStageInfo> out, u32& count,
+                         BbResources::VsMotionBuf* vs_motion_buf = nullptr) noexcept;
 
 /// The vertex stage's V#s for the pass record's replay (BB_PASS_RECORD_VSHARP): read on the fold
 /// thread while the draw's admission slot is still the draw's, so a pool worker never reads the
@@ -399,8 +408,14 @@ void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept;
 /// Test and bench only: the calling thread holds an admission slot with these stages, so the
 /// probe's lookup can be exercised without a scan. ClearAdmittedStagesForTest (or ResetForTest)
 /// drops it.
-void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
-                              u32 slot_index = 0) noexcept;
+void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages, u32 slot_index = 0,
+                              BbResources::VsMotionBuf vs_motion_buf =
+                                  BbResources::VsMotionBuf::Unknown) noexcept;
+/// Test only: publishes these stages into the draw ring under (guest_draw_addr, submit_stamp),
+/// where PublishedDrawStages (the pass record's key builder) finds them.
+void PublishDrawStagesForTest(u64 guest_draw_addr, u64 submit_stamp,
+                              std::span<const AdmittedStageInfo> stages,
+                              BbResources::VsMotionBuf vs_motion_buf) noexcept;
 void ClearAdmittedStagesForTest() noexcept;
 
 } // namespace BbGnmReady

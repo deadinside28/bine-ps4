@@ -38,6 +38,7 @@
 #include "render/v2_ready_hook_traps.h"
 #include "render/v2_ready_table_traps.h"
 #include "resources/ready_value_epoch.h"
+#include "resources/ready_vs_motion_classify.h"
 #include "resources/ready_value_registry.h"
 #include "resources/ready_value_shadow.h"
 #include "shader/runtime_info.h"
@@ -123,6 +124,9 @@ struct PublishedVariant {
     bool uses_scene_mip_bias = false;
     bool has_images = false;
     std::vector<Vulkan::ShaderV2::ReadyResourceSlot> resources;
+    /// A motion vertex variant's storage-buffer descriptors (the motion-buffer rule's input).
+    std::vector<Vulkan::ShaderV2::DescriptorBinding> vertex_sharps;
+    bool vertex_sharps_known = false;
 };
 
 struct StageKey {
@@ -167,6 +171,8 @@ struct DrawSlot {
     /// Ready pair drew it, 2 the non-Ready twin did. Written after the admission slot, from the
     /// same thread that holds it (PublishPairReady), and read by the record with the slot.
     std::atomic<u32> pair_ready{0};
+    /// The admission's answer for the vertex stage's skeleton V# (BbResources::VsMotionBuf).
+    BbResources::VsMotionBuf vs_motion_buf = BbResources::VsMotionBuf::Unknown;
     u32 chunks[kMaxReadyChunks]{};
     AdmittedStage admitted[kMaxAdmittedPerDraw]{};
     /// BB_V2_READY_INDEX_ON_WORKERS: the push block T#/S# index halves the worker built while
@@ -635,7 +641,9 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
                      u64 required_seq, const ChunkList& chunks, u64 chunk_epoch,
                      std::span<const AdmittedStage> admitted,
                      const Vulkan::V2Ready::IndexBlock* index = nullptr,
-                     const BbGnmAdmitContracts::OneShotRanges* oneshot = nullptr) noexcept {
+                     const BbGnmAdmitContracts::OneShotRanges* oneshot = nullptr,
+                     BbResources::VsMotionBuf vs_motion_buf =
+                         BbResources::VsMotionBuf::Unknown) noexcept {
     const u32 id = g_next_slot.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);
     DrawSlot& slot = g_slots[id];
     const u64 seq = slot.seq.load(std::memory_order_relaxed);
@@ -660,6 +668,7 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
     }
     slot.index = index != nullptr ? *index : Vulkan::V2Ready::IndexBlock{};
     slot.pair_ready.store(0, std::memory_order_relaxed);
+    slot.vs_motion_buf = vs_motion_buf;
 
     slot.seq.store(odd_seq + 1u, std::memory_order_release);
     std::atomic<u32>& bucket = g_index[IndexHash(cmdptr)];
@@ -1271,6 +1280,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
     };
 
+    BbResources::VsMotionAcc vs_motion_acc;
     const auto evaluate_variant = [&](const PublishedVariant& v,
                                       std::span<const u32> ud_span,
                                       u16 ud_lib_mask, u16 valid_ud_mask) {
@@ -1428,6 +1438,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
 
         if (admitted_count < kMaxAdmittedPerDraw) {
+            if (v.sw_stage == u32(Shader::SwStage::Vertex) && v.vertex_sharps_known) {
+                vs_motion_acc.Note(BbResources::ClassifyVertexSharps(
+                    v.vertex_sharps, ud_span, valid_ud_mask,
+                    [](auto&& body) { return Guarded(body); }));
+            }
             const u64 ready_fetch =
                 CaptureKeyOnce() && v.sw_stage == u32(Shader::SwStage::Vertex)
                     ? ReadyFetchSpecHash(v.fetch, vs_ud)
@@ -1535,7 +1550,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         PublishDrawSlot(guest_draw_addr, submit_stamp, inv_epoch0, gpu_seq0, max_required_seq,
                         draw_chunks, pre_chunk_epoch,
                         std::span<const AdmittedStage>{admitted.data(), admitted_count}, nullptr,
-                        draw_oneshot.count != 0 ? &draw_oneshot : nullptr);
+                        draw_oneshot.count != 0 ? &draw_oneshot : nullptr,
+                        vs_motion_acc.Result());
         g_cp_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -2042,6 +2058,8 @@ bool PublishReadyStage(const StagePublishInfo& info) noexcept {
     var.fetch = info.fetch;
     var.has_images = info.has_images && !info.resources.empty();
     var.resources.assign(info.resources.begin(), info.resources.end());
+    var.vertex_sharps_known = info.vertex_sharps_known;
+    var.vertex_sharps.assign(info.vertex_sharps.begin(), info.vertex_sharps.end());
 
     std::scoped_lock lock{g_publish_mutex};
     // The L1 below reads variants without the lock; move the generation before this write (a
@@ -2102,6 +2120,8 @@ void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
         view.uses_scene_mip_bias = v.uses_scene_mip_bias;
         view.root_read_bytes = v.root_read_bytes;
         view.resources = v.resources;
+        view.vertex_sharps = v.vertex_sharps;
+        view.vertex_sharps_known = v.vertex_sharps_known;
         visit(ctx, view);
     }
 }
@@ -2510,7 +2530,8 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     PublishDrawSlot(addr, submit_stamp, inv_epoch, gpu_seq, verdict.required_seq, chunks,
                     verdict.chunk_epoch, std::span<const AdmittedStage>{stages.data(), count},
                     verdict.index.valid ? &verdict.index : nullptr,
-                    verdict.oneshot.count != 0 ? &verdict.oneshot : nullptr);
+                    verdict.oneshot.count != 0 ? &verdict.oneshot : nullptr,
+                    verdict.vs_motion_buf);
     mark(BbGnmShadow::kFoldVerdictSlot);
     g_record_draws_admitted.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -2746,8 +2767,12 @@ bool CaptureKeyWanted() noexcept {
 }
 
 bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
-                         std::span<AdmittedStageInfo> out, u32& count) noexcept {
+                         std::span<AdmittedStageInfo> out, u32& count,
+                         BbResources::VsMotionBuf* vs_motion_buf) noexcept {
     count = 0;
+    if (vs_motion_buf != nullptr) {
+        *vs_motion_buf = BbResources::VsMotionBuf::Unknown;
+    }
     if (!Wanted() || guest_draw_addr == 0) {
         return false;
     }
@@ -2771,11 +2796,15 @@ bool PublishedDrawStages(u64 guest_draw_addr, u64 submit_stamp,
             .mrt_mask = stage.mrt_mask,
         };
     }
+    const BbResources::VsMotionBuf motion_buf = slot->vs_motion_buf;
     // The seqlock: a slot reused while it was read is not this draw's record.
     if (slot->seq.load(std::memory_order_acquire) != seq) {
         return false;
     }
     count = copied;
+    if (vs_motion_buf != nullptr) {
+        *vs_motion_buf = motion_buf;
+    }
     return true;
 }
 
@@ -3262,8 +3291,8 @@ void Report() noexcept {
     ReportOverlap();
 }
 
-void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
-                              u32 slot_index) noexcept {
+void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages, u32 slot_index,
+                              BbResources::VsMotionBuf vs_motion_buf) noexcept {
     // Two slots so a test can tell the slot identity from the seqlock value: both publish the
     // same seq and only the index differs (AdmittedSlotSeq names the slot too).
     static thread_local DrawSlot slots[2];
@@ -3277,6 +3306,7 @@ void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
     slot.chunk_epoch = 0;
     slot.chunk_count = 0;
     slot.index = {};
+    slot.vs_motion_buf = vs_motion_buf;
     const u32 count = static_cast<u32>(std::min<std::size_t>(stages.size(), kMaxAdmittedPerDraw));
     slot.admitted_count = count;
     for (u32 i = 0; i < count; ++i) {
@@ -3293,6 +3323,26 @@ void SetAdmittedStagesForTest(std::span<const AdmittedStageInfo> stages,
     tls_slot = &slot;
     tls_seq = 2;
     tls_slot_index = slot_index & 1u;
+}
+
+void PublishDrawStagesForTest(u64 guest_draw_addr, u64 submit_stamp,
+                              std::span<const AdmittedStageInfo> stages,
+                              BbResources::VsMotionBuf vs_motion_buf) noexcept {
+    std::array<AdmittedStage, kMaxAdmittedPerDraw> admitted{};
+    const u32 count = static_cast<u32>(std::min<std::size_t>(stages.size(), kMaxAdmittedPerDraw));
+    for (u32 i = 0; i < count; ++i) {
+        admitted[i] = AdmittedStage{
+            .pgm_hash = stages[i].pgm_hash,
+            .stage_state = stages[i].stage_state,
+            .ready_fetch = stages[i].ready_fetch,
+            .sw_stage = stages[i].sw_stage,
+            .flags = stages[i].flags,
+            .mrt_mask = stages[i].mrt_mask,
+        };
+    }
+    PublishDrawSlot(guest_draw_addr & kAddressMask, submit_stamp, 0, 0, 0, ChunkList{}, 0,
+                    std::span<const AdmittedStage>{admitted.data(), count}, nullptr, nullptr,
+                    vs_motion_buf);
 }
 
 void ClearAdmittedStagesForTest() noexcept {

@@ -383,6 +383,12 @@ bool FrameGeneration::EnsureContext(u32 render_width, u32 render_height, u32 wid
     create.displaySize = {width, height};
     create.interpolationSourceFormat = static_cast<VkFormat>(format);
     create.outputFormat = static_cast<VkFormat>(format);
+    // BB_FG_OPTICAL_FLOW=0: the FSR 3.1 optical-flow pass (~1.8 ms GPU) is not dispatched; the
+    // interpolation runs on the game's motion vectors and depth with a zeroed flow field.
+    static const bool optical_flow_off = bb_env_off("BB_FG_OPTICAL_FLOW");
+    if (optical_flow_off) {
+        create.flags |= FFX_VK_PORTABLE_CONTEXT_NO_OPTICAL_FLOW;
+    }
     if (const u64 issues = ffxVkPortableValidateFrameGenerationCreateInfo(&create)) {
         std::printf("Frame generation: invalid context (%s)\n", ffxVkPortableValidationIssueName(issues));
         Fail(BbSettings::FrameGenFsr3, "FSR 3 frame generation: invalid context");
@@ -401,8 +407,9 @@ bool FrameGeneration::EnsureContext(u32 render_width, u32 render_height, u32 wid
     context_h = height;
     context_format = format;
     reset_next = true;
-    std::printf("Frame generation: FSR 3.1 %ux%u from %ux%u scenes (%s)\n", width, height,
-                render_width, render_height, vk::to_string(format).c_str());
+    std::printf("Frame generation: FSR 3.1 %ux%u from %ux%u scenes (%s)%s\n", width, height,
+                render_width, render_height, vk::to_string(format).c_str(),
+                optical_flow_off ? ", optical flow off" : "");
     return true;
 }
 
