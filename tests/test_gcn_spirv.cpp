@@ -7,6 +7,7 @@
 // typed-buffer and unsupported-memory gates. Vulkan validation runs when SPIRV-Tools is linked.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -6279,6 +6281,243 @@ void TestAutoWave32() {
     }
 }
 
+void TestFrontEndCacheAndTranslateOptions() {
+    constexpr u32 EndPgm = 0xBF810000u;
+    constexpr u32 CvtU32F32 = 7; // VOP1
+    const auto vintrp = [](u32 opcode, u32 vsrc0, u32 vdst) {
+        return (0x32u << 26) | (opcode << 16) | (vsrc0 & 0xFFu) | ((vdst & 0xFFu) << 18);
+    };
+    const auto vop1 = [](u32 opcode, u32 src0, u32 vdst) {
+        return (0x3Fu << 25) | (opcode << 9) | (src0 & 0x1FFu) | ((vdst & 0xFFu) << 17);
+    };
+    const auto vgpr = [](u32 reg) { return 0x100u | (reg & 0xFFu); };
+    const std::vector<u32> code{vintrp(1, 0, 4), vop1(CvtU32F32, vgpr(4), 5), EndPgm};
+
+    Spirv::FragmentStageInfo frag_fix;
+    frag_fix.num_inputs = 1;
+    frag_fix.inputs[0].location = 0;
+    frag_fix.persp_center = true;
+    frag_fix.integer_interpolation_fix = true;
+
+    Spirv::FragmentStageInfo frag_nofix = frag_fix;
+    frag_nofix.integer_interpolation_fix = false;
+
+    TranslateOptions opt_fix{};
+    opt_fix.subgroup_size = 64;
+    opt_fix.fragment = &frag_fix;
+    opt_fix.program_hash = 0x1122334455667788ull;
+
+    TranslateOptions opt_nofix = opt_fix;
+    opt_nofix.fragment = &frag_nofix;
+
+    TranslateOptions opt_w32 = opt_nofix;
+    opt_w32.subgroup_size = 32;
+
+    // 1. With BB_V2_FRONTEND_CACHE=1 (default): BuildProgramPlan misses once, subsequent
+    //    Translate calls with different specializations hit the cached FrontEnd without
+    //    re-running Decode/CFG/IR/Plan, and ApplyIntegerInterpolationFix does not mutate
+    //    the shared FrontEnd::ir.
+    setenv("BB_V2_FRONTEND_CACHE", "1", 1);
+    ResetFrontEndCache();
+    Expect(FrontEndCacheEnabled(), "FrontEnd cache: enabled when BB_V2_FRONTEND_CACHE=1");
+
+    Plan::Plan plan_cached;
+    std::string reason;
+    std::string detail;
+    bool plan_req_w64 = true;
+    const bool plan_ok = BuildProgramPlan(code, plan_cached, reason, detail,
+                                          Spirv::Stage::Fragment, &plan_req_w64);
+    Expect(plan_ok, "FrontEnd cache: BuildProgramPlan succeeds");
+    Expect(!plan_req_w64, "FrontEnd cache: simple VINTRP program is Wave32-eligible");
+
+    const FrontEndCacheStats after_plan = GetFrontEndCacheStats();
+    ExpectEq(after_plan.misses, 1, "FrontEnd cache: 1 miss after BuildProgramPlan");
+    ExpectEq(after_plan.hits, 0, "FrontEnd cache: 0 hits after first BuildProgramPlan");
+    ExpectEq(after_plan.entries, 1, "FrontEnd cache: 1 cached entry");
+
+    const Translation cached_fix = Translate(code, Spirv::Stage::Fragment, opt_fix);
+    const FrontEndCacheStats after_t1 = GetFrontEndCacheStats();
+    Expect(cached_fix.ok, "FrontEnd cache: Translate(fix=true) succeeds");
+    ExpectEq(after_t1.misses, 1, "FrontEnd cache: misses unchanged on Translate hit");
+    ExpectEq(after_t1.hits, 1, "FrontEnd cache: 1 hit after BuildProgramPlan -> Translate");
+
+    const Translation cached_nofix = Translate(code, Spirv::Stage::Fragment, opt_nofix);
+    const Translation cached_w32 = Translate(code, Spirv::Stage::Fragment, opt_w32);
+    const FrontEndCacheStats after_t3 = GetFrontEndCacheStats();
+    Expect(cached_nofix.ok && cached_w32.ok,
+           "FrontEnd cache: subsequent specializations succeed");
+    ExpectEq(after_t3.misses, 1, "FrontEnd cache: still 1 miss across 3 specializations");
+    ExpectEq(after_t3.hits, 3, "FrontEnd cache: 3 hits across 3 specializations");
+    ExpectEq(u64(CountOpcode(cached_fix.spirv, spv::Op::OpFMul)), 1,
+             "FrontEnd cache: fix=true specialization has OpFMul scale");
+    ExpectEq(u64(CountOpcode(cached_nofix.spirv, spv::Op::OpFMul)), 0,
+             "FrontEnd cache: fix=false specialization after fix=true has unmutated IR (0 OpFMul)");
+
+    // 2. With BB_V2_FRONTEND_CACHE=0: instant rollback, 0 cache hits, and bitwise-identical
+    //    SPIR-V & RequiresWave64 across all specializations.
+    setenv("BB_V2_FRONTEND_CACHE", "0", 1);
+    ResetFrontEndCache();
+    Expect(!FrontEndCacheEnabled(), "FrontEnd cache: disabled when BB_V2_FRONTEND_CACHE=0");
+
+    Plan::Plan plan_uncached;
+    bool uncached_req_w64 = true;
+    Expect(BuildProgramPlan(code, plan_uncached, reason, detail, Spirv::Stage::Fragment,
+                            &uncached_req_w64),
+           "FrontEnd cache off: BuildProgramPlan succeeds");
+    Expect(!uncached_req_w64, "FrontEnd cache off: simple VINTRP program is Wave32-eligible");
+    Expect(plan_req_w64 == uncached_req_w64,
+           "FrontEnd cache: cached and uncached RequiresWave64 agree");
+    const Translation uncached_fix = Translate(code, Spirv::Stage::Fragment, opt_fix);
+    const Translation uncached_nofix = Translate(code, Spirv::Stage::Fragment, opt_nofix);
+    const Translation uncached_w32 = Translate(code, Spirv::Stage::Fragment, opt_w32);
+    const FrontEndCacheStats stats_off = GetFrontEndCacheStats();
+    ExpectEq(stats_off.hits, 0, "FrontEnd cache off: 0 hits");
+    ExpectEq(stats_off.misses, 4, "FrontEnd cache off: 4 uncached builds");
+    ExpectEq(stats_off.entries, 0, "FrontEnd cache off: 0 entries stored");
+
+    Expect(cached_fix.spirv == uncached_fix.spirv &&
+               cached_fix.requires_wave64 == uncached_fix.requires_wave64,
+           "FrontEnd cache: bitwise-identical SPIR-V and requires_wave64 for fix=true");
+    Expect(cached_nofix.spirv == uncached_nofix.spirv &&
+               cached_nofix.requires_wave64 == uncached_nofix.requires_wave64,
+           "FrontEnd cache: bitwise-identical SPIR-V and requires_wave64 for fix=false");
+    Expect(cached_w32.spirv == uncached_w32.spirv &&
+               cached_w32.requires_wave64 == uncached_w32.requires_wave64,
+           "FrontEnd cache: bitwise-identical SPIR-V and requires_wave64 for subgroup_size=32");
+
+    // 3. The bounded LRU: the 4097th distinct program evicts the least recently used entry, and
+    //    touching an entry protects it from that eviction.
+    setenv("BB_V2_FRONTEND_CACHE", "1", 1);
+    ResetFrontEndCache();
+    constexpr u32 kFrontEndMaxEntries = 4096; // FrontEndCache::MaxEntries
+    const auto make_distinct = [&](u32 id) {
+        return std::array<u32, 2>{vop1(CvtU32F32, vgpr(id & 0xFFu), (id >> 8) & 0xFFu), EndPgm};
+    };
+    bool filled = true;
+    for (u32 i = 0; i < kFrontEndMaxEntries; ++i) {
+        const auto words = make_distinct(i);
+        const std::shared_ptr<const FrontEnd> fe = AcquireFrontEnd(words);
+        if (!fe->ok) {
+            filled = false;
+            break;
+        }
+    }
+    Expect(filled, "FrontEnd cache LRU: 4096 distinct programs cached");
+    FrontEndCacheStats lru_stats = GetFrontEndCacheStats();
+    ExpectEq(lru_stats.entries, kFrontEndMaxEntries,
+             "FrontEnd cache LRU: entries reach MaxEntries");
+    {
+        const auto words = make_distinct(0);
+        (void)AcquireFrontEnd(words);
+    }
+    ExpectEq(GetFrontEndCacheStats().hits, 1, "FrontEnd cache LRU: touching the oldest entry hits");
+    {
+        const auto words = make_distinct(kFrontEndMaxEntries); // the 4097th distinct program
+        (void)AcquireFrontEnd(words);
+    }
+    lru_stats = GetFrontEndCacheStats();
+    ExpectEq(lru_stats.entries, kFrontEndMaxEntries,
+             "FrontEnd cache LRU: eviction keeps the entry bound");
+    {
+        const auto words = make_distinct(0);
+        (void)AcquireFrontEnd(words);
+    }
+    ExpectEq(GetFrontEndCacheStats().hits, 2,
+             "FrontEnd cache LRU: the recently touched entry survived eviction");
+    {
+        const auto words = make_distinct(1);
+        (void)AcquireFrontEnd(words);
+    }
+    lru_stats = GetFrontEndCacheStats();
+    ExpectEq(lru_stats.misses, kFrontEndMaxEntries + 2,
+             "FrontEnd cache LRU: the least recently used entry was evicted");
+
+    // 4. Concurrent acquisition and translation: one entry per distinct program, every caller
+    //    gets a complete FrontEnd, and hits + misses account for every acquisition.
+    ResetFrontEndCache();
+    constexpr u32 kThreads = 4;
+    constexpr u32 kIterations = 50;
+    constexpr u32 kConcurrentCodes = 4;
+    std::atomic<u32> acquired{0};
+    std::atomic<u32> translated{0};
+    std::atomic<u32> failed{0};
+    TranslateOptions opt_concurrent{};
+    opt_concurrent.subgroup_size = 64;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (u32 t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (u32 i = 0; i < kIterations; ++i) {
+                const auto words = make_distinct((t + i) % kConcurrentCodes);
+                const std::shared_ptr<const FrontEnd> fe = AcquireFrontEnd(words);
+                if (!fe->ok) {
+                    failed.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                acquired.fetch_add(1, std::memory_order_relaxed);
+                if ((i & 1) == 0) {
+                    const Translation out =
+                        Translate(words, Spirv::Stage::Fragment, opt_concurrent);
+                    if (!out.ok) {
+                        failed.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    translated.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    ExpectEq(failed.load(), 0, "FrontEnd cache concurrency: no failed acquisition or translation");
+    ExpectEq(acquired.load(), kThreads * kIterations,
+             "FrontEnd cache concurrency: every acquisition returned a program");
+    ExpectEq(translated.load(), (kThreads * kIterations) / 2,
+             "FrontEnd cache concurrency: every Translate succeeded");
+    const FrontEndCacheStats concurrent = GetFrontEndCacheStats();
+    ExpectEq(concurrent.entries, kConcurrentCodes,
+             "FrontEnd cache concurrency: one entry per distinct program");
+    // Translate also acquires the FrontEnd, so every explicit acquisition and every successful
+    // Translate (each of which takes the same cached entry) counts exactly once.
+    ExpectEq(concurrent.hits + concurrent.misses, kThreads * kIterations + translated.load(),
+             "FrontEnd cache concurrency: one hit or miss per acquisition");
+    Expect(concurrent.misses >= kConcurrentCodes &&
+               concurrent.misses <= kThreads * kConcurrentCodes,
+           "FrontEnd cache concurrency: a bounded number of builds");
+
+    // 5. Translate resolves V# formats on its own copy: the cached FrontEnd plan stays
+    //    unresolved, so a later draw without a fetcher is still refused with buffer_form.
+    ResetFrontEndCache();
+    constexpr u32 BufferLoadFormatXyzw = 0xE00C0000u; // MUBUF, opcode 3, offset 0
+    const u32 mubuf_hi = (4u << 8) | (4u << 16) | (8u << 24); // vdata v4, V# s4:7, soffset s8
+    const std::array<u32, 3> format_code{BufferLoadFormatXyzw, mubuf_hi, EndPgm};
+    const Gcn::Buffer sharp = FormatSharp(14, 7); // 32_32_32_32 float
+    const Plan::BufferFormatFetcher fetch = [&sharp](const Plan::Resource&, Gcn::Buffer& out) {
+        out = sharp;
+        return true;
+    };
+    TranslateOptions opt_formats{};
+    opt_formats.subgroup_size = 64;
+    opt_formats.formats = &fetch;
+    const Translation with_format = Translate(format_code, Spirv::Stage::Fragment, opt_formats);
+    Expect(with_format.ok,
+           "FrontEnd cache: formatted buffer translation with a fetcher succeeds");
+    if (with_format.ok) {
+        Expect(Validate(with_format.spirv),
+               "FrontEnd cache: formatted buffer module validates");
+    }
+    ExpectEq(GetFrontEndCacheStats().entries, 1,
+             "FrontEnd cache: the formatted program is cached");
+    const Translation without_format =
+        Translate(format_code, Spirv::Stage::Fragment, TranslateOptions{});
+    Expect(!without_format.ok && without_format.reason == "buffer_form",
+           "FrontEnd cache: ResolveBufferFormats does not mutate the shared FrontEnd plan");
+
+    unsetenv("BB_V2_FRONTEND_CACHE");
+    ResetFrontEndCache();
+}
+
 int main() {
     TestReadyModules();
     TestReadyRectQuad();
@@ -6361,6 +6600,7 @@ int main() {
     TestInjectionVertexPosition();
     TestGrassTrampleAsset();
     TestAutoWave32();
+    TestFrontEndCacheAndTranslateOptions();
     if (failures == 0) {
         std::printf("PASS: SPIR-V generation, SSA words, structured flow and refusal gates\n");
         return 0;

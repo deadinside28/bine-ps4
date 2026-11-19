@@ -898,10 +898,11 @@ void TestSsa() {
                     if (VariableOf(phi.var).kind == VarKind::Sgpr &&
                         VariableOf(phi.var).index == 0) {
                         found = true;
-                        ExpectEq(phi.incoming.size(), 4, "phi incoming slots");
-                        Expect(phi.incoming[1] != NoValue && phi.incoming[2] != NoValue,
+                        const auto incoming = program.Incoming(phi);
+                        ExpectEq(incoming.size(), 4, "phi incoming slots");
+                        Expect(incoming[1] != NoValue && incoming[2] != NoValue,
                                "phi has both predecessors");
-                        Expect(phi.incoming[1] != phi.incoming[2], "phi inputs differ");
+                        Expect(incoming[1] != incoming[2], "phi inputs differ");
                     }
                 }
                 Expect(found, "phi for s0 at merge");
@@ -945,7 +946,8 @@ void TestSsa() {
                     if (VariableOf(phi.var).kind == VarKind::Vgpr &&
                         VariableOf(phi.var).index == 5) {
                         found = true;
-                        Expect(phi.incoming[1] != NoValue && phi.incoming[2] != NoValue,
+                        const auto incoming = program.Incoming(phi);
+                        Expect(incoming[1] != NoValue && incoming[2] != NoValue,
                                "buffer-load phi has both predecessors");
                     }
                 }
@@ -1052,6 +1054,328 @@ void TestSsa() {
     }
 }
 
+void TestArgPoolAndUses() {
+    // 1. Hand-built IR: verify arg_pool, SetArgs, AppendArg, Incoming, copy/move semantics,
+    //    and BuildUses accuracy for both Inst and Phi users.
+    Program program;
+    program.blocks.resize(3);
+    for (u32 i = 0; i < 3; ++i) {
+        program.blocks[i].cfg_block = i;
+        program.blocks[i].order = i;
+    }
+    const u32 v_entry0 =
+        program.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 0));
+    const u32 v_entry1 =
+        program.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 1));
+    const u32 v_add =
+        program.AddInst(program.blocks[0], Op::IAdd, Type::B32, true, {v_entry0, v_entry1});
+    const u32 v_mul =
+        program.AddInst(program.blocks[1], Op::IMul, Type::B32, true, {v_add, v_entry0});
+
+    Phi phi;
+    phi.var = VariableId(VarKind::Sgpr, 2);
+    phi.type = Type::B32;
+    phi.uniform = true;
+    phi.result = program.AddValue(Type::B32, true, ValueKind::Phi, phi.var);
+    program.Value(phi.result).block = 2;
+    program.Value(phi.result).index = 0;
+    program.SetIncoming(phi, {v_add, v_mul, NoValue});
+    program.blocks[2].phis.push_back(phi);
+
+    const u32 v_sub =
+        program.AddInst(program.blocks[2], Op::ISub, Type::B32, true, {phi.result, v_entry1});
+
+    // Test AppendArg and SetArgs on an instruction.
+    GcnV2::Ir::Inst& sub_inst = program.blocks[2].insts[0];
+    ExpectEq(program.Args(sub_inst).size(), 2, "arg_pool: initial ISub arg count");
+    program.AppendArg(sub_inst, v_entry0);
+    ExpectEq(program.Args(sub_inst).size(), 3, "arg_pool: AppendArg grows arg count");
+    ExpectEq(program.Args(sub_inst)[2], v_entry0, "arg_pool: AppendArg appended value");
+    program.SetArgs(sub_inst, {phi.result, v_entry1});
+    ExpectEq(program.Args(sub_inst).size(), 2, "arg_pool: SetArgs shrinks in place");
+    ExpectEq(program.Args(sub_inst)[0], phi.result, "arg_pool: SetArgs arg 0");
+    ExpectEq(program.Args(sub_inst)[1], v_entry1, "arg_pool: SetArgs arg 1");
+
+    // Copy and move semantics: copied Program must own an independent arg_pool and rebound views.
+    Program copied = program;
+    ExpectEq(copied.arg_pool.size(), program.arg_pool.size(), "arg_pool: copy preserves pool size");
+    copied.MutableArgs(copied.blocks[0].insts[0])[0] = v_entry1;
+    ExpectEq(program.Args(program.blocks[0].insts[0])[0], v_entry0,
+             "arg_pool: mutating copy does not mutate original");
+    ExpectEq(copied.blocks[0].insts[0].args[0], v_entry1,
+             "arg_pool: copy ArgView is rebound to copied pool");
+
+    Program moved = std::move(copied);
+    ExpectEq(moved.Args(moved.blocks[0].insts[0])[0], v_entry1,
+             "arg_pool: move preserves args");
+    ExpectEq(moved.blocks[0].insts[0].args[0], v_entry1,
+             "arg_pool: move ArgView is rebound to moved pool");
+
+    // BuildUses check on original program:
+    // v_entry0 is used in block 0 inst 0 arg 0, and block 1 inst 0 arg 1.
+    // v_entry1 is used in block 0 inst 0 arg 1, and block 2 inst 0 arg 1.
+    // v_add is used in block 1 inst 0 arg 0, and block 2 phi 0 arg 0.
+    // v_mul is used in block 2 phi 0 arg 1.
+    // phi.result is used in block 2 inst 0 arg 0.
+    // v_sub has 0 uses.
+    const UseIndex uses = BuildUses(program);
+    ExpectEq(uses.Count(v_entry0), 2, "BuildUses: v_entry0 use count");
+    ExpectEq(uses.Count(v_entry1), 2, "BuildUses: v_entry1 use count");
+    ExpectEq(uses.Count(v_add), 2, "BuildUses: v_add use count (1 inst + 1 phi)");
+    ExpectEq(uses.Count(v_mul), 1, "BuildUses: v_mul use count (1 phi)");
+    ExpectEq(uses.Count(phi.result), 1, "BuildUses: phi.result use count");
+    Expect(!uses.HasUses(v_sub), "BuildUses: v_sub has no uses");
+
+    const auto add_uses = uses.UsesOf(v_add);
+    if (add_uses.size() == 2) {
+        Expect(add_uses[0] == Use{UseKind::Inst, 1, 0, 0},
+               "BuildUses: v_add first use is block 1 inst 0 arg 0");
+        Expect(add_uses[1] == Use{UseKind::Phi, 2, 0, 0},
+               "BuildUses: v_add second use is block 2 phi 0 arg 0");
+    }
+    const auto mul_uses = uses[v_mul];
+    if (mul_uses.size() == 1) {
+        Expect(mul_uses[0] == Use{UseKind::Phi, 2, 0, 1},
+               "BuildUses: v_mul use is block 2 phi 0 arg 1");
+    }
+
+    // AppendArg/AppendIncoming relocate a non-tail range to the end of the pool. shrink_to_fit
+    // makes the following resize reallocate, the case where the old data pointer dies.
+    {
+        Program grow;
+        grow.blocks.resize(1);
+        grow.blocks[0].cfg_block = 0;
+        grow.blocks[0].order = 0;
+        const u32 g0 =
+            grow.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 10));
+        const u32 g1 =
+            grow.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 11));
+        const u32 g2 =
+            grow.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 12));
+        (void)grow.AddInst(grow.blocks[0], Op::IAdd, Type::B32, true, {g0, g1});
+        (void)grow.AddInst(grow.blocks[0], Op::IMul, Type::B32, true, {g1, g2});
+        GcnV2::Ir::Inst& head = grow.blocks[0].insts[0];
+        const u32 old_begin = head.arg_begin;
+        grow.arg_pool.shrink_to_fit();
+        // shrink_to_fit is not required to drop the spare capacity; only compare data pointers
+        // (the reallocation case) when this standard library did shrink.
+        const bool head_exact = grow.arg_pool.capacity() == grow.arg_pool.size();
+        const u32* old_pool = grow.arg_pool.data();
+        grow.AppendArg(head, g2);
+        if (head_exact) {
+            Expect(grow.arg_pool.data() != old_pool,
+                   "arg_pool: non-tail AppendArg reallocated the pool");
+        }
+        Expect(head.arg_begin != old_begin, "arg_pool: non-tail AppendArg moved the range");
+        Expect(grow.Args(head).size() == 3 && grow.Args(head)[0] == g0 && grow.Args(head)[1] == g1 &&
+                   grow.Args(head)[2] == g2,
+               "arg_pool: non-tail AppendArg keeps the old args and appends");
+        Expect(grow.Args(grow.blocks[0].insts[1]).size() == 2 &&
+                   grow.Args(grow.blocks[0].insts[1])[0] == g1,
+               "arg_pool: other instruction keeps its range");
+
+        Phi p0;
+        p0.type = Type::B32;
+        p0.uniform = true;
+        p0.var = VariableId(VarKind::Sgpr, 13);
+        p0.result = grow.AddValue(Type::B32, true, ValueKind::Phi, p0.var);
+        Phi p1;
+        p1.type = Type::B32;
+        p1.uniform = true;
+        p1.var = VariableId(VarKind::Sgpr, 14);
+        p1.result = grow.AddValue(Type::B32, true, ValueKind::Phi, p1.var);
+        grow.SetIncoming(p0, {g0, g1, g2});
+        grow.SetIncoming(p1, {g1, g2});
+        grow.blocks[0].phis.push_back(p0);
+        grow.blocks[0].phis.push_back(p1);
+        grow.arg_pool.shrink_to_fit();
+        const bool incoming_exact = grow.arg_pool.capacity() == grow.arg_pool.size();
+        old_pool = grow.arg_pool.data();
+        grow.AppendIncoming(grow.blocks[0].phis[0], g0);
+        if (incoming_exact) {
+            Expect(grow.arg_pool.data() != old_pool,
+                   "arg_pool: non-tail AppendIncoming reallocated the pool");
+        }
+        Expect(grow.Incoming(grow.blocks[0].phis[0]).size() == 4 &&
+                   grow.Incoming(grow.blocks[0].phis[0])[3] == g0,
+               "arg_pool: non-tail AppendIncoming keeps the old incoming and appends");
+        Expect(grow.Incoming(grow.blocks[0].phis[1]).size() == 2 &&
+                   grow.Incoming(grow.blocks[0].phis[1])[0] == g1,
+               "arg_pool: other phi keeps its incoming");
+    }
+
+    // SetArgs/SetIncoming may receive a slice of their own pool: growing across a reallocation
+    // and copying over an overlapping destination must not read freed or overwritten words.
+    {
+        Program alias;
+        alias.blocks.resize(1);
+        alias.blocks[0].cfg_block = 0;
+        alias.blocks[0].order = 0;
+        const u32 a0 =
+            alias.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 20));
+        const u32 a1 =
+            alias.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 21));
+        const u32 a2 =
+            alias.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 22));
+        (void)alias.AddInst(alias.blocks[0], Op::IAdd, Type::B32, true, {a0, a1, a2, a0});
+        (void)alias.AddInst(alias.blocks[0], Op::ISub, Type::B32, true, {a1});
+        GcnV2::Ir::Inst& src = alias.blocks[0].insts[0];
+        GcnV2::Ir::Inst& dst = alias.blocks[0].insts[1];
+        alias.arg_pool.shrink_to_fit();
+        const bool alias_exact = alias.arg_pool.capacity() == alias.arg_pool.size();
+        const u32* pool_before = alias.arg_pool.data();
+        alias.SetArgs(dst, alias.Args(src));
+        if (alias_exact) {
+            Expect(alias.arg_pool.data() != pool_before,
+                   "SetArgs: self-aliased growth reallocated the pool");
+        }
+        const std::span<const u32> grown = alias.Args(dst);
+        Expect(grown.size() == 4 && grown[0] == a0 && grown[1] == a1 && grown[2] == a2 &&
+                   grown[3] == a0,
+               "SetArgs: self-aliased growth copies the source words");
+        Expect(alias.Args(src).size() == 4 && alias.Args(src)[3] == a0,
+               "SetArgs: self-aliased growth leaves the source range");
+
+        // Overlapping left shift: the destination starts before the source range.
+        alias.SetArgs(src, alias.Args(src).subspan(1, 3));
+        Expect(alias.Args(src).size() == 3 && alias.Args(src)[0] == a1 &&
+                   alias.Args(src)[1] == a2 && alias.Args(src)[2] == a0,
+               "SetArgs: overlapping left shift copies the right words");
+
+        // Shrinking to an empty list releases the range without touching the pool.
+        const size_t pool_size = alias.arg_pool.size();
+        alias.SetArgs(dst, {});
+        ExpectEq(alias.Args(dst).size(), 0, "SetArgs: shrink to empty");
+        ExpectEq(dst.arg_count, 0, "SetArgs: shrink to empty clears the count");
+        ExpectEq(alias.arg_pool.size(), pool_size, "SetArgs: shrink to empty keeps the pool");
+
+        Phi qsrc;
+        qsrc.type = Type::B32;
+        qsrc.uniform = true;
+        qsrc.var = VariableId(VarKind::Sgpr, 23);
+        qsrc.result = alias.AddValue(Type::B32, true, ValueKind::Phi, qsrc.var);
+        Phi qdst;
+        qdst.type = Type::B32;
+        qdst.uniform = true;
+        qdst.var = VariableId(VarKind::Sgpr, 24);
+        qdst.result = alias.AddValue(Type::B32, true, ValueKind::Phi, qdst.var);
+        alias.SetIncoming(qsrc, {a0, a1, a2});
+        alias.SetIncoming(qdst, {a0});
+        alias.arg_pool.shrink_to_fit();
+        alias.SetIncoming(qdst, alias.Incoming(qsrc));
+        Expect(alias.Incoming(qdst).size() == 3 && alias.Incoming(qdst)[0] == a0 &&
+                   alias.Incoming(qdst)[2] == a2,
+               "SetIncoming: self-aliased growth copies the source words");
+        alias.SetIncoming(qsrc, alias.Incoming(qsrc).first(2));
+        Expect(alias.Incoming(qsrc).size() == 2 && alias.Incoming(qsrc)[1] == a1,
+               "SetIncoming: overlapping shrink copies the right words");
+    }
+
+    // Overlap in the direction a forward copy cannot survive: the destination starts inside the
+    // source range, so the first destination write lands on the next word std::copy_n would read.
+    {
+        Program shift;
+        shift.blocks.resize(1);
+        shift.blocks[0].cfg_block = 0;
+        shift.blocks[0].order = 0;
+        const u32 o0 =
+            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 40));
+        const u32 o1 =
+            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 41));
+        const u32 o2 =
+            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 42));
+        const u32 o3 =
+            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 43));
+        (void)shift.AddInst(shift.blocks[0], Op::IAdd, Type::B32, true, {o0, o1, o2, o3});
+        (void)shift.AddInst(shift.blocks[0], Op::ISub, Type::B32, true, {o0, o1});
+        GcnV2::Ir::Inst& wide = shift.blocks[0].insts[0];
+        GcnV2::Ir::Inst& late = shift.blocks[0].insts[1];
+        // Point the second range at the middle of the first: overlapping caller slices never
+        // come out of the allocator itself, so the overlap is set up explicitly.
+        late.arg_begin = wide.arg_begin + 2;
+        late.arg_count = 2;
+        shift.RebindArgViews();
+        shift.SetArgs(late, shift.Args(wide).subspan(1, 2));
+        Expect(shift.Args(late).size() == 2 && shift.Args(late)[0] == o1 &&
+                   shift.Args(late)[1] == o2,
+               "SetArgs: overlapping right shift copies the right words");
+
+        Phi wide_phi;
+        wide_phi.type = Type::B32;
+        wide_phi.uniform = true;
+        wide_phi.var = VariableId(VarKind::Sgpr, 44);
+        wide_phi.result = shift.AddValue(Type::B32, true, ValueKind::Phi, wide_phi.var);
+        Phi late_phi;
+        late_phi.type = Type::B32;
+        late_phi.uniform = true;
+        late_phi.var = VariableId(VarKind::Sgpr, 45);
+        late_phi.result = shift.AddValue(Type::B32, true, ValueKind::Phi, late_phi.var);
+        shift.SetIncoming(wide_phi, {o0, o1, o2, o3});
+        late_phi.arg_begin = wide_phi.arg_begin + 2;
+        late_phi.arg_count = 2;
+        shift.SetIncoming(late_phi, shift.Incoming(wide_phi).subspan(1, 2));
+        Expect(shift.Incoming(late_phi).size() == 2 && shift.Incoming(late_phi)[0] == o1 &&
+                   shift.Incoming(late_phi)[1] == o2,
+               "SetIncoming: overlapping right shift copies the right words");
+    }
+
+    // Assignment operators must deep-copy the pool and rebind every ArgView to the new owner.
+    {
+        Program assigned;
+        assigned = program;
+        ExpectEq(assigned.arg_pool.size(), program.arg_pool.size(),
+                 "arg_pool: copy assignment preserves the pool");
+        Expect(assigned.blocks[0].insts[0].args.pool == &assigned.arg_pool,
+               "arg_pool: copy assignment rebinds ArgView");
+        ExpectEq(assigned.Args(assigned.blocks[0].insts[0])[0], v_entry0,
+                 "arg_pool: copy assignment args");
+        assigned.MutableArgs(assigned.blocks[0].insts[0])[0] = v_entry1;
+        ExpectEq(program.Args(program.blocks[0].insts[0])[0], v_entry0,
+                 "arg_pool: mutating an assigned copy does not mutate the original");
+
+        Program tmp = program;
+        Program move_assigned;
+        move_assigned = std::move(tmp);
+        Expect(move_assigned.blocks[0].insts[0].args.pool == &move_assigned.arg_pool,
+               "arg_pool: move assignment rebinds ArgView");
+        ExpectEq(move_assigned.Args(move_assigned.blocks[0].insts[0])[0], v_entry0,
+                 "arg_pool: move assignment preserves args");
+    }
+
+    // BuildUses must ignore the empty program, NoValue and out-of-range ids, and keep every use
+    // of one value inside a single instruction.
+    {
+        const UseIndex empty = BuildUses(Program{});
+        ExpectEq(empty.ranges.size(), 0, "BuildUses: empty program has no ranges");
+        Expect(!empty.HasUses(0), "BuildUses: empty program has no uses");
+        Expect(empty.UsesOf(NoValue).empty(), "BuildUses: empty program has no NoValue uses");
+    }
+    {
+        Program edge;
+        edge.blocks.resize(1);
+        edge.blocks[0].cfg_block = 0;
+        edge.blocks[0].order = 0;
+        const u32 value =
+            edge.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 30));
+        (void)edge.AddInst(edge.blocks[0], Op::IAdd, Type::B32, true,
+                           {value, value, NoValue, value + 1000, value});
+        const UseIndex edge_uses = BuildUses(edge);
+        ExpectEq(edge_uses.Count(value), 3, "BuildUses: duplicate uses in one instruction");
+        ExpectEq(edge_uses.pool.size(), 3,
+                 "BuildUses: NoValue and out-of-range values are skipped");
+        ExpectEq(edge_uses.Count(NoValue), 0, "BuildUses: NoValue has no range");
+        const auto edge_span = edge_uses.UsesOf(value);
+        if (edge_span.size() == 3) {
+            Expect(edge_span[0] == Use{UseKind::Inst, 0, 0, 0},
+                   "BuildUses: duplicate use at arg 0");
+            Expect(edge_span[1] == Use{UseKind::Inst, 0, 0, 1},
+                   "BuildUses: duplicate use at arg 1");
+            Expect(edge_span[2] == Use{UseKind::Inst, 0, 0, 4},
+                   "BuildUses: use after a skipped operand");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1062,6 +1386,7 @@ int main() {
     TestSccAndModifiers();
     TestPartialExecWrite();
     TestSsa();
+    TestArgPoolAndUses();
     if (failures == 0) {
         std::printf("PASS: gcn IR ALU semantics, SSA, uniform/varying and opaque nodes\n");
         return 0;

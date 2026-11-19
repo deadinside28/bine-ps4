@@ -205,6 +205,14 @@ void Note(bool ok, std::string_view reason) {
     ++s.refused_reasons[std::string(reason)];
 }
 
+void PrintFrontEndCacheSummary(const char* when) {
+    const GcnV2::FrontEndCacheStats fe = GcnV2::GetFrontEndCacheStats();
+    std::printf("V2 frontend cache (%s): enabled=%d hits=%llu misses=%llu entries=%zu\n",
+                when != nullptr ? when : "exit", GcnV2::FrontEndCacheEnabled() ? 1 : 0,
+                static_cast<unsigned long long>(fe.hits),
+                static_cast<unsigned long long>(fe.misses), fe.entries);
+}
+
 void PrintLocked(const char* when) {
     Stats& s = State();
     const u64 considered = s.considered.load(std::memory_order_relaxed);
@@ -231,6 +239,7 @@ void PrintLocked(const char* when) {
         }
         std::printf("\n");
     }
+    PrintFrontEndCacheSummary(when);
     PrintAutoWave32Summary(when);
 }
 
@@ -317,6 +326,7 @@ void MaybePrintRates() {
     s.rate_bound = bound;
     s.rate_refused = refused;
     PrintPairDrawsLocked();
+    PrintFrontEndCacheSummary("10 s");
     PrintAutoWave32Summary("10 s");
 }
 
@@ -1055,14 +1065,28 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                         std::min(sizeof(sharp), size_t(descriptor.dwords) * sizeof(u32)));
             return VsharpFmtNullOn() || sharp.Valid();
         };
-    GcnV2::Translation translation =
-        GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr,
-                         subgroup_size, nullptr, user_data_binding, &format_fetcher, geometry,
-                         vertex_info, fragment_class ? fragment_info : nullptr,
-                         packed_user_data ? info.ud_mask.mask : 0u, vertex_push,
-                         buffer_offsets, float_modes, injection, bindless, table,
-                         table_draw_id, tess, info.pgm_hash, writable_on,
-                         VsharpFmtNullOn(), ready);
+    GcnV2::TranslateOptions options{};
+    options.exports = vertex_info != nullptr ? &vertex_info->exports : nullptr;
+    options.subgroup_size = subgroup_size;
+    options.user_data_binding = user_data_binding;
+    options.formats = &format_fetcher;
+    options.geometry = geometry;
+    options.vertex = vertex_info;
+    options.fragment = fragment_class ? fragment_info : nullptr;
+    options.user_data_mask = packed_user_data ? info.ud_mask.mask : 0u;
+    options.user_data_vertex = vertex_push;
+    options.buffer_offsets = buffer_offsets;
+    options.float_modes = float_modes;
+    options.injection = injection;
+    options.bindless = bindless;
+    options.table = table;
+    options.table_draw_id = table_draw_id;
+    options.tess = tess;
+    options.program_hash = info.pgm_hash;
+    options.table_writable = writable_on;
+    options.table_fmt_null = VsharpFmtNullOn();
+    options.ready = ready;
+    GcnV2::Translation translation = GcnV2::Translate(code, stage, options);
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;

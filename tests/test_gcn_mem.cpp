@@ -993,9 +993,10 @@ void TestSwizzle() {
                 continue;
             }
             saw_swizzle = true;
-            Expect(!inst.args.empty(), "swizzle: the permuted value is an argument");
-            if (!inst.args.empty()) {
-                ExpectEq(program.Value(inst.args[0]).var, VariableId(VarKind::Vgpr, 4),
+            const auto args = program.Args(inst);
+            Expect(!args.empty(), "swizzle: the permuted value is an argument");
+            if (!args.empty()) {
+                ExpectEq(program.Value(args[0]).var, VariableId(VarKind::Vgpr, 4),
                          "swizzle: the permuted value comes from VADDR (src[0])");
             }
         }
