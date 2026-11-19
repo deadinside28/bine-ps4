@@ -6107,6 +6107,176 @@ void TestAutoWave32() {
         check_requires({write, read, end}, Spirv::Stage::Compute, true,
                        "auto_wave32 unbarriered shared cross-lane CS", &compute);
     }
+
+    // 7. S_WQM_B64 (QuadMask) to SGPR or EXEC -> RequiresWave64 == true.
+    {
+        GcnInst wqm = Make("S_WQM_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(wqm, 0, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+        Dst(wqm, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+        check_requires({wqm, end}, Spirv::Stage::Fragment, true, "auto_wave32 S_WQM_B64 SGPR");
+    }
+    {
+        GcnInst wqm_exec = Make("S_WQM_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(wqm_exec, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Dst(wqm_exec, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        check_requires({wqm_exec, end}, Spirv::Stage::Fragment, true, "auto_wave32 S_WQM_B64 EXEC");
+    }
+
+    // 8. V_WRITELANE_B32 (WriteLane) -> RequiresWave64 == true.
+    {
+        GcnInst wl = Make("V_WRITELANE_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(wl, 0, OperandField::ScalarGPR, 0);
+        Src(wl, 1, OperandField::LiteralConst, 0);
+        Dst(wl, 0, OperandField::VectorGPR, 0);
+        check_requires({wl, end}, Spirv::Stage::Fragment, true, "auto_wave32 WriteLane");
+    }
+
+    // 9. DS_APPEND and DS_CONSUME -> RequiresWave64 == true.
+    {
+        GcnInst app = MakeDs("DS_APPEND", 4);
+        Dst(app, 0, OperandField::VectorGPR, 0);
+        check_requires({app, end}, Spirv::Stage::Fragment, true, "auto_wave32 DS_APPEND");
+    }
+    {
+        GcnInst con = MakeDs("DS_CONSUME", 4);
+        Dst(con, 0, OperandField::VectorGPR, 0);
+        check_requires({con, end}, Spirv::Stage::Fragment, true, "auto_wave32 DS_CONSUME");
+    }
+
+    // 10. S_BARRIER in Compute without LDS -> RequiresWave64 == true.
+    {
+        GcnInst bar = Make("S_BARRIER", Encoding::SOPP, InstCategory::FlowControl);
+        Spirv::ComputeInfo compute{};
+        compute.num_thread = {64, 1, 1};
+        check_requires({bar, end}, Spirv::Stage::Compute, true,
+                       "auto_wave32 S_BARRIER in CS without LDS", &compute);
+    }
+
+    // 11. Divergent block (S_AND_SAVEEXEC_B64 + EXP vm) -> RequiresWave64 == true.
+    {
+        GcnInst save = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(save, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+        Dst(save, 0, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+        GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+        exp.control.exp.target = 0;
+        exp.control.exp.en = 0xF;
+        exp.control.exp.done = 1;
+        exp.control.exp.vm = 1;
+        Src(exp, 0, OperandField::VectorGPR, 0);
+        Src(exp, 1, OperandField::VectorGPR, 0);
+        Src(exp, 2, OperandField::VectorGPR, 0);
+        Src(exp, 3, OperandField::VectorGPR, 0);
+        check_requires({save, exp, end}, Spirv::Stage::Fragment, true,
+                       "auto_wave32 divergent SAVEEXEC + EXP vm");
+    }
+
+    // 12. V_CNDMASK_B32 (LaneSelect) and V_ADDC_U32 (LaneMask) -> RequiresWave64 == true.
+    {
+        GcnInst cnd = Make("V_CNDMASK_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(cnd, 0, OperandField::VectorGPR, 0);
+        Src(cnd, 1, OperandField::VectorGPR, 1);
+        Src(cnd, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(cnd, 0, OperandField::VectorGPR, 2);
+        check_requires({cnd, end}, Spirv::Stage::Fragment, true,
+                       "auto_wave32 V_CNDMASK_B32 LaneSelect");
+    }
+    {
+        GcnInst addc = Make("V_ADDC_U32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(addc, 0, OperandField::VectorGPR, 0);
+        Src(addc, 1, OperandField::VectorGPR, 1);
+        Src(addc, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(addc, 0, OperandField::VectorGPR, 2);
+        Dst(addc, 1, OperandField::VccLo, 0, ScalarType::Uint64);
+        check_requires({addc, end}, Spirv::Stage::Fragment, true,
+                       "auto_wave32 V_ADDC_U32 LaneMask");
+    }
+
+    // 13. Vccz / Execz branching -> RequiresWave64 == true.
+    {
+        GcnInst br = Branch("S_CBRANCH_VCCZ", 1);
+        GcnInst mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(mov, 0, OperandField::LiteralConst, 1);
+        Dst(mov, 0, OperandField::VectorGPR, 0);
+        check_requires({br, mov, end}, Spirv::Stage::Fragment, true,
+                       "auto_wave32 S_CBRANCH_VCCZ");
+    }
+    {
+        GcnInst br = Branch("S_CBRANCH_EXECZ", 1);
+        GcnInst mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(mov, 0, OperandField::LiteralConst, 1);
+        Dst(mov, 0, OperandField::VectorGPR, 0);
+        check_requires({br, mov, end}, Spirv::Stage::Fragment, true,
+                       "auto_wave32 S_CBRANCH_EXECZ");
+    }
+
+    // 14. Tessellation stages (Local / Hull / Domain) with shared_uses (and Hull S_BARRIER) ->
+    //     lowered to patch I/O, so RequiresWave64 == false.
+    {
+        GcnInst write = MakeDs("DS_WRITE_B32", 4);
+        Src(write, 0, OperandField::VectorGPR, 0);
+        Src(write, 1, OperandField::VectorGPR, 1);
+        GcnInst bar = Make("S_BARRIER", Encoding::SOPP, InstCategory::FlowControl);
+        GcnInst read = MakeDs("DS_READ_B32", 4);
+        Src(read, 0, OperandField::VectorGPR, 0);
+        Dst(read, 0, OperandField::VectorGPR, 2);
+        const std::vector<GcnInst> tess_insts{write, bar, read, end};
+        for (const auto& [st, name] : {std::pair{Spirv::Stage::Local, "Local"},
+                                       std::pair{Spirv::Stage::Hull, "Hull"},
+                                       std::pair{Spirv::Stage::Domain, "Domain"}}) {
+            Cfg::Program cfg;
+            Cfg::Dominators dominators;
+            Cfg::Tree tree;
+            Ir::Program ir;
+            Expect(BuildPipeline(tess_insts, cfg, dominators, tree, ir),
+                   std::string("auto_wave32 tess ") + name + ": BuildPipeline");
+            const Plan::Plan plan = Plan::BuildPlan(ir);
+            Expect(plan.shared_uses != 0,
+                   std::string("auto_wave32 tess ") + name + ": shared_uses != 0");
+            Expect(!GcnV2::RequiresWave64(ir, plan, st),
+                   std::string("auto_wave32 tess ") + name + ": RequiresWave64 == false");
+        }
+    }
+
+    // 15. Irreducible CFG state-machine fallback (order_fallback) -> RequiresWave64 == true.
+    {
+        GcnInst enter = Branch("S_CBRANCH_SCC0", 1); // 0 -> 8, else 4
+        GcnInst set = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(set, 0, OperandField::LiteralConst, 1);
+        Dst(set, 0, OperandField::ScalarGPR, 0);
+        GcnInst join = Branch("S_BRANCH", 0); // 8 -> 12
+        GcnInst read = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(read, 0, OperandField::ScalarGPR, 0);
+        Dst(read, 0, OperandField::VectorGPR, 1);
+        GcnInst back = Branch("S_CBRANCH_SCC1", -4); // 16 -> 4, else 20
+        check_requires({enter, set, join, read, back, end}, Spirv::Stage::Fragment, true,
+                       "auto_wave32 order_fallback state machine");
+    }
+
+    // 16. Stage eligibility mask and profile subgroup size interaction
+    //     (BB_V2_WAVE=fragment=64 vs BB_EMULATE_NV_LIMITS=1 / BB_V2_WAVE=32).
+    {
+        Vulkan::ShaderV2::SetAutoWave32Stages(0x21u); // Fragment (0) + Compute (5)
+        Expect(Vulkan::ShaderV2::AutoWave32StageSupported(u32(Shader::SwStage::Fragment)),
+               "auto_wave32 stage mask 0x21: Fragment supported");
+        Expect(!Vulkan::ShaderV2::AutoWave32StageSupported(u32(Shader::SwStage::Vertex)),
+               "auto_wave32 stage mask 0x21: Vertex not supported");
+        Expect(Vulkan::ShaderV2::AutoWave32StageSupported(u32(Shader::SwStage::Compute)),
+               "auto_wave32 stage mask 0x21: Compute supported");
+
+        // Simulating BB_V2_WAVE=fragment=64 (fragment excluded from mask -> 0x20):
+        Vulkan::ShaderV2::SetAutoWave32Stages(0x20u);
+        Expect(!Vulkan::ShaderV2::AutoWave32StageSupported(u32(Shader::SwStage::Fragment)),
+               "auto_wave32 BB_V2_WAVE=fragment=64 mask 0x20: Fragment disabled");
+        Expect(Vulkan::ShaderV2::AutoWave32StageSupported(u32(Shader::SwStage::Compute)),
+               "auto_wave32 BB_V2_WAVE=fragment=64 mask 0x20: Compute still enabled");
+
+        // Simulating BB_EMULATE_NV_LIMITS=1 / BB_V2_WAVE=32 (mask = 0):
+        Vulkan::ShaderV2::SetAutoWave32Stages(0u);
+        Expect(!Vulkan::ShaderV2::AutoWave32StageSupported(u32(Shader::SwStage::Fragment)),
+               "auto_wave32 NV_LIMITS/BB_V2_WAVE=32 mask 0x0: Fragment auto-Wave32 disabled");
+        Expect(!Vulkan::ShaderV2::AutoWave32StageSupported(u32(Shader::SwStage::Compute)),
+               "auto_wave32 NV_LIMITS/BB_V2_WAVE=32 mask 0x0: Compute auto-Wave32 disabled");
+    }
 }
 
 int main() {

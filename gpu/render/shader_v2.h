@@ -612,9 +612,10 @@ void SetAutoWave32Stages(u32 sw_stage_mask);
 [[nodiscard]] bool AutoWave32StageSupported(u32 sw_stage);
 [[nodiscard]] u32 EffectiveSubgroupSize(const Shader::Info& info, std::span<const u32> code,
                                         const Shader::Profile& profile);
-void NoteModuleSubgroupSize(u64 module_key, u32 subgroup_size);
+void NoteModuleSubgroupSize(u64 module_key, u32 subgroup_size, bool auto_wave32 = false);
 [[nodiscard]] bool IsWave32ModuleKey(u64 module_key);
-void NoteComputeModuleSubgroupSize(u64 module_key, u64 pgm_hash, u32 subgroup_size);
+void NoteComputeModuleSubgroupSize(u64 module_key, u64 pgm_hash, u32 subgroup_size,
+                                   bool auto_wave32 = false);
 [[nodiscard]] bool IsAutoWave32ComputeProgram(u64 pgm_hash);
 void NotePipelineSubgroupSize(bool any_wave32);
 void PrintAutoWave32Summary(const char* when = "exit");

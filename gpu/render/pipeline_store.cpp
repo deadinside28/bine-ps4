@@ -600,8 +600,13 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
             if (v2 == nullptr) {
                 return false; // its module is not in the cache: translated when drawn
             }
-            if (v2->subgroup_size == 32 &&
-                (!ShaderV2::AutoWave32Enabled() || !ShaderV2::AutoWave32StageSupported(stage))) {
+            const bool stage_wave32_allowed =
+                profile.SubgroupSize(stage) == 32 ||
+                (ShaderV2::AutoWave32Enabled() && ShaderV2::AutoWave32StageSupported(stage));
+            if ((v2->subgroup_size == 32 && !stage_wave32_allowed) ||
+                (v2->auto_wave32 &&
+                 (!ShaderV2::AutoWave32Enabled() || !ShaderV2::AutoWave32StageSupported(stage) ||
+                  profile.SubgroupSize(stage) == 32))) {
                 return false;
             }
             // A pipeline whose module reads the set-1 arrays is only usable in a run that has
