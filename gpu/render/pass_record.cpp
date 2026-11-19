@@ -1287,7 +1287,8 @@ SecondaryPlan PlanSecondaries(const PassSlot& pass, u32 limit, Rasterizer& raste
             for (size_t w = 0; w < sizeof(index_base_address) / sizeof(u32); ++w) {
                 const size_t word = index_base_word + w;
                 if (word >= first_word && word < first_word + Gcn::RegDirty::BlockWords) {
-                    reinterpret_cast<u32*>(&index_base_address)[w] = src[word - first_word];
+                    std::memcpy(reinterpret_cast<u8*>(&index_base_address) + w * sizeof(u32),
+                                &src[word - first_word], sizeof(u32));
                 }
             }
         }
