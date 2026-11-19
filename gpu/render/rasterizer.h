@@ -128,7 +128,17 @@ public:
                             const Vulkan::V2Ready::IndexBlock* bine_index, bool bine_isIndexed,
                             u32 bine_indexOffset, u64 bine_readyInvEpoch, u64 bine_readyReqSeq,
                             u64 bine_dynEpoch, bool bine_light,
-                            std::span<const Gcn::Buffer> bine_vsharps);
+                            std::span<const Gcn::Buffer> bine_vsharps,
+                            const Vulkan::V2Ready::GpuPrepDraw* bine_preDispatched = nullptr);
+    /// BB_V2_GPU_FLAT_PREP=verify: builds the CPU reference row for a draw the pass recorder
+    /// prepared before the pass opened (no DrawBindingContext around to park it in). The
+    /// record's user data and V# snapshot are installed only for the call: the row must name
+    /// the same roots and indices the replay of this draw will use.
+    [[nodiscard]] bool PrepareVerifyReferenceRowFor(const GraphicsPipeline& bine_pipeline,
+                                                    const Shader::Info::UdSnapshot* bine_stages,
+                                                    u32 bine_numStages,
+                                                    std::span<const Gcn::Buffer> bine_vsharps,
+                                                    Vulkan::V2Ready::GpuPrepDraw& bine_prep);
 
     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
     DrawPreparation& GetDrawPreparation() {
@@ -565,7 +575,8 @@ private:
     void NoteUpscalerDraw(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
     void ScaleToTarget(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     void BeginDraw(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state, bool bine_isIndexed,
-                   bool bine_jitterEligible, DrawBindingContext& bine_ctx);
+                   bool bine_jitterEligible, DrawBindingContext& bine_ctx,
+                   const Vulkan::V2Ready::GpuPrepDraw* bine_preDispatched = nullptr);
     /// BB_PASS_MT: closes the previous pass and makes the deferred segment cut before the draw
     /// records its vertex/index commands (those are per command buffer and would otherwise be
     /// left in the previous segment). Must be called once the draw's RenderState is known.
@@ -579,7 +590,8 @@ private:
     void DrawRecord(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
                     bool bine_isIndexed, u32 bine_indexOffset, u64 bine_readyInvEpoch = 0,
                     u64 bine_readyReqSeq = 0,
-                    const Vulkan::V2Ready::IndexBlock* bine_readyIndex = nullptr);
+                    const Vulkan::V2Ready::IndexBlock* bine_readyIndex = nullptr,
+                    const Vulkan::V2Ready::GpuPrepDraw* bine_preDispatched = nullptr);
     /// bbport pass light (render/pass_light.h, defined in pass_light.cpp): whether this draw's
     /// facts let the light path take it (pass_light::Decide), and the record itself (light when
     /// the verdict is None, the ordinary way otherwise).
@@ -588,7 +600,8 @@ private:
     void DrawLight(const GraphicsPipeline* bine_pipeline, const PreparedDraw* bine_usedPrepared,
                    bool bine_isIndexed, u32 bine_indexOffset, u64 bine_readyInvEpoch,
                    u64 bine_readyReqSeq,
-                   const Vulkan::V2Ready::IndexBlock* bine_readyIndex = nullptr);
+                   const Vulkan::V2Ready::IndexBlock* bine_readyIndex = nullptr,
+                   const Vulkan::V2Ready::GpuPrepDraw* bine_preDispatched = nullptr);
     /// bbport pass light (render/pass_light.h): the pool pass's render targets and beginning,
     /// captured on its first draw and reused by the light Ready draws after it.
     bool CapturePassLightState(const RenderState& bine_state, const DrawBindingContext& bine_ctx,

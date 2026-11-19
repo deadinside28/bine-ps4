@@ -442,6 +442,7 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
     out.multistage = pipeline.IsMultiStageReady();
     out.plan_id = plan_id;
     out.input = slot;
+    out.table_epoch = table_epoch;
     out.dispatch_snapshot = 0;
     out.dispatch_tick = 0;
     return true;
@@ -571,29 +572,76 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     });
     // The compute pipeline has its own layout now, but push constants are one block per command
     // buffer: after this 32-byte compute push the cached graphics words no longer describe what
-    // the command buffer holds. Force the next RecordCompactPushes to rewrite the pass block.
+    // the command buffer holds. Force the next push path to rewrite its blocks (v2's own mask and
+    // the generic push/set-0 epoch).
     scheduler.GetMultiDrawState().v2_push_mask = 0;
+    scheduler.GetMultiDrawState().push_pass_epoch = 0;
     out.gpu = true;
     out.row_id = row_id;
     out.rows_base = rows_bda;
+    out.table_epoch = epoch;
     me->gpu_draws.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
-void GpuPrepBatchBegin(GpuPrepBatch& batch, bool multistage) noexcept {
-    batch.multistage = multistage;
+void GpuPrepBatchBegin(GpuPrepBatch& batch) noexcept {
     batch.active = true;
     batch.count = 0;
     batch.draws.clear();
 }
 
-bool GpuPrepBatchAdd(GpuPrepBatch& batch, GpuPrepDraw& draw) noexcept {
-    if (!batch.active || !draw.enabled || draw.multistage != batch.multistage) {
-        return false;
+u32 GpuPrepBatchAdd(GpuPrepBatch& batch, const GpuPrepDraw& draw) noexcept {
+    if (!batch.active || !draw.enabled) {
+        return ~0u;
     }
-    batch.draws.push_back(&draw);
+    batch.draws.push_back(draw);
     batch.count = u32(batch.draws.size());
-    return true;
+    return batch.count - 1u;
+}
+
+namespace {
+
+/// Reserves rows for the longest prefix of `count` entries that both rings take now. The first
+/// refusal ends the prefix: the entries after it are never touched, so they keep `gpu == false`
+/// and no ring tick is written for them. A batch may mix the row shapes; `is_multi` names each
+/// entry's arena. The unit hook below shares this loop rather than keeping a copy of it.
+template <typename IsMulti, typename TakeSingle, typename TakeMulti>
+u32 ReserveBatchPrefix(u32 count, IsMulti&& is_multi, TakeSingle&& take_single,
+                       TakeMulti&& take_multi) {
+    u32 prefix = 0;
+    for (; prefix < count; ++prefix) {
+        if (!(is_multi(prefix) ? take_multi(prefix) : take_single(prefix))) {
+            break;
+        }
+    }
+    return prefix;
+}
+
+} // namespace
+
+u32 GpuPrepBatchReserveForUnitTest(std::span<const bool> multistage, u32& single_cursor,
+                                   u32 single_count, u64* single_ticks, u32& multi_cursor,
+                                   u32 multi_count, u64* multi_ticks, u64 current_tick,
+                                   std::span<u32> slots) noexcept {
+    const auto take = [&](bool multi, u32 index) -> bool {
+        u32& cursor = multi ? multi_cursor : single_cursor;
+        const u32 count = multi ? multi_count : single_count;
+        u64* const ticks = multi ? multi_ticks : single_ticks;
+        u32 slot = 0;
+        u64 wait = 0;
+        if (!GpuPrepRingSlotForUnitTest(cursor, count, ticks, current_tick, slot, wait)) {
+            return false;
+        }
+        cursor = (slot + 1u) % count;
+        ticks[slot] = current_tick;
+        if (index < slots.size()) {
+            slots[index] = slot;
+        }
+        return true;
+    };
+    return ReserveBatchPrefix(u32(multistage.size()), [&](u32 i) { return multistage[i]; },
+                              [&](u32 index) { return take(false, index); },
+                              [&](u32 index) { return take(true, index); });
 }
 
 bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler& scheduler) {
@@ -601,23 +649,34 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         return false;
     }
     batch.active = false;
+    const u32 draws = u32(batch.draws.size());
     if (!SafeForGpu()) {
-        me->dispatch_failures.fetch_add(u32(batch.draws.size()), std::memory_order_relaxed);
+        me->dispatch_failures.fetch_add(draws, std::memory_order_relaxed);
         return false;
     }
-    Ring& rows = batch.multistage ? me->device_multi : me->device_single;
-    const u64 rows_bda = rows.BaseBda();
-    std::vector<u32> row_ids(batch.draws.size());
-    for (size_t i = 0; i < batch.draws.size(); ++i) {
-        if (!Alloc(rows, scheduler, row_ids[i])) {
-            me->dispatch_failures.fetch_add(u32(batch.draws.size()), std::memory_order_relaxed);
-            return false;
-        }
+    // The rows come from the arena each entry's own shape names. A long pass may exhaust one ring
+    // before the other: the reserved prefix is still dispatched, the tail keeps the host-row
+    // fallback (its gpu flag stays false), and Alloc leaves the ticks of the unused slots alone.
+    thread_local std::vector<u32> row_ids;
+    row_ids.resize(draws);
+    const u32 prefix = ReserveBatchPrefix(
+        draws, [&](u32 i) { return batch.draws[i].multistage; },
+        [&](u32 i) { return Alloc(me->device_single, scheduler, row_ids[i]); },
+        [&](u32 i) { return Alloc(me->device_multi, scheduler, row_ids[i]); });
+    if (prefix == 0) {
+        me->dispatch_failures.fetch_add(draws, std::memory_order_relaxed);
+        return false;
     }
+    if (prefix < draws) {
+        me->dispatch_failures.fetch_add(draws - prefix, std::memory_order_relaxed);
+    }
+    const u64 single_bda = me->device_single.BaseBda();
+    const u64 multi_bda = me->device_multi.BaseBda();
     const u32 epoch = V2Ready::PublishedEpoch();
     const u32 masks = V2Ready::PublishedTableMasks();
-    for (size_t i = 0; i < batch.draws.size(); ++i) {
-        GpuPrepDraw& draw = *batch.draws[i];
+    bool verify = false;
+    for (u32 i = 0; i < prefix; ++i) {
+        GpuPrepDraw& draw = batch.draws[i];
         const u64 offset = u64(draw.input) * sizeof(ReadyGpuPrepInput);
         auto* input = reinterpret_cast<ReadyGpuPrepInput*>(
             me->inputs.buffer->mapped_data.data() + offset);
@@ -625,6 +684,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         input->table_epoch = epoch;
         input->table_masks = masks;
         if (draw.verify) {
+            verify = true;
             const u64 snapshot = VerifySnapshot(rasterizer.GetBufferCache(), epoch, masks);
             draw.dispatch_snapshot = snapshot;
             draw.dispatch_tick = scheduler.CurrentTick();
@@ -640,39 +700,54 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         }
         me->inputs.buffer->Flush(offset, sizeof(*input));
         draw.row_id = row_ids[i];
-        draw.rows_base = rows_bda;
+        draw.rows_base = draw.multistage ? multi_bda : single_bda;
+        // The record phase only reuses the row while the GPU still holds the epoch the dispatch
+        // resolved its indices under; PreparePass may have published a newer one since Prepare.
+        draw.table_epoch = epoch;
         draw.gpu = true;
     }
-    // One dispatch per run of consecutive input slots: the shader scales the slot by
-    // first_input + gid, so a wrap of the input ring inside one batch splits it.
-    std::vector<ReadyGpuPrepDispatchPush> pushes;
-    for (const GpuPrepDraw* draw : batch.draws) {
-        if (!pushes.empty() &&
-            draw->input == pushes.back().first_input + pushes.back().num_draws) {
-            ++pushes.back().num_draws;
+    // One dispatch per run of consecutive input slots with the same row arena: the shader scales
+    // the slot by first_input + gid, so a wrap of the input ring inside one batch splits it, and
+    // a single-stage draw between multistage ones splits the row arena.
+    struct BatchRun {
+        bool multistage = false;
+        u32 first_input = 0;
+        u32 count = 0;
+    };
+    thread_local std::vector<BatchRun> runs;
+    runs.clear();
+    for (u32 i = 0; i < prefix; ++i) {
+        const GpuPrepDraw& draw = batch.draws[i];
+        if (!runs.empty() && runs.back().multistage == draw.multistage &&
+            draw.input == runs.back().first_input + runs.back().count) {
+            ++runs.back().count;
         } else {
-            ReadyGpuPrepDispatchPush push{};
-            push.num_draws = 1;
-            push.first_input = draw->input;
-            pushes.push_back(push);
+            runs.push_back({draw.multistage, draw.input, 1});
         }
     }
+    std::vector<ReadyGpuPrepDispatchPush> pushes;
+    pushes.reserve(runs.size());
     const u64 input_bda = me->inputs.BaseBda();
     const u64 plan_bda = me->plans->BufferDeviceAddress();
-    for (auto& push : pushes) {
-        push.input_bda_lo = u32(input_bda);
-        push.input_bda_hi = u32(input_bda >> 32);
-        push.plan_bda_lo = u32(plan_bda);
-        push.plan_bda_hi = u32(plan_bda >> 32);
-        push.rows_bda_lo = u32(rows_bda);
-        push.rows_bda_hi = u32(rows_bda >> 32);
+    for (const BatchRun& run : runs) {
+        const u64 rows_bda = run.multistage ? multi_bda : single_bda;
+        pushes.push_back(ReadyGpuPrepDispatchPush{
+            .input_bda_lo = u32(input_bda),
+            .input_bda_hi = u32(input_bda >> 32),
+            .plan_bda_lo = u32(plan_bda),
+            .plan_bda_hi = u32(plan_bda >> 32),
+            .rows_bda_lo = u32(rows_bda),
+            .rows_bda_hi = u32(rows_bda >> 32),
+            .num_draws = run.count,
+            .first_input = run.first_input,
+        });
     }
-    const bool verify = std::any_of(batch.draws.begin(), batch.draws.end(),
-                                    [](const GpuPrepDraw* draw) { return draw->verify; });
     vk::PipelineStageFlags2 after_stages = vk::PipelineStageFlagBits2::eAllGraphics;
     vk::AccessFlags2 after_access = vk::AccessFlagBits2::eShaderRead |
-                                    vk::AccessFlagBits2::eUniformRead;
+                                    vk::AccessFlagBits2::eMemoryRead;
     if (verify) {
+        // The host reads the verify counters and the reference row: make the dispatched writes
+        // available to host reads too.
         after_stages |= vk::PipelineStageFlagBits2::eHost;
         after_access |= vk::AccessFlagBits2::eHostRead;
     }
@@ -706,7 +781,8 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
     scheduler.GetMultiDrawState().v2_push_mask = 0;
-    me->gpu_draws.fetch_add(u32(batch.draws.size()), std::memory_order_relaxed);
+    scheduler.GetMultiDrawState().push_pass_epoch = 0;
+    me->gpu_draws.fetch_add(prefix, std::memory_order_relaxed);
     return true;
 }
 
