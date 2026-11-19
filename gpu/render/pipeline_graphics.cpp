@@ -454,10 +454,23 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
 
     // Stages: the translated ones, or generated ones where the primitive needs them.
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages> shaders;
+    bool any_wave32 = false;
     const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module,
-                               const vk::SpecializationInfo* specialization = nullptr) {
+                               const vk::SpecializationInfo* specialization = nullptr,
+                               std::optional<Shader::SwStage> sw_stage = std::nullopt) {
+        const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* wave_info =
+            Pipelines::WaveSize(instance, stage);
+        if (sw_stage.has_value()) {
+            const u32 s = u32(*sw_stage);
+            if ((key.v2_stages & (1u << s)) != 0 &&
+                ShaderV2::IsWave32ModuleKey(key.stage_hashes[s]) &&
+                instance.CanAutoWave32(stage)) {
+                wave_info = &Pipelines::Wave32;
+                any_wave32 = true;
+            }
+        }
         shaders.push_back({
-            .pNext = Pipelines::WaveSize(instance, stage),
+            .pNext = wave_info,
             .stage = stage,
             .module = module,
             .pName = "main",
@@ -468,13 +481,14 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
         return stages[u32(stage)] ? modules[u32(stage)] : vk::ShaderModule{};
     };
     if (const auto module = translated(Shader::SwStage::Vertex)) {
-        add_stage(vk::ShaderStageFlagBits::eVertex, module);
+        add_stage(vk::ShaderStageFlagBits::eVertex, module, nullptr, Shader::SwStage::Vertex);
     }
     if (const auto module = translated(Shader::SwStage::Geometry)) {
-        add_stage(vk::ShaderStageFlagBits::eGeometry, module);
+        add_stage(vk::ShaderStageFlagBits::eGeometry, module, nullptr, Shader::SwStage::Geometry);
     }
     if (const auto module = translated(Shader::SwStage::TessellationControl)) {
-        add_stage(vk::ShaderStageFlagBits::eTessellationControl, module);
+        add_stage(vk::ShaderStageFlagBits::eTessellationControl, module, nullptr,
+                  Shader::SwStage::TessellationControl);
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
             sdata.tcs = GcnV2::Spirv::EmitAuxTessShader(
@@ -485,7 +499,8 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
         add_stage(vk::ShaderStageFlagBits::eTessellationControl, CompileSPV(sdata.tcs, device));
     }
     if (const auto module = translated(Shader::SwStage::TessellationEval)) {
-        add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, module);
+        add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, module, nullptr,
+                  Shader::SwStage::TessellationEval);
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
             sdata.tes =
@@ -496,7 +511,8 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     }
     if (const auto module = translated(Shader::SwStage::Fragment)) {
         add_stage(vk::ShaderStageFlagBits::eFragment, module,
-                  fragment_spec.mapEntryCount != 0 ? &fragment_spec : nullptr);
+                  fragment_spec.mapEntryCount != 0 ? &fragment_spec : nullptr,
+                  Shader::SwStage::Fragment);
     } else if (preloading ? !sdata.fragment.empty() : fs_info.clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs;
@@ -543,6 +559,9 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     std::shared_lock cache_lock{DriverPcache::CacheMutex()};
     pipeline = Pipelines::Check(device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci),
                                 preloading, "graphics");
+    if (key.v2_stages != 0) {
+        ShaderV2::NotePipelineSubgroupSize(any_wave32);
+    }
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_name);
     std::array<BbShaderStats::Stage, MaxShaderStages> stats_stages{};
     size_t num_stats_stages = 0;
@@ -571,12 +590,23 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
     // Stages: the game's vertex (and tessellation/geometry) modules, the flat ID fragment.
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages> shaders;
     boost::container::static_vector<vk::UniqueShaderModule, 4> owned;
-    const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module) {
+    const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module,
+                               std::optional<Shader::SwStage> sw_stage = std::nullopt) {
         if (module == nullptr) {
             return;
         }
+        const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* wave_info =
+            Pipelines::WaveSize(instance, stage);
+        if (sw_stage.has_value()) {
+            const u32 s = u32(*sw_stage);
+            if ((key.v2_stages & (1u << s)) != 0 &&
+                ShaderV2::IsWave32ModuleKey(key.stage_hashes[s]) &&
+                instance.CanAutoWave32(stage)) {
+                wave_info = &Pipelines::Wave32;
+            }
+        }
         shaders.push_back({
-            .pNext = Pipelines::WaveSize(instance, stage),
+            .pNext = wave_info,
             .stage = stage,
             .module = module,
             .pName = "main",
@@ -586,10 +616,14 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
         .codeSize = sizeof(PICK_ID_FRAG),
         .pCode = PICK_ID_FRAG,
     })));
-    add_stage(vk::ShaderStageFlagBits::eVertex, pick_modules[u32(Shader::SwStage::Vertex)]);
-    add_stage(vk::ShaderStageFlagBits::eGeometry, pick_modules[u32(Shader::SwStage::Geometry)]);
+    add_stage(vk::ShaderStageFlagBits::eVertex, pick_modules[u32(Shader::SwStage::Vertex)],
+              Shader::SwStage::Vertex);
+    add_stage(vk::ShaderStageFlagBits::eGeometry, pick_modules[u32(Shader::SwStage::Geometry)],
+              Shader::SwStage::Geometry);
     vk::ShaderModule tcs = pick_modules[u32(Shader::SwStage::TessellationControl)];
     vk::ShaderModule tes = pick_modules[u32(Shader::SwStage::TessellationEval)];
+    const bool has_game_tcs = tcs != nullptr;
+    const bool has_game_tes = tes != nullptr;
     const bool patch = key.prim_type == Gcn::PrimitiveType::RectList ||
                        key.prim_type == Gcn::PrimitiveType::QuadList;
     if (!tcs && patch) {
@@ -600,8 +634,10 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
         owned.push_back(vk::UniqueShaderModule{CompileSPV(pick_support.tes, device)});
         tes = *owned.back();
     }
-    add_stage(vk::ShaderStageFlagBits::eTessellationControl, tcs);
-    add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, tes);
+    add_stage(vk::ShaderStageFlagBits::eTessellationControl, tcs,
+              has_game_tcs ? std::optional{Shader::SwStage::TessellationControl} : std::nullopt);
+    add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, tes,
+              has_game_tes ? std::optional{Shader::SwStage::TessellationEval} : std::nullopt);
     add_stage(vk::ShaderStageFlagBits::eFragment, *owned.front());
 
     if (shaders.empty() || !pick_modules[u32(Shader::SwStage::Vertex)]) {

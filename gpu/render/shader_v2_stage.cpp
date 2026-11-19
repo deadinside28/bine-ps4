@@ -658,13 +658,38 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
     if (info.sw_stage == Shader::SwStage::Fragment) {
         state = BindlessStageState(info, state);
     }
-    state = HashCombine(state, u64(profile.SubgroupSize(u32(info.sw_stage))));
+    state = HashCombine(state, u64(EffectiveSubgroupSize(info, code, profile)));
     hash = state;
     reason.clear();
     return true;
 }
 
 namespace {
+
+GcnV2::Spirv::Stage SpirvStageOf(const Shader::Info& info) noexcept {
+    if (info.sw_stage == Shader::SwStage::TessellationControl) {
+        return GcnV2::Spirv::Stage::Hull;
+    }
+    if (info.sw_stage == Shader::SwStage::TessellationEval) {
+        return GcnV2::Spirv::Stage::Domain;
+    }
+    if (info.sw_stage == Shader::SwStage::Geometry) {
+        return GcnV2::Spirv::Stage::Geometry;
+    }
+    if (info.sw_stage == Shader::SwStage::Vertex) {
+        if (info.hw_stage == Shader::HwStage::Local) {
+            return GcnV2::Spirv::Stage::Local;
+        }
+        if (info.hw_stage == Shader::HwStage::Export) {
+            return GcnV2::Spirv::Stage::Export;
+        }
+        return GcnV2::Spirv::Stage::Vertex;
+    }
+    if (info.sw_stage == Shader::SwStage::Compute || info.hw_stage == Shader::HwStage::Compute) {
+        return GcnV2::Spirv::Stage::Compute;
+    }
+    return GcnV2::Spirv::Stage::Fragment;
+}
 
 /// The vertex-stage part of PairCompatible: what the v2 vertex module models of the draw's
 /// vertex state. The same check gates a VS/PS pair and a depth-only pair (a draw with no
@@ -700,6 +725,7 @@ struct PlanImageSlot {
 
 struct PlanImageSet {
     bool built = false;
+    bool requires_wave64 = true;
     std::vector<PlanImageSlot> slots;
     std::vector<PlanImageSlot> samplers;
 };
@@ -726,7 +752,8 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
         GcnV2::Plan::Plan plan;
         std::string reason;
         std::string detail;
-        if (GcnV2::BuildProgramPlan(code, plan, reason, detail)) {
+        if (GcnV2::BuildProgramPlan(code, plan, reason, detail, SpirvStageOf(info),
+                                    &set->requires_wave64)) {
             set->built = true;
             const u32 stage_slot = ShaderV2::StageSlot(u32(info.sw_stage));
             for (const auto& resource : plan.resources) {
@@ -957,6 +984,18 @@ bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
 }
 
 } // namespace
+
+u32 EffectiveSubgroupSize(const Shader::Info& info, std::span<const u32> code,
+                          const Shader::Profile& profile) {
+    const u32 sw_stage = u32(info.sw_stage);
+    if (AutoWave32Enabled() && AutoWave32StageSupported(sw_stage)) {
+        const PlanImageSet* set = CachedPlanImages(info, code);
+        if (set != nullptr && set->built && !set->requires_wave64) {
+            return 32u;
+        }
+    }
+    return profile.SubgroupSize(sw_stage);
+}
 
 bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_degamma,
                          u32& out_spec_key, u8& out_bindless_kind, bool& out_is_null,

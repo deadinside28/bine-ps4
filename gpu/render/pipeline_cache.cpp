@@ -213,6 +213,27 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
         std::printf("GPU: BB_V2_CLIP_EMULATION=%d override\n",
                     bine_profile.needs_clip_distance_emulation ? 1 : 0);
     }
+    constexpr std::array<vk::ShaderStageFlagBits, 6> bine_vk_stages{
+        vk::ShaderStageFlagBits::eFragment,
+        vk::ShaderStageFlagBits::eTessellationControl,
+        vk::ShaderStageFlagBits::eTessellationEvaluation,
+        vk::ShaderStageFlagBits::eVertex,
+        vk::ShaderStageFlagBits::eGeometry,
+        vk::ShaderStageFlagBits::eCompute,
+    };
+    u32 bine_auto_wave32_mask = 0;
+    for (u32 s = 0; s < bine_vk_stages.size(); ++s) {
+        if (bine_instance.CanAutoWave32(bine_vk_stages[s])) {
+            bine_auto_wave32_mask |= 1u << s;
+        }
+    }
+    ShaderV2::SetAutoWave32Stages(bine_auto_wave32_mask);
+    if (ShaderV2::AutoWave32Enabled()) {
+        std::printf("GPU: BB_V2_AUTO_WAVE32=1: eligible stage mask %#x (fragment %d, compute %d)\n",
+                    bine_auto_wave32_mask,
+                    (bine_auto_wave32_mask & (1u << u32(Shader::SwStage::Fragment))) != 0 ? 1 : 0,
+                    (bine_auto_wave32_mask & (1u << u32(Shader::SwStage::Compute))) != 0 ? 1 : 0);
+    }
     return bine_profile;
 }
 
@@ -257,6 +278,7 @@ PipelineCache::~PipelineCache() {
         std::printf("Pipeline: %llu draw(s) skipped: their fetch shader does not decode\n",
                     static_cast<unsigned long long>(bine_skips));
     }
+    ShaderV2::PrintAutoWave32Summary("destroy");
 }
 
 bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& bine_workerSel) {

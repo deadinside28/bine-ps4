@@ -82,13 +82,22 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
     }
     const u64 program_hash = program_info.pgm_hash;
     const u64 permutation = compute_key.value;
+    const bool is_v2_compute = descriptors_v2 != nullptr && !replacement_module;
     const auto build = [this, shader_module, cache, from_cache, debug_name, program_hash,
-                        permutation] {
+                        permutation, is_v2_compute] {
+        const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* wave_info =
+            Pipelines::ComputeWaveSize(this->instance, program_hash);
+        bool auto_wave32 = false;
+        if (is_v2_compute && ShaderV2::IsAutoWave32ComputeProgram(program_hash) &&
+            this->instance.CanAutoComputeWave32(program_hash)) {
+            wave_info = &Pipelines::Wave32;
+            auto_wave32 = true;
+        }
         const vk::ComputePipelineCreateInfo pipeline_ci{
             .flags = BbShaderStats::PipelineFlags(),
             .stage =
                 {
-                    .pNext = Pipelines::ComputeWaveSize(this->instance, program_hash),
+                    .pNext = wave_info,
                     .stage = vk::ShaderStageFlagBits::eCompute,
                     .module = shader_module,
                     .pName = "main",
@@ -99,6 +108,9 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
         std::shared_lock cache_lock{DriverPcache::CacheMutex()};
         pipeline = Pipelines::Check(device.createComputePipelineUnique(cache, pipeline_ci),
                                     from_cache, "compute");
+        if (is_v2_compute) {
+            ShaderV2::NotePipelineSubgroupSize(auto_wave32);
+        }
         SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_name);
         const BbShaderStats::Stage stage{program_hash, permutation, permutation,
                                          u32(Shader::HwStage::Compute),

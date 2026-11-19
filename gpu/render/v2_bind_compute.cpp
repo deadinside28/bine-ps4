@@ -701,9 +701,37 @@ struct CachedPlan {
     GcnV2::Plan::Plan plan;
 };
 
+u32 EffectiveComputeSubgroupSize(const Instance& instance, u64 pgm_hash,
+                                 std::span<const u32> code) {
+    if (ShaderV2::AutoWave32Enabled() && instance.CanAutoComputeWave32(pgm_hash)) {
+        bool req_w64 = true;
+        {
+            std::scoped_lock lock{CacheMutex()};
+            static std::unordered_map<u64, bool> requires_wave64_cache;
+            const auto it = requires_wave64_cache.find(pgm_hash);
+            if (it != requires_wave64_cache.end()) {
+                req_w64 = it->second;
+            } else {
+                GcnV2::Plan::Plan plan;
+                std::string reason;
+                std::string detail;
+                if (!code.empty()) {
+                    (void)GcnV2::BuildProgramPlan(code, plan, reason, detail,
+                                                  GcnV2::Spirv::Stage::Compute, &req_w64);
+                }
+                requires_wave64_cache.emplace(pgm_hash, req_w64);
+            }
+        }
+        if (!req_w64) {
+            return 32u;
+        }
+    }
+    return instance.ComputeSubgroupSize(pgm_hash);
+}
+
 std::shared_ptr<const CachedPlan> DiscoverPlan(const Shader::Info& info,
                                                std::span<const u32> code,
-                                               const Instance& instance,
+                                               u32 subgroup_size,
                                                const GcnV2::Spirv::ComputeInfo& base,
                                                const GcnV2::Plan::BufferFormatFetcher& fetch) {
     {
@@ -714,7 +742,7 @@ std::shared_ptr<const CachedPlan> DiscoverPlan(const Shader::Info& info,
         }
         GcnV2::Translation translation =
             GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                             instance.ComputeSubgroupSize(info.pgm_hash), &base,
+                             subgroup_size, &base,
                              ShaderV2::UserDataBindingFragment, &fetch, nullptr, nullptr,
                              nullptr, 0, false, true, nullptr, nullptr, false, false, false,
                              nullptr, info.pgm_hash);
@@ -802,6 +830,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         [info](const GcnV2::Plan::Resource& resource, Gcn::Buffer& sharp) {
             return FetchBufferFormat(*info, resource, sharp);
         };
+    const u32 subgroup_size = EffectiveComputeSubgroupSize(instance, info->pgm_hash, code);
     // The paged mask and the image/sampler types are per dispatch, but both are derived from the
     // program's plan: cached once per program, resolved here from this dispatch's V#/T#/S# words.
     std::string discovery_reason;
@@ -809,7 +838,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     u64 paged_mask = 0;
     if (!info->images.empty() || PagedBuffer(*info)) {
         const std::shared_ptr<const CachedPlan> plan =
-            DiscoverPlan(*info, code, instance, compute, fetch);
+            DiscoverPlan(*info, code, subgroup_size, compute, fetch);
         if (plan->ok) {
             paged_mask = ComputePagedMask(*info, plan->plan);
             compute.paged_buffer_mask = paged_mask;
@@ -823,8 +852,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             discovery_detail = plan->detail;
         }
     }
-    u64 state = HashCombine(u64(compute.user_data_dwords),
-                            u64(instance.ComputeSubgroupSize(info->pgm_hash)));
+    u64 state = HashCombine(u64(compute.user_data_dwords), u64(subgroup_size));
     for (u32 i = 0; i < 3; ++i) {
         state = HashCombine(state, u64(compute.num_thread[i]) |
                                        (u64(compute.tgid_enable[i]) << 32));
@@ -878,7 +906,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.pgm = info->pgm_hash;
     std::string reason;
     const u32 threads = compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2];
-    const u32 wave_scratch_bytes = instance.ComputeSubgroupSize(info->pgm_hash) == 32
+    const u32 wave_scratch_bytes = subgroup_size == 32
         ? (((threads + 63) & ~63u) + (threads > 32 ? (threads + 63) / 64 : 0)) * 4 : 0;
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
     // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
@@ -897,7 +925,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     GcnV2::Translation translation;
     if (reason.empty()) {
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
-                                       instance.ComputeSubgroupSize(info->pgm_hash), &compute,
+                                       subgroup_size, &compute,
                                        ShaderV2::UserDataBindingFragment, &fetch, nullptr,
                                        nullptr, nullptr, 0, false, true, nullptr, nullptr,
                                        false, false, false, nullptr, info->pgm_hash);
@@ -942,6 +970,11 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         entry.module = CompileSPV(translation.spirv, device);
         entry.descriptors = BuildDescriptors(translation.plan, compute.paged_buffer_mask);
         entry.ok = true;
+        const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
+                                 instance.CanAutoComputeWave32(info->pgm_hash) &&
+                                 subgroup_size == 32 &&
+                                 instance.ComputeSubgroupSize(info->pgm_hash) != 32;
+        ShaderV2::NoteComputeModuleSubgroupSize(key, info->pgm_hash, subgroup_size, auto_wave32);
         SetObjectName(device, entry.module,
                       fmt::format("cs_{:016x}_v2", info->pgm_hash));
         std::printf("V2 compute: program %016llx %ux%ux%u translated (%zu words, %zu "

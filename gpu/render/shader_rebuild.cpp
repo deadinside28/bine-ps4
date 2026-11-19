@@ -927,14 +927,15 @@ bool TranslateV2Input(const fs::path& input_path, u64 key, const Shader::Profile
         record.has_vertex ? &record.vertex : nullptr,
         record.has_fragment ? &record.fragment : nullptr, profile.needs_buffer_offsets,
         &record.float_modes, nullptr, record.table, record.table_draw_id, record.bindless,
-        profile.SubgroupSize(u32(info.sw_stage)));
+        record.wave32 ? 32u : profile.SubgroupSize(u32(info.sw_stage)));
     if (!generated.ok) {
         return false; // not_allowed without BB_SHADER_V2=on: tried again in such a run
     }
     auto bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
         info, record.sw_stage, record.stage_state, generated.spirv, generated.descriptors,
         generated.interp, generated.motion, generated.table, generated.uses_flat_ud,
-        generated.upscale, generated.table_draw_id, generated.elided_tcs_factors);
+        generated.upscale, generated.table_draw_id, generated.elided_tcs_factors,
+        record.wave32);
     // The module key covers the v2 module version: a record of an earlier one is filed under the
     // key this build names, so the next start finds it there.
     if (!WriteFile(out / (HexName(out_key) + ".v2"), bytes)) {
