@@ -809,6 +809,9 @@ void Rasterizer::ResetBindings(bool bine_isCompute, DrawBindingContext& bine_ctx
     bine_ctx.bound_images.clear();
     bine_ctx.bound_buffers.clear();
     bine_ctx.needs_barrier = false;
+    // BB_V2_GPU_FLAT_PREP: the prep state is consumed by the draw that prepared it; a draw that
+    // never runs the Ready gate (or one recorded without DrawRecord) must not inherit it.
+    bine_ctx.gpu_prep = {};
 }
 
 namespace {

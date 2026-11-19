@@ -14,13 +14,16 @@
 
 #include "bbgpu/shaders/ready_flat_prep_comp.h"
 #include "buffers/buffer.h"
+#include "resources/ready_bindless_index.h"
 #include "common/assert.h"
 #include "render/pipeline.h"
+#include "render/multi_draw.h"
 #include "render/rasterizer.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_flat.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
@@ -83,6 +86,7 @@ struct Me {
     std::atomic<u32> host_draws{0};
     std::atomic<u32> prepare_failures{0};
     std::atomic<u32> dispatch_failures{0};
+    std::atomic<u32> verify_skipped{0};
 };
 
 std::unique_ptr<Me> me;
@@ -270,6 +274,22 @@ bool SafeForGpu() {
            !V2Ready::NeedsEpochSync();
 }
 
+/// The lookup state a verify row's answer depends on, in one value: the layer fingerprint, the
+/// bindless-mirror generation and the table epoch/masks. Only equality is read. Splitmix64 is
+/// applied to the running accumulator per part: a plain XOR would annihilate two equal parts, and
+/// two different states must not collide into "unchanged". Zero is reserved for "not taken".
+u64 VerifySnapshot(VideoCore::BufferCache& buffer_cache, u32 epoch, u32 masks) noexcept {
+    const u64 parts[4] = {ResolveSnapshot(buffer_cache), IndexGeneration(), u64(epoch), u64(masks)};
+    u64 h = 0x9E3779B97F4A7C15ull;
+    for (const u64 part : parts) {
+        h += part + 0x9E3779B97F4A7C15ull;
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+        h ^= h >> 31;
+    }
+    return h != 0 ? h : 1ull;
+}
+
 } // namespace
 
 bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
@@ -376,7 +396,10 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
     }
     ReadyGpuPrepInput input{};
     input.plan_id = plan_id;
-    input.flags = verify ? Shader::AbiV2::ReadyGpuPrepInputVerify : 0u;
+    // Verify is raised only once the CPU reference row exists and its fingerprint is known to
+    // match the dispatch's (GpuPrepSetVerifyReference): the shader must never compare against a
+    // row the record phase has not built yet.
+    input.flags = 0u;
     input.table_epoch = table_epoch;
     input.table_masks = table_masks;
     input.page_shift = page_shift;
@@ -396,12 +419,37 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
     out.multistage = pipeline.IsMultiStageReady();
     out.plan_id = plan_id;
     out.input = slot;
+    out.dispatch_snapshot = 0;
+    out.record_snapshot = 0;
+    out.dispatch_tick = 0;
     return true;
 }
 
-bool GpuPrepSetVerifyReference(const Pipeline& pipeline, GpuPrepDraw& out, u64 reference_bda) {
-    (void)pipeline;
+bool GpuPrepNoteRecordState(VideoCore::BufferCache& buffer_cache, GpuPrepDraw& out, u32 epoch,
+                            u32 masks) {
     if (!GpuPrepAvailable() || !out.enabled) {
+        return false;
+    }
+    // Host-side only: the comparison happens in GpuPrepSetVerifyReference once the CPU reference
+    // row exists, so this must not publish anything into the input record.
+    out.record_snapshot = VerifySnapshot(buffer_cache, epoch, masks);
+    return true;
+}
+
+bool GpuPrepSetVerifyReference(const Pipeline& pipeline, u64 current_tick, GpuPrepDraw& out,
+                               u64 reference_bda) {
+    (void)pipeline;
+    if (!GpuPrepAvailable() || !out.enabled || !out.gpu) {
+        return false;
+    }
+    // The reference row answers the record-time question, the compute row the dispatch-time one.
+    // A tick boundary in between means the dispatch may already have been submitted and the
+    // tables republished: keep the row out of the comparison instead of reporting a disagreement
+    // the CPU path shares.
+    if (out.dispatch_tick != current_tick ||
+        (out.dispatch_snapshot != 0 && out.record_snapshot != 0 &&
+         out.dispatch_snapshot != out.record_snapshot)) {
+        me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     const u64 offset = u64(out.input) * sizeof(ReadyGpuPrepInput);
@@ -436,12 +484,30 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     // The gate wrote the epoch/masks it saw; the pass's prepare step may have published a new
     // epoch or grown a table since. The compute shader must look up under the same epoch the
     // graphics push below carries, or its row would hold an index the module discards.
-    input->table_epoch = V2Ready::PublishedEpoch();
-    input->table_masks = V2Ready::PublishedTableMasks();
+    const u32 epoch = V2Ready::PublishedEpoch();
+    const u32 masks = V2Ready::PublishedTableMasks();
+    input->table_epoch = epoch;
+    input->table_masks = masks;
+    if (out.verify) {
+        // Only a verifying draw pays for the fingerprint. In the future reverse order (the CPU
+        // reference already recorded) an unequal snapshot leaves the row out of the comparison;
+        // in the normal order the record phase decides in GpuPrepSetVerifyReference.
+        const u64 snapshot = VerifySnapshot(rasterizer.GetBufferCache(), epoch, masks);
+        out.dispatch_snapshot = snapshot;
+        out.dispatch_tick = scheduler.CurrentTick();
+        if (out.record_snapshot != 0 && out.record_snapshot != snapshot) {
+            me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     me->inputs.buffer->Flush(input_offset, sizeof(*input));
 
-    const u64 input_bda = me->inputs.BaseBda() + input_offset;
-    const u64 plan_bda = me->plans->BufferDeviceAddress() + u64(out.plan_id) * ReadyGpuPrepPlanStride;
+    // The shader adds first_input * InputStride itself (the batch below passes the same base):
+    // an offset here made every single dispatch read the record `slot` entries further on.
+    const u64 input_bda = me->inputs.BaseBda();
+    // The shader adds plan_id * PlanStride itself (the batch below passes the same base): the
+    // window used to arrive pre-offset here too, so every plan past the first was read twice as
+    // far and the row came out of another plan (or past the buffer).
+    const u64 plan_bda = me->plans->BufferDeviceAddress();
     const u64 rows_bda = rows.BaseBda();
     const ReadyGpuPrepDispatchPush push{
         .input_bda_lo = u32(input_bda),
@@ -481,6 +547,10 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
+    // The dispatch pushes its 32-byte block through the same VkPipelineLayout the graphics push
+    // uses: push-constant state is shared per layout, so the cached mask no longer describes what
+    // the command buffer holds. Force the next RecordCompactPushes to rewrite the pass block.
+    scheduler.GetMultiDrawState().v2_push_mask = 0;
     out.gpu = true;
     out.row_id = row_id;
     out.rows_base = rows_bda;
@@ -532,6 +602,14 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         input->row_id = row_ids[i];
         input->table_epoch = epoch;
         input->table_masks = masks;
+        if (draw.verify) {
+            const u64 snapshot = VerifySnapshot(rasterizer.GetBufferCache(), epoch, masks);
+            draw.dispatch_snapshot = snapshot;
+            draw.dispatch_tick = scheduler.CurrentTick();
+            if (draw.record_snapshot != 0 && draw.record_snapshot != snapshot) {
+                me->verify_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         me->inputs.buffer->Flush(offset, sizeof(*input));
         draw.row_id = row_ids[i];
         draw.rows_base = rows_bda;
@@ -591,6 +669,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
+    scheduler.GetMultiDrawState().v2_push_mask = 0;
     me->gpu_draws.fetch_add(u32(batch.draws.size()), std::memory_order_relaxed);
     return true;
 }
@@ -667,10 +746,11 @@ void GpuPrepFrameBoundaryReport() {
     if (control->mismatch_count != last_mismatch || now >= next) {
         last_mismatch = control->mismatch_count;
         next = now + std::chrono::seconds(30);
-        std::printf("gpu_flat_mismatch = %u (checked %u, last row %u word %u: %08x vs %08x), "
-                    "gpu rows %u, host rows %u\n",
-                    control->mismatch_count, control->checked_count, control->last_row_id,
-                    control->last_word, control->expected, control->actual,
+        std::printf("gpu_flat_mismatch = %u (checked %u, seen %u/%u, skipped %u, last row %u "
+                    "word %u: %08x vs %08x), gpu rows %u, host rows %u\n",
+                    control->mismatch_count, control->checked_count, control->reserved[1],
+                    control->reserved[0], me->verify_skipped.load(std::memory_order_relaxed),
+                    control->last_row_id, control->last_word, control->expected, control->actual,
                     me->gpu_draws.load(std::memory_order_relaxed),
                     me->host_draws.load(std::memory_order_relaxed));
     }
@@ -683,10 +763,12 @@ void GpuPrepPrintSummary() {
     const auto* control = reinterpret_cast<const Shader::AbiV2::ReadyGpuPrepControl*>(
         me->control->mapped_data.data());
     me->control->Invalidate(0, sizeof(Shader::AbiV2::ReadyGpuPrepControl));
-    std::printf("GPU flat prep: gpu_flat_mismatch = %u (checked %u, last row %u word %u: "
-                "%08x vs %08x), gpu rows %u, host rows %u, prepare fails %u, dispatch fails %u\n",
-                control->mismatch_count, control->checked_count, control->last_row_id,
-                control->last_word, control->expected, control->actual,
+    std::printf("GPU flat prep: gpu_flat_mismatch = %u (checked %u, seen %u/%u, skipped "
+                "(state moved) %u, last row %u word %u: %08x vs %08x), gpu rows %u, host "
+                "rows %u, prepare fails %u, dispatch fails %u\n",
+                control->mismatch_count, control->checked_count, control->reserved[1],
+                control->reserved[0], me->verify_skipped.load(std::memory_order_relaxed),
+                control->last_row_id, control->last_word, control->expected, control->actual,
                 me->gpu_draws.load(std::memory_order_relaxed),
                 me->host_draws.load(std::memory_order_relaxed),
                 me->prepare_failures.load(std::memory_order_relaxed),

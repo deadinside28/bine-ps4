@@ -42,6 +42,12 @@ struct ReservedFlatRow {
     u32 rows = 0;
 };
 
+/// A fingerprint of the layer state a flat-args resolve answers from (see ResolveKey in
+/// v2_ready_flat.cpp): two equal values mean a fresh resolve would return the addresses the
+/// earlier one returned. BB_V2_GPU_FLAT_PREP=verify compares it between a draw's recording and
+/// its compute dispatch, so a row whose sources moved in between is not compared.
+[[nodiscard]] u64 ResolveSnapshot(VideoCore::BufferCache& buffer_cache) noexcept;
+
 /// Fills one ReadyFlatArgs value (roots and V# slots) in ordinary memory, with no stream-ring
 /// carve. Returns false when the draw has no resolvable root and no V# slot (a row of zeros is
 /// equivalent to no row). Used by BB_V2_GPU_FLAT_PREP for the CPU reference row and the host

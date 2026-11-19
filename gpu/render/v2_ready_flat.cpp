@@ -358,6 +358,17 @@ u8* CarveRows(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offse
 }
 } // namespace
 
+u64 ResolveSnapshot(VideoCore::BufferCache& buffer_cache) noexcept {
+    const ResolveKey key = CurrentKey(buffer_cache);
+    // One mixed value: only equality is read, and a collision can only keep a moved row in the
+    // comparison (the mismatch class it exists to exclude), never hide a still one.
+    u64 h = key.layer * 0x9E3779B97F4A7C15ull;
+    h ^= key.valid * 0xC2B2AE3D27D4EB4Full;
+    h ^= key.source * 0xBF58476D1CE4E5B9ull;
+    h ^= key.inv * 0x94D049BB133111EBull;
+    return h ^ (h >> 31);
+}
+
 bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                    Shader::AbiV2::ReadyFlatArgs& out) noexcept {
