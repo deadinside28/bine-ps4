@@ -739,10 +739,6 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.zero_bda_hi = u32(zero >> 32);
     push.table_epoch = V2Ready::PublishedEpoch();
     push.table_masks = V2Ready::PublishedTableMasks();
-    if (ctx.gpu_prep.enabled && ctx.gpu_prep.verify) {
-        V2Ready::GpuPrepNoteRecordState(buffer_cache, ctx.gpu_prep, push.table_epoch,
-                                        push.table_masks);
-    }
     // BB_V2_GPU_FLAT_PREP: a draw whose row the compute shader built needs no CPU index walk or
     // flat-args resolve at all; the compact push block below names its row.
     const bool compact = V2Ready::GpuFlatPrepUsable();

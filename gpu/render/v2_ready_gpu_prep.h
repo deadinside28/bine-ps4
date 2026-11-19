@@ -48,11 +48,8 @@ struct GpuPrepDraw {
     u64 reference_bda = 0;
     u64 reference_snapshot = 0;
     /// Verify, normal order (Dispatch before Record): the lookup fingerprint seen by the dispatch
-    /// and the scheduler tick it was recorded in. The record phase notes its own fingerprint and
-    /// the same tick must still be current: only then does the CPU reference row answer the same
-    /// question the compute dispatch asked. Both stay zero when the draw is not verified.
+    /// and the scheduler tick it was recorded in. Both stay zero when the draw is not verified.
     u64 dispatch_snapshot = 0;
-    u64 record_snapshot = 0;
     u64 dispatch_tick = 0;
 };
 
@@ -108,13 +105,6 @@ void GpuPrepBatchReset(GpuPrepBatch& batch) noexcept;
 [[nodiscard]] u8* GpuPrepHostRowPtr(u32 row_id, bool multistage);
 void GpuPrepFlushHostRow(u32 row_id, bool multistage);
 [[nodiscard]] u64 GpuPrepRowBda(u64 rows_base, u32 row_id, bool multistage) noexcept;
-
-/// Verify: the layer, bindless-mirror and table state the draw's CPU reference row was resolved
-/// under, and the tick it was recorded in. Recorded only in the host-side draw state: the compute
-/// dispatch compares it with the state it saw and keeps the row out of the comparison when the
-/// two differ. Call it in the record phase, where the compact push's epoch/masks are fixed.
-[[nodiscard]] bool GpuPrepNoteRecordState(VideoCore::BufferCache& buffer_cache, GpuPrepDraw& out,
-                                          u32 epoch, u32 masks);
 
 /// Verify: the fingerprint of the lookup state (layer, bindless-mirror generation, epoch/masks)
 /// a reference row is resolved under. The dispatch only publishes the verify flag when its own
