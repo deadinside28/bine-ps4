@@ -21,6 +21,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "render/game_vk_recorder.h"
 #include "render/v2_ready_hook_traps.h"
 #include "shim/gnm_state.h"
 #include "shim/bbport_contributors.h"
@@ -139,6 +140,7 @@ void FinishSample(bool sampled, u64 start) {
 }
 
 struct DcbState {
+    u64 beginptr = 0;
     u64 cmdptr = 0;
     u64 endptr = 0;
 };
@@ -158,15 +160,17 @@ DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
     if (!dcb_ptr || (dcb_ptr & 0x7u) != 0) {
         return {};
     }
+    u64 beginptr = 0;
     u64 endptr = 0;
     u64 cmdptr = 0;
+    std::memcpy(&beginptr, reinterpret_cast<const void*>(dcb_ptr + 0x00), sizeof(u64));
     std::memcpy(&endptr, reinterpret_cast<const void*>(dcb_ptr + 0x08), sizeof(u64));
     std::memcpy(&cmdptr, reinterpret_cast<const void*>(dcb_ptr + 0x10), sizeof(u64));
     DcbSlot& slot = g_dcbs[u32(Mix(dcb_ptr)) & kDcbMask];
     slot.dcb.store(dcb_ptr, std::memory_order_relaxed);
     slot.cmdptr.store(cmdptr, std::memory_order_relaxed);
     slot.calls.fetch_add(1, std::memory_order_relaxed);
-    return {cmdptr, endptr};
+    return {beginptr, cmdptr, endptr};
 }
 
 void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
@@ -175,6 +179,16 @@ void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
     const DcbState dcb_state = TrackDcb(rdi, method);
     if (BbGnmBuildCensus::Enabled() && dcb_state.cmdptr != 0) {
         BbGnmBuildCensus::ObserveDraw(reinterpret_cast<const u32*>(dcb_state.cmdptr));
+    }
+    if (Vulkan::GameVkDirect::Enabled()) {
+        if (method <= kDrawIndexOffset) {
+            Vulkan::GameVkDirect::ObserveDcbDraw(rdi, u32(method), dcb_state.beginptr,
+                                                 dcb_state.endptr, dcb_state.cmdptr, index_addr);
+        } else {
+            // An indirect draw's arguments are resolved from memory the DCB does not carry: the
+            // run a secondary could continue ends before it.
+            Vulkan::GameVkDirect::CloseDcbSpan(rdi);
+        }
     }
     // BB_GAME_ASYNC: the draw packet is about to be written at cmdptr; prepare its user data on
     // this game thread while the SRT tables are hot (gnm_lib/bbport_game_async.cpp). Only the
@@ -193,6 +207,9 @@ void ObserveDispatchCore(DcbMethod method, u64 rdi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     TrackDcb(rdi, method);
+    if (Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::CloseDcbSpan(rdi);
+    }
     g_dispatch_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -209,6 +226,9 @@ void ObserveSyncCore(DcbMethod method, u64 rdi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     TrackDcb(rdi, method);
+    if (Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::CloseDcbSpan(rdi);
+    }
     g_sync_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -228,6 +248,9 @@ void ObserveRenderTargetCore(u64 tag, u64 rdi, u64 rsi, u64 rdx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     TrackDcb(rdi, kSetRenderTarget);
+    if (Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::CloseDcbSpan(rdi);
+    }
     if (u32(rsi) < Gcn::NUM_COLOR_BUFFERS && rdx != 0) {
         const auto* words = reinterpret_cast<const u32*>(rdx);
         const u32 base_256b = words[0];
@@ -248,6 +271,9 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     TrackDcb(rdi, kSetDepthRenderTarget);
+    if (Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::CloseDcbSpan(rdi);
+    }
     if (rsi != 0) {
         Gcn::DepthBuffer db{};
         std::memcpy(&db, reinterpret_cast<const void*>(rsi), sizeof(db));

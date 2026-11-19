@@ -386,6 +386,17 @@ void Scheduler::ReopenForSecondaries(vk::CommandBuffer secondary) {
     S().resume_rendering = true;
 }
 
+void Scheduler::ExecutePreRecordedSecondary(const RenderState& state, vk::CommandBuffer secondary) {
+    ASSERT(!S().is_rendering && !S().secondary);
+    S().render_state = state;
+    S().resume_rendering = true;
+    SetNextPassSecondaryContents(true);
+    BeginRendering(state);
+    Record([secondary](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(secondary); });
+    EndRendering();
+    S().resume_rendering = true;
+}
+
 void Scheduler::EndRendering() {
     if (!S().is_rendering) {
         return;

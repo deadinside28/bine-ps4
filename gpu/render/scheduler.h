@@ -672,6 +672,13 @@ public:
     /// logical pass without clearing it.
     void ReopenForSecondaries(vk::CommandBuffer bine_secondary);
 
+    /// BB_GAME_VK_DIRECT: opens a fresh pass of `state` whose only content is the game thread's
+    /// pre-recorded secondary, then closes it. The point is that the pass declares
+    /// VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT: without VK_KHR_maintenance7 an
+    /// instance begun with it may hold nothing but executeCommands, and the caller's pass was
+    /// closed for the compute dispatch anyway.
+    void ExecutePreRecordedSecondary(const RenderState& bine_state, vk::CommandBuffer bine_secondary);
+
     /// Runs `func` once the GPU has finished the current tick: at a later submission or
     /// PopPendingOperations, on the recording side.
     void DeferOperation(Common::UniqueFunction<void>&& bine_func) {
