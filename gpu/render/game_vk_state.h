@@ -9,12 +9,13 @@
 
 #include "common/types.h"
 #include "gcn/regs.h"
+#include "render/gcn_to_vk.h"
+#include "render/pipeline_rendering_formats.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
 
 class Instance;
-struct PipelineRenderingFormats;
 
 namespace GameVkDirect {
 
@@ -44,6 +45,59 @@ namespace GameVkDirect {
 /// The Vulkan attachment formats/samples a pipeline for these registers is created with. Mirrors
 /// FillPipelineRenderingFormats' input side (CB_COLOR*_INFO, CB_TARGET_MASK, DB_Z_INFO,
 /// DB_STENCIL_INFO, CB_SHADER_MASK). False: the registers name no attachment at all.
+/// Templated so a test can answer the device queries without an Instance; the port calls the
+/// Instance overload below.
+template <typename InstanceLike>
+bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& regs,
+                              PipelineRenderingFormats& out) noexcept {
+    out = {};
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const u32 shader_mask = regs.color_shader_mask.raw;
+    // CB_SHADER_MASK names the targets the fragment stage writes; CB_TARGET_MASK the bound
+    // ones. The pipeline's attachment count is the highest one either names.
+    u32 num_color = 0;
+    for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+        const bool named = (shader_mask >> (i * 4)) & 0xf;
+        const bool bound =
+            !color_disabled && regs.color_buffers[i] && regs.color_target_mask.GetMask(i) != 0;
+        if (!named || !bound) {
+            continue;
+        }
+        num_color = i + 1;
+        const Gcn::ColorBuffer& cb = regs.color_buffers[i];
+        out.color_formats[i] = instance.GetSupportedFormat(
+            GcnToVk::SurfaceFormat(cb.GetDataFmt(), cb.GetNumberFmt()),
+            vk::FormatFeatureFlagBits2::eColorAttachment);
+        out.color_samples[i] =
+            cb.NumSamples() ? GcnToVk::NumSamples(cb.NumSamples(), instance.GetColorSampleCounts())
+                            : vk::SampleCountFlagBits::e1;
+    }
+    out.num_color_attachments = num_color;
+    out.sample_counts = vk::AttachmentSampleCountInfoAMD{};
+    out.sample_counts.colorAttachmentCount = num_color;
+    out.sample_counts.pColorAttachmentSamples = out.color_samples.data();
+    const Gcn::DepthBuffer& db = regs.depth_buffer;
+    const auto depth_vk_format = GcnToVk::DepthFormat(db.z_info.format, db.stencil_info.format);
+    out.sample_counts.depthStencilAttachmentSamples =
+        GcnToVk::NumSamples(db.NumSamples(), instance.GetDepthSampleCounts());
+    out.mixed_depth_samples = instance.IsMixedDepthSamplesSupported();
+    out.rasterization_samples = GcnToVk::NumSamples(
+        db.NumSamples() != 0 ? db.NumSamples() : 1u,
+        instance.GetColorSampleCounts() & instance.GetDepthSampleCounts());
+    out.depth_format = db.z_info.format != Gcn::DepthBuffer::ZFormat::Invalid
+                           ? instance.GetSupportedFormat(
+                                 depth_vk_format, vk::FormatFeatureFlagBits2::eDepthStencilAttachment)
+                           : vk::Format::eUndefined;
+    out.stencil_format =
+        db.stencil_info.format != Gcn::DepthBuffer::StencilFormat::Invalid
+            ? instance.GetSupportedFormat(depth_vk_format,
+                                          vk::FormatFeatureFlagBits2::eDepthStencilAttachment)
+            : vk::Format::eUndefined;
+    return num_color != 0 || out.depth_format != vk::Format::eUndefined ||
+           out.stencil_format != vk::Format::eUndefined;
+}
+
 [[nodiscard]] bool BuildFormatsFromRegs(const Instance& instance, const Gcn::Regs& regs,
                                        PipelineRenderingFormats& out) noexcept;
 

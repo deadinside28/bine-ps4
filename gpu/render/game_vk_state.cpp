@@ -245,6 +245,9 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept {
     hash = Mix(hash, u64(regs.window_offset.window_x_offset) |
                          (u64(u16(regs.window_offset.window_y_offset)) << 32));
     hash = Mix(hash, regs.reg_array[RegWord(regs, regs.depth_control)]);
+    // EmitDynamicState reads the clear bits: a span recorded under another setting would clear
+    // (or fail to clear) depth/stencil differently.
+    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.depth_render_control)]);
     hash = Mix(hash, std::bit_cast<u32>(regs.depth_bounds_min));
     hash = Mix(hash, std::bit_cast<u32>(regs.depth_bounds_max));
     hash = Mix(hash, regs.reg_array[RegWord(regs, regs.polygon_control)]);
@@ -303,53 +306,7 @@ bool SameRenderingFormats(const PipelineRenderingFormats& a,
 
 bool BuildFormatsFromRegs(const Instance& instance, const Gcn::Regs& regs,
                           PipelineRenderingFormats& out) noexcept {
-    out = {};
-    const bool color_disabled =
-        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
-    const u32 shader_mask = regs.color_shader_mask.raw;
-    // CB_SHADER_MASK names the targets the fragment stage writes; CB_TARGET_MASK the bound
-    // ones. The pipeline's attachment count is the highest one either names.
-    u32 num_color = 0;
-    for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
-        const bool named = (shader_mask >> (i * 4)) & 0xf;
-        const bool bound =
-            !color_disabled && regs.color_buffers[i] && regs.color_target_mask.GetMask(i) != 0;
-        if (!named || !bound) {
-            continue;
-        }
-        num_color = i + 1;
-        const Gcn::ColorBuffer& cb = regs.color_buffers[i];
-        const vk::Format format =
-            instance.GetSupportedFormat(GcnToVk::SurfaceFormat(cb.GetDataFmt(), cb.GetNumberFmt()),
-                                        vk::FormatFeatureFlagBits2::eColorAttachment);
-        out.color_formats[i] = format;
-        out.color_samples[i] = cb.NumSamples() ? GcnToVk::NumSamples(cb.NumSamples(),
-                                                                    instance.GetColorSampleCounts())
-                                               : vk::SampleCountFlagBits::e1;
-    }
-    out.num_color_attachments = num_color;
-    out.sample_counts = vk::AttachmentSampleCountInfoAMD{};
-    out.sample_counts.colorAttachmentCount = num_color;
-    out.sample_counts.pColorAttachmentSamples = out.color_samples.data();
-    const Gcn::DepthBuffer& db = regs.depth_buffer;
-    const auto depth_vk_format = GcnToVk::DepthFormat(db.z_info.format, db.stencil_info.format);
-    out.sample_counts.depthStencilAttachmentSamples =
-        GcnToVk::NumSamples(db.NumSamples(), instance.GetDepthSampleCounts());
-    out.mixed_depth_samples = instance.IsMixedDepthSamplesSupported();
-    out.rasterization_samples = GcnToVk::NumSamples(
-        db.NumSamples() != 0 ? db.NumSamples() : 1u,
-        instance.GetColorSampleCounts() & instance.GetDepthSampleCounts());
-    out.depth_format = db.z_info.format != Gcn::DepthBuffer::ZFormat::Invalid
-                           ? instance.GetSupportedFormat(
-                                 depth_vk_format, vk::FormatFeatureFlagBits2::eDepthStencilAttachment)
-                           : vk::Format::eUndefined;
-    out.stencil_format =
-        db.stencil_info.format != Gcn::DepthBuffer::StencilFormat::Invalid
-            ? instance.GetSupportedFormat(depth_vk_format,
-                                          vk::FormatFeatureFlagBits2::eDepthStencilAttachment)
-            : vk::Format::eUndefined;
-    return num_color != 0 || out.depth_format != vk::Format::eUndefined ||
-           out.stencil_format != vk::Format::eUndefined;
+    return BuildFormatsFromRegsImpl(instance, regs, out);
 }
 
 bool DynamicStateKnown(std::span<const u64> known, u32 known_words) noexcept {
