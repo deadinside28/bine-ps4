@@ -623,6 +623,12 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
             loaded.spirv.empty()) {
             return;
         }
+        if (loaded.wave32 &&
+            (!ShaderV2::AutoWave32Enabled() ||
+             !ShaderV2::AutoWave32StageSupported(loaded.sw_stage) ||
+             profile.SubgroupSize(loaded.sw_stage) == 32)) {
+            return;
+        }
         {
             std::shared_lock lk{v2_mutex};
             if (v2_modules.contains(loaded.key)) {
@@ -636,12 +642,19 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
         }
         SetObjectName(instance.GetDevice(), module, fmt::format("v2_{:#018x}", loaded.key));
         std::unique_lock lk{v2_mutex};
+        if (v2_modules.contains(loaded.key)) {
+            instance.GetDevice().destroyShaderModule(module);
+            return;
+        }
         // By name, not position: the Ready fields sit between table_draw_id and
         // elided_tcs_factors, so a tenth positional value would land in `ready`.
         V2ProgramModule imported{module, std::move(loaded.descriptors), loaded.interp,
                                  loaded.motion, loaded.table, loaded.uses_flat_ud, loaded.upscale,
                                  loaded.table_draw_id};
         imported.elided_tcs_factors = loaded.elided_tcs_factors;
+        imported.subgroup_size = loaded.wave32 ? 32u : profile.SubgroupSize(loaded.sw_stage);
+        imported.auto_wave32 = loaded.wave32;
+        ShaderV2::NoteModuleSubgroupSize(loaded.key, imported.subgroup_size, imported.auto_wave32);
         v2_modules.emplace(loaded.key, std::move(imported));
         v2_checked.insert(loaded.key);
         ++state.v2_merged;

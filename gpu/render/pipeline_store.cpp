@@ -600,6 +600,15 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
             if (v2 == nullptr) {
                 return false; // its module is not in the cache: translated when drawn
             }
+            const bool stage_wave32_allowed =
+                profile.SubgroupSize(stage) == 32 ||
+                (ShaderV2::AutoWave32Enabled() && ShaderV2::AutoWave32StageSupported(stage));
+            if ((v2->subgroup_size == 32 && !stage_wave32_allowed) ||
+                (v2->auto_wave32 &&
+                 (!ShaderV2::AutoWave32Enabled() || !ShaderV2::AutoWave32StageSupported(stage) ||
+                  profile.SubgroupSize(stage) == 32))) {
+                return false;
+            }
             // A pipeline whose module reads the set-1 arrays is only usable in a run that has
             // them: creating its layout with a null set-1 handle (Bindless::Layout() is empty
             // without BB_V2_BINDLESS) would be invalid. The entry stays for the runs that do.

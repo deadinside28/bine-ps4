@@ -47,6 +47,7 @@ struct V2Input {
     bool table = false;    ///< BB_V2_TABLE: the module reads the set-2 rows
     bool bindless = false; ///< BB_V2_BINDLESS: the module reads the set-1 arrays
     bool table_draw_id = false; ///< BB_V2_TABLE_DRAW_ID: the row adds gl_DrawID
+    bool wave32 = false; ///< BB_V2_AUTO_WAVE32: the module was built for a 32-lane subgroup
     std::vector<u32> code;
 };
 
@@ -58,7 +59,7 @@ struct V2Input {
                                                const GcnV2::Spirv::FragmentStageInfo* fragment,
                                                const GcnV2::Spirv::FloatModes& float_modes,
                                                bool bindless, bool table, std::span<const u32> code,
-                                               bool table_draw_id = false);
+                                               bool table_draw_id = false, bool wave32 = false);
 
 /// Reads a record; false for another layout or a damaged one (the game translates the module).
 [[nodiscard]] bool ParseV2Input(std::span<const u8> bytes, V2Input& out);
@@ -68,6 +69,7 @@ void SaveShaderV2Input(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                        const GcnV2::Spirv::VertexStageInfo* vertex,
                        const GcnV2::Spirv::FragmentStageInfo* fragment,
                        const GcnV2::Spirv::FloatModes& float_modes, bool bindless, bool table,
-                       std::span<const u32> code, bool table_draw_id = false);
+                       std::span<const u32> code, bool table_draw_id = false,
+                       bool wave32 = false);
 
 } // namespace Vulkan::PipelineStore

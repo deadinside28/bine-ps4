@@ -177,6 +177,10 @@ struct Stats {
     std::chrono::steady_clock::time_point rate_time = std::chrono::steady_clock::now();
     u64 rate_bound = 0; ///< the counters as of the last periodic print (deltas are comparable)
     u64 rate_refused = 0;
+    std::atomic<u64> w32_modules{0};
+    std::atomic<u64> w64_modules{0};
+    std::atomic<u64> w32_pipelines{0};
+    std::atomic<u64> w64_pipelines{0};
 };
 
 Stats& State() {
@@ -227,6 +231,7 @@ void PrintLocked(const char* when) {
         }
         std::printf("\n");
     }
+    PrintAutoWave32Summary(when);
 }
 
 const char* DominantReason(const Stats::PairDraws& row) {
@@ -312,6 +317,7 @@ void MaybePrintRates() {
     s.rate_bound = bound;
     s.rate_refused = refused;
     PrintPairDrawsLocked();
+    PrintAutoWave32Summary("10 s");
 }
 
 void PrintAtExit() {
@@ -1460,6 +1466,107 @@ void PrintSummary() {
     }
     std::scoped_lock lock{State().mutex};
     PrintLocked("summary");
+}
+
+namespace {
+
+std::atomic<u32> g_auto_wave32_stage_mask{0};
+std::shared_mutex g_auto_wave32_mutex;
+std::unordered_map<u64, u32> g_module_subgroup_sizes;
+std::unordered_map<u64, u32> g_compute_program_subgroup_sizes;
+
+} // namespace
+
+bool AutoWave32Enabled() {
+    static const bool on = bb_env_on("BB_V2_AUTO_WAVE32") != 0;
+    return on;
+}
+
+void SetAutoWave32Stages(u32 sw_stage_mask) {
+    g_auto_wave32_stage_mask.store(sw_stage_mask, std::memory_order_relaxed);
+}
+
+bool AutoWave32StageSupported(u32 sw_stage) {
+    return sw_stage < 32 &&
+           ((g_auto_wave32_stage_mask.load(std::memory_order_relaxed) >> sw_stage) & 1u) != 0;
+}
+
+void NoteModuleSubgroupSize(u64 module_key, u32 subgroup_size, bool auto_wave32) {
+    if (module_key == 0 || (subgroup_size != 32 && subgroup_size != 64) || !AutoWave32Enabled()) {
+        return;
+    }
+    const u32 recorded = (auto_wave32 && subgroup_size == 32) ? 32u : 64u;
+    bool inserted = false;
+    {
+        std::unique_lock lock{g_auto_wave32_mutex};
+        inserted = g_module_subgroup_sizes.try_emplace(module_key, recorded).second;
+    }
+    if (inserted) {
+        Stats& s = State();
+        if (recorded == 32u) {
+            s.w32_modules.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            s.w64_modules.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool IsWave32ModuleKey(u64 module_key) {
+    if (module_key == 0 || !AutoWave32Enabled()) {
+        return false;
+    }
+    std::shared_lock lock{g_auto_wave32_mutex};
+    const auto it = g_module_subgroup_sizes.find(module_key);
+    return it != g_module_subgroup_sizes.end() && it->second == 32;
+}
+
+void NoteComputeModuleSubgroupSize(u64 module_key, u64 pgm_hash, u32 subgroup_size,
+                                   bool auto_wave32) {
+    NoteModuleSubgroupSize(module_key, subgroup_size, auto_wave32);
+    if (pgm_hash == 0 || (subgroup_size != 32 && subgroup_size != 64) || !AutoWave32Enabled()) {
+        return;
+    }
+    const u32 recorded = (auto_wave32 && subgroup_size == 32) ? 32u : 64u;
+    std::unique_lock lock{g_auto_wave32_mutex};
+    g_compute_program_subgroup_sizes[pgm_hash] = recorded;
+}
+
+bool IsAutoWave32ComputeProgram(u64 pgm_hash) {
+    if (pgm_hash == 0 || !AutoWave32Enabled()) {
+        return false;
+    }
+    std::shared_lock lock{g_auto_wave32_mutex};
+    const auto it = g_compute_program_subgroup_sizes.find(pgm_hash);
+    return it != g_compute_program_subgroup_sizes.end() && it->second == 32;
+}
+
+void NotePipelineSubgroupSize(bool any_wave32) {
+    if (!AutoWave32Enabled()) {
+        return;
+    }
+    Stats& s = State();
+    if (any_wave32) {
+        s.w32_pipelines.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        s.w64_pipelines.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void PrintAutoWave32Summary(const char* when) {
+    if (!AutoWave32Enabled()) {
+        return;
+    }
+    Stats& s = State();
+    const u64 mod_w32 = s.w32_modules.load(std::memory_order_relaxed);
+    const u64 mod_w64 = s.w64_modules.load(std::memory_order_relaxed);
+    const u64 pipe_w32 = s.w32_pipelines.load(std::memory_order_relaxed);
+    const u64 pipe_w64 = s.w64_pipelines.load(std::memory_order_relaxed);
+    std::printf("auto_wave32 (%s): modules W32=%llu W64=%llu; pipelines W32=%llu W64=%llu\n",
+                when != nullptr ? when : "exit",
+                static_cast<unsigned long long>(mod_w32),
+                static_cast<unsigned long long>(mod_w64),
+                static_cast<unsigned long long>(pipe_w32),
+                static_cast<unsigned long long>(pipe_w64));
 }
 
 GcnV2::Spirv::VertexExportMap ExportMapFromRuntimeInfo(const Shader::RuntimeInfo& runtime_info) {
