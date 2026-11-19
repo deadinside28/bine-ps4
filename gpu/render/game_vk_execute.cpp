@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "cp/command_processor.h"
@@ -59,31 +60,54 @@ void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
     if (!g_verify.armed || at != g_verify.end) {
         return;
     }
-    bool mismatch = false;
-    for (const auto& [word, value] : g_verify.delta) {
-        if (word < Gcn::Regs::NumRegs && regs.reg_array[word] != value) {
-            mismatch = true;
+    // The first differing field names the bug: a delta word, or one of the index registers the
+    // walk also carries outside the register file.
+    const char* what = nullptr;
+    u32 word = 0;
+    u64 expected = 0;
+    u64 live = 0;
+    for (const auto& [delta_word, value] : g_verify.delta) {
+        if (delta_word < Gcn::Regs::NumRegs && regs.reg_array[delta_word] != value) {
+            what = "word";
+            word = delta_word;
+            expected = value;
+            live = regs.reg_array[delta_word];
             break;
         }
     }
-    if (!mismatch && g_verify.has_index_base &&
+    if (what == nullptr && g_verify.has_index_base &&
         regs.index_base_address.Address<u64>() != g_verify.index_base) {
-        mismatch = true;
+        what = "index_base";
+        expected = g_verify.index_base;
+        live = regs.index_base_address.Address<u64>();
     }
-    if (!mismatch && g_verify.has_index_type &&
+    if (what == nullptr && g_verify.has_index_type &&
         u32(regs.index_buffer_type.index_type) != g_verify.index_type) {
-        mismatch = true;
+        what = "index_type";
+        expected = g_verify.index_type;
+        live = u32(regs.index_buffer_type.index_type);
     }
-    if (!mismatch && g_verify.has_num_instances &&
+    if (what == nullptr && g_verify.has_num_instances &&
         regs.num_instances.NumInstances() != g_verify.num_instances) {
-        mismatch = true;
+        what = "num_instances";
+        expected = g_verify.num_instances;
+        live = regs.num_instances.NumInstances();
     }
+    const bool mismatch = what != nullptr;
     NoteVerify(mismatch);
     if (mismatch) {
+        static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
         static std::atomic<u32> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-            std::printf("Game VK direct verify: the skipped span's registers differ from the "
-                        "executed walk\n");
+        if (report && told.fetch_add(1, std::memory_order_relaxed) < 8) {
+            if (std::strcmp(what, "word") == 0) {
+                std::printf("Game VK direct verify: the skipped span's registers differ from the "
+                            "executed walk: word %#x expected %#x live %#x\n",
+                            word, u32(expected), u32(live));
+            } else {
+                std::printf("Game VK direct verify: the skipped span's registers differ from the "
+                            "executed walk: %s expected %#llx live %#llx\n",
+                            what, (unsigned long long)expected, (unsigned long long)live);
+            }
         }
     }
     g_verify = {};
@@ -100,6 +124,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     if (FrameCapture::Active() || !span.secondary_cmdbuf || span.published == nullptr ||
         span.published->pipeline == nullptr) {
         return reject(ExecuteReject::Other);
+    }
+    const u64 live_static = HashGamePipelineStaticState(regs, u32(regs.primitive_type));
+    if (live_static != span.expected_static_hash) {
+        ReportExecuteReject(ExecuteReject::Hash, span, span.expected_static_hash, live_static);
+        return reject(ExecuteReject::Hash);
     }
     const u64 live_inherited = HashInheritedPassState(regs);
     if (live_inherited != span.expected_inherited_hash) {

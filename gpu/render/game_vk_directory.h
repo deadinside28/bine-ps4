@@ -28,6 +28,9 @@ namespace GameVkDirect {
 
 inline constexpr u32 kDirectorySlots = 4096;
 inline constexpr u32 kTemplateSlots = 1024;
+/// A (vs, ps) pair usually has a handful of fixed-function variants (formats, blend, topology).
+/// The template table keeps them all so a sliced DCB can pick by the words its slice wrote.
+inline constexpr u32 kMaxTemplateVariants = 8;
 /// plan ids are 0-based: an entry without one must not be mistaken for plan 0.
 inline constexpr u32 kInvalidPlanId = ~0u;
 
@@ -48,6 +51,9 @@ struct PublishedPipeline {
     u8 vgt_shader_stages_en = 0;
     u64 vs_pgm_addr = 0;
     u64 ps_pgm_addr = 0;
+    /// The registers the pipeline's static state and a secondary's dynamic state were derived
+    /// from; a sliced DCB seeds its shadow from this.
+    PipelineRegSnapshot snapshot{};
     /// The colour write masks the pipeline was compiled with (the dynamic state its layout
     /// carries); the recorder emits them with the rest of the dynamic state.
     std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> write_masks{};
@@ -90,6 +96,11 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry);
 /// null when the pair never appeared, is ambiguous, or its state differs.
 [[nodiscard]] const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
                                                     u64 plain_static_hash) noexcept;
+/// Every distinct variant published for a (vs, ps) pair (at most kMaxTemplateVariants); 0 when
+/// the pair is unknown or overflowed. A sliced DCB filters them by the static words it wrote.
+[[nodiscard]] u32 FindCandidates(
+    u64 vs_pgm_addr, u64 ps_pgm_addr,
+    std::array<const PublishedPipeline*, kMaxTemplateVariants>& out) noexcept;
 
 /// Statistics.
 struct DirectoryCounters {

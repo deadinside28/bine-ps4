@@ -5,6 +5,7 @@
 // lock or records a command, so an answer is a pure function of the register file.
 #pragma once
 
+#include <array>
 #include <bit>
 #include <span>
 
@@ -19,6 +20,78 @@ namespace Vulkan {
 class Instance;
 
 namespace GameVkDirect {
+
+/// The register words a recorded secondary's fixed state depends on: everything HashStatics,
+/// HashInheritedPassState, HashDynamicBaseState, EmitDynamicState, FillPassTransform and
+/// BuildFormatsFromRegsImpl read, plus a few hardware holes between them. `last` is exclusive.
+/// Copying only these ranges keeps a pipeline's seed snapshot at ~1.4 KiB.
+struct SnapshotRange {
+    u32 first;
+    u32 last;
+};
+inline constexpr std::array<SnapshotRange, 18> kSnapshotRanges{{
+    {0xA000, 0xA00E}, ///< DB_RENDER_CONTROL..PA_SC_SCREEN_SCISSOR
+    {0xA010, 0xA018}, ///< DB_Z_INFO..DB_DEPTH_SLICE
+    {0xA080, 0xA083}, ///< PA_SC_WINDOW_OFFSET..PA_SC_WINDOW_SCISSOR_BR
+    {0xA08E, 0xA092}, ///< CB_TARGET_MASK..PA_SC_GENERIC_SCISSOR_BR
+    {0xA094, 0xA0D4}, ///< PA_SC_VPORT_SCISSOR_0_TL..PA_SC_VPORT_ZMAX_15
+    {0xA103, 0xA104}, ///< VGT_MULTI_PRIM_IB_RESET_INDX
+    {0xA105, 0xA10E}, ///< CB_BLEND_RED..DB_STENCILREFMASK_BF
+    {0xA10F, 0xA16F}, ///< PA_CL_VPORT_XSCALE_0..PA_CL_VPORT_ZOFFSET_15
+    {0xA1C5, 0xA1C6}, ///< SPI_SHADER_COL_FORMAT
+    {0xA1E0, 0xA1E8}, ///< CB_BLEND0_CONTROL..CB_BLEND7_CONTROL
+    {0xA200, 0xA208}, ///< DB_DEPTH_CONTROL..PA_CL_VS_OUT_CNTL
+    {0xA282, 0xA283}, ///< PA_SU_LINE_CNTL
+    {0xA292, 0xA293}, ///< PA_SC_MODE_CNTL_0
+    {0xA2A5, 0xA2A6}, ///< VGT_MULTI_PRIM_IB_RESET_EN
+    {0xA2D5, 0xA2D7}, ///< VGT_SHADER_STAGES_EN, VGT_LS_HS_CONFIG
+    {0xA2DF, 0xA2E4}, ///< PA_SU_POLY_OFFSET_DB_FMT_CNTL..BACK_OFFSET
+    {0xA318, 0xA390}, ///< CB_COLOR0_BASE..CB_COLOR7_*: targets and their views
+    {0xC242, 0xC243}, ///< VGT_PRIMITIVE_TYPE
+}};
+
+[[nodiscard]] constexpr u32 SnapshotTotalWords() noexcept {
+    u32 total = 0;
+    for (const SnapshotRange& range : kSnapshotRanges) {
+        total += range.last - range.first;
+    }
+    return total;
+}
+inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
+
+/// The exact words are packed range after range; `-1` when a word is not part of a snapshot.
+[[nodiscard]] constexpr s32 SnapshotSlotForWord(u32 word) noexcept {
+    u32 base = 0;
+    for (const SnapshotRange& range : kSnapshotRanges) {
+        if (word >= range.first && word < range.last) {
+            return s32(base + (word - range.first));
+        }
+        base += range.last - range.first;
+    }
+    return -1;
+}
+
+[[nodiscard]] constexpr bool InSnapshotRanges(u32 word) noexcept {
+    return SnapshotSlotForWord(word) >= 0;
+}
+
+/// A pipeline's fixed register state as the six state functions above read it. A sliced DCB
+/// seeds a secondary from this and overlays the words its own slice wrote.
+struct PipelineRegSnapshot {
+    std::array<u32, kSnapshotTotalWords> words{};
+};
+
+void CaptureRegSnapshot(const Gcn::Regs& regs, PipelineRegSnapshot& out) noexcept;
+/// Writes every snapshot range into `dst`; words outside the ranges keep whatever `dst` had.
+void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
+
+/// Whether every written register word that HashStatics consumes equals the snapshot's value.
+/// Address words are compared by their zero-ness only: they are inherited pass state (the same
+/// pipeline is used with different targets), and HashStatics uses them only through `bound`.
+[[nodiscard]] bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap,
+                                                 const Gcn::Regs& shadow,
+                                                 std::span<const u64> written,
+                                                 u32 written_words) noexcept;
 
 /// A fixed-function pipeline state hash over the fields GraphicsPipelineKey takes from the
 /// registers (the attachment formats/samples, blend, logic op, primitive assembly, clip and
