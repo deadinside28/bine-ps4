@@ -124,6 +124,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .allow_motion = ShaderV2::ReadyMotionWanted(),
         .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
         .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
+        .allow_formatted = ShaderV2::ReadyFormattedWanted(),
     };
     const u32 subgroup_size = ShaderV2::EffectiveSubgroupSize(info, code, profile);
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
