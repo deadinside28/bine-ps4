@@ -464,12 +464,10 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
             const u32 s = u32(*sw_stage);
             if ((key.v2_stages & (1u << s)) != 0 &&
                 ShaderV2::IsWave32ModuleKey(key.stage_hashes[s]) &&
-                instance.IsSubgroupSize32Supported(stage)) {
+                instance.CanAutoWave32(stage)) {
                 wave_info = &Pipelines::Wave32;
+                any_wave32 = true;
             }
-        }
-        if (wave_info == &Pipelines::Wave32) {
-            any_wave32 = true;
         }
         shaders.push_back({
             .pNext = wave_info,
@@ -603,7 +601,7 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
             const u32 s = u32(*sw_stage);
             if ((key.v2_stages & (1u << s)) != 0 &&
                 ShaderV2::IsWave32ModuleKey(key.stage_hashes[s]) &&
-                instance.IsSubgroupSize32Supported(stage)) {
+                instance.CanAutoWave32(stage)) {
                 wave_info = &Pipelines::Wave32;
             }
         }

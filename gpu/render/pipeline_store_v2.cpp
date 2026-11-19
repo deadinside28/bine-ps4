@@ -106,6 +106,7 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     reader.Read(pgm_hash);
     reader.Read(sw_stage);
     reader.Read(stage_state);
+    module.sw_stage = sw_stage;
     u64 made_key{};
     reader.Read(made_key);
     reader.Read(module.interp.inputs);
@@ -160,7 +161,10 @@ u32 PipelineCache::LoadShaderV2Modules() {
                 if (!PipelineStore::ParseShaderV2Module(std::move(data), loaded)) {
                     return;
                 }
-                if (loaded.wave32 && !ShaderV2::AutoWave32Enabled()) {
+                if (loaded.wave32 &&
+                    (!ShaderV2::AutoWave32Enabled() ||
+                     !ShaderV2::AutoWave32StageSupported(loaded.sw_stage) ||
+                     profile.SubgroupSize(loaded.sw_stage) == 32)) {
                     return;
                 }
                 {
@@ -177,14 +181,21 @@ u32 PipelineCache::LoadShaderV2Modules() {
                 SetObjectName(instance.GetDevice(), module,
                               fmt::format("v2_{:#018x}", loaded.key));
                 std::unique_lock lk{v2_mutex};
+                if (v2_modules.contains(loaded.key)) {
+                    instance.GetDevice().destroyShaderModule(module);
+                    return;
+                }
                 // By name, not position: the Ready fields sit between table_draw_id and
                 // elided_tcs_factors, so a tenth positional value would land in `ready`.
                 V2ProgramModule cached{module, std::move(loaded.descriptors), loaded.interp,
                                        loaded.motion, loaded.table, loaded.uses_flat_ud,
                                        loaded.upscale, loaded.table_draw_id};
                 cached.elided_tcs_factors = loaded.elided_tcs_factors;
-                cached.subgroup_size = loaded.wave32 ? 32u : 64u;
-                ShaderV2::NoteModuleSubgroupSize(loaded.key, cached.subgroup_size);
+                cached.subgroup_size =
+                    loaded.wave32 ? 32u : profile.SubgroupSize(loaded.sw_stage);
+                cached.auto_wave32 = loaded.wave32;
+                ShaderV2::NoteModuleSubgroupSize(loaded.key, cached.subgroup_size,
+                                                 cached.auto_wave32);
                 v2_modules.emplace(loaded.key, std::move(cached));
                 v2_checked.insert(loaded.key);
                 ++num_v2_modules;

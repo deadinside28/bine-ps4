@@ -1491,18 +1491,19 @@ bool AutoWave32StageSupported(u32 sw_stage) {
            ((g_auto_wave32_stage_mask.load(std::memory_order_relaxed) >> sw_stage) & 1u) != 0;
 }
 
-void NoteModuleSubgroupSize(u64 module_key, u32 subgroup_size) {
-    if (module_key == 0 || (subgroup_size != 32 && subgroup_size != 64)) {
+void NoteModuleSubgroupSize(u64 module_key, u32 subgroup_size, bool auto_wave32) {
+    if (module_key == 0 || (subgroup_size != 32 && subgroup_size != 64) || !AutoWave32Enabled()) {
         return;
     }
+    const u32 recorded = (auto_wave32 && subgroup_size == 32) ? 32u : 64u;
     bool inserted = false;
     {
         std::unique_lock lock{g_auto_wave32_mutex};
-        inserted = g_module_subgroup_sizes.try_emplace(module_key, subgroup_size).second;
+        inserted = g_module_subgroup_sizes.try_emplace(module_key, recorded).second;
     }
     if (inserted) {
         Stats& s = State();
-        if (subgroup_size == 32) {
+        if (recorded == 32u) {
             s.w32_modules.fetch_add(1, std::memory_order_relaxed);
         } else {
             s.w64_modules.fetch_add(1, std::memory_order_relaxed);
@@ -1511,7 +1512,7 @@ void NoteModuleSubgroupSize(u64 module_key, u32 subgroup_size) {
 }
 
 bool IsWave32ModuleKey(u64 module_key) {
-    if (module_key == 0) {
+    if (module_key == 0 || !AutoWave32Enabled()) {
         return false;
     }
     std::shared_lock lock{g_auto_wave32_mutex};
@@ -1519,17 +1520,19 @@ bool IsWave32ModuleKey(u64 module_key) {
     return it != g_module_subgroup_sizes.end() && it->second == 32;
 }
 
-void NoteComputeModuleSubgroupSize(u64 module_key, u64 pgm_hash, u32 subgroup_size) {
-    NoteModuleSubgroupSize(module_key, subgroup_size);
-    if (pgm_hash == 0 || (subgroup_size != 32 && subgroup_size != 64)) {
+void NoteComputeModuleSubgroupSize(u64 module_key, u64 pgm_hash, u32 subgroup_size,
+                                   bool auto_wave32) {
+    NoteModuleSubgroupSize(module_key, subgroup_size, auto_wave32);
+    if (pgm_hash == 0 || (subgroup_size != 32 && subgroup_size != 64) || !AutoWave32Enabled()) {
         return;
     }
+    const u32 recorded = (auto_wave32 && subgroup_size == 32) ? 32u : 64u;
     std::unique_lock lock{g_auto_wave32_mutex};
-    g_compute_program_subgroup_sizes[pgm_hash] = subgroup_size;
+    g_compute_program_subgroup_sizes[pgm_hash] = recorded;
 }
 
 bool IsAutoWave32ComputeProgram(u64 pgm_hash) {
-    if (pgm_hash == 0) {
+    if (pgm_hash == 0 || !AutoWave32Enabled()) {
         return false;
     }
     std::shared_lock lock{g_auto_wave32_mutex};
@@ -1538,6 +1541,9 @@ bool IsAutoWave32ComputeProgram(u64 pgm_hash) {
 }
 
 void NotePipelineSubgroupSize(bool any_wave32) {
+    if (!AutoWave32Enabled()) {
+        return;
+    }
     Stats& s = State();
     if (any_wave32) {
         s.w32_pipelines.fetch_add(1, std::memory_order_relaxed);
@@ -1547,14 +1553,14 @@ void NotePipelineSubgroupSize(bool any_wave32) {
 }
 
 void PrintAutoWave32Summary(const char* when) {
+    if (!AutoWave32Enabled()) {
+        return;
+    }
     Stats& s = State();
     const u64 mod_w32 = s.w32_modules.load(std::memory_order_relaxed);
     const u64 mod_w64 = s.w64_modules.load(std::memory_order_relaxed);
     const u64 pipe_w32 = s.w32_pipelines.load(std::memory_order_relaxed);
     const u64 pipe_w64 = s.w64_pipelines.load(std::memory_order_relaxed);
-    if (!AutoWave32Enabled() && mod_w32 == 0 && pipe_w32 == 0) {
-        return;
-    }
     std::printf("auto_wave32 (%s): modules W32=%llu W64=%llu; pipelines W32=%llu W64=%llu\n",
                 when != nullptr ? when : "exit",
                 static_cast<unsigned long long>(mod_w32),

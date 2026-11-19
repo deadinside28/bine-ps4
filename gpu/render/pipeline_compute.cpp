@@ -87,9 +87,11 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
                         permutation, is_v2_compute] {
         const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* wave_info =
             Pipelines::ComputeWaveSize(this->instance, program_hash);
+        bool auto_wave32 = false;
         if (is_v2_compute && ShaderV2::IsAutoWave32ComputeProgram(program_hash) &&
-            this->instance.IsSubgroupSize32Supported(vk::ShaderStageFlagBits::eCompute)) {
+            this->instance.CanAutoComputeWave32(program_hash)) {
             wave_info = &Pipelines::Wave32;
+            auto_wave32 = true;
         }
         const vk::ComputePipelineCreateInfo pipeline_ci{
             .flags = BbShaderStats::PipelineFlags(),
@@ -107,7 +109,7 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
         pipeline = Pipelines::Check(device.createComputePipelineUnique(cache, pipeline_ci),
                                     from_cache, "compute");
         if (is_v2_compute) {
-            ShaderV2::NotePipelineSubgroupSize(wave_info == &Pipelines::Wave32);
+            ShaderV2::NotePipelineSubgroupSize(auto_wave32);
         }
         SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_name);
         const BbShaderStats::Stage stage{program_hash, permutation, permutation,

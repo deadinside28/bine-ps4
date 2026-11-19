@@ -970,7 +970,11 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         entry.module = CompileSPV(translation.spirv, device);
         entry.descriptors = BuildDescriptors(translation.plan, compute.paged_buffer_mask);
         entry.ok = true;
-        ShaderV2::NoteComputeModuleSubgroupSize(key, info->pgm_hash, subgroup_size);
+        const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
+                                 instance.CanAutoComputeWave32(info->pgm_hash) &&
+                                 subgroup_size == 32 &&
+                                 instance.ComputeSubgroupSize(info->pgm_hash) != 32;
+        ShaderV2::NoteComputeModuleSubgroupSize(key, info->pgm_hash, subgroup_size, auto_wave32);
         SetObjectName(device, entry.module,
                       fmt::format("cs_{:016x}_v2", info->pgm_hash));
         std::printf("V2 compute: program %016llx %ux%ux%u translated (%zu words, %zu "

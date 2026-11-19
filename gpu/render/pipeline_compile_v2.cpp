@@ -181,14 +181,17 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);
     SetObjectName(device, module,
                   fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
-    const bool wave32 = subgroup_size == 32;
+    const u32 sw_stage = u32(info.sw_stage);
+    const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
+                             ShaderV2::AutoWave32StageSupported(sw_stage) &&
+                             subgroup_size == 32 && profile.SubgroupSize(sw_stage) != 32;
     // Kept for the next start; a write failure leaves the translator to run again, not the game.
-    if (!ready) PipelineStore::SaveShaderV2Module(info, u32(info.sw_stage), stage_state,
+    if (!ready) PipelineStore::SaveShaderV2Module(info, sw_stage, stage_state,
                                       std::move(generated.spirv), generated.descriptors,
                                       generated.interp, generated.motion, generated.table,
                                       generated.uses_flat_ud, generated.upscale,
                                       generated.table_draw_id, generated.elided_tcs_factors,
-                                      wave32);
+                                      auto_wave32);
     // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
     // draw state and the run's switches. An injected module is not recorded: its content comes
     // from the mod's file at run time, and an injected pipeline is never saved either.
@@ -198,9 +201,9 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     if (!ready && injection == nullptr && !multistage &&
         (info.sw_stage == Shader::SwStage::Vertex ||
          info.sw_stage == Shader::SwStage::Fragment)) {
-        PipelineStore::SaveShaderV2Input(info, u32(info.sw_stage), stage_state, vertex, fragment,
+        PipelineStore::SaveShaderV2Input(info, sw_stage, stage_state, vertex, fragment,
                                          float_modes, generated.bindless, table, code,
-                                         generated.table_draw_id, wave32);
+                                         generated.table_draw_id, auto_wave32);
     }
     V2ProgramModule compiled{module, std::move(generated.descriptors), generated.interp,
                              generated.motion, generated.table, generated.uses_flat_ud,
@@ -216,7 +219,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.ready_resources = std::move(generated.ready_resources);
     compiled.elided_tcs_factors = generated.elided_tcs_factors;
     compiled.subgroup_size = subgroup_size;
-    ShaderV2::NoteModuleSubgroupSize(key, subgroup_size);
+    compiled.auto_wave32 = auto_wave32;
+    ShaderV2::NoteModuleSubgroupSize(key, subgroup_size, auto_wave32);
     // BB_GNM_READY_CAPTURE_KEY / BB_V2_READY_DRAW_POOL: publication is not here. Translation
     // happens before the draw-time gates, and a variant published here could name a pulled stage
     // the gates then refuse. PipelineCache::ReadyModule publishes the variant that passed them.

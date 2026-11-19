@@ -125,6 +125,7 @@ constexpr u32 ShaderV2ModuleVersion = 42u;
 /// A v2 module read from or written to the cache. `key` is ShaderV2ModuleKey's value.
 struct V2Module {
     u64 key{};
+    u32 sw_stage = 0;
     std::vector<ShaderV2::DescriptorBinding> descriptors;
     std::vector<u32> spirv;
     ShaderV2::FragmentInterface interp;
