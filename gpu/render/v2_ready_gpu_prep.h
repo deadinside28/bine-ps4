@@ -40,6 +40,10 @@ struct GpuPrepDraw {
     u32 input = 0;        ///< input ring slot
     u32 row_id = 0;       ///< row id inside the arena
     u64 rows_base = 0;    ///< BDA of the arena the row id indexes
+    /// The table epoch the dispatch that built this row read. The record phase only reuses a
+    /// dispatched row while the GPU still holds that epoch: the shader's index halves are only
+    /// meaningful against the tables they were resolved from.
+    u32 table_epoch = 0;
     /// Verify: the CPU reference row (a host row reserved before the dispatch) and the lookup
     /// state it was built under. The dispatch publishes its BDA into the input record before the
     /// flush, so nothing writes that record after the command buffer may already read it.
@@ -78,22 +82,30 @@ void GpuPrepShutdown() noexcept;
 [[nodiscard]] bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multistage,
                             GpuPrepDraw& out);
 
-/// BB_V2_GPU_FLAT_PREP pass batch: a pass recorder (5a-2) prepares every draw of a pass with
-/// GpuPrepPrepare while collecting the contexts here, then calls GpuPrepBatchDispatch once
-/// before the pass opens. All rows of the batch then come from compute dispatches issued
-/// together (one per run of consecutive input slots, since the input ring may wrap inside a
-/// batch); the queued draws share the row arena base the compact pass block names. The inline
-/// recording path does not use this: it dispatches the pass's first draw itself.
+/// BB_V2_GPU_FLAT_PREP pass batch: a pass recorder prepares every draw of a pass with
+/// GpuPrepPrepare while collecting copies here, then calls GpuPrepBatchDispatch once before the
+/// pass opens. All rows of the batch then come from compute dispatches issued together (one per
+/// run of consecutive input slots, since the input ring may wrap inside a batch, and one per row
+/// arena). A single batch may mix single-stage and multi-stage draws: every entry keeps its own
+/// row shape and is dispatched against the arena that shape names. The inline recording path does
+/// not use this: it dispatches the pass's first draw itself.
 struct GpuPrepBatch {
-    bool multistage = false; ///< every queued draw uses the same row shape
     bool active = false;
     u32 count = 0;
-    std::vector<GpuPrepDraw*> draws;
+    /// Entries by value: the caller's per-pass storage (a local array, a vector that grows while
+    /// the batch is collected) never leaves a dangling pointer behind, and the dispatch fills the
+    /// copies the caller reads back.
+    std::vector<GpuPrepDraw> draws;
 };
-void GpuPrepBatchBegin(GpuPrepBatch& batch, bool multistage) noexcept;
-[[nodiscard]] bool GpuPrepBatchAdd(GpuPrepBatch& batch, GpuPrepDraw& draw) noexcept;
-/// False (and every queued draw keeps `gpu == false`, i.e. its host-row fallback) when the plan
-/// or the tables cannot be used or a row cannot be reserved. A batch is consumed either way.
+void GpuPrepBatchBegin(GpuPrepBatch& batch) noexcept;
+/// Appends a copy of `draw`; returns its index in `draws`, or ~0u when the batch is not open or
+/// the draw was not prepared (the caller then keeps that draw's host-row fallback).
+[[nodiscard]] u32 GpuPrepBatchAdd(GpuPrepBatch& batch, const GpuPrepDraw& draw) noexcept;
+/// Dispatches every entry of the longest prefix the row arenas can take now. False (and every
+/// queued draw keeps `gpu == false`, i.e. its host-row fallback) when the plan or the tables
+/// cannot be used or no row at all could be reserved. A batch is consumed either way; when a row
+/// ring fills mid-batch the reserved prefix is still dispatched and only the tail keeps
+/// `gpu == false`. No ring tick is written for an entry whose reservation failed.
 [[nodiscard]] bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer,
                                         Scheduler& scheduler);
 void GpuPrepBatchReset(GpuPrepBatch& batch) noexcept;
@@ -117,6 +129,18 @@ void GpuPrepFlushHostRow(u32 row_id, bool multistage);
 /// `wait_tick` names the previous submission that must finish before the slot is rewritten.
 [[nodiscard]] bool GpuPrepRingSlotForUnitTest(u32 cursor, u32 count, const u64* ticks,
                                               u64 current_tick, u32& slot, u64& wait_tick);
+
+/// Test hook for GpuPrepBatchDispatch's reservation loop: the longest prefix of a batch with the
+/// given row shapes that two rings (cursor/count/ticks, as Alloc sees them) can take in
+/// `current_tick`, with each prefix entry's slot written to `slots`. A refusal at entry i stops
+/// the prefix: no slot past it is chosen, the cursors stay where the last success left them and
+/// no tick is stamped for the tail. Waits are not modelled (a slot of an older tick is taken).
+[[nodiscard]] u32 GpuPrepBatchReserveForUnitTest(std::span<const bool> multistage,
+                                                 u32& single_cursor, u32 single_count,
+                                                 u64* single_ticks, u32& multi_cursor,
+                                                 u32 multi_count, u64* multi_ticks,
+                                                 u64 current_tick,
+                                                 std::span<u32> slots) noexcept;
 
 /// A deleted T#/S# clears a mirror entry without moving the table epoch; the next published
 /// pass restores the guarantee that a GPU lookup cannot miss an entry the CPU reference would

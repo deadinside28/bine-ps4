@@ -447,7 +447,8 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
 }
 
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
-                           bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx) {
+                           bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx,
+                           const V2Ready::GpuPrepDraw* pre_dispatched) {
     // BB_DRAW_SPLIT=verify: this is the record phase; everything before it (BindResources,
     // BeginRendering, the vertex/index resolves, ScaleToTarget, the motion parameters) is
     // preparation and may fill the context. The record phase must only read it. The snapshot
@@ -593,11 +594,16 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     static const bool dynamic_always = bb_env_on("BB_DYNAMIC_STATE_ALWAYS");
     const bool pass_starts = scheduler.WillBeginRendering(draw_state);
     if (ctx.gpu_prep.enabled && pipeline != nullptr && pipeline->UsesReady()) {
-        // BB_V2_GPU_FLAT_PREP must dispatch after PreparePass (the page/image/sampler tables it
-        // reads are published) and before BeginRendering: a compute dispatch inside an open
-        // render pass is invalid. A pass that only ends in the call below therefore takes the
-        // host-row fallback, as does every draw after the pass's first one.
-        if (pass_starts && !scheduler.IsRendering() && pipeline != nullptr) {
+        // A row the pass recorder dispatched in a batch before replay_one(0) stays valid for this
+        // draw whether the pass is being opened here, already open (an inline tail draw), or is
+        // the secondary capture: there is nothing left to dispatch, and an open render pass must
+        // not degrade the draw to a host row. The epoch check keeps a row whose tables moved out.
+        const bool pre_dispatched_row = pre_dispatched != nullptr && pre_dispatched->enabled &&
+                                        pre_dispatched->gpu &&
+                                        pre_dispatched->table_epoch == V2Ready::PublishedEpoch();
+        if (pre_dispatched_row) {
+            ctx.gpu_prep = *pre_dispatched;
+        } else if (pass_starts && !scheduler.IsRendering() && pipeline != nullptr) {
             if (ctx.gpu_prep.verify) {
                 // Build the CPU reference row before the dispatch publishes its input record:
                 // the record must be complete before the command buffer may read it.

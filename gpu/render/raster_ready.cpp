@@ -689,7 +689,11 @@ bool Rasterizer::PrepareVerifyReferenceRow(const Pipeline& pipeline, DrawBinding
         if (!ctx.ready_index.valid ||
             !V2Ready::IndexBlockUsable(ctx.ready_index, epoch, V2Ready::IndexGeneration())) {
             V2Ready::IndexBlock block;
-            FillReadyIndexPush(pipeline, push, epoch, &block);
+            if (FillReadyIndexPush(pipeline, push, epoch, &block)) {
+                // A matched descriptor has no mirror entry at this epoch: the reference row would
+                // name an index the shader cannot use, so the draw keeps the ordinary path.
+                return false;
+            }
             ctx.ready_index = block;
         }
         ctx.ready_index.gate_built = true;
@@ -700,7 +704,9 @@ bool Rasterizer::PrepareVerifyReferenceRow(const Pipeline& pipeline, DrawBinding
     if (multistage &&
         (!ctx.ready_aux_index.valid || ctx.ready_aux_index.epoch != epoch ||
          ctx.ready_aux_index.generation != V2Ready::IndexGeneration())) {
-        (void)FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index);
+        if (FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index)) {
+            return false;
+        }
     }
     u32 row_id = 0;
     u64 rows_base = 0;
@@ -714,6 +720,54 @@ bool Rasterizer::PrepareVerifyReferenceRow(const Pipeline& pipeline, DrawBinding
     ctx.gpu_prep.reference_snapshot =
         V2Ready::GpuPrepLookupSnapshot(buffer_cache, epoch, masks);
     return ctx.gpu_prep.reference_bda != 0;
+}
+
+bool Rasterizer::PrepareVerifyReferenceRowFor(const GraphicsPipeline& pipeline,
+                                              const Shader::Info::UdSnapshot* stages,
+                                              u32 num_stages,
+                                              std::span<const Gcn::Buffer> vsharps,
+                                              V2Ready::GpuPrepDraw& prep) {
+    // The reference row is the CPU's own answer for this draw: it must resolve the record's user
+    // data, exactly as ReplayRecordedDraw installs it for the draw, or the roots/V#s/index halves
+    // answer for whatever packet the command thread decoded last. The installation is scoped to
+    // this call: the batch runs before the pass opens and nothing may leak from it.
+    std::array<Shader::Info::UdSnapshot, Shader::Info::MaxUdSnapshots> saved{};
+    const u32 saved_stages = Shader::Info::num_ud_snapshots;
+    for (u32 i = 0; i < saved_stages && i < Shader::Info::MaxUdSnapshots; ++i) {
+        saved[i] = Shader::Info::ud_snapshots[i];
+    }
+    const auto saved_vsharps = W().packet_vsharps;
+    const u32 saved_ring_stages = W().num_ring_stages;
+    bool ok = false;
+    if (num_stages <= Shader::Info::MaxUdSnapshots) {
+        for (u32 i = 0; i < num_stages; ++i) {
+            Shader::Info::ud_snapshots[i] = stages[i];
+        }
+        Shader::Info::num_ud_snapshots = num_stages;
+        // The per-draw user data is rewritten every draw: the cached snapshot lookup must see it.
+        ++Shader::Info::ud_snapshot_epoch;
+        W().num_ring_stages = 0;
+        W().packet_vsharps = vsharps;
+        DrawBindingContext ctx;
+        ctx.gpu_prep = prep;
+        ok = PrepareVerifyReferenceRow(pipeline, ctx);
+        if (ok) {
+            prep.reference_row_id = ctx.gpu_prep.reference_row_id;
+            prep.reference_rows_base = ctx.gpu_prep.reference_rows_base;
+            prep.reference_bda = ctx.gpu_prep.reference_bda;
+            prep.reference_snapshot = ctx.gpu_prep.reference_snapshot;
+        }
+    }
+    for (u32 i = 0; i < saved_stages && i < Shader::Info::MaxUdSnapshots; ++i) {
+        Shader::Info::ud_snapshots[i] = saved[i];
+    }
+    Shader::Info::num_ud_snapshots = saved_stages;
+    // The lookup cache keys on the epoch: restoring the table without bumping would keep a cached
+    // snapshot that now points at the restored entries.
+    ++Shader::Info::ud_snapshot_epoch;
+    W().num_ring_stages = saved_ring_stages;
+    W().packet_vsharps = saved_vsharps;
+    return ok;
 }
 
 void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContext& ctx) {

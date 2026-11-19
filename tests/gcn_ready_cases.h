@@ -1567,6 +1567,57 @@ void TestReadyGpuFlatPrep() {
         Expect(!Vulkan::V2Ready::GpuPrepRingSlotForUnitTest(0, 0, ticks.data(), 8, slot, wait),
                "gpu prep ring without slots is unusable");
     }
+    // BB_V2_GPU_FLAT_PREP pass batch: entries are copies (a caller's growing storage cannot
+    // dangle them) and one batch may mix single-stage and multistage draws.
+    {
+        Vulkan::V2Ready::GpuPrepBatch batch;
+        Vulkan::V2Ready::GpuPrepBatchBegin(batch);
+        Vulkan::V2Ready::GpuPrepDraw single;
+        single.enabled = true;
+        Vulkan::V2Ready::GpuPrepDraw multi;
+        multi.enabled = true;
+        multi.multistage = true;
+        ExpectEq(Vulkan::V2Ready::GpuPrepBatchAdd(batch, single), 0u,
+                 "gpu prep batch takes a single-stage entry");
+        ExpectEq(Vulkan::V2Ready::GpuPrepBatchAdd(batch, multi), 1u,
+                 "gpu prep batch takes a multistage entry after it");
+        ExpectEq(batch.count, 2u, "gpu prep batch counts both row shapes");
+        single.row_id = 77;
+        ExpectEq(batch.draws[0].row_id, 0u, "gpu prep batch owns a copy of its entries");
+        Expect(batch.draws[1].multistage, "gpu prep batch keeps an entry's row shape");
+        Vulkan::V2Ready::GpuPrepDraw disabled;
+        ExpectEq(Vulkan::V2Ready::GpuPrepBatchAdd(batch, disabled), ~0u,
+                 "gpu prep batch refuses a draw that was not prepared");
+        Vulkan::V2Ready::GpuPrepBatchReset(batch);
+        ExpectEq(Vulkan::V2Ready::GpuPrepBatchAdd(batch, single), ~0u,
+                 "gpu prep batch refuses entries after reset");
+    }
+    // A row ring that fills mid-batch ends the reserved prefix; the reserved entries still name
+    // their slots, the tail keeps its host-row fallback and no unused tick is stamped.
+    {
+        std::array<u64, 4> single_ticks{0, 0, 0, 0};
+        std::array<u64, 2> multi_ticks{0, 0};
+        const std::array<bool, 6> shapes{false, true, true, false, true, false};
+        std::array<u32, 6> slots{};
+        slots.fill(0xDEADBEEFu);
+        u32 single_cursor = 0;
+        u32 multi_cursor = 0;
+        const u32 prefix = Vulkan::V2Ready::GpuPrepBatchReserveForUnitTest(
+            shapes, single_cursor, 4, single_ticks.data(), multi_cursor, 2, multi_ticks.data(), 9,
+            slots);
+        ExpectEq(prefix, 4u, "gpu prep batch slices at the first exhausted row ring");
+        ExpectEq(slots[0], 0u, "gpu prep batch single-stage slot 0");
+        ExpectEq(slots[1], 0u, "gpu prep batch multistage slot 0");
+        ExpectEq(slots[2], 1u, "gpu prep batch multistage slot 1");
+        ExpectEq(slots[3], 1u, "gpu prep batch single-stage slot 1");
+        ExpectEq(slots[4], 0xDEADBEEFu, "gpu prep batch leaves a tail slot unwritten");
+        ExpectEq(slots[5], 0xDEADBEEFu, "gpu prep batch leaves every tail slot unwritten");
+        ExpectEq(multi_ticks[0], 9ull, "gpu prep batch stamps a used multistage slot");
+        ExpectEq(multi_ticks[1], 9ull, "gpu prep batch stamps a used multistage slot");
+        ExpectEq(single_ticks[2], 0ull, "gpu prep batch does not stamp an unused single slot");
+        ExpectEq(single_ticks[3], 0ull, "gpu prep batch does not stamp an unused single slot");
+        ExpectEq(multi_cursor, 0u, "gpu prep batch leaves the full ring's cursor at the refusal");
+    }
 }
 
 } // namespace

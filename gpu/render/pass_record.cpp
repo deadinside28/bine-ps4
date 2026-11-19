@@ -38,6 +38,7 @@
 #include "render/ready_key_shadow.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_index_block.h"
 #include "render/vk_game_secondaries.h"
 #include "render/vk_frame_capture.h"
@@ -145,6 +146,50 @@ struct DrawEntry {
     u8 vsharp_count = 0;   ///< V#s stored for this draw (0: none to bind)
     u8 vsharp_captured = 0; ///< the snapshot is the replay's (never read the SRT again)
 };
+
+/// The record's per-stage user data for one draw, in the form
+/// Rasterizer::ReplayRecordedDraw installs before a draw. Every CPU-side decision about the draw
+/// (the verify reference row of the pre-pass batch included) must read this snapshot, never the
+/// live SRT of the packet the command thread decoded last.
+u32 BuildDrawUdSnapshots(
+    const DrawEntry& entry, const GraphicsPipeline& pipeline,
+    std::array<Shader::Info::UdSnapshot, Shader::Info::MaxUdSnapshots>& snapshots) {
+    u32 num_stages = 0;
+    for (const Shader::Info* const info : pipeline.GetStages()) {
+        if (info == nullptr || num_stages >= Shader::Info::MaxUdSnapshots) {
+            continue;
+        }
+        Shader::Info::UdSnapshot& snapshot = snapshots[num_stages++];
+        snapshot.info = info;
+        switch (info->sw_stage) {
+        case Shader::SwStage::Vertex:
+            snapshot.user_data = entry.vs_ud.data();
+            snapshot.pgm_base = entry.vs_pgm;
+            break;
+        case Shader::SwStage::Fragment:
+            snapshot.user_data = entry.ps_ud.data();
+            snapshot.pgm_base = entry.ps_pgm;
+            break;
+        case Shader::SwStage::TessellationControl:
+        case Shader::SwStage::Geometry:
+            snapshot.user_data = entry.aux_ud[0].data();
+            snapshot.pgm_base = entry.aux_pgm[0];
+            break;
+        case Shader::SwStage::TessellationEval:
+            snapshot.user_data = entry.aux_ud[1].data();
+            snapshot.pgm_base = entry.aux_pgm[1];
+            break;
+        default:
+            snapshot.user_data = entry.ps_ud.data();
+            snapshot.pgm_base = 0;
+            break;
+        }
+        snapshot.user_data_size = 16;
+        snapshot.flat = snapshot.user_data;
+        snapshot.flat_size = 0;
+    }
+    return num_stages;
+}
 
 struct PassSlot {
     u64 number = 0;
@@ -1186,6 +1231,100 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
     static std::atomic<u64> replay_epoch{1ull << 62};
     u64 dyn_epoch = replay_epoch.fetch_add(1, std::memory_order_relaxed);
     u32 replayed = 0;
+    // BB_V2_GPU_FLAT_PREP: prepare and dispatch every Ready draw's row of this pass before its
+    // opening draw opens the render pass. Each draw then reads its device-local row whether it is
+    // replayed inline on the primary or recorded into the BB_VK_GAME_SECONDARIES capture (a
+    // secondary cannot hold a compute dispatch or its barriers); without this batch every draw
+    // after the opening one would build a host row at the record phase.
+    thread_local V2Ready::GpuPrepBatch tls_prep_batch;
+    thread_local std::vector<u32> tls_prep_index;
+    V2Ready::GpuPrepBatch& prep_batch = tls_prep_batch;
+    std::vector<u32>& prep_index = tls_prep_index;
+    bool prep_ran = false;
+    const bool prep_wanted = V2Ready::GpuFlatPrepUsable() && !light && limit > 0 &&
+                             !scheduler.IsRendering() && !scheduler.PreludeOpen() &&
+                             !scheduler.InSecondary() && !scheduler.InStream() &&
+                             !scheduler.SecondaryAborted();
+    if (prep_wanted) {
+        // The compute shader reads the Ready Set 2 tables; publish what is pending before any
+        // draw of the pass is recorded (the caller only reaches this with no pass open, so the
+        // prepare's dispatches and barriers cannot land inside one).
+        (void)V2Ready::PreparePass(rasterizer);
+        if (!scheduler.SecondaryAborted() && !V2Ready::HasPendingWork() &&
+            !V2Ready::NeedsEpochSync()) {
+            V2Ready::GpuPrepBatchBegin(prep_batch);
+            prep_index.assign(limit, ~0u);
+            const bool verify = ShaderV2::ReadyGpuFlatPrepVerify();
+            const u32 page_shift = rasterizer.GetPipelineCache().GetProfile().sparse_page_shift;
+            for (u32 d = 0; d < limit; ++d) {
+                const DrawEntry& entry = pass->draws[d];
+                const auto* pipeline =
+                    reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
+                if (pipeline == nullptr || !pipeline->UsesReady() ||
+                    entry.index_epoch != V2Ready::PublishedEpoch() ||
+                    !ReplayableStages(*pipeline)) {
+                    // Not a draw this path may prepare: it keeps the ordinary record, exactly as
+                    // a draw the admission refused at draw time would.
+                    continue;
+                }
+                // The record's user data, not the live stage tables: the replay must not read the
+                // game's SRT for a skipped draw (the same rule the V# snapshot follows).
+                std::array<u32, 16> vs_ud{};
+                std::array<u32, 16> ps_ud{};
+                std::array<std::array<u32, 16>, 3> aux_ud{};
+                std::copy_n(entry.vs_ud.begin(), vs_ud.size(), vs_ud.begin());
+                std::copy_n(entry.ps_ud.begin(), ps_ud.size(), ps_ud.begin());
+                // HS and GS never coexist and both live in aux_ud[0] of the record; the hardware
+                // VS serving as DS is aux_ud[1]. This is the mapping the replay's ud snapshots
+                // use below, keyed by ReadyAuxSlot* for the compute plan.
+                aux_ud[Shader::AbiV2::ReadyAuxSlotHull] = entry.aux_ud[0];
+                aux_ud[Shader::AbiV2::ReadyAuxSlotDomain] = entry.aux_ud[1];
+                aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry] = entry.aux_ud[0];
+                V2Ready::GpuPrepDraw prep;
+                if (!V2Ready::GpuPrepPrepare(rasterizer, *pipeline, vs_ud, ps_ud, aux_ud,
+                                             V2Ready::PublishedEpoch(),
+                                             V2Ready::PublishedTableMasks(), page_shift, verify,
+                                             prep)) {
+                    continue;
+                }
+                if (verify) {
+                    // The compute shader compares each row against the CPU's; the reference row
+                    // must exist before the dispatch publishes its input record. The CPU builds
+                    // it from the record's user data and V# snapshot, exactly as the replay of
+                    // this draw would: the live stage tables belong to another packet by now.
+                    std::array<Shader::Info::UdSnapshot, Shader::Info::MaxUdSnapshots> snapshots{};
+                    const u32 num_stages = BuildDrawUdSnapshots(entry, *pipeline, snapshots);
+                    std::span<const Gcn::Buffer> vsharps{};
+                    if (entry.vsharp_count != 0) {
+                        const size_t begin = entry.vsharp_begin;
+                        if (begin + entry.vsharp_count > pass->vsharps.size()) {
+                            continue; // the V# snapshot is gone: the replay cannot use this draw
+                        }
+                        vsharps = std::span<const Gcn::Buffer>{pass->vsharps.data() + begin,
+                                                               entry.vsharp_count};
+                    }
+                    if (!rasterizer.PrepareVerifyReferenceRowFor(*pipeline, snapshots.data(),
+                                                                 num_stages, vsharps, prep)) {
+                        // A matched descriptor without a mirror entry, or a row the CPU cannot
+                        // build: the ordinary record path takes the draw (and its non-Ready twin
+                        // when the index gate refuses it); the batch must not dispatch a row the
+                        // shader would verify against nothing.
+                        continue;
+                    }
+                }
+                const u32 index = V2Ready::GpuPrepBatchAdd(prep_batch, prep);
+                if (index != ~0u) {
+                    prep_index[d] = index;
+                }
+            }
+            if (!prep_batch.draws.empty()) {
+                // A prefix the row arena cannot hold is dispatched all the same; its tail keeps
+                // gpu == false and falls back to a host row at the record phase.
+                (void)V2Ready::GpuPrepBatchDispatch(prep_batch, rasterizer, scheduler);
+            }
+            prep_ran = true;
+        }
+    }
     // BB_VK_GAME_SECONDARIES: the pass's opening draw resolves the render targets and begins the
     // pass on the primary; every later draw of the pass may be recorded into one native
     // secondary command buffer. Nothing is declared on the primary's opening pass: Vulkan 1.3
@@ -1260,40 +1399,7 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
             regs.index_base_address.base_addr_hi = u8(entry.index_addr >> 32);
         }
         std::array<Shader::Info::UdSnapshot, Shader::Info::MaxUdSnapshots> snapshots{};
-        u32 num_stages = 0;
-        for (const Shader::Info* const info : pipeline->GetStages()) {
-            if (info == nullptr) {
-                continue;
-            }
-            Shader::Info::UdSnapshot& snapshot = snapshots[num_stages++];
-            snapshot.info = info;
-            switch (info->sw_stage) {
-            case Shader::SwStage::Vertex:
-                snapshot.user_data = entry.vs_ud.data();
-                snapshot.pgm_base = entry.vs_pgm;
-                break;
-            case Shader::SwStage::Fragment:
-                snapshot.user_data = entry.ps_ud.data();
-                snapshot.pgm_base = entry.ps_pgm;
-                break;
-            case Shader::SwStage::TessellationControl:
-            case Shader::SwStage::Geometry:
-                snapshot.user_data = entry.aux_ud[0].data();
-                snapshot.pgm_base = entry.aux_pgm[0];
-                break;
-            case Shader::SwStage::TessellationEval:
-                snapshot.user_data = entry.aux_ud[1].data();
-                snapshot.pgm_base = entry.aux_pgm[1];
-                break;
-            default:
-                snapshot.user_data = entry.ps_ud.data();
-                snapshot.pgm_base = 0;
-                break;
-            }
-            snapshot.user_data_size = 16;
-            snapshot.flat = snapshot.user_data;
-            snapshot.flat_size = 0;
-        }
+        const u32 num_stages = BuildDrawUdSnapshots(entry, *pipeline, snapshots);
         // BB_PASS_RECORD_VSHARP: the draw's V#s were read when the record was built; the worker
         // installs them as the packet's V#s instead of reading the game's SRT (issue #44).
         std::span<const Gcn::Buffer> vsharps{};
@@ -1305,11 +1411,18 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
             vsharps = std::span<const Gcn::Buffer>{pass->vsharps.data() + begin,
                                                    entry.vsharp_count};
         }
+        // BB_V2_GPU_FLAT_PREP: the row the pass batch dispatched before the pass opened. A draw
+        // outside the batch (or one whose reservation failed) passes null and keeps the old path
+        // (an opening draw's own dispatch, or a host row inside an open pass).
+        const Vulkan::V2Ready::GpuPrepDraw* pre_dispatched = nullptr;
+        if (prep_ran && prep_index[d] != ~0u) {
+            pre_dispatched = &prep_batch.draws[prep_index[d]];
+        }
         rasterizer.ReplayRecordedDraw(pipeline, snapshots.data(), num_stages, index_ptr,
                                       entry.op == 0x27 || entry.op == 0x35,
                                       entry.op == 0x35 ? entry.index_offset : 0,
                                       entry.ready_inv_epoch, entry.ready_req_seq, dyn_epoch,
-                                      light, vsharps);
+                                      light, vsharps, pre_dispatched);
         return true;
     };
     if (limit != 0 && replay_one(0)) {

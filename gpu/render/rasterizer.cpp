@@ -370,7 +370,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset, u64 ready_inv_epoch,
                             u64 ready_req_seq,
-                            const Vulkan::V2Ready::IndexBlock* ready_index) {
+                            const Vulkan::V2Ready::IndexBlock* ready_index,
+                            const Vulkan::V2Ready::GpuPrepDraw* pre_dispatched) {
     // BB_SECTIONS: per-phase TSC ticks of this Ready draw; the total is published unless the
     // draw falls back off the Ready path below.
     V2Ready::DrawPhases ready_cpu{V2Ready::CpuB,
@@ -756,8 +757,23 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // hash lookup that was cleared with it (verify miss). The gate walks the descriptors here,
     // in the prepare phase, and parks the block for the record phase; a miss takes the plain
     // twin before BindResources prepares this draw's bindings.
+    // BB_V2_GPU_FLAT_PREP: the pass recorder already prepared this draw and dispatched its row
+    // in a batch before the pass opened. A row dispatched under a table epoch the GPU no longer
+    // holds is stale: fall back to the ordinary gate (which prepares a fresh row or a host row)
+    // instead of letting the shader use indices resolved against the old tables.
+    const bool pre_gpu = pre_dispatched != nullptr && pre_dispatched->enabled &&
+                         pre_dispatched->gpu && pipeline->UsesReady() &&
+                         pre_dispatched->table_epoch == Vulkan::V2Ready::PublishedEpoch();
     ctx.gpu_prep = {};
-    if (pipeline->UsesReady() && !GateReadyIndex(*pipeline, ctx)) {
+    if (pre_gpu) {
+        ctx.gpu_prep = *pre_dispatched;
+        // No gate walk here: in production the compute shader resolved the row's T#/S#, and the
+        // record phase must not repeat the CPU descent. Verify still answers its own question
+        // from the CPU inside RecordReadyBindings, against the reference row built before the
+        // batch dispatch; the packet's admission block is kept for it when still current.
+        ctx.ready_flat_row = {};
+        ctx.ready_aux_index = {};
+    } else if (pipeline->UsesReady() && !GateReadyIndex(*pipeline, ctx)) {
         V2ReadyCensus::NoteRecordFallback("index_missing");
         if (use_non_ready_twin()) {
             V2Ready::NoteRecordFallback();
@@ -1075,7 +1091,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
     BeginDraw(pipeline, state, is_indexed,
-              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx);
+              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx,
+              pre_dispatched);
     // BB_VK_GAME_SECONDARIES: the bind that BeginDraw records can itself refuse the capture (an
     // indirect argument guard, an ordered task). The census and the draw below belong to a live
     // capture only; a dropped draw must leave the bindings to the inline replay.

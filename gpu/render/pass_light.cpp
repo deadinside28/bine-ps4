@@ -428,7 +428,8 @@ bool Rasterizer::PassLightWants(PassLight::Refusal& refusal, const GraphicsPipel
 void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
                            bool is_indexed, u32 index_offset, u64 ready_inv_epoch,
                            u64 ready_req_seq,
-                           const Vulkan::V2Ready::IndexBlock* ready_index) {
+                           const Vulkan::V2Ready::IndexBlock* ready_index,
+                           const Vulkan::V2Ready::GpuPrepDraw* pre_dispatched) {
     PassLight::Refusal refusal = PassLight::Refusal::Off;
     if (PassLightWants(refusal, pipeline, ready_inv_epoch, ready_req_seq)) {
         PassLight::tls.active = true;
@@ -439,7 +440,7 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
         }
         const u64 started = __rdtsc();
         DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
-                   ready_index);
+                   ready_index, pre_dispatched);
         PassLight::counters.light_ticks.fetch_add(__rdtsc() - started,
                                                    std::memory_order_relaxed);
         PassLight::counters.light_samples.fetch_add(1, std::memory_order_relaxed);
@@ -452,7 +453,7 @@ void Rasterizer::DrawLight(const GraphicsPipeline* pipeline, const PreparedDraw*
     ResetLightVertexMemo();
     const u64 started = __rdtsc();
     DrawRecord(pipeline, prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
-               ready_index);
+               ready_index, pre_dispatched);
     PassLight::counters.normal_ticks.fetch_add(__rdtsc() - started, std::memory_order_relaxed);
     PassLight::counters.normal_samples.fetch_add(1, std::memory_order_relaxed);
 }
@@ -462,7 +463,8 @@ void Rasterizer::ReplayRecordedDraw(const GraphicsPipeline* pipeline,
                                     const Vulkan::V2Ready::IndexBlock* index, bool is_indexed,
                                     u32 index_offset, u64 ready_inv_epoch, u64 ready_req_seq,
                                     u64 dyn_epoch, bool light,
-                                    std::span<const Gcn::Buffer> vsharps) {
+                                    std::span<const Gcn::Buffer> vsharps,
+                                    const Vulkan::V2Ready::GpuPrepDraw* pre_dispatched) {
     ASSERT(num_stages <= Shader::Info::MaxUdSnapshots);
     for (u32 i = 0; i < num_stages; ++i) {
         Shader::Info::ud_snapshots[i] = stages[i];
@@ -479,10 +481,10 @@ void Rasterizer::ReplayRecordedDraw(const GraphicsPipeline* pipeline,
     if (light) {
         PassLight::NoteDraw(true);
         DrawLight(pipeline, nullptr, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
-                  index);
+                  index, pre_dispatched);
     } else {
         DrawRecord(pipeline, nullptr, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
-                   index);
+                   index, pre_dispatched);
     }
     W().packet_vsharps = {};
 }
