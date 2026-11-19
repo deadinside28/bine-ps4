@@ -221,9 +221,18 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     // instead of letting the last published entry win.
     std::array<u32, MaxShaderStages> chosen{};
     std::array<bool, MaxShaderStages> has_chosen{};
-    bool any_motion = false;
+    // The slot lists every variant admitted for the program, the motion one and the plain one
+    // alike, so a flag on one entry does not make the draw a motion draw. The vertex stage decides
+    // (a G-buffer vertex program is motion or not as a whole): only motion entries there name a
+    // motion draw; both kinds leave it unknown, and the draw stays out of the light replay.
+    u32 vs_motion = 0, vs_plain = 0, other_motion = 0;
     for (u32 i = 0; i < stage_count; ++i) {
-        any_motion |= (stages[i].flags & BbGnmReady::kStageMotion) != 0;
+        const bool entry_motion = (stages[i].flags & BbGnmReady::kStageMotion) != 0;
+        if (stages[i].sw_stage == u32(Shader::SwStage::Vertex)) {
+            ++(entry_motion ? vs_motion : vs_plain);
+        } else {
+            other_motion += entry_motion;
+        }
         const u32 sw_stage = stages[i].sw_stage;
         if (sw_stage >= MaxShaderStages) {
             continue;
@@ -237,11 +246,16 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
             has_chosen[sw_stage] = true;
         }
     }
+    const bool any_motion = vs_motion != 0 && vs_plain == 0;
+    out.motion_unknown = (vs_motion != 0 && vs_plain != 0) || (vs_motion + vs_plain == 0 && other_motion != 0);
     // The mask and the target are filled below, once the register targets are known.
-    if (any_motion) {
+    if (any_motion || out.motion_unknown) {
         out.key.motion_vectors = 1;
     }
-    const u32 conditions = ConditionsOfDraw(draw);
+    // A motion draw names the motion variant of its programs: the publication keeps the motion and
+    // the plain variant of one program apart, and the plain one would give another stage hash.
+    const u32 conditions =
+        ConditionsOfDraw(draw) | (any_motion ? BbGnmReady::kChosenMotion : 0u);
     std::array<bool, MaxShaderStages> from_publication{};
     for (u32 sw_stage = 0; sw_stage < MaxShaderStages; ++sw_stage) {
         if (!has_chosen[sw_stage]) {

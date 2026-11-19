@@ -400,7 +400,10 @@ u8 PlainRefusalOf(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, bo
     // them, the light recorder does. With BB_PASS_RECORD_MOTION the replay takes them: stage B
     // draws such a draw on the ordinary recorder, which selects the motion attachment itself and
     // binds the pass's jitter buffer, so no stage A state is lost by skipping it.
-    return key.key.motion_vectors != 0 && !allow_motion ? PlainMotion : PlainOk;
+    // A draw the record cannot tell as motion or plain (motion_unknown) is refused either way:
+    // its pipeline key would be a guess.
+    return key.key.motion_vectors != 0 && (!allow_motion || key.motion_unknown) ? PlainMotion
+                                                                                : PlainOk;
 }
 
 /// The replay installs the recorded user data for the vertex, fragment, and (when
