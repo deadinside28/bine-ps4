@@ -1,0 +1,472 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// BB_GAME_VK_DIRECT: the pure functions the game threads and the GPU thread share (state hashes,
+// attachment formats, the known-register checks), the lock-free directory and its seqlock, and
+// the no-op behaviour of the prep arena and the PM4 hooks without an Instance. No Vulkan device.
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "gcn/regs.h"
+#include "render/game_vk_directory.h"
+#include "render/game_vk_prep_arena.h"
+#include "render/game_vk_recorder.h"
+#include "render/game_vk_state.h"
+
+namespace GVK = Vulkan::GameVkDirect;
+
+namespace {
+
+int failures = 0;
+
+void Check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+constexpr u32 kKnownWords = (Gcn::Regs::NumRegs + 63) / 64;
+
+void ClearKnownBit(std::array<u64, kKnownWords>& known, u32 word) {
+    known[word / 64] &= ~(u64{1} << (word % 64));
+}
+
+/// The device queries BuildFormatsFromRegsImpl and FillPipelineRenderingFormatsImpl ask.
+struct MockInstance {
+    vk::SampleCountFlags samples = vk::SampleCountFlagBits::e1 | vk::SampleCountFlagBits::e2 |
+                                   vk::SampleCountFlagBits::e4 | vk::SampleCountFlagBits::e8;
+    bool mixed_depth_samples = true;
+
+    [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,
+                                                vk::FormatFeatureFlags2) const {
+        return format;
+    }
+    [[nodiscard]] bool IsFormatSupported(vk::Format, vk::FormatFeatureFlags2) const {
+        return true;
+    }
+    [[nodiscard]] vk::SampleCountFlags GetColorSampleCounts() const {
+        return samples;
+    }
+    [[nodiscard]] vk::SampleCountFlags GetDepthSampleCounts() const {
+        return samples;
+    }
+    [[nodiscard]] bool IsMixedDepthSamplesSupported() const {
+        return mixed_depth_samples;
+    }
+};
+
+void TestStaticHashes() {
+    Gcn::Regs regs;
+    regs.SetDefaults();
+    regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::Vs;
+    regs.vs_program.address = 0x10;
+    regs.ps_program.address = 0x20;
+    const u32 prim = u32(Gcn::PrimitiveType::TriangleList);
+    const u64 statics = GVK::HashGamePipelineStaticState(regs, prim);
+    const u64 plain = GVK::HashGamePipelineStaticStateNoFormats(regs, prim);
+    const u64 inherited = GVK::HashInheritedPassState(regs);
+    const u64 dynamic = GVK::HashDynamicBaseState(regs);
+    Check(statics != plain, "the formats change the static hash");
+
+    const auto changed = [&] {
+        Gcn::Regs copy;
+        std::memcpy(&copy, &regs, sizeof(regs));
+        return copy;
+    };
+
+    // The user data of a program is part of the draw's push constants, not of the pipeline.
+    Gcn::Regs user_data = changed();
+    user_data.vs_program.user_data[0] ^= 0xFFFFFFFFu;
+    user_data.ps_program.user_data[7] = 0xDEADBEEFu;
+    Check(GVK::HashGamePipelineStaticState(user_data, prim) == statics,
+          "vs/ps user data does not change the static hash");
+    Check(GVK::HashGamePipelineStaticStateNoFormats(user_data, prim) == plain,
+          "user data does not change the no-formats hash");
+    Check(GVK::HashInheritedPassState(user_data) == inherited,
+          "user data does not change the inherited pass hash");
+    Check(GVK::HashDynamicBaseState(user_data) == dynamic,
+          "user data does not change the dynamic base hash");
+
+    // CB_BLEND0_CONTROL is baked into the pipeline.
+    Gcn::Regs blend = changed();
+    blend.reg_array[0xA1E0] ^= 1;
+    Check(GVK::HashGamePipelineStaticState(blend, prim) != statics,
+          "blend_control changes the static hash");
+    Check(GVK::HashGamePipelineStaticStateNoFormats(blend, prim) != plain,
+          "blend_control changes the no-formats hash");
+    Check(GVK::HashInheritedPassState(blend) == inherited,
+          "blend_control is not inherited pass state");
+
+    // DB_DEPTH_CONTROL is emitted per draw; it is not a pipeline static.
+    Gcn::Regs depth = changed();
+    depth.reg_array[0xA200] ^= 1;
+    Check(GVK::HashGamePipelineStaticState(depth, prim) == statics,
+          "depth_control is not a static hash input");
+    Check(GVK::HashInheritedPassState(depth) == inherited,
+          "depth_control is not inherited pass state");
+    Check(GVK::HashDynamicBaseState(depth) != dynamic,
+          "depth_control changes the dynamic base hash");
+
+    // DB_RENDER_CONTROL names the clear bits EmitDynamicState reads.
+    Gcn::Regs render_control = changed();
+    render_control.reg_array[0xA000] ^= 1;
+    Check(GVK::HashGamePipelineStaticState(render_control, prim) == statics,
+          "depth_render_control is not a static hash input");
+    Check(GVK::HashInheritedPassState(render_control) == inherited,
+          "depth_render_control is not inherited pass state");
+    Check(GVK::HashDynamicBaseState(render_control) != dynamic,
+          "depth_render_control changes the dynamic base hash");
+
+    // CB_TARGET_MASK selects the attachments: formats are static, the mask is inherited state.
+    Gcn::Regs mask = changed();
+    mask.color_target_mask.raw ^= 0xF;
+    Check(GVK::HashGamePipelineStaticState(mask, prim) != statics,
+          "color_target_mask changes the static hash");
+    Check(GVK::HashGamePipelineStaticStateNoFormats(mask, prim) == plain,
+          "color_target_mask is not part of the no-formats hash");
+    Check(GVK::HashInheritedPassState(mask) != inherited,
+          "color_target_mask changes the inherited pass hash");
+    Check(GVK::HashDynamicBaseState(mask) == dynamic,
+          "color_target_mask is not dynamic base state");
+
+    // PA_CL_VPORT_xSCALE is dynamic state the secondary emits itself.
+    Gcn::Regs viewport = changed();
+    viewport.viewports[0].xscale = 1.0f;
+    viewport.viewports[0].xoffset = 2.0f;
+    Check(GVK::HashGamePipelineStaticState(viewport, prim) == statics,
+          "viewports do not change the static hash");
+    Check(GVK::HashInheritedPassState(viewport) == inherited,
+          "viewports do not change the inherited pass hash");
+    Check(GVK::HashDynamicBaseState(viewport) != dynamic,
+          "viewports change the dynamic base hash");
+
+    // The target address is pass identity, not pipeline state.
+    Gcn::Regs target = changed();
+    target.color_control.mode = Gcn::ColorControl::OperationMode::Normal;
+    target.color_buffers[0].base_address = 0x1234;
+    target.color_buffers[0].info.format = u32(Gcn::DataFormat::Format8_8_8_8);
+    Check(GVK::HashInheritedPassState(target) != inherited,
+          "a colour target address changes the inherited pass hash");
+}
+
+/// The attachment formats BuildFormatsFromRegsImpl derives must be the ones the same registers
+/// give FillPipelineRenderingFormatsImpl through a GraphicsPipelineKey.
+void TestFormatsMatchKey() {
+    const MockInstance instance;
+    Gcn::Regs regs;
+    regs.SetDefaults();
+    regs.color_control.mode = Gcn::ColorControl::OperationMode::Normal;
+    regs.color_target_mask.raw = 0xFF;
+    regs.color_shader_mask.raw = 0xFF;
+    for (u32 i = 0; i < 2; ++i) {
+        regs.color_buffers[i].base_address = 0x100 + i;
+        regs.color_buffers[i].info.format = u32(Gcn::DataFormat::Format8_8_8_8);
+        regs.color_buffers[i].info.number_type = u32(Gcn::NumberFormat::Unorm);
+        regs.color_buffers[i].attrib.num_fragments_log2 = 2; // 4 samples
+        regs.color_buffers[i].pitch.tile_max = 0xFF;
+        regs.color_buffers[i].slice.tile_max = 0xFF;
+    }
+    regs.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    regs.depth_buffer.z_info.num_samples = 2; // 4 samples
+    regs.depth_buffer.z_read_base = 0x1000;
+    regs.depth_buffer.stencil_info.format = Gcn::DepthBuffer::StencilFormat::Stencil8;
+    regs.depth_buffer.stencil_read_base = 0x2000;
+    regs.depth_buffer.depth_size.pitch_tile_max = 0xFF;
+    regs.depth_buffer.depth_size.height_tile_max = 0xFF;
+
+    Vulkan::PipelineRenderingFormats from_regs;
+    const bool ok = GVK::BuildFormatsFromRegsImpl(instance, regs, from_regs);
+    Check(ok, "the registers name attachments");
+
+    Vulkan::GraphicsPipelineKey key;
+    key.num_color_attachments = 2;
+    for (u32 i = 0; i < 2; ++i) {
+        key.color_buffers[i].data_format = regs.color_buffers[i].GetDataFmt();
+        key.color_buffers[i].num_format = regs.color_buffers[i].GetNumberFmt();
+        key.color_samples[i] = u8(regs.color_buffers[i].NumSamples());
+    }
+    key.depth_samples = u8(regs.depth_buffer.NumSamples());
+    key.num_samples = key.depth_samples;
+    for (const u8 samples : key.color_samples) {
+        key.num_samples = std::max(key.num_samples, samples);
+    }
+    key.z_format = regs.depth_buffer.z_info.format;
+    key.stencil_format = regs.depth_buffer.stencil_info.format;
+    Vulkan::PipelineRenderingFormats from_key;
+    Vulkan::FillPipelineRenderingFormatsImpl(instance, key, from_key);
+
+    Check(GVK::SameRenderingFormats(from_regs, from_key),
+          "BuildFormatsFromRegsImpl matches GraphicsPipelineKey");
+    Check(GVK::HashRenderingFormats(from_regs) == GVK::HashRenderingFormats(from_key),
+          "the formats hash matches the key's formats");
+    Check(from_regs.num_color_attachments == 2, "two colour attachments");
+    Check(from_regs.rasterization_samples == vk::SampleCountFlagBits::e4, "four samples");
+    Check(from_regs.depth_format != vk::Format::eUndefined, "a depth format");
+    Check(from_regs.stencil_format != vk::Format::eUndefined, "a stencil format");
+    Check(from_regs.sample_counts.colorAttachmentCount == 2, "the AMD chain names both colours");
+    Check(from_regs.sample_counts.depthStencilAttachmentSamples ==
+              vk::SampleCountFlagBits::e4,
+          "the depth samples reach the chain");
+
+    // Every field the hash covers moves it.
+    Vulkan::PipelineRenderingFormats other = from_regs;
+    other.color_formats[0] = vk::Format::eR16G16B16A16Sfloat;
+    Check(GVK::HashRenderingFormats(other) != GVK::HashRenderingFormats(from_regs),
+          "a colour format changes the formats hash");
+    other = from_regs;
+    other.color_samples[1] = vk::SampleCountFlagBits::e2;
+    Check(GVK::HashRenderingFormats(other) != GVK::HashRenderingFormats(from_regs),
+          "a per-attachment sample count changes the formats hash");
+    other = from_regs;
+    other.depth_format = vk::Format::eD16Unorm;
+    Check(GVK::HashRenderingFormats(other) != GVK::HashRenderingFormats(from_regs),
+          "a depth format changes the formats hash");
+    other = from_regs;
+    other.stencil_format = vk::Format::eUndefined;
+    Check(GVK::HashRenderingFormats(other) != GVK::HashRenderingFormats(from_regs),
+          "a stencil format changes the formats hash");
+    other = from_regs;
+    other.rasterization_samples = vk::SampleCountFlagBits::e2;
+    Check(GVK::HashRenderingFormats(other) != GVK::HashRenderingFormats(from_regs),
+          "the rasterization samples change the formats hash");
+    other = from_regs;
+    other.num_color_attachments = 1;
+    Check(GVK::HashRenderingFormats(other) != GVK::HashRenderingFormats(from_regs),
+          "the attachment count changes the formats hash");
+
+    // No attachment at all is a refusal, not an empty pass.
+    Gcn::Regs empty;
+    empty.SetDefaults();
+    Vulkan::PipelineRenderingFormats none;
+    Check(!GVK::BuildFormatsFromRegsImpl(instance, empty, none),
+          "registers without a target name no pass");
+}
+
+void TestKnownState() {
+    std::array<u64, kKnownWords> known{};
+    Check(!GVK::DynamicStateKnown(known, Gcn::Regs::NumRegs), "an empty file is unknown");
+    Check(!GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, false), "no draw state is known");
+
+    known.fill(~0ull);
+    Check(GVK::DynamicStateKnown(known, Gcn::Regs::NumRegs), "the full file is known");
+    Check(GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, false), "an unindexed draw is ready");
+    Check(GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, true), "an indexed draw is ready");
+
+    // A word inside a required range: DB_RENDER_CONTROL is read by the dynamic state emitter.
+    ClearKnownBit(known, 0xA000);
+    Check(!GVK::DynamicStateKnown(known, Gcn::Regs::NumRegs),
+          "a missing DB_RENDER_CONTROL refuses the dynamic state");
+    known.fill(~0ull);
+
+    // An unused word between the ranges must not matter.
+    ClearKnownBit(known, 0xA001);
+    Check(GVK::DynamicStateKnown(known, Gcn::Regs::NumRegs),
+          "a hole outside the ranges does not matter");
+
+    // A truncated view of the file cannot claim a word past its end.
+    Check(!GVK::DynamicStateKnown(known, 0xA000), "a truncated file is unknown");
+
+    // VGT_INDX_OFFSET and VGT_NUM_INSTANCES gate every draw; the index buffer only indexed ones.
+    known.fill(~0ull);
+    ClearKnownBit(known, 0xA102);
+    Check(!GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, false),
+          "a missing VGT_INDX_OFFSET refuses the draw");
+    known.fill(~0ull);
+    ClearKnownBit(known, Gcn::Regs::UconfigRegWordOffset + 0x24D);
+    Check(!GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, false),
+          "a missing num_instances word refuses the draw");
+    known.fill(~0ull);
+    ClearKnownBit(known, 0xA1F9);
+    Check(!GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, true),
+          "a missing index base refuses an indexed draw");
+    Check(GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, false),
+          "an unindexed draw does not need the index base");
+    known.fill(~0ull);
+    ClearKnownBit(known, 0xA29F);
+    Check(!GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, true),
+          "a missing index type refuses an indexed draw");
+    Check(GVK::DrawStateKnown(known, Gcn::Regs::NumRegs, false),
+          "an unindexed draw does not need the index type");
+}
+
+std::unique_ptr<GVK::PublishedPipeline> MakeEntry(u64 vs, u64 ps, u64 static_hash, u64 plain,
+                                                  u64 formats_hash, u64 inherited, u64 dynamic,
+                                                  bool eligible) {
+    auto entry = std::make_unique<GVK::PublishedPipeline>();
+    entry->vs_pgm_addr = vs;
+    entry->ps_pgm_addr = ps;
+    entry->static_regs_hash = static_hash;
+    entry->plain_static_hash = plain;
+    entry->formats_hash = formats_hash;
+    entry->inherited_state_hash = inherited;
+    entry->dynamic_base_hash = dynamic;
+    entry->eligible = eligible;
+    return entry;
+}
+
+void TestDirectory() {
+    GVK::Initialize();
+
+    constexpr u64 vs_a = 0x10000;
+    constexpr u64 ps_a = 0x20000;
+    auto first = MakeEntry(vs_a, ps_a, 0xAA, 0xBB, 0x11, 0x21, 0x31, true);
+    const GVK::PublishedPipeline* const first_raw = first.get();
+    GVK::PublishPipeline(std::move(first));
+
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA) == first_raw, "the exact key finds its pipeline");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAC) == nullptr, "another static hash misses");
+    Check(GVK::FindTemplate(vs_a, ps_a, 0xBB) == first_raw, "the template matches its plain hash");
+    Check(GVK::FindTemplate(vs_a, ps_a, 0xBC) == nullptr,
+          "the template refuses a different plain hash");
+
+    // A second static state for the same programs: both exact entries stay reachable, the
+    // template pair is no longer a unique answer.
+    const GVK::DirectoryCounters before_conflict = GVK::GetDirectoryCounters();
+    auto second = MakeEntry(vs_a, ps_a, 0xCC, 0xDD, 0x12, 0x22, 0x32, true);
+    const GVK::PublishedPipeline* const second_raw = second.get();
+    GVK::PublishPipeline(std::move(second));
+    const GVK::DirectoryCounters after_conflict = GVK::GetDirectoryCounters();
+    Check(after_conflict.ambiguous == before_conflict.ambiguous + 1,
+          "a conflicting template marks the pair ambiguous");
+    Check(GVK::FindTemplate(vs_a, ps_a, 0xBB) == nullptr,
+          "an ambiguous template is not returned");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA) == first_raw, "the first exact entry survives");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xCC) == second_raw, "the second exact entry is found");
+
+    // An entry that may not be recorded still teaches the template table its pair.
+    constexpr u64 vs_b = 0x30000;
+    constexpr u64 ps_b = 0x40000;
+    auto ineligible = MakeEntry(vs_b, ps_b, 0x01, 0x02, 0x13, 0x23, 0x33, false);
+    const GVK::PublishedPipeline* const ineligible_raw = ineligible.get();
+    GVK::PublishPipeline(std::move(ineligible));
+    Check(GVK::FindPipeline(vs_b, ps_b, 0x01) == ineligible_raw,
+          "an ineligible entry is still in the exact table");
+    Check(GVK::FindTemplate(vs_b, ps_b, 0x02) == nullptr,
+          "an ineligible template is not returned");
+
+    const GVK::DirectoryCounters before_ineligible = GVK::GetDirectoryCounters();
+    auto ineligible_other = MakeEntry(vs_b, ps_b, 0x03, 0x04, 0x14, 0x24, 0x34, false);
+    GVK::PublishPipeline(std::move(ineligible_other));
+    const GVK::DirectoryCounters after_ineligible = GVK::GetDirectoryCounters();
+    Check(after_ineligible.ambiguous == before_ineligible.ambiguous + 1,
+          "ineligible entries also mark the template ambiguous");
+    Check(GVK::FindTemplate(vs_b, ps_b, 0x02) == nullptr,
+          "an ambiguous ineligible template stays hidden");
+
+    // The pass environment survives the seqlock whole.
+    GVK::PassEnv env{};
+    Check(!GVK::ReadPassEnv(env), "no environment before the first publication");
+    env.table_epoch = 0x1234;
+    env.table_masks = 0x5678;
+    env.zero_bda = 0x1122334455667788ull;
+    env.single_rows_base = 0x99AABBCCDDEEFF00ull;
+    env.page_shift = 12;
+    env.scene_size = 0x2D0;
+    env.ui_motion_param = 7;
+    env.target_scale[0] = 1.5f;
+    env.target_scale[1] = 0.75f;
+    env.jitter_zero = false;
+    env.invalidation_epoch = 0xA5A5;
+    env.caps.max_viewport_width = 32768;
+    env.caps.max_viewport_height = 16384;
+    env.caps.depth_bounds = true;
+    GVK::PublishPassEnv(env);
+
+    GVK::PassEnv read{};
+    Check(GVK::ReadPassEnv(read), "the published environment is readable");
+    Check(read.table_epoch == env.table_epoch, "the table epoch survives");
+    Check(read.table_masks == env.table_masks, "the table masks survive");
+    Check(read.zero_bda == env.zero_bda, "the zero BDA survives");
+    Check(read.single_rows_base == env.single_rows_base, "the rows base survives");
+    Check(read.page_shift == env.page_shift, "the page shift survives");
+    Check(read.scene_size == env.scene_size, "the scene size survives");
+    Check(read.ui_motion_param == env.ui_motion_param, "the motion parameter survives");
+    Check(read.target_scale[0] == env.target_scale[0] &&
+              read.target_scale[1] == env.target_scale[1],
+          "the target scale survives");
+    Check(read.jitter_zero == env.jitter_zero, "the jitter flag survives");
+    Check(read.invalidation_epoch == env.invalidation_epoch, "the invalidation epoch survives");
+    Check(read.caps.max_viewport_width == env.caps.max_viewport_width &&
+              read.caps.max_viewport_height == env.caps.max_viewport_height,
+          "the device caps survive");
+    Check(read.caps.depth_bounds == env.caps.depth_bounds, "the depth-bounds cap survives");
+
+    env.table_epoch = 0x4321;
+    env.scene_size = 0x500;
+    GVK::PublishPassEnv(env);
+    GVK::PassEnv read2{};
+    Check(GVK::ReadPassEnv(read2) && read2.table_epoch == 0x4321 && read2.scene_size == 0x500,
+          "a later publication replaces the environment");
+
+    GVK::Shutdown();
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA) == nullptr, "shutdown clears the exact table");
+    Check(GVK::FindTemplate(vs_a, ps_a, 0xBB) == nullptr, "shutdown clears the template table");
+    GVK::PassEnv after_shutdown{};
+    Check(!GVK::ReadPassEnv(after_shutdown), "shutdown makes the pass environment unreadable");
+}
+
+void TestPrepArenaWithoutDevice() {
+    GVK::PrepArenaShutdown(); // idempotent; the arena is uninitialized either way
+    Check(!GVK::PrepArenaAvailable(), "the prep arena is unavailable without an Instance");
+    u32 first = 0xDEADBEEF;
+    Check(!GVK::ReserveChunk(8, first), "ReserveChunk refuses without the arena");
+    Check(first == 0xDEADBEEF, "a refused reservation leaves the caller's slot alone");
+    GVK::DiscardChunk(0, 8);
+    GVK::FlushInputs(0, 8);
+    GVK::TrackSubmittedRange(0, 8, 1);
+    GVK::RetireUpTo(1);
+    Check(GVK::RowsBaseBda() == 0, "no rows base without the arena");
+    GVK::PrepArenaShutdown();
+}
+
+void TestRecorderHooksWithoutDevice() {
+    Check(!GVK::Enabled(), "BB_GAME_VK_DIRECT is off in the test environment");
+    GVK::RecorderShutdown(); // not initialized: a no-op
+    GVK::Report();
+
+    const u32 packet[2] = {0, 0};
+    GVK::ObserveDcbDraw(0x1000, 0x10, 0x2000, 0x3000, 0x2000, 0);
+    GVK::ObserveImportedDraw(packet, 0, 0, 0, 0);
+    GVK::ObserveRunAnchor(packet);
+    GVK::CloseDcbSpan(0x1000);
+    GVK::CloseAddrSpan(packet);
+    GVK::OnSubmitGfx(0x2000, 4);
+
+    GVK::RecordedSpan span{};
+    Check(!GVK::TryTakeSpan(0x1234, 0x100, span), "an empty directory takes no span");
+    span.slot_chunks.push_back(GVK::SlotChunk{1, 1});
+    GVK::ReleaseUnusedSpan(span);
+    Check(span.slot_chunks.empty() && span.owner == nullptr,
+          "ReleaseUnusedSpan clears an unowned span");
+    GVK::ReleaseUnusedSpan(span); // idempotent
+}
+
+} // namespace
+
+int main() {
+    // GetMode caches the first read: make sure these hooks are tested in the default-off state.
+#if defined(_WIN32)
+    _putenv_s("BB_GAME_VK_DIRECT", "0");
+#else
+    setenv("BB_GAME_VK_DIRECT", "0", 1);
+#endif
+    TestStaticHashes();
+    TestFormatsMatchKey();
+    TestKnownState();
+    TestDirectory();
+    TestPrepArenaWithoutDevice();
+    TestRecorderHooksWithoutDevice();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d check(s) failed\n", failures);
+        return EXIT_FAILURE;
+    }
+    std::printf("game vk recorder: all checks passed\n");
+    return EXIT_SUCCESS;
+}

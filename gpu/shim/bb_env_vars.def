@@ -536,6 +536,8 @@ BB_ENV(BB_FSR4_STATS, DEBUG, "=1: driver statistics of every FSR 4 pass (fsr4-be
 BB_ENV(BB_GAME_ASSERT_STOP, DEBUG, "=1: the game's known harmless asserts stop it, as before")
 BB_ENV(BB_GAME_ASYNC, TUNING, "=0/off (default): nothing is published, stage A walks the tables itself; =1: the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) and the submission thread scans each command buffer, for stage A; =sub: the submission scan only (no GX walk, which cannot be reused while the SRT pages are untrapped); =verify: both, and stage A also walks the tables live and compares")
 BB_ENV(BB_GAME_ASYNC_REPORT, DEBUG, "=seconds: BB_GAME_ASYNC prepared/hit/mismatch statistics every N seconds (default 0: off)")
+BB_ENV(BB_GAME_VK_DIRECT, TUNING, "=1: the game's own GX threads record their draws into their own Vulkan secondaries (needs BB_V2_READY=1 and BB_V2_GPU_FLAT_PREP=1); =verify: the GPU thread compares each span with its own register walk and draws it only when they agree")
+BB_ENV(BB_GAME_VK_DIRECT_REPORT, DEBUG, "=1: game-side recorder span/draw/fallback counters every 5 s")
 BB_ENV(BB_GAME_HUGE, DEBUG, "=0 (tests): no huge pages for the game's image")
 BB_ENV(BB_GAME_MENU_TRACE, DEBUG, "=1: how often the game asks for the port's menu texts")
 BB_ENV(BB_GAME_PROFILE, DEBUG, "=none: no game profile (hooks, fixes), the plain runtime")
