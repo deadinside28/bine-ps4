@@ -117,6 +117,10 @@ void NoteAbort(AbortReason bine_reason) noexcept {
     g_aborts[index].fetch_add(1, std::memory_order_relaxed);
 }
 
+void NoteRefused() noexcept {
+    g_count.refused.fetch_add(1, std::memory_order_relaxed);
+}
+
 Counters Snapshot() {
     return {g_count.passes.load(std::memory_order_relaxed),
             g_count.draws.load(std::memory_order_relaxed),

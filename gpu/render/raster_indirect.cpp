@@ -509,7 +509,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
             // The pass was certified before its first draw; vertex/index resolution can still
             // make the page table pending since then. Then publish as the ordinary path would
             // (light draws of the pass after it fall back, pass_light.h).
-            if (V2Ready::Available() &&
+            if (V2Ready::Available() && !scheduler.InSecondary() &&
                 (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())) {
                 if (scheduler.IsRendering()) {
                     scheduler.EndRendering();
@@ -521,7 +521,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                     return;
                 }
             }
-        } else if (V2Ready::Available()) {
+        } else if (V2Ready::Available() && !scheduler.InSecondary()) {
             // BB_V2_READY_B_COUNTERS needs the pending flags even when the pass already begins;
             // otherwise the pass-start short circuit stays as it was.
             const bool counters = V2Ready::PrepareCountersEnabled();
@@ -603,7 +603,8 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                                         pre_dispatched->table_epoch == V2Ready::PublishedEpoch();
         if (pre_dispatched_row) {
             ctx.gpu_prep = *pre_dispatched;
-        } else if (pass_starts && !scheduler.IsRendering() && pipeline != nullptr) {
+        } else if (pass_starts && !scheduler.IsRendering() && !scheduler.InStream() &&
+                   pipeline != nullptr && (!PassLight::Enabled() || ctx.gpu_prep.verify)) {
             if (ctx.gpu_prep.verify) {
                 // Build the CPU reference row before the dispatch publishes its input record:
                 // the record must be complete before the command buffer may read it.

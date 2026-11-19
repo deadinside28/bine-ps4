@@ -45,12 +45,15 @@ using Shader::AbiV2::ReadyGpuPrepStage;
 using Shader::AbiV2::ReadyMultiStageFlatArgs;
 using Shader::AbiV2::ReadyGpuRowBytes;
 
-constexpr u32 PlanCount = 1024;
-constexpr u32 InputCount = 8192;
-constexpr u32 DeviceRowsSingle = 16384;
-constexpr u32 DeviceRowsMulti = 4096;
-constexpr u32 HostRowsSingle = 16384;
-constexpr u32 HostRowsMulti = 4096;
+constexpr u32 PlanCount = GpuPrepPlanCapacity;
+constexpr u32 InputCount = GpuPrepInputCapacity;
+constexpr u32 DeviceRowsSingle = GpuPrepDeviceSingleCapacity;
+constexpr u32 DeviceRowsMulti = GpuPrepDeviceMultiCapacity;
+constexpr u32 HostRowsSingle = GpuPrepHostSingleCapacity;
+constexpr u32 HostRowsMulti = GpuPrepHostMultiCapacity;
+static_assert(u64(DeviceRowsSingle) * sizeof(ReadyGpuDrawRow) +
+                  u64(DeviceRowsMulti) * sizeof(ReadyGpuMultiDrawRow) <=
+              (64ull << 20));
 
 /// One front-to-back ring: a slot is only reused when the submission that read it finished. The
 /// wait is per slot and never flushes: a host row may be reserved inside an open render pass,
@@ -88,7 +91,11 @@ struct Me {
     std::atomic<u32> gpu_draws{0};
     std::atomic<u32> host_draws{0};
     std::atomic<u32> prepare_failures{0};
+    std::atomic<u32> prepare_plan_full{0};
+    std::atomic<u32> prepare_input_ring_full{0};
     std::atomic<u32> dispatch_failures{0};
+    std::atomic<u32> dispatch_unsafe{0};
+    std::atomic<u32> dispatch_row_ring_full{0};
     std::atomic<u32> verify_skipped{0};
 };
 
@@ -411,11 +418,13 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
     u32 plan_id = 0;
     if (!PlanId(pipeline, plan_id)) {
         me->prepare_failures.fetch_add(1, std::memory_order_relaxed);
+        me->prepare_plan_full.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     u32 slot = 0;
     if (!Alloc(me->inputs, *me->scheduler, slot)) {
         me->prepare_failures.fetch_add(1, std::memory_order_relaxed);
+        me->prepare_input_ring_full.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     ReadyGpuPrepInput input{};
@@ -477,12 +486,14 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     }
     if (!SafeForGpu()) {
         me->dispatch_failures.fetch_add(1, std::memory_order_relaxed);
+        me->dispatch_unsafe.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     Ring& rows = multistage ? me->device_multi : me->device_single;
     u32 row_id = 0;
     if (!Alloc(rows, scheduler, row_id)) {
         me->dispatch_failures.fetch_add(1, std::memory_order_relaxed);
+        me->dispatch_row_ring_full.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     const u64 input_offset = u64(out.input) * sizeof(ReadyGpuPrepInput);
@@ -548,8 +559,12 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     const vk::DescriptorSet set = V2Ready::Set();
     scheduler.Record([pipeline, layout, set, push, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .srcStageMask = vk::PipelineStageFlagBits2::eHost |
+                            vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eHostWrite |
+                             vk::AccessFlagBits2::eShaderStorageWrite |
+                             vk::AccessFlagBits2::eTransferWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
                              vk::AccessFlagBits2::eShaderStorageWrite,
@@ -652,6 +667,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     const u32 draws = u32(batch.draws.size());
     if (!SafeForGpu()) {
         me->dispatch_failures.fetch_add(draws, std::memory_order_relaxed);
+        me->dispatch_unsafe.fetch_add(draws, std::memory_order_relaxed);
         return false;
     }
     // The rows come from the arena each entry's own shape names. A long pass may exhaust one ring
@@ -665,10 +681,12 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         [&](u32 i) { return Alloc(me->device_multi, scheduler, row_ids[i]); });
     if (prefix == 0) {
         me->dispatch_failures.fetch_add(draws, std::memory_order_relaxed);
+        me->dispatch_row_ring_full.fetch_add(draws, std::memory_order_relaxed);
         return false;
     }
     if (prefix < draws) {
         me->dispatch_failures.fetch_add(draws - prefix, std::memory_order_relaxed);
+        me->dispatch_row_ring_full.fetch_add(draws - prefix, std::memory_order_relaxed);
     }
     const u64 single_bda = me->device_single.BaseBda();
     const u64 multi_bda = me->device_multi.BaseBda();
@@ -756,8 +774,12 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     const vk::DescriptorSet set = V2Ready::Set();
     scheduler.Record([pipeline, layout, set, pushes, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .srcStageMask = vk::PipelineStageFlagBits2::eHost |
+                            vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eHostWrite |
+                             vk::AccessFlagBits2::eShaderStorageWrite |
+                             vk::AccessFlagBits2::eTransferWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
                              vk::AccessFlagBits2::eShaderStorageWrite,
@@ -884,14 +906,19 @@ void GpuPrepPrintSummary(bool final) {
     me->control->Invalidate(0, sizeof(Shader::AbiV2::ReadyGpuPrepControl));
     std::printf("GPU flat prep: gpu_flat_mismatch = %u (checked %u, seen %u/%u, skipped "
                 "(state moved) %u, last row %u word %u: %08x vs %08x), gpu rows %u, host "
-                "rows %u, prepare fails %u, dispatch fails %u\n",
+                "rows %u, prepare fails %u (plan_full=%u, input_ring_full=%u), dispatch fails %u "
+                "(unsafe=%u, row_ring_full=%u)\n",
                 control->mismatch_count, control->checked_count, control->reserved[1],
                 control->reserved[0], me->verify_skipped.load(std::memory_order_relaxed),
                 control->last_row_id, control->last_word, control->expected, control->actual,
                 me->gpu_draws.load(std::memory_order_relaxed),
                 me->host_draws.load(std::memory_order_relaxed),
                 me->prepare_failures.load(std::memory_order_relaxed),
-                me->dispatch_failures.load(std::memory_order_relaxed));
+                me->prepare_plan_full.load(std::memory_order_relaxed),
+                me->prepare_input_ring_full.load(std::memory_order_relaxed),
+                me->dispatch_failures.load(std::memory_order_relaxed),
+                me->dispatch_unsafe.load(std::memory_order_relaxed),
+                me->dispatch_row_ring_full.load(std::memory_order_relaxed));
 }
 
 } // namespace Vulkan::V2Ready

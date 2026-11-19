@@ -1618,6 +1618,59 @@ void TestReadyGpuFlatPrep() {
         ExpectEq(single_ticks[3], 0ull, "gpu prep batch does not stamp an unused single slot");
         ExpectEq(multi_cursor, 0u, "gpu prep batch leaves the full ring's cursor at the refusal");
     }
+    // 13 000 draws (> 8192) in one tick against the real ring capacities: neither the input ring
+    // nor the device row rings may wrap or refuse an allocation on a 12.8k+ draw frame.
+    {
+        Expect(Vulkan::V2Ready::GpuPrepPlanCapacity >= 4096u, "gpu prep plan capacity >= 4096");
+        Expect(Vulkan::V2Ready::GpuPrepInputCapacity >= 32768u, "gpu prep input capacity >= 32768");
+        Expect(Vulkan::V2Ready::GpuPrepDeviceSingleCapacity >= 32768u,
+               "gpu prep device single row capacity >= 32768");
+        Expect(Vulkan::V2Ready::GpuPrepDeviceMultiCapacity >= 8192u,
+               "gpu prep device multi row capacity >= 8192");
+        Expect(Vulkan::V2Ready::GpuPrepHostSingleCapacity >= 32768u,
+               "gpu prep host single row capacity >= 32768");
+        Expect(Vulkan::V2Ready::GpuPrepHostMultiCapacity >= 8192u,
+               "gpu prep host multi row capacity >= 8192");
+        const u64 device_vram_bytes =
+            u64(Vulkan::V2Ready::GpuPrepDeviceSingleCapacity) * sizeof(ReadyGpuDrawRow) +
+            u64(Vulkan::V2Ready::GpuPrepDeviceMultiCapacity) * sizeof(ReadyGpuMultiDrawRow);
+        Expect(device_vram_bytes <= (64ull << 20), "gpu prep device row rings fit in <= 64 MiB");
+
+        constexpr u32 kHeavyFrameDraws = 13000;
+        std::vector<u64> input_ticks(Vulkan::V2Ready::GpuPrepInputCapacity, 0);
+        u32 input_cursor = 0;
+        u32 input_failures = 0;
+        for (u32 d = 0; d < kHeavyFrameDraws; ++d) {
+            u32 slot = 0;
+            u64 wait = 0;
+            if (!Vulkan::V2Ready::GpuPrepRingSlotForUnitTest(
+                    input_cursor, Vulkan::V2Ready::GpuPrepInputCapacity, input_ticks.data(), 1,
+                    slot, wait)) {
+                ++input_failures;
+                break;
+            }
+            input_cursor = (slot + 1u) % Vulkan::V2Ready::GpuPrepInputCapacity;
+            input_ticks[slot] = 1;
+        }
+        ExpectEq(input_failures, 0u, "gpu prep input ring takes 13000 draws in one tick");
+
+        std::vector<u64> single_ticks(Vulkan::V2Ready::GpuPrepDeviceSingleCapacity, 0);
+        std::vector<u64> multi_ticks(Vulkan::V2Ready::GpuPrepDeviceMultiCapacity, 0);
+        auto shapes = std::make_unique<std::array<bool, kHeavyFrameDraws>>();
+        shapes->fill(false);
+        for (u32 d = 0; d < kHeavyFrameDraws; d += 16) {
+            (*shapes)[d] = true; // mix ~813 multistage + 12187 single-stage draws
+        }
+        std::vector<u32> slots(kHeavyFrameDraws, ~0u);
+        u32 single_cursor = 0;
+        u32 multi_cursor = 0;
+        const u32 reserved = Vulkan::V2Ready::GpuPrepBatchReserveForUnitTest(
+            *shapes, single_cursor, Vulkan::V2Ready::GpuPrepDeviceSingleCapacity,
+            single_ticks.data(), multi_cursor, Vulkan::V2Ready::GpuPrepDeviceMultiCapacity,
+            multi_ticks.data(), 1, slots);
+        ExpectEq(reserved, kHeavyFrameDraws,
+                 "gpu prep device row rings reserve 13000 draws in one tick without failure");
+    }
 }
 
 } // namespace

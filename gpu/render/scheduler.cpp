@@ -1190,8 +1190,7 @@ void Scheduler::PopPendingOperations() {
         return;
     }
     if (S().secondary) [[unlikely]] {
-        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PendingOps);
-        S().secondary_abort = true; // deferred work records commands; the inline replay runs it
+        // Deferred cleanup runs on the next draw outside the capture instead of aborting it.
         return;
     }
     std::scoped_lock lk{pending_ops_mutex};
