@@ -433,9 +433,6 @@ public:
     }
     /// Publishes pending Ready admissions/modified images; returns how many slots it handled.
     u32 PublishReadyResources();
-    /// BB_V2_GPU_FLAT_PREP: waits for the GPU when a row or input ring wraps while its oldest
-    /// entry is still in flight.
-    void FlushGpuForReadyPrep();
     /// Recomputes the scene mip-bias flag of the Ready gate (cheap; PublishReadyResources did it).
     void UpdateReadyMipBias();
     void PublishReadySubmissionInOrder();
@@ -1007,6 +1004,11 @@ private:
     [[nodiscard]] bool FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingContext& ctx,
                                                const Shader::AbiV2::ReadyPushData& push,
                                                u32& row_id, u64& rows_base);
+    /// BB_V2_GPU_FLAT_PREP=verify: builds the CPU reference row before the compute dispatch
+    /// publishes its input record, so the verify flag and the row BDA are in the record before
+    /// the command buffer can execute it.
+    [[nodiscard]] bool PrepareVerifyReferenceRow(const Pipeline& pipeline,
+                                                 DrawBindingContext& ctx);
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     /// bbport: FSR 3 in place of inFAMOUS's own TAA resolve (BB_INF_TAA_FSR).
     std::unique_ptr<InfTaaFsr> inf_taa_fsr;

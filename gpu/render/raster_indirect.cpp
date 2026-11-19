@@ -583,6 +583,11 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         // render pass is invalid. A pass that only ends in the call below therefore takes the
         // host-row fallback, as does every draw after the pass's first one.
         if (pass_starts && !scheduler.IsRendering() && pipeline != nullptr) {
+            if (ctx.gpu_prep.verify) {
+                // Build the CPU reference row before the dispatch publishes its input record:
+                // the record must be complete before the command buffer may read it.
+                (void)PrepareVerifyReferenceRow(*pipeline, ctx);
+            }
             if (!V2Ready::GpuPrepDispatch(*this, scheduler, pipeline->IsMultiStageReady(),
                                           ctx.gpu_prep)) {
                 ctx.gpu_prep.gpu = false;

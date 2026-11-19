@@ -499,7 +499,7 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
                                          const Shader::AbiV2::ReadyPushData& push, u32& row_id,
                                          u64& rows_base) {
     const bool multistage = pipeline.IsMultiStageReady();
-    if (!V2Ready::GpuPrepReserveHostRow(*this, scheduler, multistage, row_id, rows_base)) {
+    if (!V2Ready::GpuPrepReserveHostRow(scheduler, multistage, row_id, rows_base)) {
         return false;
     }
     u8* data = V2Ready::GpuPrepHostRowPtr(row_id, multistage);
@@ -663,8 +663,57 @@ void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingCont
     }
 }
 
-void Rasterizer::FlushGpuForReadyPrep() {
-    FlushForIdleGpu();
+bool Rasterizer::PrepareVerifyReferenceRow(const Pipeline& pipeline, DrawBindingContext& ctx) {
+    if (!ctx.gpu_prep.enabled || !ctx.gpu_prep.verify) {
+        return false;
+    }
+    Shader::AbiV2::ReadyPushData push;
+    for (const auto* stage : pipeline.GetStages()) {
+        if (stage == nullptr) {
+            continue;
+        }
+        if (stage->sw_stage != Shader::SwStage::Vertex &&
+            stage->sw_stage != Shader::SwStage::Fragment) {
+            continue;
+        }
+        auto& ud = stage->sw_stage == Shader::SwStage::Vertex ? push.vs_ud : push.ps_ud;
+        const auto source = stage->UserData();
+        std::copy_n(source.begin(), std::min(ud.size(), source.size()), ud.begin());
+    }
+    const u32 epoch = V2Ready::PublishedEpoch();
+    const u32 masks = V2Ready::PublishedTableMasks();
+    // The gate's block was resolved before PreparePass, which may have published a new epoch:
+    // rebuild it here, where the dispatch's tables are final, and park it for the record phase
+    // so the drawn push block and the reference row answer the same question.
+    if (V2Ready::IndexUsable()) {
+        if (!ctx.ready_index.valid ||
+            !V2Ready::IndexBlockUsable(ctx.ready_index, epoch, V2Ready::IndexGeneration())) {
+            V2Ready::IndexBlock block;
+            FillReadyIndexPush(pipeline, push, epoch, &block);
+            ctx.ready_index = block;
+        }
+        ctx.ready_index.gate_built = true;
+        push.image_index = ctx.ready_index.image;
+        push.sampler_index = ctx.ready_index.sampler;
+    }
+    const bool multistage = pipeline.IsMultiStageReady();
+    if (multistage &&
+        (!ctx.ready_aux_index.valid || ctx.ready_aux_index.epoch != epoch ||
+         ctx.ready_aux_index.generation != V2Ready::IndexGeneration())) {
+        (void)FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index);
+    }
+    u32 row_id = 0;
+    u64 rows_base = 0;
+    if (!FillReadyCompactHostRow(pipeline, ctx, push, row_id, rows_base)) {
+        return false;
+    }
+    ctx.gpu_prep.reference_row_id = row_id;
+    ctx.gpu_prep.reference_rows_base = rows_base;
+    ctx.gpu_prep.reference_bda =
+        V2Ready::GpuPrepRowBda(rows_base, row_id, pipeline.IsMultiStageReady());
+    ctx.gpu_prep.reference_snapshot =
+        V2Ready::GpuPrepLookupSnapshot(buffer_cache, epoch, masks);
+    return ctx.gpu_prep.reference_bda != 0;
 }
 
 void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContext& ctx) {
@@ -817,27 +866,24 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
         u32 row_id = Shader::AbiV2::ReadyCompactNoRow;
         u64 rows_base = 0;
         const bool multistage = pipeline.IsMultiStageReady();
-        if (multistage && (!ctx.ready_aux_index.valid ||
+        if (multistage && !skip_walk && (!ctx.ready_aux_index.valid ||
                            ctx.ready_aux_index.epoch != push.table_epoch ||
                            ctx.ready_aux_index.generation != V2Ready::IndexGeneration())) {
             if (FillReadyAuxIndex(pipeline, push.table_epoch, ctx.ready_aux_index)) {
                 BbStats::v2_ready_index_record_missing.fetch_add(1u, std::memory_order_relaxed);
             }
         }
-        // BB_V2_GPU_FLAT_PREP=verify: the CPU row is built from the final push block (the gate's
-        // block may have gone stale in PreparePass), drawn by this frame and compared word for
-        // word by the compute shader. Otherwise a dispatched row is read directly; a draw inside
-        // an open pass (or one whose dispatch failed) gets a host row built the same CPU way.
+        // BB_V2_GPU_FLAT_PREP=verify: the CPU row was built before the dispatch (its BDA is
+        // already in the input record), drawn by this frame and compared word for word by the
+        // compute shader. Otherwise a dispatched row is read directly; a draw inside an open
+        // pass (or one whose dispatch failed) gets a host row built the same CPU way.
         if (!verify && gpu_row) {
             row_id = ctx.gpu_prep.row_id;
             rows_base = ctx.gpu_prep.rows_base;
-        } else if (FillReadyCompactHostRow(pipeline, ctx, push, row_id, rows_base)) {
-            if (verify && gpu_row) {
-                V2Ready::GpuPrepSetVerifyReference(
-                    pipeline, scheduler.CurrentTick(), ctx.gpu_prep,
-                    V2Ready::GpuPrepRowBda(rows_base, row_id, multistage));
-            }
-        } else {
+        } else if (verify && gpu_row && ctx.gpu_prep.reference_bda != 0) {
+            row_id = ctx.gpu_prep.reference_row_id;
+            rows_base = ctx.gpu_prep.reference_rows_base;
+        } else if (!FillReadyCompactHostRow(pipeline, ctx, push, row_id, rows_base)) {
             row_id = Shader::AbiV2::ReadyCompactNoRow;
             rows_base = 0;
         }

@@ -40,7 +40,13 @@ struct GpuPrepDraw {
     u32 input = 0;        ///< input ring slot
     u32 row_id = 0;       ///< row id inside the arena
     u64 rows_base = 0;    ///< BDA of the arena the row id indexes
-    u64 reference_bda = 0; ///< verify: the CPU reference row the compute shader compares against
+    /// Verify: the CPU reference row (a host row reserved before the dispatch) and the lookup
+    /// state it was built under. The dispatch publishes its BDA into the input record before the
+    /// flush, so nothing writes that record after the command buffer may already read it.
+    u32 reference_row_id = 0;
+    u64 reference_rows_base = 0;
+    u64 reference_bda = 0;
+    u64 reference_snapshot = 0;
     /// Verify, normal order (Dispatch before Record): the lookup fingerprint seen by the dispatch
     /// and the scheduler tick it was recorded in. The record phase notes its own fingerprint and
     /// the same tick must still be current: only then does the CPU reference row answer the same
@@ -97,8 +103,8 @@ void GpuPrepBatchReset(GpuPrepBatch& batch) noexcept;
 
 /// Record phase fallback for a draw inside an open pass: reserves a host-visible row; the caller
 /// fills it with HostRowPtr and pushes its base/id. Its BDA is valid for PhysicalStorageBuffer.
-[[nodiscard]] bool GpuPrepReserveHostRow(Rasterizer& rasterizer, Scheduler& scheduler, bool multistage,
-                                  u32& row_id, u64& rows_base);
+[[nodiscard]] bool GpuPrepReserveHostRow(Scheduler& scheduler, bool multistage, u32& row_id,
+                                  u64& rows_base);
 [[nodiscard]] u8* GpuPrepHostRowPtr(u32 row_id, bool multistage);
 void GpuPrepFlushHostRow(u32 row_id, bool multistage);
 [[nodiscard]] u64 GpuPrepRowBda(u64 rows_base, u32 row_id, bool multistage) noexcept;
@@ -110,22 +116,30 @@ void GpuPrepFlushHostRow(u32 row_id, bool multistage);
 [[nodiscard]] bool GpuPrepNoteRecordState(VideoCore::BufferCache& buffer_cache, GpuPrepDraw& out,
                                           u32 epoch, u32 masks);
 
-/// Verify: point this draw's input record at the CPU reference row (built from the same final
-/// push block) the compute shader compares against. Safe after the dispatch was recorded: the
-/// shader reads the input when the command buffer executes, after the host wrote and flushed it.
-/// The flag is raised only when the dispatch and the reference were recorded in the same tick
-/// with equal lookup fingerprints; a row that raced a publication is drawn but not compared.
-[[nodiscard]] bool GpuPrepSetVerifyReference(const Pipeline& pipeline, u64 current_tick,
-                                             GpuPrepDraw& out, u64 reference_bda);
+/// Verify: the fingerprint of the lookup state (layer, bindless-mirror generation, epoch/masks)
+/// a reference row is resolved under. The dispatch only publishes the verify flag when its own
+/// fingerprint is still this one.
+[[nodiscard]] u64 GpuPrepLookupSnapshot(VideoCore::BufferCache& buffer_cache, u32 epoch,
+                                        u32 masks) noexcept;
+
+/// Test hook for Alloc(): whether the slot at `cursor` may be reused in `current_tick`. False is
+/// the intra-tick wrap (commands of the tick being recorded still read that slot); a non-zero
+/// `wait_tick` names the previous submission that must finish before the slot is rewritten.
+[[nodiscard]] bool GpuPrepRingSlotForUnitTest(u32 cursor, u32 count, const u64* ticks,
+                                              u64 current_tick, u32& slot, u64& wait_tick);
 
 /// A deleted T#/S# clears a mirror entry without moving the table epoch; the next published
 /// pass restores the guarantee that a GPU lookup cannot miss an entry the CPU reference would
 /// have pushed. Until then Ready draws use host rows (and the CPU index walk).
 void GpuPrepNoteImageDeleted() noexcept;
-void GpuPrepNoteTablesPublished() noexcept;
+/// `seen_deleted` is the deletion counter sampled before the table flush; publishing it after
+/// the flush must not hide a deletion that raced the flush window.
+[[nodiscard]] u64 GpuPrepDeletedSnapshot() noexcept;
+void GpuPrepNoteTablesPublished(u64 seen_deleted) noexcept;
 
-/// Prints the verify control window (also called at shutdown).
-void GpuPrepPrintSummary();
+/// Prints the verify control window. Periodic callers print it once; `final` (shutdown, after
+/// the GPU finished) always prints the authoritative counters even if a periodic print ran.
+void GpuPrepPrintSummary(bool final = false);
 /// BB_V2_GPU_FLAT_PREP=verify: reads the host-cached counters once per frame boundary and
 /// prints a line when they moved (and at least every 30 s).
 void GpuPrepFrameBoundaryReport();

@@ -959,10 +959,11 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         Bindless::Available() ? Bindless::Layout() : *created->empty_set0_layout,
         *created->layout,
     };
+    // The compute prep has its own layout and 32-byte range (GpuPrepInitialize): a single range
+    // with eCompute here made every graphics push exceed the compute range and trip
+    // VUID-vkCmdPushConstants-offset-01796.
     const vk::PushConstantRange push_range{
-        .stageFlags = AllGraphicsStageBits |
-                      (ShaderV2::ReadyGpuFlatPrepWanted() ? vk::ShaderStageFlagBits::eCompute
-                                                         : vk::ShaderStageFlags{}),
+        .stageFlags = AllGraphicsStageBits,
         .offset = 0,
         .size = created->flat_usable
                     ? u32(Shader::AbiV2::ReadyFlatPushBytes)
@@ -1036,7 +1037,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     Scheduler::SetPassEndObserver(+[](void* caller) { NotePassEnd(caller); });
 
     static const bool atexit_reg = [] {
-        std::atexit(PrintSummary);
+        std::atexit(+[] { PrintSummary(true); });
         return true;
     }();
     (void)atexit_reg;
@@ -1304,15 +1305,19 @@ void Shutdown() noexcept {
     if (state == nullptr) {
         return;
     }
+    // A verify read of the GPU counters is only meaningful after the GPU finished; the print
+    // must run while the prep buffers (and this state) still exist, before GpuPrepShutdown.
+    if (state->ready && state->scheduler != nullptr &&
+        (ShaderV2::ReadyVerifyWanted() || ShaderV2::ReadyGpuFlatPrepVerify())) {
+        state->scheduler->Finish();
+    }
+    if (state->ready) {
+        (void)HarvestVerifyMisses();
+    }
+    GpuPrepPrintSummary(true);
     // BB_V2_GPU_FLAT_PREP: the compute prep's buffers, pipeline and pipeline layout must be gone
     // before the Ready pipeline layout and the device that own them.
     GpuPrepShutdown();
-    if (state->ready && state->scheduler != nullptr && ShaderV2::ReadyVerifyWanted()) {
-        state->scheduler->Finish();
-        (void)HarvestVerifyMisses();
-    } else if (state->ready) {
-        (void)HarvestVerifyMisses();
-    }
     Scheduler::SetPassEndObserver(nullptr);
     std::unique_ptr<State> owned(state);
     state = nullptr;
@@ -2036,11 +2041,14 @@ bool PreparePass(Rasterizer& rasterizer) {
     const u32 slots = publish_work ? rasterizer.PublishReadyResources() : 0;
     const u64 t2 = counters ? CpuNow() : 0;
     const bool flush_work = !step_gate || HasTableFlushWork();
+    // Sample the deletion counter before the flush: a deletion that lands in the flush window
+    // must keep the GPU path off, not be hidden by the published snapshot.
+    const u64 seen_deleted = GpuPrepDeletedSnapshot();
     const bool flushed = flush_work ? FlushDirtyTables(false) : false;
     if (flushed) {
         // BB_V2_GPU_FLAT_PREP: the published tables now hold every mirror entry the deletion
         // guard made the compute path avoid (a flush with no work publishes nothing).
-        GpuPrepNoteTablesPublished();
+        GpuPrepNoteTablesPublished(seen_deleted);
     }
     const u64 t3 = counters ? CpuNow() : 0;
     // The barrier is the coarse-coherence contract of Ready writes: a page-table upload or a
@@ -2523,8 +2531,8 @@ void BumpInvalidationEpochForUnitTest() noexcept {
     EnsureEpochLocked(s);
 }
 
-void PrintSummary() {
-    GpuPrepPrintSummary();
+void PrintSummary(bool final) {
+    GpuPrepPrintSummary(final);
     if (!ShaderV2::ReadyWanted()) {
         return;
     }
