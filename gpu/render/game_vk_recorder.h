@@ -58,6 +58,7 @@ struct RecordedSpan {
     std::vector<SlotChunk> slot_chunks{};
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
+    u64 expected_static_hash = 0;
     u64 expected_inherited_hash = 0;
     u64 expected_dynamic_base_hash = 0;
     Shader::AbiV2::ReadyCompactPassPush recorded_cpass{};

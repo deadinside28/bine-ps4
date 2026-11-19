@@ -10,12 +10,14 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "common/types.h"
 #include "cp/cp_packets.h"
 #include "gcn/regs.h"
 #include "render/game_vk_prep_arena.h"
+#include "render/game_vk_state.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan::GameVkDirect {
@@ -134,6 +136,14 @@ struct DcbStream {
     u64 walk_end = 0;
     bool walk_lost = false;
     u64 last_use = 0;
+    /// The stream saw a CLEAR_STATE: its shadow is the whole register file (not a guess).
+    bool clear_state_seen = false;
+    /// Hints for narrowing a sliced draw's template candidates.
+    u64 last_formats_hash = 0;
+    u64 last_inherited_hash = 0;
+    /// Every snapshot-range word this stream has written at least once: a template's snapshot
+    /// is seeded with these values instead of its own.
+    std::vector<u32> written_snapshot_words{};
 
     void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr) noexcept {
         if (count == 0 || word >= Gcn::Regs::NumRegs) {
@@ -141,7 +151,11 @@ struct DcbStream {
         }
         const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
         for (u32 bit = word; bit <= last; ++bit) {
+            const bool was_known = Has(bit);
             known[bit / 64] |= u64{1} << (bit % 64);
+            if (!was_known && InSnapshotRanges(bit)) {
+                written_snapshot_words.push_back(bit);
+            }
             if (written != nullptr) {
                 written->push_back(bit);
             }
@@ -163,6 +177,114 @@ struct DcbStream {
     }
 };
 
+/// The register writes one open span must replay when the GPU thread skips its packets. Only
+/// writes up to the LAST accepted draw are committed: packets after it (or the writes of a
+/// rejected draw) are outside the span and the GPU thread walks them itself. Pure, so the
+/// accounting is testable without a device.
+struct SpanDeltaTracker {
+    /// Since the last accepted draw (or before the first one).
+    std::vector<std::pair<u32, u32>> pending_writes{};
+    bool pending_has_index_base = false;
+    u64 pending_index_base = 0;
+    bool pending_has_index_type = false;
+    u32 pending_index_type = 0;
+    bool pending_has_num_instances = false;
+    u32 pending_num_instances = 1;
+
+    /// Up to the LAST accepted draw in the open span.
+    std::vector<std::pair<u32, u32>> committed_writes{};
+    bool committed_has_index_base = false;
+    u64 committed_index_base = 0;
+    bool committed_has_index_type = false;
+    u32 committed_index_type = 0;
+    bool committed_has_num_instances = false;
+    u32 committed_num_instances = 1;
+
+    void Clear() noexcept {
+        pending_writes.clear();
+        pending_has_index_base = false;
+        pending_index_base = 0;
+        pending_has_index_type = false;
+        pending_index_type = 0;
+        pending_has_num_instances = false;
+        pending_num_instances = 1;
+        committed_writes.clear();
+        committed_has_index_base = false;
+        committed_index_base = 0;
+        committed_has_index_type = false;
+        committed_index_type = 0;
+        committed_has_num_instances = false;
+        committed_num_instances = 1;
+    }
+    void RecordWrite(u32 word, u32 value) {
+        pending_writes.emplace_back(word, value);
+    }
+    void NoteIndexBase(u64 value) noexcept {
+        pending_has_index_base = true;
+        pending_index_base = value;
+    }
+    void NoteIndexType(u32 value) noexcept {
+        pending_has_index_type = true;
+        pending_index_type = value;
+    }
+    void NoteNumInstances(u32 value) noexcept {
+        pending_has_num_instances = true;
+        pending_num_instances = value;
+    }
+    /// An accepted draw: everything pending since the previous accepted draw is inside the span.
+    void CommitDraw() noexcept {
+        committed_writes.insert(committed_writes.end(), pending_writes.begin(),
+                                pending_writes.end());
+        if (pending_has_index_base) {
+            committed_has_index_base = true;
+            committed_index_base = pending_index_base;
+        }
+        if (pending_has_index_type) {
+            committed_has_index_type = true;
+            committed_index_type = pending_index_type;
+        }
+        if (pending_has_num_instances) {
+            committed_has_num_instances = true;
+            committed_num_instances = pending_num_instances;
+        }
+        pending_writes.clear();
+        pending_has_index_base = false;
+        pending_has_index_type = false;
+        pending_has_num_instances = false;
+    }
+    /// The span's replay state: committed writes with last-write-wins per word, in ascending
+    /// word order (deterministic: a stable sort keeps insertion order within one word).
+    void Finalize(std::vector<std::pair<u32, u32>>& out_delta, bool& out_has_index_base,
+                  u64& out_index_base, bool& out_has_index_type, u32& out_index_type,
+                  bool& out_has_num_instances, u32& out_num_instances) const {
+        std::vector<std::pair<u32, u32>> ordered = committed_writes;
+        std::stable_sort(ordered.begin(), ordered.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        out_delta.clear();
+        out_delta.reserve(ordered.size());
+        for (std::size_t i = 0; i < ordered.size();) {
+            std::size_t last = i;
+            while (last + 1 < ordered.size() && ordered[last + 1].first == ordered[i].first) {
+                ++last;
+            }
+            out_delta.push_back(ordered[last]);
+            i = last + 1;
+        }
+        out_has_index_base = committed_has_index_base;
+        if (committed_has_index_base) {
+            out_index_base = committed_index_base;
+        }
+        out_has_index_type = committed_has_index_type;
+        if (committed_has_index_type) {
+            out_index_type = committed_index_type;
+        }
+        out_has_num_instances = committed_has_num_instances;
+        if (committed_has_num_instances) {
+            out_num_instances = committed_num_instances;
+        }
+    }
+};
+
 /// Whether a continuing stream must reset: a fresh stream, a DCB reusing its buffer from a new
 /// begin pointer, or a cursor that jumped backward (or was never set).
 [[nodiscard]] inline bool StreamCursorNeedsReset(const DcbStream& stream, u64 beginptr,
@@ -171,16 +293,20 @@ struct DcbStream {
            cmdptr < stream.walk_cursor || stream.walk_cursor == 0;
 }
 
-/// Resets a stream to a self-contained DCB: the shadow is a guess (the executor's hashes check
-/// the pass state), every word is treated as seen, and the cursor starts at the buffer's begin
-/// when that is not past the draw.
+/// Resets a stream to a self-contained DCB: the shadow is the CLEAR_STATE defaults, but nothing
+/// is treated as known until the walk actually sees a write. The cursor starts at the buffer's
+/// begin when that is not past the draw.
 inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 cmdptr) noexcept {
     stream.walk_begin = beginptr;
     stream.walk_end = endptr;
     stream.walk_cursor = (beginptr != 0 && beginptr <= cmdptr) ? beginptr : cmdptr;
     stream.walk_lost = false;
     stream.shadow.SetDefaults();
-    stream.MarkAllKnown();
+    stream.known.fill(0);
+    stream.clear_state_seen = false;
+    stream.last_formats_hash = 0;
+    stream.last_inherited_hash = 0;
+    stream.written_snapshot_words.clear();
 }
 
 inline void ExtendStreamEnd(DcbStream& stream, u64 endptr) noexcept {
@@ -241,7 +367,6 @@ struct DcbStreamTable {
         auto stream = std::make_unique<DcbStream>();
         stream->dcb = stream_key;
         stream->shadow.SetDefaults();
-        stream->MarkAllKnown();
         stream->last_use = ++use_seq;
         streams.push_back(std::move(stream));
         active = streams.back().get();
