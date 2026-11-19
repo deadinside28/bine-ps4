@@ -499,7 +499,7 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                           const GcnV2::Spirv::FragmentStageInfo* fragment, bool bindless) {
         const Shader::Info& info = *selection.infos[u32(sw)];
         u64 hash = stage_state(info, code, state, pipeline_state);
-        hash = HashCombine(hash, u64(profile.SubgroupSize(u32(sw))));
+        hash = HashCombine(hash, u64(ShaderV2::EffectiveSubgroupSize(info, code, profile)));
         if (bindless) {
             hash = ShaderV2::BindlessStageState(info, hash);
         }
@@ -587,7 +587,7 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                                         const GcnV2::Spirv::FragmentStageInfo* fragment) {
                 const Shader::Info& info = *selection.infos[u32(sw)];
                 u64 hash = stage_state(info, code, state, pipeline_state);
-                hash = HashCombine(hash, u64(profile.SubgroupSize(u32(sw))));
+                hash = HashCombine(hash, u64(ShaderV2::EffectiveSubgroupSize(info, code, profile)));
                 u64 ready_key = 0;
                 ShaderV2::ReadyRefusal refusal = ShaderV2::ReadyRefusal::Unknown;
                 const V2ProgramModule* mod = ReadyModule(

@@ -43,7 +43,8 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
                                         bool uses_flat_ud,
                                         const GcnV2::Plan::UpscaleHints& upscale,
                                         bool table_draw_id,
-                                        u32 elided_tcs_factors) {
+                                        u32 elided_tcs_factors,
+                                        bool wave32) {
     Serialization::Archive ar;
     Serialization::Writer writer{ar};
     writer.Write(ShaderV2ModuleVersion);
@@ -57,7 +58,7 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
     writer.Write(interp.locations.data(), interp.locations.size() * sizeof(u32));
     writer.Write(u32(table));
     writer.Write(u32(uses_flat_ud));
-    writer.Write(u32(table_draw_id));
+    writer.Write(u32(table_draw_id) | (wave32 ? 2u : 0u));
     writer.Write(elided_tcs_factors);
     // The struct is written raw and AnalyzeMotionPlan builds its result on the stack: its padding
     // is indeterminate, so a module translated again without the game would differ from the live
@@ -78,7 +79,7 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         const ShaderV2::FragmentInterface& interp,
                         const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
                         const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id,
-                        u32 elided_tcs_factors) {
+                        u32 elided_tcs_factors, bool wave32) {
     if (!BbCache::BlobStore::Instance().IsOpened()) {
         return;
     }
@@ -86,7 +87,7 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     auto bytes =
         SerializeShaderV2Module(info, sw_stage, stage_state, spirv, descriptors, interp, motion,
                                 table, uses_flat_ud, upscale, table_draw_id,
-                                elided_tcs_factors);
+                                elided_tcs_factors, wave32);
     BbCache::BlobStore::Instance().Save(BbCache::BlobType::ShaderV2Module,
                                         fmt::format("{:#018x}", key), std::move(bytes));
 }
@@ -117,7 +118,8 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     module.uses_flat_ud = uses_flat != 0;
     u32 table_draw_id = 0;
     reader.Read(table_draw_id);
-    module.table_draw_id = table_draw_id != 0;
+    module.table_draw_id = (table_draw_id & 1u) != 0;
+    module.wave32 = (table_draw_id & 2u) != 0;
     reader.Read(module.elided_tcs_factors);
     reader.Read(module.motion);
     reader.Read(module.upscale);
@@ -158,6 +160,9 @@ u32 PipelineCache::LoadShaderV2Modules() {
                 if (!PipelineStore::ParseShaderV2Module(std::move(data), loaded)) {
                     return;
                 }
+                if (loaded.wave32 && !ShaderV2::AutoWave32Enabled()) {
+                    return;
+                }
                 {
                     std::shared_lock lk{v2_mutex};
                     if (v2_modules.contains(loaded.key)) {
@@ -178,6 +183,8 @@ u32 PipelineCache::LoadShaderV2Modules() {
                                        loaded.motion, loaded.table, loaded.uses_flat_ud,
                                        loaded.upscale, loaded.table_draw_id};
                 cached.elided_tcs_factors = loaded.elided_tcs_factors;
+                cached.subgroup_size = loaded.wave32 ? 32u : 64u;
+                ShaderV2::NoteModuleSubgroupSize(loaded.key, cached.subgroup_size);
                 v2_modules.emplace(loaded.key, std::move(cached));
                 v2_checked.insert(loaded.key);
                 ++num_v2_modules;

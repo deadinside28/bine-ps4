@@ -642,6 +642,11 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
                                  loaded.motion, loaded.table, loaded.uses_flat_ud, loaded.upscale,
                                  loaded.table_draw_id};
         imported.elided_tcs_factors = loaded.elided_tcs_factors;
+        if (loaded.wave32 && !ShaderV2::AutoWave32Enabled()) {
+            return;
+        }
+        imported.subgroup_size = loaded.wave32 ? 32u : 64u;
+        ShaderV2::NoteModuleSubgroupSize(loaded.key, imported.subgroup_size);
         v2_modules.emplace(loaded.key, std::move(imported));
         v2_checked.insert(loaded.key);
         ++state.v2_merged;
