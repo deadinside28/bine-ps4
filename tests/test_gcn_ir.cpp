@@ -898,10 +898,11 @@ void TestSsa() {
                     if (VariableOf(phi.var).kind == VarKind::Sgpr &&
                         VariableOf(phi.var).index == 0) {
                         found = true;
-                        ExpectEq(phi.incoming.size(), 4, "phi incoming slots");
-                        Expect(phi.incoming[1] != NoValue && phi.incoming[2] != NoValue,
+                        const auto incoming = program.Incoming(phi);
+                        ExpectEq(incoming.size(), 4, "phi incoming slots");
+                        Expect(incoming[1] != NoValue && incoming[2] != NoValue,
                                "phi has both predecessors");
-                        Expect(phi.incoming[1] != phi.incoming[2], "phi inputs differ");
+                        Expect(incoming[1] != incoming[2], "phi inputs differ");
                     }
                 }
                 Expect(found, "phi for s0 at merge");
@@ -945,7 +946,8 @@ void TestSsa() {
                     if (VariableOf(phi.var).kind == VarKind::Vgpr &&
                         VariableOf(phi.var).index == 5) {
                         found = true;
-                        Expect(phi.incoming[1] != NoValue && phi.incoming[2] != NoValue,
+                        const auto incoming = program.Incoming(phi);
+                        Expect(incoming[1] != NoValue && incoming[2] != NoValue,
                                "buffer-load phi has both predecessors");
                     }
                 }
@@ -1052,6 +1054,92 @@ void TestSsa() {
     }
 }
 
+void TestArgPoolAndUses() {
+    // 1. Hand-built IR: verify arg_pool, SetArgs, AppendArg, Incoming, copy/move semantics,
+    //    and BuildUses accuracy for both Inst and Phi users.
+    Program program;
+    program.blocks.resize(3);
+    for (u32 i = 0; i < 3; ++i) {
+        program.blocks[i].cfg_block = i;
+        program.blocks[i].order = i;
+    }
+    const u32 v_entry0 =
+        program.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 0));
+    const u32 v_entry1 =
+        program.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 1));
+    const u32 v_add =
+        program.AddInst(program.blocks[0], Op::IAdd, Type::B32, true, {v_entry0, v_entry1});
+    const u32 v_mul =
+        program.AddInst(program.blocks[1], Op::IMul, Type::B32, true, {v_add, v_entry0});
+
+    Phi phi;
+    phi.var = VariableId(VarKind::Sgpr, 2);
+    phi.type = Type::B32;
+    phi.uniform = true;
+    phi.result = program.AddValue(Type::B32, true, ValueKind::Phi, phi.var);
+    program.Value(phi.result).block = 2;
+    program.Value(phi.result).index = 0;
+    program.SetIncoming(phi, {v_add, v_mul, NoValue});
+    program.blocks[2].phis.push_back(phi);
+
+    const u32 v_sub =
+        program.AddInst(program.blocks[2], Op::ISub, Type::B32, true, {phi.result, v_entry1});
+
+    // Test AppendArg and SetArgs on an instruction.
+    GcnV2::Ir::Inst& sub_inst = program.blocks[2].insts[0];
+    ExpectEq(program.Args(sub_inst).size(), 2, "arg_pool: initial ISub arg count");
+    program.AppendArg(sub_inst, v_entry0);
+    ExpectEq(program.Args(sub_inst).size(), 3, "arg_pool: AppendArg grows arg count");
+    ExpectEq(program.Args(sub_inst)[2], v_entry0, "arg_pool: AppendArg appended value");
+    program.SetArgs(sub_inst, {phi.result, v_entry1});
+    ExpectEq(program.Args(sub_inst).size(), 2, "arg_pool: SetArgs shrinks in place");
+    ExpectEq(program.Args(sub_inst)[0], phi.result, "arg_pool: SetArgs arg 0");
+    ExpectEq(program.Args(sub_inst)[1], v_entry1, "arg_pool: SetArgs arg 1");
+
+    // Copy and move semantics: copied Program must own an independent arg_pool and rebound views.
+    Program copied = program;
+    ExpectEq(copied.arg_pool.size(), program.arg_pool.size(), "arg_pool: copy preserves pool size");
+    copied.MutableArgs(copied.blocks[0].insts[0])[0] = v_entry1;
+    ExpectEq(program.Args(program.blocks[0].insts[0])[0], v_entry0,
+             "arg_pool: mutating copy does not mutate original");
+    ExpectEq(copied.blocks[0].insts[0].args[0], v_entry1,
+             "arg_pool: copy ArgView is rebound to copied pool");
+
+    Program moved = std::move(copied);
+    ExpectEq(moved.Args(moved.blocks[0].insts[0])[0], v_entry1,
+             "arg_pool: move preserves args");
+    ExpectEq(moved.blocks[0].insts[0].args[0], v_entry1,
+             "arg_pool: move ArgView is rebound to moved pool");
+
+    // BuildUses check on original program:
+    // v_entry0 is used in block 0 inst 0 arg 0, and block 1 inst 0 arg 1.
+    // v_entry1 is used in block 0 inst 0 arg 1, and block 2 inst 0 arg 1.
+    // v_add is used in block 1 inst 0 arg 0, and block 2 phi 0 arg 0.
+    // v_mul is used in block 2 phi 0 arg 1.
+    // phi.result is used in block 2 inst 0 arg 0.
+    // v_sub has 0 uses.
+    const UseIndex uses = BuildUses(program);
+    ExpectEq(uses.Count(v_entry0), 2, "BuildUses: v_entry0 use count");
+    ExpectEq(uses.Count(v_entry1), 2, "BuildUses: v_entry1 use count");
+    ExpectEq(uses.Count(v_add), 2, "BuildUses: v_add use count (1 inst + 1 phi)");
+    ExpectEq(uses.Count(v_mul), 1, "BuildUses: v_mul use count (1 phi)");
+    ExpectEq(uses.Count(phi.result), 1, "BuildUses: phi.result use count");
+    Expect(!uses.HasUses(v_sub), "BuildUses: v_sub has no uses");
+
+    const auto add_uses = uses.UsesOf(v_add);
+    if (add_uses.size() == 2) {
+        Expect(add_uses[0] == Use{UseKind::Inst, 1, 0, 0},
+               "BuildUses: v_add first use is block 1 inst 0 arg 0");
+        Expect(add_uses[1] == Use{UseKind::Phi, 2, 0, 0},
+               "BuildUses: v_add second use is block 2 phi 0 arg 0");
+    }
+    const auto mul_uses = uses[v_mul];
+    if (mul_uses.size() == 1) {
+        Expect(mul_uses[0] == Use{UseKind::Phi, 2, 0, 1},
+               "BuildUses: v_mul use is block 2 phi 0 arg 1");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1062,6 +1150,7 @@ int main() {
     TestSccAndModifiers();
     TestPartialExecWrite();
     TestSsa();
+    TestArgPoolAndUses();
     if (failures == 0) {
         std::printf("PASS: gcn IR ALU semantics, SSA, uniform/varying and opaque nodes\n");
         return 0;
