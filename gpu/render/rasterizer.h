@@ -94,6 +94,10 @@ public:
         return (runtime);
     }
 
+    [[nodiscard]] Scheduler& GetScheduler() noexcept {
+        return scheduler;
+    }
+
     [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
         return (buffer_cache);
     }
@@ -897,6 +901,11 @@ private:
     void EmitIndexBuffer(const DrawBindingContext& bine_ctx);
 
     void ResetBindings(bool bine_isCompute, DrawBindingContext& bine_ctx);
+    /// bbport BB_VK_GAME_SECONDARIES: a draw of a refused capture made bindings that no command
+    /// uses (the whole pass is replayed inline and binds them again). Drop the images' binding
+    /// states and the context's lists; the runtime accesses and the pass-mt slices are left alone
+    /// because the replay performs them itself.
+    void DiscardAbortedDrawBindings(DrawBindingContext& bine_ctx);
     /// bbport BB_DRAW_WATCH=1 (diagnostics): a draw whose viewport, targets or textures differ from
     /// what the same shaders and target had before, for one frame.
     void WatchDraw(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state,

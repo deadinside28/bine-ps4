@@ -3,8 +3,9 @@
 #include "render/runtime.h"
 #include "shim/bb_env.h"
 
-#include <bit>
 #include <algorithm>
+#include <atomic>
+#include <bit>
 
 #include <boost/container/small_vector.hpp>
 #include <vulkan/vulkan_format_traits.hpp>
@@ -34,6 +35,18 @@ constexpr vk::AccessFlags2 WriteAccesses =
     AccessBit::eShaderWrite | AccessBit::eColorAttachmentWrite |
     AccessBit::eDepthStencilAttachmentWrite | AccessBit::eTransferWrite | AccessBit::eMemoryWrite |
     AccessBit::eTransformFeedbackWriteEXT;
+
+/// BB_VK_GAME_SECONDARIES: a transfer, fill, upload or clear entered from inside a secondary
+/// capture. The refusal it is part of runs before any command or host-state change, so the pass
+/// is replayed inline whole; the print (at most eight, with the caller) proves in the run's log
+/// that nothing else reaches the GPU from a dead capture.
+void NoteSecondaryRefusal(const char* bine_what, void* bine_caller) {
+    static std::atomic<u32> bine_printed{0};
+    if (bine_printed.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::printf("Secondary capture: %s refused from %p (the pass replays inline)\n",
+                    bine_what, bine_caller);
+    }
+}
 
 /// The Vulkan image type of a GCN one (1D, 2D or 3D).
 vk::ImageType DimensionOf(Gcn::ImageType type) noexcept {
@@ -180,6 +193,10 @@ void Runtime::AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 acces
 }
 
 void Runtime::FlushBarriers() {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     BeforeImageAccess();
     const bool memory = bool(B().pending_stages);
     if (!memory && B().image_barriers.empty()) {
@@ -246,6 +263,10 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
                       std::optional<VideoCore::SubresourceRange> range,
                       std::source_location caller) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return false;
+    }
     BeforeImageAccess();
     if (scene_targets) {
         scene_targets->NativeAccess(*image, dst_access, caller);
@@ -285,6 +306,11 @@ Runtime::TransferMark::~TransferMark() {
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
+    if (scheduler.InSecondary()) {
+        NoteSecondaryRefusal("CopyBuffer", __builtin_return_address(0));
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     scheduler.EndRendering();
     // Many regions (HLE copy shaders) are tracked as one bounding range per buffer:
     // conservative for barriers, and two lookups instead of two per region.
@@ -420,6 +446,11 @@ bool Runtime::TakePreludeRanges(std::span<const PreludeRange> ranges) {
 }
 
 void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
+    if (scheduler.InSecondary()) {
+        NoteSecondaryRefusal("FillBuffer", __builtin_return_address(0));
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     // BB_PASS_PRELUDE: before the open pass, which then goes on (its later draws see the fill
     // through the prelude's barrier; nothing it recorded so far touched the range).
     if (TakePreludeWrite(dst, offset, size) &&
@@ -440,6 +471,11 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
 
 void Runtime::CopyFromGuestChunk(vk::Buffer src, const VideoCore::Buffer* dst,
                                  std::span<const vk::BufferCopy> copies) {
+    if (scheduler.InSecondary()) {
+        NoteSecondaryRefusal("CopyFromGuestChunk", __builtin_return_address(0));
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     if (copies.empty()) {
         return;
     }
@@ -460,6 +496,11 @@ void Runtime::CopyFromGuestChunk(vk::Buffer src, const VideoCore::Buffer* dst,
 }
 
 void Runtime::UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<const u8> data) {
+    if (scheduler.InSecondary()) {
+        NoteSecondaryRefusal("UpdateBuffer", __builtin_return_address(0));
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     if (data.empty()) {
         return;
     }
@@ -480,6 +521,11 @@ void Runtime::UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<c
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                           std::span<const vk::BufferImageCopy> copies, vk::Format format) {
+    if (scheduler.InSecondary()) {
+        NoteSecondaryRefusal("UploadImage", __builtin_return_address(0));
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     if (format == vk::Format::eUndefined) {
         format = dst->info.pixel_format;
     }
@@ -509,6 +555,11 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
 
 void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                             std::span<const vk::BufferImageCopy> copies) {
+    if (scheduler.InSecondary()) {
+        NoteSecondaryRefusal("DownloadImage", __builtin_return_address(0));
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     SetBackingSamples(src, src->info.num_samples);
     scheduler.EndRendering();
     const TransferMark mark{*this, "image download", *src};
@@ -535,6 +586,10 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
 
 void Runtime::PrepareTransfer(VideoCore::Image* src, VideoCore::Image* dst,
                               vk::PipelineStageFlags2 stage, bool extra_flush) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     scheduler.EndRendering();
     bool needs_flush = Transit(src, Layout::eTransferSrcOptimal, stage, AccessBit::eTransferRead);
     needs_flush |= Transit(dst, Layout::eTransferDstOptimal, stage, AccessBit::eTransferWrite);
@@ -545,6 +600,10 @@ void Runtime::PrepareTransfer(VideoCore::Image* src, VideoCore::Image* dst,
 
 void Runtime::CopyImageRegions(VideoCore::Image* src, VideoCore::Image* dst,
                                std::span<const vk::ImageCopy> regions) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     scheduler.Record([src = src->GetImage(), dst = dst->GetImage(),
                       regions = scheduler.RecordData(regions)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyImage(src, Layout::eTransferSrcOptimal, dst, Layout::eTransferDstOptimal,
@@ -553,6 +612,10 @@ void Runtime::CopyImageRegions(VideoCore::Image* src, VideoCore::Image* dst,
 }
 
 void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     if (src->info.pixel_format != dst->info.pixel_format) {
         LOG_DEBUG(Render_Vulkan, "image copy between formats {} and {}",
                   vk::to_string(src->info.pixel_format), vk::to_string(dst->info.pixel_format));
@@ -597,6 +660,10 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
 
 void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                                      const VideoCore::Buffer* buffer, u64 offset) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     ASSERT(src->info.resources.layers == dst->info.resources.layers &&
            std::min(src->info.resources.levels, dst->info.resources.levels) == 1);
     SetBackingSamples(dst, dst->info.num_samples, false);
@@ -633,6 +700,10 @@ void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* ds
 }
 
 void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     const u32 dst_shift = dst->info.props.is_block ? 2 : 0;
     const u32 src_shift = src->info.props.is_block ? 2 : 0;
     ASSERT(std::max(dst->info.size.width >> (mip + dst_shift), 1u) ==
@@ -655,6 +726,10 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
 }
 
 void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
         if (instance.IsMaintenance8Supported() ||
             src->info.props.is_depth == dst->info.props.is_depth) {
@@ -692,6 +767,10 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
 
 void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
                                const VideoCore::SubresourceRange& range) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     PrepareTransfer(src, dst, Stage::eCopy);
     const vk::ImageSubresourceLayers layers{src->aspect_mask & dst->aspect_mask, 0,
                                             range.base.layer, range.extent.layers};
@@ -707,6 +786,10 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
 void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                            const VideoCore::SubresourceRange& src_range,
                            const VideoCore::SubresourceRange& dst_range) {
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     SetBackingSamples(dst, 1, false);
     const bool resolve = src->backing->num_samples != 1;
     PrepareTransfer(src, dst, resolve ? Stage::eResolve : Stage::eCopy);
@@ -737,6 +820,11 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
 
 void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                          const vk::ClearValue& value) {
+    if (scheduler.InSecondary()) {
+        NoteSecondaryRefusal("ClearImage", __builtin_return_address(0));
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     scheduler.EndRendering();
     if (scene_targets) {
         scene_targets->BeginClear(*dst, range);
@@ -759,6 +847,12 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
 }
 
 void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing) {
+    if (scheduler.InSecondary()) {
+        // A sample-count change replaces the image's backing (and may blit into it): the open
+        // secondary cannot hold that, and the inline replay must see the backing it expects.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return;
+    }
     BeforeImageAccess();
     auto& backing = image->backing;
     if (!backing || backing->num_samples == num_samples) {

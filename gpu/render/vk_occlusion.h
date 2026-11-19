@@ -71,6 +71,9 @@ public:
 
     void Suspend(bool inside_render_pass) override;
     void Resume(bool inside_render_pass) override;
+    /// Scheduler::CarriedScope: the scope holds query commands in this stream only while one of
+    /// the game's queries is open (the stream otherwise keeps it bound for its whole life).
+    [[nodiscard]] bool QueryActive() override;
 
     /// One of the game's queries is open: the samples of the draws recorded now are counted. Its
     /// segments are recorded in the order they are reached, in one command stream, so the pass

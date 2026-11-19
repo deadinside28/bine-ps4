@@ -2035,6 +2035,13 @@ bool PreparePass(Rasterizer& rasterizer) {
     if (!Available()) {
         return false;
     }
+    if (rasterizer.GetScheduler().InSecondary()) {
+        // BB_VK_GAME_SECONDARIES: a capture cannot hold the prepare's dispatches and copies; the
+        // call site has already ended the recorded pass (an abort) and the caller replays inline.
+        // Running the prepare here would drop its commands with the secondary while its flags
+        // stayed cleared.
+        return false;
+    }
     const bool counters = BCounters();
     // BB_V2_READY_B_STEP_GATE: each step runs only when its own cheap flag (an atomic or the
     // layer's pending bit) says it has work. The flags stay set until the step consumes them, so

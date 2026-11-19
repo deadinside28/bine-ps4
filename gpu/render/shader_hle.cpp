@@ -49,6 +49,12 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     }
     auto& runtime = rasterizer.GetRuntime();
     auto& scheduler = runtime.GetScheduler();
+    if (scheduler.InSecondary()) {
+        // The multi-copy dispatch cannot go into a RENDER_PASS_CONTINUE secondary; the pass is
+        // replayed inline, where this runs again outside the capture.
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Ordered);
+        return false;
+    }
     const auto& instance = runtime.GetInstance();
     const u64 align = instance.StorageMinAlignment();
     src_min = Common::AlignDown(src_min, align);
@@ -151,6 +157,12 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const Gcn::ComputePro
                                  Rasterizer& rasterizer) {
     auto& runtime = rasterizer.GetRuntime();
     auto& buffer_cache = rasterizer.GetBufferCache();
+    if (runtime.GetScheduler().InSecondary()) {
+        // The HLE copy ends the render pass and records buffer copies or a dispatch; a
+        // RENDER_PASS_CONTINUE secondary can hold neither. The inline replay copies for real.
+        runtime.GetScheduler().RefuseSecondary(VkGameSecondaries::AbortReason::Ordered);
+        return true;
+    }
 
     const auto ctl_buf_sharp = info.buffers[0].GetSharp(info);
     const auto src_buf_sharp = info.buffers[1].GetSharp(info);

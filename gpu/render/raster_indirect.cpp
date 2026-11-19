@@ -453,6 +453,11 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // preparation and may fill the context. The record phase must only read it. The snapshot
     // and the check are out of line: when the split is not being verified, the record path
     // pays one predictable branch.
+    // BB_VK_GAME_SECONDARIES: a command before this draw (a binding, a publish) refused the
+    // capture; nothing of the draw may be recorded into the dead secondary.
+    if (scheduler.SecondaryAborted()) {
+        return;
+    }
     const bool split_verify = draw_split_verify;
     if (split_verify) {
         CaptureDrawSplit(ctx);
@@ -509,6 +514,11 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                     scheduler.EndRendering();
                 }
                 V2Ready::PreparePass(*this);
+                // A capture cannot hold the prepare's dispatches and copies; ending the pass
+                // refused it, and nothing more of this draw may go into the dead buffer.
+                if (scheduler.SecondaryAborted()) {
+                    return;
+                }
             }
         } else if (V2Ready::Available()) {
             // BB_V2_READY_B_COUNTERS needs the pending flags even when the pass already begins;
@@ -568,6 +578,11 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                 // admissions/modified textures can enqueue barriers or table updates. Prepare outside any
                 // active render pass before deciding the pass's dynamic-state and PendingPassCut boundary.
                 V2Ready::PreparePass(*this);
+                // The prepare records its dispatches, copies and barriers into the primary: a
+                // capture cannot hold them (the ended pass refused it), so stop the draw here.
+                if (scheduler.SecondaryAborted()) {
+                    return;
+                }
             }
         }
     }
