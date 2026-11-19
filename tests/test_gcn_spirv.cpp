@@ -5961,6 +5961,154 @@ void TestTableWritableAndFormattedModule() {
     }
 }
 
+void TestAutoWave32() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const auto check_requires = [&](const std::vector<GcnInst>& insts, Spirv::Stage stage,
+                                    bool expected_wave64, const char* label,
+                                    const Spirv::ComputeInfo* compute = nullptr) {
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            Expect(false, std::string(label) + ": BuildPipeline");
+            return;
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        Expect(GcnV2::RequiresWave64(ir, plan, stage) == expected_wave64,
+               std::string(label) + (expected_wave64 ? ": RequiresWave64 == true"
+                                                     : ": RequiresWave64 == false"));
+        if (!expected_wave64) {
+            std::vector<u32> words;
+            Spirv::Error error;
+            const bool ok =
+                Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, nullptr,
+                                /*subgroup_size=*/32, compute);
+            Expect(ok, std::string(label) + ": SPIR-V generation at subgroup_size=32 succeeds");
+            if (ok) {
+                Expect(Validate(words),
+                       std::string(label) + ": SPIR-V at subgroup_size=32 validates");
+            }
+        }
+    };
+
+    // 1. Simple VS/PS/CS without wave masks -> Wave32-safe (!RequiresWave64) + validates at 32.
+    {
+        GcnInst add = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(add, 0, OperandField::VectorGPR, 0);
+        Src(add, 1, OperandField::VectorGPR, 1);
+        Dst(add, 0, OperandField::VectorGPR, 2);
+        GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+        exp.control.exp.target = 12; // POS0
+        exp.control.exp.en = 0xF;
+        Src(exp, 0, OperandField::VectorGPR, 2);
+        Src(exp, 1, OperandField::VectorGPR, 2);
+        Src(exp, 2, OperandField::VectorGPR, 2);
+        Src(exp, 3, OperandField::VectorGPR, 2);
+        check_requires({add, exp, end}, Spirv::Stage::Vertex, false, "auto_wave32 simple VS");
+    }
+    {
+        // PS4 OrbShdr leading marker (`s_mov_b32 vcc_hi, 9`) + ALU + `EXP mrt0 ... done vm`.
+        GcnInst orb = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(orb, 0, OperandField::LiteralConst, 9);
+        Dst(orb, 0, OperandField::VccHi, 0);
+        GcnInst mul = Make("V_MUL_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(mul, 0, OperandField::VectorGPR, 0);
+        Src(mul, 1, OperandField::VectorGPR, 1);
+        Dst(mul, 0, OperandField::VectorGPR, 2);
+        GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+        exp.control.exp.target = 0; // MRT0
+        exp.control.exp.en = 0xF;
+        exp.control.exp.done = 1;
+        exp.control.exp.vm = 1;
+        Src(exp, 0, OperandField::VectorGPR, 2);
+        Src(exp, 1, OperandField::VectorGPR, 2);
+        Src(exp, 2, OperandField::VectorGPR, 2);
+        Src(exp, 3, OperandField::VectorGPR, 2);
+        check_requires({orb, mul, exp, end}, Spirv::Stage::Fragment, false,
+                       "auto_wave32 simple PS");
+    }
+    {
+        GcnInst load = Make("BUFFER_LOAD_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+        load.control.mubuf.count = 1;
+        load.control.mubuf.size = 4;
+        Src(load, 0, OperandField::VectorGPR, 0);
+        Src(load, 1, OperandField::VectorGPR, 1);
+        Src(load, 2, OperandField::ScalarGPR, 4);
+        Src(load, 3, OperandField::ScalarGPR, 8);
+        Dst(load, 0, OperandField::VectorGPR, 1);
+        GcnInst store = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+        store.control.mubuf.count = 1;
+        store.control.mubuf.size = 4;
+        Src(store, 0, OperandField::VectorGPR, 0);
+        Src(store, 1, OperandField::VectorGPR, 1);
+        Src(store, 2, OperandField::ScalarGPR, 4);
+        Src(store, 3, OperandField::ScalarGPR, 8);
+        Spirv::ComputeInfo compute{};
+        compute.num_thread = {64, 1, 1};
+        check_requires({load, store, end}, Spirv::Stage::Compute, false, "auto_wave32 simple CS",
+                       &compute);
+    }
+
+    // 2. Ballot / V_CMP -> RequiresWave64 == true.
+    {
+        GcnInst cmp = Make("V_CMP_EQ_U32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+        check_requires({cmp, end}, Spirv::Stage::Fragment, true, "auto_wave32 Ballot/V_CMP");
+    }
+
+    // 3. ReadLane and ReadFirstLane -> RequiresWave64 == true.
+    {
+        GcnInst rl = Make("V_READLANE_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(rl, 0, OperandField::VectorGPR, 0);
+        Src(rl, 1, OperandField::LiteralConst, 0);
+        Dst(rl, 0, OperandField::ScalarGPR, 0);
+        check_requires({rl, end}, Spirv::Stage::Fragment, true, "auto_wave32 ReadLane");
+    }
+    {
+        GcnInst rfl = Make("V_READFIRSTLANE_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(rfl, 0, OperandField::VectorGPR, 0);
+        Dst(rfl, 0, OperandField::ScalarGPR, 0);
+        check_requires({rfl, end}, Spirv::Stage::Fragment, true, "auto_wave32 ReadFirstLane");
+    }
+
+    // 4. DS_SWIZZLE_B32 -> RequiresWave64 == true.
+    {
+        GcnInst swz = MakeDs("DS_SWIZZLE_B32", 4);
+        swz.control.ds.offset0 = 0x1F;
+        swz.control.ds.offset1 = 0x80;
+        Src(swz, 0, OperandField::VectorGPR, 0);
+        Dst(swz, 0, OperandField::VectorGPR, 1);
+        check_requires({swz, end}, Spirv::Stage::Fragment, true, "auto_wave32 DS_SWIZZLE_B32");
+    }
+
+    // 5. V_MBCNT_HI_U32_B32 -> RequiresWave64 == true.
+    {
+        GcnInst mb = Make("V_MBCNT_HI_U32_B32", Encoding::VOP3, InstCategory::VectorALU);
+        Src(mb, 0, OperandField::ScalarGPR, 0);
+        Src(mb, 1, OperandField::VectorGPR, 0);
+        Dst(mb, 0, OperandField::VectorGPR, 1);
+        check_requires({mb, end}, Spirv::Stage::Fragment, true, "auto_wave32 V_MBCNT_HI_U32_B32");
+    }
+
+    // 6. Unbarriered shared memory cross-lane in Compute -> RequiresWave64 == true.
+    {
+        GcnInst write = MakeDs("DS_WRITE_B32", 4);
+        Src(write, 0, OperandField::VectorGPR, 0);
+        Src(write, 1, OperandField::VectorGPR, 1);
+        GcnInst read = MakeDs("DS_READ_B32", 4);
+        Src(read, 0, OperandField::VectorGPR, 2);
+        Dst(read, 0, OperandField::VectorGPR, 3);
+        Spirv::ComputeInfo compute{};
+        compute.num_thread = {64, 1, 1};
+        compute.lds_size = 256;
+        check_requires({write, read, end}, Spirv::Stage::Compute, true,
+                       "auto_wave32 unbarriered shared cross-lane CS", &compute);
+    }
+}
+
 int main() {
     TestReadyModules();
     TestReadyRectQuad();
@@ -6042,6 +6190,7 @@ int main() {
     TestVertexSceneJitter();
     TestInjectionVertexPosition();
     TestGrassTrampleAsset();
+    TestAutoWave32();
     if (failures == 0) {
         std::printf("PASS: SPIR-V generation, SSA words, structured flow and refusal gates\n");
         return 0;

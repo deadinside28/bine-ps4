@@ -135,6 +135,7 @@ struct V2Module {
     /// fragment stage). A module of the other row-addressing mode must not be reused.
     bool table_draw_id = false;
     u32 elided_tcs_factors = 0;
+    bool wave32 = false;
     GcnV2::Plan::UpscaleHints upscale;
 };
 
@@ -160,7 +161,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         bool uses_flat_ud = false,
                         const GcnV2::Plan::UpscaleHints& upscale = {},
                         bool table_draw_id = false,
-                        u32 elided_tcs_factors = 0);
+                        u32 elided_tcs_factors = 0,
+                        bool wave32 = false);
 /// Reads one cache entry (WarmUp). False: another module version (the modules are translated
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
 [[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);
@@ -172,6 +174,6 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     const std::vector<ShaderV2::DescriptorBinding>& descriptors,
     const ShaderV2::FragmentInterface& interp, const GcnV2::Plan::MotionPlan& motion, bool table,
     bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id = false,
-    u32 elided_tcs_factors = 0);
+    u32 elided_tcs_factors = 0, bool wave32 = false);
 
 } // namespace Vulkan::PipelineStore

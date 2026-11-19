@@ -600,6 +600,10 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
             if (v2 == nullptr) {
                 return false; // its module is not in the cache: translated when drawn
             }
+            if (v2->subgroup_size == 32 &&
+                (!ShaderV2::AutoWave32Enabled() || !ShaderV2::AutoWave32StageSupported(stage))) {
+                return false;
+            }
             // A pipeline whose module reads the set-1 arrays is only usable in a run that has
             // them: creating its layout with a null set-1 handle (Bindless::Layout() is empty
             // without BB_V2_BINDLESS) would be invalid. The entry stays for the runs that do.

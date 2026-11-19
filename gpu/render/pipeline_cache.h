@@ -118,6 +118,7 @@ struct V2ProgramModule {
     bool ready_scene_mip_bias = false;
     std::vector<ShaderV2::ReadyResourceSlot> ready_resources;
     u32 elided_tcs_factors = 0; ///< store-only Hull tess-factor V# descriptors elided
+    u32 subgroup_size = 64; ///< effective subgroup size the module was generated for (32 or 64)
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.

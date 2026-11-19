@@ -163,6 +163,17 @@ public:
     /// The compute subgroup size of one program: the per-program override first, then the
     /// stage's usual choice (profile and BB_V2_WAVE).
     u32 ComputeSubgroupSize(u64 program_hash) const;
+    /// BB_V2_AUTO_WAVE32: true when this stage's driver accepts requiredSubgroupSize=32 and no
+    /// explicit wave override (BB_V2_WAVE or BB_EMULATE_NV_LIMITS) forces a size for the stage.
+    bool CanAutoWave32(vk::ShaderStageFlagBits stage) const {
+        return ForcedWaveSize(stage) == 0 && !emulates_nv_limits &&
+               IsSubgroupSize32Supported(stage);
+    }
+    /// BB_V2_AUTO_WAVE32 for compute: also respects BB_V2_WAVE64_COMPUTE.
+    bool CanAutoComputeWave32(u64 program_hash) const {
+        return !ForcesComputeWave64(program_hash) &&
+               CanAutoWave32(vk::ShaderStageFlagBits::eCompute);
+    }
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
     }
