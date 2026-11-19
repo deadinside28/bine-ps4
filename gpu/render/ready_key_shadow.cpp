@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
 #include <cstdio>
@@ -38,6 +39,10 @@ extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan::ReadyKeyShadow {
 namespace {
+
+// Host sample-mixing capabilities (Rasterizer publishes them); true until it does.
+std::atomic<bool> sample_caps_any{true};
+std::atomic<bool> sample_caps_depth{true};
 
 #if !defined(__x86_64__) && !defined(_M_X64)
 inline std::uint64_t __rdtsc() {
@@ -178,6 +183,11 @@ u32 ConditionsOfDraw(const BbGnmShadow::PassDraw& draw) {
     return conditions;
 }
 
+void SetSampleCaps(bool mixed_any, bool mixed_depth) {
+    sample_caps_any.store(mixed_any, std::memory_order_relaxed);
+    sample_caps_depth.store(mixed_depth, std::memory_order_relaxed);
+}
+
 bool Enabled() {
     static const bool on = EnabledOnce();
     return on;
@@ -227,6 +237,7 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
             has_chosen[sw_stage] = true;
         }
     }
+    // The mask and the target are filled below, once the register targets are known.
     if (any_motion) {
         out.key.motion_vectors = 1;
     }
@@ -430,6 +441,12 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
         out.key.color_samples[cb] = color_samples;
         out.key.num_samples = std::max(out.key.num_samples, color_samples);
     }
+    // The motion attachment is the upscaler's selection on stage B, not a register, but the key it
+    // compiled carries the synthetic target: without it the pipeline lookup (a byte compare)
+    // never finds a motion draw's pipeline.
+    if (any_motion) {
+        PipelineStore::FillMotionTarget(out.key);
+    }
     out.known |= KfColorTargets | KfBlendControls | KfWriteMasks;
     // The mixed-sample device fixup is the one thing in the sample counts the record cannot know:
     // it applies only when the targets disagree with each other or with the depth buffer.
@@ -437,9 +454,16 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
         (uniform_color_samples && color_samples == out.key.depth_samples)) {
         out.known |= KfSamples;
     }
-    if (color_samples != 0 && !uniform_color_samples) {
-        out.key.color_samples.fill(out.key.depth_samples);
-        out.key.num_samples = out.key.depth_samples;
+    if (color_samples != 0) {
+        // The device fixup of PipelineCache::RefreshGraphicsKey, with the capabilities the
+        // rasterizer published (the shadow has no instance).
+        const bool depth_mismatch = db_enabled && color_samples != out.key.depth_samples;
+        if ((!uniform_color_samples && !sample_caps_any.load(std::memory_order_relaxed)) ||
+            (uniform_color_samples && depth_mismatch &&
+             !sample_caps_depth.load(std::memory_order_relaxed))) {
+            out.key.color_samples.fill(out.key.depth_samples);
+            out.key.num_samples = out.key.depth_samples;
+        }
     }
 
     // The motion attachment is the upscaler's selection on stage B (a vertex buffer shape rule),

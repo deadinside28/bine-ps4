@@ -27,7 +27,7 @@ index 1fa6a61..f7b8f24 100644
  
  typedef enum FfxVkPortableValidationIssueBits {
 diff --git a/src/ffx_vk_fsr3_portable.cpp b/src/ffx_vk_fsr3_portable.cpp
-index 578f9a3..8694361 100644
+index 578f9a3..69ccda5 100644
 --- a/src/ffx_vk_fsr3_portable.cpp
 +++ b/src/ffx_vk_fsr3_portable.cpp
 @@ -36,7 +36,8 @@ constexpr uint32_t kKnownContextFlags =
@@ -115,10 +115,10 @@ index 578f9a3..8694361 100644
 +        // No optical-flow pass: interpolation still reads the two images, so they are cleared once
 +        // (zero flow vector, scene-change history 0 = no change) and left in the layout the
 +        // frame-interpolation dispatch registers them in (UNORDERED_ACCESS = GENERAL). Nothing
-+        // writes them afterwards.
++        // writes them afterwards. The flag is set once Prepare has recorded, not here: a failed
++        // Prepare must clear again.
 +        if (!context->opticalFlowCleared) {
 +            clearOpticalFlowImages(context, prepareInfo->commandBuffer);
-+            context->opticalFlowCleared = true;
 +        }
 +    } else {
 +        FfxOpticalflowDispatchDescription opticalFlowDispatch{};
@@ -141,3 +141,12 @@ index 578f9a3..8694361 100644
  
      FfxFrameInterpolationPrepareDescription interpolationPrepare{};
      interpolationPrepare.commandList = ffxGetCommandListVK(prepareInfo->commandBuffer);
+@@ -908,6 +957,8 @@ extern "C" FfxVkPortableResult ffxVkPortableFrameGenerationContextPrepare(
+     ffxResult = ffxFrameInterpolationPrepare(&context->interpolationContext, &interpolationPrepare);
+     if (ffxResult != FFX_OK)
+         return fromFfxResult(ffxResult);
++    if (context->createInfo.flags & FFX_VK_PORTABLE_CONTEXT_NO_OPTICAL_FLOW)
++        context->opticalFlowCleared = true;
+     context->sharedResourcesInitialized = true;
+     context->prepared = true;
+     context->dispatched = false;

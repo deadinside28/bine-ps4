@@ -8,6 +8,7 @@
 #include "buffers/memory_model.h"
 #include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "render/ready_key_shadow.h"
 #include "shim/bb_env.h"
 #include <set>
 #include <string>
@@ -130,6 +131,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     GpuProfiler::Init(instance, scheduler);
     ReadyDrawPool::SetCache(&pipeline_cache);
     PassRecord::SetCache(&pipeline_cache);
+    ReadyKeyShadow::SetSampleCaps(instance.IsMixedAnySamplesSupported(),
+                                  instance.IsMixedDepthSamplesSupported());
     ReadyPassShadow::Register();
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);

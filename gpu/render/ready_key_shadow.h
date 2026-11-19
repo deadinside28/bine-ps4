@@ -64,6 +64,10 @@ struct RecordKey {
 /// apart and a record lookup prefers the non-motion variant.
 [[nodiscard]] u32 ConditionsOfDraw(const BbGnmShadow::PassDraw& draw);
 
+/// The host's mixed sample-count support (Instance::IsMixedAnySamplesSupported/DepthSamples): the
+/// shadow has no instance, and the key's sample counts depend on it.
+void SetSampleCaps(bool mixed_any, bool mixed_depth);
+
 /// Fold thread: assembles the key of a recorded draw. `draw` is the published record, its packet
 /// and submission identify the admission slot. Returns an invalid key when the draw has no
 /// admission record (stage B may still have picked a pipeline for it).
