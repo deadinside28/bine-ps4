@@ -154,6 +154,15 @@ u64 VerifiedPacketBody(u64 cmdptr) {
     return cmdptr + static_cast<u64>(delta + 8u);
 }
 
+// BB_GAME_VK_DIRECT: the recorder must know a DCB's range even when its first hook is a late
+// draw; a zero pointer or an unreadable range makes the call a no-op.
+void NoteDcbRange(u64 dcb_ptr, const DcbState& state) {
+    if (Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::ObserveDcbRange(dcb_ptr, state.beginptr, state.endptr,
+                                              state.cmdptr);
+    }
+}
+
 // Gnm::CommandBuffer header across SDK 1.75..4.00: +0x00 beginptr, +0x08 endptr, +0x10 cmdptr.
 DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
     g_method_calls[method].fetch_add(1, std::memory_order_relaxed);
@@ -217,7 +226,8 @@ void ObserveDispatchCore(DcbMethod method, u64 rdi) {
 void ObserveStateCore(DcbMethod method, u64 rdi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
-    TrackDcb(rdi, method);
+    const DcbState st = TrackDcb(rdi, method);
+    NoteDcbRange(rdi, st);
     g_state_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -292,11 +302,23 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 // SDK 4.00 matches ComputeCommandBuffer::set{V,T,S}sharpInUserData(ccb, start_slot, sharp),
 // whereas SDK 1.75..2.50 match DrawCommandBuffer::set{V,T,S}sharpInUserData(dcb, stage, slot, sharp).
 void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
-    if (BbGnmReady::Wanted() && rdi != 0 && (rdi & 0x7u) == 0) {
+    const bool direct = Vulkan::GameVkDirect::Enabled();
+    if ((BbGnmReady::Wanted() || direct) && rdi != 0 && (rdi & 0x7u) == 0) {
+        // Read the range once here: it arms the recorder even when the object hooks below are
+        // off (the early return), and the ready ticket needs the same cmdptr.
+        u64 beginptr = 0;
+        u64 endptr = 0;
         u64 cmdptr = 0;
+        std::memcpy(&beginptr, reinterpret_cast<const void*>(rdi + 0x00), sizeof(u64));
+        std::memcpy(&endptr, reinterpret_cast<const void*>(rdi + 0x08), sizeof(u64));
         std::memcpy(&cmdptr, reinterpret_cast<const void*>(rdi + 0x10), sizeof(u64));
         if (cmdptr != 0) {
-            NoteLibTicket(cmdptr);
+            if (BbGnmReady::Wanted()) {
+                NoteLibTicket(cmdptr);
+            }
+            if (direct) {
+                Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
+            }
         }
     }
     if (!BbGnmObjects::Enabled()) {
@@ -316,6 +338,7 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetVsharpInUserData);
+    NoteDcbRange(rdi, st);
     const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
     if (sharp_ptr != 0) {
         Gcn::Buffer buf{};
@@ -340,6 +363,7 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetTsharpInUserData);
+    NoteDcbRange(rdi, st);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
     }
@@ -368,6 +392,7 @@ void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetSsharpInUserData);
+    NoteDcbRange(rdi, st);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
     }
@@ -389,6 +414,7 @@ void ObserveSetPointerCore(u64 rdi, u64 pointer) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetPointerInUserData);
+    NoteDcbRange(rdi, st);
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
     }
@@ -446,23 +472,31 @@ void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
     FinishSample(sampled, start);
 }
 
-// Reads Gnm::CommandBuffer::endptr (+0x08) and cmdptr (+0x10) without mutating g_userdata_calls
-// or TrackDcb counters so existing 42/42 summary invariants stay exact.
-bool ReadDcbPointers(u64 dcb_ptr, u64& out_cmdptr, u64& out_endptr) {
-    out_cmdptr = 0;
+// Reads Gnm::CommandBuffer::beginptr (+0x00), endptr (+0x08) and cmdptr (+0x10) without
+// mutating g_userdata_calls or TrackDcb counters so existing 42/42 summary invariants stay exact.
+bool ReadDcbRange(u64 dcb_ptr, u64& out_beginptr, u64& out_endptr, u64& out_cmdptr) {
+    out_beginptr = 0;
     out_endptr = 0;
+    out_cmdptr = 0;
     if (dcb_ptr == 0 || (dcb_ptr & 0x7u) != 0) {
         return false;
     }
+    std::memcpy(&out_beginptr, reinterpret_cast<const void*>(dcb_ptr + 0x00), sizeof(u64));
     std::memcpy(&out_endptr, reinterpret_cast<const void*>(dcb_ptr + 0x08), sizeof(u64));
     std::memcpy(&out_cmdptr, reinterpret_cast<const void*>(dcb_ptr + 0x10), sizeof(u64));
     return true;
 }
 
+
+
 void ObserveSetVsharpGfx4Core(u64 rdi, u64 rcx) {
-    u64 cmdptr = 0;
+    u64 beginptr = 0;
     u64 endptr = 0;
-    const bool have_dcb = ReadDcbPointers(rdi, cmdptr, endptr);
+    u64 cmdptr = 0;
+    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
+    if (have_dcb && Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
+    }
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
         NoteLibTicket(cmdptr);
     }
@@ -495,9 +529,13 @@ void ObserveSetVsharpGfx4Core(u64 rdi, u64 rcx) {
 }
 
 void ObserveSetTsharpGfx4Core(u64 rdi, u64 rcx) {
-    u64 cmdptr = 0;
+    u64 beginptr = 0;
     u64 endptr = 0;
-    const bool have_dcb = ReadDcbPointers(rdi, cmdptr, endptr);
+    u64 cmdptr = 0;
+    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
+    if (have_dcb && Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
+    }
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
         NoteLibTicket(cmdptr);
     }
@@ -523,9 +561,14 @@ void ObserveSetTsharpGfx4Core(u64 rdi, u64 rcx) {
 }
 
 void ObserveSetSsharpGfx4Core(u64 rdi, u64 rcx) {
-    u64 cmdptr = 0;
+    u64 beginptr = 0;
     u64 endptr = 0;
-    if (BbGnmReady::Wanted() && ReadDcbPointers(rdi, cmdptr, endptr) && cmdptr != 0) {
+    u64 cmdptr = 0;
+    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
+    if (have_dcb && Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
+    }
+    if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
         NoteLibTicket(cmdptr);
     }
     if (rcx != 0) {
@@ -534,9 +577,14 @@ void ObserveSetSsharpGfx4Core(u64 rdi, u64 rcx) {
 }
 
 void ObserveSetLibOnlyCore(u64 rdi) {
-    u64 cmdptr = 0;
+    u64 beginptr = 0;
     u64 endptr = 0;
-    if (BbGnmReady::Wanted() && ReadDcbPointers(rdi, cmdptr, endptr) && cmdptr != 0) {
+    u64 cmdptr = 0;
+    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
+    if (have_dcb && Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
+    }
+    if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
         NoteLibTicket(cmdptr);
     }
 }

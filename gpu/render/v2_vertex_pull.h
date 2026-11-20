@@ -14,6 +14,9 @@
 
 namespace Shader {
 struct Info;
+namespace Gcn {
+struct FetchShaderData;
+}
 }
 
 namespace Vulkan {
@@ -26,9 +29,13 @@ namespace Vulkan::V2VertexPull {
 /// BB_V2_READY_VERTEX_PULL=1 (default 0) with BB_V2_READY active.
 [[nodiscard]] bool Wanted();
 
+/// Whether this draw's fetch shader can be pulled at all: the switch is on, the mode the stage
+/// is specialized for is supported, and every current V# uses a format the decoder covers.
+[[nodiscard]] bool CanPull(const Shader::Info& vs, const Shader::Gcn::FetchShaderData& fetch,
+                           bool motion_vectors) noexcept;
+
 /// The pulled form of a vertex stage state: `in` without vertex inputs, with the fetch shader's
-/// attributes as module loads. False (keep the inputs) when the program has no fetch attributes
-/// or a current V# uses a format the module's decoder does not cover.
+/// attributes as module loads. False (keep the inputs) when CanPull refuses.
 [[nodiscard]] bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
                               GcnV2::Spirv::VertexStageInfo& out);
 

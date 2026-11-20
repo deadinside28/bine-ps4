@@ -41,6 +41,9 @@ struct PublishedPipeline {
     u32 plan_id = kInvalidPlanId;
     bool multistage = false;
     bool eligible = false; ///< no fixed-function vertex bindings, single-stage Ready
+    /// Why `eligible` is false (0 for an eligible entry): 1 formats, 2 no plan, 4 a
+    /// fixed-function vertex input, 8 a Ready pipeline that does not pull its attributes.
+    u8 ineligible_flags = 0;
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
     u64 static_regs_hash = 0; ///< HashGamePipelineStaticState (includes the formats)

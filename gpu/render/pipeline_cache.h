@@ -340,6 +340,9 @@ private:
         ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
         bool ready_checked = false;
         bool gnm_ready_checked = false;
+        /// A remembered Ready variant that does not pull its vertex attributes: the full
+        /// selection was re-run once to let it build the pulled variant (BB_GAME_VK_DIRECT).
+        bool pull_upgrade_tried = false;
     };
     static constexpr size_t RememberedDrawVariants = 4;
     struct RememberedHeader {
@@ -382,6 +385,9 @@ private:
         ShaderV2::ReadyRefusal ready_refusal = ShaderV2::ReadyRefusal::Unknown;
         bool ready_checked = false;
         bool gnm_ready_checked = false;
+        /// A remembered Ready pipeline that does not pull its vertex attributes: the full
+        /// selection was re-run once to build the pulled variant (BB_GAME_VK_DIRECT).
+        bool pull_upgrade_tried = false;
     };
     u64 ReadyFetchSpec(const Shader::Info& info, const Shader::Gcn::FetchShaderData* fetch,
                        Shader::DrawSharps* capture) const;
