@@ -64,7 +64,8 @@ static int name_has(const char *entry, size_t length, const char *part) {
     return at && (size_t)(at - entry) < length;
 }
 
-enum { BB_ENV_SETTING, BB_ENV_TUNING, BB_ENV_DEBUG, BB_ENV_INTERNAL, BB_ENV_BUILD };
+enum { BB_ENV_SETTING, BB_ENV_TUNING, BB_ENV_DEBUG, BB_ENV_INTERNAL, BB_ENV_BUILD,
+       BB_ENV_EXPERIMENTAL };
 static void print_environment(void) {
     static const struct { const char *name; int kind; } known[] = {
 #define BB_ENV(name, kind, text) {#name, BB_ENV_##kind},

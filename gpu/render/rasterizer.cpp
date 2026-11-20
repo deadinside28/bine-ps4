@@ -505,6 +505,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.owner = nullptr;
             span.slot_chunks.clear();
             GameVkDirect::NoteSpanExecuted();
+            GameVkDirect::NoteDynamicHit(*published, span.draws);
             return true;
         }
         // A different pass, or a state the recorded secondaries cannot share: execute what is
@@ -660,6 +661,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     span.owner = nullptr;
     span.slot_chunks.clear();
     GameVkDirect::NoteSpanExecuted();
+    GameVkDirect::NoteDynamicHit(*published, span.draws);
     if (!GameVkDirect::BatchEnabled() || has_clear) {
         FlushPendingGameVkSpans();
     }

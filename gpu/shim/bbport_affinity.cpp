@@ -107,6 +107,16 @@ void Start() {
     // Without SMT the stages have whole cores anyway; with 4 cores, two reserved left the game's
     // own threads too little.
     const bool forced = env && env[0] == '1';
+    // BB_GAME_VK_DIRECT=1 records the game's own draws on its GX threads: the reserved core(s)
+    // of the draw-stage threads would idle while the game threads compete for the rest.
+    if (!forced) {
+        const char* direct = bb_env("BB_GAME_VK_DIRECT");
+        if (direct != nullptr && (std::strcmp(direct, "1") == 0 ||
+                                  std::strcmp(direct, "on") == 0 ||
+                                  std::strcmp(direct, "true") == 0)) {
+            return;
+        }
+    }
     if (!forced && (!smt || cores.size() < 6)) {
         return;
     }

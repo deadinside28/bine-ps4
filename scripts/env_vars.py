@@ -25,6 +25,8 @@ KINDS = {
     'INTERNAL': ('Internal', 'Passed between the launchers, run.py / run.sh and the game. Not meant to '
                  'be set by hand.'),
     'BUILD': ('Build', 'Read by the build and packaging scripts only.'),
+    'EXPERIMENTAL': ('Experimental', 'Switches for behaviour still being measured; the defaults are '
+                    'the shipped path.'),
 }
 
 # The code: C/C++ string literals, and the scripts' own lines (not their comments).
