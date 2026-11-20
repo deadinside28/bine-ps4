@@ -430,7 +430,26 @@ void Rasterizer::FlushPendingGameVkSpans() {
             }
             if (V2Ready::Available() &&
                 (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())) {
+                // Protect batch.state's render targets while PreparePass runs
+                // PublishReadyResources: ScopeCleanup cleared is_target when the opening span
+                // returned, so without this guard PublishReadyResources would transit re-queued
+                // targets to SHADER_READ_ONLY / DEPTH_STENCIL_READ_ONLY right before
+                // ExecutePreRecordedSecondariesKeepOpen opens the pass.
+                boost::container::small_vector<std::pair<VideoCore::ImageId, u32>, 10>
+                    saved_targets;
+                saved_targets.reserve(batch.target_images.size());
+                for (const VideoCore::ImageId id : batch.target_images) {
+                    if (!id) {
+                        continue;
+                    }
+                    auto& binding_state = texture_cache.GetImage(id).BindingState();
+                    saved_targets.emplace_back(id, u32{binding_state.is_target});
+                    binding_state.is_target = 1u;
+                }
                 (void)V2Ready::PreparePass(*this);
+                for (auto it = saved_targets.rbegin(); it != saved_targets.rend(); ++it) {
+                    texture_cache.GetImage(it->first).BindingState().is_target = it->second;
+                }
             }
             const u64 dispatch_inv_epoch =
                 V2Ready::Available() ? V2Ready::InvalidationEpoch() : live_inv_epoch;
@@ -671,6 +690,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.has_clear = has_clear;
         pending_game_vk.in_open_pass = in_open_pass;
         pending_game_vk.state = state;
+        pending_game_vk.target_images.assign(ctx.bound_images.begin(), ctx.bound_images.end());
         pending_game_vk.formats = span.formats;
         pending_game_vk.formats_hash = span.formats_hash;
         pending_game_vk.table_epoch = span.table_epoch;

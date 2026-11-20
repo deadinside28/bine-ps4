@@ -974,6 +974,11 @@ private:
         /// were pre-dispatched, so the flush appends executeCommands without closing the pass.
         bool in_open_pass = false;
         RenderState state{};
+        /// Target ImageIds bound by this batch's pass (`ctx.bound_images` from the opening span).
+        /// Re-marked `is_target = 1` around a flush-time V2Ready::PreparePass so
+        /// PublishReadyResources does not transit batch.state's attachments to sampled layouts
+        /// before vkCmdBeginRendering (VUID-vkCmdBeginRendering-pRenderingInfo-09588/09590/09592).
+        boost::container::small_vector<VideoCore::ImageId, 10> target_images{};
         PipelineRenderingFormats formats{};
         u64 formats_hash = 0;
         u32 table_epoch = 0;
