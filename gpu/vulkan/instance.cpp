@@ -164,7 +164,8 @@ Instance::Instance(s32 bine_deviceIndex, bool bine_validation)
 
 Instance::Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex,
                    bool bine_validation)
-    : instance{CreateInstance(bine_windowInfo.type, bine_validation)} {
+    : instance{CreateInstance(bine_windowInfo.type, bine_validation)},
+      validation_enabled{bine_validation} {
     if (bine_validation) {
         debug_callback = CreateDebugCallback(*instance);
     }

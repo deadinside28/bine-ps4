@@ -33,9 +33,40 @@ namespace DriverPcache {
 [[nodiscard]] vk::UniquePipelineCache Create(const Instance& instance);
 
 /// Vulkan needs host access to a pipeline cache synchronized: pipeline creation holds this
-/// shared, vkGetPipelineCacheData holds it exclusively. Pipeline creation still runs on several
-/// threads at once.
+/// shared (exclusively when Vulkan validation is enabled), vkGetPipelineCacheData holds it
+/// exclusively. Without validation, pipeline creation still runs on several threads at once.
 [[nodiscard]] std::shared_mutex& CacheMutex();
+
+/// Holds CacheMutex shared for pipeline creation in normal runs, so compilation still runs on
+/// several threads at once; with Vulkan validation enabled it holds it exclusively instead.
+/// CoreChecks::ValidateShaderStage runs SetSpecConstantDefaultValuePass on the shared
+/// VkShaderModules with pSpecializationInfo (VUID-VkPipelineShaderStageCreateInfo-
+/// pSpecializationInfo-06849), which is not thread-safe: concurrent creations race and crash.
+class PipelineCreateLock {
+public:
+    explicit PipelineCreateLock(bool serialize) : serialize{serialize} {
+        if (serialize) {
+            CacheMutex().lock();
+        } else {
+            CacheMutex().lock_shared();
+        }
+    }
+    ~PipelineCreateLock() {
+        if (serialize) {
+            CacheMutex().unlock();
+        } else {
+            CacheMutex().unlock_shared();
+        }
+    }
+
+    PipelineCreateLock(const PipelineCreateLock&) = delete;
+    PipelineCreateLock& operator=(const PipelineCreateLock&) = delete;
+    PipelineCreateLock(PipelineCreateLock&&) = delete;
+    PipelineCreateLock& operator=(PipelineCreateLock&&) = delete;
+
+private:
+    bool serialize;
+};
 
 /// Copies the cache to disk periodically and on destruction. The device and the cache must
 /// outlive it (PipelineCache destroys it before its own pipeline cache).
