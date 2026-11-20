@@ -154,7 +154,8 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
         if (chunk.count == 0) {
             continue;
         }
-        FlushInputs(chunk.first_slot, chunk.count);
+        // The recording thread flushed each chunk when it sealed it (ReserveSlot for a full
+        // chunk, PublishBuild for the tail), so the compute dispatch reads published data.
         const ReadyGpuPrepDispatchPush push{
             .input_bda_lo = u32(input_base),
             .input_bda_hi = u32(input_base >> 32),
