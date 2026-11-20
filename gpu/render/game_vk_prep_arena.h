@@ -4,12 +4,17 @@
 // ReadyGpuPrepInput (host-cached) and its ReadyGpuDrawRow (device-local) at the same index, so a
 // draw's row id is its input slot. Slots are handed out in fixed 16-slot chunks; a chunk is
 // reused once every slot of it was discarded or the GPU tick that read it is free. A reserved
-// chunk that is never taken cannot stall later reservations. Nothing here takes a lock.
+// chunk that is never taken cannot stall later reservations. Per-chunk state is serialized by
+// striped mutexes (see PrepChunkPool::chunk_locks): a chunk is never handed out while a dispatch
+// that read it, or the recording that owns it, is still in flight.
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -66,6 +71,22 @@ inline void CoalesceSlotChunks(std::span<const SlotChunk> in,
     out.resize(write + 1);
 }
 
+/// A prep chunk queued by a recording thread for dispatch ahead of the next pass: `gen` tells the
+/// GPU thread whether the chunk still holds the same recording it saw at enqueue time.
+struct PendingPrepChunk {
+    SlotChunk chunk{};
+    u32 gen = 0;
+    u64 table_epoch = 0;
+    u64 invalidation_epoch = 0;
+    vk::DescriptorSet ready_set{};
+};
+
+struct PreDispatchResult {
+    u32 waves = 0;
+    u32 chunks = 0;
+    u32 dispatches = 0;
+};
+
 /// The prep ring handed out in fixed-size chunks by a non-blocking probe: a chunk that is never
 /// taken (or re-recorded over) no longer stalls every later reservation behind it. A chunk's
 /// `tick` is 0 (free), kRecordingTick (reserved by a game thread) or a submission tick that is
@@ -74,11 +95,45 @@ struct PrepChunkPool {
     struct Chunk {
         std::atomic<u64> tick{0};
         std::atomic<u32> live_mask{0};
+        /// Bumped when an idle chunk is claimed: a queued pre-dispatch entry is dropped when the
+        /// chunk was recycled for another recording in the meantime.
+        std::atomic<u32> gen{0};
+        /// The submission tick of a compute dispatch that already read this chunk ahead of a
+        /// pass, or 0. Discard/TrackSubmitted never free the chunk before that tick finishes.
+        std::atomic<u64> dispatched_tick{0};
+        /// What the last pre-dispatch read and under which environment, so a later span can tell
+        /// whether its rows are ready. Written and read under LockFor(chunk), never unlocked.
+        u64 dispatched_table_epoch = 0;
+        u64 dispatched_invalidation_epoch = 0;
+        vk::DescriptorSet dispatched_ready_set{};
     };
+
+    /// Striped per-chunk state serialization. A caller holds at most one stripe at a time and
+    /// never takes `predispatch_mutex` while holding one (EnqueuePreDispatch only appends).
+    static constexpr std::size_t kChunkLockStripes = 64;
+    std::array<std::mutex, kChunkLockStripes> chunk_locks;
+    [[nodiscard]] std::mutex& LockFor(u32 chunk_index) noexcept {
+        return chunk_locks[chunk_index & (kChunkLockStripes - 1)];
+    }
 
     std::unique_ptr<Chunk[]> chunks;
     std::atomic<u32> cursor{0};
     std::atomic<u64> completed_tick{0};
+    /// Chunks a recording thread published and the GPU thread has not dispatched yet. Appended
+    /// under the mutex, drained with a swap before a pass opens.
+    std::mutex predispatch_mutex;
+    std::vector<PendingPrepChunk> pending_predispatch;
+
+    /// Whether a dispatch started now would read a different environment than the one this chunk
+    /// was last prepared for. Call under LockFor(chunk).
+    [[nodiscard]] static bool NeedsDispatchLocked(const Chunk& slot, u64 table_epoch,
+                                                  u64 invalidation_epoch,
+                                                  vk::DescriptorSet ready_set) noexcept {
+        return slot.dispatched_tick.load(std::memory_order_relaxed) == 0 ||
+               slot.dispatched_table_epoch != table_epoch ||
+               slot.dispatched_invalidation_epoch != invalidation_epoch ||
+               slot.dispatched_ready_set != ready_set;
+    }
 
     void Initialize() {
         chunks = std::make_unique<Chunk[]>(kPrepNumChunks);
@@ -90,6 +145,8 @@ struct PrepChunkPool {
         chunks.reset();
         cursor.store(0, std::memory_order_relaxed);
         completed_tick.store(0, std::memory_order_relaxed);
+        std::scoped_lock lock{predispatch_mutex};
+        pending_predispatch.clear();
     }
 
     [[nodiscard]] bool Initialized() const noexcept { return chunks != nullptr; }
@@ -100,24 +157,31 @@ struct PrepChunkPool {
             return false;
         }
         const u32 start = cursor.fetch_add(1, std::memory_order_relaxed);
-        // One frontier snapshot per reservation: concurrent retirements show up on the next
-        // call. Reloading this atomic for every probe of a full pool turned one failed
-        // reservation into thousands of loads.
-        const u64 done = completed_tick.load(std::memory_order_acquire);
+        const u32 mask = (u32{1} << count) - 1u;
         for (u32 probe = 0; probe < kPrepNumChunks; ++probe) {
             const u32 c = (start + probe) % kPrepNumChunks;
-            u64 t = chunks[c].tick.load(std::memory_order_acquire);
-            if (t != 0 && (t == kRecordingTick || t > done)) {
+            // Only a free chunk is claimable: RetireUpTo/RetireIf are the only writers of 0, so
+            // a lock-free peek rejects everything still live or in flight.
+            if (chunks[c].tick.load(std::memory_order_acquire) != 0) {
                 continue;
             }
-            if (chunks[c].tick.compare_exchange_strong(t, kRecordingTick,
-                                                       std::memory_order_acq_rel,
-                                                       std::memory_order_acquire)) {
-                const u32 mask = count >= 32 ? ~0u : ((u32{1} << count) - 1u);
-                chunks[c].live_mask.store(mask, std::memory_order_release);
-                out_first_slot = c * kPrepChunkSlots;
-                return true;
+            std::scoped_lock lk{LockFor(c)};
+            if (chunks[c].tick.load(std::memory_order_relaxed) != 0) {
+                continue; // freed and re-claimed, or retired, since the peek
             }
+            // The chunk is idle: no GPU thread may still be looking at the old recording.
+            // Clear the dispatch hint and bump the generation BEFORE the new tick becomes
+            // visible, so neither a stale hint nor a queued entry of the previous recording can
+            // pass for this one.
+            chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
+            chunks[c].dispatched_table_epoch = 0;
+            chunks[c].dispatched_invalidation_epoch = 0;
+            chunks[c].dispatched_ready_set = vk::DescriptorSet{};
+            chunks[c].gen.fetch_add(1, std::memory_order_release);
+            chunks[c].live_mask.store(mask, std::memory_order_release);
+            chunks[c].tick.store(kRecordingTick, std::memory_order_release);
+            out_first_slot = c * kPrepChunkSlots;
+            return true;
         }
         return false;
     }
@@ -133,12 +197,18 @@ struct PrepChunkPool {
             const u32 c = pos / kPrepChunkSlots;
             const u32 off = pos % kPrepChunkSlots;
             const u32 n = std::min(count - (pos - first_slot), kPrepChunkSlots - off);
-            const u32 mask = (n >= 32 ? ~0u : ((u32{1} << n) - 1u)) << off;
+            const u32 mask = ((u32{1} << n) - 1u) << off;
+            std::scoped_lock lk{LockFor(c)};
             const u32 prev = chunks[c].live_mask.fetch_and(~mask, std::memory_order_acq_rel);
             if ((prev & ~mask) == 0u) {
-                u64 expected = kRecordingTick;
-                chunks[c].tick.compare_exchange_strong(expected, 0, std::memory_order_release,
-                                                       std::memory_order_relaxed);
+                // A pre-dispatch may already read this chunk in a submitted wave: freeing it
+                // now would let the ring rewrite the inputs under that dispatch. Park the chunk
+                // on that tick instead; 0 (never dispatched) frees it immediately as before.
+                const u64 dispatched =
+                    chunks[c].dispatched_tick.load(std::memory_order_relaxed);
+                if (chunks[c].tick.load(std::memory_order_relaxed) == kRecordingTick) {
+                    chunks[c].tick.store(dispatched, std::memory_order_release);
+                }
             }
             pos += n;
         }
@@ -154,8 +224,13 @@ struct PrepChunkPool {
             const u32 c = pos / kPrepChunkSlots;
             const u32 off = pos % kPrepChunkSlots;
             const u32 n = std::min(clamped - (pos - first_slot), kPrepChunkSlots - off);
+            std::scoped_lock lk{LockFor(c)};
+            // A pre-dispatch wave that read this chunk must finish first, even when the span's
+            // own execution submission is earlier.
+            const u64 dispatched = chunks[c].dispatched_tick.load(std::memory_order_relaxed);
             chunks[c].live_mask.store(0, std::memory_order_relaxed);
-            chunks[c].tick.store(tick, std::memory_order_release);
+            chunks[c].tick.store(tick != 0 ? std::max(tick, dispatched) : dispatched,
+                                 std::memory_order_release);
             pos += n;
         }
     }
@@ -171,12 +246,14 @@ struct PrepChunkPool {
                                         std::memory_order_relaxed)) {
         }
         for (u32 c = 0; c < kPrepNumChunks; ++c) {
-            u64 t = chunks[c].tick.load(std::memory_order_acquire);
-            while (t != 0 && t != kRecordingTick && t <= completed) {
-                if (chunks[c].tick.compare_exchange_weak(t, 0, std::memory_order_release,
-                                                         std::memory_order_relaxed)) {
-                    break;
-                }
+            const u64 t = chunks[c].tick.load(std::memory_order_acquire);
+            if (t == 0 || t == kRecordingTick || t > completed) {
+                continue;
+            }
+            std::scoped_lock lk{LockFor(c)};
+            const u64 t2 = chunks[c].tick.load(std::memory_order_relaxed);
+            if (t2 != 0 && t2 != kRecordingTick && t2 <= completed) {
+                chunks[c].tick.store(0, std::memory_order_release);
             }
         }
     }
@@ -188,10 +265,14 @@ struct PrepChunkPool {
             return;
         }
         for (u32 c = 0; c < kPrepNumChunks; ++c) {
-            u64 t = chunks[c].tick.load(std::memory_order_acquire);
-            if (t != 0 && t != kRecordingTick && is_free(t)) {
-                chunks[c].tick.compare_exchange_strong(t, 0, std::memory_order_release,
-                                                       std::memory_order_relaxed);
+            const u64 t = chunks[c].tick.load(std::memory_order_acquire);
+            if (t == 0 || t == kRecordingTick || !is_free(t)) {
+                continue;
+            }
+            std::scoped_lock lk{LockFor(c)};
+            const u64 t2 = chunks[c].tick.load(std::memory_order_relaxed);
+            if (t2 != 0 && t2 != kRecordingTick && is_free(t2)) {
+                chunks[c].tick.store(0, std::memory_order_release);
             }
         }
     }
@@ -228,6 +309,25 @@ void RetireCompleted(Scheduler& scheduler, bool refresh = false) noexcept;
 /// vertex|fragment shader-write/read barrier.
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
                     std::span<const SlotChunk> chunks) noexcept;
+
+/// Game thread, after its span's inputs were flushed: the GPU thread may dispatch these chunks
+/// ahead of the next render pass instead of inside the batch flush.
+void EnqueuePreDispatch(std::span<const SlotChunk> chunks, u64 table_epoch,
+                        u64 invalidation_epoch, vk::DescriptorSet ready_set) noexcept;
+
+/// GPU thread: whether every chunk of `chunks` was already dispatched with this pass environment
+/// (their rows are ready for a secondary executed inside the still-open pass). Empty is true.
+[[nodiscard]] bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
+                                          u64 invalidation_epoch, vk::DescriptorSet ready_set) noexcept;
+
+/// GPU thread, with no render pass open: drains the queued and required chunks, drops entries a
+/// recycled chunk invalidated, coalesces what remains and records one compute dispatch run.
+/// `required_chunks` are the batch's own chunks: a chunk already dispatched by an earlier wave
+/// is not dispatched twice.
+[[nodiscard]] PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler,
+                                                       vk::DescriptorSet ready_set,
+                                                       u64 table_epoch, u64 invalidation_epoch,
+                                                       std::span<const SlotChunk> required_chunks = {}) noexcept;
 
 } // namespace GameVkDirect
 } // namespace Vulkan

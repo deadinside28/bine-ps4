@@ -182,20 +182,40 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
 }
 
 /// The content digest a published span is validated with: a DCB ring buffer reuses addresses, so
-/// the start address alone does not name the packets the recorder walked.
+/// the start address alone does not name the packets the recorder walked. FNV-1a 64-bit, exposed
+/// as a step so the recorder can fold each walked packet in while the guest still owns it: a
+/// rollover overwrite after publication must not change what the recorded span hashed.
+inline constexpr u64 kPacketHashInit = 0xCBF29CE484222325ull;
+inline constexpr u64 kPacketHashPrime = 0x100000001B3ull;
+
+inline u64 HashPacketDwordsStep(u64 hash, const u32* words, u32 count) noexcept {
+    for (u32 i = 0; i < count; ++i) {
+        hash ^= words[i];
+        hash *= kPacketHashPrime;
+    }
+    return hash;
+}
+
 inline u64 HashPacketDwords(const u32* words, u32 count) noexcept {
     if (words == nullptr || count == 0) {
         return 0;
     }
-    u64 hash = 0xCBF29CE484222325ull; // FNV-1a
-    for (u32 i = 0; i < count; ++i) {
-        hash ^= words[i];
-        hash *= 0x100000001B3ull;
+    return HashPacketDwordsStep(kPacketHashInit, words, count);
+}
+
+/// Whether a context register write moves a target hint the skipped-span replay must emit even
+/// when it does not track the draw-preparation checksum: DB_Z_INFO and the colour-target base /
+/// cmask words (cp_graphics.cpp's DbZInfo, CbColor0Base, CbColor0Cmask/stride). constexpr: the
+/// command processor's copy of these constants is pinned with static_assert in cp_graphics.cpp.
+[[nodiscard]] constexpr bool IsTargetHintReg(u32 word) noexcept {
+    if (word == 0xA010) {
+        return true;
     }
-    hash ^= hash >> 33;
-    hash *= 0xFF51AFD7ED558CCDull;
-    hash ^= hash >> 33;
-    return hash;
+    if (word >= 0xA318 && word < 0xA390) {
+        const u32 offset = word - 0xA318;
+        return offset % 0xF == 0 || offset % 0xF == 7;
+    }
+    return false;
 }
 
 /// How a walker sees the next word of a DCB.
@@ -374,6 +394,7 @@ struct SpanDeltaTracker {
     u32 pending_index_type = 0;
     bool pending_has_num_instances = false;
     u32 pending_num_instances = 1;
+    bool pending_has_target_hint_reg = false;
 
     /// Up to the LAST accepted draw in the open span.
     std::vector<std::pair<u32, u32>> committed_writes{};
@@ -383,6 +404,7 @@ struct SpanDeltaTracker {
     u32 committed_index_type = 0;
     bool committed_has_num_instances = false;
     u32 committed_num_instances = 1;
+    bool committed_has_target_hint_reg = false;
 
     void Clear() noexcept {
         pending_writes.clear();
@@ -392,6 +414,7 @@ struct SpanDeltaTracker {
         pending_index_type = 0;
         pending_has_num_instances = false;
         pending_num_instances = 1;
+        pending_has_target_hint_reg = false;
         committed_writes.clear();
         committed_has_index_base = false;
         committed_index_base = 0;
@@ -399,6 +422,7 @@ struct SpanDeltaTracker {
         committed_index_type = 0;
         committed_has_num_instances = false;
         committed_num_instances = 1;
+        committed_has_target_hint_reg = false;
     }
     void RecordWrite(u32 word, u32 value) {
         pending_writes.emplace_back(word, value);
@@ -415,6 +439,7 @@ struct SpanDeltaTracker {
         pending_has_num_instances = true;
         pending_num_instances = value;
     }
+    void NoteTargetHintReg() noexcept { pending_has_target_hint_reg = true; }
     /// An accepted draw: everything pending since the previous accepted draw is inside the span.
     void CommitDraw() noexcept {
         committed_writes.insert(committed_writes.end(), pending_writes.begin(),
@@ -431,16 +456,21 @@ struct SpanDeltaTracker {
             committed_has_num_instances = true;
             committed_num_instances = pending_num_instances;
         }
+        if (pending_has_target_hint_reg) {
+            committed_has_target_hint_reg = true;
+        }
         pending_writes.clear();
         pending_has_index_base = false;
         pending_has_index_type = false;
         pending_has_num_instances = false;
+        pending_has_target_hint_reg = false;
     }
     /// The span's replay state: committed writes with last-write-wins per word, in ascending
     /// word order (deterministic: a stable sort keeps insertion order within one word).
     void Finalize(std::vector<std::pair<u32, u32>>& out_delta, bool& out_has_index_base,
                   u64& out_index_base, bool& out_has_index_type, u32& out_index_type,
-                  bool& out_has_num_instances, u32& out_num_instances) const {
+                  bool& out_has_num_instances, u32& out_num_instances,
+                  bool& out_has_target_hint_reg) const {
         std::vector<std::pair<u32, u32>> ordered = committed_writes;
         std::stable_sort(ordered.begin(), ordered.end(),
                          [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -466,6 +496,7 @@ struct SpanDeltaTracker {
         if (committed_has_num_instances) {
             out_num_instances = committed_num_instances;
         }
+        out_has_target_hint_reg = committed_has_target_hint_reg;
     }
 };
 

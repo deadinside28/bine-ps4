@@ -83,6 +83,9 @@ struct RecordedSpan {
     /// The secondary was recorded with inheritedQueries enabled: it may execute inside an
     /// active occlusion query scope of the primary.
     bool inherited_queries = false;
+    /// The span's packets write a target hint register (DB_Z_INFO or a colour target base/cmask):
+    /// the skipped-span replay must emit SetContextRegHints even when it does not hash packets.
+    bool has_target_hint_reg = false;
     u64 end_cmdptr = 0;
     /// Content digest of the packets [start_addr, start_addr + dwords), with its first and last
     /// words: a DCB ring buffer reuses addresses, so the GPU thread must not take a span by
@@ -143,9 +146,15 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether consecutive same-pass spans may be batched into one compute prep dispatch and one
 /// executeCommands pass (BB_GAME_VK_DIRECT_BATCH; on unless set to 0).
 [[nodiscard]] bool BatchEnabled() noexcept;
+/// Whether queued prep chunks are dispatched ahead of an open secondary pass
+/// (BB_GAME_VK_DIRECT_PREDISPATCH; on unless set to 0).
+[[nodiscard]] bool PreDispatchEnabled() noexcept;
 /// GPU thread: one pending batch was executed: `spans` secondaries and `chunks` prep-arena chunks
 /// in one pass instance, fed by `dispatches` coalesced prep dispatches.
 void NoteBatchFlushed(u32 spans, u32 chunks, u32 dispatches = 0) noexcept;
+/// GPU thread: chunks dispatched ahead of the pass, and spans executed in an already open pass.
+void NotePreDispatch(u32 waves, u32 chunks, u32 dispatches) noexcept;
+void NoteSpanInPass() noexcept;
 /// GPU thread, per draw: publishes the current Set 1/Set 2, table epoch and pass constants.
 /// `jitter_zero` is false while the port shifts scene viewports (the secondary's dynamic state
 /// cannot express that shift, so no span may be recorded then).
@@ -164,6 +173,11 @@ void NoteExecuteReject(ExecuteReject reason) noexcept;
 /// hash — the expected and live values.
 void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 expected_hash,
                          u64 live_hash, const char* detail = nullptr) noexcept;
+/// BB_GAME_VK_DIRECT_REPORT: a formats reject names both attachment sets (colour count, depth,
+/// stencil, samples) and whether each still fits the pipeline key. Single-draw and multi-draw
+/// spans keep separate budgets (4 / 6 prints): boot single draws must not hide a batch mismatch.
+void ReportExecuteFormats(const RecordedSpan& span, const PipelineRenderingFormats& live,
+                          bool span_fits_key, bool live_fits_key, u64 live_hash) noexcept;
 /// BB_GAME_VK_DIRECT_REPORT: the first 4 static and the first 4 dynamic hash rejects print the
 /// first register field whose live value differs from what the published snapshot and program
 /// addresses name (`kind` names which hash was checked) plus the program addresses, the primitive
