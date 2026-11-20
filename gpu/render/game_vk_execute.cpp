@@ -145,31 +145,14 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     }
     const BbLayer::GpuMemory& memory = BbLayer::GpuMemory::Get();
     // Only an indexed span binds guest memory resolved as one in-place range at recording time.
-    // A mirror update (ValidVersion) or source change (SourceVersion) elsewhere in the frame must
-    // not reject it; the check is limited to the blocks its index buffers actually covered. A
-    // span without an indexed draw reads every buffer through the GPU's own page tables and has
-    // no such snapshot to protect.
+    // A source change (SourceVersion) elsewhere in the frame must not reject it; the check is
+    // limited to the blocks its index buffers actually covered. A span without an indexed draw
+    // reads every buffer through the GPU's own page tables and has no such snapshot to protect.
     if (span.has_indexed) {
         if (memory.SourceVersion() != span.gpu_write_seq) {
             ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_write_seq,
                                 memory.SourceVersion(), "source_version");
             return reject(ExecuteReject::Mem);
-        }
-        if (memory.ValidVersion() != span.gpu_mem_valid_version) {
-            if (span.index_ranges_overflow) {
-                ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_mem_valid_version,
-                                    memory.ValidVersion(), "valid_overflow");
-                return reject(ExecuteReject::Mem);
-            }
-            for (u32 i = 0; i < span.index_range_count; ++i) {
-                if (memory.AnyValid(span.index_ranges[i].first_block,
-                                    span.index_ranges[i].end_block)) {
-                    ReportExecuteReject(ExecuteReject::Mem, span,
-                                        span.index_ranges[i].first_block,
-                                        span.index_ranges[i].end_block, "index_mirrored");
-                    return reject(ExecuteReject::Mem);
-                }
-            }
         }
     }
 
@@ -180,6 +163,30 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         rasterizer.FlushPostThread();
         rasterizer.DrainDrawPipe();
         scheduler.PopPendingOperations();
+    }
+    // An in-place index read reads guest RAM: a GPU write into those blocks may live only in a
+    // VRAM mirror, so it must fall back inline before the span's commands run.
+    if (span.has_indexed) {
+        if (span.index_ranges_overflow) {
+            ReportExecuteReject(ExecuteReject::Mem, span, span.index_range_count, 0,
+                                "index_range_overflow");
+            return reject(ExecuteReject::Mem);
+        }
+        const u32 block_shift = memory.BlockShift();
+        VideoCore::BufferCache& buffer_cache = rasterizer.GetBufferCache();
+        for (u32 i = 0; i < span.index_range_count; ++i) {
+            const u64 first_block = span.index_ranges[i].first_block;
+            const u64 end_block = span.index_ranges[i].end_block;
+            if (end_block <= first_block) {
+                continue;
+            }
+            const u64 addr = first_block << block_shift;
+            const u64 size = (end_block - first_block) << block_shift;
+            if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
+                ReportExecuteReject(ExecuteReject::Mem, span, addr, size, "index_gpu_modified");
+                return reject(ExecuteReject::Mem);
+            }
+        }
     }
     if (scheduler.HasCarriedScope() && !span.inherited_queries) {
         ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "carried_scope");

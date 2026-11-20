@@ -763,6 +763,14 @@ bool BufferCache::IsRegionCpuModified(VAddr bine_addr, size_t bine_size) {
     return memory_tracker->IsRegionCpuModified(bine_addr, bine_size);
 }
 
+bool BufferCache::HasGpuWrittenInRange(VAddr bine_addr, size_t bine_size) {
+    const auto pool_lock = PoolLock();
+    if (gpu_modified_ranges.Intersects(bine_addr, bine_size)) {
+        return true;
+    }
+    return IsRegionGpuModified(bine_addr, bine_size);
+}
+
 bool BufferCache::IsRegionGpuModified(VAddr bine_addr, size_t bine_size) {
     const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (memory_tracker->IsRegionGpuModified(bine_addr, bine_size)) {

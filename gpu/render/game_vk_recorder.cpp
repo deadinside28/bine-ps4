@@ -744,15 +744,10 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
     if (!g_gpu_memory->ResolveInPlaceNoPopulate(base, byte_size, binding)) {
         return false;
     }
-    // A mirrored block may be handed to the GPU as the VRAM copy at any time: the in-place
-    // binding would then read the guest RAM the GPU no longer writes. Such a draw stays inline.
-    const u32 block_shift = g_gpu_memory->BlockShift();
+    // A read-only mirror keeps the identical bytes in guest RAM, so the in-place binding stays
+    // valid; a GPU write into the index range is checked by the executor (HasGpuWrittenInRange)
+    // before the span's in-place binding is used. Such a draw stays inline.
     if (byte_size - 1 > ~u64{0} - base) {
-        return false;
-    }
-    const u64 first_block = base >> block_shift;
-    const u64 end_block = ((base + byte_size - 1) >> block_shift) + 1;
-    if (g_gpu_memory->AnyValid(first_block, end_block)) {
         return false;
     }
     out.buffer = vk::Buffer(binding.buffer);
@@ -1074,7 +1069,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
 
     // A span is one pass instance: everything the executor re-checks must still name it. The
     // invalidation epoch is deliberately absent: a bump only stales the rows, and
-    // PreDispatchReadyChunks re-dispatches them with the live epoch. The mirror generations are
+    // PreDispatchReadyChunks re-dispatches them with the live epoch. The source version is
     // checked per span by the executor, and only for an indexed span (its binding is resolved
     // now); a bump that touches no index block must not split every span of the frame.
     if (ctx.build.open) {
