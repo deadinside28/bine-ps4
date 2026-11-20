@@ -443,15 +443,17 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
         stream.MarkKnown(BbCp::Reg::VgtNumInstances, 1, written);
         break;
     case BbCp::Op::IndexBase:
-        stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2, written);
+        // The 40-bit base is carried by NoteIndexBase/VerifyCheck: the raw 0xA1F9/0xA1FA words
+        // are not needed in the delta, and VGT_DMA_BASE_HI's upper 24 bits are not address bits.
+        stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2);
         break;
     case BbCp::Op::IndexBufferSize:
         stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
         break;
     case BbCp::Op::DrawIndex2:
         stream.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1, written);
-        stream.MarkKnown(BbCp::Reg::VgtDmaBase, 1, written);
-        stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 1, written);
+        stream.MarkKnown(BbCp::Reg::VgtDmaBase, 1);
+        stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 1);
         stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
         stream.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, written);
         break;
@@ -1144,6 +1146,17 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         for (const u32 word : ctx.packet_words) {
             ctx.build.delta.RecordWrite(word, stream.shadow.reg_array[word]);
         }
+        if (op == BbCp::Op::SetContextReg) {
+            // An explicit VGT_DMA_BASE/HI write inside the span moves the 40-bit index base even
+            // when neither draw packet follows before the next draw.
+            for (const u32 word : ctx.packet_words) {
+                if (word == BbCp::Reg::VgtDmaBaseHi || word == BbCp::Reg::VgtDmaBase) {
+                    ctx.build.delta.NoteIndexBase(
+                        stream.shadow.index_base_address.Address<u64>());
+                    break;
+                }
+            }
+        }
         switch (op) {
         case BbCp::Op::IndexBase:
             ctx.build.delta.NoteIndexBase(stream.shadow.index_base_address.Address<u64>());
@@ -1197,24 +1210,27 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
             at += 1 + body_words;
             continue;
         }
-        case PacketClass::Register: {
-            const u32 index = *at & 0xFFFF;
-            const u32* value = at + 1;
-            if (index < Gcn::Regs::NumRegs) {
-                // A pass word written with the value the stream already holds does not break a
-                // continuing secondary; only a real target/mask change does.
-                if (ctx.build.open && InPassRange(index) &&
-                    (!stream.Has(index) || stream.shadow.reg_array[index] != *value)) {
-                    CloseSpan(ctx, CloseReason::BreaksReg);
-                }
-                stream.shadow.reg_array[index] = *value;
-                stream.MarkKnown(index, 1);
-                if (ctx.build.open) {
-                    ctx.build.delta.RecordWrite(index, *value);
-                }
+        case PacketClass::Invalid: {
+            // The command processor runs only type-2 filler and type-3 packets: a type-0/1 word
+            // does not name a register, so consuming it would corrupt the shadow and drift the
+            // cursor off the packet boundaries. Close the span, resync, and let the next walk
+            // start from the observer's cmdptr.
+            CloseSpan(ctx, CloseReason::Other);
+            static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+            static std::atomic<u32> printed_invalid{0};
+            if (report && printed_invalid.fetch_add(1, std::memory_order_relaxed) < 4) {
+                const u64 addr = reinterpret_cast<u64>(at);
+                const u64 offset = (stream.walk_begin != 0 && addr >= stream.walk_begin)
+                                       ? addr - stream.walk_begin
+                                       : 0;
+                std::printf("Game VK direct: invalid packet word %#010x at dcb %#llx + %#llx "
+                            "(%lld dwords to cmdptr)\n",
+                            *at, (unsigned long long)stream.dcb,
+                            (unsigned long long)offset,
+                            (long long)(stop - at));
             }
-            at += 2;
-            continue;
+            stream.walk_cursor = cmdptr;
+            return;
         }
         case PacketClass::Stop:
             break;

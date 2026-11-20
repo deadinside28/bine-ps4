@@ -820,10 +820,15 @@ void TestPacketClassification() {
     u32 body_words = 0;
     Check(GVK::ClassifyPacket(type0, type0, body_words) == GVK::PacketClass::Stop,
           "an empty window holds no packet");
-    Check(GVK::ClassifyPacket(type0, type0 + 1, body_words) == GVK::PacketClass::Stop,
-          "a type-0 write with only its header is not read");
-    Check(GVK::ClassifyPacket(type0, type0 + 2, body_words) == GVK::PacketClass::Register,
-          "a type-0 register write needs two words");
+    Check(GVK::ClassifyPacket(type0, type0 + 1, body_words) == GVK::PacketClass::Invalid,
+          "type 0 is not a packet the command processor executes");
+    Check(GVK::ClassifyPacket(type0, type0 + 2, body_words) == GVK::PacketClass::Invalid,
+          "a type-0 word is invalid even when two words are written");
+    const u32 type1[2] = {0x40000000u, 0x22222222u};
+    Check(GVK::ClassifyPacket(type1, type1 + 1, body_words) == GVK::PacketClass::Invalid,
+          "type 1 is not a packet the command processor executes");
+    Check(GVK::ClassifyPacket(type1, type1 + 2, body_words) == GVK::PacketClass::Invalid,
+          "a type-1 word is invalid even when two words are written");
 
     const u32 type3[3] = {(3u << 30) | (u32(BbCp::Op::Nop) << 8) | (2u - 1u) << 16,
                           BbCp::NopPayload::MarkerPush, 0};
@@ -1484,6 +1489,17 @@ void TestSpanDeltaTracker() {
                    has_num_instances, num_instances);
     Check(out.size() == 1 && out[0].first == 0xA282 && out[0].second == 9 && !has_index_base,
           "Clear forgets the previous span's state");
+
+    // The 40-bit base travels through has_index_base/index_base, not through the raw 0xA1F9
+    // word: its upper 24 bits are not address bits, so a delta only needs the composed value.
+    delta.Clear();
+    delta.NoteIndexBase(0x12C01E0210ull);
+    delta.CommitDraw();
+    delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
+                   has_num_instances, num_instances);
+    Check(out.empty(), "an index base adds no raw register word to the delta");
+    Check(has_index_base && index_base == 0x12C01E0210ull,
+          "the full 40-bit index base survives without a 0xA1F9 write");
 }
 
 void TestPrepArenaWithoutDevice() {
