@@ -22,9 +22,7 @@ constexpr u32 kCapacity = kPrepCapacity;
 struct Me {
     std::unique_ptr<VideoCore::Buffer> inputs;
     std::unique_ptr<VideoCore::Buffer> rows;
-    std::atomic<u64> head{0};          ///< total slots reserved (monotonic)
-    std::atomic<u64> retired{0};       ///< slots the GPU is certainly done with (monotonic)
-    std::unique_ptr<std::atomic<u64>[]> ticks;
+    PrepChunkPool pool;
     bool available = false;
 };
 
@@ -43,10 +41,7 @@ bool PrepArenaInitialize(const Instance& instance) {
     created->rows = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kCapacity) * sizeof(ReadyGpuDrawRow), VideoCore::MemoryType::DeviceLocal,
         "game vk direct rows");
-    created->ticks = std::make_unique<std::atomic<u64>[]>(kCapacity);
-    for (u32 i = 0; i < kCapacity; ++i) {
-        created->ticks[i].store(0, std::memory_order_relaxed);
-    }
+    created->pool.Initialize();
     created->available = created->inputs->Valid() && created->rows->Valid() &&
                          created->inputs->mapped_data.size() >=
                              u64(kCapacity) * sizeof(ReadyGpuPrepInput);
@@ -74,28 +69,10 @@ bool PrepArenaAvailable() noexcept {
 }
 
 bool ReserveChunk(u32 count, u32& out_first_slot) noexcept {
-    if (!PrepArenaAvailable() || count == 0 || count > kCapacity) {
+    if (!PrepArenaAvailable() || count == 0 || count > kPrepChunkSlots) {
         return false;
     }
-    u64 head = me->head.load(std::memory_order_acquire);
-    for (;;) {
-        const u32 cursor = u32(head % kCapacity);
-        const u32 pad = cursor + count > kCapacity ? kCapacity - cursor : 0u;
-        const u64 need = u64(pad) + count;
-        const u64 retired = me->retired.load(std::memory_order_acquire);
-        if (head + need > retired + kCapacity) {
-            return false;
-        }
-        if (me->head.compare_exchange_weak(head, head + need, std::memory_order_acq_rel,
-                                           std::memory_order_acquire)) {
-            out_first_slot = (cursor + pad) % kCapacity;
-            for (u32 i = 0; i < count; ++i) {
-                me->ticks[(out_first_slot + i) % kCapacity].store(kRecordingTick,
-                                                                  std::memory_order_relaxed);
-            }
-            return true;
-        }
-    }
+    return me->pool.Reserve(count, out_first_slot);
 }
 
 Shader::AbiV2::ReadyGpuPrepInput* InputPtr(u32 slot) noexcept {
@@ -119,58 +96,28 @@ void DiscardChunk(u32 first_slot, u32 count) noexcept {
     if (!PrepArenaAvailable()) {
         return;
     }
-    for (u32 i = 0; i < count; ++i) {
-        std::atomic<u64>& tick = me->ticks[(first_slot + i) % kCapacity];
-        u64 expected = kRecordingTick;
-        tick.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
-    }
+    me->pool.Discard(first_slot, count);
 }
 
 void TrackSubmittedRange(u32 first_slot, u32 count, u64 tick) noexcept {
     if (!PrepArenaAvailable()) {
         return;
     }
-    for (u32 i = 0; i < count; ++i) {
-        me->ticks[(first_slot + i) % kCapacity].store(tick, std::memory_order_release);
-    }
+    me->pool.TrackSubmitted(first_slot, count, tick);
 }
 
 void RetireUpTo(u64 completed_tick) noexcept {
     if (!PrepArenaAvailable()) {
         return;
     }
-    u64 retired = me->retired.load(std::memory_order_relaxed);
-    const u64 head = me->head.load(std::memory_order_acquire);
-    while (retired < head) {
-        const u64 tick = me->ticks[retired % kCapacity].load(std::memory_order_acquire);
-        if (tick == kRecordingTick) {
-            break;
-        }
-        if (tick != 0 && tick > completed_tick) {
-            break;
-        }
-        ++retired;
-    }
-    me->retired.store(retired, std::memory_order_release);
+    me->pool.RetireUpTo(completed_tick);
 }
 
 void RetireCompleted(Scheduler& scheduler) noexcept {
     if (!PrepArenaAvailable()) {
         return;
     }
-    u64 retired = me->retired.load(std::memory_order_relaxed);
-    const u64 head = me->head.load(std::memory_order_acquire);
-    while (retired < head) {
-        const u64 tick = me->ticks[retired % kCapacity].load(std::memory_order_acquire);
-        if (tick == kRecordingTick) {
-            break;
-        }
-        if (tick != 0 && !scheduler.IsFree(tick)) {
-            break;
-        }
-        ++retired;
-    }
-    me->retired.store(retired, std::memory_order_release);
+    me->pool.RetireIf([&](u64 tick) { return scheduler.IsFree(tick); });
 }
 
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,

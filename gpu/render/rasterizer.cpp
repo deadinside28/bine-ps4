@@ -533,7 +533,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (display_pass) {
         V2Ready::OnFrameBoundary(*this);
         if (GameVkDirect::Enabled()) {
-            GameVkDirect::RetireCompleted(scheduler);
+            GameVkDirect::OnFrameBoundary(scheduler);
             static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
             static std::atomic<u64> frames{0};
             if (report && (frames.fetch_add(1, std::memory_order_relaxed) % 120) == 0) {
