@@ -57,6 +57,58 @@ inline bool InPassRange(u32 word) noexcept {
     return false;
 }
 
+/// The exact number of register words kPassRanges covers, range after range (the same packing a
+/// span's pass snapshot uses).
+[[nodiscard]] constexpr u32 PassRangeWordCount() noexcept {
+    u32 total = 0;
+    for (const WordRange& range : kPassRanges) {
+        total += range.last - range.first;
+    }
+    return total;
+}
+inline constexpr u32 kPassRangeWordCount = PassRangeWordCount();
+
+/// Copies the pass-range words of `regs` into `dst`, range after range (kPassRangeWordCount
+/// words). Never hardcode the offsets: kPassRanges is the single list.
+inline void CopyPassRangeWords(const Gcn::Regs& regs, u32* dst) noexcept {
+    u32 slot = 0;
+    for (const WordRange& range : kPassRanges) {
+        for (u32 word = range.first; word < range.last; ++word) {
+            dst[slot++] = regs.reg_array[word];
+        }
+    }
+}
+
+/// Whether `expected` holds exactly the pass-range words of `regs`.
+inline bool MatchesPassRangeWords(const Gcn::Regs& regs, const u32* expected) noexcept {
+    if (expected == nullptr) {
+        return false;
+    }
+    u32 slot = 0;
+    for (const WordRange& range : kPassRanges) {
+        for (u32 word = range.first; word < range.last; ++word) {
+            if (regs.reg_array[word] != expected[slot++]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Whether an EVENT_WRITE is one the command processor ignores (cp_graphics.cpp's EVENT_WRITE:
+/// a streamout flush, or anything that is not an occlusion ZPASS_DONE / pixel statistics dump).
+/// Such a packet changes no state a continuing secondary carries.
+inline bool IsNonOcclusionEventWrite(const u32* body, u32 body_words) noexcept {
+    if (body == nullptr || body_words < 1) {
+        return false;
+    }
+    const auto event = BbCp::EventWrite::From(body, body_words);
+    return event.Type() == BbCp::EventWrite::SoVgtStreamoutFlush ||
+           event.Index() != BbCp::EventWrite::IndexZpassDone ||
+           (event.Type() != BbCp::EventWrite::PixelPipeStatDump &&
+            event.Type() != BbCp::EventWrite::ZpassDone);
+}
+
 /// Whether the packet changes state a continuing secondary may not carry. Draw packets and
 /// plain register writes outside the pass ranges are the ones a span can contain.
 inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
@@ -75,16 +127,35 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
         return false;
     case BbCp::Op::IndexBase:
         return false;
+    case BbCp::Op::ContextControl:
+    case BbCp::Op::AcquireMem:
+    case BbCp::Op::PfpSyncMe:
+        // The command processor only applies these to its registers (a cache flush for
+        // ACQUIRE_MEM, EOP sync for PFP_SYNC_ME): no work a secondary would have to carry.
+        return false;
+    case BbCp::Op::EventWrite:
+        return !IsNonOcclusionEventWrite(body, body_words);
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
-    case BbCp::Op::SetShReg:
-    case BbCp::Op::SetUconfigReg: {
+    case BbCp::Op::SetUconfigReg:
+    case BbCp::Op::SetShReg: {
+        if (body == nullptr || body_words < 1) {
+            return op == BbCp::Op::SetShReg; // an SH write with no offset is a compute bank write
+        }
+        const u32 sh_off = body[0] & 0xFFFF;
+        const u32 count = body_words - 1;
+        if (op == BbCp::Op::SetShReg &&
+            (sh_off >= 0x200 || sh_off + count > 0x200)) {
+            // COMPUTE_* starts at SH offset 0x200 (cp_graphics.cpp's ComputeShOffset): a graphics
+            // span cannot inherit it, and a write that starts below the boundary but reaches into
+            // the compute bank carries it too.
+            return true;
+        }
         const u32 bank = op == BbCp::Op::SetConfigReg   ? BbCp::Bank::Config
                          : op == BbCp::Op::SetContextReg ? BbCp::Bank::Context
                          : op == BbCp::Op::SetShReg     ? BbCp::Bank::Sh
                                                         : BbCp::Bank::Uconfig;
-        const u32 index = bank + (body[0] & 0xFFFF);
-        const u32 count = body_words - 1;
+        const u32 index = bank + sh_off;
         for (u32 word = index; word < index + count; ++word) {
             if (InPassRange(word)) {
                 return true;
@@ -204,17 +275,24 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
     switch (op) {
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
-    case BbCp::Op::SetShReg:
-    case BbCp::Op::SetUconfigReg: {
-        if (body_words < 1) {
-            return false;
+    case BbCp::Op::SetUconfigReg:
+    case BbCp::Op::SetShReg: {
+        if (body == nullptr || body_words < 1) {
+            return op == BbCp::Op::SetShReg;
+        }
+        const u32 sh_off = body[0] & 0xFFFF;
+        const u32 count = body_words - 1;
+        if (op == BbCp::Op::SetShReg &&
+            (sh_off >= 0x200 || sh_off + count > 0x200)) {
+            // COMPUTE_* starts at SH offset 0x200: the graphics registers a span may inherit end
+            // there, and a write reaching past the boundary carries compute state.
+            return true;
         }
         const u32 bank = op == BbCp::Op::SetConfigReg   ? BbCp::Bank::Config
                          : op == BbCp::Op::SetContextReg ? BbCp::Bank::Context
                          : op == BbCp::Op::SetShReg     ? BbCp::Bank::Sh
                                                         : BbCp::Bank::Uconfig;
-        const u32 index = bank + (body[0] & 0xFFFF);
-        const u32 count = body_words - 1;
+        const u32 index = bank + sh_off;
         for (u32 k = 0; k < count; ++k) {
             const u32 word = index + k;
             if (InPassRange(word) &&
@@ -227,6 +305,48 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
     default:
         return BreaksSpan(op, body, body_words);
     }
+}
+
+/// Which of the kPassRanges sub-groups a breaking SetContextReg write touches (the report names
+/// it so a span split can be read without a debugger). -1: not a SetContextReg, or no sub-group
+/// word changed.
+inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const u32* body,
+                                     u32 body_words) noexcept {
+    if (op != BbCp::Op::SetContextReg || body == nullptr || body_words < 1) {
+        return -1;
+    }
+    const u32 index = BbCp::Bank::Context + (body[0] & 0xFFFF);
+    const u32 count = body_words - 1;
+    for (u32 k = 0; k < count; ++k) {
+        const u32 word = index + k;
+        if (!InPassRange(word) ||
+            (stream.Has(word) && stream.shadow.reg_array[word] == body[1 + k])) {
+            continue;
+        }
+        if (word >= 0xA000 && word < 0xA003) {
+            return 0; // DB_RENDER_CONTROL, DB_COUNT_CONTROL, DB_DEPTH_VIEW
+        }
+        if (word == 0xA005) {
+            return 1; // DB_HTILE_DATA_BASE
+        }
+        if (word >= 0xA010 && word < 0xA019) {
+            return 2; // DB_Z_INFO..DB_DEPTH_SLICE
+        }
+        if (word == 0xA08E) {
+            return 3; // CB_TARGET_MASK
+        }
+        if (word == 0xA08F) {
+            return 4; // CB_SHADER_MASK
+        }
+        if (word == 0xA202) {
+            return 5; // CB_COLOR_CONTROL
+        }
+        if (word >= 0xA318 && word < 0xA390) {
+            return 6; // CB_COLOR0..7
+        }
+        return -1; // a pass word outside the reported sub-groups (e.g. DB_RENDER_OVERRIDE)
+    }
+    return -1;
 }
 
 /// The register writes one open span must replay when the GPU thread skips its packets. Only

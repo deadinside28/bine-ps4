@@ -250,6 +250,12 @@ void CommandProcessor::RunCommands() {
             }
         }
         if (command) {
+            // A light command (SendLightCommand) may render or wait for the GPU: a pending run of
+            // recorded same-pass spans is GPU work ordered before it, so it executes first. The
+            // call is a single bool check when nothing is pending.
+            if (rasterizer) {
+                rasterizer->FlushPendingGameVkSpans();
+            }
             command();
             continue;
         }

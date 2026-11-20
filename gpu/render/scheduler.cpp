@@ -393,6 +393,15 @@ void Scheduler::ReopenForSecondaries(vk::CommandBuffer secondary) {
 
 void Scheduler::ExecutePreRecordedSecondary(const RenderState& state, vk::CommandBuffer secondary,
                                             bool resume_pass) {
+    ExecutePreRecordedSecondaries(state, {secondary}, resume_pass);
+}
+
+void Scheduler::ExecutePreRecordedSecondaries(const RenderState& state,
+                                              std::vector<vk::CommandBuffer> secondaries,
+                                              bool resume_pass) {
+    if (secondaries.empty()) {
+        return;
+    }
     ASSERT(!S().is_rendering && !S().secondary);
     if (resume_pass) {
         S().render_state = state;
@@ -402,10 +411,12 @@ void Scheduler::ExecutePreRecordedSecondary(const RenderState& state, vk::Comman
     }
     SetNextPassSecondaryContents(true);
     BeginRendering(state);
-    Record([secondary](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(secondary); });
+    Record([secondaries = std::move(secondaries)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.executeCommands(secondaries);
+    });
     EndRendering();
-    // The secondary left its own dynamic state on the command buffer: the next inline draw must
-    // re-emit it (and the descriptor sets a skipped write would otherwise leave stale).
+    // The secondaries left their own dynamic state on the command buffer: the next inline draw
+    // must re-emit it (and the descriptor sets a skipped write would otherwise leave stale).
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
     V2SetSkip::Invalidate();

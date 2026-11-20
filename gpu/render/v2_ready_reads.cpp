@@ -551,6 +551,7 @@ void PrintSummary() {
 namespace Vulkan {
 
 void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
+    FlushPendingGameVkSpans();
     if (!V2Ready::Available() || size == 0) {
         return;
     }

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <span>
 
 #include "common/types.h"
@@ -115,6 +116,14 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
 /// constants, depth bias, primitive assembly, line width). Returns 0 for a state that cannot be
 /// expressed (the recorder then refuses the draw).
 [[nodiscard]] u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept;
+
+/// BB_GAME_VK_DIRECT_REPORT: names the first field whose values differ among exactly the fields
+/// the hash consumes — HashStatics when `is_static`, HashDynamicBaseState otherwise. Formats
+/// "name expected 0x... live 0x..." into `out`, or the seeded-slice note when every hashed
+/// field matches. Pure, allocation-free.
+void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs& live,
+                      u32 expected_prim, u32 live_prim, char* out,
+                      std::size_t out_size) noexcept;
 
 /// The Vulkan attachment formats/samples a pipeline for these registers is created with. Mirrors
 /// FillPipelineRenderingFormats' input side (CB_COLOR*_INFO, CB_TARGET_MASK, DB_Z_INFO,

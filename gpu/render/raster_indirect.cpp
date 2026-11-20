@@ -80,6 +80,7 @@ void Rasterizer::SyncProgramWrites(VAddr address, u64 size) {
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset, u64 guest_draw_addr, u64 submit_stamp) {
+    FlushPendingGameVkSpans();
     // bbport: like direct draws, handed to the recording thread after the pipeline selection
     // (else the GPU thread waited here for a whole frame of queued draws).
     const bool pipelined = UseDrawPipe() && FilterDrawPasses() &&

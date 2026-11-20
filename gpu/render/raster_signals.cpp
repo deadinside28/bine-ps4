@@ -205,6 +205,7 @@ std::string Rasterizer::DescribeSignals() {
 
 
 bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
+    FlushPendingGameVkSpans();
     BbGnmAdmitContracts::NoteGpuCommandWrite(address, size);
     if (!CommandWritesOnGpu() || size == 0 || (address | size) % 4 != 0) {
         return false;
@@ -250,6 +251,7 @@ bool Rasterizer::OcclusionTranslated() {
 }
 
 bool Rasterizer::OcclusionEvent(VAddr address, u32 pairs) {
+    FlushPendingGameVkSpans();
     if (!OcclusionTranslated() || pairs == 0) {
         return false;
     }
@@ -304,6 +306,7 @@ bool Rasterizer::OnVramDataAccess(VAddr addr, bool gpu_thread) {
 }
 
 bool Rasterizer::WriteTimestampOnGpu(VAddr address, bool end_of_pipe) {
+    FlushPendingGameVkSpans();
     BbGnmAdmitContracts::NoteGpuCommandWrite(address, sizeof(u64));
     // BB_GPU_TIMESTAMPS=0: written by the CPU (EOP: once the GPU is done; COPY_DATA: when decoded).
     static const bool enabled = !bb_env_off("BB_GPU_TIMESTAMPS");
@@ -317,6 +320,7 @@ bool Rasterizer::WriteTimestampOnGpu(VAddr address, bool end_of_pipe) {
 }
 
 bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
+    FlushPendingGameVkSpans();
     BbGnmAdmitContracts::NoteGpuCommandWrite(address, num_bytes);
     // Off by default on GFX8 (Polaris, RX 4xx/5xx): the guest stalls there with labels written by
     // the GPU (#203, RX 580: nothing submitted for 5 s after the first cutscene; BB_FREE_CHECK=1,
