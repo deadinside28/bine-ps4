@@ -98,6 +98,7 @@ struct Counters {
     std::atomic<u64> batch_flushes{0};
     std::atomic<u64> batched_spans{0};
     std::atomic<u64> batched_chunks{0};
+    std::atomic<u64> batched_dispatches{0};
 
     void Reset() {
         observed_draws.store(0, std::memory_order_relaxed);
@@ -136,6 +137,7 @@ struct Counters {
         batch_flushes.store(0, std::memory_order_relaxed);
         batched_spans.store(0, std::memory_order_relaxed);
         batched_chunks.store(0, std::memory_order_relaxed);
+        batched_dispatches.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -1118,6 +1120,21 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
                                                                       std::memory_order_relaxed);
                 }
             }
+            if (op == BbCp::Op::DmaData) {
+                // A copy other than the ignored 0x3022C dummy destination ends an open span;
+                // name it so an unexpected split is diagnosed without a debugger.
+                static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+                static std::atomic<u32> printed_dma{0};
+                if (report && printed_dma.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    const BbCp::DmaData dma =
+                        BbCp::DmaData::From(packet + 1, body_words);
+                    std::printf("Game VK direct: DMA_DATA breaks a span: %u words, dst %u, "
+                                "src %u, dst_register %d, dst 0x%llx, bytes %u\n",
+                                body_words, u32(dma.Dst()), u32(dma.Src()),
+                                int(dma.DstRegister()), (unsigned long long)dma.DstAddress(),
+                                dma.Bytes());
+                }
+            }
         }
         CloseSpan(ctx, CloseReason::BreaksOp);
     }
@@ -1862,15 +1879,18 @@ void Report() noexcept {
             g_count.batched_spans.exchange(0, std::memory_order_relaxed);
         const u64 batched_chunks =
             g_count.batched_chunks.exchange(0, std::memory_order_relaxed);
+        const u64 batched_dispatches =
+            g_count.batched_dispatches.exchange(0, std::memory_order_relaxed);
         std::printf("Game VK direct pool: contexts %zu, owned %llu, free %llu, returned %llu, "
                     "buckets %llu; batches %llu flushes, %llu spans (%.1f spans/batch), %llu "
-                    "chunks (%.1f chunks/batch)\n",
+                    "chunks -> %llu dispatches (%.1f dispatches/batch)\n",
                     contexts, (unsigned long long)owned, (unsigned long long)free_cmds,
                     (unsigned long long)returned, (unsigned long long)buckets,
                     (unsigned long long)flushes, (unsigned long long)batched_spans,
                     flushes != 0 ? double(batched_spans) / double(flushes) : 0.0,
                     (unsigned long long)batched_chunks,
-                    flushes != 0 ? double(batched_chunks) / double(flushes) : 0.0);
+                    (unsigned long long)batched_dispatches,
+                    flushes != 0 ? double(batched_dispatches) / double(flushes) : 0.0);
     }
     const u64 published = g_count.spans_published.exchange(0, std::memory_order_relaxed);
     const u64 taken = g_count.spans_taken.exchange(0, std::memory_order_relaxed);
@@ -2104,10 +2124,11 @@ bool BatchEnabled() noexcept {
     return enabled;
 }
 
-void NoteBatchFlushed(u32 spans, u32 chunks) noexcept {
+void NoteBatchFlushed(u32 spans, u32 chunks, u32 dispatches) noexcept {
     g_count.batch_flushes.fetch_add(1, std::memory_order_relaxed);
     g_count.batched_spans.fetch_add(spans, std::memory_order_relaxed);
     g_count.batched_chunks.fetch_add(chunks, std::memory_order_relaxed);
+    g_count.batched_dispatches.fetch_add(dispatches, std::memory_order_relaxed);
 }
 
 void NoteVerify(bool mismatch) noexcept {

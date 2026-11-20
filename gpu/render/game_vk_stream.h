@@ -39,8 +39,9 @@ struct WordRange {
     u32 first;
     u32 last; ///< exclusive
 };
-inline constexpr std::array<WordRange, 6> kPassRanges{{
-    {0xA000, 0xA003}, ///< DB_RENDER_CONTROL, DB_COUNT_CONTROL, DB_DEPTH_VIEW
+inline constexpr std::array<WordRange, 7> kPassRanges{{
+    {0xA000, 0xA001}, ///< DB_RENDER_CONTROL
+    {0xA002, 0xA003}, ///< DB_DEPTH_VIEW
     {0xA005, 0xA006}, ///< DB_HTILE_DATA_BASE
     {0xA010, 0xA019}, ///< DB_Z_INFO..DB_DEPTH_SLICE
     {0xA08E, 0xA090}, ///< CB_TARGET_MASK, CB_SHADER_MASK
@@ -109,6 +110,16 @@ inline bool IsNonOcclusionEventWrite(const u32* body, u32 body_words) noexcept {
             event.Type() != BbCp::EventWrite::ZpassDone);
 }
 
+/// Whether a DMA_DATA packet targets the dummy register 0x3022C that cp_graphics.cpp,
+/// cp_compute.cpp, and gnm_state.cpp ignore (no memory copy, no draw-pipe drain, no state
+/// change).
+inline bool IsNoOpDmaData(const u32* body, u32 body_words) noexcept {
+    if (body == nullptr || body_words < 6) {
+        return false;
+    }
+    return BbCp::DmaData::From(body, body_words).DstLow() == 0x3022C;
+}
+
 /// Whether the packet changes state a continuing secondary may not carry. Draw packets and
 /// plain register writes outside the pass ranges are the ones a span can contain.
 inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
@@ -135,6 +146,8 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
         return false;
     case BbCp::Op::EventWrite:
         return !IsNonOcclusionEventWrite(body, body_words);
+    case BbCp::Op::DmaData:
+        return !IsNoOpDmaData(body, body_words);
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
     case BbCp::Op::SetUconfigReg:
@@ -323,8 +336,8 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
             (stream.Has(word) && stream.shadow.reg_array[word] == body[1 + k])) {
             continue;
         }
-        if (word >= 0xA000 && word < 0xA003) {
-            return 0; // DB_RENDER_CONTROL, DB_COUNT_CONTROL, DB_DEPTH_VIEW
+        if (word == 0xA000 || word == 0xA002) {
+            return 0; // DB_RENDER_CONTROL, DB_DEPTH_VIEW
         }
         if (word == 0xA005) {
             return 1; // DB_HTILE_DATA_BASE

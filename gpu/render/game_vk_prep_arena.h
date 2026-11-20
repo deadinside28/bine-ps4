@@ -11,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include "common/types.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
@@ -35,6 +36,35 @@ struct SlotChunk {
     u32 first_slot = 0;
     u32 count = 0;
 };
+
+/// Sorts non-empty slot chunks by `first_slot` and merges strictly adjacent runs
+/// (`a.first_slot + a.count == b.first_slot`) so one 64-thread compute dispatch covers a
+/// contiguous span instead of issuing one 16-slot dispatch per chunk. Never bridges gaps.
+inline void CoalesceSlotChunks(std::span<const SlotChunk> in,
+                               std::vector<SlotChunk>& out) {
+    out.clear();
+    out.reserve(in.size());
+    for (const SlotChunk& chunk : in) {
+        if (chunk.count != 0) {
+            out.push_back(chunk);
+        }
+    }
+    if (out.size() <= 1) {
+        return;
+    }
+    std::sort(out.begin(), out.end(), [](const SlotChunk& a, const SlotChunk& b) {
+        return a.first_slot < b.first_slot;
+    });
+    std::size_t write = 0;
+    for (std::size_t read = 1; read < out.size(); ++read) {
+        if (out[write].first_slot + out[write].count == out[read].first_slot) {
+            out[write].count += out[read].count;
+        } else {
+            out[++write] = out[read];
+        }
+    }
+    out.resize(write + 1);
+}
 
 /// The prep ring handed out in fixed-size chunks by a non-blocking probe: a chunk that is never
 /// taken (or re-recorded over) no longer stalls every later reservation behind it. A chunk's
