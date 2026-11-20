@@ -113,13 +113,17 @@ struct PrepChunkPool {
 
     /// A span naming these slots was submitted with `tick`; `tick == 0` frees immediately.
     void TrackSubmitted(u32 first_slot, u32 count, u64 tick) noexcept {
-        if (!Initialized()) {
+        if (!Initialized() || count == 0 || first_slot >= kPrepCapacity) {
             return;
         }
-        for (u64 pos = first_slot; pos < u64(first_slot) + count && pos < kPrepCapacity; ++pos) {
-            const u32 c = u32(pos) / kPrepChunkSlots;
+        const u32 clamped = std::min(count, kPrepCapacity - first_slot);
+        for (u32 pos = first_slot; pos < first_slot + clamped;) {
+            const u32 c = pos / kPrepChunkSlots;
+            const u32 off = pos % kPrepChunkSlots;
+            const u32 n = std::min(clamped - (pos - first_slot), kPrepChunkSlots - off);
             chunks[c].live_mask.store(0, std::memory_order_relaxed);
             chunks[c].tick.store(tick, std::memory_order_release);
+            pos += n;
         }
     }
 
@@ -172,8 +176,8 @@ void PrepArenaShutdown() noexcept;
 void FlushInputs(u32 first_slot, u32 count) noexcept;
 [[nodiscard]] u64 RowsBaseBda() noexcept;
 
-/// A reservation the caller abandoned before it could be submitted: its slots are free to reuse
-/// at once; the chunk is freed when no live slot of it remains.
+/// A reservation the caller abandoned before it could be submitted: marks those slots unused; the
+/// chunk itself is freed to reuse once no live slot of it remains.
 void DiscardChunk(u32 first_slot, u32 count) noexcept;
 
 /// GPU thread: the span that names this chunk is in the submission of `tick`; retire it after
