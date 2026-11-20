@@ -155,6 +155,30 @@ void TestStaticHashes() {
     target.color_buffers[0].info.format = u32(Gcn::DataFormat::Format8_8_8_8);
     Check(GVK::HashInheritedPassState(target) != inherited,
           "a colour target address changes the inherited pass hash");
+
+    // VGT_PRIMITIVE_TYPE no longer splits a span, so the dynamic hash must name it: the
+    // secondary derives cull mode, front face and primitive restart from this register.
+    Gcn::Regs topology = changed();
+    topology.primitive_type = Gcn::PrimitiveType::TriangleStrip;
+    Check(GVK::HashDynamicBaseState(topology) != dynamic,
+          "primitive_type changes the dynamic base hash");
+    Check(GVK::HashGamePipelineStaticState(topology, prim) == statics,
+          "primitive_type alone is not a static hash input");
+
+    // SPI_SHADER_Z_FORMAT and DB_SHADER_CONTROL choose the depth export/rasterisation shape:
+    // both belong to the formats half of the pipeline key.
+    Gcn::Regs z_format = changed();
+    z_format.reg_array[0xA1C4] ^= 0x40; // SPI_SHADER_Z_FORMAT
+    Check(GVK::HashGamePipelineStaticState(z_format, prim) != statics,
+          "SPI_SHADER_Z_FORMAT changes the static hash");
+    Check(GVK::HashGamePipelineStaticStateNoFormats(z_format, prim) == plain,
+          "SPI_SHADER_Z_FORMAT is part of the formats half");
+    Gcn::Regs shader_control = changed();
+    shader_control.reg_array[0xA203] ^= 1; // DB_SHADER_CONTROL
+    Check(GVK::HashGamePipelineStaticState(shader_control, prim) != statics,
+          "DB_SHADER_CONTROL changes the static hash");
+    Check(GVK::HashGamePipelineStaticStateNoFormats(shader_control, prim) == plain,
+          "DB_SHADER_CONTROL is part of the formats half");
 }
 
 /// The attachment formats BuildFormatsFromRegsImpl derives must be the ones the same registers
@@ -742,8 +766,9 @@ void TestDirectoryUpgradeIneligible() {
     GVK::Shutdown();
 }
 
-/// A DCB chunk rollover advances the walk state but keeps the shadow and the format hints; the
-/// table's no-activate creation must not move the active stream.
+/// A DCB chunk rollover advances the walk state and keeps the shadow, but drops the format hints
+/// that described the old chunk; the table's no-activate creation must not move the active
+/// stream.
 void TestDcbStreamPreserveShadowOnRollover() {
     GVK::DcbStreamTable table;
     bool created = false;
@@ -767,8 +792,8 @@ void TestDcbStreamPreserveShadowOnRollover() {
     Check(a->shadow.vs_program.address == 0x100 && a->shadow.ps_program.address == 0x200,
           "the programs survive the rollover");
     Check(a->shadow.reg_array[0xA000] == 0x42, "the shadow values survive the rollover");
-    Check(a->last_formats_hash == 0xF00D && a->last_inherited_hash == 0xBEEF,
-          "the format hints survive the rollover");
+    Check(a->last_formats_hash == 0 && a->last_inherited_hash == 0,
+          "the old chunk's format hints do not survive the rollover");
     Check(!a->clear_state_seen && !a->Has(0xA000) && a->written_snapshot_words.empty(),
           "the new chunk starts with nothing known");
 
@@ -884,8 +909,9 @@ void TestPipelineRegSnapshot() {
 
     GVK::PipelineRegSnapshot snap;
     GVK::CaptureRegSnapshot(regs, snap);
-    Check(GVK::InSnapshotRanges(0xA000) && GVK::InSnapshotRanges(0xC242) &&
-              GVK::InSnapshotRanges(0xA318) && !GVK::InSnapshotRanges(0xA0FF),
+    Check(GVK::InSnapshotRanges(0xA000) && GVK::InSnapshotRanges(0xA1C4) &&
+              GVK::InSnapshotRanges(0xC242) && GVK::InSnapshotRanges(0xA318) &&
+              !GVK::InSnapshotRanges(0xA0FF),
           "the snapshot ranges name the state words and leave the gaps between them alone");
 
     Gcn::Regs applied;
@@ -915,6 +941,8 @@ void TestPipelineRegSnapshot() {
     written[0xA1E0 / 64] |= u64{1} << (0xA1E0 % 64);
     written[0xC242 / 64] |= u64{1} << (0xC242 % 64);
     written[0xA318 / 64] |= u64{1} << (0xA318 % 64);
+    written[0xA1C4 / 64] |= u64{1} << (0xA1C4 % 64);
+    written[0xA203 / 64] |= u64{1} << (0xA203 % 64);
     Check(GVK::SnapshotMatchesWrittenStatics(snap, regs, written, Gcn::Regs::NumRegs),
           "matching written statics agree with the snapshot");
     Gcn::Regs mutated;
@@ -926,6 +954,14 @@ void TestPipelineRegSnapshot() {
     mutated.reg_array[0xC242] ^= 1;
     Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs),
           "a written primitive type that differs breaks the match");
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.reg_array[0xA1C4] ^= 0x40;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs),
+          "a written SPI_SHADER_Z_FORMAT that differs breaks the match");
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.reg_array[0xA203] ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs),
+          "a written DB_SHADER_CONTROL that differs breaks the match");
     // An unwritten differing word is supplied by the snapshot and must not reject.
     std::memcpy(&mutated, &regs, sizeof(mutated));
     mutated.reg_array[0xA204] ^= 0xFF;
