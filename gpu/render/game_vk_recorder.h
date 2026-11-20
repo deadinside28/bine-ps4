@@ -141,8 +141,8 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// executeCommands pass (BB_GAME_VK_DIRECT_BATCH; on unless set to 0).
 [[nodiscard]] bool BatchEnabled() noexcept;
 /// GPU thread: one pending batch was executed: `spans` secondaries and `chunks` prep-arena chunks
-/// in one pass instance.
-void NoteBatchFlushed(u32 spans, u32 chunks) noexcept;
+/// in one pass instance, fed by `dispatches` coalesced prep dispatches.
+void NoteBatchFlushed(u32 spans, u32 chunks, u32 dispatches = 0) noexcept;
 /// GPU thread, per draw: publishes the current Set 1/Set 2, table epoch and pass constants.
 /// `jitter_zero` is false while the port shifts scene viewports (the secondary's dynamic state
 /// cannot express that shift, so no span may be recorded then).

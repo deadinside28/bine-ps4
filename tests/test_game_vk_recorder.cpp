@@ -973,6 +973,92 @@ void TestBreaksSpanNonBreakingOps() {
           "a non-context register packet names no bucket");
 }
 
+/// A DMA_DATA packet aimed at the dummy 0x3022C destination changes nothing the translator acts
+/// on, so it must not split a span; DB_COUNT_CONTROL (0xA001) left the pass ranges, while render
+/// control and depth view still end a span under the db_ctl bucket.
+void TestBreaksSpanDmaDataAndDbCountControl() {
+    GVK::DcbStream stream;
+    stream.shadow.SetDefaults();
+    const auto dma_body = [](u32 dst_low) {
+        std::array<u32, 6> body{};
+        body[3] = dst_low; // DstLow
+        return body;
+    };
+
+    const auto noop = dma_body(0x3022C);
+    Check(GVK::IsNoOpDmaData(noop.data(), u32(noop.size())),
+          "a DMA_DATA to 0x3022C is a no-op");
+    Check(!GVK::BreaksSpan(BbCp::Op::DmaData, noop.data(), u32(noop.size())),
+          "a DMA_DATA to 0x3022C does not break a span");
+    Check(!GVK::BreaksSpanForStream(stream, BbCp::Op::DmaData, noop.data(), u32(noop.size())),
+          "a DMA_DATA to 0x3022C does not break a continuing span");
+
+    const auto copy = dma_body(0x100000);
+    Check(!GVK::IsNoOpDmaData(copy.data(), u32(copy.size())),
+          "a DMA_DATA to a real address is not a no-op");
+    Check(GVK::BreaksSpan(BbCp::Op::DmaData, copy.data(), u32(copy.size())),
+          "a real DMA_DATA copy breaks a span");
+    Check(GVK::BreaksSpanForStream(stream, BbCp::Op::DmaData, copy.data(), u32(copy.size())),
+          "a real DMA_DATA copy breaks a continuing span");
+
+    Check(!GVK::IsNoOpDmaData(noop.data(), 4),
+          "a short DMA_DATA cannot be classified as a no-op");
+    Check(GVK::BreaksSpan(BbCp::Op::DmaData, noop.data(), 4),
+          "a short DMA_DATA breaks a span");
+    Check(GVK::BreaksSpan(BbCp::Op::DmaData, nullptr, 0),
+          "a DMA_DATA without a body breaks a span");
+
+    const auto context_breaks = [&](u32 index, u32 value) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanForStream(stream, BbCp::Op::SetContextReg, body, 2);
+    };
+    const auto bucket = [&](u32 index, u32 value) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanPassRangeBucket(stream, BbCp::Op::SetContextReg, body, 2);
+    };
+    const u32 db_count[2] = {0x0001, 1}; // DB_COUNT_CONTROL
+    Check(!GVK::BreaksSpan(BbCp::Op::SetContextReg, db_count, 2),
+          "DB_COUNT_CONTROL is no longer a pass word");
+    Check(!context_breaks(0x0001, 1), "DB_COUNT_CONTROL does not break a continuing span");
+    Check(bucket(0x0001, 1) == -1, "DB_COUNT_CONTROL names no pass bucket");
+
+    Check(context_breaks(0x0000, 1), "DB_RENDER_CONTROL still breaks a span");
+    Check(bucket(0x0000, 1) == 0, "DB_RENDER_CONTROL names the db_ctl bucket");
+    Check(context_breaks(0x0002, 1), "DB_DEPTH_VIEW still breaks a span");
+    Check(bucket(0x0002, 1) == 0, "DB_DEPTH_VIEW names the db_ctl bucket");
+}
+
+/// Coalescing merges only strictly adjacent chunk runs: a hole in the slot space (a returned
+/// tail or another thread's chunk) stays a second dispatch, and empty chunks are dropped.
+void TestCoalesceSlotChunks() {
+    std::vector<GVK::SlotChunk> out;
+    GVK::CoalesceSlotChunks({}, out);
+    Check(out.empty(), "an empty chunk list coalesces to nothing");
+
+    std::vector<GVK::SlotChunk> unsorted{{32, 16}, {0, 16}, {16, 16}};
+    GVK::CoalesceSlotChunks(unsorted, out);
+    Check(out.size() == 1 && out[0].first_slot == 0 && out[0].count == 48,
+          "unsorted adjacent chunks merge into one contiguous run");
+
+    std::vector<GVK::SlotChunk> hole{{0, 10}, {16, 16}};
+    GVK::CoalesceSlotChunks(hole, out);
+    Check(out.size() == 2 && out[0].first_slot == 0 && out[0].count == 10 &&
+              out[1].first_slot == 16 && out[1].count == 16,
+          "a partial tail does not bridge the hole to the next chunk");
+
+    std::vector<GVK::SlotChunk> empty_chunks{{0, 0}, {16, 16}, {200, 0}, {32, 16}};
+    GVK::CoalesceSlotChunks(empty_chunks, out);
+    Check(out.size() == 1 && out[0].first_slot == 16 && out[0].count == 32,
+          "chunks with no slots are dropped");
+
+    std::vector<GVK::SlotChunk> mixed{{64, 16}, {100, 4}, {0, 16}, {48, 16}, {16, 16}};
+    GVK::CoalesceSlotChunks(mixed, out);
+    Check(out.size() == 3 && out[0].first_slot == 0 && out[0].count == 32 &&
+              out[1].first_slot == 48 && out[1].count == 32 &&
+              out[2].first_slot == 100 && out[2].count == 4,
+          "separate adjacent runs coalesce without bridging their gaps");
+}
+
 /// The hash-diff diagnostic names only the fields the corresponding hash consumes.
 void TestDescribeHashDiffIgnoresInactiveDepthBounds() {
     Gcn::Regs base;
@@ -1555,6 +1641,8 @@ int main() {
     TestPacketClassification();
     TestBreaksSpanForStream();
     TestBreaksSpanNonBreakingOps();
+    TestBreaksSpanDmaDataAndDbCountControl();
+    TestCoalesceSlotChunks();
     TestDescribeHashDiffIgnoresInactiveDepthBounds();
     TestSpanPacketHashing();
     TestDirectoryUpgradeIneligible();

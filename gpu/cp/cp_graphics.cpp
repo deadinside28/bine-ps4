@@ -678,6 +678,11 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                     case Op::EventWrite:
                         keep = Vulkan::GameVkDirect::IsNonOcclusionEventWrite(body, words);
                         break;
+                    case Op::DmaData:
+                        // A copy to the ignored 0x3022C dummy destination is inert; any other
+                        // DMA copy advances GPU memory and ends the run.
+                        keep = Vulkan::GameVkDirect::IsNoOpDmaData(body, words);
+                        break;
                     default:
                         break;
                     }
