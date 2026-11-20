@@ -179,4 +179,194 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
 }
 
+void EnqueuePreDispatch(std::span<const SlotChunk> chunks, u64 table_epoch,
+                        u64 invalidation_epoch, vk::DescriptorSet ready_set) noexcept {
+    if (!PrepArenaAvailable() || chunks.empty()) {
+        return;
+    }
+    std::scoped_lock lock{me->pool.predispatch_mutex};
+    for (const SlotChunk& chunk : chunks) {
+        if (chunk.count == 0 || chunk.first_slot >= kPrepCapacity) {
+            continue;
+        }
+        const u32 c = chunk.first_slot / kPrepChunkSlots;
+        me->pool.pending_predispatch.push_back(
+            PendingPrepChunk{chunk, me->pool.chunks[c].gen.load(std::memory_order_acquire),
+                             table_epoch, invalidation_epoch, ready_set});
+    }
+}
+
+bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
+                            u64 invalidation_epoch, vk::DescriptorSet ready_set) noexcept {
+    if (chunks.empty()) {
+        return true;
+    }
+    if (!PrepArenaAvailable()) {
+        return false;
+    }
+    for (const SlotChunk& chunk : chunks) {
+        if (chunk.count == 0) {
+            continue;
+        }
+        if (chunk.first_slot >= kPrepCapacity) {
+            return false;
+        }
+        const u32 c = chunk.first_slot / kPrepChunkSlots;
+        // The dispatch hint is written by PreDispatchReadyChunks under this same lock: reading
+        // tick/dispatched_* together cannot see a half-marked or half-cleared chunk.
+        std::scoped_lock lk{me->pool.LockFor(c)};
+        const PrepChunkPool::Chunk& slot = me->pool.chunks[c];
+        // A published span's chunk is still the recording: a submitted tick means this span was
+        // already tracked for retirement and no live secondary names the chunk any more.
+        if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick ||
+            slot.dispatched_tick.load(std::memory_order_relaxed) == 0 ||
+            slot.dispatched_table_epoch != table_epoch ||
+            slot.dispatched_invalidation_epoch != invalidation_epoch ||
+            slot.dispatched_ready_set != ready_set) {
+            return false;
+        }
+    }
+    return true;
+}
+
+PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet ready_set,
+                                         u64 table_epoch, u64 invalidation_epoch,
+                                         std::span<const SlotChunk> required_chunks) noexcept {
+    PreDispatchResult result{};
+    if (!PrepArenaAvailable()) {
+        return result;
+    }
+    std::vector<PendingPrepChunk> queued;
+    {
+        // The queue is taken under its own lock and the lock is dropped before any chunk stripe
+        // is touched: predispatch_mutex and chunk_locks are never held together.
+        std::scoped_lock lock{me->pool.predispatch_mutex};
+        queued.swap(me->pool.pending_predispatch);
+    }
+    struct Target {
+        u32 c = 0;
+        u32 expect_gen = 0;
+        bool is_required = false;
+        u32 first_slot = 0;
+        u32 count = 0;
+    };
+    std::vector<Target> targets;
+    targets.reserve(queued.size() + required_chunks.size());
+    for (const PendingPrepChunk& entry : queued) {
+        const SlotChunk& chunk = entry.chunk;
+        if (chunk.count == 0 || chunk.first_slot >= kPrepCapacity) {
+            continue;
+        }
+        targets.push_back(Target{chunk.first_slot / kPrepChunkSlots, entry.gen, false,
+                                 chunk.first_slot, chunk.count});
+    }
+    for (const SlotChunk& chunk : required_chunks) {
+        if (chunk.count == 0 || chunk.first_slot >= kPrepCapacity) {
+            continue;
+        }
+        // The caller's own live recording: its current generation is the right one, so no
+        // unlocked gen snapshot is taken here (it would be stale by the time the lock is held).
+        targets.push_back(Target{chunk.first_slot / kPrepChunkSlots, 0, true, chunk.first_slot,
+                                 chunk.count});
+    }
+    if (targets.empty()) {
+        return result;
+    }
+    std::sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) {
+        if (a.c != b.c) {
+            return a.c < b.c;
+        }
+        if (a.is_required != b.is_required) {
+            return a.is_required < b.is_required;
+        }
+        if (a.expect_gen != b.expect_gen) {
+            return a.expect_gen < b.expect_gen;
+        }
+        return a.first_slot < b.first_slot;
+    });
+    std::vector<SlotChunk> exact;
+    exact.reserve(targets.size());
+    const u64 tick = scheduler.CurrentTick();
+    for (std::size_t i = 0; i < targets.size();) {
+        // One stripe per chunk for the whole group: validate, mark and collect under one lock.
+        std::size_t j = i;
+        while (j < targets.size() && targets[j].c == targets[i].c) {
+            ++j;
+        }
+        const u32 c = targets[i].c;
+        std::scoped_lock lk{me->pool.LockFor(c)};
+        PrepChunkPool::Chunk& slot = me->pool.chunks[c];
+        // A chunk recycled for another recording (or submitted since it was queued) makes every
+        // entry naming it stale in one go: the tick is the recording's, the epochs and ready set
+        // say whether the rows still are.
+        if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick ||
+            !PrepChunkPool::NeedsDispatchLocked(slot, table_epoch, invalidation_epoch,
+                                                ready_set)) {
+            i = j;
+            continue;
+        }
+        const u32 current_gen = slot.gen.load(std::memory_order_relaxed);
+        bool any = false;
+        for (std::size_t k = i; k < j; ++k) {
+            const Target& target = targets[k];
+            // A queued entry names the recording it saw at enqueue time; a required chunk is
+            // the batch's own recording and is identified by the tick, not a gen snapshot.
+            if (!target.is_required && target.expect_gen != current_gen) {
+                continue;
+            }
+            any = true;
+            exact.push_back(SlotChunk{target.first_slot, target.count});
+        }
+        if (!any) {
+            i = j;
+            continue;
+        }
+        // Mark before recording, under the chunk lock: a Discard racing this wave then parks the
+        // chunk on the dispatch tick instead of letting the ring rewrite the inputs under it, and
+        // a re-dispatch with a different epoch can no longer be skipped as "already dispatched".
+        // The hint never shrinks: an earlier tick of a later wave keeps the older, later tick.
+        const u64 mark_tick = tick != 0 ? tick : 1;
+        const u64 existing = slot.dispatched_tick.load(std::memory_order_relaxed);
+        slot.dispatched_table_epoch = table_epoch;
+        slot.dispatched_invalidation_epoch = invalidation_epoch;
+        slot.dispatched_ready_set = ready_set;
+        slot.dispatched_tick.store(std::max(mark_tick, existing), std::memory_order_release);
+        ++result.chunks;
+        i = j;
+    }
+    if (exact.empty()) {
+        return result;
+    }
+    // Merge only what overlaps or touches: a gap is an unwritten slot whose input is garbage,
+    // and the prep shader would read it as a draw.
+    std::sort(exact.begin(), exact.end(), [](const SlotChunk& a, const SlotChunk& b) {
+        return a.first_slot < b.first_slot;
+    });
+    std::vector<SlotChunk> merged;
+    merged.reserve(exact.size());
+    for (const SlotChunk& chunk : exact) {
+        if (!merged.empty()) {
+            const u32 prev_end = merged.back().first_slot + merged.back().count;
+            const u32 end = chunk.first_slot + chunk.count;
+            if (chunk.first_slot <= prev_end) {
+                merged.back().count = std::max(prev_end, end) - merged.back().first_slot;
+                continue;
+            }
+        }
+        merged.push_back(chunk);
+    }
+    std::vector<SlotChunk> coalesced;
+    CoalesceSlotChunks(merged, coalesced);
+    if (coalesced.empty()) {
+        return result;
+    }
+    result.waves = 1;
+    result.dispatches = u32(coalesced.size());
+    scheduler.Record([chunks = std::move(coalesced),
+                      ready_set](vk::CommandBuffer cmdbuf) {
+        DispatchChunks(cmdbuf, ready_set, chunks);
+    });
+    return result;
+}
+
 } // namespace Vulkan::GameVkDirect

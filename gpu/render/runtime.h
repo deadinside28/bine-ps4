@@ -119,6 +119,12 @@ public:
     bool HasPendingWrites() const {
         return B().global_write || bool(B().pending_writes);
     }
+    /// Whether a barrier recorded up to here has not been flushed yet: it cannot be recorded
+    /// inside a render pass, so a span that skips its packets must not run before it.
+    [[nodiscard]] bool HasPendingBarriers() {
+        BeforeImageAccess();
+        return bool(B().pending_stages) || !B().image_barriers.empty();
+    }
     /// AccessBuffer for a binding of the game's memory at `guest`: its write is also known by the
     /// game's address (PagedReadNeedsBarrier).
     void AccessGuestBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,

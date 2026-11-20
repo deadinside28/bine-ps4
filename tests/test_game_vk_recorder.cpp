@@ -5,13 +5,17 @@
 // the no-op behaviour of the prep arena and the PM4 hooks without an Instance. No Vulkan device.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "gcn/regs.h"
@@ -1530,8 +1534,9 @@ void TestSpanDeltaTracker() {
     u32 index_type = 0;
     bool has_num_instances = false;
     u32 num_instances = 1;
+    bool has_target_hint_reg = false;
     delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
-                   has_num_instances, num_instances);
+                   has_num_instances, num_instances, has_target_hint_reg);
     Check(out.empty() && !has_index_base && !has_index_type && !has_num_instances,
           "an empty tracker finalizes to nothing");
 
@@ -1546,7 +1551,7 @@ void TestSpanDeltaTracker() {
     delta.NoteNumInstances(7);
 
     delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
-                   has_num_instances, num_instances);
+                   has_num_instances, num_instances, has_target_hint_reg);
     Check(out.size() == 2, "only committed writes are replayed");
     Check(out.size() == 2 && out[0].first == 0xA1E0 && out[0].second == 5 &&
               out[1].first == 0xA200 && out[1].second == 2,
@@ -1560,7 +1565,7 @@ void TestSpanDeltaTracker() {
     delta.RecordWrite(0xA282, 9);
     delta.CommitDraw();
     delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
-                   has_num_instances, num_instances);
+                   has_num_instances, num_instances, has_target_hint_reg);
     Check(out.size() == 1 && out[0].first == 0xA282 && out[0].second == 9 && !has_index_base,
           "Clear forgets the previous span's state");
 
@@ -1570,10 +1575,224 @@ void TestSpanDeltaTracker() {
     delta.NoteIndexBase(0x12C01E0210ull);
     delta.CommitDraw();
     delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
-                   has_num_instances, num_instances);
+                   has_num_instances, num_instances, has_target_hint_reg);
     Check(out.empty(), "an index base adds no raw register word to the delta");
     Check(has_index_base && index_base == 0x12C01E0210ull,
           "the full 40-bit index base survives without a 0xA1F9 write");
+}
+
+/// The streaming digest the recorder folds in while it walks: an overwrite of the ring buffer
+/// after publication must not change the digest the span committed.
+void TestIncrementalPacketHash() {
+    const auto header = [](BbCp::Op op, u32 body_words) {
+        return (3u << 30) | ((body_words - 1) << 16) | (u32(op) << 8);
+    };
+    std::array<u32, 16> buffer{};
+    u32 at = 0;
+    const auto put = [&](u32 packet_header, std::initializer_list<u32> body) {
+        buffer[at++] = packet_header;
+        for (const u32 word : body) {
+            buffer[at++] = word;
+        }
+    };
+    put(header(BbCp::Op::DrawIndex2, 4), {0x0000A1FAu, 0x00100000u, 0x20u, 0x30u});
+    put(header(BbCp::Op::SetContextReg, 2), {0x0000A318u, 0x12345678u});
+    put(header(BbCp::Op::DrawIndex2, 4), {0x0000A1FAu, 0x00200000u, 0x40u, 0x50u});
+    const u32 count = at;
+    const std::array<u32, 16> original = buffer;
+
+    u64 incremental = GVK::kPacketHashInit;
+    incremental = GVK::HashPacketDwordsStep(incremental, buffer.data(), 5);
+    incremental = GVK::HashPacketDwordsStep(incremental, buffer.data() + 5, 3);
+    incremental = GVK::HashPacketDwordsStep(incremental, buffer.data() + 8, 5);
+    const u64 digest = GVK::HashPacketDwords(buffer.data(), count);
+    Check(incremental == digest,
+          "stepping the digest packet by packet equals hashing the whole run");
+
+    // The ring buffer rolls over and a later frame's packets land in the same words.
+    for (u32& word : buffer) {
+        word ^= 0xDEADBEEFu;
+    }
+    Check(GVK::HashPacketDwords(original.data(), count) == digest,
+          "the original run still hashes to the committed digest");
+    Check(GVK::HashPacketDwords(buffer.data(), count) != digest,
+          "the overwritten words hash to another digest");
+    Check(incremental != GVK::HashPacketDwords(buffer.data(), count),
+          "the committed digest is not the overwritten frame's digest");
+}
+
+/// A target-hint register write only counts up to the last accepted draw; the uncommitted tail
+/// belongs to the GPU thread's own walk.
+void TestTargetHintFlagTracking() {
+    Check(GVK::IsTargetHintReg(0xA010), "DB_Z_INFO is a target hint");
+    Check(GVK::IsTargetHintReg(0xA318), "CB_COLOR0_BASE is a target hint");
+    Check(GVK::IsTargetHintReg(0xA31F), "CB_COLOR0_CMASK is a target hint");
+    Check(GVK::IsTargetHintReg(0xA381) && GVK::IsTargetHintReg(0xA388),
+          "CB_COLOR7 base and cmask are target hints");
+    Check(!GVK::IsTargetHintReg(0xA08E) && !GVK::IsTargetHintReg(0xA200) &&
+              !GVK::IsTargetHintReg(0xA320),
+          "a mask, a blend word or a colour size is not a target hint");
+
+    GVK::SpanDeltaTracker delta;
+    std::vector<std::pair<u32, u32>> out;
+    const auto finalize = [&delta, &out] {
+        bool has_index_base = false;
+        u64 index_base = 0;
+        bool has_index_type = false;
+        u32 index_type = 0;
+        bool has_num_instances = false;
+        u32 num_instances = 1;
+        bool has_target_hint_reg = false;
+        delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
+                       has_num_instances, num_instances, has_target_hint_reg);
+        return has_target_hint_reg;
+    };
+    delta.NoteTargetHintReg();
+    Check(!finalize(), "a hint after the last accepted draw is outside the span");
+    delta.CommitDraw();
+    Check(finalize(), "an accepted draw commits the hint flag");
+    delta.Clear();
+    Check(!finalize(), "Clear forgets the hint flag");
+}
+
+/// The prep pool never reuses a chunk a pre-dispatch already read before its tick finished, and
+/// a new reservation starts a clean generation.
+void TestPrepPoolPreDispatchLifetime() {
+    GVK::PrepChunkPool pool;
+    pool.Initialize();
+    u32 first = ~0u;
+    Check(pool.Reserve(4, first) && first == 0, "the first reservation claims chunk 0");
+    const u32 c = first / GVK::kPrepChunkSlots;
+    Check(pool.chunks[c].gen.load() == 1, "claiming a chunk bumps its generation");
+    Check(pool.chunks[c].dispatched_tick.load() == 0,
+          "a fresh reservation has no dispatch hint");
+
+    {
+        std::scoped_lock lk{pool.LockFor(c)};
+        pool.chunks[c].dispatched_tick.store(42, std::memory_order_release);
+    }
+    pool.Discard(first, 4);
+    Check(pool.chunks[c].tick.load() == 42,
+          "a discarded pre-dispatched chunk waits for its dispatch tick");
+    pool.RetireUpTo(41);
+    Check(pool.chunks[c].tick.load() == 42, "retiring below the pre-dispatch keeps the chunk");
+    u32 other = ~0u;
+    pool.cursor.store(c);
+    Check(pool.Reserve(4, other), "another chunk is free while the pre-dispatch runs");
+    Check(other != first, "the pre-dispatched chunk is not reused before its tick");
+    pool.RetireUpTo(42);
+    Check(pool.chunks[c].tick.load() == 0, "the completed pre-dispatch frees the chunk");
+    pool.cursor.store(c);
+    u32 reused = ~0u;
+    Check(pool.Reserve(4, reused) && reused == first, "the freed chunk is reused");
+    Check(pool.chunks[c].gen.load() == 2, "reuse bumps the generation");
+    Check(pool.chunks[c].dispatched_tick.load() == 0, "reuse clears the dispatch hint");
+
+    // The later execution submission must not free the chunk before a pre-dispatch that read it.
+    {
+        std::scoped_lock lk{pool.LockFor(c)};
+        pool.chunks[c].dispatched_tick.store(9, std::memory_order_release);
+    }
+    pool.TrackSubmitted(first, 4, 5);
+    Check(pool.chunks[c].tick.load() == 9,
+          "a submission earlier than the pre-dispatch keeps the later tick");
+    pool.RetireUpTo(9);
+    Check(pool.chunks[c].tick.load() == 0, "the later of both ticks frees the chunk");
+
+    // Re-dispatch under a different pass environment: a chunk the previous wave already read is
+    // NOT "already dispatched" for the new epoch, and the hint must never shrink to the re-dispatch
+    // wave's (possibly earlier) tick, or Discard would free the inputs under the older dispatch.
+    u32 redispatch = ~0u;
+    pool.cursor.store(c);
+    Check(pool.Reserve(4, redispatch) && redispatch == first,
+          "the freed chunk is free for a re-dispatch");
+    {
+        std::scoped_lock lk{pool.LockFor(c)};
+        auto& slot = pool.chunks[c];
+        slot.dispatched_tick.store(50, std::memory_order_release);
+        slot.dispatched_table_epoch = 7;
+        slot.dispatched_invalidation_epoch = 11;
+        Check(GVK::PrepChunkPool::NeedsDispatchLocked(slot, 9, 12, vk::DescriptorSet{}),
+              "another pass environment needs a re-dispatch");
+        Check(!GVK::PrepChunkPool::NeedsDispatchLocked(slot, 7, 11, vk::DescriptorSet{}),
+              "the same pass environment is already dispatched");
+        const u64 existing = slot.dispatched_tick.load(std::memory_order_relaxed);
+        slot.dispatched_table_epoch = 9;
+        slot.dispatched_invalidation_epoch = 12;
+        slot.dispatched_tick.store(std::max(u64{30}, existing), std::memory_order_release);
+        Check(slot.dispatched_tick.load(std::memory_order_relaxed) == 50,
+              "an earlier re-dispatch wave does not lower the tick");
+        slot.dispatched_tick.store(
+            std::max(u64{70}, slot.dispatched_tick.load(std::memory_order_relaxed)),
+            std::memory_order_release);
+        Check(slot.dispatched_tick.load(std::memory_order_relaxed) == 70,
+              "a later re-dispatch wave raises the tick");
+    }
+    pool.Discard(redispatch, 4);
+    Check(pool.chunks[c].tick.load() == 70,
+          "the re-dispatched chunk is parked on the later tick");
+    pool.RetireUpTo(69);
+    Check(pool.chunks[c].tick.load() == 70, "retiring below keeps the re-dispatched chunk");
+    pool.RetireUpTo(70);
+    Check(pool.chunks[c].tick.load() == 0, "the completed re-dispatch frees the chunk");
+    pool.Reset();
+
+    // Two recording threads race Reserve/Discard against each other's retirement frontier: a
+    // chunk may never be handed out twice while its generation is the one being recorded, and no
+    // claim may leak a chunk (0 free, 0 live bits at the end).
+    GVK::PrepChunkPool stress;
+    stress.Initialize();
+    std::mutex claims_mutex;
+    std::unordered_set<u64> claims;
+    std::atomic<u32> errors{0};
+    const auto worker = [&](u32 id) {
+        for (u32 i = 1; i <= 2000; ++i) {
+            u32 slot = ~0u;
+            if (!stress.Reserve(4, slot)) {
+                stress.RetireUpTo(GVK::kRecordingTick - 1);
+                continue;
+            }
+            const u32 chunk = slot / GVK::kPrepChunkSlots;
+            const u64 tick = u64(id) * 1000000ull + i; // both threads' waves stay ordered
+            u32 gen = 0;
+            {
+                std::scoped_lock lk{stress.LockFor(chunk)};
+                auto& entry = stress.chunks[chunk];
+                gen = entry.gen.load(std::memory_order_relaxed);
+                if (entry.tick.load(std::memory_order_relaxed) != GVK::kRecordingTick ||
+                    entry.live_mask.load(std::memory_order_relaxed) != 0xFu) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                // Simulate the GPU thread marking the chunk for a pre-dispatch wave.
+                entry.dispatched_tick.store(tick, std::memory_order_release);
+            }
+            {
+                std::scoped_lock lock{claims_mutex};
+                // Two claims of one chunk with one generation can only happen if the chunk was
+                // handed out while the recording that owned it was still live.
+                if (!claims.insert((u64{chunk} << 32) | gen).second) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            stress.Discard(slot, 4);
+            stress.RetireUpTo(tick);
+        }
+    };
+    std::thread first_worker{worker, 1};
+    std::thread second_worker{worker, 2};
+    first_worker.join();
+    second_worker.join();
+    Check(errors.load() == 0, "no chunk is double-reserved while live in the stress run");
+    stress.RetireUpTo(GVK::kRecordingTick - 1);
+    u32 leaked = 0;
+    for (u32 i = 0; i < GVK::kPrepNumChunks; ++i) {
+        if (stress.chunks[i].tick.load(std::memory_order_acquire) != 0 ||
+            stress.chunks[i].live_mask.load(std::memory_order_acquire) != 0) {
+            ++leaked;
+        }
+    }
+    Check(leaked == 0, "the concurrent pool leaks no chunk");
+    stress.Reset();
 }
 
 void TestPrepArenaWithoutDevice() {
@@ -1727,6 +1946,7 @@ int main() {
     TestSpanSlotChunks();
     TestDynamicBaseHashIgnoresInactiveState();
     TestSpanDeltaTracker();
+    TestTargetHintFlagTracking();
     TestDcbStreamsInterleave();
     TestPacketClassification();
     TestBreaksSpanForStream();
@@ -1735,11 +1955,13 @@ int main() {
     TestCoalesceSlotChunks();
     TestDescribeHashDiffIgnoresInactiveDepthBounds();
     TestSpanPacketHashing();
+    TestIncrementalPacketHash();
     TestDirectoryUpgradeIneligible();
     TestDirectoryBoundedSnapshotRefresh();
     TestDirectoryDominanceAndDynamicRefresh();
     TestDcbStreamPreserveShadowOnRollover();
     TestPrepChunkPool();
+    TestPrepPoolPreDispatchLifetime();
     TestPrepArenaWithoutDevice();
     TestRecorderHooksWithoutDevice();
     if (failures != 0) {
