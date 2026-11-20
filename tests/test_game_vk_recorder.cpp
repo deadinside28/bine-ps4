@@ -183,6 +183,48 @@ void TestStaticHashes() {
 
 /// The attachment formats BuildFormatsFromRegsImpl derives must be the ones the same registers
 /// give FillPipelineRenderingFormatsImpl through a GraphicsPipelineKey.
+/// Target addresses are inherited pass state: the same pipeline is drawn into double-buffered
+/// attachments and shadow cascades. The static and dynamic hashes must not move with them; only
+/// the inherited pass hash names those addresses.
+void TestHashesIndependentOfTargetAddresses() {
+    Gcn::Regs base;
+    base.SetDefaults();
+    base.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::Vs;
+    base.vs_program.address = 0x10;
+    base.ps_program.address = 0x20;
+    base.color_control.mode = Gcn::ColorControl::OperationMode::Normal;
+    base.color_target_mask.raw = 0xF;
+    base.color_shader_mask.raw = 0xF;
+    base.color_buffers[0].base_address = 0x4000;
+    base.color_buffers[0].info.format = u32(Gcn::DataFormat::Format8_8_8_8);
+    base.color_buffers[0].info.number_type = u32(Gcn::NumberFormat::Unorm);
+    base.color_buffers[0].pitch.tile_max = 0xFF;
+    base.color_buffers[0].slice.tile_max = 0xFF;
+    base.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    base.depth_buffer.z_read_base = 0x8000;
+    base.depth_buffer.z_write_base = 0x8000;
+    base.depth_buffer.depth_size.pitch_tile_max = 0xFF;
+    base.depth_buffer.depth_size.height_tile_max = 0xFF;
+    base.depth_view.slice_start = 0;
+    base.depth_view.slice_max = 0;
+
+    Gcn::Regs moved;
+    std::memcpy(&moved, &base, sizeof(base));
+    moved.color_buffers[0].base_address = 0x5000;
+    moved.depth_buffer.z_read_base = 0x9000;
+    moved.depth_buffer.z_write_base = 0xA000;
+    moved.depth_view.slice_start = 1;
+
+    const u32 prim = u32(base.primitive_type);
+    Check(GVK::HashGamePipelineStaticState(base, prim) ==
+              GVK::HashGamePipelineStaticState(moved, prim),
+          "target addresses do not change the static hash");
+    Check(GVK::HashDynamicBaseState(base) == GVK::HashDynamicBaseState(moved),
+          "target addresses do not change the dynamic base hash");
+    Check(GVK::HashInheritedPassState(base) != GVK::HashInheritedPassState(moved),
+          "target addresses change the inherited pass hash");
+}
+
 void TestFormatsMatchKey() {
     const MockInstance instance;
     Gcn::Regs regs;
@@ -766,6 +808,53 @@ void TestDirectoryUpgradeIneligible() {
     GVK::Shutdown();
 }
 
+/// The directory keeps a bounded number of snapshot refreshes per eligible key: the first boot
+/// state is replaced up to four times when the dynamic state moves, then the last one is stable
+/// and a reader with any later state stops asking for a publication.
+void TestDirectoryBoundedSnapshotRefresh() {
+    GVK::Initialize();
+    constexpr u64 vs = 0x71000;
+    constexpr u64 ps = 0x72000;
+    constexpr u64 statics = 0x81;
+    const auto publish = [&](u64 dynamic) {
+        auto entry = MakeEntry(vs, ps, statics, 0x82, 0x83, 0x84, dynamic, true);
+        const GVK::PublishedPipeline* const raw = entry.get();
+        GVK::PublishPipeline(std::move(entry));
+        return raw;
+    };
+    const GVK::PublishedPipeline* const first = publish(0x100);
+    Check(GVK::FindPipeline(vs, ps, statics) == first, "the first snapshot is published");
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
+    Check(GVK::FindCandidates(vs, ps, candidates) == 1 && candidates[0] == first,
+          "the template table names the first snapshot");
+    Check(GVK::HasStableEntry(vs, ps, statics, 0x100), "the matching dynamic state is stable");
+    Check(!GVK::HasStableEntry(vs, ps, statics, 0x101),
+          "another dynamic state still wants a publication");
+
+    // Re-publishing the same dynamic state is free: it must not spend the refresh budget.
+    for (u32 i = 0; i < 8; ++i) {
+        (void)publish(0x100);
+    }
+    Check(GVK::FindPipeline(vs, ps, statics) == first, "a repeated dynamic state keeps the entry");
+
+    constexpr std::array<u64, 4> kUpdates{0x200, 0x300, 0x400, 0x500};
+    for (const u64 dynamic : kUpdates) {
+        const GVK::PublishedPipeline* const raw = publish(dynamic);
+        Check(GVK::FindPipeline(vs, ps, statics) == raw, "a refresh replaces the exact entry");
+        std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> refreshed{};
+        Check(GVK::FindCandidates(vs, ps, refreshed) == 1 && refreshed[0] == raw,
+              "a refresh replaces the template variant");
+    }
+    const GVK::PublishedPipeline* const last = GVK::FindPipeline(vs, ps, statics);
+    Check(last != nullptr && last->dynamic_base_hash == 0x500, "the fourth refresh is the last");
+    Check(GVK::HasStableEntry(vs, ps, statics, 0x600),
+          "the spent budget makes the entry stable for any later state");
+    (void)publish(0x600);
+    Check(GVK::FindPipeline(vs, ps, statics) == last && last->dynamic_base_hash == 0x500,
+          "the fifth snapshot refresh is ignored");
+    GVK::Shutdown();
+}
+
 /// A DCB chunk rollover advances the walk state and keeps the shadow, but drops the format hints
 /// that described the old chunk; the table's no-activate creation must not move the active
 /// stream.
@@ -1184,6 +1273,7 @@ int main() {
     setenv("BB_GAME_VK_DIRECT", "0", 1);
 #endif
     TestStaticHashes();
+    TestHashesIndependentOfTargetAddresses();
     TestFormatsMatchKey();
     TestFormatsSafeOnCorruptState();
     TestKnownState();
@@ -1198,6 +1288,7 @@ int main() {
     TestBreaksSpanForStream();
     TestSpanPacketHashing();
     TestDirectoryUpgradeIneligible();
+    TestDirectoryBoundedSnapshotRefresh();
     TestDcbStreamPreserveShadowOnRollover();
     TestPrepChunkPool();
     TestPrepArenaWithoutDevice();

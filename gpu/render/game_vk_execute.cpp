@@ -125,26 +125,25 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         span.published->pipeline == nullptr) {
         return reject(ExecuteReject::Other);
     }
+    // The inherited pass state (target addresses, extents, depth views) is NOT checked here: the
+    // primary binds the live views of this frame's targets, the same pipeline is used with
+    // double-buffered targets and shadow cascades, and the secondary's inheritance is verified
+    // against the live instance in ExecuteGameVkSpan instead.
     const u64 live_static = HashGamePipelineStaticState(regs, u32(regs.primitive_type));
     if (live_static != span.expected_static_hash) {
-        ReportExecuteReject(ExecuteReject::Hash, span, span.expected_static_hash, live_static);
-        return reject(ExecuteReject::Hash);
-    }
-    const u64 live_inherited = HashInheritedPassState(regs);
-    if (live_inherited != span.expected_inherited_hash) {
-        ReportExecuteReject(ExecuteReject::Hash, span, span.expected_inherited_hash,
-                            live_inherited);
-        return reject(ExecuteReject::Hash);
+        ReportExecuteHashDiff("static", span, regs, span.expected_static_hash, live_static);
+        return reject(ExecuteReject::HashStatic);
     }
     const u64 live_dynamic = HashDynamicBaseState(regs);
     if (live_dynamic != span.expected_dynamic_base_hash) {
-        ReportExecuteReject(ExecuteReject::Hash, span, span.expected_dynamic_base_hash,
-                            live_dynamic);
-        return reject(ExecuteReject::Hash);
+        ReportExecuteHashDiff("dynamic", span, regs, span.expected_dynamic_base_hash, live_dynamic);
+        return reject(ExecuteReject::HashDynamic);
     }
     const BbLayer::GpuMemory& memory = BbLayer::GpuMemory::Get();
     if (memory.ValidVersion() != span.gpu_mem_valid_version ||
         memory.SourceVersion() != span.gpu_write_seq) {
+        ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_mem_valid_version,
+                            memory.ValidVersion(), "mem_version");
         return reject(ExecuteReject::Mem);
     }
 
@@ -153,17 +152,19 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     rasterizer.DrainDrawPipe();
     scheduler.PopPendingOperations();
     if (scheduler.HasCarriedScope()) {
+        ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "carried_scope");
         return reject(ExecuteReject::Other);
     }
-    if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync()) {
-        if (!V2Ready::PreparePass(rasterizer)) {
-            return reject(ExecuteReject::Other);
-        }
-    }
+    // A fast epoch pre-check only: ExecuteGameVkSpan resolves the live targets, runs
+    // V2Ready::PreparePass while this span's targets are still marked written, and re-checks the
+    // epoch right before the secondary's commands. Doing the prepare here would need an open
+    // pass to be ended before the live targets are known.
     const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
     if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
         span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
+        ReportExecuteReject(ExecuteReject::Epoch, span, span.table_epoch,
+                            V2Ready::PublishedEpoch(), "precheck_epoch");
         return reject(ExecuteReject::Epoch);
     }
     return rasterizer.ExecuteGameVkSpan(span);
