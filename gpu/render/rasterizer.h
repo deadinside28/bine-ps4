@@ -977,6 +977,7 @@ private:
         PipelineRenderingFormats formats{};
         u64 formats_hash = 0;
         u32 table_epoch = 0;
+        u32 table_masks = 0;
         u64 invalidation_epoch = 0;
         vk::DescriptorSet set1{};
         vk::DescriptorSet set2{};

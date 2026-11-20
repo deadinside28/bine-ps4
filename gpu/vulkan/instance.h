@@ -333,6 +333,11 @@ public:
         return validation_enabled;
     }
 
+    /// VK_EXT_dynamic_rendering_unused_attachments enabled on the device.
+    [[nodiscard]] bool HasDynamicRenderingUnusedAttachments() const noexcept {
+        return ext.dynamic_rendering_unused_attachments;
+    }
+
     // Extensions.
     bool IsMaintenance8Supported() const {
         return ext.maintenance_8;
@@ -541,7 +546,7 @@ private:
             workgroup_layout, view_2d_of_3d, image_view_min_lod, memory_budget, memory_fd,
             dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
             float8, shader_clock, guest_uncached, present_id, low_latency2, anti_lag,
-            device_fault, multi_draw;
+            device_fault, multi_draw, dynamic_rendering_unused_attachments;
     };
 
     vk::UniqueInstance instance;

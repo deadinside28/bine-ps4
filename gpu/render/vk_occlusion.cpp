@@ -422,7 +422,15 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
         BeginSegment(scheduler.IsRendering());
     }
     ++events;
-    if (!scheduler.IsRendering() && pending.size() >= 64) {
+    // BB_GAME_VK_DIRECT keeps a secondary-contents pass open across spans; a pending queue that
+    // only flushes outside a render pass would then grow for a whole pass and resolve dozens of
+    // queries where one is read. A pass kept open for executeCommands holds nothing the resolve
+    // needs: end it, add the segments up, and let the next span reopen it.
+    if (pending.size() >= 64 &&
+        (!scheduler.IsRendering() || scheduler.PassIsSecondaryContents())) {
+        if (scheduler.IsRendering()) {
+            scheduler.EndRendering();
+        }
         if (active) {
             EndSegment();
         }

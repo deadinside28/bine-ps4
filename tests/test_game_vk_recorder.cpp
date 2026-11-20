@@ -1795,6 +1795,141 @@ void TestPrepPoolPreDispatchLifetime() {
     stress.Reset();
 }
 
+/// BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT's slot-list ring: segments fill linearly, advance only
+/// when the next segment is retired, refuse while every segment is still in flight, and recover
+/// once the completion frontier covers the segment about to be rewritten.
+void TestSlotListSegmentRing() {
+    GVK::SlotListRing ring;
+    u32 first = ~0u;
+    u32 segment = ~0u;
+    Check(!ring.TryAlloc(0, 100, 0, first, segment), "a zero-length slot list is refused");
+    Check(!ring.TryAlloc(GVK::kSlotListSegmentCapacity + 1, 100, 0, first, segment),
+          "a slot list wider than one segment is refused");
+    Check(ring.TryAlloc(10, 100, 0, first, segment) && first == 0 && segment == 0,
+          "the first allocation starts segment 0");
+    Check(ring.TryAlloc(GVK::kSlotListSegmentCapacity - 10, 100, 0, first, segment) &&
+              first == 10 && segment == 0,
+          "a segment fills up to its capacity without advancing");
+    Check(ring.TryAlloc(1, 200, 0, first, segment) &&
+              first == GVK::kSlotListSegmentCapacity && segment == 1,
+          "a full segment advances to the next, retired one");
+    Check(ring.seg_ticks[0] == 100 && ring.seg_ticks[1] == 200,
+          "each segment records the tick of the wave that wrote it");
+
+    // Fill every remaining segment without a completion: 16 in-flight segments mean no list.
+    for (u32 s = 2; s < GVK::kSlotListSegments; ++s) {
+        Check(ring.TryAlloc(GVK::kSlotListSegmentCapacity, 200 + s, 0, first, segment) &&
+                  segment == s && first == s * GVK::kSlotListSegmentCapacity,
+              "every free segment is entered in order");
+    }
+    const u32 cursor_before = ring.seg_cursor;
+    const u32 offset_before = ring.seg_offset;
+    Check(!ring.TryAlloc(1, 400, 0, first, segment),
+          "all segments in flight: a new wave is refused");
+    Check(ring.seg_cursor == cursor_before && ring.seg_offset == offset_before,
+          "a refused allocation leaves the ring's position alone");
+    Check(!ring.TryAlloc(1, 400, 99, first, segment),
+          "a completion below the first segment's tick still refuses");
+    Check(ring.TryAlloc(1, 400, 100, first, segment) && first == 0 && segment == 0,
+          "the completion frontier frees the first segment");
+    Check(ring.seg_ticks[0] == 400 && ring.seg_ticks[1] == 200,
+          "a reused segment starts a new fill pass with its own tick");
+}
+
+/// Per-span index ranges: adjacent and overlapping byte ranges coalesce, disjoint ones are
+/// tracked separately, the eighth distinct range is the limit, and a range ending at UINT64_MAX
+/// does not wrap.
+void TestIndexRangeTracking() {
+    std::array<GVK::SpanIndexBlockRange, GVK::kMaxTrackedIndexRanges> ranges{};
+    u32 count = 0;
+    bool overflow = false;
+    constexpr u32 shift = 16; // 64 KiB blocks
+    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x10000, 0x10000, shift);
+    Check(count == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 2,
+          "one range covers [va, va + size)");
+    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x20000, 0x8000, shift);
+    Check(count == 1 && ranges[0].end_block == 3, "an adjacent range merges");
+    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x40000, 0x10000, shift);
+    Check(count == 2, "a disjoint range is appended");
+    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x30000, 0x10000, shift);
+    Check(count == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 5,
+          "a bridging range folds both ranges into one");
+    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x90000, 0, shift);
+    Check(count == 1 && !overflow, "a zero-size range is ignored");
+    GVK::NoteSpanIndexRange(ranges, count, overflow, ~u64{0} - 15, 64, shift);
+    Check(count == 2 && ranges[1].first_block == ((~u64{0} - 15) >> shift) &&
+              ranges[1].end_block == ((~u64{0}) >> shift) + 1 && !overflow,
+          "a range ending at UINT64_MAX does not wrap its end block");
+    for (u32 i = 0; i < GVK::kMaxTrackedIndexRanges && !overflow; ++i) {
+        // Every other block, so the ranges stay disjoint from each other and from both above.
+        GVK::NoteSpanIndexRange(ranges, count, overflow, u64(16 + i * 2) << shift, 0x1000, shift);
+    }
+    Check(overflow, "more distinct ranges than tracked mark the span as overflowed");
+    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x110000, 0x1000, shift);
+    Check(overflow && count == GVK::kMaxTrackedIndexRanges,
+          "an overflowed span keeps its count and stays overflowed");
+}
+
+/// BB_GAME_VK_DIRECT_DEPTH_MASK: a pass instance that omits an inactive depth/stencil makes the
+/// secondary's inheritance omit it too; a bound, tested, written or depth-bounds-checked target
+/// keeps the key's formats.
+void TestDepthMaskFormats() {
+    Gcn::Regs regs;
+    regs.SetDefaults();
+    regs.depth_control.depth_enable = 0;
+    regs.depth_control.stencil_enable = 0;
+    regs.depth_control.depth_bounds_enable = 0;
+    regs.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    regs.depth_buffer.z_read_base = 0x1000;
+    regs.depth_buffer.stencil_info.format = Gcn::DepthBuffer::StencilFormat::Invalid;
+    regs.depth_buffer.stencil_read_base = 0;
+
+    Vulkan::PipelineRenderingFormats formats{};
+    formats.num_color_attachments = 1;
+    formats.color_formats[0] = vk::Format::eR8G8B8A8Unorm;
+    formats.color_samples[0] = vk::SampleCountFlagBits::e1;
+    formats.rasterization_samples = vk::SampleCountFlagBits::e1;
+    formats.depth_format = vk::Format::eD32Sfloat;
+
+    Check(!GVK::RegsBindDepthAttachment(regs),
+          "disabling depth and stencil leaves the attachment unbound");
+    GVK::MaskGameVkDepthFormats(regs, formats);
+    Check(formats.depth_format == vk::Format::eUndefined,
+          "an inactive depth format is masked out of the inheritance");
+    Check(formats.num_color_attachments == 1 &&
+              formats.color_formats[0] == vk::Format::eR8G8B8A8Unorm,
+          "the colour attachments stay");
+
+    formats.depth_format = vk::Format::eD32Sfloat;
+    formats.stencil_format = vk::Format::eD32SfloatS8Uint;
+    regs.depth_buffer.stencil_info.format = Gcn::DepthBuffer::StencilFormat::Stencil8;
+    regs.depth_buffer.stencil_read_base = 0x2000;
+    GVK::MaskGameVkDepthFormats(regs, formats);
+    Check(formats.depth_format == vk::Format::eUndefined &&
+              formats.stencil_format == vk::Format::eUndefined,
+          "an inactive depth/stencil pair is masked together");
+
+    formats.depth_format = vk::Format::eD32Sfloat;
+    formats.stencil_format = vk::Format::eD32SfloatS8Uint;
+    regs.depth_control.depth_enable = 1;
+    Check(GVK::RegsBindDepthAttachment(regs), "a tested depth buffer is bound");
+    GVK::MaskGameVkDepthFormats(regs, formats);
+    Check(formats.depth_format == vk::Format::eD32Sfloat,
+          "depth testing keeps the depth format");
+    regs.depth_control.depth_enable = 0;
+    regs.depth_control.stencil_enable = 1;
+    Check(GVK::RegsBindDepthAttachment(regs), "a tested stencil buffer is bound");
+    GVK::MaskGameVkDepthFormats(regs, formats);
+    Check(formats.stencil_format == vk::Format::eD32SfloatS8Uint,
+          "stencil testing keeps the stencil format");
+    regs.depth_control.stencil_enable = 0;
+    regs.depth_control.depth_bounds_enable = 1;
+    GVK::MaskGameVkDepthFormats(regs, formats);
+    Check(formats.depth_format == vk::Format::eD32Sfloat &&
+              formats.stencil_format == vk::Format::eD32SfloatS8Uint,
+          "depth bounds testing keeps both formats");
+}
+
 void TestPrepArenaWithoutDevice() {
     GVK::PrepArenaShutdown(); // idempotent; the arena is uninitialized either way
     Check(!GVK::PrepArenaAvailable(), "the prep arena is unavailable without an Instance");
@@ -1962,6 +2097,9 @@ int main() {
     TestDcbStreamPreserveShadowOnRollover();
     TestPrepChunkPool();
     TestPrepPoolPreDispatchLifetime();
+    TestSlotListSegmentRing();
+    TestIndexRangeTracking();
+    TestDepthMaskFormats();
     TestPrepArenaWithoutDevice();
     TestRecorderHooksWithoutDevice();
     if (failures != 0) {

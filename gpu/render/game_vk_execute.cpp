@@ -144,11 +144,33 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         return reject(ExecuteReject::HashDynamic);
     }
     const BbLayer::GpuMemory& memory = BbLayer::GpuMemory::Get();
-    if (memory.ValidVersion() != span.gpu_mem_valid_version ||
-        memory.SourceVersion() != span.gpu_write_seq) {
-        ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_mem_valid_version,
-                            memory.ValidVersion(), "mem_version");
-        return reject(ExecuteReject::Mem);
+    // Only an indexed span binds guest memory resolved as one in-place range at recording time.
+    // A mirror update (ValidVersion) or source change (SourceVersion) elsewhere in the frame must
+    // not reject it; the check is limited to the blocks its index buffers actually covered. A
+    // span without an indexed draw reads every buffer through the GPU's own page tables and has
+    // no such snapshot to protect.
+    if (span.has_indexed) {
+        if (memory.SourceVersion() != span.gpu_write_seq) {
+            ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_write_seq,
+                                memory.SourceVersion(), "source_version");
+            return reject(ExecuteReject::Mem);
+        }
+        if (memory.ValidVersion() != span.gpu_mem_valid_version) {
+            if (span.index_ranges_overflow) {
+                ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_mem_valid_version,
+                                    memory.ValidVersion(), "valid_overflow");
+                return reject(ExecuteReject::Mem);
+            }
+            for (u32 i = 0; i < span.index_range_count; ++i) {
+                if (memory.AnyValid(span.index_ranges[i].first_block,
+                                    span.index_ranges[i].end_block)) {
+                    ReportExecuteReject(ExecuteReject::Mem, span,
+                                        span.index_ranges[i].first_block,
+                                        span.index_ranges[i].end_block, "index_mirrored");
+                    return reject(ExecuteReject::Mem);
+                }
+            }
+        }
     }
 
     Scheduler& scheduler = rasterizer.GetScheduler();
@@ -166,15 +188,17 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     // A fast epoch pre-check only: ExecuteGameVkSpan resolves the live targets, runs
     // V2Ready::PreparePass while this span's targets are still marked written, and re-checks the
     // epoch right before the secondary's commands. Doing the prepare here would need an open
-    // pass to be ended before the live targets are known.
+    // pass to be ended before the live targets are known. The invalidation epoch is not part of
+    // the key: a bump only stales previously computed rows, and PreDispatchReadyChunks re-runs
+    // the stale chunks with the live epoch; the secondary embeds only the epoch-independent
+    // row id, the descriptor sets and the pass constants.
     const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
     if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
-        span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
+        span.table_masks != V2Ready::PublishedTableMasks() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
         const char* why = !V2Ready::Available()                                ? "!avail"
                           : span.table_epoch != V2Ready::PublishedEpoch()      ? "table_epoch"
-                          : span.invalidation_epoch != V2Ready::InvalidationEpoch()
-                              ? "inv_epoch"
+                          : span.table_masks != V2Ready::PublishedTableMasks() ? "table_masks"
                           : (!set1 || !span.set1)                              ? "!set1"
                           : span.set1 != set1                                  ? "set1_diff"
                                                                                : "set2_diff";

@@ -414,16 +414,28 @@ void Rasterizer::FlushPendingGameVkSpans() {
     }
     u32 dispatch_count = 0;
     if (GameVkDirect::PreDispatchEnabled()) {
-        if (batch.in_open_pass && scheduler.IsRenderingWith(batch.state) &&
-            scheduler.PassIsSecondaryContents()) {
-            // The prep rows were dispatched before the pass opened: just append the secondaries.
+        const u64 live_inv_epoch =
+            V2Ready::Available() ? V2Ready::InvalidationEpoch() : batch.invalidation_epoch;
+        const bool ready_clean =
+            !V2Ready::Available() ||
+            (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync());
+        if (batch.in_open_pass && batch.invalidation_epoch == live_inv_epoch && ready_clean &&
+            scheduler.IsRenderingWith(batch.state) && scheduler.PassIsSecondaryContents()) {
+            // The prep rows were dispatched before the pass opened and no table work or
+            // invalidation landed since: just append the secondaries.
             scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
         } else {
             if (scheduler.IsRendering()) {
                 scheduler.EndRendering();
             }
+            if (V2Ready::Available() &&
+                (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())) {
+                (void)V2Ready::PreparePass(*this);
+            }
+            const u64 dispatch_inv_epoch =
+                V2Ready::Available() ? V2Ready::InvalidationEpoch() : live_inv_epoch;
             const GameVkDirect::PreDispatchResult pre = GameVkDirect::PreDispatchReadyChunks(
-                scheduler, batch.set2, batch.table_epoch, batch.invalidation_epoch, all_chunks);
+                scheduler, batch.set2, batch.table_epoch, dispatch_inv_epoch, all_chunks);
             GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
             dispatch_count = pre.dispatches;
             scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, std::move(secondaries),
@@ -475,6 +487,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         return reject(GameVkDirect::ExecuteReject::Other);
     }
     const GraphicsPipeline* const pipeline = published->pipeline;
+    // The invalidation epoch only gates whether the rows are still dispatched, the table masks
+    // are what the rows were hashed with; the epoch is refreshed after PreparePass below.
+    u64 live_inv_epoch = V2Ready::InvalidationEpoch();
+    const u32 live_table_masks = V2Ready::PublishedTableMasks();
     const bool native_viewport =
         UiComposition::NativeViewport(regs.viewports[0].xscale * 2, regs.viewports[0].yscale * 2) ||
         (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
@@ -487,9 +503,6 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (pending_game_vk.active) {
         const bool joins =
             GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
-            (!pending_game_vk.in_open_pass ||
-             GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
-                                                  span.invalidation_epoch, span.set2)) &&
             pending_game_vk.spans.size() < 128 &&
             pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512 &&
             span.formats_hash == pending_game_vk.formats_hash &&
@@ -499,12 +512,16 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             target_scale[0] == pending_game_vk.target_scale[0] &&
             target_scale[1] == pending_game_vk.target_scale[1] &&
             span.table_epoch == pending_game_vk.table_epoch &&
-            span.invalidation_epoch == pending_game_vk.invalidation_epoch &&
+            span.table_masks == live_table_masks &&
+            pending_game_vk.table_masks == live_table_masks &&
+            pending_game_vk.invalidation_epoch == live_inv_epoch &&
             span.set1 == pending_game_vk.set1 && span.set2 == pending_game_vk.set2 &&
+            (!pending_game_vk.in_open_pass ||
+             GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
+                                                  live_inv_epoch, span.set2)) &&
             V2Ready::Available() && !V2Ready::HasPendingWork() &&
             !V2Ready::NeedsEpochSync() &&
             pending_game_vk.table_epoch == V2Ready::PublishedEpoch() &&
-            pending_game_vk.invalidation_epoch == V2Ready::InvalidationEpoch() &&
             key.mrt_mask == pending_game_vk.mrt_mask &&
             key.num_samples == pending_game_vk.num_samples &&
             key.motion_vectors == pending_game_vk.motion_vectors &&
@@ -593,19 +610,47 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // is only legal while the live instance names exactly the same attachments (VUIDs
     // 06774/06775 for depth/stencil, 06053 for the sample count, 06019 for the colour count).
     PipelineRenderingFormats live_formats{};
-    if (!FillInheritanceRenderingFormats(instance, pipeline->GetGraphicsKey(), state, live_formats) ||
-        !GameVkDirect::SameRenderingFormats(live_formats, span.formats)) {
+    const bool live_fits =
+        FillInheritanceRenderingFormats(instance, pipeline->GetGraphicsKey(), state, live_formats);
+    bool formats_ok = live_fits && GameVkDirect::SameRenderingFormats(live_formats, span.formats);
+    if (!formats_ok && GameVkDirect::DepthMaskEnabled() &&
+        instance.HasDynamicRenderingUnusedAttachments() &&
+        GameVkDirect::SameRenderingFormats(live_formats, span.formats)) {
+        // The primary's instance and the recorded secondary agree — both omit the inactive
+        // depth/stencil — but the pipeline key still names it, so InheritanceFormatsFit refuses.
+        // VK_EXT_dynamic_rendering_unused_attachments permits that when the draw neither tests
+        // nor writes depth/stencil and depth bounds are off: the feature lifts the 08913/08916
+        // format requirement for an absent attachment (08914/08915 are the match rules for a
+        // bound one). The secondary's inheritance still has to repeat the instance (VUIDs
+        // 06774/06775), and the pipeline's remaining formats must still describe the live
+        // instance exactly.
         PipelineRenderingFormats key_formats{};
         FillPipelineRenderingFormats(instance, pipeline->GetGraphicsKey(), key_formats);
         const auto& ds = state.depth_stencil_attachment;
-        const bool live_fits = InheritanceFormatsFit(live_formats, key_formats,
-                                                     state.num_color_attachments, ds.has_depth,
-                                                     ds.has_stencil);
+        const bool no_live_depth =
+            ds.has_depth == 0 && ds.has_stencil == 0 && !regs.depth_control.depth_enable &&
+            !regs.depth_control.stencil_enable && !regs.depth_control.depth_bounds_enable;
+        bool color_match = no_live_depth && live_formats.num_color_attachments > 0 &&
+                           live_formats.num_color_attachments ==
+                               key_formats.num_color_attachments &&
+                           live_formats.rasterization_samples ==
+                               key_formats.rasterization_samples;
+        for (u32 i = 0; color_match && i < key_formats.num_color_attachments; ++i) {
+            color_match = live_formats.color_formats[i] == key_formats.color_formats[i];
+        }
+        formats_ok = color_match;
+    }
+    if (!formats_ok) {
+        PipelineRenderingFormats key_formats{};
+        FillPipelineRenderingFormats(instance, pipeline->GetGraphicsKey(), key_formats);
+        const auto& ds = state.depth_stencil_attachment;
+        const bool live_declares_fit = InheritanceFormatsFit(
+            live_formats, key_formats, state.num_color_attachments, ds.has_depth, ds.has_stencil);
         const bool span_fits =
             InheritanceFormatsFit(span.formats, key_formats, span.formats.num_color_attachments,
                                   span.formats.depth_format != vk::Format::eUndefined,
                                   span.formats.stencil_format != vk::Format::eUndefined);
-        GameVkDirect::ReportExecuteFormats(span, live_formats, span_fits, live_fits,
+        GameVkDirect::ReportExecuteFormats(span, live_formats, span_fits, live_declares_fit,
                                            GameVkDirect::HashRenderingFormats(live_formats));
         return reject(GameVkDirect::ExecuteReject::Formats);
     }
@@ -629,7 +674,11 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.formats = span.formats;
         pending_game_vk.formats_hash = span.formats_hash;
         pending_game_vk.table_epoch = span.table_epoch;
-        pending_game_vk.invalidation_epoch = span.invalidation_epoch;
+        pending_game_vk.table_masks = span.table_masks;
+        // The live epoch, not the span's: the flush hands it to PreDispatchReadyChunks so
+        // chunks a bump staled are re-dispatched, and AreChunksPreDispatched joins only when
+        // the batch's chunks were dispatched under that same live epoch.
+        pending_game_vk.invalidation_epoch = live_inv_epoch;
         pending_game_vk.set1 = span.set1;
         pending_game_vk.set2 = span.set2;
         pending_game_vk.scene_size = ctx.push_data.scene_size;
@@ -662,14 +711,16 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         // BB_GAME_VK_DIRECT_PREDISPATCH: the prep rows of this span may already be in the device
         // table from its publication. Then the span can be appended to the pass that is already
         // open for secondary contents: no EndRendering, no compute dispatch, no pass reopen.
+        // The invalidation epoch is live, not the span's: a chunk dispatched before the bump is
+        // stale and must not count as ready, while the span itself embeds no epoch.
         const bool already_predispatched = GameVkDirect::AreChunksPreDispatched(
-            span.slot_chunks, span.table_epoch, span.invalidation_epoch, span.set2);
+            span.slot_chunks, span.table_epoch, live_inv_epoch, span.set2);
         const bool set1_ok = Bindless::Available() && bool(Bindless::Set()) && span.set1 &&
                              span.set1 == Bindless::Set();
         const bool ready_ok = V2Ready::Available() && !V2Ready::HasPendingWork() &&
                               !V2Ready::NeedsEpochSync() &&
                               span.table_epoch == V2Ready::PublishedEpoch() &&
-                              span.invalidation_epoch == V2Ready::InvalidationEpoch() &&
+                              span.table_masks == live_table_masks &&
                               span.set2 == V2Ready::Set();
         if (already_predispatched && !has_clear && !ctx.needs_barrier &&
             !runtime.HasPendingBarriers() && scheduler.IsRenderingWith(state) &&
@@ -684,6 +735,27 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                 FlushPendingGameVkSpans();
             }
             return true;
+        }
+        // Wave G14 diagnostics: which precondition of the branch above failed first. Only
+        // counted while pre-dispatch is on (the branch that could have taken the span).
+        if (!scheduler.IsRendering()) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::NotRendering);
+        } else if (!scheduler.IsRenderingWith(state)) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::DiffState);
+        } else if (!scheduler.PassIsSecondaryContents()) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::NotSecondary);
+        } else if (has_clear) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::HasClear);
+        } else if (ctx.needs_barrier) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::CtxBarrier);
+        } else if (runtime.HasPendingBarriers()) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::RuntimeBarrier);
+        } else if (!already_predispatched) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::NotPreDispatched);
+        } else if (!set1_ok) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::BadSet1);
+        } else if (!ready_ok) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::NotReady);
         }
     }
     // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
@@ -706,14 +778,18 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         // actual precondition.
         (void)V2Ready::PreparePass(*this);
     }
+    // PreparePass may have published a grown table and bumped the invalidation epoch; the batch
+    // recorded below must carry the epoch its prep rows are actually dispatched under.
+    live_inv_epoch = V2Ready::InvalidationEpoch();
     const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
+    // Read the masks fresh after PreparePass may have published a grown table: the rows the
+    // secondary reads were hashed with the span's masks, and a changed mask makes them stale.
     if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
-        span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
+        span.table_masks != V2Ready::PublishedTableMasks() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
         const char* why = !V2Ready::Available()                                ? "!avail"
                           : span.table_epoch != V2Ready::PublishedEpoch()      ? "table_epoch"
-                          : span.invalidation_epoch != V2Ready::InvalidationEpoch()
-                              ? "inv_epoch"
+                          : span.table_masks != V2Ready::PublishedTableMasks() ? "table_masks"
                           : (!set1 || !span.set1)                              ? "!set1"
                           : span.set1 != set1                                  ? "set1_diff"
                                                                                : "set2_diff";
