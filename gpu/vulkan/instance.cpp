@@ -455,7 +455,8 @@ void Instance::CreateDevice() {
         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT,
         vk::PhysicalDevicePresentIdFeaturesKHR, vk::PhysicalDeviceAntiLagFeaturesAMD,
         vk::PhysicalDeviceFaultFeaturesEXT, vk::PhysicalDeviceMultiDrawFeaturesEXT,
-        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
+        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
     features = bine_query.get().features;
     const auto& bine_vk11 = bine_query.get<vk::PhysicalDeviceVulkan11Features>();
     vk11_features = bine_vk11;
@@ -513,6 +514,10 @@ void Instance::CreateDevice() {
     ext.dynamic_state_3 = bine_enable(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     dynamic_color_write_mask = bine_query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
                                    .extendedDynamicState3ColorWriteMask;
+    ext.dynamic_rendering_unused_attachments =
+        bine_query.get<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
+            .dynamicRenderingUnusedAttachments &&
+        bine_enable(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
     ext.custom_border_color = bine_enable(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     ext.depth_clip_control = bine_enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     ext.depth_clip_enable = bine_enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
@@ -741,6 +746,8 @@ void Instance::CreateDevice() {
         .customBorderColors = true, .customBorderColorWithoutFormat = true};
     vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT bine_dynamic3{
         .extendedDynamicState3ColorWriteMask = dynamic_color_write_mask};
+    vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT bine_unusedAttachments{
+        .dynamicRenderingUnusedAttachments = true};
     vk::PhysicalDeviceDepthClipControlFeaturesEXT bine_clipControl{.depthClipControl = true};
     vk::PhysicalDeviceDepthClipEnableFeaturesEXT bine_clipEnable{.depthClipEnable = true};
     vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT bine_vertexInput{
@@ -803,6 +810,7 @@ void Instance::CreateDevice() {
     };
     bine_linkIf(ext.custom_border_color, bine_border);
     bine_linkIf(ext.dynamic_state_3, bine_dynamic3);
+    bine_linkIf(ext.dynamic_rendering_unused_attachments, bine_unusedAttachments);
     bine_linkIf(ext.depth_clip_control, bine_clipControl);
     bine_linkIf(ext.depth_clip_enable, bine_clipEnable);
     bine_linkIf(ext.vertex_input_dynamic_state, bine_vertexInput);

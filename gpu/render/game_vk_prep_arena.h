@@ -37,6 +37,47 @@ inline constexpr u64 kRecordingTick = ~0ull;
 inline constexpr u32 kPrepChunkSlots = 16;
 inline constexpr u32 kPrepNumChunks = kPrepCapacity / kPrepChunkSlots; // 8192 chunks
 
+/// BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT: one host-cached u32 list per pre-dispatch wave, packed
+/// with the wave's slot indices so the gaps between coalesced runs cost no extra dispatch. The
+/// list is a ring of 16 segments (1 MiB); a segment is reused only once every tick that read it
+/// finished. Heap-backed: no thread_local state.
+inline constexpr u32 kSlotListSegments = 16;
+inline constexpr u32 kSlotListSegmentCapacity = 16384;
+inline constexpr u32 kSlotListCapacity = kSlotListSegments * kSlotListSegmentCapacity;
+
+/// The pure allocation policy of the slot-list ring (tests drive it without a device). Writes
+/// never wrap inside a segment: `seg_offset` only grows while `seg_cursor` stays put, so an
+/// allocation never overlaps an earlier one of the same fill pass.
+struct SlotListRing {
+    std::array<u64, kSlotListSegments> seg_ticks{};
+    u32 seg_cursor = 0;
+    u32 seg_offset = 0;
+
+    [[nodiscard]] bool TryAlloc(u32 count, u64 current_tick, u64 completed_tick,
+                                u32& out_first_index, u32& out_seg) noexcept {
+        if (count == 0 || count > kSlotListSegmentCapacity) {
+            return false;
+        }
+        if (seg_offset + count > kSlotListSegmentCapacity) {
+            const u32 next = (seg_cursor + 1) % kSlotListSegments;
+            // The next segment may only be entered once every dispatch that read it completed:
+            // its old contents may still be in flight, and rewriting them would corrupt a wave.
+            if (seg_ticks[next] != 0 && seg_ticks[next] > completed_tick) {
+                return false;
+            }
+            seg_cursor = next;
+            seg_offset = 0;
+            seg_ticks[next] = 0;
+        }
+        out_first_index = seg_cursor * kSlotListSegmentCapacity + seg_offset;
+        out_seg = seg_cursor;
+        seg_offset += count;
+        const u64 mark = current_tick != 0 ? current_tick : 1;
+        seg_ticks[seg_cursor] = std::max(seg_ticks[seg_cursor], mark);
+        return true;
+    }
+};
+
 struct SlotChunk {
     u32 first_slot = 0;
     u32 count = 0;
@@ -309,6 +350,10 @@ void RetireCompleted(Scheduler& scheduler, bool refresh = false) noexcept;
 /// vertex|fragment shader-write/read barrier.
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
                     std::span<const SlotChunk> chunks) noexcept;
+
+/// Whether a pre-dispatch wave is packed into one slot-list dispatch
+/// (BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT; on unless set to 0).
+[[nodiscard]] bool PreDispatchCompactEnabled() noexcept;
 
 /// Game thread, after its span's inputs were flushed: the GPU thread may dispatch these chunks
 /// ahead of the next render pass instead of inside the batch flush.

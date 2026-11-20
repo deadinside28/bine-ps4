@@ -8,6 +8,7 @@
 #include "buffers/buffer.h"
 #include "render/scheduler.h"
 #include "render/v2_ready_gpu_prep.h"
+#include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/timeline.h"
 
@@ -23,6 +24,12 @@ constexpr u32 kCapacity = kPrepCapacity;
 struct Me {
     std::unique_ptr<VideoCore::Buffer> inputs;
     std::unique_ptr<VideoCore::Buffer> rows;
+    /// The packed slot lists of the compact pre-dispatch waves (host-cached, device addressable).
+    std::unique_ptr<VideoCore::Buffer> slot_list;
+    /// Guards slot_list writes and the ring's cursor: one GPU thread today, but a second caller
+    /// (or a test) must not corrupt the list under a wave that is being recorded.
+    std::mutex slot_list_mutex;
+    SlotListRing slot_ring;
     PrepChunkPool pool;
     bool available = false;
 };
@@ -42,6 +49,9 @@ bool PrepArenaInitialize(const Instance& instance) {
     created->rows = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kCapacity) * sizeof(ReadyGpuDrawRow), VideoCore::MemoryType::DeviceLocal,
         "game vk direct rows");
+    created->slot_list = std::make_unique<VideoCore::Buffer>(
+        instance, 0, u64(kSlotListCapacity) * sizeof(u32), VideoCore::MemoryType::HostCached,
+        "game vk direct slot list");
     created->pool.Initialize();
     created->available = created->inputs->Valid() && created->rows->Valid() &&
                          created->inputs->mapped_data.size() >=
@@ -54,6 +64,12 @@ bool PrepArenaInitialize(const Instance& instance) {
     std::memset(created->inputs->mapped_data.data(), 0,
                 u64(kCapacity) * sizeof(ReadyGpuPrepInput));
     created->inputs->Flush(0, u64(kCapacity) * sizeof(ReadyGpuPrepInput));
+    if (created->slot_list->Valid() &&
+        created->slot_list->mapped_data.size() >= u64(kSlotListCapacity) * sizeof(u32)) {
+        std::memset(created->slot_list->mapped_data.data(), 0,
+                    u64(kSlotListCapacity) * sizeof(u32));
+        created->slot_list->Flush(0, u64(kSlotListCapacity) * sizeof(u32));
+    }
     me = std::move(created);
     std::printf("Game VK direct: prep arena %u slots (%zu B input, %zu B row), inputs at %p\n",
                 kCapacity, sizeof(ReadyGpuPrepInput), sizeof(ReadyGpuDrawRow),
@@ -177,6 +193,59 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
     };
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+}
+
+namespace {
+
+/// One dispatch over a packed slot list: invocation `i` reads the slot index the host wrote at
+/// `slot_list_bda[i]` instead of a contiguous run.
+void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 slot_list_bda,
+                        u32 count) noexcept {
+    const vk::Pipeline pipeline = V2Ready::GpuPrepComputePipeline();
+    const vk::PipelineLayout layout = V2Ready::GpuPrepComputeLayout();
+    if (!pipeline || !layout) {
+        return;
+    }
+    const u64 input_base = me->inputs->BufferDeviceAddress();
+    const u64 plan_bda = V2Ready::GpuPrepPlanBufferBda();
+    const u64 rows_bda = me->rows->BufferDeviceAddress();
+    cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+    if (ready_set) {
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
+                               Shader::AbiV2::ReadySet, ready_set, {});
+    }
+    const ReadyGpuPrepDispatchPush push{
+        .input_bda_lo = u32(input_base),
+        .input_bda_hi = u32(input_base >> 32),
+        .plan_bda_lo = u32(plan_bda),
+        .plan_bda_hi = u32(plan_bda >> 32),
+        .rows_bda_lo = u32(rows_bda),
+        .rows_bda_hi = u32(rows_bda >> 32),
+        .num_draws = count,
+        .first_input = 0,
+        .slot_list_bda_lo = u32(slot_list_bda),
+        .slot_list_bda_hi = u32(slot_list_bda >> 32),
+    };
+    cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+    cmd.dispatch((count + 63) / 64, 1, 1);
+}
+
+void EmitPrepBarrier(vk::CommandBuffer cmd) noexcept {
+    const vk::MemoryBarrier2 after{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader |
+                        vk::PipelineStageFlagBits2::eFragmentShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+    };
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+}
+
+} // namespace
+
+bool PreDispatchCompactEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT");
+    return on;
 }
 
 void EnqueuePreDispatch(std::span<const SlotChunk> chunks, u64 table_epoch,
@@ -361,6 +430,50 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         return result;
     }
     result.waves = 1;
+    // BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT: the coalesced runs of a wave still leave the gaps
+    // their partial tails created; a packed slot list lets one dispatch cover every run.
+    u32 total_draws = 0;
+    bool compact = PreDispatchCompactEnabled() && coalesced.size() > 1 && me->slot_list &&
+                   me->slot_list->Valid() &&
+                   me->slot_list->mapped_data.size() >= u64(kSlotListCapacity) * sizeof(u32) &&
+                   V2Ready::GpuPrepAvailable();
+    for (std::size_t i = 0; compact && i < coalesced.size(); ++i) {
+        if (total_draws + coalesced[i].count > kSlotListSegmentCapacity) {
+            compact = false; // a wave wider than one segment keeps the per-run dispatches
+            break;
+        }
+        total_draws += coalesced[i].count;
+    }
+    if (compact && total_draws != 0) {
+        // The list is reused once the tick that read it completed: the pool's frontier is
+        // refreshed by RetireCompleted, the semaphore is the same source without a driver call.
+        Semaphore* const sem = scheduler.GetWorkSemaphore();
+        const u64 done = std::max(me->pool.completed_tick.load(std::memory_order_acquire),
+                                  sem != nullptr ? sem->KnownGpuTick() : 0);
+        std::scoped_lock lock{me->slot_list_mutex};
+        u32 base_index = 0;
+        u32 seg = 0;
+        if (me->slot_ring.TryAlloc(total_draws, tick, done, base_index, seg)) {
+            u32* const dst = reinterpret_cast<u32*>(me->slot_list->mapped_data.data()) +
+                             base_index;
+            u32 at = 0;
+            for (const SlotChunk& chunk : coalesced) {
+                for (u32 k = 0; k < chunk.count; ++k) {
+                    dst[at++] = chunk.first_slot + k;
+                }
+            }
+            me->slot_list->Flush(u64(base_index) * sizeof(u32), u64(total_draws) * sizeof(u32));
+            const u64 slot_list_bda =
+                me->slot_list->BufferDeviceAddress() + u64(base_index) * sizeof(u32);
+            const u32 count = total_draws;
+            scheduler.Record([slot_list_bda, count, ready_set](vk::CommandBuffer cmdbuf) {
+                DispatchSlotListVk(cmdbuf, ready_set, slot_list_bda, count);
+                EmitPrepBarrier(cmdbuf);
+            });
+            result.dispatches = 1;
+            return result;
+        }
+    }
     result.dispatches = u32(coalesced.size());
     scheduler.Record([chunks = std::move(coalesced),
                       ready_set](vk::CommandBuffer cmdbuf) {

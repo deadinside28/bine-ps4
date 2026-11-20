@@ -8,6 +8,7 @@
 // command pool; the GPU thread hands a secondary back through the context's SPSC return ring.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <span>
@@ -48,6 +49,64 @@ void RecorderShutdown() noexcept;
 
 struct GameThreadCtx;
 
+/// One guest block range a span's index buffer touched, in GpuMemory block units. The executor
+/// rechecks only these ranges when a mirror update moved ValidVersion: any block of the index
+/// buffer becoming mirrored would make the in-place binding stale, and nothing else in the span
+/// depends on the mirror generation.
+struct SpanIndexBlockRange {
+    u64 first_block = 0;
+    u64 end_block = 0;
+};
+inline constexpr u32 kMaxTrackedIndexRanges = 8;
+
+/// Notes the blocks [va, va + size) covers, merging with an adjacent or overlapping range. After
+/// `kMaxTrackedIndexRanges` disjoint ranges the span refuses execution (overflow) instead of
+/// silently ignoring an index range whose blocks it cannot name.
+inline void NoteSpanIndexRange(std::array<SpanIndexBlockRange, kMaxTrackedIndexRanges>& ranges,
+                               u32& count, bool& overflow, u64 va, u64 size,
+                               u32 block_shift) noexcept {
+    if (overflow || size == 0) {
+        return;
+    }
+    // Overflow-safe end: `va + size - 1` wraps for an address near UINT64_MAX.
+    const u64 end_byte = size - 1 <= ~u64{0} - va ? va + size - 1 : ~u64{0};
+    const u64 first_block = va >> block_shift;
+    const u64 last_block = end_byte >> block_shift;
+    const u64 end_block = last_block < ~u64{0} ? last_block + 1 : ~u64{0};
+    u32 merged = 0;
+    for (u32 i = 0; i < count; ++i) {
+        SpanIndexBlockRange& r = ranges[i];
+        if (first_block <= r.end_block && end_block >= r.first_block) {
+            r.first_block = std::min(r.first_block, first_block);
+            r.end_block = std::max(r.end_block, end_block);
+            merged = i + 1;
+            break;
+        }
+    }
+    if (merged == 0) {
+        if (count < kMaxTrackedIndexRanges) {
+            ranges[count++] = SpanIndexBlockRange{first_block, end_block};
+        } else {
+            overflow = true;
+        }
+        return;
+    }
+    // A merge may have bridged two ranges (a large index buffer drawn in several slices): fold
+    // every later range that now touches the merged one.
+    for (u32 i = merged; i < count;) {
+        SpanIndexBlockRange& r = ranges[i];
+        SpanIndexBlockRange& m = ranges[merged - 1];
+        if (r.first_block <= m.end_block && r.end_block >= m.first_block) {
+            m.first_block = std::min(m.first_block, r.first_block);
+            m.end_block = std::max(m.end_block, r.end_block);
+            ranges[i] = ranges[count - 1];
+            --count;
+            continue;
+        }
+        ++i;
+    }
+}
+
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
 struct RecordedSpan {
     u64 start_addr = 0; ///< guest address of the first draw packet the span covers
@@ -70,6 +129,11 @@ struct RecordedSpan {
     vk::DescriptorSet set2{};
     u64 gpu_mem_valid_version = 0;
     u64 gpu_write_seq = 0;
+    /// The GpuMemory blocks every indexed draw of this span resolves in place; empty means no
+    /// indexed draw (or a refused one) and no mirror-version check at execution.
+    std::array<SpanIndexBlockRange, kMaxTrackedIndexRanges> index_ranges{};
+    u32 index_range_count = 0;
+    bool index_ranges_overflow = false;
     bool has_indexed = false;
     /// Every register word the span's packets wrote (absolute values), so the GPU thread can
     /// apply what its own walk would have written after skipping the span.
@@ -155,6 +219,21 @@ void NoteBatchFlushed(u32 spans, u32 chunks, u32 dispatches = 0) noexcept;
 /// GPU thread: chunks dispatched ahead of the pass, and spans executed in an already open pass.
 void NotePreDispatch(u32 waves, u32 chunks, u32 dispatches) noexcept;
 void NoteSpanInPass() noexcept;
+/// Why a span that could have executed inside an already open secondary-contents pass did not:
+/// the first failing condition of the fast in-pass branch, in its own order.
+enum class InPassMiss : u8 {
+    NotRendering,
+    DiffState,
+    NotSecondary,
+    HasClear,
+    CtxBarrier,
+    RuntimeBarrier,
+    NotPreDispatched,
+    BadSet1,
+    NotReady,
+    Count
+};
+void NoteInPassMiss(InPassMiss reason) noexcept;
 /// GPU thread, per draw: publishes the current Set 1/Set 2, table epoch and pass constants.
 /// `jitter_zero` is false while the port shifts scene viewports (the secondary's dynamic state
 /// cannot express that shift, so no span may be recorded then).

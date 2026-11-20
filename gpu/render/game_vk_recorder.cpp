@@ -89,6 +89,16 @@ struct Counters {
     std::atomic<u64> exec_formats{0};
     std::atomic<u64> exec_other{0};
     std::array<std::atomic<u64>, kCloseReasonCount> close_reasons{};
+    /// The CloseReason::Other breakdown: a span that ended because the walk lost continuity, a
+    /// packet word did not classify, or the thread switched DCB/imported stream.
+    std::atomic<u64> other_non_contig{0};
+    std::atomic<u64> other_invalid{0};
+    std::atomic<u64> other_dcb_switch{0};
+    std::atomic<u64> other_imported_switch{0};
+    /// OnSubmitGfx found another thread's context with an open span inside the submitted range.
+    std::atomic<u64> other_ctx_open_at_submit{0};
+    /// Why a pre-dispatch-ready span did not execute inside the open secondary pass.
+    std::array<std::atomic<u64>, u32(InPassMiss::Count)> in_pass_miss{};
     /// A continuing span was closed by a packet a secondary cannot carry, by opcode: the report
     /// names the packets that split spans instead of leaving the cost unexplained.
     std::array<std::atomic<u64>, 256> breaks_op_opcode{};
@@ -133,6 +143,14 @@ struct Counters {
         exec_other.store(0, std::memory_order_relaxed);
         for (std::atomic<u64>& reason : close_reasons) {
             reason.store(0, std::memory_order_relaxed);
+        }
+        other_non_contig.store(0, std::memory_order_relaxed);
+        other_invalid.store(0, std::memory_order_relaxed);
+        other_dcb_switch.store(0, std::memory_order_relaxed);
+        other_imported_switch.store(0, std::memory_order_relaxed);
+        other_ctx_open_at_submit.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& count : in_pass_miss) {
+            count.store(0, std::memory_order_relaxed);
         }
         for (std::atomic<u64>& count : breaks_op_opcode) {
             count.store(0, std::memory_order_relaxed);
@@ -179,6 +197,10 @@ thread_local u64 t_ctx_session = 0;
 
 struct GameThreadCtx {
     std::atomic<bool> live{true};
+    /// The open span's guest address, published so OnSubmitGfx can name another thread's span
+    /// still open inside the submitted range without walking that context's build.
+    std::atomic<bool> has_open_span{false};
+    std::atomic<u64> open_span_addr{0};
     vk::UniqueCommandPool pool{};
     std::vector<vk::CommandBuffer> owned{};
 
@@ -332,9 +354,19 @@ void ReleaseBuildChunks(GameThreadCtx::Build& build) noexcept {
     }
 }
 
+void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept {
+    if (open) {
+        ctx.open_span_addr.store(addr, std::memory_order_relaxed);
+        ctx.has_open_span.store(true, std::memory_order_release);
+    } else {
+        ctx.has_open_span.store(false, std::memory_order_release);
+    }
+}
+
 void ResetBuild(GameThreadCtx& ctx) noexcept {
     ReleaseBuildChunks(ctx.build);
     ctx.build = {};
+    NoteOpenSpan(ctx, false, 0);
 }
 
 /// Closes the open span: flushes the inputs, ends the secondary and publishes it.
@@ -388,7 +420,12 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
         // dispatch them ahead of the next pass instead of inside the batch flush.
         if (PreDispatchEnabled()) {
-            EnqueuePreDispatch(span.slot_chunks, span.table_epoch, span.invalidation_epoch,
+            // The live invalidation epoch, not the span's recording one: a bump between
+            // recording and publication stales the rows, and dispatching them now against the
+            // current tables makes them ready for the pass that is about to open.
+            EnqueuePreDispatch(span.slot_chunks, span.table_epoch,
+                               V2Ready::Available() ? V2Ready::InvalidationEpoch()
+                                                    : span.invalidation_epoch,
                                span.set2);
         }
 
@@ -430,6 +467,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         }
     }
     ctx.build = {};
+    NoteOpenSpan(ctx, false, 0);
 }
 
 void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept {
@@ -437,6 +475,29 @@ void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept {
         g_count.close_reasons[u32(reason)].fetch_add(1, std::memory_order_relaxed);
     }
     PublishBuild(ctx);
+}
+
+/// The CloseReason::Other breakdown: the report names why a span that was not ended by a packet
+/// or a draw reject still closed early.
+enum class OtherClose : u8 { NonContig, Invalid, DcbSwitch, ImportedSwitch };
+void CloseSpanOther(GameThreadCtx& ctx, OtherClose what) noexcept {
+    if (ctx.build.open && ctx.build.span.draws != 0) {
+        switch (what) {
+        case OtherClose::NonContig:
+            g_count.other_non_contig.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case OtherClose::Invalid:
+            g_count.other_invalid.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case OtherClose::DcbSwitch:
+            g_count.other_dcb_switch.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case OtherClose::ImportedSwitch:
+            g_count.other_imported_switch.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    CloseSpan(ctx, CloseReason::Other);
 }
 
 /// Applies one register-writing packet to the shadow and marks the words known. `written`, when
@@ -576,6 +637,7 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     ctx.build.committed_dwords = 0;
     ctx.build.committed_first_word = 0;
     ctx.build.committed_last_word = 0;
+    NoteOpenSpan(ctx, true, start_addr);
     return true;
 }
 
@@ -660,6 +722,9 @@ struct IndexSource {
     vk::IndexType type = vk::IndexType::eUint16;
     u32 count = 0;
     u32 first_index = 0;
+    /// The guest bytes the binding names, for the span's index-range tracking.
+    u64 va = 0;
+    u64 byte_size = 0;
 };
 
 bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
@@ -674,8 +739,20 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
     if (base == 0 || count == 0) {
         return false;
     }
+    const u64 byte_size = u64(count) * size;
     BbLayer::InPlaceBinding binding{};
-    if (!g_gpu_memory->ResolveInPlaceNoPopulate(base, u64(count) * size, binding)) {
+    if (!g_gpu_memory->ResolveInPlaceNoPopulate(base, byte_size, binding)) {
+        return false;
+    }
+    // A mirrored block may be handed to the GPU as the VRAM copy at any time: the in-place
+    // binding would then read the guest RAM the GPU no longer writes. Such a draw stays inline.
+    const u32 block_shift = g_gpu_memory->BlockShift();
+    if (byte_size - 1 > ~u64{0} - base) {
+        return false;
+    }
+    const u64 first_block = base >> block_shift;
+    const u64 end_block = ((base + byte_size - 1) >> block_shift) + 1;
+    if (g_gpu_memory->AnyValid(first_block, end_block)) {
         return false;
     }
     out.buffer = vk::Buffer(binding.buffer);
@@ -683,6 +760,8 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
     out.type = index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
     out.count = count;
     out.first_index = 0;
+    out.va = base;
+    out.byte_size = byte_size;
     return static_cast<bool>(out.buffer);
 }
 
@@ -873,7 +952,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             matching[matching_count++] = candidate;
         }
         const u64 formats_hint =
-            ctx.build.open ? ctx.build.span.formats_hash : stream.last_formats_hash;
+            (ctx.build.open && ctx.build.span.published != nullptr)
+                ? ctx.build.span.published->formats_hash
+                : stream.last_formats_hash;
         if (matching_count > 1 && formats_hint != 0) {
             u32 kept = 0;
             for (u32 i = 0; i < matching_count; ++i) {
@@ -974,15 +1055,36 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         effective = &seeded;
     }
 
-    // A span is one pass instance: everything the executor re-checks must still name it.
+    // BB_GAME_VK_DIRECT_DEPTH_MASK: the pass instance the span will continue omits an unattached
+    // depth/stencil, so the secondary's inheritance must omit it too (VUID 06774/06775). Only
+    // the inheritance block changes: `stream.last_formats_hash` keeps the pipeline's key hash so
+    // Path B's variant hints still match the published pipeline. The omission is legal only under
+    // VK_EXT_dynamic_rendering_unused_attachments (VUIDs 08914/08915); without the extension the
+    // inheritance keeps the key's formats.
+    if (g_instance != nullptr && g_instance->HasDynamicRenderingUnusedAttachments()) {
+        MaskGameVkDepthFormats(*effective, formats);
+    }
+    if (formats.num_color_attachments == 0 && formats.depth_format == vk::Format::eUndefined &&
+        formats.stencil_format == vk::Format::eUndefined) {
+        g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_fmt_mismatch.fetch_add(1, std::memory_order_relaxed);
+        ReportDrawReject("pipe_fmt_mismatch", "all_masked", stream, pub);
+        return false;
+    }
+
+    // A span is one pass instance: everything the executor re-checks must still name it. The
+    // invalidation epoch is deliberately absent: a bump only stales the rows, and
+    // PreDispatchReadyChunks re-dispatches them with the live epoch. The mirror generations are
+    // checked per span by the executor, and only for an indexed span (its binding is resolved
+    // now); a bump that touches no index block must not split every span of the frame.
     if (ctx.build.open) {
         const RecordedSpan& span = ctx.build.span;
         if (span.formats_hash != HashRenderingFormats(formats) ||
-            span.table_epoch != env.table_epoch || span.invalidation_epoch != env.invalidation_epoch ||
+            span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
             span.set1 != env.bindless_set || span.set2 != env.ready_set ||
-            span.gpu_mem_valid_version !=
-                (g_gpu_memory != nullptr ? g_gpu_memory->ValidVersion() : 0) ||
-            span.gpu_write_seq != (g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0)) {
+            (span.has_indexed &&
+             span.gpu_write_seq !=
+                 (g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0))) {
             CloseSpan(ctx, CloseReason::EnvChange);
         }
     }
@@ -1005,6 +1107,11 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         ReportDrawReject("index", nullptr, stream, pub);
         CloseSpan(ctx, CloseReason::DrawReject);
         return false;
+    }
+    if (indexed) {
+        RecordedSpan& span = ctx.build.span;
+        NoteSpanIndexRange(span.index_ranges, span.index_range_count, span.index_ranges_overflow,
+                           index.va, index.byte_size, g_gpu_memory->BlockShift());
     }
 
     if (!BeginSecondary(ctx)) {
@@ -1161,7 +1268,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         if (ctx.build.open &&
             packet_addr !=
                 ctx.build.span.start_addr + u64(ctx.build.pending_dwords) * 4) {
-            CloseSpan(ctx, CloseReason::Other);
+            CloseSpanOther(ctx, OtherClose::NonContig);
         }
         if (!RecordDraw(ctx, packet, body_words, packet_addr)) {
             CloseSpan(ctx, CloseReason::DrawReject);
@@ -1227,7 +1334,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         // folded into the digest here, while the guest still owns it. Anything else belongs to
         // the GPU thread's own walk: close up to the last accepted draw.
         if (packet_addr != ctx.build.span.start_addr + u64(ctx.build.pending_dwords) * 4) {
-            CloseSpan(ctx, CloseReason::Other);
+            CloseSpanOther(ctx, OtherClose::NonContig);
         } else {
             const u32 count = 1u + body_words;
             ctx.build.pending_hash =
@@ -1308,7 +1415,7 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
                         HashPacketDwordsStep(ctx.build.pending_hash, at, 1);
                     ++ctx.build.pending_dwords;
                 } else {
-                    CloseSpan(ctx, CloseReason::Other);
+                    CloseSpanOther(ctx, OtherClose::NonContig);
                 }
             }
             ++at;
@@ -1328,7 +1435,7 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
             // does not name a register, so consuming it would corrupt the shadow and drift the
             // cursor off the packet boundaries. Close the span, resync, and let the next walk
             // start from the observer's cmdptr.
-            CloseSpan(ctx, CloseReason::Other);
+            CloseSpanOther(ctx, OtherClose::Invalid);
             static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
             static std::atomic<u32> printed_invalid{0};
             if (report && printed_invalid.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -1587,7 +1694,7 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
         }
         return *stream;
     }
-    CloseSpan(ctx, CloseReason::Other);
+    CloseSpanOther(ctx, OtherClose::DcbSwitch);
     bool created = false;
     stream = ctx.streams.Select(dcb_ptr, &created);
     if (!created && stream->shadow.vs_program.Address<u64>() != 0 &&
@@ -1635,7 +1742,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
             continue;
         }
         if (stream != ctx.streams.active) {
-            CloseSpan(ctx, CloseReason::Other);
+            CloseSpanOther(ctx, OtherClose::DcbSwitch);
             ctx.streams.Select(stream->dcb);
         }
         return stream;
@@ -1652,7 +1759,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
             continue;
         }
         if (stream != ctx.streams.active) {
-            CloseSpan(ctx, CloseReason::Other);
+            CloseSpanOther(ctx, OtherClose::ImportedSwitch);
             ctx.streams.Select(stream->dcb);
         }
         return stream;
@@ -1670,7 +1777,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     if (carry_shadow) {
         prev->last_use = ++ctx.streams.use_seq;
     }
-    CloseSpan(ctx, CloseReason::Other);
+    CloseSpanOther(ctx, OtherClose::ImportedSwitch);
     bool created = false;
     const u64 imported_key = kImportedStreamKeyBase | ((ptr >> 20) & 0xFFFFFFFFFFFFull);
     DcbStream* const stream = ctx.streams.Select(imported_key, &created);
@@ -1823,6 +1930,30 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     GameThreadCtx* ctx = CtxForThread();
     if (ctx == nullptr) {
         return;
+    }
+    // Wave G14 diagnostics: how often another thread's span is still open inside the range this
+    // submission covers — a signal for CloseReason::Other spans that outlive their command buffer.
+    // The registry is walked ~once per submission, never per draw, and the tracking stays on
+    // regardless of BB_GAME_VK_DIRECT_REPORT so the report has the number.
+    if (guest_dcb_addr != 0 && dwords != 0) {
+        const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
+        u64 open_in_range = 0;
+        {
+            std::scoped_lock lock{g_registry_mutex};
+            for (const std::unique_ptr<GameThreadCtx>& other : g_registry) {
+                if (other.get() == ctx || !other->live.load(std::memory_order_acquire) ||
+                    !other->has_open_span.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                const u64 addr = other->open_span_addr.load(std::memory_order_relaxed);
+                if (addr >= guest_dcb_addr && addr < end_addr) {
+                    ++open_in_range;
+                }
+            }
+        }
+        if (open_in_range != 0) {
+            g_count.other_ctx_open_at_submit.fetch_add(open_in_range, std::memory_order_relaxed);
+        }
     }
     DcbStream* stream = nullptr;
     if (guest_dcb_addr != 0 && dwords != 0) {
@@ -2098,6 +2229,25 @@ void Report() noexcept {
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::Rollover)].exchange(0),
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::ClearState)].exchange(0),
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::Other)].exchange(0));
+    std::printf("Game VK direct span closes (other): non_contig %llu, invalid %llu, dcb_switch "
+                "%llu, imported_switch %llu, other_ctx_open_at_submit %llu\n",
+                (unsigned long long)g_count.other_non_contig.exchange(0),
+                (unsigned long long)g_count.other_invalid.exchange(0),
+                (unsigned long long)g_count.other_dcb_switch.exchange(0),
+                (unsigned long long)g_count.other_imported_switch.exchange(0),
+                (unsigned long long)g_count.other_ctx_open_at_submit.exchange(0));
+    std::printf("Game VK direct in-pass misses: not_rendering %llu, diff_state %llu, not_sec "
+                "%llu, clear %llu, ctx_bar %llu, rt_bar %llu, not_predisp %llu, bad_set1 %llu, "
+                "not_ready %llu\n",
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::NotRendering)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::DiffState)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::NotSecondary)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::HasClear)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::CtxBarrier)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::RuntimeBarrier)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::NotPreDispatched)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::BadSet1)].exchange(0),
+                (unsigned long long)g_count.in_pass_miss[u32(InPassMiss::NotReady)].exchange(0));
     std::array<u64, 256> op_breaks{};
     u64 break_total = 0;
     for (u32 i = 0; i < op_breaks.size(); ++i) {
@@ -2313,6 +2463,13 @@ void NotePreDispatch(u32 waves, u32 chunks, u32 dispatches) noexcept {
 
 void NoteSpanInPass() noexcept {
     g_count.in_pass_spans.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteInPassMiss(InPassMiss reason) noexcept {
+    const u32 index = u32(reason);
+    if (index < g_count.in_pass_miss.size()) {
+        g_count.in_pass_miss[index].fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void NoteBatchFlushed(u32 spans, u32 chunks, u32 dispatches) noexcept {

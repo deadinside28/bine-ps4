@@ -28,6 +28,8 @@ layout(push_constant) uniform Push {
     uvec2 rows_bda;
     uint num_draws;
     uint first_input;
+    // BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT: a packed list of slot indices (0: use first_input).
+    uvec2 slot_list_bda;
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer InputRef { uint words[96]; };
@@ -278,7 +280,11 @@ void Main() {
     if (gid >= pc.num_draws) {
         return;
     }
-    const uint slot = pc.first_input + gid;
+    // A packed slot list bridges the gaps a coalesced wave leaves between its runs: invocation
+    // `gid` builds the row of the slot the host wrote at that index instead of first_input+gid.
+    const uint64_t slot_list_bda = PackUvec2(pc.slot_list_bda);
+    const uint slot = slot_list_bda != 0ul ? WordRef(slot_list_bda).words[gid]
+                                           : (pc.first_input + gid);
     InputRef in_rec = InputRef(PackUvec2(pc.input_bda) + uint64_t(slot) * InputStride);
     const uint plan_id = in_rec.words[InPlanId];
     const uint in_flags = in_rec.words[InFlags];

@@ -1654,7 +1654,7 @@ void TestReadyGpuFlatPrep() {
     ExpectEq(offsetof(ReadyGpuPrepStage, samplers), 1908, "gpu prep sampler slots offset");
     ExpectEq(ReadyGpuPrepStagesOffset, 16, "gpu prep stages offset");
     ExpectEq(ReadyGpuPrepPlanStride, 16384, "gpu prep plan stride");
-    ExpectEq(sizeof(ReadyGpuPrepDispatchPush), 32, "gpu prep dispatch push");
+    ExpectEq(sizeof(ReadyGpuPrepDispatchPush), 40, "gpu prep dispatch push");
     ExpectEq(sizeof(ReadyGpuPrepControl), 32, "gpu prep verify control");
     // Rows: ReadyFlatArgs first, then the user data and packed index halves.
     ExpectEq(sizeof(ReadyGpuDrawRow), 704, "gpu prep single row size");

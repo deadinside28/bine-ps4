@@ -14,6 +14,7 @@
 #include "gcn/regs.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_rendering_formats.h"
+#include "shim/bb_env.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -231,6 +232,42 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
 /// 06774/06775/06053: a secondary's inheritance info must repeat the primary's exactly).
 [[nodiscard]] bool SameRenderingFormats(const PipelineRenderingFormats& a,
                                         const PipelineRenderingFormats& b) noexcept;
+
+/// Whether inactive depth/stencil formats are masked out of a secondary's inheritance
+/// (BB_GAME_VK_DIRECT_DEPTH_MASK; on unless set to 0).
+[[nodiscard]] inline bool DepthMaskEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_MASK");
+    return enabled;
+}
+
+/// Whether the draw's registers bind a depth or stencil attachment the GPU may read or write:
+/// the pass instance then needs the target, and its key formats must stay in the inheritance.
+[[nodiscard]] inline bool RegsBindDepthAttachment(const Gcn::Regs& regs) noexcept {
+    return (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+           (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+}
+
+/// Masks the key's depth/stencil formats out of `formats` when the pass instance does not attach
+/// a target and the draw neither tests nor writes it. The pipeline key still names them, which
+/// VK_EXT_dynamic_rendering_unused_attachments permits: without the feature VUID-vkCmdDraw*-
+/// dynamicRenderingUnusedAttachments-08913/08916 require the pipeline's depth/stencil format to
+/// be VK_FORMAT_UNDEFINED when the matching attachment is absent (08914/08915/08917/08918 are
+/// the match rules for a bound attachment). The secondary's inheritance must still repeat the
+/// primary's VkRenderingInfo exactly (VUID-vkCmdExecuteCommands-pDepthAttachment-06774 /
+/// pStencilAttachment-06775); that holds while depthTestEnable, stencilTestEnable and
+/// depthBoundsTestEnable are all FALSE.
+inline void MaskGameVkDepthFormats(const Gcn::Regs& regs,
+                                   PipelineRenderingFormats& formats) noexcept {
+    if (!DepthMaskEnabled() || RegsBindDepthAttachment(regs) ||
+        regs.depth_control.depth_bounds_enable) {
+        return;
+    }
+    std::array<bool, Gcn::NUM_COLOR_BUFFERS> color_present{};
+    for (u32 i = 0; i < formats.num_color_attachments && i < color_present.size(); ++i) {
+        color_present[i] = formats.color_formats[i] != vk::Format::eUndefined;
+    }
+    MaskInheritanceRenderingFormats(color_present, false, false, formats);
+}
 
 /// Whether the hash above covers every register word (VB/IB and dynamic state) the recorder
 /// reads. `known` marks registers the shadow has seen written (or a CLEAR_STATE reset).
