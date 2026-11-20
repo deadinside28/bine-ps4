@@ -372,6 +372,12 @@ public:
     bool IsDynamicColorWriteMaskSupported() const {
         return ext.dynamic_state_3 && dynamic_color_write_mask;
     }
+    /// VK_KHR_maintenance7: one dynamic-rendering instance may carry inline commands and
+    /// executeCommands together, so a game's recorded secondary joins an open pass instead of
+    /// forcing a pass break.
+    bool HasMaintenance7() const noexcept {
+        return ext.maintenance_7;
+    }
     bool IsVertexInputDynamicState() const {
         return ext.vertex_input_dynamic_state;
     }
@@ -538,7 +544,8 @@ private:
 
     /// Extensions enabled on the device.
     struct Extensions {
-        bool maintenance_5, maintenance_8, buffer_marker, feedback_loop, depth_range_unrestricted,
+        bool maintenance_5, maintenance_7, maintenance_8, buffer_marker, feedback_loop,
+            depth_range_unrestricted,
             dynamic_state_3, custom_border_color, depth_clip_control, depth_clip_enable,
             vertex_input_dynamic_state, list_restart, explicit_vertex_parameter, barycentric,
             provoking_vertex, stencil_export, image_load_store_lod, amd_gcn_shader,

@@ -49,6 +49,11 @@ extern const Profile InfamousProfile = {
     .replacement_shaders = InfReplacementShaders,
     .display_fsr1 = true,
     .display_bgra = true,
+    // ~245 indirect draws a frame land inside open render passes; guarding each one is a compute
+    // dispatch that ends its pass, so the profile leaves the draw side unguarded (the game's
+    // draw counts are bounded by its own command buffers). BB_INDIRECT_DRAW_GUARD=1 forces the
+    // guard back on; indirect *dispatches* stay guarded on every game.
+    .indirect_draw_guard = false,
 };
 
 } // namespace Game

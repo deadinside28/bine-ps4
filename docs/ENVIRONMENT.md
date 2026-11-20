@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (364)
+## Tuning (367)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -199,6 +199,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_BATCH` | =1: batch consecutive same-pass BB_GAME_VK_DIRECT spans into one compute prep dispatch and one vkCmdExecuteCommands call (set to 0 to execute each span individually) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT` | =0: dispatch coalesced prep chunks separately instead of packing a wave into a single slot-list compute dispatch (default: on) |
+| `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
 | `BB_GCN_NAN` | =1: the PS4 GPU's rules for NaN and infinity in shaders (min/max/med3, the clamp modifier, legacy MAC/MAD, clamped rcp/rsq, negated compares) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |
@@ -258,6 +259,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_IMPORT_PARALLEL` | =0: shader recipe import translates in one process (the old path); =1 (default): every available CPU |
 | `BB_IMPORT_THREADS` | =N (1-16): processes translating shader recipes at start (default: available CPUs minus one, at most 12) |
 | `BB_INDEX_REBASE` | =0 (default 1): disable rebasing aligned bindIndexBuffer offsets into drawIndexed firstIndex |
+| `BB_INDIRECT_DRAW_GUARD` | =1 / 0: force / forbid the GPU check of indirect draw arguments (default: the game profile's choice; indirect dispatches stay guarded) |
 | `BB_INDIRECT_GUARD` | =0: indirect draw and dispatch counts used as the game gives them |
 | `BB_INDIRECT_GUARD_MAX` | =N (default 4M): indirect dispatch groups allowed in all |
 | `BB_INDIRECT_GUARD_MAX_VERTICES` | =N (default 64M): indirect draws over this run nothing |
@@ -368,6 +370,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
+| `BB_SCHED_CLEAR_NORM` | =0: keep an open render pass's clear flags in the scheduler's stored state (default: zeroed once the pass began, so a later identical state loads instead of clearing again) |
 | `BB_SHADER_MERGE_LOAD_MS` | =N (default 64, 0: no per-frame merging): milliseconds a loading frame (draws/frame < 600) spends merging imported shader recipes |
 | `BB_SHADER_MERGE_MS` | =N (default 2, 0: no per-frame merging): milliseconds a frame in a level spends merging imported shader recipes |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
@@ -488,7 +491,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (402)
+## Diagnostics (403)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -621,6 +624,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
+| `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit) every 5 s |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
 | `BB_GARLIC_VRAM_RANGE` | =begin:end: VRAM copies only for guest addresses in that range |
 | `BB_GC_TRIGGER_MB` | =N: the texture collector starts at N MiB (tests) |
@@ -956,11 +960,13 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (2)
+## Experimental (4)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
 | Variable | What it does |
 |---|---|
 | `BB_GAME_VK_DIRECT_INHERITED_QUERIES` | =0 / 1 (default 1): allow BB_GAME_VK_DIRECT secondaries to execute inside active Vulkan occlusion queries when the device supports inheritedQueries |
+| `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
+| `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |

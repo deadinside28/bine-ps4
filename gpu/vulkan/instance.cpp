@@ -456,6 +456,7 @@ void Instance::CreateDevice() {
         vk::PhysicalDevicePresentIdFeaturesKHR, vk::PhysicalDeviceAntiLagFeaturesAMD,
         vk::PhysicalDeviceFaultFeaturesEXT, vk::PhysicalDeviceMultiDrawFeaturesEXT,
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
+        vk::PhysicalDeviceMaintenance7FeaturesKHR,
         vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
     features = bine_query.get().features;
     const auto& bine_vk11 = bine_query.get<vk::PhysicalDeviceVulkan11Features>();
@@ -501,6 +502,10 @@ void Instance::CreateDevice() {
                "the GPU lacks robustBufferAccess2, robustImageAccess2 or nullDescriptor");
 
     ext.maintenance_5 = bine_enable(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    // BB_GAME_VK_DIRECT: with maintenance7 a rendering instance may mix inline draws and
+    // executeCommands (eContentsInlineKHR), so a recorded secondary no longer breaks its pass.
+    ext.maintenance_7 = bine_query.get<vk::PhysicalDeviceMaintenance7FeaturesKHR>().maintenance7 &&
+                        bine_enable(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
     ext.maintenance_8 = bine_enable(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     ext.buffer_marker = bine_enable(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // GPU breadcrumbs
     // The feedback loop layout only with its dynamic state.
@@ -760,6 +765,7 @@ void Instance::CreateDevice() {
         .fragmentShaderBarycentric = true};
     vk::PhysicalDeviceProvokingVertexFeaturesEXT bine_provoking{.provokingVertexLast = true};
     vk::PhysicalDeviceMaintenance5FeaturesKHR bine_maintenance5{.maintenance5 = true};
+    vk::PhysicalDeviceMaintenance7FeaturesKHR bine_maintenance7{.maintenance7 = true};
     vk::PhysicalDeviceMaintenance8FeaturesKHR bine_maintenance8{.maintenance8 = true};
     vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT bine_feedbackLayout{
         .attachmentFeedbackLoopLayout = true};
@@ -819,6 +825,7 @@ void Instance::CreateDevice() {
     bine_linkIf(ext.barycentric, bine_barycentric);
     bine_linkIf(ext.provoking_vertex, bine_provoking);
     bine_linkIf(ext.maintenance_5, bine_maintenance5);
+    bine_linkIf(ext.maintenance_7, bine_maintenance7);
     bine_linkIf(ext.maintenance_8, bine_maintenance8);
     bine_linkIf(ext.feedback_loop, bine_feedbackLayout);
     bine_linkIf(ext.feedback_loop, bine_feedbackState);

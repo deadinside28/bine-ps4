@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <span>
 #include <vector>
 
@@ -201,6 +202,57 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether queued prep chunks are dispatched ahead of an open secondary pass
 /// (BB_GAME_VK_DIRECT_PREDISPATCH; on unless set to 0).
 [[nodiscard]] bool PreDispatchEnabled() noexcept;
+/// Whether one open pass may carry inline draws and executeCommands together
+/// (VK_KHR_maintenance7; BB_GAME_VK_DIRECT_MIXED_PASS; on unless set to 0).
+[[nodiscard]] bool MixedPassEnabled() noexcept;
+/// Whether a CB_TARGET_MASK write that only changes the write masks (never which targets are
+/// enabled) no longer breaks a span (BB_GAME_VK_DIRECT_TMASK_SPAN; on unless set to 0). Needs
+/// the dynamic colour write mask, which is what lets a continuing secondary carry the change.
+[[nodiscard]] bool TmaskSpanEnabled() noexcept;
+
+/// BB_GAME_VK_DIRECT_PROFILE=1: a CPU-time breakdown of the direct path's entry points, printed
+/// by Report(). Off by default: a disabled bucket does no clock read at all.
+enum class DirectProf : u8 {
+    TryTakeSpan,
+    TryExecuteSpan,
+    ExecuteSpan,
+    FlushBatch,
+    ApplyDelta,
+    InlineDraw,
+    ComputeDispatch,
+    SubmitSignals,
+    Count
+};
+[[nodiscard]] bool ProfileEnabled() noexcept;
+void NoteProfSample(DirectProf bucket, u64 ns) noexcept;
+
+/// Times one direct-path call in a bucket when BB_GAME_VK_DIRECT_PROFILE=1; a disabled scope is
+/// one cached-bool check and no clock read.
+class DirectProfScope {
+public:
+    explicit DirectProfScope(DirectProf bine_bucket) noexcept : bucket{bine_bucket} {
+        if (ProfileEnabled()) {
+            start = std::chrono::steady_clock::now();
+            active = true;
+        }
+    }
+    ~DirectProfScope() noexcept {
+        if (active) {
+            const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count());
+            NoteProfSample(bucket, ns);
+        }
+    }
+    DirectProfScope(const DirectProfScope&) = delete;
+    DirectProfScope& operator=(const DirectProfScope&) = delete;
+
+private:
+    DirectProf bucket;
+    std::chrono::steady_clock::time_point start{};
+    bool active = false;
+};
+
 /// GPU thread: one pending batch was executed: `spans` secondaries and `chunks` prep-arena chunks
 /// in one pass instance, fed by `dispatches` coalesced prep dispatches.
 void NoteBatchFlushed(u32 spans, u32 chunks, u32 dispatches = 0) noexcept;

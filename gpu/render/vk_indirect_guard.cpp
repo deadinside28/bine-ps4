@@ -51,6 +51,17 @@ bool IndirectGuard::Enabled() {
     return enabled;
 }
 
+bool IndirectGuard::DrawGuardEnabled(bool profile_default) {
+    if (!Enabled()) {
+        return false;
+    }
+    const char* const value = bb_env("BB_INDIRECT_DRAW_GUARD");
+    if (value != nullptr && value[0] != '\0') {
+        return !bb_env_off("BB_INDIRECT_DRAW_GUARD");
+    }
+    return profile_default;
+}
+
 IndirectGuard::IndirectGuard(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     const auto device = instance.GetDevice();

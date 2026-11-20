@@ -115,6 +115,7 @@ void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
 
 bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Regs& regs,
                     RecordedSpan& span) noexcept {
+    const DirectProfScope bine_prof{DirectProf::TryExecuteSpan};
     (void)cp;
     const auto reject = [&span, &rasterizer](ExecuteReject reason) {
         // This span's fallback runs inline: a pending batch of earlier same-pass spans must

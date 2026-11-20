@@ -96,6 +96,10 @@ struct Profile {
     /// Its video-out buffers are B8G8R8A8 in memory while the guest render targets are R8G8B8A8
     /// (the game's display pass swaps channels): the host image of display_fsr1 must be BGRA.
     bool display_bgra = false;
+    /// Whether the game's indirect draws are checked on the GPU before a draw (vk_indirect_guard).
+    /// Off for a game whose indirect draws are known safe: the guard is a compute dispatch and
+    /// ends the render pass the draw is in. Indirect dispatches stay guarded on every game.
+    bool indirect_draw_guard = true;
     /// v2 code generation: one lane select per written VGPR at the end of an EXEC stretch
     /// (BB_V2_DEFER_LANE_SELECT) and the stretch's vector-only instructions in a structured if on the
     /// lane's EXEC bit (BB_V2_LANE_REGIONS). Both are on for every game; a profile names a value
@@ -175,6 +179,12 @@ inline std::uint64_t BufferCopyShader() {
 inline bool ShaderV2Compute() {
     const Profile* profile = Active();
     return profile == nullptr || profile->shader_v2_compute;
+}
+
+/// Whether the active profile guards indirect draw arguments on the GPU before draws.
+inline bool IndirectDrawGuard() {
+    const Profile* profile = Active();
+    return !profile || profile->indirect_draw_guard;
 }
 
 /// v2 code generation switches: the variable when set (=0/=1), else the active profile.

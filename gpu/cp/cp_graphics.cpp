@@ -560,6 +560,10 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                     } else if (rasterizer == nullptr) {
                         Vulkan::GameVkDirect::ReleaseUnusedSpan(span);
                     } else if (Vulkan::GameVkDirect::TryExecuteSpan(*rasterizer, *this, regs, span)) {
+                        // The skipped packets' replay and the register delta after the span ran:
+                        // BB_GAME_VK_DIRECT_PROFILE times them apart from the execute itself.
+                        const Vulkan::GameVkDirect::DirectProfScope bine_apply_delta_prof{
+                            Vulkan::GameVkDirect::DirectProf::ApplyDelta};
                         // Replay what the skipped packets would have done besides the draw:
                         // the draw-preparation checksum, the target-extent hints and, from the
                         // recorder's delta, the register file, dirty/touched masks and the

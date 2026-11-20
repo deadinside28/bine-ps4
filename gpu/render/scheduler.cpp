@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_timeline.h"
 #include "shim/bb_env.h"
+#include "render/game_vk_recorder.h"
 #include "render/multi_draw.h"
 #include "render/pass_mt.h"
 #include "render/pass_pool.h"
@@ -189,7 +190,17 @@ MultiDrawState& Scheduler::GetMultiDrawState() {
     return *S().multi_draw_state;
 }
 
+bool Scheduler::ClearNormEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_SCHED_CLEAR_NORM");
+    return enabled;
+}
+
 void Scheduler::BeginRendering(const RenderState& state) {
+    // VK_KHR_maintenance7 + BB_GAME_VK_DIRECT_MIXED_PASS: a game span's executeCommands may join
+    // a pass opened by an inline draw (and the other way around) instead of breaking it. The
+    // instance then carries CONTENTS_INLINE and CONTENTS_SECONDARY together.
+    const bool mixed_pass = GameVkDirect::Enabled() && GameVkDirect::MixedPassEnabled() &&
+                            instance.HasMaintenance7();
     if (S().secondary) [[unlikely]] {
         // BB_VK_GAME_SECONDARIES: the primary already has this pass open (the recording of the
         // secondary runs inside it); a different pass cannot be opened from a
@@ -205,10 +216,12 @@ void Scheduler::BeginRendering(const RenderState& state) {
         // The same state may need another contents mode than the open instance has: a game
         // span's executeCommands needs a secondary-contents pass and an inline draw cannot
         // enter one. Close the instance and reopen in the requested mode; its attachments
-        // already hold the pass's content, so the reopen loads (never clears).
+        // already hold the pass's content, so the reopen loads (never clears). A mixed instance
+        // (both contents bits) accepts either, so it stays open.
         const bool want_secondary = S().next_pass_secondary;
         S().next_pass_secondary = false;
-        if (S().pass_secondary_contents == want_secondary) {
+        if ((S().pass_inline_contents && S().pass_secondary_contents) ||
+            S().pass_secondary_contents == want_secondary) {
             return;
         }
         EndRendering();
@@ -253,6 +266,15 @@ void Scheduler::BeginRendering(const RenderState& state) {
     // the secondary's executeCommands would sit in a pass begun without it.
     S().pass_secondary_contents = secondary_contents;
     S().next_pass_secondary = false;
+    if (mixed_pass) {
+        // The instance accepts both kinds of contents: inline draws stay, and a game span's
+        // executeCommands joins it without a pass break.
+        S().pass_inline_contents = true;
+        S().pass_secondary_contents = true;
+        S().next_pass_secondary = false;
+    } else {
+        S().pass_inline_contents = !secondary_contents;
+    }
 
     // Owned by the recorded closure (it may run later, on a recording thread).
     struct Pass {
@@ -291,10 +313,18 @@ void Scheduler::BeginRendering(const RenderState& state) {
     pass.stencil = pass.depth;
     pass.stencil.loadOp = load(ds.stencil_clear);
     pass.stencil.clearValue = vk::ClearValue{.depthStencil = {.stencil = ds.clear_value[1]}};
+    // The clears were consumed by the begin above: the stored state must not ask for them again
+    // when the same attachments are re-begun (a resume, another contents mode, another segment).
+    if (ClearNormEnabled()) {
+        NormalizeOpenRenderState(S().render_state);
+    }
     pass.info = {
-        .flags = S().pass_secondary_contents
-                     ? vk::RenderingFlagBits::eContentsSecondaryCommandBuffers
-                     : vk::RenderingFlags{},
+        .flags = mixed_pass ? (vk::RenderingFlagBits::eContentsInlineKHR |
+                               vk::RenderingFlagBits::eContentsSecondaryCommandBuffers)
+                            : S().pass_secondary_contents
+                                  ? vk::RenderingFlags{
+                                        vk::RenderingFlagBits::eContentsSecondaryCommandBuffers}
+                                  : vk::RenderingFlags{},
         .renderArea = {{0, 0}, {state.width, state.height}},
         .layerCount = state.num_layers,
         .colorAttachmentCount = state.num_color_attachments,
@@ -503,6 +533,7 @@ void Scheduler::EndRendering() {
     }
     S().prelude.reset();
     S().pass_secondary_contents = false;
+    S().pass_inline_contents = false;
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
     if (trace) {
@@ -824,6 +855,8 @@ bool Scheduler::ReservePassSegment(RecordStream& stream, RecordStream* prologue)
         reserved.is_rendering = false;
         reserved.resume_rendering = false;
         reserved.pass_split_pending = false;
+        reserved.pass_secondary_contents = false;
+        reserved.pass_inline_contents = false;
         reserved.render_state = {};
         reserved.segment_bytes = 0;
         reserved.dynamic_state.Invalidate();

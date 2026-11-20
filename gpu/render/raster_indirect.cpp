@@ -19,6 +19,7 @@
 
 #include "render/pass_mt.h"
 #include "render/pass_light.h"
+#include "games/game_profile.h"
 #include "render/raster_internal.h"
 #include "render/v2_jitter_shader.h"
 #include "render/multi_draw.h"
@@ -172,7 +173,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // render pass.
     vk::Buffer checked_args = buffer->Handle();
     u64 checked_offset = base;
-    if (IndirectGuard::Enabled()) {
+    if (IndirectGuard::DrawGuardEnabled(Game::IndirectDrawGuard())) {
         // One guard and its ring for all threads: pass workers draw at once.
         const auto pool_lock = buffer_cache.PoolLock();
         if (!indirect_guard) {

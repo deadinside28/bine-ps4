@@ -24,6 +24,7 @@
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_state.h"
 #include "render/game_vk_stream.h"
+#include "render/scheduler.h"
 
 namespace GVK = Vulkan::GameVkDirect;
 
@@ -2099,6 +2100,246 @@ void TestRecorderHooksWithoutDevice() {
     GVK::ReleaseUnusedSpan(span); // idempotent
 }
 
+/// The affine packet digest: splitting a run at any point of any length is bit-identical, a
+/// trailing zero dword still changes it, and a high-bit flip is visible.
+void TestHashPacketDwordsAssociativity() {
+    std::array<u32, 37> words{};
+    u64 seed = 0x1234'5678'9ABC'DEF0ull;
+    for (u32& word : words) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        word = u32(seed >> 32);
+    }
+    const std::array<u32, 7> splits{1, 2, 3, 4, 5, 7, 16};
+    for (u32 n = 1; n <= words.size(); ++n) {
+        const u64 whole = GVK::HashPacketDwords(words.data(), n);
+        u64 word_by_word = GVK::kPacketHashInit;
+        for (u32 i = 0; i < n; ++i) {
+            word_by_word = GVK::HashPacketDwordsStep(word_by_word, words.data() + i, 1);
+        }
+        Check(word_by_word == whole, "a word-by-word step equals the whole run");
+        for (const u32 split : splits) {
+            if (split == 0 || split >= n) {
+                continue;
+            }
+            u64 incremental =
+                GVK::HashPacketDwordsStep(GVK::kPacketHashInit, words.data(), split);
+            incremental =
+                GVK::HashPacketDwordsStep(incremental, words.data() + split, n - split);
+            Check(incremental == whole, "any split of the run hashes the same");
+        }
+    }
+    Check(GVK::HashPacketDwordsStep(GVK::kPacketHashInit, nullptr, 0) ==
+              GVK::kPacketHashInit,
+          "stepping no dwords keeps the state");
+
+    std::array<u32, 6> tail{};
+    for (u32 i = 0; i < 5; ++i) {
+        tail[i] = words[i];
+    }
+    tail[5] = 0;
+    Check(GVK::HashPacketDwords(tail.data(), 6) != GVK::HashPacketDwords(tail.data(), 5),
+          "a trailing zero dword changes the digest");
+    tail[5] = words[5];
+    Check(GVK::HashPacketDwords(tail.data(), 6) != GVK::HashPacketDwords(tail.data(), 5),
+          "a trailing non-zero dword changes the digest");
+    std::array<u32, 5> flipped = {};
+    for (u32 i = 0; i < 5; ++i) {
+        flipped[i] = words[i];
+    }
+    const u64 baseline = GVK::HashPacketDwords(flipped.data(), 5);
+    flipped[2] ^= 0x8000'0000u;
+    Check(GVK::HashPacketDwords(flipped.data(), 5) != baseline,
+          "a high-bit flip changes the digest");
+}
+
+/// The smart pass-range filter: a CB_TARGET_MASK write that keeps every target enabled (only the
+/// channel masks move through the dynamic write mask) and a DB_RENDER_CONTROL write that keeps
+/// bits 0..3 do not split a span; switching a target on/off and the clear controls still do, and
+/// the break buckets count exactly the breaks.
+void TestBreaksSpanSmartPassFiltering() {
+    GVK::DcbStream stream;
+    stream.shadow.SetDefaults();
+    stream.shadow.reg_array[0xA08E] = 0x0000'000Fu; // target 0 enabled (nibble 0 = F)
+    stream.shadow.reg_array[0xA000] = 0x0000'000Fu; // depth and stencil clears
+    stream.MarkKnown(0xA08E, 1);
+    stream.MarkKnown(0xA000, 1);
+    const auto breaks = [&](u32 index, u32 value, bool allow_dynamic_write_mask) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanForStream(stream, BbCp::Op::SetContextReg, body, 2,
+                                        allow_dynamic_write_mask);
+    };
+    const auto bucket = [&](u32 index, u32 value, bool allow_dynamic_write_mask) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanPassRangeBucket(stream, BbCp::Op::SetContextReg, body, 2,
+                                              allow_dynamic_write_mask);
+    };
+
+    // Same enabled target, other channel bits: only the dynamic colour write mask changes.
+    Check(!breaks(0x008E, 0x0000'0003u, true),
+          "a target-mask channel change keeps the span with the dynamic write mask");
+    Check(breaks(0x008E, 0x0000'0003u, false),
+          "without the dynamic write mask a target-mask change breaks the span");
+    Check(bucket(0x008E, 0x0000'0003u, true) == -1,
+          "the kept target-mask change names no bucket");
+
+    // Switching target 0 off or target 1 on is a target-binding change.
+    Check(breaks(0x008E, 0x0000'0000u, true),
+          "disabling a colour target breaks the span");
+    Check(bucket(0x008E, 0x0000'0000u, true) == 3,
+          "a disabled colour target names the cb_tmask bucket");
+    Check(breaks(0x008E, 0x0000'00F0u, true),
+          "enabling another colour target breaks the span");
+    Check(bucket(0x008E, 0x0000'00F0u, true) == 3,
+          "an enabled colour target names the cb_tmask bucket");
+
+    // DB_RENDER_CONTROL: bits 0..3 matter, the rest does not.
+    Check(!breaks(0x0000, 0xFFFF'FFFFu, false),
+          "a render-control write keeping the clear/copy bits keeps the span");
+    Check(bucket(0x0000, 0xFFFF'FFFFu, false) == -1,
+          "the kept render-control write names no bucket");
+    Check(breaks(0x0000, 0xFFFF'FFFEu, false),
+          "toggling depth_clear_enable breaks the span");
+    Check(bucket(0x0000, 0xFFFF'FFFEu, false) == 0,
+          "toggling depth_clear_enable names the db_ctl bucket");
+    Check(breaks(0x0000, 0xFFFF'FFFDu, false),
+          "toggling stencil_clear_enable breaks the span");
+
+    // An unknown render-control word cannot be compared: the write still breaks.
+    GVK::DcbStream unknown;
+    unknown.shadow.SetDefaults();
+    unknown.shadow.reg_array[0xA000] = 0x0000'000Fu;
+    const u32 unchanged[2] = {0x0000, 0x0000'000Fu};
+    Check(GVK::BreaksSpanForStream(unknown, BbCp::Op::SetContextReg, unchanged, 2),
+          "an unknown render-control word breaks the span");
+}
+
+/// The open pass's stored state loses only its clear flags and clear values: has_depth and
+/// has_stencil share their bytes with is_clear and must survive, as do views, layouts, extents.
+void TestNormalizeOpenRenderState() {
+    Vulkan::RenderState state{};
+    state.num_color_attachments = 3;
+    state.num_layers = 2;
+    state.width = 640;
+    state.height = 360;
+    for (u32 i = 0; i < state.color_attachments.size(); ++i) {
+        auto& color = state.color_attachments[i];
+        color.image_view = vk::ImageView(reinterpret_cast<VkImageView>(uintptr_t(0x1000 + i)));
+        color.image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+        color.clear_value = {1, 2, 3, 4};
+        color.is_clear = i < 3 ? 1u : 0u;
+    }
+    auto& ds = state.depth_stencil_attachment;
+    ds.image_view = vk::ImageView(reinterpret_cast<VkImageView>(uintptr_t(0x2000)));
+    ds.image_layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+    ds.clear_value = {0x3F80'0000u, 0x7u, 0x11u, 0x22u};
+    ds.has_depth = 1;
+    ds.depth_clear = 1;
+    ds.has_stencil = 1;
+    ds.stencil_clear = 1;
+    const Vulkan::RenderState before = state;
+
+    Vulkan::NormalizeOpenRenderState(state);
+    for (u32 i = 0; i < state.color_attachments.size(); ++i) {
+        const auto& color = state.color_attachments[i];
+        Check(color.is_clear == 0 && color.clear_value == std::array<u32, 4>{},
+              "a colour attachment keeps only its view and layout");
+        Check(color.image_view == before.color_attachments[i].image_view &&
+                  color.image_layout == before.color_attachments[i].image_layout,
+              "normalizing keeps the colour view and layout");
+    }
+    Check(ds.depth_clear == 0 && ds.stencil_clear == 0 &&
+              ds.clear_value == std::array<u32, 4>{},
+          "the depth/stencil clear flags and values are cleared");
+    Check(ds.has_depth == 1 && ds.has_stencil == 1,
+          "has_depth and has_stencil share bytes with is_clear and must survive");
+    Check(ds.image_view == before.depth_stencil_attachment.image_view &&
+              ds.image_layout == before.depth_stencil_attachment.image_layout,
+          "normalizing keeps the depth view and layout");
+    Check(state.num_color_attachments == 3 && state.num_layers == 2 && state.width == 640 &&
+              state.height == 360,
+          "normalizing keeps the attachment count and extents");
+}
+
+/// The prep ring's active retirement list: a chunk parked on a submission or pre-dispatch tick
+/// stays pinned until RetireUpTo/RetireIf covers it, then is reusable; no full-ring scan is
+/// needed and the list does not grow across cycles.
+void TestPrepChunkPoolActiveRetire() {
+    GVK::PrepChunkPool pool;
+    pool.Initialize();
+    constexpr u32 slots = 4;
+    constexpr u32 chunk_slots = GVK::kPrepChunkSlots;
+    const auto chunk_of = [](u32 slot) { return slot / chunk_slots; };
+    u32 first = ~0u;
+    Check(pool.Reserve(slots, first), "the active-retire test reserves a chunk");
+    u32 c = chunk_of(first);
+
+    // A pre-dispatched chunk discarded with no tick yet (never submitted) frees immediately.
+    pool.Discard(first, slots);
+    Check(pool.chunks[c].tick.load() == 0,
+          "a never-dispatched discarded chunk frees immediately");
+
+    // A pre-dispatched wave parks the chunk on its dispatch tick: it is not handed out again
+    // until that tick completes, and the probe walks past it.
+    pool.cursor.store(c);
+    Check(pool.Reserve(slots, first) && chunk_of(first) == c,
+          "the freed chunk is reserved again");
+    {
+        std::scoped_lock lk{pool.LockFor(c)};
+        pool.chunks[c].dispatched_tick.store(42, std::memory_order_release);
+    }
+    pool.Discard(first, slots);
+    Check(pool.chunks[c].tick.load() == 42,
+          "a discarded pre-dispatched chunk waits for its dispatch tick");
+    pool.cursor.store(c);
+    u32 other = ~0u;
+    Check(pool.Reserve(slots, other) && chunk_of(other) != c,
+          "a parked chunk is not handed out");
+    pool.Discard(other, slots);
+
+    pool.RetireUpTo(41);
+    Check(pool.chunks[c].tick.load() == 42, "retiring below the tick keeps the chunk");
+    pool.RetireUpTo(42);
+    Check(pool.chunks[c].tick.load() == 0, "the completed pre-dispatch frees the chunk");
+
+    // TrackSubmitted parks on max(submission, dispatch); RetireIf frees it.
+    for (u64 tick = 100; tick < 103; ++tick) {
+        pool.cursor.store(c);
+        Check(pool.Reserve(slots, first) && chunk_of(first) == c,
+              "the chunk is reused across cycles");
+        {
+            std::scoped_lock lk{pool.LockFor(c)};
+            pool.chunks[c].dispatched_tick.store(tick + 1, std::memory_order_release);
+        }
+        pool.TrackSubmitted(first, slots, tick);
+        Check(pool.chunks[c].tick.load() == tick + 1,
+              "the later of submission and pre-dispatch is the wait tick");
+        pool.RetireIf([tick](u64 free_tick) { return free_tick <= tick; });
+        Check(pool.chunks[c].tick.load() == tick + 1,
+              "a predicate below the wait tick keeps the chunk");
+        pool.RetireIf([tick](u64 free_tick) { return free_tick <= tick + 1; });
+        Check(pool.chunks[c].tick.load() == 0, "the predicate frees the chunk");
+        std::scoped_lock lk{pool.retire_mutex};
+        Check(pool.retire_list.empty(), "the retirement list is empty after every retire");
+    }
+
+    // An unready chunk keeps its entry on the active list, and the frontier then frees it.
+    pool.cursor.store(c);
+    Check(pool.Reserve(slots, first) && chunk_of(first) == c, "a final cycle reserves the chunk");
+    pool.TrackSubmitted(first, slots, 500);
+    pool.RetireIf([](u64 tick) { return tick < 100; });
+    {
+        std::scoped_lock lk{pool.retire_mutex};
+        Check(pool.retire_list.size() == 1, "an unready entry stays on the retirement list");
+    }
+    pool.RetireUpTo(500);
+    Check(pool.chunks[c].tick.load() == 0, "the frontier frees the last parked chunk");
+    {
+        std::scoped_lock lk{pool.retire_mutex};
+        Check(pool.retire_list.empty(), "the last entry leaves the retirement list");
+    }
+    pool.Reset();
+}
+
 } // namespace
 
 int main() {
@@ -2135,11 +2376,15 @@ int main() {
     TestDirectoryDominanceAndDynamicRefresh();
     TestDcbStreamPreserveShadowOnRollover();
     TestPrepChunkPool();
+    TestPrepChunkPoolActiveRetire();
     TestPrepPoolPreDispatchLifetime();
     TestSlotListSegmentRing();
     TestIndexRangeTracking();
     TestDepthMaskFormats();
     TestPrepArenaWithoutDevice();
+    TestHashPacketDwordsAssociativity();
+    TestBreaksSpanSmartPassFiltering();
+    TestNormalizeOpenRenderState();
     TestRecorderHooksWithoutDevice();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
