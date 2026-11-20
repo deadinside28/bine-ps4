@@ -855,8 +855,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (matching_count != 0) {
             u32 best = 0;
             u32 best_score = 0;
-            u64 best_hits = matching[0]->use_hits.load(std::memory_order_relaxed);
-            for (u32 i = 1; i < matching_count; ++i) {
+            u64 best_hits = 0;
+            for (u32 i = 0; i < matching_count; ++i) {
                 u32 score = 0;
                 if (formats_hint != 0 && matching[i]->formats_hash == formats_hint) {
                     score += 2;
@@ -868,7 +868,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 const u64 hits = matching[i]->use_hits.load(std::memory_order_relaxed);
                 // Equal scores (0 included) fall back to the variant that served the most
                 // draws: a pass whose hint is unknown must not flip between variants.
-                if (score > best_score || (score == best_score && hits > best_hits)) {
+                if (i == 0 || score > best_score || (score == best_score && hits > best_hits)) {
                     best_score = score;
                     best_hits = hits;
                     best = i;

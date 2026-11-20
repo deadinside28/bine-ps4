@@ -528,7 +528,7 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     copy->formats_hash = entry.formats_hash;
     copy->static_regs_hash = entry.static_regs_hash;
     copy->plain_static_hash = entry.plain_static_hash;
-    copy->inherited_state_hash = entry.inherited_state_hash;
+    copy->inherited_state_hash = HashInheritedPassState(live_regs);
     copy->prim_topology = entry.prim_topology;
     copy->vgt_shader_stages_en = entry.vgt_shader_stages_en;
     copy->vs_pgm_addr = entry.vs_pgm_addr;
