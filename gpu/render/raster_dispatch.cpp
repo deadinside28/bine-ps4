@@ -30,6 +30,7 @@
 namespace Vulkan {
 
 void Rasterizer::DispatchDirect() {
+    FlushPendingGameVkSpans();
     BbStats::dispatches.fetch_add(1, std::memory_order_relaxed);
     // bbport: like draws, handed to the draw recording thread after the pipeline selection.
     const bool pipelined = UseDrawPipe() && !BbToggle::Disabled(BbToggle::PipelinedDispatch);
@@ -734,6 +735,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+    FlushPendingGameVkSpans();
     // Here, not in DispatchIndirectRecord: the draw pipe replays the record once per packet.
     // The frame stats count indirect dispatches only when the census needs the total (it
     // subtracts the compute queues' own dispatches from it).

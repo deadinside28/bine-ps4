@@ -116,7 +116,10 @@ void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
 bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Regs& regs,
                     RecordedSpan& span) noexcept {
     (void)cp;
-    const auto reject = [&span](ExecuteReject reason) {
+    const auto reject = [&span, &rasterizer](ExecuteReject reason) {
+        // This span's fallback runs inline: a pending batch of earlier same-pass spans must
+        // execute before it, in recording order.
+        rasterizer.FlushPendingGameVkSpans();
         NoteExecuteReject(reason);
         ReleaseUnusedSpan(span);
         return false;
@@ -148,9 +151,13 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     }
 
     Scheduler& scheduler = rasterizer.GetScheduler();
-    rasterizer.FlushPostThread();
-    rasterizer.DrainDrawPipe();
-    scheduler.PopPendingOperations();
+    if (!rasterizer.HasPendingGameVkSpans()) {
+        // A pending same-pass run means nothing inline has been recorded since its first span:
+        // the draw pipe and the ordered operations are already drained.
+        rasterizer.FlushPostThread();
+        rasterizer.DrainDrawPipe();
+        scheduler.PopPendingOperations();
+    }
     if (scheduler.HasCarriedScope()) {
         ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "carried_scope");
         return reject(ExecuteReject::Other);

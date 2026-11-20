@@ -56,6 +56,7 @@ class CommandProcessor;
 #include "render/v2_bind_tables.h"
 #include "textures/texture_cache.h"
 #include "render/pass_tasks.h"
+#include "render/game_vk_stream.h"
 
 
 namespace Core {
@@ -86,6 +87,7 @@ struct PassJob;
 
 namespace GameVkDirect {
 struct RecordedSpan;
+struct GameThreadCtx;
 }
 
 class Rasterizer {
@@ -109,6 +111,16 @@ public:
     /// BB_GAME_VK_DIRECT: the GPU thread executes a span the game thread recorded in place of its
     /// draw packets. False (and the span is recycled) when the live pass no longer fits.
     [[nodiscard]] bool ExecuteGameVkSpan(GameVkDirect::RecordedSpan& bine_span);
+
+    /// BB_GAME_VK_DIRECT_BATCH: whether a run of same-pass spans is waiting for its single pass
+    /// instance (they execute on the command processor thread only).
+    [[nodiscard]] bool HasPendingGameVkSpans() const noexcept {
+        return pending_game_vk.active;
+    }
+
+    /// BB_GAME_VK_DIRECT_BATCH: executes the pending run now (a no-op when none is pending, and
+    /// on threads that must not record: only the command processor thread mutates the run).
+    void FlushPendingGameVkSpans();
 
     [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
         return (buffer_cache);
@@ -943,6 +955,49 @@ private:
 private:
     friend class VideoCore::BufferCache;
     friend class PassRunner;
+
+    /// BB_GAME_VK_DIRECT_BATCH: one recorded secondary of the pending same-pass run, with the
+    /// prep-arena chunks its draws read (dispatched once for the whole run).
+    struct PendingGameVkSpan {
+        vk::CommandBuffer secondary_cmdbuf{};
+        GameVkDirect::GameThreadCtx* owner = nullptr;
+        std::vector<GameVkDirect::SlotChunk> slot_chunks{};
+    };
+    /// BB_GAME_VK_DIRECT_BATCH: everything a run of same-pass spans must agree on before one pass
+    /// instance (one compute prep dispatch + one executeCommands call) may hold all of them. The
+    /// fields are the join key; `has_clear` pins a run of one when the pass begins with a clear.
+    struct PendingGameVkBatch {
+        bool active = false;
+        bool was_rendering_same_pass = false;
+        bool has_clear = false;
+        RenderState state{};
+        PipelineRenderingFormats formats{};
+        u64 formats_hash = 0;
+        u32 table_epoch = 0;
+        u64 invalidation_epoch = 0;
+        vk::DescriptorSet set1{};
+        vk::DescriptorSet set2{};
+        u32 scene_size = 0;
+        std::array<float, 2> target_scale{1.0f, 1.0f};
+        u64 registry_generation = 0;
+        bool scene_started = false;
+        u32 upscaler_redirect = 0;
+        u32 inf_taa_redirect = 0;
+        u32 mrt_mask = 0;
+        u8 num_samples = 0;
+        u32 motion_vectors = 0;
+        std::array<u8, Gcn::NUM_COLOR_BUFFERS> color_samples{};
+        bool depth_enable = false;
+        bool depth_write_enable = false;
+        bool stencil_enable = false;
+        bool native_viewport = false;
+        std::array<u32, GameVkDirect::kPassRangeWordCount> pass_regs{};
+        std::vector<PendingGameVkSpan> spans{};
+        u32 total_chunks = 0;
+    };
+    /// Only the command processor thread mutates this run; a game thread's hook sees `active`
+    /// false or returns before touching it.
+    PendingGameVkBatch pending_game_vk{};
 
     const Instance& instance;
     Scheduler& scheduler;

@@ -89,6 +89,15 @@ struct Counters {
     std::atomic<u64> exec_formats{0};
     std::atomic<u64> exec_other{0};
     std::array<std::atomic<u64>, kCloseReasonCount> close_reasons{};
+    /// A continuing span was closed by a packet a secondary cannot carry, by opcode: the report
+    /// names the packets that split spans instead of leaving the cost unexplained.
+    std::array<std::atomic<u64>, 256> breaks_op_opcode{};
+    /// The same breaks for SetContextReg, by kPassRanges sub-group (BreaksSpanPassRangeBucket).
+    std::array<std::atomic<u64>, 7> breaks_pass_bucket{};
+    /// Batching (BB_GAME_VK_DIRECT_BATCH): pass instances executed and the spans/chunks they held.
+    std::atomic<u64> batch_flushes{0};
+    std::atomic<u64> batched_spans{0};
+    std::atomic<u64> batched_chunks{0};
 
     void Reset() {
         observed_draws.store(0, std::memory_order_relaxed);
@@ -118,6 +127,15 @@ struct Counters {
         for (std::atomic<u64>& reason : close_reasons) {
             reason.store(0, std::memory_order_relaxed);
         }
+        for (std::atomic<u64>& count : breaks_op_opcode) {
+            count.store(0, std::memory_order_relaxed);
+        }
+        for (std::atomic<u64>& count : breaks_pass_bucket) {
+            count.store(0, std::memory_order_relaxed);
+        }
+        batch_flushes.store(0, std::memory_order_relaxed);
+        batched_spans.store(0, std::memory_order_relaxed);
+        batched_chunks.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -406,8 +424,11 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
         stream.MarkKnown(BbCp::Bank::Context + (body[0] & 0xFFFF), body_words - 1, written);
         break;
     case BbCp::Op::SetShReg:
-        if ((body[0] & 0xFFFF) < 0x400) {
-            stream.MarkKnown(BbCp::Bank::Sh + (body[0] & 0xFFFF), body_words - 1, written);
+        // Only the graphics SH words below 0x200 are stream state: a write reaching into the
+        // compute bank (ComputeShOffset) marks just its graphics prefix.
+        if (body_words > 1 && (body[0] & 0xFFFF) < 0x200) {
+            const u32 count = std::min(body_words - 1, 0x200u - (body[0] & 0xFFFF));
+            stream.MarkKnown(BbCp::Bank::Sh + (body[0] & 0xFFFF), count, written);
         }
         break;
     case BbCp::Op::SetUconfigReg:
@@ -1029,7 +1050,10 @@ GameThreadCtx* CtxForThread() noexcept {
     auto owned = std::make_unique<GameThreadCtx>();
     ctx = owned.get();
     const vk::CommandPoolCreateInfo pool_info{
-        .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+        // Transient: every secondary is one-time submit and usually short-lived. Reset the
+        // buffer (not the whole pool): reuse resets one buffer instead of a pool-wide barrier.
+        .flags = vk::CommandPoolCreateFlagBits::eTransient |
+                 vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
         .queueFamilyIndex = g_instance->GetGraphicsQueueFamilyIndex(),
     };
     auto created = g_instance->GetDevice().createCommandPoolUnique(pool_info);
@@ -1084,6 +1108,17 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         return true;
     }
     if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words)) {
+        if (ctx.build.span.draws != 0) {
+            g_count.breaks_op_opcode[u8(op)].fetch_add(1, std::memory_order_relaxed);
+            if (op == BbCp::Op::SetContextReg) {
+                const s32 bucket =
+                    BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words);
+                if (bucket >= 0 && bucket < 7) {
+                    g_count.breaks_pass_bucket[u32(bucket)].fetch_add(1,
+                                                                      std::memory_order_relaxed);
+                }
+            }
+        }
         CloseSpan(ctx, CloseReason::BreaksOp);
     }
     ctx.packet_words.clear();
@@ -1800,6 +1835,43 @@ void Report() noexcept {
     if (!Enabled()) {
         return;
     }
+    {
+        std::size_t contexts = 0;
+        u64 owned = 0;
+        u64 free_cmds = 0;
+        u64 returned = 0;
+        {
+            std::scoped_lock lock{g_registry_mutex};
+            contexts = g_registry.size();
+            for (const std::unique_ptr<GameThreadCtx>& ctx : g_registry) {
+                std::scoped_lock entries{ctx->return_mutex};
+                owned += ctx->owned.size();
+                free_cmds += ctx->free_cmds.size();
+                returned += ctx->returned.size();
+            }
+        }
+        u64 buckets = 0;
+        if (g_spans) {
+            for (SpanBucket& bucket : *g_spans) {
+                std::scoped_lock lock{bucket.mutex};
+                buckets += bucket.spans.size();
+            }
+        }
+        const u64 flushes = g_count.batch_flushes.exchange(0, std::memory_order_relaxed);
+        const u64 batched_spans =
+            g_count.batched_spans.exchange(0, std::memory_order_relaxed);
+        const u64 batched_chunks =
+            g_count.batched_chunks.exchange(0, std::memory_order_relaxed);
+        std::printf("Game VK direct pool: contexts %zu, owned %llu, free %llu, returned %llu, "
+                    "buckets %llu; batches %llu flushes, %llu spans (%.1f spans/batch), %llu "
+                    "chunks (%.1f chunks/batch)\n",
+                    contexts, (unsigned long long)owned, (unsigned long long)free_cmds,
+                    (unsigned long long)returned, (unsigned long long)buckets,
+                    (unsigned long long)flushes, (unsigned long long)batched_spans,
+                    flushes != 0 ? double(batched_spans) / double(flushes) : 0.0,
+                    (unsigned long long)batched_chunks,
+                    flushes != 0 ? double(batched_chunks) / double(flushes) : 0.0);
+    }
     const u64 published = g_count.spans_published.exchange(0, std::memory_order_relaxed);
     const u64 taken = g_count.spans_taken.exchange(0, std::memory_order_relaxed);
     const u64 executed = g_count.spans_executed.exchange(0, std::memory_order_relaxed);
@@ -1860,6 +1932,44 @@ void Report() noexcept {
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::Rollover)].exchange(0),
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::ClearState)].exchange(0),
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::Other)].exchange(0));
+    std::array<u64, 256> op_breaks{};
+    u64 break_total = 0;
+    for (u32 i = 0; i < op_breaks.size(); ++i) {
+        op_breaks[i] = g_count.breaks_op_opcode[i].exchange(0, std::memory_order_relaxed);
+        break_total += op_breaks[i];
+    }
+    const u64 context_breaks = op_breaks[u32(BbCp::Op::SetContextReg)];
+    std::array<u64, 7> bucket_breaks{};
+    for (u32 i = 0; i < bucket_breaks.size(); ++i) {
+        bucket_breaks[i] = g_count.breaks_pass_bucket[i].exchange(0, std::memory_order_relaxed);
+    }
+    if (break_total != 0) {
+        std::printf("Game VK direct breaks_op top:");
+        for (u32 n = 0; n < 5; ++n) {
+            u32 best = 0;
+            u64 best_count = 0;
+            for (u32 i = 0; i < op_breaks.size(); ++i) {
+                if (op_breaks[i] > best_count) {
+                    best = i;
+                    best_count = op_breaks[i];
+                }
+            }
+            if (best_count == 0) {
+                break;
+            }
+            std::printf(" %#x: %llu", best, (unsigned long long)best_count);
+            op_breaks[best] = 0;
+        }
+        std::printf("\n");
+        if (context_breaks != 0) {
+            std::printf("Game VK direct breaks_op SetContextReg: db_ctl %llu, db_htile %llu, "
+                        "db_info %llu, cb_tmask %llu, cb_smask %llu, cb_ctl %llu, cb_rt %llu\n",
+                        (unsigned long long)bucket_breaks[0], (unsigned long long)bucket_breaks[1],
+                        (unsigned long long)bucket_breaks[2], (unsigned long long)bucket_breaks[3],
+                        (unsigned long long)bucket_breaks[4], (unsigned long long)bucket_breaks[5],
+                        (unsigned long long)bucket_breaks[6]);
+        }
+    }
 }
 
 void NoteExecuteReject(ExecuteReject reason) noexcept {
@@ -1942,64 +2052,39 @@ void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn
     if (printed.fetch_add(1, std::memory_order_relaxed) >= 4) {
         return;
     }
-    // The first word of the published snapshot the live register file disagrees with: a static
-    // reject means a baked-in register moved, a dynamic one a state the draw emits itself.
-    // Double-buffered target addresses and views differ between frames by design and would hide
-    // the register that made the hash diverge.
-    const auto is_target_word = [](u32 at) {
-        if (at == 0xA005 || (at >= 0xA012 && at <= 0xA015)) {
-            return true;
-        }
-        if (at >= 0xA318 && at < 0xA390) {
-            const u32 offset = (at - 0xA318) % 15;
-            return offset != 4 && offset != 5; // keep INFO and ATTRIB
-        }
-        return false;
-    };
-    u32 word = 0, expected_word = 0, live_word = 0;
-    bool found = false;
+    // The published snapshot holds no SH program registers: check the two program addresses it
+    // does name first, then rebuild the rest of the register file from the snapshot. The
+    // diagnostic runs at most 16 times, so the heap copy costs nothing measurable.
+    char reason[160] = "no_published_snapshot";
     if (span.published != nullptr) {
-        for (const SnapshotRange& range : kSnapshotRanges) {
-            for (u32 at = range.first; at < range.last; ++at) {
-                if (is_target_word(at)) {
-                    continue;
-                }
-                const s32 slot = SnapshotSlotForWord(at);
-                if (slot < 0) {
-                    continue;
-                }
-                const u32 live = live_regs.reg_array[at];
-                if (live != span.published->snapshot.words[std::size_t(slot)]) {
-                    word = at;
-                    expected_word = span.published->snapshot.words[std::size_t(slot)];
-                    live_word = live;
-                    found = true;
-                    break;
-                }
-            }
-            if (found) {
-                break;
-            }
+        const u64 expected_vs = span.published->vs_pgm_addr;
+        const u64 expected_ps = span.published->ps_pgm_addr;
+        const u64 live_vs = live_regs.vs_program.Address<u64>();
+        const u64 live_ps = live_regs.ps_program.Address<u64>();
+        if (expected_vs != live_vs) {
+            std::snprintf(reason, sizeof(reason), "vs_program expected 0x%llx live 0x%llx",
+                          (unsigned long long)expected_vs, (unsigned long long)live_vs);
+        } else if (expected_ps != live_ps) {
+            std::snprintf(reason, sizeof(reason), "ps_program expected 0x%llx live 0x%llx",
+                          (unsigned long long)expected_ps, (unsigned long long)live_ps);
+        } else {
+            std::unique_ptr<Gcn::Regs> snap_regs = std::make_unique<Gcn::Regs>();
+            snap_regs->SetDefaults();
+            ApplyRegSnapshot(span.published->snapshot, *snap_regs);
+            // Name the programs the published entry declared, so DescribeHashDiff does not report
+            // a program the live draw actually agrees with.
+            snap_regs->vs_program.address = expected_vs >> 8;
+            snap_regs->ps_program.address = expected_ps >> 8;
+            DescribeHashDiff(is_static, *snap_regs, live_regs, span.published->prim_topology,
+                             u32(live_regs.primitive_type), reason, sizeof(reason));
         }
     }
-    if (found) {
-        std::printf("Game VK direct report: execute reject %s hash: draws %u, vs %#llx ps %#llx "
-                    "prim %#x, word %#x expected %#x live %#x, expected hash %#llx live %#llx\n",
-                    kind, span.draws,
-                    (unsigned long long)live_regs.vs_program.Address<u64>(),
-                    (unsigned long long)live_regs.ps_program.Address<u64>(),
-                    u32(live_regs.primitive_type), word, expected_word, live_word,
-                    (unsigned long long)expected_hash, (unsigned long long)live_hash);
-    } else {
-        std::printf("Game VK direct report: execute reject %s hash: draws %u, vs %#llx ps %#llx "
-                    "prim %#x, no non-target snapshot word differs, expected hash %#llx live "
-                    "%#llx\n",
-                    kind, span.draws,
-                    (unsigned long long)live_regs.vs_program.Address<u64>(),
-                    (unsigned long long)live_regs.ps_program.Address<u64>(),
-                    u32(live_regs.primitive_type), (unsigned long long)expected_hash,
-                    (unsigned long long)live_hash);
-    }
+    std::printf("Game VK direct report: execute reject %s hash: draws %u, vs %#llx ps %#llx "
+                "prim %#x, %s, expected hash %#llx live %#llx\n",
+                kind, span.draws, (unsigned long long)live_regs.vs_program.Address<u64>(),
+                (unsigned long long)live_regs.ps_program.Address<u64>(),
+                u32(live_regs.primitive_type), reason, (unsigned long long)expected_hash,
+                (unsigned long long)live_hash);
 }
 
 void NoteSpanFailed(bool execute_side) noexcept {
@@ -2012,6 +2097,17 @@ void NoteSpanFailed(bool execute_side) noexcept {
 
 void NoteSpanExecuted() noexcept {
     g_count.spans_executed.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool BatchEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_BATCH");
+    return enabled;
+}
+
+void NoteBatchFlushed(u32 spans, u32 chunks) noexcept {
+    g_count.batch_flushes.fetch_add(1, std::memory_order_relaxed);
+    g_count.batched_spans.fetch_add(spans, std::memory_order_relaxed);
+    g_count.batched_chunks.fetch_add(chunks, std::memory_order_relaxed);
 }
 
 void NoteVerify(bool mismatch) noexcept {

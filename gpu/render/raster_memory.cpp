@@ -33,6 +33,7 @@ static bool GpuHolds(VideoCore::BufferCache& cache, VAddr address, u64 size) {
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds,
                             bool wait_ready) {
+    FlushPendingGameVkSpans();
     DrainDrawPipe();
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -93,6 +94,7 @@ bool Rasterizer::DmaMayCopyOnCpu(VAddr dst, VAddr src, u32 num_bytes) {
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    FlushPendingGameVkSpans();
     DrainDrawPipe();
     if (!dst_gds) {
         BbGnmAdmitContracts::NoteGpuCommandWrite(dst, num_bytes);
@@ -127,6 +129,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
 }
 
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
+    FlushPendingGameVkSpans();
     DrainDrawPipe();
     if (!IsMapped(addr, size)) {
         return false; // the GPU does not use it
