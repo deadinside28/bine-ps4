@@ -29,6 +29,7 @@
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/dirty_tracker.h"
 #include "render/shader_v2.h"
+#include "render/game_vk_recorder.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_reads.h"
 #include "render/v2_ready_cpu.h"
@@ -201,6 +202,11 @@ bool Rasterizer::DrawPipeWanted() {
     const char* env = bb_env("BB_DRAW_PIPE");
     if (env && env[0]) {
         return env[0] == '1';
+    }
+    // BB_GAME_VK_DIRECT=1 records the game's own draws on its GX threads; stage B would only
+    // spend a core and contend with them. Off/verify keep the two-stage pipeline.
+    if (Vulkan::GameVkDirect::GetMode() == Vulkan::GameVkDirect::Mode::On) {
+        return false;
     }
     // Stage B spins while draws flow. Measured ahead with 16 threads (+19%), 4 cores / 8 threads
     // (taskset, Steam Deck-like: +18%), 4 cores without SMT (+26%) and 2 cores / 4 threads (+11%)

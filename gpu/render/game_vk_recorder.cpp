@@ -150,6 +150,11 @@ const Instance* g_instance = nullptr;
 Scheduler* g_scheduler = nullptr;
 BbLayer::GpuMemory* g_gpu_memory = nullptr;
 DynamicDeviceCaps g_caps{};
+/// BB_GAME_VK_DIRECT_INHERITED_QUERIES=0 turns off recording secondaries with inherited queries.
+bool InheritedQueriesEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_INHERITED_QUERIES");
+    return on;
+}
 std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
@@ -569,10 +574,25 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
         return false;
     }
     RecordedSpan& span = ctx.build.span;
+    // The pass environment decides whether this secondary may run inside an active query
+    // scope; an unpublished environment means the draw cannot be recorded at all. Read it
+    // before cmd.begin: a refusal must hand the never-begun command buffer back as it is.
+    PassEnv env{};
+    if (!ReadPassEnv(env) || !env.ready_layout) {
+        PushReturned(ctx, {cmd, 0});
+        return false;
+    }
     ctx.build.rendering = span.formats.InheritanceRenderingInfo(vk::RenderingFlags{});
     ctx.build.inheritance = vk::CommandBufferInheritanceInfo{};
     ctx.build.inheritance.renderPass = nullptr;
+    ctx.build.inheritance.occlusionQueryEnable =
+        env.caps.inherited_queries ? VK_TRUE : VK_FALSE;
+    ctx.build.inheritance.queryFlags =
+        (env.caps.inherited_queries && env.caps.occlusion_query_precise)
+            ? vk::QueryControlFlagBits::ePrecise
+            : vk::QueryControlFlags{};
     ctx.build.inheritance.pNext = &ctx.build.rendering;
+    span.inherited_queries = env.caps.inherited_queries;
     const vk::CommandBufferBeginInfo info{
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit |
                  vk::CommandBufferUsageFlagBits::eRenderPassContinue,
@@ -582,18 +602,7 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
         PushReturned(ctx, {cmd, 0});
         return false;
     }
-    PassEnv env{};
-    if (!ReadPassEnv(env)) {
-        (void)cmd.reset();
-        PushReturned(ctx, {cmd, 0});
-        return false;
-    }
     const vk::PipelineLayout layout = env.ready_layout;
-    if (!layout) {
-        (void)cmd.reset();
-        PushReturned(ctx, {cmd, 0});
-        return false;
-    }
     if (env.bindless_set) {
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
                                Shader::AbiV2::BindlessSet, env.bindless_set, {});
@@ -846,7 +855,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (matching_count != 0) {
             u32 best = 0;
             u32 best_score = 0;
-            for (u32 i = 0; i < matching_count; ++i) {
+            u64 best_hits = matching[0]->use_hits.load(std::memory_order_relaxed);
+            for (u32 i = 1; i < matching_count; ++i) {
                 u32 score = 0;
                 if (formats_hint != 0 && matching[i]->formats_hash == formats_hint) {
                     score += 2;
@@ -855,8 +865,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     matching[i]->inherited_state_hash == stream.last_inherited_hash) {
                     ++score;
                 }
-                if (score > best_score) {
+                const u64 hits = matching[i]->use_hits.load(std::memory_order_relaxed);
+                // Equal scores (0 included) fall back to the variant that served the most
+                // draws: a pass whose hint is unknown must not flip between variants.
+                if (score > best_score || (score == best_score && hits > best_hits)) {
                     best_score = score;
+                    best_hits = hits;
                     best = i;
                 }
             }
@@ -1311,6 +1325,9 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     g_caps.dynamic_vertex_input = instance.IsVertexInputDynamicState();
     g_caps.list_restart = instance.IsListRestartSupported();
     g_caps.patch_list_restart = instance.IsPatchListRestartSupported();
+    g_caps.inherited_queries =
+        InheritedQueriesEnabled() && instance.IsInheritedQueriesSupported();
+    g_caps.occlusion_query_precise = instance.IsOcclusionQueryPrecise();
     if (!PrepArenaInitialize(instance)) {
         Shutdown();
         g_spans.reset();
@@ -1844,6 +1861,8 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
         return;
     }
     PassEnv env{};
+    // PublishPassEnv compares the whole struct: every padding byte must be deterministic.
+    std::memset(&env, 0, sizeof(env));
     env.ready_layout = V2Ready::PipelineLayout();
     env.bindless_set = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
     env.ready_set = V2Ready::Set();

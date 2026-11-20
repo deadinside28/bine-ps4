@@ -140,6 +140,7 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     const u64 live_dynamic = HashDynamicBaseState(regs);
     if (live_dynamic != span.expected_dynamic_base_hash) {
         ReportExecuteHashDiff("dynamic", span, regs, span.expected_dynamic_base_hash, live_dynamic);
+        NoteDynamicMismatch(*span.published, regs, live_dynamic, span.draws);
         return reject(ExecuteReject::HashDynamic);
     }
     const BbLayer::GpuMemory& memory = BbLayer::GpuMemory::Get();
@@ -158,7 +159,7 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         rasterizer.DrainDrawPipe();
         scheduler.PopPendingOperations();
     }
-    if (scheduler.HasCarriedScope()) {
+    if (scheduler.HasCarriedScope() && !span.inherited_queries) {
         ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "carried_scope");
         return reject(ExecuteReject::Other);
     }

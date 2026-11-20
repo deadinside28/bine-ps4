@@ -80,6 +80,9 @@ struct RecordedSpan {
     u32 final_index_type = 0;
     bool has_num_instances = false;
     u32 final_num_instances = 1;
+    /// The secondary was recorded with inheritedQueries enabled: it may execute inside an
+    /// active occlusion query scope of the primary.
+    bool inherited_queries = false;
     u64 end_cmdptr = 0;
     /// Content digest of the packets [start_addr, start_addr + dwords), with its first and last
     /// words: a DCB ring buffer reuses addresses, so the GPU thread must not take a span by

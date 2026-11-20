@@ -685,6 +685,7 @@ void Instance::CreateDevice() {
             .shaderInt16 = bine_caps.shaderInt16,
             .sparseBinding = bine_caps.sparseBinding,
             .sparseResidencyBuffer = bine_caps.sparseResidencyBuffer,
+            .inheritedQueries = bine_caps.inheritedQueries, // VUID 00097: secondaries in queries
         },
     };
     vk::PhysicalDeviceVulkan11Features bine_enable11{
