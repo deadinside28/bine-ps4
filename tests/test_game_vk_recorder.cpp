@@ -1836,38 +1836,77 @@ void TestSlotListSegmentRing() {
           "a reused segment starts a new fill pass with its own tick");
 }
 
-/// Per-span index ranges: adjacent and overlapping byte ranges coalesce, disjoint ones are
-/// tracked separately, the thirty-second distinct range is the limit, and a range ending at
+/// Per-span index ranges: adjacent and overlapping byte ranges coalesce, disjoint ones stay
+/// separate without a limit, out-of-order ranges are inserted sorted, and a range ending at
 /// UINT64_MAX does not wrap.
 void TestIndexRangeTracking() {
-    std::array<GVK::SpanIndexBlockRange, GVK::kMaxTrackedIndexRanges> ranges{};
-    u32 count = 0;
-    bool overflow = false;
+    std::vector<GVK::SpanIndexBlockRange> ranges{};
     constexpr u32 shift = 16; // 64 KiB blocks
-    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x10000, 0x10000, shift);
-    Check(count == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 2,
+    Check(ranges.empty(), "a span with no indexed draw tracks no index range");
+    GVK::NoteSpanIndexRange(ranges, 0x10000, 0x10000, shift);
+    Check(ranges.size() == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 2,
           "one range covers [va, va + size)");
-    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x20000, 0x8000, shift);
-    Check(count == 1 && ranges[0].end_block == 3, "an adjacent range merges");
-    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x40000, 0x10000, shift);
-    Check(count == 2, "a disjoint range is appended");
-    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x30000, 0x10000, shift);
-    Check(count == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 5,
+    GVK::NoteSpanIndexRange(ranges, 0x20000, 0x8000, shift);
+    Check(ranges.size() == 1 && ranges[0].end_block == 3, "an adjacent range merges");
+    GVK::NoteSpanIndexRange(ranges, 0x18000, 0x10000, shift);
+    Check(ranges.size() == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 3,
+          "an overlapping range merges");
+    GVK::NoteSpanIndexRange(ranges, 0x40000, 0x10000, shift);
+    Check(ranges.size() == 2 && ranges[1].first_block == 4 && ranges[1].end_block == 5,
+          "a disjoint range is inserted");
+    GVK::NoteSpanIndexRange(ranges, 0x30000, 0x10000, shift);
+    Check(ranges.size() == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 5,
           "a bridging range folds both ranges into one");
-    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x90000, 0, shift);
-    Check(count == 1 && !overflow, "a zero-size range is ignored");
-    GVK::NoteSpanIndexRange(ranges, count, overflow, ~u64{0} - 15, 64, shift);
-    Check(count == 2 && ranges[1].first_block == ((~u64{0} - 15) >> shift) &&
-              ranges[1].end_block == ((~u64{0}) >> shift) + 1 && !overflow,
-          "a range ending at UINT64_MAX does not wrap its end block");
-    for (u32 i = 0; i < GVK::kMaxTrackedIndexRanges && !overflow; ++i) {
-        // Every other block, so the ranges stay disjoint from each other and from both above.
-        GVK::NoteSpanIndexRange(ranges, count, overflow, u64(16 + i * 2) << shift, 0x1000, shift);
+    GVK::NoteSpanIndexRange(ranges, 0x90000, 0, shift);
+    Check(ranges.size() == 1, "a zero-size range is ignored");
+
+    ranges.clear();
+    GVK::NoteSpanIndexRange(ranges, 0x50000, 0x10000, shift);
+    GVK::NoteSpanIndexRange(ranges, 0x10000, 0x10000, shift);
+    GVK::NoteSpanIndexRange(ranges, 0x30000, 0x10000, shift);
+    Check(ranges.size() == 3 && ranges[0].first_block == 1 && ranges[0].end_block == 2 &&
+              ranges[1].first_block == 3 && ranges[1].end_block == 4 &&
+              ranges[2].first_block == 5 && ranges[2].end_block == 6,
+          "out-of-order ranges are inserted in sorted order");
+    GVK::NoteSpanIndexRange(ranges, 0x20000, 0x30000, shift);
+    Check(ranges.size() == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 6,
+          "an out-of-order range bridging several intervals coalesces them");
+
+    ranges.clear();
+    const u64 intervals[] = {0x10000, 0x30000, 0x50000};
+    for (const u64 va : intervals) {
+        GVK::NoteSpanIndexRange(ranges, va, 0x10000, shift);
     }
-    Check(overflow, "more distinct ranges than tracked mark the span as overflowed");
-    GVK::NoteSpanIndexRange(ranges, count, overflow, 0x110000, 0x1000, shift);
-    Check(overflow && count == GVK::kMaxTrackedIndexRanges,
-          "an overflowed span keeps its count and stays overflowed");
+    Check(ranges.size() == 3, "three disjoint ranges stay separate");
+    GVK::NoteSpanIndexRange(ranges, 0x20000, 0x30000, shift);
+    Check(ranges.size() == 1 && ranges[0].first_block == 1 && ranges[0].end_block == 6,
+          "a bridge that touches every interval coalesces all of them");
+
+    ranges.clear();
+    for (u32 i = 0; i < 96; ++i) {
+        // Descending insertion forces every range through the sorted insert, not the back merge.
+        const u32 block = 2 * (96 - 1 - i) + 1;
+        GVK::NoteSpanIndexRange(ranges, u64(block) << shift, 0x1000, shift);
+    }
+    bool ordered = ranges.size() == 96;
+    for (u32 i = 0; ordered && i < 96; ++i) {
+        ordered = ranges[i].first_block == 2 * i + 1 && ranges[i].end_block == 2 * i + 2;
+    }
+    Check(ordered, "96 disjoint ranges are all kept, sorted, with no overflow");
+    ranges.clear();
+    for (u32 i = 0; i < 128; ++i) {
+        GVK::NoteSpanIndexRange(ranges, u64(2 * i + 1) << shift, 0x1000, shift);
+    }
+    Check(ranges.size() == 128, "128 disjoint ranges appended in order are all kept");
+
+    ranges.clear();
+    GVK::NoteSpanIndexRange(ranges, ~u64{0} - 15, 64, shift);
+    Check(ranges.size() == 1 && ranges[0].first_block == ((~u64{0} - 15) >> shift) &&
+              ranges[0].end_block == ((~u64{0}) >> shift) + 1,
+          "a range ending at UINT64_MAX does not wrap its end block");
+    GVK::NoteSpanIndexRange(ranges, ~u64{0}, 1, shift);
+    Check(ranges.size() == 1 && ranges[0].end_block == ((~u64{0}) >> shift) + 1,
+          "a one-byte range at UINT64_MAX stays inside the last block");
 }
 
 /// BB_GAME_VK_DIRECT_DEPTH_MASK: a pass instance that omits an inactive depth/stencil makes the
