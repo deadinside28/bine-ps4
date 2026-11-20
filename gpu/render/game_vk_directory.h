@@ -95,6 +95,11 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry);
 /// Exact key lookup.
 [[nodiscard]] const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
                                                     u64 static_regs_hash) noexcept;
+/// Whether the exact key already has an eligible entry the draw may use without a publication:
+/// it was recorded with this dynamic state, or its bounded snapshot refresh budget is spent (the
+/// directory then keeps the last snapshot). Lock-free, no allocation.
+[[nodiscard]] bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
+                                  u64 dynamic_base_hash) noexcept;
 /// The unique (vs, ps) template whose non-format static state agrees with `plain_static_hash`;
 /// null when the pair never appeared, is ambiguous, or its state differs.
 [[nodiscard]] const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,

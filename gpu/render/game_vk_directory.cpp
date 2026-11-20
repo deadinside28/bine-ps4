@@ -32,12 +32,19 @@ inline u64 KeyHash(u64 vs, u64 ps, u64 static_hash) noexcept {
     return hash;
 }
 
+/// How many times an eligible entry's snapshot may be replaced by a publication with another
+/// dynamic state. The first publication already carries the recording thread's state; shadow
+/// cascades and other double-buffered state would otherwise re-allocate one object per draw.
+constexpr u32 kSnapshotRefreshLimit = 4;
+
 struct EntrySlot {
     std::atomic<u64> key{0}; ///< 0: never used; else KeyHash + 1
     std::atomic<u64> vs{0};
     std::atomic<u64> ps{0};
     std::atomic<u64> statics{0};
     std::atomic<const PublishedPipeline*> value{nullptr};
+    /// Bounded replacements of an eligible entry (see kSnapshotRefreshLimit); 0 for the first.
+    std::atomic<u32> snapshot_updates{0};
 };
 
 struct TemplateSlot {
@@ -97,6 +104,7 @@ void Shutdown() noexcept {
     me.storage.clear();
     for (auto& slot : me.entries) {
         slot.value.store(nullptr, std::memory_order_release);
+        slot.snapshot_updates.store(0, std::memory_order_release);
         slot.key.store(0, std::memory_order_release);
     }
     for (auto& slot : me.templates) {
@@ -188,12 +196,24 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             slot.statics.load(std::memory_order_relaxed) == raw->static_regs_hash) {
             const PublishedPipeline* const existing =
                 slot.value.load(std::memory_order_relaxed);
-            if (existing != nullptr && !existing->eligible && raw->eligible) {
-                // The key was first published before the pipeline could be recorded (a Ready
-                // variant without a pulled vertex module, or a plan that appeared later). The
-                // old object stays alive in `storage` until Shutdown; both the exact table and
-                // the template entry move to the eligible one, so no reader keeps a stale
-                // ineligible copy.
+            // The key was first published before the pipeline could be recorded (a Ready variant
+            // without a pulled vertex module, or a plan that appeared later): the exact table and
+            // the template entry move to the eligible one.
+            const bool upgrade = existing != nullptr && !existing->eligible && raw->eligible;
+            // The first boot snapshot must not survive forever: while the entry is eligible, a
+            // publication with another dynamic state replaces it, bounded so double-buffered
+            // targets and shadow cascades do not allocate one object per draw. After the budget
+            // the last snapshot is stable and NotePublishPipeline stops allocating.
+            const bool refresh = existing != nullptr && existing->eligible && raw->eligible &&
+                                 existing->dynamic_base_hash != raw->dynamic_base_hash &&
+                                 slot.snapshot_updates.load(std::memory_order_relaxed) <
+                                     kSnapshotRefreshLimit;
+            if (upgrade || refresh) {
+                if (refresh) {
+                    slot.snapshot_updates.fetch_add(1, std::memory_order_release);
+                }
+                // The old object stays alive in `storage` until Shutdown; no reader keeps a
+                // stale copy.
                 me.storage.push_back(std::move(entry));
                 slot.value.store(raw, std::memory_order_release);
                 const u64 template_key = Mix(raw->vs_pgm_addr, raw->ps_pgm_addr);
@@ -218,7 +238,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
                 }
                 return;
             }
-            return; // already published; the new copy is dropped
+            return; // already published (or the refresh budget is spent); the copy is dropped
         }
         if (probe + 1 == kDirectorySlots) {
             me.full.fetch_add(1, std::memory_order_relaxed);
@@ -289,6 +309,33 @@ const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
         }
     }
     return nullptr;
+}
+
+bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
+                    u64 dynamic_base_hash) noexcept {
+    Me& me = State();
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash);
+    u32 index = u32(key) & (kDirectorySlots - 1);
+    for (u32 probe = 0; probe < kDirectorySlots; ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
+        const EntrySlot& slot = me.entries[index];
+        const u64 seen = slot.key.load(std::memory_order_acquire);
+        if (seen == 0) {
+            return false;
+        }
+        if (seen != key + 1) {
+            continue;
+        }
+        if (slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
+            slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
+            slot.statics.load(std::memory_order_relaxed) == static_regs_hash) {
+            const PublishedPipeline* const value = slot.value.load(std::memory_order_acquire);
+            return value != nullptr && value->eligible &&
+                   (value->dynamic_base_hash == dynamic_base_hash ||
+                    slot.snapshot_updates.load(std::memory_order_acquire) >=
+                        kSnapshotRefreshLimit);
+        }
+    }
+    return false;
 }
 
 const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
