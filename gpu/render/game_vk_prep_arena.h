@@ -186,8 +186,9 @@ void TrackSubmittedRange(u32 first_slot, u32 count, u64 tick) noexcept;
 /// GPU thread: frees every chunk whose tick is 0 (never submitted) or <= `completed_tick`.
 void RetireUpTo(u64 completed_tick) noexcept;
 /// GPU thread: frees every submitted chunk the scheduler's timeline already finished. Unlike a
-/// FIFO frontier, a chunk nobody took cannot block the later ones.
-void RetireCompleted(Scheduler& scheduler) noexcept;
+/// FIFO frontier, a chunk nobody took cannot block the later ones. `refresh` asks the driver for
+/// the GPU tick first (the per-frame boundary); the per-draw call only reads the known tick.
+void RetireCompleted(Scheduler& scheduler, bool refresh = false) noexcept;
 
 /// GPU thread, before the graphics pass opens: uploads each chunk's input records into the
 /// device rows with the shared compute pipeline, in `chunks` order, then emits one compute ->

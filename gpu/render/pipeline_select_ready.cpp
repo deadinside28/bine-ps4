@@ -9,6 +9,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_vertex_pull.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/draw_sharps.h"
@@ -99,14 +100,41 @@ const GraphicsPipeline* PipelineCache::TryReadySelection(RememberedHeader& h,
     const auto* fetch = Shader::Gcn::ParseFetchShaderRef(h.vs->info);
     if (h.vs->info.has_fetch_shader && !fetch) return nullptr;
     const auto spec = ReadyFetchSpec(h.vs->info, fetch, capture);
-    for (const auto& v : h.variants) {
-        if (!v.pipeline || !v.pipeline->UsesReady() || v.motion != u8(motion) ||
-            v.ready_fetch != spec || !V2Ready::PipelineAllowed(*v.pipeline)) continue;
+    const auto matches = [&](const RememberedVariant& v) {
+        return v.pipeline && v.pipeline->UsesReady() && v.motion == u8(motion) &&
+               v.ready_fetch == spec && V2Ready::PipelineAllowed(*v.pipeline);
+    };
+    const auto take = [&](RememberedVariant& v) {
         sel.motion = motion;
         ++remembered_hits;
         ++draw_memo_hits;
         V2Ready::NoteReadySelection(true);
         return v.pipeline;
+    };
+    // A pulled variant of the same draw state wins over an unpulled one: only the former lets
+    // the recorder's secondaries bind it.
+    for (auto& v : h.variants) {
+        if (matches(v) && v.pipeline->VertexPulled()) {
+            return take(v);
+        }
+    }
+    for (auto& v : h.variants) {
+        if (!matches(v)) {
+            continue;
+        }
+        // The draw can be pulled but the remembered Ready pipeline is not: run the full
+        // selection once, which builds/selects the pulled variant. On the next draws the
+        // pulled variant is remembered (or this one is used when the upgrade really cannot
+        // happen, e.g. the translator refuses the module).
+        if (fetch != nullptr && V2VertexPull::Wanted() &&
+            V2VertexPull::CanPull(h.vs->info, *fetch, motion)) {
+            if (!v.pull_upgrade_tried) {
+                v.pull_upgrade_tried = true;
+                ++remembered_misses;
+                return nullptr;
+            }
+        }
+        return take(v);
     }
     return nullptr;
 }

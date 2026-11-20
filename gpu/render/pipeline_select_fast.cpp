@@ -21,6 +21,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_gate.h"
+#include "render/v2_vertex_pull.h"
 #include "shader/backend/bindings.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
@@ -230,6 +231,7 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
                                         u64 vs_gate_state, u64 ps_gate_state,
                                         ShaderV2::ReadyRefusal ready_refusal) {
     RememberedVariant* slot = nullptr;
+    bool same_state = false;
     for (size_t way = 0; way < RememberedDrawVariants; ++way) {
         RememberedVariant& candidate = header.variants[way];
         if (candidate.pipeline != nullptr &&
@@ -238,6 +240,7 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
             candidate.fetch == fetch && candidate.motion == u8(motion) &&
             candidate.table_formats == table_formats) {
             slot = &candidate;
+            same_state = true;
             break;
         }
     }
@@ -258,6 +261,9 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
     // BB_V2_READY_PLAIN_UPGRADE off: the upgrade fields stay zero, so remembering a variant does
     // no hash and no atomic load the off path never reads. The flag is process-constant.
     const bool upgrade = PlainUpgradeWanted();
+    // The vertex-pull upgrade re-runs a full selection once per draw state; overwriting the
+    // variant after that selection must not re-arm the probe, or every draw would select in full.
+    const bool pull_upgrade_tried = same_state && slot->pull_upgrade_tried;
     *slot = {.vs_spec = vs_spec,
              .ps_spec = ps_spec,
              .fetch = fetch,
@@ -271,7 +277,8 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .pub_gen = upgrade ? ReadyPublishGeneration(header.vs, header.ps) : 0,
              .ready_refusal = ready_refusal,
              .ready_checked = pipeline->UsesReady() || ready_checked,
-             .gnm_ready_checked = pipeline->UsesReady() || gnm_ready_checked};
+             .gnm_ready_checked = pipeline->UsesReady() || gnm_ready_checked,
+             .pull_upgrade_tried = pull_upgrade_tried};
     if (pipeline->UsesReady()) {
         slot->ready_fetch = ReadyFetchSpec(header.vs->info,
             Shader::Gcn::ParseFetchShaderRef(header.vs->info), nullptr);
@@ -580,6 +587,18 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 }
                 if (suppress_ready_ && v.pipeline->UsesReady()) continue;
                 if (!V2Ready::PipelineAllowed(*v.pipeline)) continue;
+                if (!suppress_ready_ && v.pipeline->UsesReady() &&
+                    !v.pipeline->VertexPulled() && V2VertexPull::Wanted() &&
+                    !v.pull_upgrade_tried && h.vs != nullptr) {
+                    // The remembered Ready pipeline has no pulled vertex module: the full
+                    // selection may build one (BB_GAME_VK_DIRECT secondaries need it).
+                    const auto* fetch = Shader::Gcn::ParseFetchShaderRef(h.vs->info);
+                    if (fetch != nullptr && V2VertexPull::CanPull(h.vs->info, *fetch, motion)) {
+                        v.pull_upgrade_tried = true;
+                        ++remembered_misses;
+                        return nullptr;
+                    }
+                }
                 if (!suppress_ready_ && !v.pipeline->UsesReady() &&
                     (!motion || ShaderV2::ReadyMotionWanted()) && V2Ready::Available()) {
                     // BB_V2_READY_PLAIN_UPGRADE: a Ready variant of one of the pair's stages was
@@ -709,6 +728,17 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             if (suppress_ready_ && e.pipeline->UsesReady()) continue;
             if (!V2Ready::PipelineAllowed(*e.pipeline)) continue;
             if (e.pipeline->UsesReady()) {
+                if (!suppress_ready_ && !e.pipeline->VertexPulled() && V2VertexPull::Wanted() &&
+                    !e.pull_upgrade_tried && h.vs != nullptr) {
+                    // Same one-shot upgrade as a remembered variant: run the full selection
+                    // once so it can choose or build the pulled Ready pipeline.
+                    const auto* fetch = Shader::Gcn::ParseFetchShaderRef(h.vs->info);
+                    if (fetch != nullptr && V2VertexPull::CanPull(h.vs->info, *fetch, motion)) {
+                        e.pull_upgrade_tried = true;
+                        ++remembered_misses;
+                        return nullptr;
+                    }
+                }
                 ready_entry = &e;
                 break;
             }

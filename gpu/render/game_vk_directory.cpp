@@ -186,6 +186,38 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
         if (seen == key + 1 && slot.vs.load(std::memory_order_relaxed) == raw->vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == raw->ps_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == raw->static_regs_hash) {
+            const PublishedPipeline* const existing =
+                slot.value.load(std::memory_order_relaxed);
+            if (existing != nullptr && !existing->eligible && raw->eligible) {
+                // The key was first published before the pipeline could be recorded (a Ready
+                // variant without a pulled vertex module, or a plan that appeared later). The
+                // old object stays alive in `storage` until Shutdown; both the exact table and
+                // the template entry move to the eligible one, so no reader keeps a stale
+                // ineligible copy.
+                me.storage.push_back(std::move(entry));
+                slot.value.store(raw, std::memory_order_release);
+                const u64 template_key = Mix(raw->vs_pgm_addr, raw->ps_pgm_addr);
+                u32 at = u32(template_key) & (kTemplateSlots - 1);
+                for (u32 probe = 0; probe < kTemplateSlots; ++probe,
+                     at = (at + 1) & (kTemplateSlots - 1)) {
+                    TemplateSlot& tslot = me.templates[at];
+                    if (tslot.used.load(std::memory_order_relaxed) == 0) {
+                        break;
+                    }
+                    if (tslot.vs.load(std::memory_order_relaxed) != raw->vs_pgm_addr ||
+                        tslot.ps.load(std::memory_order_relaxed) != raw->ps_pgm_addr) {
+                        continue;
+                    }
+                    const u32 count = tslot.variant_count.load(std::memory_order_acquire);
+                    for (u32 i = 0; i < count; ++i) {
+                        if (tslot.variants[i].load(std::memory_order_relaxed) == existing) {
+                            tslot.variants[i].store(raw, std::memory_order_release);
+                        }
+                    }
+                    break;
+                }
+                return;
+            }
             return; // already published; the new copy is dropped
         }
         if (probe + 1 == kDirectorySlots) {

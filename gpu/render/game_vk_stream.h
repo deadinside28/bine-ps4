@@ -24,26 +24,28 @@ namespace Vulkan::GameVkDirect {
 
 /// The key of the imported driver's own buffers, which have no guest DCB structure.
 inline constexpr u64 kImportedStreamKey = ~0ull;
+/// Imported streams are keyed above this base: their addresses name no Gnm::CommandBuffer.
+inline constexpr u64 kImportedStreamKeyBase = 0xFFFF000000000000ull;
 /// How many DCBs one game thread may keep tracked at once before the least recently used one is
 /// evicted. Heap-allocated on demand: never a thread_local, the port's TLS is size-checked.
 inline constexpr u32 kMaxTrackedDcbs = 16;
 
 /// The words of a RENDER_PASS_CONTINUE secondary that may not change: targets, target masks,
-/// depth view/clear controls, the shader stages a pipeline was built from. Word numbers are the
-/// ones the register file uses (gpu/gcn/regs.cpp).
+/// depth view/clear controls. The per-draw dynamic state (topology, depth control, shader stage
+/// enables) deliberately stays out: it is emitted inside one secondary per draw, so a big span
+/// can carry several pipelines, viewports and write masks. Word numbers are the ones the
+/// register file uses (gpu/gcn/regs.cpp).
 struct WordRange {
     u32 first;
     u32 last; ///< exclusive
 };
-inline constexpr std::array<WordRange, 7> kPassRanges{{
-    {0xA000, 0xA006}, ///< DB_RENDER_CONTROL, DB_DEPTH_VIEW, DB_RENDER_OVERRIDE,
-                      ///< DB_HTILE_DATA_BASE
-    {0xA010, 0xA019}, ///< DB_* info, addresses, size, slice
+inline constexpr std::array<WordRange, 6> kPassRanges{{
+    {0xA000, 0xA003}, ///< DB_RENDER_CONTROL, DB_COUNT_CONTROL, DB_DEPTH_VIEW
+    {0xA005, 0xA006}, ///< DB_HTILE_DATA_BASE
+    {0xA010, 0xA019}, ///< DB_Z_INFO..DB_DEPTH_SLICE
     {0xA08E, 0xA090}, ///< CB_TARGET_MASK, CB_SHADER_MASK
-    {0xA200, 0xA204}, ///< DB_DEPTH_CONTROL, CB_COLOR_CONTROL, DB_SHADER_CONTROL
-    {0xA2D5, 0xA2D8}, ///< VGT_SHADER_STAGES_EN, VGT_LS_HS_CONFIG, VGT_GS_VERT_ITEMSIZE
+    {0xA202, 0xA203}, ///< CB_COLOR_CONTROL
     {0xA318, 0xA390}, ///< CB_COLOR0_BASE..CB_COLOR7_*: targets and their views
-    {0xC242, 0xC243}, ///< VGT_PRIMITIVE_TYPE (the pipeline's topology)
 }};
 
 inline bool InPassRange(u32 word) noexcept {
@@ -95,6 +97,23 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
     }
 }
 
+/// The content digest a published span is validated with: a DCB ring buffer reuses addresses, so
+/// the start address alone does not name the packets the recorder walked.
+inline u64 HashPacketDwords(const u32* words, u32 count) noexcept {
+    if (words == nullptr || count == 0) {
+        return 0;
+    }
+    u64 hash = 0xCBF29CE484222325ull; // FNV-1a
+    for (u32 i = 0; i < count; ++i) {
+        hash ^= words[i];
+        hash *= 0x100000001B3ull;
+    }
+    hash ^= hash >> 33;
+    hash *= 0xFF51AFD7ED558CCDull;
+    hash ^= hash >> 33;
+    return hash;
+}
+
 /// How a walker sees the next word of a DCB.
 enum class PacketClass : u8 {
     Filler,   ///< one padding dword (type 2)
@@ -130,7 +149,7 @@ inline PacketClass ClassifyPacket(const u32* at, const u32* stop, u32& body_word
 struct DcbStream {
     Gcn::Regs shadow{};
     std::array<u64, (Gcn::Regs::NumRegs + 63) / 64> known{};
-    u64 dcb = 0; ///< the DCB address, or kImportedStreamKey
+    u64 dcb = 0; ///< the DCB address, or an imported buffer's window key
     u64 walk_begin = 0;
     u64 walk_cursor = 0;
     u64 walk_end = 0;
@@ -176,6 +195,39 @@ struct DcbStream {
         return true;
     }
 };
+
+/// BreaksSpan with the stream's shadow: a register write inside a pass range only splits the
+/// span when it changes a word the stream already knows, so a pass that repeats its targets or
+/// masks every draw does not end a span per draw.
+inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32* body,
+                                u32 body_words) noexcept {
+    switch (op) {
+    case BbCp::Op::SetConfigReg:
+    case BbCp::Op::SetContextReg:
+    case BbCp::Op::SetShReg:
+    case BbCp::Op::SetUconfigReg: {
+        if (body_words < 1) {
+            return false;
+        }
+        const u32 bank = op == BbCp::Op::SetConfigReg   ? BbCp::Bank::Config
+                         : op == BbCp::Op::SetContextReg ? BbCp::Bank::Context
+                         : op == BbCp::Op::SetShReg     ? BbCp::Bank::Sh
+                                                        : BbCp::Bank::Uconfig;
+        const u32 index = bank + (body[0] & 0xFFFF);
+        const u32 count = body_words - 1;
+        for (u32 k = 0; k < count; ++k) {
+            const u32 word = index + k;
+            if (InPassRange(word) &&
+                (!stream.Has(word) || stream.shadow.reg_array[word] != body[1 + k])) {
+                return true;
+            }
+        }
+        return false;
+    }
+    default:
+        return BreaksSpan(op, body, body_words);
+    }
+}
 
 /// The register writes one open span must replay when the GPU thread skips its packets. Only
 /// writes up to the LAST accepted draw are committed: packets after it (or the writes of a
@@ -309,6 +361,22 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
     stream.written_snapshot_words.clear();
 }
 
+/// The same reset for a DCB chunk rollover inside one persistent context: the buffer moved to a
+/// new range, but the stream keeps the shadow it built (a rollover is not a new context). The
+/// format hints described the old chunk's attachments and never carry over. ResetStreamCursor
+/// stays the full reset for a fresh stream.
+inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 cmdptr) noexcept {
+    stream.walk_begin = beginptr;
+    stream.walk_end = endptr;
+    stream.walk_cursor = (beginptr != 0 && beginptr <= cmdptr) ? beginptr : cmdptr;
+    stream.walk_lost = false;
+    stream.known.fill(0);
+    stream.clear_state_seen = false;
+    stream.last_formats_hash = 0;
+    stream.last_inherited_hash = 0;
+    stream.written_snapshot_words.clear();
+}
+
 inline void ExtendStreamEnd(DcbStream& stream, u64 endptr) noexcept {
     if (endptr != 0) {
         stream.walk_end = endptr;
@@ -350,30 +418,57 @@ struct DcbStreamTable {
             active = stream;
             return stream;
         }
-        if (streams.size() >= kMaxTrackedDcbs) {
-            auto victim = streams.end();
-            for (auto it = streams.begin(); it != streams.end(); ++it) {
-                if (it->get() == active) {
-                    continue;
-                }
-                if (victim == streams.end() || (*it)->last_use < (*victim)->last_use) {
-                    victim = it;
-                }
+        MakeRoom();
+        active = Create(stream_key);
+        if (created != nullptr) {
+            *created = true;
+        }
+        return active;
+    }
+
+    /// Finds or creates the stream for `stream_key` without activating it: a compute command
+    /// buffer registering its range must not switch a graphics thread away from its open span.
+    DcbStream* FindOrCreateNoActivate(u64 stream_key, bool* created = nullptr) noexcept {
+        if (created != nullptr) {
+            *created = false;
+        }
+        if (DcbStream* stream = Find(stream_key); stream != nullptr) {
+            return stream;
+        }
+        MakeRoom();
+        if (created != nullptr) {
+            *created = true;
+        }
+        return Create(stream_key);
+    }
+
+private:
+    /// Evicts the least recently used stream that is not active while the table is full.
+    void MakeRoom() noexcept {
+        if (streams.size() < kMaxTrackedDcbs) {
+            return;
+        }
+        auto victim = streams.end();
+        for (auto it = streams.begin(); it != streams.end(); ++it) {
+            if (it->get() == active) {
+                continue;
             }
-            if (victim != streams.end()) {
-                streams.erase(victim);
+            if (victim == streams.end() || (*it)->last_use < (*victim)->last_use) {
+                victim = it;
             }
         }
+        if (victim != streams.end()) {
+            streams.erase(victim);
+        }
+    }
+
+    DcbStream* Create(u64 stream_key) noexcept {
         auto stream = std::make_unique<DcbStream>();
         stream->dcb = stream_key;
         stream->shadow.SetDefaults();
         stream->last_use = ++use_seq;
         streams.push_back(std::move(stream));
-        active = streams.back().get();
-        if (created != nullptr) {
-            *created = true;
-        }
-        return active;
+        return streams.back().get();
     }
 };
 
