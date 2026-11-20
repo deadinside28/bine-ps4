@@ -354,6 +354,33 @@ static void fault(int sig, siginfo_t *info, void *context) {
         if (maps) fclose(maps);
         if (!found) { ssize_t written_=write(2, "none\n", 5); (void)written_; }
     }
+    /* A jump through a null pointer: dladdr cannot name RIP, but the return address pushed by
+     * the caller is still on the stack and the arguments name the call that produced the call. */
+#ifndef _WIN32
+    if (rip == 0) {
+        uintptr_t caller_pc = 0;
+        uintptr_t rsp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+        struct iovec local = {&caller_pc, sizeof(caller_pc)}, remote = {(void *)rsp, sizeof(caller_pc)};
+        if (rsp && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof(caller_pc)) {
+            Dl_info cw;
+            if (caller_pc && dladdr((void *)caller_pc, &cw) && cw.dli_fname)
+                snprintf(line, sizeof(line), "  caller [rsp]=%p (%s+0x%lx %s) rdi=%#lx rsi=%#lx rax=%#lx\n",
+                         (void *)caller_pc, cw.dli_fname, (unsigned long)(caller_pc - (uintptr_t)cw.dli_fbase),
+                         cw.dli_sname ? cw.dli_sname : "?",
+                         (unsigned long)uc->uc_mcontext.gregs[REG_RDI],
+                         (unsigned long)uc->uc_mcontext.gregs[REG_RSI],
+                         (unsigned long)uc->uc_mcontext.gregs[REG_RAX]);
+            else
+                snprintf(line, sizeof(line), "  caller [rsp]=%p rdi=%#lx rsi=%#lx rax=%#lx\n",
+                         (void *)caller_pc,
+                         (unsigned long)uc->uc_mcontext.gregs[REG_RDI],
+                         (unsigned long)uc->uc_mcontext.gregs[REG_RSI],
+                         (unsigned long)uc->uc_mcontext.gregs[REG_RAX]);
+            ssize_t written_ = write(2, line, strlen(line));
+            (void)written_;
+        }
+    }
+#endif
     /* Host call chain (frames with unwind info; guest frames end it). */
     void *frames[32];
     int depth = backtrace(frames, 32);

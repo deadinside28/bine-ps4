@@ -9,6 +9,7 @@
 #include "render/scheduler.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "vulkan/instance.h"
+#include "vulkan/timeline.h"
 
 namespace Vulkan::GameVkDirect {
 namespace {
@@ -113,11 +114,22 @@ void RetireUpTo(u64 completed_tick) noexcept {
     me->pool.RetireUpTo(completed_tick);
 }
 
-void RetireCompleted(Scheduler& scheduler) noexcept {
+void RetireCompleted(Scheduler& scheduler, bool refresh) noexcept {
     if (!PrepArenaAvailable()) {
         return;
     }
-    me->pool.RetireIf([&](u64 tick) { return scheduler.IsFree(tick); });
+    // The known GPU tick moves only when someone refreshes it; the per-draw call must not ask
+    // the driver (an ioctl per draw), so it returns in O(1) while the frontier is unchanged.
+    Semaphore* const sem = scheduler.GetWorkSemaphore();
+    if (refresh && sem != nullptr) {
+        sem->Refresh();
+    }
+    const u64 completed = sem != nullptr ? sem->KnownGpuTick() : 0;
+    if (completed == 0 ||
+        completed <= me->pool.completed_tick.load(std::memory_order_acquire)) {
+        return;
+    }
+    me->pool.RetireUpTo(completed);
 }
 
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,

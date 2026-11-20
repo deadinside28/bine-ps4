@@ -628,6 +628,160 @@ void TestPacketClassification() {
           "a padding dword is skipped");
 }
 
+/// The shrunken pass ranges: the per-draw dynamic state no longer splits a secondary, but a real
+/// target or mask change (or a pass word the stream never saw) still does.
+void TestBreaksSpanForStream() {
+    GVK::DcbStream stream;
+    stream.shadow.SetDefaults();
+    const auto breaks = [&](BbCp::Op op, u32 index, u32 value) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanForStream(stream, op, body, 2);
+    };
+
+    Check(!breaks(BbCp::Op::SetUconfigReg, 0x0242, 0x4), // VGT_PRIMITIVE_TYPE (0xC242)
+          "the topology no longer breaks a continuing secondary");
+    Check(!breaks(BbCp::Op::SetContextReg, 0x0200, 0x1F), // DB_DEPTH_CONTROL (0xA200)
+          "depth control no longer breaks a continuing secondary");
+    Check(!breaks(BbCp::Op::SetContextReg, 0x0203, 0x5), // DB_SHADER_CONTROL (0xA203)
+          "shader control no longer breaks a continuing secondary");
+    Check(!breaks(BbCp::Op::SetContextReg, 0x02D5, 0x2), // VGT_SHADER_STAGES_EN (0xA2D5)
+          "stage enables no longer break a continuing secondary");
+
+    // CB_SHADER_MASK is still a pass word: unknown breaks, identical repeats do not, a change
+    // does.
+    Check(breaks(BbCp::Op::SetContextReg, 0x008F, 0xAA),
+          "an unknown shader mask breaks the span");
+    stream.shadow.reg_array[0xA08F] = 0xAA;
+    stream.MarkKnown(0xA08F, 1);
+    Check(!breaks(BbCp::Op::SetContextReg, 0x008F, 0xAA),
+          "a repeated shader mask keeps the span");
+    Check(breaks(BbCp::Op::SetContextReg, 0x008F, 0xBB),
+          "a changed shader mask breaks the span");
+
+    Check(breaks(BbCp::Op::SetContextReg, 0x0318, 0x10000),
+          "an unknown colour target base breaks the span");
+    stream.shadow.reg_array[0xA318] = 0x10000;
+    stream.MarkKnown(0xA318, 1);
+    Check(!breaks(BbCp::Op::SetContextReg, 0x0318, 0x10000),
+          "a repeated colour target base keeps the span");
+    Check(breaks(BbCp::Op::SetContextReg, 0x0318, 0x20000),
+          "a moved colour target base breaks the span");
+
+    // One packet may write a pass word and a free one: only the changed pass word counts.
+    stream.shadow.reg_array[0xA08E] = 0xFF;
+    stream.shadow.reg_array[0xA08F] = 0xFF;
+    stream.MarkKnown(0xA08E, 2);
+    const u32 unchanged[3] = {0x008E, 0xFF, 0xFF}; // CB_TARGET_MASK, CB_SHADER_MASK
+    Check(!GVK::BreaksSpanForStream(stream, BbCp::Op::SetContextReg, unchanged, 3),
+          "a repeated multi-word mask keeps the span");
+    const u32 one_changed[3] = {0x008E, 0xFF, 0x0F};
+    Check(GVK::BreaksSpanForStream(stream, BbCp::Op::SetContextReg, one_changed, 3),
+          "a changed word inside a multi-word write breaks the span");
+}
+
+/// Two spans at one address are told apart by the packets' digest, not the address alone.
+void TestSpanPacketHashing() {
+    const u32 draw_a[6] = {0xC0031234u, 0x0000A1FAu, 0x00100000u, 0x10u, 0x20u, 0x30u};
+    u32 draw_b[6] = {0xC0031234u, 0x0000A1FAu, 0x00100000u, 0x10u, 0x20u, 0x30u};
+    const u64 baseline = GVK::HashPacketDwords(draw_a, 6);
+    Check(baseline != 0, "a non-empty packet run hashes to a non-zero digest");
+    Check(GVK::HashPacketDwords(draw_a, 6) == baseline, "the digest is stable");
+
+    draw_b[1] = 0x0000A1FBu; // VGT_DMA_BASE moved
+    Check(GVK::HashPacketDwords(draw_b, 6) != baseline,
+          "another VGT_DMA_BASE changes the digest");
+    draw_b[1] = 0x0000A1FAu;
+    draw_b[5] = 0x31u; // the draw packet's last word changed
+    Check(GVK::HashPacketDwords(draw_b, 6) != baseline,
+          "another draw payload changes the digest");
+
+    const u32 base_a[1] = {0x0000A1FAu};
+    const u32 base_b[1] = {0x0000A1FBu};
+    Check(GVK::HashPacketDwords(base_a, 1) != GVK::HashPacketDwords(base_b, 1),
+          "a one-word VGT_DMA_BASE difference is visible");
+    Check(GVK::HashPacketDwords(nullptr, 4) == 0 &&
+              GVK::HashPacketDwords(draw_a, 0) == 0,
+          "an empty run hashes to zero");
+}
+
+/// An ineligible directory entry is upgraded in place by a later eligible publication of the
+/// same key: both the exact table and the template table name the new object.
+void TestDirectoryUpgradeIneligible() {
+    GVK::Initialize();
+    constexpr u64 vs = 0x61000;
+    constexpr u64 ps = 0x62000;
+    auto ineligible = MakeEntry(vs, ps, 0x71, 0x72, 0x73, 0x74, 0x75, false);
+    ineligible->plan_id = 3;
+    ineligible->ineligible_flags = 8;
+    const GVK::PublishedPipeline* const ineligible_raw = ineligible.get();
+    GVK::PublishPipeline(std::move(ineligible));
+    Check(GVK::FindPipeline(vs, ps, 0x71) == ineligible_raw,
+          "the ineligible entry is published first");
+
+    auto eligible = MakeEntry(vs, ps, 0x71, 0x72, 0x73, 0x74, 0x75, true);
+    eligible->plan_id = 4;
+    eligible->ineligible_flags = 0;
+    const GVK::PublishedPipeline* const eligible_raw = eligible.get();
+    GVK::PublishPipeline(std::move(eligible));
+    Check(GVK::FindPipeline(vs, ps, 0x71) == eligible_raw &&
+              GVK::FindPipeline(vs, ps, 0x71)->eligible,
+          "the exact table names the eligible upgrade");
+
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
+    const u32 count = GVK::FindCandidates(vs, ps, candidates);
+    Check(count == 1 && candidates[0] == eligible_raw,
+          "the template table names the eligible upgrade");
+    Check(GVK::FindTemplate(vs, ps, 0x72) == eligible_raw,
+          "the unique template is the eligible upgrade");
+
+    // An eligible entry is never replaced by an ineligible publication of the same key.
+    auto ineligible_again = MakeEntry(vs, ps, 0x71, 0x72, 0x73, 0x74, 0x75, false);
+    GVK::PublishPipeline(std::move(ineligible_again));
+    Check(GVK::FindPipeline(vs, ps, 0x71) == eligible_raw,
+          "a later ineligible publication does not downgrade the entry");
+    GVK::Shutdown();
+}
+
+/// A DCB chunk rollover advances the walk state but keeps the shadow and the format hints; the
+/// table's no-activate creation must not move the active stream.
+void TestDcbStreamPreserveShadowOnRollover() {
+    GVK::DcbStreamTable table;
+    bool created = false;
+    GVK::DcbStream* const a = table.Select(0x5000, &created);
+    Check(created && &table.Active() == a, "the rollover test selects its stream");
+    a->walk_begin = 0x5000;
+    a->walk_end = 0x6000;
+    a->walk_cursor = 0x5010;
+    a->shadow.vs_program.address = 0x100;
+    a->shadow.ps_program.address = 0x200;
+    a->shadow.reg_array[0xA000] = 0x42;
+    a->last_formats_hash = 0xF00D;
+    a->last_inherited_hash = 0xBEEF;
+    a->known.fill(~0ull);
+    a->clear_state_seen = true;
+    a->written_snapshot_words.push_back(0xA000);
+
+    GVK::AdvanceStreamChunk(*a, 0x7000, 0x8000, 0x7010);
+    Check(a->walk_begin == 0x7000 && a->walk_end == 0x8000 && a->walk_cursor == 0x7000,
+          "the rollover starts at the new begin pointer");
+    Check(a->shadow.vs_program.address == 0x100 && a->shadow.ps_program.address == 0x200,
+          "the programs survive the rollover");
+    Check(a->shadow.reg_array[0xA000] == 0x42, "the shadow values survive the rollover");
+    Check(a->last_formats_hash == 0xF00D && a->last_inherited_hash == 0xBEEF,
+          "the format hints survive the rollover");
+    Check(!a->clear_state_seen && !a->Has(0xA000) && a->written_snapshot_words.empty(),
+          "the new chunk starts with nothing known");
+
+    GVK::DcbStream* const active_before = table.active;
+    bool created_b = false;
+    GVK::DcbStream* const b = table.FindOrCreateNoActivate(0x9000, &created_b);
+    Check(created_b && b != nullptr && b->dcb == 0x9000,
+          "the no-activate path creates the stream");
+    Check(table.active == active_before, "the no-activate path leaves the active stream alone");
+    Check(table.FindOrCreateNoActivate(0x9000) == b, "a second call finds the same stream");
+    Check(table.active == active_before, "finding it still does not activate it");
+}
+
 /// The snapshot must cover every word the six state functions read; a fresh register file with
 /// only the snapshot (and the program pointers the recorder copies separately) gives the same
 /// static/inherited/dynamic hashes and the same attachment formats.
@@ -976,7 +1130,7 @@ void TestRecorderHooksWithoutDevice() {
     GVK::OnSubmitGfx(0x2000, 4);
 
     GVK::RecordedSpan span{};
-    Check(!GVK::TryTakeSpan(0x1234, 0x100, span), "an empty directory takes no span");
+    Check(!GVK::TryTakeSpan(0x1234, nullptr, 0x100, span), "an empty directory takes no span");
     span.slot_chunks.push_back(GVK::SlotChunk{1, 1});
     GVK::ReleaseUnusedSpan(span);
     Check(span.slot_chunks.empty() && span.owner == nullptr,
@@ -1005,6 +1159,10 @@ int main() {
     TestSpanDeltaTracker();
     TestDcbStreamsInterleave();
     TestPacketClassification();
+    TestBreaksSpanForStream();
+    TestSpanPacketHashing();
+    TestDirectoryUpgradeIneligible();
+    TestDcbStreamPreserveShadowOnRollover();
     TestPrepChunkPool();
     TestPrepArenaWithoutDevice();
     TestRecorderHooksWithoutDevice();
