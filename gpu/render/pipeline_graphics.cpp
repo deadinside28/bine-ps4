@@ -6,7 +6,6 @@
 #include <atomic>
 #include <cstdio>
 #include <functional>
-#include <shared_mutex>
 #include <type_traits>
 #include <utility>
 
@@ -556,7 +555,7 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     pipeline_ci.pColorBlendState = &blend_info;
     pipeline_ci.pDynamicState = &dynamic_info;
     pipeline_ci.layout = GetLayout();
-    std::shared_lock cache_lock{DriverPcache::CacheMutex()};
+    DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
     pipeline = Pipelines::Check(device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci),
                                 preloading, "graphics");
     if (key.v2_stages != 0) {
@@ -713,7 +712,7 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
     pick_ci.pColorBlendState = &pick_blend_info;
     pick_ci.pDynamicState = &dynamic_info;
     pick_ci.layout = GetLayout();
-    std::shared_lock cache_lock{DriverPcache::CacheMutex()};
+    DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
     auto [result, created] = device.createGraphicsPipelineUnique(driver_cache, pick_ci);
     if (result != vk::Result::eSuccess) {
         std::printf("Frame picker: pipeline for %s refused: %s\n", GetDebugString().c_str(),
