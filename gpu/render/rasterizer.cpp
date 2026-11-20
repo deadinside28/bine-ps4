@@ -463,7 +463,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
     // neither of which a render pass instance may hold. Remember whether the primary already had
     // this exact pass open: the reopened instance must then load, not clear.
-    const bool was_rendering_same_pass = scheduler.IsRenderingWith(state);
+    const bool was_rendering_same_pass =
+        scheduler.IsRenderingWith(state) || scheduler.IsResumingWith(state);
     scheduler.EndRendering();
     // The written targets are still marked (`is_target`) here: the image table entries the
     // secondary's draws read have to be republished before its commands, and a pass instance

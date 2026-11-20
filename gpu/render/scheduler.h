@@ -570,6 +570,11 @@ public:
         return S().is_rendering && S().render_state == bine_state;
     }
 
+    /// Whether `EndRendering()` / a secondary left `state` suspended to resume with eLoad.
+    [[nodiscard]] bool IsResumingWith(const RenderState& bine_state) const noexcept {
+        return !S().is_rendering && S().resume_rendering && S().render_state == bine_state;
+    }
+
     /// Whether BeginRendering(state) would start a new render pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& bine_state) const {
         return !(S().is_rendering && S().render_state == bine_state);
