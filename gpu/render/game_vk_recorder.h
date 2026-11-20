@@ -49,15 +49,15 @@ void RecorderShutdown() noexcept;
 
 struct GameThreadCtx;
 
-/// One guest block range a span's index buffer touched, in GpuMemory block units. The executor
-/// rechecks only these ranges when a mirror update moved ValidVersion: any block of the index
-/// buffer becoming mirrored would make the in-place binding stale, and nothing else in the span
-/// depends on the mirror generation.
+/// One guest block range a span's index buffer touched, in GpuMemory block units. TryExecuteSpan
+/// checks these ranges against BufferCache::HasGpuWrittenInRange: read-only VRAM mirrors keep the
+/// identical bytes in guest RAM, so only a GPU write into the range invalidates the in-place
+/// index read.
 struct SpanIndexBlockRange {
     u64 first_block = 0;
     u64 end_block = 0;
 };
-inline constexpr u32 kMaxTrackedIndexRanges = 8;
+inline constexpr u32 kMaxTrackedIndexRanges = 32;
 
 /// Notes the blocks [va, va + size) covers, merging with an adjacent or overlapping range. After
 /// `kMaxTrackedIndexRanges` disjoint ranges the span refuses execution (overflow) instead of
@@ -130,7 +130,7 @@ struct RecordedSpan {
     u64 gpu_mem_valid_version = 0;
     u64 gpu_write_seq = 0;
     /// The GpuMemory blocks every indexed draw of this span resolves in place; empty means no
-    /// indexed draw (or a refused one) and no mirror-version check at execution.
+    /// indexed draw (or a refused one) and no GPU-write check at execution.
     std::array<SpanIndexBlockRange, kMaxTrackedIndexRanges> index_ranges{};
     u32 index_range_count = 0;
     bool index_ranges_overflow = false;

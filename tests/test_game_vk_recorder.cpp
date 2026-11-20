@@ -1837,8 +1837,8 @@ void TestSlotListSegmentRing() {
 }
 
 /// Per-span index ranges: adjacent and overlapping byte ranges coalesce, disjoint ones are
-/// tracked separately, the eighth distinct range is the limit, and a range ending at UINT64_MAX
-/// does not wrap.
+/// tracked separately, the thirty-second distinct range is the limit, and a range ending at
+/// UINT64_MAX does not wrap.
 void TestIndexRangeTracking() {
     std::array<GVK::SpanIndexBlockRange, GVK::kMaxTrackedIndexRanges> ranges{};
     u32 count = 0;
