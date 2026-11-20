@@ -676,8 +676,20 @@ public:
     /// pre-recorded secondary, then closes it. The point is that the pass declares
     /// VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT: without VK_KHR_maintenance7 an
     /// instance begun with it may hold nothing but executeCommands, and the caller's pass was
-    /// closed for the compute dispatch anyway.
-    void ExecutePreRecordedSecondary(const RenderState& bine_state, vk::CommandBuffer bine_secondary);
+    /// closed for the compute dispatch anyway. `bine_resumePass`: the primary had this exact
+    /// pass open and it was just closed, so the attachments already hold its content (eLoad);
+    /// otherwise the state's clear ops run as a fresh instance.
+    void ExecutePreRecordedSecondary(const RenderState& bine_state, vk::CommandBuffer bine_secondary,
+                                     bool bine_resumePass = false);
+
+    /// BB_GAME_VK_DIRECT: a span that belonged to the open pass was refused after the pass was
+    /// closed for V2Ready::PreparePass. The inline replay that follows re-begins the same state;
+    /// the attachments already hold the pass's content, so it must load, not clear.
+    void ResumeRendering(const RenderState& bine_state) noexcept {
+        if (!S().is_rendering && S().render_state == bine_state) {
+            S().resume_rendering = true;
+        }
+    }
 
     /// Runs `func` once the GPU has finished the current tick: at a later submission or
     /// PopPendingOperations, on the recording side.

@@ -382,18 +382,33 @@ void Scheduler::ReopenForSecondaries(vk::CommandBuffer secondary) {
     BeginRendering(state);
     Record([secondary](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(secondary); });
     EndRendering();
+    // The secondary's commands do not describe the primary's tracker: the next inline draw must
+    // emit its dynamic state and descriptor sets again instead of skipping them.
+    S().dynamic_state.Invalidate();
+    InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     // The next draw of this pass (ordinary, not replayed) must not clear what it already holds.
     S().resume_rendering = true;
 }
 
-void Scheduler::ExecutePreRecordedSecondary(const RenderState& state, vk::CommandBuffer secondary) {
+void Scheduler::ExecutePreRecordedSecondary(const RenderState& state, vk::CommandBuffer secondary,
+                                            bool resume_pass) {
     ASSERT(!S().is_rendering && !S().secondary);
-    S().render_state = state;
-    S().resume_rendering = true;
+    if (resume_pass) {
+        S().render_state = state;
+        S().resume_rendering = true;
+    } else {
+        S().resume_rendering = false;
+    }
     SetNextPassSecondaryContents(true);
     BeginRendering(state);
     Record([secondary](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(secondary); });
     EndRendering();
+    // The secondary left its own dynamic state on the command buffer: the next inline draw must
+    // re-emit it (and the descriptor sets a skipped write would otherwise leave stale).
+    S().dynamic_state.Invalidate();
+    InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     S().resume_rendering = true;
 }
 

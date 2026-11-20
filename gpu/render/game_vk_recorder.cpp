@@ -65,7 +65,8 @@ struct Counters {
     std::atomic<u64> pipe_no_plan{0};
     std::atomic<u64> pipe_fmt_mismatch{0};
     /// Execute reject breakdown (sums to spans_rejected_execute).
-    std::atomic<u64> exec_hash{0};
+    std::atomic<u64> exec_hash_static{0};
+    std::atomic<u64> exec_hash_dynamic{0};
     std::atomic<u64> exec_mem{0};
     std::atomic<u64> exec_epoch{0};
     std::atomic<u64> exec_formats{0};
@@ -90,7 +91,8 @@ struct Counters {
         pipe_ineligible.store(0, std::memory_order_relaxed);
         pipe_no_plan.store(0, std::memory_order_relaxed);
         pipe_fmt_mismatch.store(0, std::memory_order_relaxed);
-        exec_hash.store(0, std::memory_order_relaxed);
+        exec_hash_static.store(0, std::memory_order_relaxed);
+        exec_hash_dynamic.store(0, std::memory_order_relaxed);
         exec_mem.store(0, std::memory_order_relaxed);
         exec_epoch.store(0, std::memory_order_relaxed);
         exec_formats.store(0, std::memory_order_relaxed);
@@ -447,6 +449,7 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     span.gpu_write_seq = g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
     span.published = &pub;
     span.prim_topology = u32(regs.primitive_type);
+    span.recorded_target_scale = {env.target_scale[0], env.target_scale[1]};
     Shader::AbiV2::ReadyCompactPassPush& pass = span.recorded_cpass;
     pass = {};
     FillPassTransform(regs, env.target_scale, pass);
@@ -1667,6 +1670,18 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     // the shader still expects vs_in_attr* inputs, so a non-pulled pipeline stays ineligible.
     const bool no_vertex_input =
         graphics.VertexPulled() || (!graphics.GetFetchShader().has_value() && !any_vertex_format);
+    const u32 prim = u32(regs.primitive_type);
+    const u64 vs_pgm_addr = regs.vs_program.Address<u64>();
+    const u64 ps_pgm_addr = regs.ps_program.Address<u64>();
+    const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
+    const u64 dynamic_base_hash = HashDynamicBaseState(regs);
+    // The GPU thread calls this for every draw of the pipeline. While an eligible entry already
+    // describes this draw's static state and either its dynamic state or the bounded refresh
+    // budget is spent, a new copy would be dropped by PublishPipeline; skip `Handle()` (which
+    // may compile) and the allocation instead of freezing the first snapshot forever.
+    if (HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, dynamic_base_hash)) {
+        return;
+    }
     auto entry = std::make_unique<PublishedPipeline>();
     entry->handle = pipeline.Handle();
     if (!entry->handle) {
@@ -1678,7 +1693,6 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
         V2Ready::GpuFlatPrepUsable() && V2Ready::GpuPrepEnsurePlanId(pipeline, plan_id);
     entry->plan_id = has_plan ? plan_id : kInvalidPlanId;
     entry->multistage = false;
-    const u32 prim = u32(regs.primitive_type);
     // The pipeline's own rendering info (key-derived) is what the secondary's inheritance info
     // must repeat (VUID-vkCmdDraw-colorAttachmentCount-06179); deriving it from the register
     // file again is what could drift.
@@ -1688,14 +1702,14 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
         entry->formats.depth_format != vk::Format::eUndefined ||
         entry->formats.stencil_format != vk::Format::eUndefined;
     entry->formats_hash = HashRenderingFormats(entry->formats);
-    entry->static_regs_hash = HashGamePipelineStaticState(regs, prim);
+    entry->static_regs_hash = static_regs_hash;
     entry->plain_static_hash = HashGamePipelineStaticStateNoFormats(regs, prim);
     entry->inherited_state_hash = HashInheritedPassState(regs);
-    entry->dynamic_base_hash = HashDynamicBaseState(regs);
+    entry->dynamic_base_hash = dynamic_base_hash;
     entry->prim_topology = prim;
     entry->vgt_shader_stages_en = u8(regs.stage_enable.raw);
-    entry->vs_pgm_addr = regs.vs_program.Address<u64>();
-    entry->ps_pgm_addr = regs.ps_program.Address<u64>();
+    entry->vs_pgm_addr = vs_pgm_addr;
+    entry->ps_pgm_addr = ps_pgm_addr;
     CaptureRegSnapshot(regs, entry->snapshot);
     entry->write_masks = key.write_masks;
     entry->eligible = formats_ok && has_plan && no_vertex_input;
@@ -1780,9 +1794,10 @@ void Report() noexcept {
                 (unsigned long long)g_count.pipe_no_plan.exchange(0),
                 (unsigned long long)g_count.pipe_fmt_mismatch.exchange(0),
                 (unsigned long long)pipe_total);
-    std::printf("Game VK direct execute rejects: hash %llu, mem %llu, epoch %llu, formats %llu, "
-                "other %llu (total %llu)\n",
-                (unsigned long long)g_count.exec_hash.exchange(0),
+    std::printf("Game VK direct execute rejects: hash_static %llu, hash_dynamic %llu, "
+                "mem %llu, epoch %llu, formats %llu, other %llu (total %llu)\n",
+                (unsigned long long)g_count.exec_hash_static.exchange(0),
+                (unsigned long long)g_count.exec_hash_dynamic.exchange(0),
                 (unsigned long long)g_count.exec_mem.exchange(0),
                 (unsigned long long)g_count.exec_epoch.exchange(0),
                 (unsigned long long)g_count.exec_formats.exchange(0),
@@ -1793,7 +1808,12 @@ void Report() noexcept {
 void NoteExecuteReject(ExecuteReject reason) noexcept {
     g_count.spans_rejected_execute.fetch_add(1, std::memory_order_relaxed);
     switch (reason) {
-    case ExecuteReject::Hash: g_count.exec_hash.fetch_add(1, std::memory_order_relaxed); break;
+    case ExecuteReject::HashStatic:
+        g_count.exec_hash_static.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case ExecuteReject::HashDynamic:
+        g_count.exec_hash_dynamic.fetch_add(1, std::memory_order_relaxed);
+        break;
     case ExecuteReject::Mem: g_count.exec_mem.fetch_add(1, std::memory_order_relaxed); break;
     case ExecuteReject::Epoch: g_count.exec_epoch.fetch_add(1, std::memory_order_relaxed); break;
     case ExecuteReject::Formats:
@@ -1804,30 +1824,101 @@ void NoteExecuteReject(ExecuteReject reason) noexcept {
 }
 
 void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 expected_hash,
-                         u64 live_hash) noexcept {
+                         u64 live_hash, const char* detail) noexcept {
     static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
     if (!report) {
         return;
     }
-    static std::atomic<u32> printed{0};
-    if (printed.fetch_add(1, std::memory_order_relaxed) >= 8) {
+    // Per class: the early formats/mem rejects must not starve the bridge's hash/other samples.
+    static std::array<std::atomic<u32>, 6> printed{};
+    const u32 index = std::min<u32>(u32(reason), u32(printed.size() - 1));
+    if (printed[index].fetch_add(1, std::memory_order_relaxed) >= 4) {
         return;
     }
     const char* name = "other";
     switch (reason) {
-    case ExecuteReject::Hash: name = "hash"; break;
+    case ExecuteReject::HashStatic: name = "hash_static"; break;
+    case ExecuteReject::HashDynamic: name = "hash_dynamic"; break;
     case ExecuteReject::Mem: name = "mem"; break;
     case ExecuteReject::Epoch: name = "epoch"; break;
     case ExecuteReject::Formats: name = "formats"; break;
     case ExecuteReject::Other: break;
     }
-    if (reason == ExecuteReject::Hash || reason == ExecuteReject::Formats) {
+    const bool hashes =
+        reason == ExecuteReject::HashStatic || reason == ExecuteReject::HashDynamic ||
+        reason == ExecuteReject::Formats || expected_hash != 0 || live_hash != 0;
+    if (detail != nullptr && hashes) {
+        std::printf("Game VK direct report: execute reject %s (%s): draws %u, expected %#llx "
+                    "live %#llx\n",
+                    name, detail, span.draws, (unsigned long long)expected_hash,
+                    (unsigned long long)live_hash);
+    } else if (detail != nullptr) {
+        std::printf("Game VK direct report: execute reject %s (%s): draws %u\n", name, detail,
+                    span.draws);
+    } else if (hashes) {
         std::printf("Game VK direct report: execute reject %s: draws %u, expected %#llx "
                     "live %#llx\n",
                     name, span.draws, (unsigned long long)expected_hash,
                     (unsigned long long)live_hash);
     } else {
         std::printf("Game VK direct report: execute reject %s: draws %u\n", name, span.draws);
+    }
+}
+
+void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn::Regs& live_regs,
+                           u64 expected_hash, u64 live_hash) noexcept {
+    static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+    if (!report) {
+        return;
+    }
+    const bool is_static = std::strcmp(kind, "static") == 0;
+    static std::atomic<u32> printed_static{0};
+    static std::atomic<u32> printed_dynamic{0};
+    std::atomic<u32>& printed = is_static ? printed_static : printed_dynamic;
+    if (printed.fetch_add(1, std::memory_order_relaxed) >= 4) {
+        return;
+    }
+    // The first word of the published snapshot the live register file disagrees with: a static
+    // reject means a baked-in register moved, a dynamic one a state the draw emits itself.
+    u32 word = 0, expected_word = 0, live_word = 0;
+    bool found = false;
+    if (span.published != nullptr) {
+        for (const SnapshotRange& range : kSnapshotRanges) {
+            for (u32 at = range.first; at < range.last; ++at) {
+                const s32 slot = SnapshotSlotForWord(at);
+                if (slot < 0) {
+                    continue;
+                }
+                const u32 live = live_regs.reg_array[at];
+                if (live != span.published->snapshot.words[std::size_t(slot)]) {
+                    word = at;
+                    expected_word = span.published->snapshot.words[std::size_t(slot)];
+                    live_word = live;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                break;
+            }
+        }
+    }
+    if (found) {
+        std::printf("Game VK direct report: execute reject %s hash: draws %u, vs %#llx ps %#llx "
+                    "prim %#x, word %#x expected %#x live %#x, expected hash %#llx live %#llx\n",
+                    kind, span.draws,
+                    (unsigned long long)live_regs.vs_program.Address<u64>(),
+                    (unsigned long long)live_regs.ps_program.Address<u64>(),
+                    u32(live_regs.primitive_type), word, expected_word, live_word,
+                    (unsigned long long)expected_hash, (unsigned long long)live_hash);
+    } else {
+        std::printf("Game VK direct report: execute reject %s hash: draws %u, vs %#llx ps %#llx "
+                    "prim %#x, no snapshot word differs, expected hash %#llx live %#llx\n",
+                    kind, span.draws,
+                    (unsigned long long)live_regs.vs_program.Address<u64>(),
+                    (unsigned long long)live_regs.ps_program.Address<u64>(),
+                    u32(live_regs.primitive_type), (unsigned long long)expected_hash,
+                    (unsigned long long)live_hash);
     }
 }
 

@@ -62,6 +62,7 @@ struct RecordedSpan {
     u64 expected_inherited_hash = 0;
     u64 expected_dynamic_base_hash = 0;
     Shader::AbiV2::ReadyCompactPassPush recorded_cpass{};
+    std::array<float, 2> recorded_target_scale{1.0f, 1.0f};
     u32 table_epoch = 0;
     u32 table_masks = 0;
     u64 invalidation_epoch = 0;
@@ -147,12 +148,18 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
 void NoteSpanExecuted() noexcept;
 void NoteSpanFailed(bool execute_side) noexcept;
 /// Why the GPU thread refused to execute a recorded span; Report prints the breakdown.
-enum class ExecuteReject : u8 { Other, Hash, Mem, Epoch, Formats };
+enum class ExecuteReject : u8 { Other, HashStatic, HashDynamic, Mem, Epoch, Formats };
 void NoteExecuteReject(ExecuteReject reason) noexcept;
-/// BB_GAME_VK_DIRECT_REPORT: prints one sample (at most 8) of an execute reject, with the span's
-/// draw count and, for hash/format mismatches, the expected and live hashes.
+/// BB_GAME_VK_DIRECT_REPORT: prints one sample (at most 4 per class) of an execute reject, with
+/// the span's draw count, the detail string, and — for hash/format mismatches or a non-zero
+/// hash — the expected and live values.
 void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 expected_hash,
-                         u64 live_hash) noexcept;
+                         u64 live_hash, const char* detail = nullptr) noexcept;
+/// BB_GAME_VK_DIRECT_REPORT: the first 4 static and the first 4 dynamic hash rejects print the
+/// first register word whose live value differs from the published snapshot (`kind` names which
+/// hash was checked) plus the program addresses, the primitive and both hashes.
+void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn::Regs& live_regs,
+                           u64 expected_hash, u64 live_hash) noexcept;
 void NoteVerify(bool mismatch) noexcept;
 
 /// Prints the span counters (BB_GAME_VK_DIRECT_REPORT or at shutdown).
