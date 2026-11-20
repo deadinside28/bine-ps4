@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // BB_GAME_VK_DIRECT: the game threads' own compute-prep ring. Every slot is one
 // ReadyGpuPrepInput (host-cached) and its ReadyGpuDrawRow (device-local) at the same index, so a
-// draw's row id is its input slot. Slots are handed out in fixed 32-slot chunks; a chunk is
+// draw's row id is its input slot. Slots are handed out in fixed 16-slot chunks; a chunk is
 // reused once every slot of it was discarded or the GPU tick that read it is free. A reserved
 // chunk that is never taken cannot stall later reservations. Nothing here takes a lock.
 #pragma once
@@ -26,10 +26,10 @@ class Scheduler;
 
 namespace GameVkDirect {
 
-inline constexpr u32 kPrepCapacity = 65536;
+inline constexpr u32 kPrepCapacity = 131072;
 inline constexpr u64 kRecordingTick = ~0ull;
-inline constexpr u32 kPrepChunkSlots = 32;
-inline constexpr u32 kPrepNumChunks = kPrepCapacity / kPrepChunkSlots;
+inline constexpr u32 kPrepChunkSlots = 16;
+inline constexpr u32 kPrepNumChunks = kPrepCapacity / kPrepChunkSlots; // 8192 chunks
 
 struct SlotChunk {
     u32 first_slot = 0;
@@ -70,10 +70,13 @@ struct PrepChunkPool {
             return false;
         }
         const u32 start = cursor.fetch_add(1, std::memory_order_relaxed);
+        // One frontier snapshot per reservation: concurrent retirements show up on the next
+        // call. Reloading this atomic for every probe of a full pool turned one failed
+        // reservation into thousands of loads.
+        const u64 done = completed_tick.load(std::memory_order_acquire);
         for (u32 probe = 0; probe < kPrepNumChunks; ++probe) {
             const u32 c = (start + probe) % kPrepNumChunks;
             u64 t = chunks[c].tick.load(std::memory_order_acquire);
-            const u64 done = completed_tick.load(std::memory_order_acquire);
             if (t != 0 && (t == kRecordingTick || t > done)) {
                 continue;
             }

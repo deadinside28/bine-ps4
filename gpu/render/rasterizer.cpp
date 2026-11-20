@@ -468,8 +468,12 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     scheduler.EndRendering();
     // The written targets are still marked (`is_target`) here: the image table entries the
     // secondary's draws read have to be republished before its commands, and a pass instance
-    // cannot hold the prepare's dispatches.
-    if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() || V2Ready::HasWrittenTargets()) {
+    // cannot hold the prepare's dispatches. A span executing inside a pass that is still open
+    // for this exact state continues prepared attachments; re-running the written-target
+    // publication for the marks PrepareRenderState made for this draw is per-span overhead. The
+    // epoch re-check below still refuses the span when a real table publication moved.
+    if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() ||
+        (!was_rendering_same_pass && V2Ready::HasWrittenTargets())) {
         // PreparePass returns whether it emitted a coarse barrier (or updated the page table),
         // not whether the tables are ready; a republished written target that needed no layout
         // transition returns false while the span may still run. The epoch re-check below is the

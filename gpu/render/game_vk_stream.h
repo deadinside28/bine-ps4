@@ -476,7 +476,7 @@ private:
 /// kChunkSlots: a full chunk is completed when the next draw needs room, and only the tail of
 /// the last chunk is given back when the span is published.
 struct SpanSlots {
-    static constexpr u32 kChunkSlots = 32;
+    static constexpr u32 kChunkSlots = kPrepChunkSlots;
     u32 first = 0;
     u32 used = 0;
     bool held = false;

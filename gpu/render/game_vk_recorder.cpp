@@ -26,6 +26,7 @@
 #include "shader/abi_v2/ready.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
+#include "vulkan/timeline.h"
 
 namespace Vulkan::GameVkDirect {
 namespace {
@@ -38,6 +39,22 @@ struct ReturnedCmd {
     vk::CommandBuffer cmd{};
     u64 retire_tick = 0;
 };
+
+/// Why an open span was closed: the breakdown Report prints tells a recording bottleneck (many
+/// rejected draws) from normal pass bookkeeping.
+enum class CloseReason : u8 {
+    BreaksOp,
+    BreaksReg,
+    DrawReject,
+    EnvChange,
+    Submit,
+    CloseHook,
+    Rollover,
+    ClearState,
+    Other
+};
+
+inline constexpr u32 kCloseReasonCount = 9;
 
 struct SpanBucket {
     std::mutex mutex;
@@ -71,6 +88,7 @@ struct Counters {
     std::atomic<u64> exec_epoch{0};
     std::atomic<u64> exec_formats{0};
     std::atomic<u64> exec_other{0};
+    std::array<std::atomic<u64>, kCloseReasonCount> close_reasons{};
 
     void Reset() {
         observed_draws.store(0, std::memory_order_relaxed);
@@ -97,6 +115,9 @@ struct Counters {
         exec_epoch.store(0, std::memory_order_relaxed);
         exec_formats.store(0, std::memory_order_relaxed);
         exec_other.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& reason : close_reasons) {
+            reason.store(0, std::memory_order_relaxed);
+        }
     }
 };
 
@@ -185,22 +206,43 @@ void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept {
     ctx.returned.push_back(entry);
 }
 
-/// Owning game thread: recycles the secondaries the GPU is done with into the free list.
+/// Owning game thread: recycles the secondaries the GPU is done with into the free list. The
+/// sweep reads the known timeline tick (no driver call); only when that leaves the free list
+/// empty does it ask the driver once for the GPU's progress. `IsFree`/`erase` per entry would be
+/// an ioctl and a quadratic shift on every returned buffer.
 void DrainReturned(GameThreadCtx& ctx) noexcept {
     std::scoped_lock lock{ctx.return_mutex};
-    for (auto it = ctx.returned.begin(); it != ctx.returned.end();) {
-        // A non-zero tick is a submission: the buffer may be re-recorded only after it finished.
-        if (it->retire_tick != 0 &&
-            (g_scheduler == nullptr || !g_scheduler->IsFree(it->retire_tick))) {
-            ++it;
-            continue;
+    if (ctx.returned.empty()) {
+        return;
+    }
+    Semaphore* const sem = g_scheduler != nullptr ? g_scheduler->GetWorkSemaphore() : nullptr;
+    const auto drain_up_to = [&](u64 done) {
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < ctx.returned.size(); ++i) {
+            const ReturnedCmd& entry = ctx.returned[i];
+            if (entry.retire_tick == 0 || (sem != nullptr && entry.retire_tick <= done)) {
+                ctx.free_cmds.push_back(entry.cmd);
+            } else {
+                ctx.returned[keep++] = entry;
+            }
         }
-        ctx.free_cmds.push_back(it->cmd);
-        it = ctx.returned.erase(it);
+        ctx.returned.resize(keep);
+    };
+    drain_up_to(sem != nullptr ? sem->KnownGpuTick() : 0);
+    if (ctx.free_cmds.empty() && !ctx.returned.empty() && sem != nullptr) {
+        sem->Refresh();
+        drain_up_to(sem->KnownGpuTick());
     }
 }
 
 vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept {
+    // The common case: a recycled buffer is already waiting. Draining here would lock and read
+    // the timeline on every span even though nothing is needed.
+    if (!ctx.free_cmds.empty()) {
+        const vk::CommandBuffer cmd = ctx.free_cmds.back();
+        ctx.free_cmds.pop_back();
+        return cmd;
+    }
     DrainReturned(ctx);
     if (!ctx.free_cmds.empty()) {
         const vk::CommandBuffer cmd = ctx.free_cmds.back();
@@ -337,7 +379,10 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
     ctx.build = {};
 }
 
-void CloseSpan(GameThreadCtx& ctx) noexcept {
+void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept {
+    if (ctx.build.open && ctx.build.span.draws != 0) {
+        g_count.close_reasons[u32(reason)].fetch_add(1, std::memory_order_relaxed);
+    }
     PublishBuild(ctx);
 }
 
@@ -855,7 +900,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             span.gpu_mem_valid_version !=
                 (g_gpu_memory != nullptr ? g_gpu_memory->ValidVersion() : 0) ||
             span.gpu_write_seq != (g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0)) {
-            CloseSpan(ctx);
+            CloseSpan(ctx, CloseReason::EnvChange);
         }
     }
     if (!ctx.build.open) {
@@ -867,7 +912,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     u32 slot = 0;
     if (!ReserveSlot(ctx, slot)) {
         ReportDrawReject("limit", nullptr, stream, pub);
-        CloseSpan(ctx);
+        CloseSpan(ctx, CloseReason::DrawReject);
         return false;
     }
 
@@ -875,12 +920,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     if (indexed && !ResolveIndex(*effective, op, index_offset, index)) {
         g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("index", nullptr, stream, pub);
-        CloseSpan(ctx);
+        CloseSpan(ctx, CloseReason::DrawReject);
         return false;
     }
 
     if (!BeginSecondary(ctx)) {
-        CloseSpan(ctx);
+        CloseSpan(ctx, CloseReason::DrawReject);
         return false;
     }
     vk::CommandBuffer cmd = ctx.build.cmdbuf;
@@ -888,7 +933,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
 
     Shader::AbiV2::ReadyGpuPrepInput* input = InputPtr(slot);
     if (input == nullptr) {
-        CloseSpan(ctx);
+        CloseSpan(ctx, CloseReason::DrawReject);
         return false;
     }
     std::memset(input, 0, sizeof(*input));
@@ -1009,7 +1054,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
                   u32 body_words) noexcept {
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
     if (op == BbCp::Op::ClearState) {
-        CloseSpan(ctx);
+        CloseSpan(ctx, CloseReason::ClearState);
         ApplyToShadow(stream, packet, body_words, op);
         return true;
     }
@@ -1021,11 +1066,11 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         if ((packet[0] & 1) != 0) {
             // A predicated draw: the command processor may skip it, so a secondary that always
             // draws cannot stand in for it.
-            CloseSpan(ctx);
+            CloseSpan(ctx, CloseReason::DrawReject);
             return true;
         }
         if (!RecordDraw(ctx, packet, body_words, packet_addr)) {
-            CloseSpan(ctx);
+            CloseSpan(ctx, CloseReason::DrawReject);
         } else if (ctx.build.open) {
             for (const u32 word : ctx.packet_words) {
                 ctx.build.delta.RecordWrite(word, stream.shadow.reg_array[word]);
@@ -1039,7 +1084,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         return true;
     }
     if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words)) {
-        CloseSpan(ctx);
+        CloseSpan(ctx, CloseReason::BreaksOp);
     }
     ctx.packet_words.clear();
     ApplyToShadow(stream, packet, body_words, op, &ctx.packet_words);
@@ -1078,7 +1123,7 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
         // A jump backward (a rewind) or the first packet of a fresh stream: the packets in
         // between are unknown. The shadow stays (a persistent context), the executor's hashes
         // decide whether a span built from it may run.
-        CloseSpan(ctx);
+        CloseSpan(ctx, CloseReason::Rollover);
         stream.walk_cursor = cmdptr;
         return;
     }
@@ -1108,7 +1153,7 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
                 // continuing secondary; only a real target/mask change does.
                 if (ctx.build.open && InPassRange(index) &&
                     (!stream.Has(index) || stream.shadow.reg_array[index] != *value)) {
-                    CloseSpan(ctx);
+                    CloseSpan(ctx, CloseReason::BreaksReg);
                 }
                 stream.shadow.reg_array[index] = *value;
                 stream.MarkKnown(index, 1);
@@ -1346,7 +1391,7 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
     DcbStream* stream = ctx.streams.active;
     if (stream != nullptr && stream->dcb == dcb_ptr) {
         if (beginptr != 0 && stream->walk_begin != beginptr) {
-            CloseSpan(ctx);
+            CloseSpan(ctx, CloseReason::Rollover);
             if (carry && stream->shadow.vs_program.Address<u64>() != 0) {
                 AdvanceStreamChunk(*stream, beginptr, endptr, cmdptr);
             } else {
@@ -1358,7 +1403,7 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
         }
         return *stream;
     }
-    CloseSpan(ctx);
+    CloseSpan(ctx, CloseReason::Other);
     bool created = false;
     stream = ctx.streams.Select(dcb_ptr, &created);
     if (!created && stream->shadow.vs_program.Address<u64>() != 0 &&
@@ -1406,7 +1451,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
             continue;
         }
         if (stream != ctx.streams.active) {
-            CloseSpan(ctx);
+            CloseSpan(ctx, CloseReason::Other);
             ctx.streams.Select(stream->dcb);
         }
         return stream;
@@ -1423,7 +1468,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
             continue;
         }
         if (stream != ctx.streams.active) {
-            CloseSpan(ctx);
+            CloseSpan(ctx, CloseReason::Other);
             ctx.streams.Select(stream->dcb);
         }
         return stream;
@@ -1441,7 +1486,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     if (carry_shadow) {
         prev->last_use = ++ctx.streams.use_seq;
     }
-    CloseSpan(ctx);
+    CloseSpan(ctx, CloseReason::Other);
     bool created = false;
     const u64 imported_key = kImportedStreamKeyBase | ((ptr >> 20) & 0xFFFFFFFFFFFFull);
     DcbStream* const stream = ctx.streams.Select(imported_key, &created);
@@ -1512,7 +1557,7 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
         // A chunk rollover or a jump into the buffer keeps the stream's shadow; only the walk
         // state restarts. Never switch `active` away from another DCB's open span.
         if (s == active) {
-            CloseSpan(*ctx);
+            CloseSpan(*ctx, CloseReason::Rollover);
         }
         AdvanceStreamChunk(*s, beginptr, endptr, cmdptr);
     } else {
@@ -1569,13 +1614,13 @@ void CloseDcbSpan(u64 dcb_ptr) {
     u64 beginptr = 0, endptr = 0, cmdptr = 0;
     if (!ReadDcb(dcb_ptr, beginptr, endptr, cmdptr)) {
         if (ctx->streams.active != nullptr && ctx->streams.active->dcb == dcb_ptr) {
-            CloseSpan(*ctx);
+            CloseSpan(*ctx, CloseReason::CloseHook);
         }
         return;
     }
     (void)PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
     WalkTo(*ctx, cmdptr);
-    CloseSpan(*ctx);
+    CloseSpan(*ctx, CloseReason::CloseHook);
 }
 
 void CloseAddrSpan(const u32* cmdbuf) {
@@ -1587,7 +1632,7 @@ void CloseAddrSpan(const u32* cmdbuf) {
         return;
     }
     WalkTo(*ctx, reinterpret_cast<u64>(cmdbuf));
-    CloseSpan(*ctx);
+    CloseSpan(*ctx, CloseReason::CloseHook);
 }
 
 void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
@@ -1620,7 +1665,7 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
         stream = ctx->streams.active;
     }
     if (ctx->streams.active != nullptr && ctx->streams.active != stream) {
-        CloseSpan(*ctx);
+        CloseSpan(*ctx, CloseReason::Submit);
     }
     if (stream != nullptr) {
         ctx->streams.active = stream;
@@ -1629,7 +1674,7 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     if (guest_dcb_addr != 0 && dwords != 0 && stream != nullptr) {
         WalkTo(*ctx, guest_dcb_addr + u64(dwords) * 4);
     }
-    CloseSpan(*ctx);
+    CloseSpan(*ctx, CloseReason::Submit);
     if (stream != nullptr) {
         // A reused buffer starts over with a clean walk state; the register shadow persists
         // across submissions, but nothing of the old range or its known words survives.
@@ -1803,6 +1848,18 @@ void Report() noexcept {
                 (unsigned long long)g_count.exec_formats.exchange(0),
                 (unsigned long long)g_count.exec_other.exchange(0),
                 (unsigned long long)exec_total);
+    std::printf("Game VK direct span closes: breaks_op %llu, breaks_reg %llu, draw_reject %llu, "
+                "env %llu, submit %llu, close_hook %llu, rollover %llu, clear_state %llu, "
+                "other %llu\n",
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::BreaksOp)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::BreaksReg)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::DrawReject)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::EnvChange)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::Submit)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::CloseHook)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::Rollover)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::ClearState)].exchange(0),
+                (unsigned long long)g_count.close_reasons[u32(CloseReason::Other)].exchange(0));
 }
 
 void NoteExecuteReject(ExecuteReject reason) noexcept {
@@ -1872,19 +1929,41 @@ void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn
         return;
     }
     const bool is_static = std::strcmp(kind, "static") == 0;
-    static std::atomic<u32> printed_static{0};
-    static std::atomic<u32> printed_dynamic{0};
-    std::atomic<u32>& printed = is_static ? printed_static : printed_dynamic;
+    // Single-draw boot rejects and the bridge's multi-draw rejects must not share a budget: the
+    // early ones would otherwise hide why a large span was refused.
+    static std::atomic<u32> printed_static_single{0};
+    static std::atomic<u32> printed_static_multi{0};
+    static std::atomic<u32> printed_dynamic_single{0};
+    static std::atomic<u32> printed_dynamic_multi{0};
+    std::atomic<u32>& printed =
+        span.draws >= 2
+            ? (is_static ? printed_static_multi : printed_dynamic_multi)
+            : (is_static ? printed_static_single : printed_dynamic_single);
     if (printed.fetch_add(1, std::memory_order_relaxed) >= 4) {
         return;
     }
     // The first word of the published snapshot the live register file disagrees with: a static
     // reject means a baked-in register moved, a dynamic one a state the draw emits itself.
+    // Double-buffered target addresses and views differ between frames by design and would hide
+    // the register that made the hash diverge.
+    const auto is_target_word = [](u32 at) {
+        if (at == 0xA005 || (at >= 0xA012 && at <= 0xA015)) {
+            return true;
+        }
+        if (at >= 0xA318 && at < 0xA390) {
+            const u32 offset = (at - 0xA318) % 15;
+            return offset != 4 && offset != 5; // keep INFO and ATTRIB
+        }
+        return false;
+    };
     u32 word = 0, expected_word = 0, live_word = 0;
     bool found = false;
     if (span.published != nullptr) {
         for (const SnapshotRange& range : kSnapshotRanges) {
             for (u32 at = range.first; at < range.last; ++at) {
+                if (is_target_word(at)) {
+                    continue;
+                }
                 const s32 slot = SnapshotSlotForWord(at);
                 if (slot < 0) {
                     continue;
@@ -1913,7 +1992,8 @@ void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn
                     (unsigned long long)expected_hash, (unsigned long long)live_hash);
     } else {
         std::printf("Game VK direct report: execute reject %s hash: draws %u, vs %#llx ps %#llx "
-                    "prim %#x, no snapshot word differs, expected hash %#llx live %#llx\n",
+                    "prim %#x, no non-target snapshot word differs, expected hash %#llx live "
+                    "%#llx\n",
                     kind, span.draws,
                     (unsigned long long)live_regs.vs_program.Address<u64>(),
                     (unsigned long long)live_regs.ps_program.Address<u64>(),
