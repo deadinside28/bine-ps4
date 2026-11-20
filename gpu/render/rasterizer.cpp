@@ -412,9 +412,14 @@ void Rasterizer::FlushPendingGameVkSpans() {
         all_chunks.insert(all_chunks.end(), span.slot_chunks.begin(), span.slot_chunks.end());
         secondaries.push_back(span.secondary_cmdbuf);
     }
-    // The prep rows every secondary's draws read, built by one dispatch for the whole run (a
-    // dispatch may not sit inside a render pass).
-    scheduler.Record([chunks = std::move(all_chunks),
+    // Adjacent 16-slot chunks become one contiguous run: one dispatch per run instead of one per
+    // chunk. The tracker below still sees the original chunks, so slots are retired per chunk.
+    std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
+    GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
+    const u32 dispatch_count = u32(coalesced_chunks.size());
+    // The prep rows every secondary's draws read, built by one dispatch per run for the whole
+    // batch (a dispatch may not sit inside a render pass).
+    scheduler.Record([chunks = std::move(coalesced_chunks),
                       ready_set = batch.set2](vk::CommandBuffer cmdbuf) {
         GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
     });
@@ -427,7 +432,7 @@ void Rasterizer::FlushPendingGameVkSpans() {
         }
         GameVkDirect::RecycleSecondary(span.owner, span.secondary_cmdbuf, tick);
     }
-    GameVkDirect::NoteBatchFlushed(u32(batch.spans.size()), batch.total_chunks);
+    GameVkDirect::NoteBatchFlushed(u32(batch.spans.size()), batch.total_chunks, dispatch_count);
     GameVkDirect::RetireCompleted(scheduler);
 }
 
@@ -462,8 +467,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (pending_game_vk.active) {
         const bool joins =
             GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
-            pending_game_vk.spans.size() < 64 &&
-            pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 128 &&
+            pending_game_vk.spans.size() < 128 &&
+            pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512 &&
             span.formats_hash == pending_game_vk.formats_hash &&
             GameVkDirect::SameRenderingFormats(span.formats, pending_game_vk.formats) &&
             span.recorded_cpass.scene_size == pending_game_vk.scene_size &&
