@@ -254,6 +254,9 @@ public:
     bool IsOcclusionQueryPrecise() const {
         return features.occlusionQueryPrecise;
     }
+    bool IsInheritedQueriesSupported() const {
+        return features.inheritedQueries;
+    }
     bool IsGeometryStageSupported() const {
         return features.geometryShader;
     }

@@ -252,7 +252,10 @@ struct DynamicDeviceCaps {
     bool dynamic_vertex_input = false;
     bool list_restart = false;
     bool patch_list_restart = false;
+    bool inherited_queries = false;
+    bool occlusion_query_precise = false;
 };
+static_assert(sizeof(DynamicDeviceCaps) == 16, "no padding bytes in DynamicDeviceCaps");
 
 void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
                       const float target_scale[2], const DynamicDeviceCaps& caps,

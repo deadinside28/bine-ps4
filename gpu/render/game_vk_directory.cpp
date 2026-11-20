@@ -36,6 +36,10 @@ inline u64 KeyHash(u64 vs, u64 ps, u64 static_hash) noexcept {
 /// dynamic state. The first publication already carries the recording thread's state; shadow
 /// cascades and other double-buffered state would otherwise re-allocate one object per draw.
 constexpr u32 kSnapshotRefreshLimit = 4;
+/// The adaptive refresh budget of one exact key at runtime (NoteDynamicMismatch).
+constexpr u32 kMajorityRefreshLimit = 32;
+/// A dominant mismatch must have served this many draws before its snapshot replaces the entry.
+constexpr u64 kMajorityMissDraws = 64;
 
 struct EntrySlot {
     std::atomic<u64> key{0}; ///< 0: never used; else KeyHash + 1
@@ -45,6 +49,12 @@ struct EntrySlot {
     std::atomic<const PublishedPipeline*> value{nullptr};
     /// Bounded replacements of an eligible entry (see kSnapshotRefreshLimit); 0 for the first.
     std::atomic<u32> snapshot_updates{0};
+    /// Adaptive (majority-mismatch) refreshes of this key (kMajorityRefreshLimit).
+    std::atomic<u32> majority_updates{0};
+    /// Hash of the dynamic state that keeps mismatching, and the draw counts on both sides.
+    std::atomic<u64> miss_dynamic_hash{0};
+    std::atomic<u64> miss_draws{0};
+    std::atomic<u64> hit_draws{0};
 };
 
 struct TemplateSlot {
@@ -83,6 +93,52 @@ Me& State() {
     return me;
 }
 
+/// Finds the exact slot of `(vs, ps, statics)` without taking a lock; null when absent.
+EntrySlot* FindEntrySlot(Me& me, u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash) noexcept {
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash);
+    u32 index = u32(key) & (kDirectorySlots - 1);
+    for (u32 probe = 0; probe < kDirectorySlots;
+         ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
+        EntrySlot& slot = me.entries[index];
+        const u64 seen = slot.key.load(std::memory_order_acquire);
+        if (seen == 0) {
+            return nullptr;
+        }
+        if (seen == key + 1 && slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
+            slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
+            slot.statics.load(std::memory_order_relaxed) == static_regs_hash) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+/// Points every template variant that names `from` at `to` (the publication path and the
+/// adaptive refresh must leave the template table coherent with the exact table).
+void ReplaceTemplateVariant(Me& me, const PublishedPipeline& from,
+                            const PublishedPipeline* to) noexcept {
+    const u64 template_key = Mix(from.vs_pgm_addr, from.ps_pgm_addr);
+    u32 at = u32(template_key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots;
+         ++probe, at = (at + 1) & (kTemplateSlots - 1)) {
+        TemplateSlot& tslot = me.templates[at];
+        if (tslot.used.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
+        if (tslot.vs.load(std::memory_order_relaxed) != from.vs_pgm_addr ||
+            tslot.ps.load(std::memory_order_relaxed) != from.ps_pgm_addr) {
+            continue;
+        }
+        const u32 count = tslot.variant_count.load(std::memory_order_acquire);
+        for (u32 i = 0; i < count; ++i) {
+            if (tslot.variants[i].load(std::memory_order_relaxed) == &from) {
+                tslot.variants[i].store(to, std::memory_order_release);
+            }
+        }
+        return;
+    }
+}
+
 } // namespace
 
 void Initialize() noexcept {
@@ -105,6 +161,10 @@ void Shutdown() noexcept {
     for (auto& slot : me.entries) {
         slot.value.store(nullptr, std::memory_order_release);
         slot.snapshot_updates.store(0, std::memory_order_release);
+        slot.majority_updates.store(0, std::memory_order_release);
+        slot.miss_dynamic_hash.store(0, std::memory_order_release);
+        slot.miss_draws.store(0, std::memory_order_release);
+        slot.hit_draws.store(0, std::memory_order_release);
         slot.key.store(0, std::memory_order_release);
     }
     for (auto& slot : me.templates) {
@@ -123,6 +183,26 @@ void PublishPassEnv(const PassEnv& env) noexcept {
     std::memcpy(words.data(), &env, sizeof(env));
     Me& me = State();
     EnvSlot& slot = me.env;
+    // Unchanged environments are the common case (one publication per draw): compare the
+    // payload against the committed one without taking the writer's mutex. The acquire fence
+    // keeps the payload loads above the sequence re-check; a writer that starts after the
+    // first read only has to publish once, and the existing payload matches again.
+    const u64 s = slot.seq.load(std::memory_order_acquire);
+    if (s != 0 && (s & 1) == 0) {
+        bool same = true;
+        for (u32 i = 0; i < kPassEnvWords; ++i) {
+            if (slot.words[i].load(std::memory_order_relaxed) != words[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_relaxed) == s) {
+                return;
+            }
+        }
+    }
     // Seqlock: the odd sequence publishes the payload, the even one commits it. The fences pair
     // with the reader's acquire fence, so a payload read that observes an unchanged sequence is
     // the one the writer stored. DrawRecord runs on recording workers, so the writers take a
@@ -186,6 +266,11 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             slot.ps.store(raw->ps_pgm_addr, std::memory_order_relaxed);
             slot.statics.store(raw->static_regs_hash, std::memory_order_relaxed);
             slot.value.store(raw, std::memory_order_relaxed);
+            slot.snapshot_updates.store(0, std::memory_order_relaxed);
+            slot.majority_updates.store(0, std::memory_order_relaxed);
+            slot.miss_dynamic_hash.store(0, std::memory_order_relaxed);
+            slot.miss_draws.store(0, std::memory_order_relaxed);
+            slot.hit_draws.store(0, std::memory_order_relaxed);
             me.storage.push_back(std::move(entry));
             slot.key.store(key + 1, std::memory_order_release);
             me.published.fetch_add(1, std::memory_order_relaxed);
@@ -216,26 +301,11 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
                 // stale copy.
                 me.storage.push_back(std::move(entry));
                 slot.value.store(raw, std::memory_order_release);
-                const u64 template_key = Mix(raw->vs_pgm_addr, raw->ps_pgm_addr);
-                u32 at = u32(template_key) & (kTemplateSlots - 1);
-                for (u32 probe = 0; probe < kTemplateSlots; ++probe,
-                     at = (at + 1) & (kTemplateSlots - 1)) {
-                    TemplateSlot& tslot = me.templates[at];
-                    if (tslot.used.load(std::memory_order_relaxed) == 0) {
-                        break;
-                    }
-                    if (tslot.vs.load(std::memory_order_relaxed) != raw->vs_pgm_addr ||
-                        tslot.ps.load(std::memory_order_relaxed) != raw->ps_pgm_addr) {
-                        continue;
-                    }
-                    const u32 count = tslot.variant_count.load(std::memory_order_acquire);
-                    for (u32 i = 0; i < count; ++i) {
-                        if (tslot.variants[i].load(std::memory_order_relaxed) == existing) {
-                            tslot.variants[i].store(raw, std::memory_order_release);
-                        }
-                    }
-                    break;
-                }
+                slot.majority_updates.store(0, std::memory_order_relaxed);
+                slot.miss_dynamic_hash.store(0, std::memory_order_relaxed);
+                slot.miss_draws.store(0, std::memory_order_relaxed);
+                slot.hit_draws.store(0, std::memory_order_relaxed);
+                ReplaceTemplateVariant(me, *existing, raw);
                 return;
             }
             return; // already published (or the refresh budget is spent); the copy is dropped
@@ -329,10 +399,13 @@ bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
             slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == static_regs_hash) {
             const PublishedPipeline* const value = slot.value.load(std::memory_order_acquire);
-            return value != nullptr && value->eligible &&
-                   (value->dynamic_base_hash == dynamic_base_hash ||
-                    slot.snapshot_updates.load(std::memory_order_acquire) >=
-                        kSnapshotRefreshLimit);
+            if (value == nullptr || !value->eligible) {
+                return false;
+            }
+            value->use_hits.fetch_add(1, std::memory_order_relaxed);
+            return value->dynamic_base_hash == dynamic_base_hash ||
+                   slot.snapshot_updates.load(std::memory_order_acquire) >=
+                       kSnapshotRefreshLimit;
         }
     }
     return false;
@@ -397,6 +470,82 @@ u32 FindCandidates(u64 vs_pgm_addr, u64 ps_pgm_addr,
         return count;
     }
     return 0;
+}
+
+void NoteDynamicHit(const PublishedPipeline& entry, u32 draws) noexcept {
+    if (draws == 0) {
+        return;
+    }
+    entry.use_hits.fetch_add(draws, std::memory_order_relaxed);
+    Me& me = State();
+    EntrySlot* const slot =
+        FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.static_regs_hash);
+    if (slot == nullptr) {
+        return;
+    }
+    if (slot->value.load(std::memory_order_acquire) == &entry) {
+        slot->hit_draws.fetch_add(draws, std::memory_order_relaxed);
+    }
+}
+
+void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_regs,
+                         u64 live_dynamic_hash, u32 draws) noexcept {
+    if (draws == 0 || !entry.eligible) {
+        return;
+    }
+    Me& me = State();
+    EntrySlot* const slot =
+        FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.static_regs_hash);
+    if (slot == nullptr || slot->value.load(std::memory_order_acquire) != &entry ||
+        slot->majority_updates.load(std::memory_order_relaxed) >= kMajorityRefreshLimit) {
+        return;
+    }
+    // One GPU thread at a time mismatches, but atomics keep the counters well defined if an
+    // inline fallback ever lands on another thread.
+    if (slot->miss_dynamic_hash.load(std::memory_order_relaxed) == live_dynamic_hash) {
+        slot->miss_draws.fetch_add(draws, std::memory_order_relaxed);
+    } else {
+        slot->miss_dynamic_hash.store(live_dynamic_hash, std::memory_order_relaxed);
+        slot->miss_draws.store(draws, std::memory_order_relaxed);
+    }
+    const u64 miss = slot->miss_draws.load(std::memory_order_relaxed);
+    if (miss < kMajorityMissDraws || miss <= slot->hit_draws.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::scoped_lock lock{me.publish_mutex};
+    if (slot->value.load(std::memory_order_acquire) != &entry ||
+        slot->majority_updates.load(std::memory_order_relaxed) >= kMajorityRefreshLimit) {
+        return;
+    }
+    auto copy = std::make_unique<PublishedPipeline>();
+    copy->handle = entry.handle;
+    copy->pipeline = entry.pipeline;
+    copy->plan_id = entry.plan_id;
+    copy->multistage = entry.multistage;
+    copy->eligible = entry.eligible;
+    copy->ineligible_flags = entry.ineligible_flags;
+    copy->formats = entry.formats;
+    copy->formats_hash = entry.formats_hash;
+    copy->static_regs_hash = entry.static_regs_hash;
+    copy->plain_static_hash = entry.plain_static_hash;
+    copy->inherited_state_hash = HashInheritedPassState(live_regs);
+    copy->prim_topology = entry.prim_topology;
+    copy->vgt_shader_stages_en = entry.vgt_shader_stages_en;
+    copy->vs_pgm_addr = entry.vs_pgm_addr;
+    copy->ps_pgm_addr = entry.ps_pgm_addr;
+    copy->write_masks = entry.write_masks;
+    copy->use_hits.store(entry.use_hits.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+    copy->dynamic_base_hash = live_dynamic_hash;
+    CaptureRegSnapshot(live_regs, copy->snapshot);
+    PublishedPipeline* const raw = copy.get();
+    me.storage.push_back(std::move(copy));
+    slot->value.store(raw, std::memory_order_release);
+    ReplaceTemplateVariant(me, entry, raw);
+    slot->majority_updates.fetch_add(1, std::memory_order_relaxed);
+    slot->miss_draws.store(0, std::memory_order_relaxed);
+    slot->hit_draws.store(0, std::memory_order_relaxed);
+    slot->miss_dynamic_hash.store(0, std::memory_order_relaxed);
 }
 
 DirectoryCounters GetDirectoryCounters() noexcept {

@@ -1213,6 +1213,80 @@ void TestDirectoryBoundedSnapshotRefresh() {
     GVK::Shutdown();
 }
 
+/// Path B prefers the variant that served the most draws when scores tie, and a dominant
+/// dynamic-state mismatch replaces a published snapshot at runtime (bounded per key).
+void TestDirectoryDominanceAndDynamicRefresh() {
+    GVK::Initialize();
+    constexpr u64 vs = 0x81000;
+    constexpr u64 ps = 0x82000;
+    constexpr u64 statics = 0x91;
+    auto first = MakeEntry(vs, ps, statics, 0x92, 0x93, 0x94, 0x95, true);
+    first->plan_id = 7;
+    const GVK::PublishedPipeline* const first_raw = first.get();
+    GVK::PublishPipeline(std::move(first));
+
+    const u64 base_hits = first_raw->use_hits.load();
+    GVK::NoteDynamicHit(*first_raw, 0);
+    Check(first_raw->use_hits.load() == base_hits, "a zero-draw hit changes nothing");
+    GVK::NoteDynamicHit(*first_raw, 5);
+    Check(first_raw->use_hits.load() == base_hits + 5, "a hit adds its draw count");
+
+    Gcn::Regs regs;
+    regs.SetDefaults();
+
+    // Below the dominance threshold the recorded snapshot stays.
+    GVK::NoteDynamicMismatch(*first_raw, regs, 0x2000, 63);
+    Check(GVK::FindPipeline(vs, ps, statics) == first_raw,
+          "a mismatch below 64 draws keeps the snapshot");
+    // Reaching 64 draws of one state (more than the entry's hits) replaces it.
+    GVK::NoteDynamicMismatch(*first_raw, regs, 0x2000, 1);
+    const GVK::PublishedPipeline* const refreshed = GVK::FindPipeline(vs, ps, statics);
+    Check(refreshed != nullptr && refreshed != first_raw,
+          "a dominant mismatch refreshes the exact entry");
+    Check(refreshed != nullptr && refreshed->dynamic_base_hash == 0x2000,
+          "the refreshed entry names the dominant dynamic state");
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
+    Check(GVK::FindCandidates(vs, ps, candidates) == 1 && candidates[0] == refreshed,
+          "the refresh updates the template variant");
+    Check(refreshed != nullptr && refreshed->use_hits.load() == first_raw->use_hits.load(),
+          "the refresh keeps the hit count");
+
+    // The adaptive budget is 32 refreshes per key: the 33rd dominant state is ignored.
+    for (u32 i = 0; i < 31; ++i) {
+        const GVK::PublishedPipeline* const before = GVK::FindPipeline(vs, ps, statics);
+        GVK::NoteDynamicMismatch(*before, regs, 0x3000 + i, 64);
+        Check(GVK::FindPipeline(vs, ps, statics) != before,
+              "another dominant state refreshes until the budget is spent");
+    }
+    const GVK::PublishedPipeline* const last = GVK::FindPipeline(vs, ps, statics);
+    Check(last != nullptr && last->dynamic_base_hash == 0x3000 + 30,
+          "the last budgeted refresh names its dynamic state");
+    GVK::NoteDynamicMismatch(*last, regs, 0x9999, 512);
+    Check(GVK::FindPipeline(vs, ps, statics) == last,
+          "a mismatch past kMajorityRefreshLimit leaves the entry");
+
+    // A repeated identical PassEnv takes the lock-free fast path; an update still lands.
+    GVK::PassEnv env{};
+    env.table_epoch = 0x11;
+    env.scene_size = 0x2D0;
+    env.caps.inherited_queries = true;
+    GVK::PublishPassEnv(env);
+    GVK::PassEnv read{};
+    Check(GVK::ReadPassEnv(read) && read.table_epoch == 0x11,
+          "the first environment is readable");
+    GVK::PublishPassEnv(env);
+    GVK::PassEnv read_same{};
+    Check(GVK::ReadPassEnv(read_same) && read_same.table_epoch == 0x11 &&
+              read_same.caps.inherited_queries,
+          "an identical environment stays readable through the fast path");
+    env.table_epoch = 0x12;
+    GVK::PublishPassEnv(env);
+    GVK::PassEnv read_new{};
+    Check(GVK::ReadPassEnv(read_new) && read_new.table_epoch == 0x12,
+          "an updated environment is published");
+    GVK::Shutdown();
+}
+
 /// A DCB chunk rollover advances the walk state and keeps the shadow, but drops the format hints
 /// that described the old chunk; the table's no-activate creation must not move the active
 /// stream.
@@ -1663,6 +1737,7 @@ int main() {
     TestSpanPacketHashing();
     TestDirectoryUpgradeIneligible();
     TestDirectoryBoundedSnapshotRefresh();
+    TestDirectoryDominanceAndDynamicRefresh();
     TestDcbStreamPreserveShadowOnRollover();
     TestPrepChunkPool();
     TestPrepArenaWithoutDevice();

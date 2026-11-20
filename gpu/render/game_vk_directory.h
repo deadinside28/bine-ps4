@@ -60,6 +60,10 @@ struct PublishedPipeline {
     /// The colour write masks the pipeline was compiled with (the dynamic state its layout
     /// carries); the recorder emits them with the rest of the dynamic state.
     std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> write_masks{};
+    /// Draws this variant served since publication (and the increments of HasStableEntry):
+    /// Path B breaks equal scores by it, and the adaptive refresh compares it with the
+    /// dominant mismatch's draw count. Mutable: readers update it through a const pointer.
+    mutable std::atomic<u64> use_hits{0};
 };
 
 /// Set 1/Set 2, table epoch and push layout read by a recording thread. Written whole by the
@@ -77,6 +81,9 @@ struct PassEnv {
     u32 ui_motion_param = 0; ///< UiComposition::EdgeParam of the open pass (0: none)
     float target_scale[2] = {1.0f, 1.0f};
     bool jitter_zero = true;
+    /// Explicit padding: PublishPassEnv compares the whole struct word by word, so every byte
+    /// must have a defined value.
+    u8 reserved[3]{};
     u64 invalidation_epoch = 0;
     DynamicDeviceCaps caps{};
 };
@@ -109,6 +116,15 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry);
 [[nodiscard]] u32 FindCandidates(
     u64 vs_pgm_addr, u64 ps_pgm_addr,
     std::array<const PublishedPipeline*, kMaxTemplateVariants>& out) noexcept;
+
+/// Records `draws` draws served by `entry` (and its directory slot) so Path B can prefer the
+/// dominant variant and the adaptive refresh can compare hits with mismatches. Lock-free.
+void NoteDynamicHit(const PublishedPipeline& entry, u32 draws) noexcept;
+/// Records `draws` draws whose live dynamic state differs from `entry`'s snapshot; when one
+/// mismatch hash dominates the entry's hits, republishes the entry with `live_regs`' snapshot
+/// (bounded by kMajorityRefreshLimit). GPU thread.
+void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_regs,
+                         u64 live_dynamic_hash, u32 draws) noexcept;
 
 /// Statistics.
 struct DirectoryCounters {
