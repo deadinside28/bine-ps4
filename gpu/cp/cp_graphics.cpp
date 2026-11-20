@@ -524,8 +524,8 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             if (span_op == Op::DrawIndex2 || span_op == Op::DrawIndexOffset2 ||
                 span_op == Op::DrawIndexAuto) {
                 Vulkan::GameVkDirect::RecordedSpan span;
-                if (Vulkan::GameVkDirect::TryTakeSpan(GuestPacket(level, level.at),
-                                              u32(level.end - level.at), span)) {
+                if (Vulkan::GameVkDirect::TryTakeSpan(GuestPacket(level, level.at), level.at,
+                                                      u32(level.end - level.at), span)) {
                     if (Vulkan::GameVkDirect::VerifyMode()) {
                         // Run the packets normally and compare the walk's registers with the
                         // delta at the span's end.

@@ -3,6 +3,7 @@
 #include "render/v2_vertex_pull.h"
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -29,11 +30,11 @@ bool Decodable(u32 dfmt, u32 nfmt) {
     default:
         return false;
     }
-    if (nfmt <= 5) {
-        return true;
+    if (nfmt <= 6) {
+        return true; // SNORM_NZ (6) is lowered by spirv_ready_typed.cpp too
     }
     if (nfmt != 7) {
-        return false; // SNORM_NZ, sRGB and the rest keep the vertex input path
+        return false; // sRGB and the rest keep the vertex input path
     }
     // Float data: 32-bit, half, the packed small floats, and the 8-bit "float" passed as uint
     // (RemapNumberFormat). 8_8, 8_8_8_8 and 2_10_10_10 have no float form.
@@ -78,27 +79,55 @@ bool Wanted() {
     return on;
 }
 
+bool CanPull(const Shader::Info& vs, const Shader::Gcn::FetchShaderData& fetch,
+             bool motion_vectors) noexcept {
+    static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+    static std::atomic<u32> printed{0};
+    const auto refuse = [&](const char* why) {
+        if (report && printed.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("Game VK direct report: vertex pull refused (%s): program %#llx, "
+                        "%zu attributes\n",
+                        why, (unsigned long long)vs.pgm_hash, fetch.attributes.size());
+        }
+        return false;
+    };
+    if (!Wanted()) {
+        return false;
+    }
+    if (motion_vectors && !ShaderV2::ReadyMotionWanted()) {
+        return refuse("motion");
+    }
+    if (fetch.attributes.empty()) {
+        return refuse("no_attributes");
+    }
+    for (const auto& attrib : fetch.attributes) {
+        if (attrib.sgpr_base >= 15) {
+            return refuse("sgpr_base");
+        }
+        if (attrib.instance_data > 3) {
+            return refuse("instance_data");
+        }
+        const auto sharp = attrib.GetSharp(vs);
+        if (!Decodable(u32(sharp.data_format), u32(sharp.num_format))) {
+            return refuse("format");
+        }
+    }
+    return true;
+}
+
 bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
                 GcnV2::Spirv::VertexStageInfo& out) {
-    if (!Wanted() || !vs.has_fetch_shader ||
-        (in.motion_vectors && !ShaderV2::ReadyMotionWanted())) {
+    if (!vs.has_fetch_shader) {
         return false;
     }
     const Shader::Gcn::FetchShaderData* fetch = Shader::Gcn::ParseFetchShaderRef(vs);
-    if (fetch == nullptr || fetch->attributes.empty()) {
+    if (fetch == nullptr || !CanPull(vs, *fetch, in.motion_vectors)) {
         return false;
     }
     out = in;
     out.attributes.clear();
     out.pulled.clear();
     for (const auto& attrib : fetch->attributes) {
-        if (attrib.sgpr_base >= 15 || attrib.instance_data > 3) {
-            return false;
-        }
-        const auto sharp = attrib.GetSharp(vs);
-        if (!Decodable(u32(sharp.data_format), u32(sharp.num_format))) {
-            return false;
-        }
         out.pulled.push_back({
             .dest_vgpr = attrib.dest_vgpr,
             .sgpr_base = attrib.sgpr_base,

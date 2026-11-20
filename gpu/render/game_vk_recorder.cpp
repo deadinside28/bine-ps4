@@ -31,8 +31,8 @@ namespace Vulkan::GameVkDirect {
 namespace {
 
 constexpr u32 kChunkSlots = SpanSlots::kChunkSlots;
-constexpr u32 kSpanStripes = 64;
-constexpr u32 kSpansPerStripe = 64;
+constexpr u32 kSpanStripes = 128;
+constexpr u32 kSpansPerStripe = 128;
 
 struct ReturnedCmd {
     vk::CommandBuffer cmd{};
@@ -134,6 +134,12 @@ struct GameThreadCtx {
     /// The DCBs this thread walks; each keeps its own shadow and cursor (heap-allocated).
     DcbStreamTable streams{};
 
+    /// The last DCB range this thread registered through a hooked `dcb.*` call: the fast path of
+    /// ObserveDcbRange (no lookup, no walk when the same call repeats).
+    u64 last_range_dcb = 0;
+    u64 last_range_begin = 0;
+    u64 last_range_end = 0;
+
     struct Build {
         bool open = false;
         RecordedSpan span{};
@@ -143,6 +149,13 @@ struct GameThreadCtx {
         vk::CommandBufferInheritanceRenderingInfo rendering{};
         vk::Pipeline last_pipeline{};
         u64 last_dynamic_hash = 0;
+        /// The pass push constants last emitted into this secondary: a new span starts from its
+        /// recorded block, and a draw whose viewport/scale moved pushes an update.
+        Shader::AbiV2::ReadyCompactPassPush last_cpass{};
+        /// The colour write masks the dynamic state most recently carried (has_last_write_masks:
+        /// dynamic state was emitted at all).
+        std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> last_write_masks{};
+        bool has_last_write_masks = false;
         bool any_draw = false;
         /// The register writes up to the last accepted draw; PublishBuild finalizes it.
         SpanDeltaTracker delta{};
@@ -273,16 +286,26 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         span.secondary_cmdbuf = build.cmdbuf;
         span.owner = &ctx;
         span.publish_frame = g_frame_index.load(std::memory_order_acquire);
+        // The packets are still owned by the guest and have not been submitted yet: hashing them
+        // here is what lets the CPU thread tell a ring buffer's reuse from the span it recorded.
+        if (span.dwords != 0) {
+            const u32* const words = reinterpret_cast<const u32*>(span.start_addr);
+            span.first_word = words[0];
+            span.last_word = words[span.dwords - 1];
+            span.packets_hash = HashPacketDwords(words, span.dwords);
+        }
 
         SpanBucket& bucket = BucketOf(span.start_addr);
         std::scoped_lock lock{bucket.mutex};
         for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
-            if (it->start_addr != span.start_addr) {
+            // Only the same packets replace a span. The same address with other content is a
+            // ring buffer the game already rewrote: the stale span stays until it is evicted,
+            // and TryTakeSpan's digest check never mistakes it for the live one.
+            if (it->start_addr != span.start_addr || it->dwords != span.dwords ||
+                it->packets_hash != span.packets_hash) {
                 ++it;
                 continue;
             }
-            // A re-recorded address replaces the stale span: executing either one would be a
-            // different draw than the command processor is about to walk.
             RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
             for (const SlotChunk& chunk : it->slot_chunks) {
                 DiscardChunk(chunk.first_slot, chunk.count);
@@ -508,6 +531,8 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
     }
     cmd.pushConstants(layout, AllGraphicsStageBits, 0, sizeof(span.recorded_cpass),
                       &span.recorded_cpass);
+    ctx.build.last_cpass = span.recorded_cpass;
+    ctx.build.has_last_write_masks = false;
     ctx.build.cmdbuf = cmd;
     return true;
 }
@@ -607,11 +632,17 @@ void ReportDrawReject(const char* reason, const char* detail, const DcbStream& s
                     stream.written_snapshot_words.size(), int(stream.clear_state_seen),
                     candidates);
     }
+    if (detail != nullptr && std::strcmp(reason, "state") == 0 &&
+        std::strcmp(detail, "programs") == 0) {
+        std::printf("Game VK direct report:   dcb %#llx begin %#llx end %#llx cursor %#llx\n",
+                    (unsigned long long)stream.dcb, (unsigned long long)stream.walk_begin,
+                    (unsigned long long)stream.walk_end, (unsigned long long)stream.walk_cursor);
+    }
     if (pub != nullptr) {
         std::printf("Game VK direct report:   published formats_hash %#llx plan_id %u eligible %d "
-                    "inherited_hash %#llx\n",
+                    "ineligible_flags %#x inherited_hash %#llx\n",
                     (unsigned long long)pub->formats_hash, pub->plan_id, int(pub->eligible),
-                    (unsigned long long)pub->inherited_state_hash);
+                    u32(pub->ineligible_flags), (unsigned long long)pub->inherited_state_hash);
     }
 }
 
@@ -688,6 +719,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     if (effective == nullptr) {
         std::array<const PublishedPipeline*, kMaxTemplateVariants> candidates{};
         const u32 candidate_count = FindCandidates(vs, ps, candidates);
+        const PublishedPipeline* first_ineligible = nullptr;
         bool saw_ineligible = false;
         bool saw_no_plan = false;
         std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
@@ -698,6 +730,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 continue;
             }
             if (!candidate->eligible) {
+                if (first_ineligible == nullptr) {
+                    first_ineligible = candidate;
+                }
                 saw_ineligible = true;
                 continue;
             }
@@ -760,7 +795,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 ReportDrawReject("pipe_miss", "no_candidate", stream, nullptr, candidate_count);
             } else if (saw_ineligible) {
                 g_count.pipe_ineligible.fetch_add(1, std::memory_order_relaxed);
-                ReportDrawReject("pipe_ineligible", nullptr, stream, nullptr, candidate_count);
+                ReportDrawReject("pipe_ineligible", nullptr, stream, first_ineligible,
+                                 candidate_count);
             } else if (saw_no_plan) {
                 g_count.pipe_no_plan.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_no_plan", nullptr, stream, nullptr, candidate_count);
@@ -872,11 +908,30 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         ctx.build.last_pipeline = handle;
     }
+    // One secondary may hold several pipelines: each draw that moved its viewport (or the
+    // scene scale) updates the pass block without ending the span.
+    Shader::AbiV2::ReadyCompactPassPush cur_cpass = ctx.build.last_cpass;
+    FillPassTransform(*effective, env.target_scale, cur_cpass);
+    if (std::memcmp(&cur_cpass, &ctx.build.last_cpass, sizeof(cur_cpass)) != 0) {
+        cmd.pushConstants(layout, AllGraphicsStageBits, 0, sizeof(cur_cpass), &cur_cpass);
+        ctx.build.last_cpass = cur_cpass;
+    }
     const u64 dynamic_hash = HashDynamicBaseState(*effective);
     if (ctx.build.last_dynamic_hash != dynamic_hash) {
         EmitDynamicState(cmd, *effective, env.target_scale, env.caps,
                          pub->write_masks.data());
         ctx.build.last_dynamic_hash = dynamic_hash;
+        ctx.build.last_write_masks = pub->write_masks;
+        ctx.build.has_last_write_masks = true;
+    } else if (env.caps.color_write_mask &&
+               (!ctx.build.has_last_write_masks ||
+                std::memcmp(ctx.build.last_write_masks.data(), pub->write_masks.data(),
+                            sizeof(ctx.build.last_write_masks)) != 0)) {
+        // The rest of the dynamic state is unchanged and this pipeline only differs in its
+        // colour write masks: update them in place instead of re-emitting everything.
+        cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, pub->write_masks.data());
+        ctx.build.last_write_masks = pub->write_masks;
+        ctx.build.has_last_write_masks = true;
     }
     const u32 row = slot;
     cmd.pushConstants(layout, AllGraphicsStageBits, Shader::AbiV2::ReadyCompactDrawIdOffset,
@@ -980,7 +1035,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         }
         return true;
     }
-    if (ctx.build.open && BreaksSpan(op, packet + 1, body_words)) {
+    if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words)) {
         CloseSpan(ctx);
     }
     ctx.packet_words.clear();
@@ -1046,7 +1101,10 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
             const u32 index = *at & 0xFFFF;
             const u32* value = at + 1;
             if (index < Gcn::Regs::NumRegs) {
-                if (ctx.build.open && InPassRange(index)) {
+                // A pass word written with the value the stream already holds does not break a
+                // continuing secondary; only a real target/mask change does.
+                if (ctx.build.open && InPassRange(index) &&
+                    (!stream.Has(index) || stream.shadow.reg_array[index] != *value)) {
                     CloseSpan(ctx);
                 }
                 stream.shadow.reg_array[index] = *value;
@@ -1200,7 +1258,8 @@ void RecorderShutdown() noexcept {
     g_gpu_memory = nullptr;
 }
 
-bool TryTakeSpan(u64 start_addr, u32 max_dwords, RecordedSpan& out) noexcept {
+bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
+                 RecordedSpan& out) noexcept {
     if (!g_initialized.load(std::memory_order_acquire) || g_spans == nullptr) {
         return false;
     }
@@ -1213,6 +1272,13 @@ bool TryTakeSpan(u64 start_addr, u32 max_dwords, RecordedSpan& out) noexcept {
         }
         if (span.dwords > max_dwords) {
             ++g_count.spans_rejected_state;
+            continue;
+        }
+        if (packets != nullptr &&
+            (packets[0] != span.first_word || packets[span.dwords - 1] != span.last_word ||
+             HashPacketDwords(packets, span.dwords) != span.packets_hash)) {
+            // The ring buffer reuses this address with other packets: this span is another
+            // frame's draw, not the one the command processor is about to walk.
             continue;
         }
         out = std::move(span);
@@ -1263,7 +1329,7 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
             g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    RetireCompleted(scheduler);
+    RetireCompleted(scheduler, true);
 }
 
 /// Switches to the stream for `dcb_ptr` and applies the observer's pointers. A stream that is
@@ -1271,11 +1337,19 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
 /// span first (its delta is read from the old stream's shadow) and starts self-contained.
 DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 endptr,
                             u64 cmdptr) noexcept {
+    // A stream that already has programs keeps them across a chunk rollover: the DCB moved to
+    // another range, but its register context is the game's, not the buffer's.
+    const bool carry = beginptr != 0;
     DcbStream* stream = ctx.streams.active;
     if (stream != nullptr && stream->dcb == dcb_ptr) {
         if (beginptr != 0 && stream->walk_begin != beginptr) {
             CloseSpan(ctx);
-            ResetStreamCursor(*stream, beginptr, endptr, cmdptr);
+            if (carry && stream->shadow.vs_program.Address<u64>() != 0) {
+                AdvanceStreamChunk(*stream, beginptr, endptr, cmdptr);
+            } else {
+                ResetStreamCursor(*stream, beginptr, endptr, cmdptr);
+            }
+            ctx.last_range_dcb = 0;
         } else {
             ExtendStreamEnd(*stream, endptr);
         }
@@ -1284,44 +1358,161 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
     CloseSpan(ctx);
     bool created = false;
     stream = ctx.streams.Select(dcb_ptr, &created);
-    if (StreamCursorNeedsReset(*stream, beginptr, cmdptr, created)) {
+    if (!created && carry && stream->walk_begin != beginptr &&
+        stream->shadow.vs_program.Address<u64>() != 0) {
+        AdvanceStreamChunk(*stream, beginptr, endptr, cmdptr);
+        ctx.last_range_dcb = 0;
+    } else if (StreamCursorNeedsReset(*stream, beginptr, cmdptr, created)) {
         ResetStreamCursor(*stream, beginptr, endptr, cmdptr);
+        ctx.last_range_dcb = 0;
     } else {
         ExtendStreamEnd(*stream, endptr);
     }
     return *stream;
 }
 
-/// Whether an imported driver's buffer plausibly continues the stream's previous walk.
-bool ImportedCursorContinues(const DcbStream& stream, u64 ptr, bool created) noexcept {
-    return !created && stream.walk_cursor != 0 && ptr >= stream.walk_cursor &&
-           ptr <= stream.walk_cursor + 0x10000;
-}
-
-/// The imported stream ready to walk up to `ptr`: a buffer that plausibly continues keeps its
-/// shadow, an unrelated one closes the open span first and restarts from its own address.
-DcbStream& PrepareImportedStream(GameThreadCtx& ctx, u64 ptr) noexcept {
-    DcbStream* active = ctx.streams.active;
-    if (active != nullptr && active->dcb == kImportedStreamKey &&
-        ImportedCursorContinues(*active, ptr, false)) {
-        return *active;
+/// The stream an imported driver's write at `ptr` belongs to. A close (`is_close`) must never
+/// move to an untracked buffer or interrupt another DCB's open span: a compute buffer's boundary
+/// call would otherwise end a graphics span it has nothing to do with. Returns null for a close
+/// with no matching stream.
+DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcept {
+    DcbStream* const active = ctx.streams.active;
+    if (active != nullptr) {
+        if (active->walk_begin != 0 && ptr >= active->walk_begin &&
+            (active->walk_end == 0 || ptr <= active->walk_end)) {
+            return active;
+        }
+        // A stream with no range and no cursor is fresh or just cleared: the anchor only sets
+        // its starting point. A stream that already walked has a real cursor that must not be
+        // dragged to an unrelated anchor.
+        if (!is_close && active->walk_begin == 0 && active->walk_cursor == 0) {
+            return active;
+        }
+    }
+    // The packet may belong to another DCB the thread is juggling: keep that DCB's stream and
+    // its shadow rather than clobbering the active one.
+    for (const auto& owned : ctx.streams.streams) {
+        DcbStream* const stream = owned.get();
+        if (stream->walk_begin == 0 || stream->walk_end == 0) {
+            continue;
+        }
+        if (ptr < stream->walk_begin || ptr > stream->walk_end) {
+            continue;
+        }
+        if (stream != ctx.streams.active) {
+            CloseSpan(ctx);
+            ctx.streams.Select(stream->dcb);
+        }
+        return stream;
+    }
+    // An imported buffer walked earlier that plausibly continues: the driver reuses its own
+    // ring, so a nearby address is its next packet, not another buffer's.
+    for (const auto& owned : ctx.streams.streams) {
+        DcbStream* const stream = owned.get();
+        if (stream->dcb < kImportedStreamKeyBase) {
+            continue;
+        }
+        if (stream->walk_cursor == 0 || ptr < stream->walk_cursor ||
+            ptr > stream->walk_cursor + 0x40000) {
+            continue;
+        }
+        if (stream != ctx.streams.active) {
+            CloseSpan(ctx);
+            ctx.streams.Select(stream->dcb);
+        }
+        return stream;
+    }
+    if (is_close) {
+        return nullptr;
+    }
+    // A new untracked imported buffer. Its draw state continues the thread's register context,
+    // so carry the active stream's shadow (Select never evicts the active entry, and touching
+    // its LRU keeps it from being the victim if it was not active).
+    DcbStream* const prev = ctx.streams.active;
+    const bool carry_shadow = prev != nullptr && prev->shadow.vs_program.Address<u64>() != 0;
+    u64 carry_formats = 0;
+    u64 carry_inherited = 0;
+    if (carry_shadow) {
+        carry_formats = prev->last_formats_hash;
+        carry_inherited = prev->last_inherited_hash;
+        prev->last_use = ++ctx.streams.use_seq;
     }
     CloseSpan(ctx);
     bool created = false;
-    DcbStream* stream = ctx.streams.Select(kImportedStreamKey, &created);
-    if (!ImportedCursorContinues(*stream, ptr, created)) {
-        stream->walk_begin = ptr;
-        stream->walk_end = ptr;
-        stream->walk_cursor = ptr;
-        stream->walk_lost = false;
-        stream->shadow.SetDefaults();
-        stream->known.fill(0);
-        stream->clear_state_seen = false;
-        stream->last_formats_hash = 0;
-        stream->last_inherited_hash = 0;
-        stream->written_snapshot_words.clear();
+    DcbStream* const stream = ctx.streams.Select(kImportedStreamKey, &created);
+    if (stream == nullptr) {
+        return nullptr;
     }
-    return *stream;
+    if (carry_shadow && (created || stream->shadow.vs_program.Address<u64>() == 0)) {
+        stream->shadow = prev->shadow;
+        stream->last_formats_hash = carry_formats;
+        stream->last_inherited_hash = carry_inherited;
+    }
+    stream->walk_begin = ptr;
+    stream->walk_end = ptr;
+    stream->walk_cursor = ptr;
+    stream->walk_lost = false;
+    stream->known.fill(0);
+    stream->clear_state_seen = false;
+    stream->written_snapshot_words.clear();
+    return stream;
+}
+
+void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept {
+    if (!Enabled() || dcb_ptr == 0 || beginptr == 0 || endptr <= beginptr) {
+        return;
+    }
+    GameThreadCtx* ctx = CtxForThread();
+    if (ctx == nullptr) {
+        return;
+    }
+    DcbStream* const active = ctx->streams.active;
+    // The same hooked method on the same buffer repeats many times per packet: no lookup, no
+    // walk, no lock.
+    if (active != nullptr && active->dcb == dcb_ptr && active->walk_begin == beginptr &&
+        active->walk_end == endptr) {
+        return;
+    }
+    if (ctx->last_range_dcb == dcb_ptr && ctx->last_range_begin == beginptr &&
+        ctx->last_range_end == endptr) {
+        return;
+    }
+    ctx->last_range_dcb = dcb_ptr;
+    ctx->last_range_begin = beginptr;
+    ctx->last_range_end = endptr;
+    DcbStream* s = ctx->streams.Find(dcb_ptr);
+    if (s == nullptr) {
+        s = ctx->streams.FindOrCreateNoActivate(dcb_ptr);
+        if (s == nullptr) {
+            return;
+        }
+        s->walk_begin = beginptr;
+        s->walk_end = endptr;
+        s->walk_cursor = (beginptr <= cmdptr) ? beginptr : cmdptr;
+        s->walk_lost = false;
+        s->known.fill(0);
+        s->clear_state_seen = false;
+        s->written_snapshot_words.clear();
+        // The thread's register context continues across a new DCB (a compute command buffer or
+        // a second draw buffer in the same frame); without one, start from the defaults.
+        if (active != nullptr && active->shadow.vs_program.Address<u64>() != 0) {
+            s->shadow = active->shadow;
+            s->last_formats_hash = active->last_formats_hash;
+            s->last_inherited_hash = active->last_inherited_hash;
+        } else {
+            s->shadow.SetDefaults();
+        }
+    } else if (s->walk_begin != beginptr || s->walk_cursor == 0) {
+        // A chunk rollover or a jump into the buffer keeps the stream's shadow; only the walk
+        // state restarts. Never switch `active` away from another DCB's open span.
+        if (s == active) {
+            CloseSpan(*ctx);
+        }
+        AdvanceStreamChunk(*s, beginptr, endptr, cmdptr);
+    } else {
+        ExtendStreamEnd(*s, endptr);
+    }
+    s->last_use = ++ctx->streams.use_seq;
 }
 
 void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdptr,
@@ -1346,7 +1537,9 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
         return;
     }
     const u64 ptr = reinterpret_cast<u64>(cmdbuf);
-    (void)PrepareImportedStream(*ctx, ptr);
+    if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
+        return;
+    }
     WalkTo(*ctx, ptr);
 }
 
@@ -1356,36 +1549,8 @@ void ObserveRunAnchor(const u32* cmdbuf) {
         return;
     }
     const u64 ptr = reinterpret_cast<u64>(cmdbuf);
-    DcbStream* active = ctx->streams.active;
-    // A stream with no range *and no cursor* is fresh/just cleared: WalkTo(ptr) only records the
-    // starting point. A stream that already walked from a beginptr==0 DCB has a real cursor and
-    // must not be dragged to an unrelated anchor.
-    if (active != nullptr &&
-        ((active->walk_begin == 0 && active->walk_cursor == 0) ||
-         (active->walk_begin != 0 && ptr >= active->walk_begin &&
-          (active->walk_end == 0 || ptr <= active->walk_end)))) {
-        WalkTo(*ctx, ptr);
+    if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
         return;
-    }
-    // The anchor may be a packet the game wrote through a driver while another DCB is active:
-    // keep that DCB's stream rather than clobbering its shadow.
-    for (const auto& owned : ctx->streams.streams) {
-        DcbStream* stream = owned.get();
-        if (stream == active || stream->walk_begin == 0 || stream->walk_end == 0) {
-            continue;
-        }
-        if (ptr >= stream->walk_begin && ptr <= stream->walk_end) {
-            CloseSpan(*ctx);
-            ctx->streams.Select(stream->dcb);
-            WalkTo(*ctx, ptr);
-            return;
-        }
-    }
-    if (active == nullptr || active->dcb != kImportedStreamKey ||
-        !ImportedCursorContinues(*active, ptr, false)) {
-        DcbStream& stream = PrepareImportedStream(*ctx, ptr);
-        stream.walk_begin = ptr;
-        stream.walk_end = ptr;
     }
     WalkTo(*ctx, ptr);
 }
@@ -1412,9 +1577,10 @@ void CloseAddrSpan(const u32* cmdbuf) {
     if (ctx == nullptr || cmdbuf == nullptr) {
         return;
     }
-    const u64 ptr = reinterpret_cast<u64>(cmdbuf);
-    (void)PrepareImportedStream(*ctx, ptr);
-    WalkTo(*ctx, ptr);
+    if (ResolveAddrStream(*ctx, reinterpret_cast<u64>(cmdbuf), true) == nullptr) {
+        return;
+    }
+    WalkTo(*ctx, reinterpret_cast<u64>(cmdbuf));
     CloseSpan(*ctx);
 }
 
@@ -1424,15 +1590,19 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
         return;
     }
     DcbStream* stream = nullptr;
-    if (guest_dcb_addr != 0) {
+    if (guest_dcb_addr != 0 && dwords != 0) {
+        const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
         for (const auto& owned : ctx->streams.streams) {
-            if (owned->walk_begin == guest_dcb_addr) {
-                stream = owned.get();
+            DcbStream* const s = owned.get();
+            if (s->walk_begin == guest_dcb_addr ||
+                (s->walk_cursor >= guest_dcb_addr && s->walk_cursor <= end_addr) ||
+                (s->walk_begin >= guest_dcb_addr && s->walk_begin < end_addr)) {
+                stream = s;
                 break;
             }
         }
         if (stream == nullptr) {
-            // No tracked stream starts at this buffer. Only a stream with neither a range nor a
+            // No tracked stream names this buffer. Only a stream with neither a range nor a
             // cursor (fresh or just cleared) may be walked to it: walking another DCB's cursor
             // across an unrelated address would decode whatever guest memory lies in between.
             DcbStream* active = ctx->streams.active;
@@ -1455,15 +1625,20 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     }
     CloseSpan(*ctx);
     if (stream != nullptr) {
-        // A reused buffer starts over: a zero cursor makes the next walk start at its first
-        // packet (or at the stream's own new beginptr when the DCB names one).
+        // A reused buffer starts over with a clean walk state; the register shadow persists
+        // across submissions, but nothing of the old range or its known words survives.
         stream->walk_begin = 0;
         stream->walk_end = 0;
         stream->walk_cursor = 0;
         stream->walk_lost = false;
+        stream->known.fill(0);
+        stream->clear_state_seen = false;
+        stream->written_snapshot_words.clear();
     }
-    // The context registers persist across submissions: the shadow stays, the next stream's
-    // packets are applied on top of it.
+    // The next frame's first hooked range must re-arm instead of hitting the fast path.
+    ctx->last_range_dcb = 0;
+    ctx->last_range_begin = 0;
+    ctx->last_range_end = 0;
 }
 
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
@@ -1519,6 +1694,10 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     CaptureRegSnapshot(regs, entry->snapshot);
     entry->write_masks = key.write_masks;
     entry->eligible = formats_ok && has_plan && no_vertex_input;
+    // What made the entry ineligible, bit by bit: 1 formats, 2 no plan, 4 a fixed-function
+    // vertex input, 8 a Ready pipeline that does not pull its attributes.
+    entry->ineligible_flags = (formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
+                              (no_vertex_input ? 0 : 4) | (graphics.VertexPulled() ? 0 : 8);
     PublishPipeline(std::move(entry));
 }
 
@@ -1564,13 +1743,14 @@ void Report() noexcept {
     }
     const DirectoryCounters dir = GetDirectoryCounters();
     std::printf("Game VK direct (%s): %llu spans published, %llu taken, %llu executed, "
-                "%llu/%llu draws recorded, directory %llu pipelines, %llu templates, %llu "
-                "ambiguous, %llu full\n",
+                "%llu/%llu draws recorded, %.1f draws/span, directory %llu pipelines, %llu "
+                "templates, %llu ambiguous, %llu full\n",
                 ModeName(), (unsigned long long)published, (unsigned long long)taken,
                 (unsigned long long)executed, (unsigned long long)recorded,
-                (unsigned long long)observed, (unsigned long long)dir.published,
-                (unsigned long long)dir.templates, (unsigned long long)dir.ambiguous,
-                (unsigned long long)dir.full);
+                (unsigned long long)observed,
+                published != 0 ? double(recorded) / double(published) : 0.0,
+                (unsigned long long)dir.published, (unsigned long long)dir.templates,
+                (unsigned long long)dir.ambiguous, (unsigned long long)dir.full);
     const u64 pipe_total =
         g_count.spans_rejected_pipeline.exchange(0, std::memory_order_relaxed);
     const u64 exec_total = g_count.spans_rejected_execute.exchange(0, std::memory_order_relaxed);

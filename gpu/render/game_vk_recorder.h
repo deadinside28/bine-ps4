@@ -80,6 +80,12 @@ struct RecordedSpan {
     bool has_num_instances = false;
     u32 final_num_instances = 1;
     u64 end_cmdptr = 0;
+    /// Content digest of the packets [start_addr, start_addr + dwords), with its first and last
+    /// words: a DCB ring buffer reuses addresses, so the GPU thread must not take a span by
+    /// address alone (a stale span would run another draw's secondary).
+    u64 packets_hash = 0;
+    u32 first_word = 0;
+    u32 last_word = 0;
     /// The frame index this span was published in; a span nobody takes is evicted once it is
     /// several frames old (a stale address would otherwise pin its secondary and prep chunks).
     u64 publish_frame = 0;
@@ -88,8 +94,10 @@ struct RecordedSpan {
     u32 prim_topology = 0;
 };
 
-/// GPU thread: consumes the span that starts at `start_addr` when it fits `max_dwords`.
-[[nodiscard]] bool TryTakeSpan(u64 start_addr, u32 max_dwords, RecordedSpan& out) noexcept;
+/// GPU thread: consumes the span that starts at `start_addr` when it fits `max_dwords` and its
+/// packet digest still matches `packets` (a ring buffer reuses the address with new content).
+[[nodiscard]] bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
+                               RecordedSpan& out) noexcept;
 /// Returns a taken span that was rejected or verified: recycles its secondary and its prep
 /// slots without executing anything.
 void ReleaseUnusedSpan(RecordedSpan& span) noexcept;
@@ -115,6 +123,10 @@ void ObserveRunAnchor(const u32* cmdbuf);
 /// A target/sync/dispatch packet is about to be written at the DCB's current cmdptr: close the
 /// open span before it.
 void CloseDcbSpan(u64 dcb_ptr);
+/// A hooked `dcb.*` method just read its command buffer's pointers: register the DCB's current
+/// range so a walk that starts late knows where the buffer lives. Never activates the stream:
+/// a compute command buffer's call must not interrupt an open graphics span.
+void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept;
 /// The imported driver is about to write a boundary packet at `cmdbuf`: close the open span.
 void CloseAddrSpan(const u32* cmdbuf);
 /// The guest submitted `dwords` from `guest_dcb_addr`: walk the tail and publish what is left.
