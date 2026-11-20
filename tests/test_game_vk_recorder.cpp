@@ -868,6 +868,100 @@ void TestPrepArenaWithoutDevice() {
     GVK::PrepArenaShutdown();
 }
 
+/// The chunk pool must hand out fixed chunks without a FIFO head-of-line block: a pinned chunk
+/// (never taken, never discarded) only loses its own 32 slots, and a half-discarded chunk must
+/// stay live until its remaining slots are given back.
+void TestPrepChunkPool() {
+    GVK::PrepChunkPool pool;
+    Check(!pool.Initialized(), "a fresh chunk pool is uninitialized");
+    u32 first = ~0u;
+    Check(!pool.Reserve(GVK::kPrepChunkSlots, first), "an uninitialized pool refuses");
+    pool.Initialize();
+    Check(pool.Initialized(), "the chunk pool initializes");
+
+    Check(pool.Reserve(GVK::kPrepChunkSlots, first) && first == 0,
+          "the first reservation names chunk 0");
+    std::vector<u32> firsts;
+    firsts.reserve(GVK::kPrepNumChunks - 1);
+    for (u32 i = 1; i < GVK::kPrepNumChunks; ++i) {
+        u32 slot = ~0u;
+        const bool ok = pool.Reserve(GVK::kPrepChunkSlots, slot);
+        Check(ok && slot == i * GVK::kPrepChunkSlots, "every other chunk is free");
+        firsts.push_back(slot);
+    }
+    for (const u32 slot : firsts) {
+        pool.TrackSubmitted(slot, GVK::kPrepChunkSlots, 1);
+    }
+    pool.RetireUpTo(1);
+
+    // Chunk 0 stays at kRecordingTick forever: reservations must walk past it, not wait for it.
+    for (u32 cycle = 0; cycle < 3; ++cycle) {
+        const u64 tick = 2 + cycle;
+        std::vector<u32> again;
+        again.reserve(GVK::kPrepNumChunks - 1);
+        bool disjoint = true;
+        for (u32 i = 0; i < GVK::kPrepNumChunks - 1; ++i) {
+            u32 slot = ~0u;
+            const bool ok = pool.Reserve(GVK::kPrepChunkSlots, slot);
+            Check(ok, "a pinned chunk does not block later reservations");
+            disjoint = disjoint && ok && slot >= GVK::kPrepChunkSlots;
+            again.push_back(slot);
+        }
+        Check(disjoint, "no reservation reuses the pinned chunk's slots");
+        for (const u32 slot : again) {
+            pool.TrackSubmitted(slot, GVK::kPrepChunkSlots, tick);
+        }
+        pool.RetireUpTo(tick);
+    }
+
+    // A span's unused tail is discarded while its draws' slots stay live: the chunk must remain
+    // pinned until the live part is given back too.
+    GVK::PrepChunkPool tail;
+    tail.Initialize();
+    u32 tail_first = ~0u;
+    Check(tail.Reserve(GVK::kPrepChunkSlots, tail_first) && tail_first == 0,
+          "the tail test reserves chunk 0");
+    tail.Discard(tail_first + 10, 22);
+    for (u32 i = 1; i < GVK::kPrepNumChunks; ++i) {
+        u32 slot = ~0u;
+        Check(tail.Reserve(GVK::kPrepChunkSlots, slot), "the other chunks are reserved");
+    }
+    u32 next = ~0u;
+    Check(!tail.Reserve(GVK::kPrepChunkSlots, next),
+          "a half-live chunk stays pinned after its tail is discarded");
+    tail.Discard(tail_first, 10);
+    Check(tail.Reserve(GVK::kPrepChunkSlots, next) && next == tail_first,
+          "clearing the live part frees the chunk");
+
+    // Exhaustion and recovery: discarding frees exactly one chunk, and a submitted chunk is
+    // reusable once its predicate says the tick finished.
+    GVK::PrepChunkPool exhaust;
+    exhaust.Initialize();
+    std::vector<u32> all;
+    all.reserve(GVK::kPrepNumChunks);
+    for (u32 i = 0; i < GVK::kPrepNumChunks; ++i) {
+        u32 slot = ~0u;
+        const bool ok = exhaust.Reserve(GVK::kPrepChunkSlots, slot);
+        Check(ok && slot == i * GVK::kPrepChunkSlots, "chunks are handed out in order");
+        all.push_back(slot);
+    }
+    u32 refused = ~0u;
+    Check(!exhaust.Reserve(GVK::kPrepChunkSlots, refused),
+          "a fully live pool refuses another reservation");
+    exhaust.Discard(all[7], GVK::kPrepChunkSlots);
+    u32 reused = ~0u;
+    Check(exhaust.Reserve(GVK::kPrepChunkSlots, reused) && reused == all[7],
+          "a discarded chunk is reclaimed");
+    exhaust.TrackSubmitted(reused, GVK::kPrepChunkSlots, 42);
+    Check(!exhaust.Reserve(GVK::kPrepChunkSlots, reused), "the submitted chunk is in flight");
+    exhaust.RetireIf([](u64 tick) { return tick == 42; });
+    Check(exhaust.Reserve(GVK::kPrepChunkSlots, reused) && reused == all[7],
+          "a retired chunk is reusable");
+    exhaust.Reset();
+    Check(!exhaust.Initialized() && !exhaust.Reserve(GVK::kPrepChunkSlots, reused),
+          "Reset releases the pool");
+}
+
 void TestRecorderHooksWithoutDevice() {
     Check(!GVK::Enabled(), "BB_GAME_VK_DIRECT is off in the test environment");
     GVK::RecorderShutdown(); // not initialized: a no-op
@@ -911,6 +1005,7 @@ int main() {
     TestSpanDeltaTracker();
     TestDcbStreamsInterleave();
     TestPacketClassification();
+    TestPrepChunkPool();
     TestPrepArenaWithoutDevice();
     TestRecorderHooksWithoutDevice();
     if (failures != 0) {

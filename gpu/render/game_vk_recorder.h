@@ -80,6 +80,9 @@ struct RecordedSpan {
     bool has_num_instances = false;
     u32 final_num_instances = 1;
     u64 end_cmdptr = 0;
+    /// The frame index this span was published in; a span nobody takes is evicted once it is
+    /// several frames old (a stale address would otherwise pin its secondary and prep chunks).
+    u64 publish_frame = 0;
     /// The published pipeline (its GraphicsPipeline outlives every span: the cache owns it).
     const PublishedPipeline* published = nullptr;
     u32 prim_topology = 0;
@@ -94,6 +97,10 @@ void ReleaseUnusedSpan(RecordedSpan& span) noexcept;
 /// GPU thread: hands a secondary back to its owner's return ring. The owner releases it into
 /// its pool once `retire_tick` is 0 (never submitted) or the scheduler says it is free.
 void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_tick) noexcept;
+
+/// GPU thread, once per frame: evicts spans nobody took for several frames (their addresses are
+/// stale; their secondaries and prep chunks must not be held forever) and retires finished ones.
+void OnFrameBoundary(Scheduler& scheduler) noexcept;
 
 // ---- Hook entry points (game threads) -------------------------------------------------------
 
