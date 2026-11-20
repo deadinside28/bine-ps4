@@ -1358,8 +1358,9 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
     CloseSpan(ctx);
     bool created = false;
     stream = ctx.streams.Select(dcb_ptr, &created);
-    if (!created && carry && stream->walk_begin != beginptr &&
-        stream->shadow.vs_program.Address<u64>() != 0) {
+    if (!created && stream->shadow.vs_program.Address<u64>() != 0 &&
+        ((beginptr != 0 && stream->walk_begin != beginptr) ||
+         (beginptr == 0 && stream->walk_cursor == 0))) {
         AdvanceStreamChunk(*stream, beginptr, endptr, cmdptr);
         ctx.last_range_dcb = 0;
     } else if (StreamCursorNeedsReset(*stream, beginptr, cmdptr, created)) {
@@ -1379,7 +1380,8 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     DcbStream* const active = ctx.streams.active;
     if (active != nullptr) {
         if (active->walk_begin != 0 && ptr >= active->walk_begin &&
-            (active->walk_end == 0 || ptr <= active->walk_end)) {
+            (active->walk_end == 0 || ptr < active->walk_end ||
+             (is_close && ptr == active->walk_end))) {
             return active;
         }
         // A stream with no range and no cursor is fresh or just cleared: the anchor only sets
@@ -1396,7 +1398,8 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
         if (stream->walk_begin == 0 || stream->walk_end == 0) {
             continue;
         }
-        if (ptr < stream->walk_begin || ptr > stream->walk_end) {
+        if (ptr < stream->walk_begin ||
+            (!is_close ? ptr >= stream->walk_end : ptr > stream->walk_end)) {
             continue;
         }
         if (stream != ctx.streams.active) {
@@ -1413,7 +1416,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
             continue;
         }
         if (stream->walk_cursor == 0 || ptr < stream->walk_cursor ||
-            ptr > stream->walk_cursor + 0x40000) {
+            ptr > stream->walk_cursor + 0x10000) {
             continue;
         }
         if (stream != ctx.streams.active) {
@@ -1427,27 +1430,27 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     }
     // A new untracked imported buffer. Its draw state continues the thread's register context,
     // so carry the active stream's shadow (Select never evicts the active entry, and touching
-    // its LRU keeps it from being the victim if it was not active).
+    // its LRU keeps it from being the victim if it was not active). Imported buffers are keyed
+    // by their 1 MiB window, so revisiting one keeps its shadow instead of resetting it; the
+    // format hints describe a specific draw and never carry.
     DcbStream* const prev = ctx.streams.active;
     const bool carry_shadow = prev != nullptr && prev->shadow.vs_program.Address<u64>() != 0;
-    u64 carry_formats = 0;
-    u64 carry_inherited = 0;
     if (carry_shadow) {
-        carry_formats = prev->last_formats_hash;
-        carry_inherited = prev->last_inherited_hash;
         prev->last_use = ++ctx.streams.use_seq;
     }
     CloseSpan(ctx);
     bool created = false;
-    DcbStream* const stream = ctx.streams.Select(kImportedStreamKey, &created);
+    const u64 imported_key = kImportedStreamKeyBase | ((ptr >> 20) & 0xFFFFFFFFFFFFull);
+    DcbStream* const stream = ctx.streams.Select(imported_key, &created);
     if (stream == nullptr) {
         return nullptr;
     }
-    if (carry_shadow && (created || stream->shadow.vs_program.Address<u64>() == 0)) {
+    if (carry_shadow && prev != stream &&
+        (created || stream->walk_cursor == 0 || stream->shadow.vs_program.Address<u64>() == 0)) {
         stream->shadow = prev->shadow;
-        stream->last_formats_hash = carry_formats;
-        stream->last_inherited_hash = carry_inherited;
     }
+    stream->last_formats_hash = 0;
+    stream->last_inherited_hash = 0;
     stream->walk_begin = ptr;
     stream->walk_end = ptr;
     stream->walk_cursor = ptr;
@@ -1633,6 +1636,8 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
         stream->walk_lost = false;
         stream->known.fill(0);
         stream->clear_state_seen = false;
+        stream->last_formats_hash = 0;
+        stream->last_inherited_hash = 0;
         stream->written_snapshot_words.clear();
     }
     // The next frame's first hooked range must re-arm instead of hitting the fast path.
@@ -1696,8 +1701,11 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     entry->eligible = formats_ok && has_plan && no_vertex_input;
     // What made the entry ineligible, bit by bit: 1 formats, 2 no plan, 4 a fixed-function
     // vertex input, 8 a Ready pipeline that does not pull its attributes.
-    entry->ineligible_flags = (formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
-                              (no_vertex_input ? 0 : 4) | (graphics.VertexPulled() ? 0 : 8);
+    entry->ineligible_flags = entry->eligible
+                                  ? u8{0}
+                                  : u8((formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
+                                       (no_vertex_input ? 0 : 4) |
+                                       (graphics.VertexPulled() ? 0 : 8));
     PublishPipeline(std::move(entry));
 }
 

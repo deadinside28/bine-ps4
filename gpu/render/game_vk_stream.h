@@ -149,7 +149,7 @@ inline PacketClass ClassifyPacket(const u32* at, const u32* stop, u32& body_word
 struct DcbStream {
     Gcn::Regs shadow{};
     std::array<u64, (Gcn::Regs::NumRegs + 63) / 64> known{};
-    u64 dcb = 0; ///< the DCB address, or kImportedStreamKey
+    u64 dcb = 0; ///< the DCB address, or an imported buffer's window key
     u64 walk_begin = 0;
     u64 walk_cursor = 0;
     u64 walk_end = 0;
@@ -362,8 +362,9 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
 }
 
 /// The same reset for a DCB chunk rollover inside one persistent context: the buffer moved to a
-/// new range, but the stream keeps the shadow and format hints it built (a rollover is not a new
-/// context). ResetStreamCursor stays the full reset for a fresh stream.
+/// new range, but the stream keeps the shadow it built (a rollover is not a new context). The
+/// format hints described the old chunk's attachments and never carry over. ResetStreamCursor
+/// stays the full reset for a fresh stream.
 inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 cmdptr) noexcept {
     stream.walk_begin = beginptr;
     stream.walk_end = endptr;
@@ -371,6 +372,8 @@ inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 
     stream.walk_lost = false;
     stream.known.fill(0);
     stream.clear_state_seen = false;
+    stream.last_formats_hash = 0;
+    stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
 }
 

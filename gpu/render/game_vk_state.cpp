@@ -83,6 +83,8 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats) noexcept
     hash = Mix(hash, regs.color_target_mask.raw);
     hash = Mix(hash, regs.color_shader_mask.raw);
     hash = Mix(hash, regs.color_export_format.raw);
+    hash = Mix(hash, regs.reg_array[0xA1C4]); // SPI_SHADER_Z_FORMAT
+    hash = Mix(hash, regs.reg_array[0xA203]); // DB_SHADER_CONTROL
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
@@ -213,16 +215,18 @@ bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::R
         return !writes(word) || shadow.reg_array[word] == SnapshotWord(snap, word);
     };
     // The non-address words HashStatics consumes whole.
-    static constexpr std::array<u32, 10> kStaticWords{{
+    static constexpr std::array<u32, 12> kStaticWords{{
         0xA2D5, // VGT_SHADER_STAGES_EN
         0xC242, // VGT_PRIMITIVE_TYPE
         0xA205, // PA_SU_SC_MODE_CNTL
         0xA204, // PA_CL_CLIP_CNTL
+        0xA203, // DB_SHADER_CONTROL
         0xA003, // DB_RENDER_OVERRIDE
         0xA202, // CB_COLOR_CONTROL
         0xA2D6, // VGT_LS_HS_CONFIG
         0xA08E, // CB_TARGET_MASK
         0xA08F, // CB_SHADER_MASK
+        0xA1C4, // SPI_SHADER_Z_FORMAT
         0xA1C5, // SPI_SHADER_COL_FORMAT
     }};
     for (const u32 word : kStaticWords) {
@@ -375,6 +379,7 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept {
     hash = Mix(hash, regs.reg_array[RegWord(regs, regs.clipper_control)]);
     hash = Mix(hash, regs.enable_primitive_restart);
     hash = Mix(hash, regs.primitive_restart_index);
+    hash = Mix(hash, u64(regs.primitive_type));
     return hash;
 }
 
