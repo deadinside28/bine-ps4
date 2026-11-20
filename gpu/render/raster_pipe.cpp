@@ -224,6 +224,7 @@ std::unordered_map<const char*, std::unordered_map<u32, u64>> drain_sites;
 } // namespace
 
 void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
+    FlushPendingGameVkSpans();
     if (!draw_pipe || !OnStageA()) {
         return;
     }
@@ -318,6 +319,7 @@ void Rasterizer::NoteReadyCeDump(VAddr address, u64 size) {
 }
 
 void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
+    FlushPendingGameVkSpans();
     if (!draw_pipe || !OnStageA()) {
         return;
     }
@@ -437,6 +439,7 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
 }
 
 void Rasterizer::WaitForInPlaceTick(u64 tick) {
+    FlushPendingGameVkSpans();
     // BB_CONSTRAM_GPU_WAIT=0: not waited (see WaitForInPlaceReads).
     static const bool enabled = !bb_env_off("BB_CONSTRAM_GPU_WAIT");
     if (!enabled || tick == 0) {
@@ -473,6 +476,7 @@ void Rasterizer::WaitForInPlaceTick(u64 tick) {
 }
 
 void Rasterizer::WaitForInPlaceReads(u64 packet) {
+    FlushPendingGameVkSpans();
     // With the game's memory in place the draw reads these bytes when the GPU runs it, not when
     // the recording thread binds them (a copy then, with the old model): a dump while it is still
     // queued on the GPU gave it the next draw's data. Single frames showed another pass's quad:
@@ -491,6 +495,7 @@ void Rasterizer::WaitForInPlaceReads(u64 packet) {
 }
 
 void Rasterizer::WaitForInPlaceReadsOf(VAddr address, u64 size) {
+    FlushPendingGameVkSpans();
     // This is the CPU fallback of an ordered command write. Ready's shader reads are not in
     // gpu_reads: they are waited for by their own ranges first.
     WaitForReadyReadsOf(address, size);
@@ -531,6 +536,7 @@ void Rasterizer::WaitForInPlaceReadsOf(VAddr address, u64 size) {
 }
 
 void Rasterizer::NoteCommandWriteInOrder(VAddr addr, const void* data, u64 size) {
+    FlushPendingGameVkSpans();
     const bool enabled = ConstRamPipe();
     if (!IsMapped(addr, size)) {
         return;
@@ -2207,6 +2213,7 @@ void Rasterizer::RetireSubmission() {
 
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 toggle,
                             bool reads_guest_memory) {
+    FlushPendingGameVkSpans();
     FlushPost(); // in order after the draws stage A queued for packing
     // BB_PASS_RECORD_SKIP: an ordered command between the draws of a pass being skipped ends the
     // replay there; the pass's remaining draws take the ordinary path.

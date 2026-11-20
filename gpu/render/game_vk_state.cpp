@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <tuple>
 
@@ -409,6 +410,416 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept {
                          : ~0ull);
     hash = Mix(hash, u64(regs.polygon_control.front_face));
     return hash;
+}
+
+void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs& live,
+                      u32 expected_prim, u32 live_prim, char* out,
+                      std::size_t out_size) noexcept {
+    if (out == nullptr || out_size == 0) {
+        return;
+    }
+    const auto differs = [out, out_size](const char* name, u64 expected_value, u64 live_value) {
+        if (expected_value == live_value) {
+            return false;
+        }
+        std::snprintf(out, out_size, "%s expected 0x%llx live 0x%llx", name,
+                      (unsigned long long)expected_value, (unsigned long long)live_value);
+        return true;
+    };
+    const auto differs_at = [&differs](const char* name, u32 index, u64 expected_value,
+                                       u64 live_value) {
+        char label[48];
+        std::snprintf(label, sizeof(label), "%s[%u]", name, index);
+        return differs(label, expected_value, live_value);
+    };
+    const auto pack_scissor = [](const Gcn::Scissor& scissor) {
+        return u64(u16(scissor.top_left_x)) | (u64(u16(scissor.top_left_y)) << 16) |
+               (u64(u16(scissor.bottom_right_x)) << 32) |
+               (u64(u16(scissor.bottom_right_y)) << 48);
+    };
+    const auto pack_stencil_ref = [](const Gcn::StencilRefMask& ref) {
+        return u64(ref.stencil_test_val) | (u64(ref.stencil_mask) << 8) |
+               (u64(ref.stencil_write_mask) << 16) | (u64(ref.stencil_op_val) << 24);
+    };
+
+    if (is_static) {
+        // Exactly HashStatics' inputs, field by field.
+        if (differs("stage_enable.raw", expected.stage_enable.raw, live.stage_enable.raw)) {
+            return;
+        }
+        if (differs("vs_program", expected.vs_program.Address<u64>(),
+                    live.vs_program.Address<u64>())) {
+            return;
+        }
+        if (differs("ps_program", expected.ps_program.Address<u64>(),
+                    live.ps_program.Address<u64>())) {
+            return;
+        }
+        if (differs("prim_topology", expected_prim, live_prim)) {
+            return;
+        }
+        if (differs("polygon_mode", u64(expected.polygon_control.PolyMode()),
+                    u64(live.polygon_control.PolyMode()))) {
+            return;
+        }
+        if (differs("provoking_vtx_last",
+                    u64(expected.polygon_control.provoking_vtx_last),
+                    u64(live.polygon_control.provoking_vtx_last))) {
+            return;
+        }
+        if (differs("clip_space", u64(expected.clipper_control.clip_space),
+                    u64(live.clipper_control.clip_space))) {
+            return;
+        }
+        if (differs("zclip_enable", expected.clipper_control.ZclipEnable(),
+                    live.clipper_control.ZclipEnable())) {
+            return;
+        }
+        if (differs("disable_viewport_clamp",
+                    u64(expected.depth_render_override.disable_viewport_clamp),
+                    u64(live.depth_render_override.disable_viewport_clamp))) {
+            return;
+        }
+        if (differs("rop3", u64(expected.color_control.rop3),
+                    u64(live.color_control.rop3))) {
+            return;
+        }
+        if (differs("degamma_enable", u64(expected.color_control.degamma_enable),
+                    u64(live.color_control.degamma_enable))) {
+            return;
+        }
+        if (differs("color_control.mode", u64(expected.color_control.mode),
+                    u64(live.color_control.mode))) {
+            return;
+        }
+        if (differs("hs_input_control_points",
+                    u64(expected.ls_hs_config.hs_input_control_points),
+                    u64(live.ls_hs_config.hs_input_control_points))) {
+            return;
+        }
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            if (differs_at("blend_control", i,
+                           expected.reg_array[RegWord(expected, expected.blend_control[i])],
+                           live.reg_array[RegWord(live, live.blend_control[i])])) {
+                return;
+            }
+        }
+        if (differs("color_target_mask", expected.color_target_mask.raw,
+                    live.color_target_mask.raw)) {
+            return;
+        }
+        if (differs("color_shader_mask", expected.color_shader_mask.raw,
+                    live.color_shader_mask.raw)) {
+            return;
+        }
+        if (differs("color_export_format", expected.color_export_format.raw,
+                    live.color_export_format.raw)) {
+            return;
+        }
+        if (differs("spi_shader_z_format", expected.reg_array[0xA1C4],
+                    live.reg_array[0xA1C4])) {
+            return;
+        }
+        if (differs("db_shader_control", expected.reg_array[0xA203], live.reg_array[0xA203])) {
+            return;
+        }
+        const bool expected_color_disabled =
+            expected.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+        const bool live_color_disabled =
+            live.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            const bool expected_bound =
+                !expected_color_disabled && expected.color_buffers[i] &&
+                expected.color_target_mask.GetMask(i) != 0;
+            const bool live_bound =
+                !live_color_disabled && live.color_buffers[i] &&
+                live.color_target_mask.GetMask(i) != 0;
+            if (differs_at("color_target_bound", i, expected_bound, live_bound)) {
+                return;
+            }
+            if (!expected_bound) {
+                continue; // the format fields are not hashed for an unbound target
+            }
+            const Gcn::ColorBuffer& expected_cb = expected.color_buffers[i];
+            const Gcn::ColorBuffer& live_cb = live.color_buffers[i];
+            if (differs_at("cb.data_fmt", i, u64(expected_cb.GetDataFmt()),
+                           u64(live_cb.GetDataFmt()))) {
+                return;
+            }
+            if (differs_at("cb.number_fmt", i, u64(expected_cb.GetNumberFmt()),
+                           u64(live_cb.GetNumberFmt()))) {
+                return;
+            }
+            if (differs_at("cb.number_conversion", i, u64(expected_cb.GetNumberConversion()),
+                           u64(live_cb.GetNumberConversion()))) {
+                return;
+            }
+            if (differs_at("cb.swizzle", i, u64(std::bit_cast<u32>(expected_cb.Swizzle())),
+                           u64(std::bit_cast<u32>(live_cb.Swizzle())))) {
+                return;
+            }
+            if (differs_at("cb.blend_bypass", i, u64(expected_cb.info.blend_bypass),
+                           u64(live_cb.info.blend_bypass))) {
+                return;
+            }
+        }
+        const Gcn::DepthBuffer& expected_db = expected.depth_buffer;
+        const Gcn::DepthBuffer& live_db = live.depth_buffer;
+        if (differs("db.depth_valid", expected_db.DepthValid(), live_db.DepthValid())) {
+            return;
+        }
+        if (expected_db.DepthValid() &&
+            differs("db.z_info", expected.reg_array[RegWord(expected, expected_db.z_info)],
+                    live.reg_array[RegWord(live, live_db.z_info)])) {
+            return;
+        }
+        if (differs("db.stencil_valid", expected_db.StencilValid(), live_db.StencilValid())) {
+            return;
+        }
+        if (expected_db.StencilValid() &&
+            differs("db.stencil_info",
+                    expected.reg_array[RegWord(expected, expected_db.stencil_info)],
+                    live.reg_array[RegWord(live, live_db.stencil_info)])) {
+            return;
+        }
+        const u64 expected_samples =
+            expected_db.DepthValid() || expected_db.StencilValid() ? expected_db.NumSamples() : 1;
+        const u64 live_samples =
+            live_db.DepthValid() || live_db.StencilValid() ? live_db.NumSamples() : 1;
+        if (differs("db.num_samples", expected_samples, live_samples)) {
+            return;
+        }
+        std::snprintf(out, out_size, "seeded_slice_override (published snapshot matches live)");
+        return;
+    }
+
+    // Exactly HashDynamicBaseState's inputs, field by field.
+    const auto& expected_ctl = expected.viewport_control;
+    const auto& live_ctl = live.viewport_control;
+    const u64 expected_flags =
+        u64(expected_ctl.xscale_enable ? 1u : 0u) | (expected_ctl.xoffset_enable ? 2u : 0u) |
+        (expected_ctl.yscale_enable ? 4u : 0u) | (expected_ctl.yoffset_enable ? 8u : 0u) |
+        (expected_ctl.zscale_enable ? 16u : 0u) | (expected_ctl.zoffset_enable ? 32u : 0u);
+    const u64 live_flags = u64(live_ctl.xscale_enable ? 1u : 0u) |
+                           (live_ctl.xoffset_enable ? 2u : 0u) |
+                           (live_ctl.yscale_enable ? 4u : 0u) |
+                           (live_ctl.yoffset_enable ? 8u : 0u) |
+                           (live_ctl.zscale_enable ? 16u : 0u) |
+                           (live_ctl.zoffset_enable ? 32u : 0u);
+    if (differs("viewport_control.enables", expected_flags, live_flags)) {
+        return;
+    }
+    if (differs("dx_rasterization_kill",
+                u64(expected.clipper_control.dx_rasterization_kill),
+                u64(live.clipper_control.dx_rasterization_kill))) {
+        return;
+    }
+    if (differs("clip_space", u64(expected.clipper_control.clip_space),
+                u64(live.clipper_control.clip_space))) {
+        return;
+    }
+    if (differs("clip_disabled", expected.IsClipDisabled(), live.IsClipDisabled())) {
+        return;
+    }
+    if (differs("vport_scissor_enable", u64(expected.mode_control.vport_scissor_enable),
+                u64(live.mode_control.vport_scissor_enable))) {
+        return;
+    }
+    if (differs("viewport0.xscale", std::bit_cast<u32>(expected.viewports[0].xscale),
+                std::bit_cast<u32>(live.viewports[0].xscale))) {
+        return;
+    }
+    if (differs("viewport0.xoffset", std::bit_cast<u32>(expected.viewports[0].xoffset),
+                std::bit_cast<u32>(live.viewports[0].xoffset))) {
+        return;
+    }
+    if (differs("viewport0.yscale", std::bit_cast<u32>(expected.viewports[0].yscale),
+                std::bit_cast<u32>(live.viewports[0].yscale))) {
+        return;
+    }
+    if (differs("viewport0.yoffset", std::bit_cast<u32>(expected.viewports[0].yoffset),
+                std::bit_cast<u32>(live.viewports[0].yoffset))) {
+        return;
+    }
+    const Gcn::Scissor expected_scissor = CombinedScissor(expected);
+    const Gcn::Scissor live_scissor = CombinedScissor(live);
+    if (differs("combined_scissor", pack_scissor(expected_scissor),
+                pack_scissor(live_scissor))) {
+        return;
+    }
+    const auto pack_viewport_scissor = [](const Gcn::ViewportScissor& scissor) {
+        return u64(scissor.top_left_x) | (u64(scissor.top_left_y) << 16) |
+               (u64(scissor.bottom_right_x) << 32) | (u64(scissor.bottom_right_y) << 48);
+    };
+    for (u32 i = 0; i < Gcn::NUM_VIEWPORTS; ++i) {
+        const Gcn::ViewportBounds& expected_vp = expected.viewports[i];
+        const Gcn::ViewportBounds& live_vp = live.viewports[i];
+        if (expected_vp.xscale == 0.0f && live_vp.xscale == 0.0f) {
+            continue; // disabled on both sides: the hash skips it
+        }
+        if (differs_at("viewport.xscale", i, std::bit_cast<u32>(expected_vp.xscale),
+                       std::bit_cast<u32>(live_vp.xscale))) {
+            return;
+        }
+        if (differs_at("viewport.xoffset", i, std::bit_cast<u32>(expected_vp.xoffset),
+                       std::bit_cast<u32>(live_vp.xoffset))) {
+            return;
+        }
+        if (differs_at("viewport.yscale", i, std::bit_cast<u32>(expected_vp.yscale),
+                       std::bit_cast<u32>(live_vp.yscale))) {
+            return;
+        }
+        if (differs_at("viewport.yoffset", i, std::bit_cast<u32>(expected_vp.yoffset),
+                       std::bit_cast<u32>(live_vp.yoffset))) {
+            return;
+        }
+        if (differs_at("viewport.zscale", i, std::bit_cast<u32>(expected_vp.zscale),
+                       std::bit_cast<u32>(live_vp.zscale))) {
+            return;
+        }
+        if (differs_at("viewport.zoffset", i, std::bit_cast<u32>(expected_vp.zoffset),
+                       std::bit_cast<u32>(live_vp.zoffset))) {
+            return;
+        }
+        if (expected.mode_control.vport_scissor_enable &&
+            differs_at("viewport_scissor", i,
+                       pack_viewport_scissor(expected.viewport_scissors[i]),
+                       pack_viewport_scissor(live.viewport_scissors[i]))) {
+            return;
+        }
+    }
+    const auto& expected_depth = expected.depth_control;
+    const auto& live_depth = live.depth_control;
+    const bool expected_depth_test =
+        expected_depth.depth_enable && expected.depth_buffer.DepthValid();
+    const bool live_depth_test = live_depth.depth_enable && live.depth_buffer.DepthValid();
+    if (differs("depth_test", expected_depth_test, live_depth_test)) {
+        return;
+    }
+    const bool expected_depth_write =
+        expected_depth_test && expected_depth.depth_write_enable &&
+        !expected.depth_render_control.depth_clear_enable;
+    const bool live_depth_write = live_depth_test && live_depth.depth_write_enable &&
+                                  !live.depth_render_control.depth_clear_enable;
+    if (differs("depth_write", expected_depth_write, live_depth_write)) {
+        return;
+    }
+    if (differs("depth_bounds_enable", u64(expected_depth.depth_bounds_enable),
+                u64(live_depth.depth_bounds_enable))) {
+        return;
+    }
+    if (expected_depth_test &&
+        differs("depth_func", u64(expected_depth.depth_func), u64(live_depth.depth_func))) {
+        return;
+    }
+    if (expected_depth.depth_bounds_enable) {
+        if (differs("depth_bounds_min", std::bit_cast<u32>(expected.depth_bounds_min),
+                    std::bit_cast<u32>(live.depth_bounds_min))) {
+            return;
+        }
+        if (differs("depth_bounds_max", std::bit_cast<u32>(expected.depth_bounds_max),
+                    std::bit_cast<u32>(live.depth_bounds_max))) {
+            return;
+        }
+    }
+    const bool expected_bias = expected.polygon_control.NeedsBias();
+    const bool live_bias = live.polygon_control.NeedsBias();
+    if (differs("depth_bias_enable", expected_bias, live_bias)) {
+        return;
+    }
+    if (expected_bias) {
+        const bool expected_front = expected.polygon_control.enable_polygon_offset_front;
+        const bool live_front = live.polygon_control.enable_polygon_offset_front;
+        if (differs("depth_bias_front", expected_front, live_front)) {
+            return;
+        }
+        if (differs("depth_bias_constant", std::bit_cast<u32>(expected.poly_offset.depth_bias),
+                    std::bit_cast<u32>(live.poly_offset.depth_bias))) {
+            return;
+        }
+        if (differs("depth_bias_offset",
+                    std::bit_cast<u32>(expected_front ? expected.poly_offset.front_offset
+                                                     : expected.poly_offset.back_offset),
+                    std::bit_cast<u32>(live_front ? live.poly_offset.front_offset
+                                                  : live.poly_offset.back_offset))) {
+            return;
+        }
+        if (differs("depth_bias_scale",
+                    std::bit_cast<u32>(expected_front ? expected.poly_offset.front_scale
+                                                     : expected.poly_offset.back_scale),
+                    std::bit_cast<u32>(live_front ? live.poly_offset.front_scale
+                                                  : live.poly_offset.back_scale))) {
+            return;
+        }
+    }
+    const bool expected_stencil_test =
+        expected_depth.stencil_enable && expected.depth_buffer.StencilValid();
+    const bool live_stencil_test = live_depth.stencil_enable && live.depth_buffer.StencilValid();
+    if (differs("stencil_test", expected_stencil_test, live_stencil_test)) {
+        return;
+    }
+    if (expected_stencil_test) {
+        const bool expected_two_sided = expected_depth.backface_enable;
+        const bool live_two_sided = live_depth.backface_enable;
+        if (differs("stencil_two_sided", expected_two_sided, live_two_sided)) {
+            return;
+        }
+        if (differs("stencil_clear_enable",
+                    u64(expected.depth_render_control.stencil_clear_enable),
+                    u64(live.depth_render_control.stencil_clear_enable))) {
+            return;
+        }
+        if (differs("stencil_ref_func", u64(expected_depth.stencil_ref_func),
+                    u64(live_depth.stencil_ref_func))) {
+            return;
+        }
+        if (differs("stencil_control",
+                    expected.reg_array[RegWord(expected, expected.stencil_control)],
+                    live.reg_array[RegWord(live, live.stencil_control)])) {
+            return;
+        }
+        if (differs("stencil_ref_front", pack_stencil_ref(expected.stencil_ref_front),
+                    pack_stencil_ref(live.stencil_ref_front))) {
+            return;
+        }
+        if (expected_two_sided &&
+            differs("stencil_ref_back", pack_stencil_ref(expected.stencil_ref_back),
+                    pack_stencil_ref(live.stencil_ref_back))) {
+            return;
+        }
+    }
+    for (u32 i = 0; i < expected.blend_constants.size(); ++i) {
+        if (differs_at("blend_constants", i,
+                       std::bit_cast<u32>(expected.blend_constants[i]),
+                       std::bit_cast<u32>(live.blend_constants[i]))) {
+            return;
+        }
+    }
+    if (differs("line_width", std::bit_cast<u32>(expected.line_control.Width()),
+                std::bit_cast<u32>(live.line_control.Width()))) {
+        return;
+    }
+    if (differs("enable_primitive_restart", expected.enable_primitive_restart & 1,
+                live.enable_primitive_restart & 1)) {
+        return;
+    }
+    if (differs("primitive_type", u64(expected.primitive_type), u64(live.primitive_type))) {
+        return;
+    }
+    const u64 expected_cull = GcnToVk::IsPrimitiveCulled(expected.primitive_type)
+                                  ? u64(expected.polygon_control.CullingMode())
+                                  : ~0ull;
+    const u64 live_cull = GcnToVk::IsPrimitiveCulled(live.primitive_type)
+                              ? u64(live.polygon_control.CullingMode())
+                              : ~0ull;
+    if (differs("cull_mode", expected_cull, live_cull)) {
+        return;
+    }
+    if (differs("front_face", u64(expected.polygon_control.front_face),
+                u64(live.polygon_control.front_face))) {
+        return;
+    }
+    std::snprintf(out, out_size, "seeded_slice_override (published snapshot matches live)");
 }
 
 u64 HashRenderingFormats(const PipelineRenderingFormats& formats) noexcept {

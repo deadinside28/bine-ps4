@@ -137,6 +137,12 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords);
 /// static/dynamic hashes, formats, write masks) and publishes it to the directory.
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
                          const Gcn::Regs& regs) noexcept;
+/// Whether consecutive same-pass spans may be batched into one compute prep dispatch and one
+/// executeCommands pass (BB_GAME_VK_DIRECT_BATCH; on unless set to 0).
+[[nodiscard]] bool BatchEnabled() noexcept;
+/// GPU thread: one pending batch was executed: `spans` secondaries and `chunks` prep-arena chunks
+/// in one pass instance.
+void NoteBatchFlushed(u32 spans, u32 chunks) noexcept;
 /// GPU thread, per draw: publishes the current Set 1/Set 2, table epoch and pass constants.
 /// `jitter_zero` is false while the port shifts scene viewports (the secondary's dynamic state
 /// cannot express that shift, so no span may be recorded then).
@@ -156,8 +162,9 @@ void NoteExecuteReject(ExecuteReject reason) noexcept;
 void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 expected_hash,
                          u64 live_hash, const char* detail = nullptr) noexcept;
 /// BB_GAME_VK_DIRECT_REPORT: the first 4 static and the first 4 dynamic hash rejects print the
-/// first register word whose live value differs from the published snapshot (`kind` names which
-/// hash was checked) plus the program addresses, the primitive and both hashes.
+/// first register field whose live value differs from what the published snapshot and program
+/// addresses name (`kind` names which hash was checked) plus the program addresses, the primitive
+/// and both hashes. The diagnostic is exact: only the fields the hash consumes are compared.
 void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn::Regs& live_regs,
                            u64 expected_hash, u64 live_hash) noexcept;
 void NoteVerify(bool mismatch) noexcept;
