@@ -1097,10 +1097,25 @@ u32 Rasterizer::PublishReadyResources() {
                         return {resolved_vk_view, vk::ImageLayout::eDepthStencilReadOnlyOptimal};
                     }
                     const auto cur_layout = image.GetStateLayout();
+                    // Bindless::AcquireImage updates a VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE descriptor
+                    // (VUID-VkWriteDescriptorSet-descriptorType-04149): only sampled-compatible layouts may be
+                    // written to VkDescriptorImageInfo. When the depth target is still in a write-only layout
+                    // (e.g. eDepthAttachmentOptimal during a flush-time PreparePass after Regs() moved on),
+                    // publish the read-only target layout and re-queue the transition for after the pass.
+                    const bool sampled_compatible =
+                        cur_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                        cur_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+                        cur_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal ||
+                        cur_layout == vk::ImageLayout::eShaderReadOnlyOptimal ||
+                        cur_layout == vk::ImageLayout::eGeneral ||
+                        cur_layout == vk::ImageLayout::eReadOnlyOptimal ||
+                        cur_layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT;
                     if (cur_layout != vk::ImageLayout::eDepthStencilReadOnlyOptimal) {
                         requeue_written_target = true;
                     }
-                    return {resolved_vk_view, cur_layout};
+                    return {resolved_vk_view,
+                            sampled_compatible ? cur_layout
+                                               : vk::ImageLayout::eDepthStencilReadOnlyOptimal};
                 }
                 TransitSampled(image, desc_entry.desc, image.BindingState(), false);
                 return {resolved_vk_view, image.GetStateLayout()};
