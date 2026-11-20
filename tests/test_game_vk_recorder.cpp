@@ -5,6 +5,7 @@
 // the no-op behaviour of the prep arena and the PM4 hooks without an Instance. No Vulkan device.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -887,6 +888,130 @@ void TestBreaksSpanForStream() {
           "a changed word inside a multi-word write breaks the span");
 }
 
+/// The non-occlusion packets a span may carry, the compute SH bank it may not, and the pass
+/// sub-groups the break report names.
+void TestBreaksSpanNonBreakingOps() {
+    const u32 no_body[3] = {};
+    for (const BbCp::Op op :
+         {BbCp::Op::ContextControl, BbCp::Op::AcquireMem, BbCp::Op::PfpSyncMe}) {
+        Check(!GVK::BreaksSpan(op, nullptr, 0), "a context/sync packet does not break a span");
+        Check(!GVK::BreaksSpan(op, no_body, 3),
+              "a context/sync packet with a body does not break a span");
+    }
+    Check(!GVK::BreaksSpan(BbCp::Op::SetConfigReg, nullptr, 0),
+          "a register packet without a word does not break a span");
+
+    GVK::DcbStream stream;
+    stream.shadow.SetDefaults();
+    const auto event_body = [](u32 type, u32 index) {
+        std::array<u32, 3> body{type | (index << 8), 0, 0};
+        return body;
+    };
+    const auto stream_breaks = [&](BbCp::Op op, const u32* body, u32 words) {
+        return GVK::BreaksSpanForStream(stream, op, body, words);
+    };
+
+    const auto streamout = event_body(BbCp::EventWrite::SoVgtStreamoutFlush, 0);
+    Check(!GVK::BreaksSpan(BbCp::Op::EventWrite, streamout.data(), 3),
+          "a streamout flush does not break a span");
+    Check(!stream_breaks(BbCp::Op::EventWrite, streamout.data(), 3),
+          "a streamout flush does not break a continuing span");
+    const auto other = event_body(0, 2); // Index != IndexZpassDone
+    Check(!GVK::BreaksSpan(BbCp::Op::EventWrite, other.data(), 3),
+          "a generic event does not break a span");
+    Check(!stream_breaks(BbCp::Op::EventWrite, other.data(), 3),
+          "a generic event does not break a continuing span");
+    const auto zpass = event_body(BbCp::EventWrite::ZpassDone,
+                                  BbCp::EventWrite::IndexZpassDone);
+    Check(GVK::BreaksSpan(BbCp::Op::EventWrite, zpass.data(), 3),
+          "an occlusion ZPASS_DONE breaks a span");
+    Check(stream_breaks(BbCp::Op::EventWrite, zpass.data(), 3),
+          "an occlusion ZPASS_DONE breaks a continuing span");
+    const auto stat = event_body(BbCp::EventWrite::PixelPipeStatDump,
+                                 BbCp::EventWrite::IndexZpassDone);
+    Check(GVK::BreaksSpan(BbCp::Op::EventWrite, stat.data(), 3),
+          "a pixel pipe statistics event breaks a span");
+
+    const u32 compute_sh[2] = {0x0400, 0x1234};
+    Check(GVK::BreaksSpan(BbCp::Op::SetShReg, compute_sh, 2),
+          "a compute SH register write breaks a graphics span");
+    Check(stream_breaks(BbCp::Op::SetShReg, compute_sh, 2),
+          "a compute SH register write breaks a continuing graphics span");
+    const u32 graphics_sh[2] = {0x0040, 0x1234};
+    Check(!GVK::BreaksSpan(BbCp::Op::SetShReg, graphics_sh, 2),
+          "a graphics SH register write stays inside the span");
+    Check(!stream_breaks(BbCp::Op::SetShReg, graphics_sh, 2),
+          "a graphics SH register write keeps the continuing span");
+    const u32 boundary_sh[2] = {0x0200, 0x1234};
+    Check(GVK::BreaksSpan(BbCp::Op::SetShReg, boundary_sh, 2),
+          "the first compute SH word (0x200) breaks a graphics span");
+    Check(stream_breaks(BbCp::Op::SetShReg, boundary_sh, 2),
+          "the first compute SH word (0x200) breaks a continuing graphics span");
+    const u32 exact_fit_sh[2] = {0x01FF, 0x1234};
+    Check(!GVK::BreaksSpan(BbCp::Op::SetShReg, exact_fit_sh, 2),
+          "a graphics SH write ending exactly at 0x200 stays inside the span");
+    Check(!stream_breaks(BbCp::Op::SetShReg, exact_fit_sh, 2),
+          "a graphics SH write ending exactly at 0x200 keeps the continuing span");
+    const u32 crossing_sh[5] = {0x01FE, 1, 2, 3, 4};
+    Check(GVK::BreaksSpan(BbCp::Op::SetShReg, crossing_sh, 5),
+          "a graphics SH write crossing 0x200 breaks a span");
+    Check(stream_breaks(BbCp::Op::SetShReg, crossing_sh, 5),
+          "a graphics SH write crossing 0x200 breaks a continuing span");
+
+    stream.shadow.reg_array[0xA08E] = 0xFF;
+    stream.MarkKnown(0xA08E, 1);
+    const auto bucket = [&](u32 index, u32 value) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanPassRangeBucket(stream, BbCp::Op::SetContextReg, body, 2);
+    };
+    Check(bucket(0x008E, 0xFF) == -1, "a repeated target mask names no bucket");
+    Check(bucket(0x008E, 0x0F) == 3, "a changed target mask names the cb_tmask bucket");
+    Check(bucket(0x0000, 0x1) == 0, "a changed render control names the db_ctl bucket");
+    Check(bucket(0x0010, 0x1) == 2, "a changed depth info word names the db_info bucket");
+    Check(bucket(0x0318, 0x40000) == 6, "a moved colour target names the cb_rt bucket");
+    Check(GVK::BreaksSpanPassRangeBucket(stream, BbCp::Op::SetShReg, graphics_sh, 2) == -1,
+          "a non-context register packet names no bucket");
+}
+
+/// The hash-diff diagnostic names only the fields the corresponding hash consumes.
+void TestDescribeHashDiffIgnoresInactiveDepthBounds() {
+    Gcn::Regs base;
+    base.SetDefaults();
+    base.depth_control.depth_bounds_enable = 0;
+    base.depth_bounds_min = 0.0f;
+    base.depth_bounds_max = 1.0f;
+    Gcn::Regs live;
+    std::memcpy(&live, &base, sizeof(live));
+    live.depth_bounds_min = std::bit_cast<float>(0x3c03c3c0u);
+    const u32 prim = u32(Gcn::PrimitiveType::TriangleList);
+    Check(GVK::HashDynamicBaseState(base) == GVK::HashDynamicBaseState(live),
+          "inactive depth bounds do not move the dynamic hash");
+
+    char text[160] = {};
+    GVK::DescribeHashDiff(false, base, live, prim, prim, text, sizeof(text));
+    Check(std::strstr(text, "depth_bounds") == nullptr &&
+              std::strstr(text, "0xa008") == nullptr,
+          "the dynamic diff does not name inactive depth bounds");
+
+    Gcn::Regs blend = live;
+    blend.blend_constants[0] = std::bit_cast<float>(0x3f800001u);
+    Check(GVK::HashDynamicBaseState(base) != GVK::HashDynamicBaseState(blend),
+          "a blend constant moves the dynamic hash");
+    GVK::DescribeHashDiff(false, base, blend, prim, prim, text, sizeof(text));
+    Check(std::strstr(text, "blend_constants") != nullptr,
+          "the dynamic diff names the changed blend constant");
+
+    Gcn::Regs static_live = live;
+    static_live.blend_control[0].enable = static_live.blend_control[0].enable != 0 ? 0u : 1u;
+    Check(GVK::HashGamePipelineStaticState(base, prim) !=
+              GVK::HashGamePipelineStaticState(static_live, prim),
+          "a blend control moves the static hash");
+    GVK::DescribeHashDiff(true, base, static_live, prim, prim, text, sizeof(text));
+    Check(std::strstr(text, "blend_control") != nullptr &&
+              std::strstr(text, "depth_bounds") == nullptr,
+          "the static diff names the changed blend control, not the inactive bounds");
+}
+
 /// Two spans at one address are told apart by the packets' digest, not the address alone.
 void TestSpanPacketHashing() {
     const u32 draw_a[6] = {0xC0031234u, 0x0000A1FAu, 0x00100000u, 0x10u, 0x20u, 0x30u};
@@ -1429,6 +1554,8 @@ int main() {
     TestDcbStreamsInterleave();
     TestPacketClassification();
     TestBreaksSpanForStream();
+    TestBreaksSpanNonBreakingOps();
+    TestDescribeHashDiffIgnoresInactiveDepthBounds();
     TestSpanPacketHashing();
     TestDirectoryUpgradeIneligible();
     TestDirectoryBoundedSnapshotRefresh();

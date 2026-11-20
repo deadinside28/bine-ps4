@@ -687,6 +687,13 @@ public:
     void ExecutePreRecordedSecondary(const RenderState& bine_state, vk::CommandBuffer bine_secondary,
                                      bool bine_resumePass = false);
 
+    /// BB_GAME_VK_DIRECT batching: the same pass instance, but its content is several pre-recorded
+    /// secondaries executed in recording order. One BeginRendering -> executeCommands -> EndRendering
+    /// for the whole run, so consecutive spans of one pass do not open a pass each.
+    void ExecutePreRecordedSecondaries(const RenderState& bine_state,
+                                       std::vector<vk::CommandBuffer> bine_secondaries,
+                                       bool bine_resumePass = false);
+
     /// BB_GAME_VK_DIRECT: a span that belonged to the open pass was refused after the pass was
     /// closed for V2Ready::PreparePass. The inline replay that follows re-begins the same state;
     /// the attachments already hold the pass's content, so it must load, not clear.

@@ -229,6 +229,11 @@ void CommandProcessor::BeginGraphics(Work& work) {
 }
 
 void CommandProcessor::EndGraphics(Work& work) {
+    // A pending run of recorded same-pass spans is GPU work of this submission: it must execute
+    // before the submission is retired/fenced.
+    if (rasterizer) {
+        rasterizer->FlushPendingGameVkSpans();
+    }
     // The constant engine's buffer to its end.
     while (work.ce_started && RunConstantEngine(work) == Status::Wait) {
     }
@@ -498,6 +503,11 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
     Walk& walk = work.walk;
     const CpFastPath fast_mode = FastPathMode();
     while (!walk.Done()) {
+        if (num_commands.load(std::memory_order_relaxed) != 0 && rasterizer != nullptr) {
+            // The queue's commands may render, copy or wait for the GPU: a pending run of
+            // recorded spans executes before them.
+            rasterizer->FlushPendingGameVkSpans();
+        }
         RunCommands();
         BB_SECTION(CParse);
         Level& level = walk.levels[walk.top];
@@ -510,6 +520,9 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             cblock.Reset();
         }
         if (level.at >= level.end) {
+            if (rasterizer != nullptr) {
+                rasterizer->FlushPendingGameVkSpans();
+            }
             --walk.top;
             continue;
         }
@@ -528,7 +541,11 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                                                       u32(level.end - level.at), span)) {
                     if (Vulkan::GameVkDirect::VerifyMode()) {
                         // Run the packets normally and compare the walk's registers with the
-                        // delta at the span's end.
+                        // delta at the span's end. A pending run executes first: its spans are
+                        // not verified here, but they must not outlive this walk.
+                        if (rasterizer != nullptr) {
+                            rasterizer->FlushPendingGameVkSpans();
+                        }
                         Vulkan::GameVkDirect::VerifyArm(span, level.at + span.dwords);
                         Vulkan::GameVkDirect::ReleaseUnusedSpan(span);
                     } else if (rasterizer == nullptr) {
@@ -608,6 +625,66 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             }
             if (handled) {
                 continue;
+            }
+        }
+        // BB_GAME_VK_DIRECT_BATCH: a pending run of same-pass secondaries stays alive across
+        // type-2 filler and the packets that only touch registers or are inert. Every other
+        // packet (a draw, an indirect, a dispatch, a clear, a wait, an end-of-pipe event, a
+        // copy, a type-0 register write, ...) can produce GPU work or synchronize: the run
+        // executes first.
+        if (rasterizer != nullptr && rasterizer->HasPendingGameVkSpans()) {
+            bool keep = false;
+            const u32* const at = level.at;
+            const u32 type = *at >> 30;
+            if (type == 2) {
+                keep = true; // filler padding
+            } else if (type == 3) {
+                const u32 words = Header{*at}.BodyWords();
+                if (at + 1 + words <= level.end) {
+                    const Op op = Header{*at}.Opcode();
+                    const u32* const body = at + 1;
+                    switch (op) {
+                    case Op::IndexBase:
+                    case Op::IndexType:
+                    case Op::NumInstances:
+                    case Op::IndexBufferSize:
+                    case Op::SetConfigReg:
+                    case Op::SetContextReg:
+                    case Op::SetUconfigReg:
+                    case Op::ContextControl:
+                    case Op::AcquireMem:
+                    case Op::PfpSyncMe:
+                        keep = true;
+                        break;
+                    case Op::SetShReg: {
+                        // The compute SH bank starts at ComputeShOffset and is not state a
+                        // graphics span inherits: a write that starts in it or crosses into it
+                        // ends the run.
+                        const u32 sh_off = words >= 1 ? (body[0] & 0xFFFF) : ComputeShOffset;
+                        keep = words >= 1 && !InComputeRange(sh_off) &&
+                               sh_off < ComputeShOffset &&
+                               sh_off + (words - 1) <= ComputeShOffset;
+                        break;
+                    }
+                    case Op::Nop:
+                        // Plain padding and payload NOPs the decoder ignores; the flip and the
+                        // scope markers delimit work.
+                        keep = words == 0 ||
+                               (body[0] != NopPayload::PatchedFlip &&
+                                body[0] != NopPayload::MarkerPush &&
+                                body[0] != NopPayload::ColorMarkerPush &&
+                                body[0] != NopPayload::MarkerPop);
+                        break;
+                    case Op::EventWrite:
+                        keep = Vulkan::GameVkDirect::IsNonOcclusionEventWrite(body, words);
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+            if (!keep) {
+                rasterizer->FlushPendingGameVkSpans();
             }
         }
         const u32 header = *level.at;
