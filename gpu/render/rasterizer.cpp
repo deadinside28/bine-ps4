@@ -400,10 +400,53 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // the layout transitions, the target uploads and the pass contents are the primary's. Only
     // the draw commands come from the secondary.
     DrawBindingContext& ctx = W().draw_bindings;
-    ctx = {};
+    // Do not reset the whole context: `cb_descs`/`db_desc` are the memoized target descriptions
+    // `W().last_targets` hands back without refilling (FindTargetMemoized returns the id alone on
+    // a hit). Wiping them made the pass bind dummy R8G8B8A8Unorm descriptions while the ids were
+    // valid. Only the per-draw transient state is dropped.
+    ctx.bound_images.clear();
+    ctx.bound_buffers.clear();
+    ctx.needs_barrier = false;
+    ctx.attachment_feedback_loop = false;
+    ctx.push_data.scene_size = 0;
+    // Every exit, an early reject and a normal return alike, must clear the images this draw
+    // marked as targets (`is_target` outliving the span breaks the next binding) and flush the
+    // barriers it armed (a pending barrier may not land inside a render pass).
+    struct ScopeCleanup {
+        Rasterizer& self;
+        DrawBindingContext& ctx;
+        ~ScopeCleanup() {
+            if (ctx.needs_barrier) {
+                if (self.scheduler.IsRendering()) {
+                    self.scheduler.EndRendering();
+                }
+                self.runtime.FlushBarriers();
+                V2SetSkip::Invalidate();
+                ctx.needs_barrier = false;
+            }
+            for (const auto id : ctx.bound_images) {
+                self.texture_cache.GetImage(id).BindingState() = {};
+            }
+            ctx.bound_images.clear();
+            ctx.bound_buffers.clear();
+            ctx.attachment_feedback_loop = false;
+        }
+    } scope_cleanup{*this, ctx};
     PrepareRenderState(pipeline, ctx);
     const RenderState state = BeginRendering(pipeline, ctx);
     if (scheduler.SecondaryAborted()) {
+        GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Other, span, 0, 0,
+                                          "secondary_aborted");
+        return reject(GameVkDirect::ExecuteReject::Other);
+    }
+    // The secondary's draws read the pass constants its own recording resolved; a republished
+    // scene size or a moved target scale would change them under the recorded commands.
+    if (ctx.push_data.scene_size != span.recorded_cpass.scene_size ||
+        target_scale[0] != span.recorded_target_scale[0] ||
+        target_scale[1] != span.recorded_target_scale[1]) {
+        GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Other, span,
+                                          span.recorded_cpass.scene_size,
+                                          ctx.push_data.scene_size, "scale_or_scene");
         return reject(GameVkDirect::ExecuteReject::Other);
     }
     // The secondary was recorded with its own inheritance info; executing it inside this pass
@@ -418,14 +461,46 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         return reject(GameVkDirect::ExecuteReject::Formats);
     }
     // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
-    // neither of which a render pass instance may hold.
+    // neither of which a render pass instance may hold. Remember whether the primary already had
+    // this exact pass open: the reopened instance must then load, not clear.
+    const bool was_rendering_same_pass =
+        scheduler.IsRenderingWith(state) || scheduler.IsResumingWith(state);
     scheduler.EndRendering();
+    // The written targets are still marked (`is_target`) here: the image table entries the
+    // secondary's draws read have to be republished before its commands, and a pass instance
+    // cannot hold the prepare's dispatches.
+    if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() || V2Ready::HasWrittenTargets()) {
+        // PreparePass returns whether it emitted a coarse barrier (or updated the page table),
+        // not whether the tables are ready; a republished written target that needed no layout
+        // transition returns false while the span may still run. The epoch re-check below is the
+        // actual precondition.
+        (void)V2Ready::PreparePass(*this);
+    }
+    const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
+    if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
+        span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
+        span.set1 != set1 || span.set2 != V2Ready::Set()) {
+        GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Epoch, span,
+                                          span.table_epoch, V2Ready::PublishedEpoch(),
+                                          "post_prepare_epoch");
+        if (was_rendering_same_pass) {
+            // The pass this span belonged to was closed for the prepare and is replayed inline:
+            // its attachments already hold the pass's content, so the replay must load it.
+            scheduler.ResumeRendering(state);
+        }
+        return reject(GameVkDirect::ExecuteReject::Epoch);
+    }
+    if (ctx.needs_barrier) {
+        V2SetSkip::Invalidate();
+        ctx.needs_barrier = false;
+    }
+    runtime.FlushBarriers();
     const vk::DescriptorSet ready_set = span.set2;
     const std::vector<GameVkDirect::SlotChunk> chunks = span.slot_chunks;
     scheduler.Record([chunks, ready_set](vk::CommandBuffer cmdbuf) {
         GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
     });
-    scheduler.ExecutePreRecordedSecondary(state, span.secondary_cmdbuf);
+    scheduler.ExecutePreRecordedSecondary(state, span.secondary_cmdbuf, was_rendering_same_pass);
     const u64 tick = scheduler.CurrentTick();
     for (const GameVkDirect::SlotChunk& chunk : chunks) {
         GameVkDirect::TrackSubmittedRange(chunk.first_slot, chunk.count, tick);
