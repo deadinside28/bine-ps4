@@ -1,11 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Compute pipelines: the driver's create call, a host replacement's module and the stats
-// capture, all under the driver cache's shared lock.
+// capture, all under the driver cache lock (shared unless Vulkan validation serializes it).
 #include <atomic>
 #include <cstdio>
-#include <mutex>
-#include <shared_mutex>
 
 #include "common/assert.h"
 #include "games/game_profile.h"
@@ -105,7 +103,7 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
             .layout = *pipeline_layout,
         };
         const vk::Device device = this->instance.GetDevice();
-        std::shared_lock cache_lock{DriverPcache::CacheMutex()};
+        DriverPcache::PipelineCreateLock cache_lock{this->instance.IsValidationEnabled()};
         pipeline = Pipelines::Check(device.createComputePipelineUnique(cache, pipeline_ci),
                                     from_cache, "compute");
         if (is_v2_compute) {

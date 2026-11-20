@@ -325,6 +325,11 @@ public:
         return robust_buffer_access2;
     }
 
+    /// True when the Vulkan instance was created with validation layers enabled.
+    [[nodiscard]] bool IsValidationEnabled() const noexcept {
+        return validation_enabled;
+    }
+
     // Extensions.
     bool IsMaintenance8Supported() const {
         return ext.maintenance_8;
@@ -577,6 +582,7 @@ private:
     bool derivatives_linear = false;
     bool block_texel_view = false;
     bool robust_buffer_access2 = false;
+    bool validation_enabled = false;
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
