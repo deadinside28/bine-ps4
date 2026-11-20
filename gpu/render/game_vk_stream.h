@@ -200,14 +200,16 @@ inline u64 HashPacketDwords(const u32* words, u32 count) noexcept {
 
 /// How a walker sees the next word of a DCB.
 enum class PacketClass : u8 {
-    Filler,   ///< one padding dword (type 2)
-    Packet,   ///< a type-3 packet with `body_words` body dwords, fully inside the window
-    Register, ///< a type-0 register write: the index and one value dword
-    Stop,     ///< unknown type or not written up to `stop` yet
+    Filler,  ///< one padding dword (type 2)
+    Packet,  ///< a type-3 packet with `body_words` body dwords, fully inside the window
+    Invalid, ///< type 0 or type 1: cp_graphics.cpp executes only type-2 filler and type-3 packets
+    Stop,    ///< window exhausted, or a type-3 packet not yet written up to `stop`
 };
 
-/// Classifies the packet at `at` without reading past `stop`: a type-0 write needs its value
-/// dword, a type-3 packet its whole body.
+/// Classifies the packet at `at` without reading past `stop`: a type-3 packet needs its whole
+/// body. Type 0/1 words are not registers on the PS4's CIK-era command processor: it knows only
+/// type-2 filler and type-3 packets, so a walker that consumed them as writes would drift off
+/// the packet boundaries.
 inline PacketClass ClassifyPacket(const u32* at, const u32* stop, u32& body_words) noexcept {
     if (at >= stop) {
         return PacketClass::Stop;
@@ -221,10 +223,7 @@ inline PacketClass ClassifyPacket(const u32* at, const u32* stop, u32& body_word
         body_words = BbCp::Header{header}.BodyWords();
         return at + 1 + body_words <= stop ? PacketClass::Packet : PacketClass::Stop;
     }
-    if (type == 0) {
-        return at + 2 <= stop ? PacketClass::Register : PacketClass::Stop;
-    }
-    return PacketClass::Stop;
+    return PacketClass::Invalid;
 }
 
 /// One guest DCB's walk state: the register shadow it built, the words seen written since, and
