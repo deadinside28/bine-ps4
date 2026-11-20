@@ -9,6 +9,7 @@
 #include "shim/bb_env.h"
 
 #include "bbport_free_check.h"
+#include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
 #include "bbport_copy.h"
 #include "bbport_threads.h"
@@ -417,6 +418,7 @@ void Rasterizer::SubmitForSignals() {
 }
 
 void Rasterizer::SubmitForSignalsNow() {
+    const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::SubmitSignals};
     {
         BB_SECTION(SignalPublish);
         PublishSignals(); // the end of a guest submission

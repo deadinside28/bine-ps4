@@ -19,6 +19,7 @@
 #include "common/thread.h"
 #include <string>
 #include <filesystem>
+#include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
@@ -59,7 +60,10 @@ void Rasterizer::DispatchDirect() {
         PostDraw(pipeline, nullptr, false, 0, &CsRegs());
         return;
     }
-    DispatchRecord(pipeline);
+    {
+        const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::ComputeDispatch};
+        DispatchRecord(pipeline);
+    }
 }
 
 namespace {

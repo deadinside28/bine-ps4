@@ -97,6 +97,8 @@ struct Counters {
     std::atomic<u64> other_imported_switch{0};
     /// OnSubmitGfx found another thread's context with an open span inside the submitted range.
     std::atomic<u64> other_ctx_open_at_submit{0};
+    /// OnSubmitGfx closed such a span itself (BB_GAME_VK_DIRECT_SUBMIT_CLOSE).
+    std::atomic<u64> other_ctx_closed_at_submit{0};
     /// Why a pre-dispatch-ready span did not execute inside the open secondary pass.
     std::array<std::atomic<u64>, u32(InPassMiss::Count)> in_pass_miss{};
     /// A continuing span was closed by a packet a secondary cannot carry, by opcode: the report
@@ -115,6 +117,10 @@ struct Counters {
     std::atomic<u64> predispatch_chunks{0};
     std::atomic<u64> predispatch_dispatches{0};
     std::atomic<u64> in_pass_spans{0};
+    /// BB_GAME_VK_DIRECT_PROFILE: per-site CPU nanoseconds and call counts (never TLS: the
+    /// buckets are read and written by every game and GPU thread through the atomics).
+    std::array<std::atomic<u64>, u32(DirectProf::Count)> prof_ns{};
+    std::array<std::atomic<u64>, u32(DirectProf::Count)> prof_calls{};
 
     void Reset() {
         observed_draws.store(0, std::memory_order_relaxed);
@@ -149,6 +155,7 @@ struct Counters {
         other_dcb_switch.store(0, std::memory_order_relaxed);
         other_imported_switch.store(0, std::memory_order_relaxed);
         other_ctx_open_at_submit.store(0, std::memory_order_relaxed);
+        other_ctx_closed_at_submit.store(0, std::memory_order_relaxed);
         for (std::atomic<u64>& count : in_pass_miss) {
             count.store(0, std::memory_order_relaxed);
         }
@@ -166,6 +173,12 @@ struct Counters {
         predispatch_chunks.store(0, std::memory_order_relaxed);
         predispatch_dispatches.store(0, std::memory_order_relaxed);
         in_pass_spans.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& ns : prof_ns) {
+            ns.store(0, std::memory_order_relaxed);
+        }
+        for (std::atomic<u64>& calls : prof_calls) {
+            calls.store(0, std::memory_order_relaxed);
+        }
     }
 };
 
@@ -183,6 +196,12 @@ bool InheritedQueriesEnabled() noexcept {
     static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_INHERITED_QUERIES");
     return on;
 }
+/// BB_GAME_VK_DIRECT_SUBMIT_CLOSE (on unless set to 0): a submission closes another GX thread's
+/// span still open inside its command buffer range instead of leaving it for that thread.
+bool SubmitCloseOthersEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SUBMIT_CLOSE");
+    return enabled;
+}
 std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
@@ -196,6 +215,11 @@ thread_local u64 t_ctx_session = 0;
 } // namespace
 
 struct GameThreadCtx {
+    /// Guards the context's mutable state (pool, owned, free_cmds, streams, build,
+    /// last_range_*, effective_regs, packet_words). OnSubmitGfx may close another thread's open
+    /// span; the strict order is: g_registry_mutex before ctx_mutex, never held together, and
+    /// only one ctx_mutex at a time. Report takes ctx_mutex then return_mutex.
+    std::mutex ctx_mutex;
     std::atomic<bool> live{true};
     /// The open span's guest address, published so OnSubmitGfx can name another thread's span
     /// still open inside the submitted range without walking that context's build.
@@ -261,7 +285,7 @@ struct GameThreadCtx {
 
 namespace {
 
-std::vector<std::unique_ptr<GameThreadCtx>> g_registry;
+std::vector<std::shared_ptr<GameThreadCtx>> g_registry;
 
 SpanBucket& BucketOf(u64 start_addr) noexcept {
     return (*g_spans)[u32(start_addr >> 2) & (kSpanStripes - 1)];
@@ -1210,7 +1234,7 @@ GameThreadCtx* CtxForThread() noexcept {
     if (g_instance == nullptr || g_recorder_shutting_down.load(std::memory_order_acquire)) {
         return nullptr;
     }
-    auto owned = std::make_unique<GameThreadCtx>();
+    auto owned = std::make_shared<GameThreadCtx>();
     ctx = owned.get();
     const vk::CommandPoolCreateInfo pool_info{
         // Transient: every secondary is one-time submit and usually short-lived. Reset the
@@ -1240,6 +1264,10 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept;
 bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const u32* packet,
                   u32 body_words) noexcept {
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
+    // A changed CB_TARGET_MASK channel mask is expressible inside a continuing secondary only
+    // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
+    // every target-mask write still splits the span.
+    const bool tmask_dynamic = g_caps.color_write_mask && TmaskSpanEnabled();
     if (op == BbCp::Op::ClearState) {
         CloseSpan(ctx, CloseReason::ClearState);
         ApplyToShadow(stream, packet, body_words, op);
@@ -1294,12 +1322,13 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         }
         return true;
     }
-    if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words)) {
+    if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words,
+                                              tmask_dynamic)) {
         if (ctx.build.span.draws != 0) {
             g_count.breaks_op_opcode[u8(op)].fetch_add(1, std::memory_order_relaxed);
             if (op == BbCp::Op::SetContextReg) {
                 const s32 bucket =
-                    BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words);
+                    BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words, tmask_dynamic);
                 if (bucket >= 0 && bucket < 7) {
                     g_count.breaks_pass_bucket[u32(bucket)].fetch_add(1,
                                                                       std::memory_order_relaxed);
@@ -1560,6 +1589,7 @@ void RecorderShutdown() noexcept {
     }
     Report();
     t_ctx = nullptr;
+    std::vector<std::shared_ptr<GameThreadCtx>> doomed;
     {
         std::scoped_lock lock{g_registry_mutex};
         if (g_spans) {
@@ -1569,20 +1599,25 @@ void RecorderShutdown() noexcept {
                 bucket.spans.clear();
             }
         }
-        for (const std::unique_ptr<GameThreadCtx>& ctx : g_registry) {
-            ctx->live.store(false, std::memory_order_release);
-            if (ctx->build.cmdbuf) {
-                (void)ctx->build.cmdbuf.reset();
-            }
-            ReleaseBuildChunks(ctx->build);
-            ctx->build = {};
-            // The return/free lists only hold command buffers of this pool; destroying the pool
-            // frees them, and the context goes away with the registry entry just below.
-            ctx->owned.clear();
-            ctx->pool.reset();
-        }
-        g_registry.clear();
+        doomed.swap(g_registry);
     }
+    // One context at a time, its ctx_mutex only: this serializes with a hook that entered before
+    // the session bump. The caller's contract (no new GX/draw thread enters a hook after this
+    // call) is what keeps another thread's cached raw `t_ctx` from being dereferenced here.
+    for (const std::shared_ptr<GameThreadCtx>& ctx : doomed) {
+        std::scoped_lock ctx_lk{ctx->ctx_mutex};
+        ctx->live.store(false, std::memory_order_release);
+        if (ctx->build.cmdbuf) {
+            (void)ctx->build.cmdbuf.reset();
+        }
+        ReleaseBuildChunks(ctx->build);
+        ctx->build = {};
+        // The return/free lists only hold command buffers of this pool; destroying the pool
+        // frees them, and the context goes away with the registry entry just below.
+        ctx->owned.clear();
+        ctx->pool.reset();
+    }
+    doomed.clear();
     Shutdown();
     PrepArenaShutdown();
     g_spans.reset();
@@ -1596,6 +1631,7 @@ bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
     if (!g_initialized.load(std::memory_order_acquire) || g_spans == nullptr) {
         return false;
     }
+    const DirectProfScope bine_prof{DirectProf::TryTakeSpan};
     SpanBucket& bucket = BucketOf(start_addr);
     std::scoped_lock lock{bucket.mutex};
     for (std::size_t i = 0; i < bucket.spans.size(); ++i) {
@@ -1802,9 +1838,11 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
     if (ctx == nullptr) {
         return;
     }
+    std::scoped_lock ctx_lk{ctx->ctx_mutex};
     DcbStream* const active = ctx->streams.active;
     // The same hooked method on the same buffer repeats many times per packet: no lookup, no
-    // walk, no lock.
+    // walk. The context lock is already held: a submission on another thread may close this
+    // thread's open span at any time, so the fast path is not lock-free.
     if (active != nullptr && active->dcb == dcb_ptr && active->walk_begin == beginptr &&
         active->walk_end == endptr) {
         return;
@@ -1859,6 +1897,8 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
     if (ctx == nullptr || cmdptr == 0) {
         return;
     }
+    // Serializes this thread's walk with a submission on another thread that closes its span.
+    std::scoped_lock ctx_lk{ctx->ctx_mutex};
     (void)PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
     WalkTo(*ctx, cmdptr);
 }
@@ -1872,6 +1912,7 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
     if (ctx == nullptr || cmdbuf == nullptr) {
         return;
     }
+    std::scoped_lock ctx_lk{ctx->ctx_mutex};
     const u64 ptr = reinterpret_cast<u64>(cmdbuf);
     if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
         return;
@@ -1884,6 +1925,7 @@ void ObserveRunAnchor(const u32* cmdbuf) {
     if (ctx == nullptr || cmdbuf == nullptr) {
         return;
     }
+    std::scoped_lock ctx_lk{ctx->ctx_mutex};
     const u64 ptr = reinterpret_cast<u64>(cmdbuf);
     if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
         return;
@@ -1896,6 +1938,7 @@ void CloseDcbSpan(u64 dcb_ptr) {
     if (ctx == nullptr) {
         return;
     }
+    std::scoped_lock ctx_lk{ctx->ctx_mutex};
     u64 beginptr = 0, endptr = 0, cmdptr = 0;
     if (!ReadDcb(dcb_ptr, beginptr, endptr, cmdptr)) {
         if (ctx->streams.active != nullptr && ctx->streams.active->dcb == dcb_ptr) {
@@ -1913,6 +1956,7 @@ void CloseAddrSpan(const u32* cmdbuf) {
     if (ctx == nullptr || cmdbuf == nullptr) {
         return;
     }
+    std::scoped_lock ctx_lk{ctx->ctx_mutex};
     if (ResolveAddrStream(*ctx, reinterpret_cast<u64>(cmdbuf), true) == nullptr) {
         return;
     }
@@ -1925,30 +1969,56 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     if (ctx == nullptr) {
         return;
     }
-    // Wave G14 diagnostics: how often another thread's span is still open inside the range this
-    // submission covers — a signal for CloseReason::Other spans that outlive their command buffer.
-    // The registry is walked ~once per submission, never per draw, and the tracking stays on
-    // regardless of BB_GAME_VK_DIRECT_REPORT so the report has the number.
+    // How often another thread's span is still open inside the range this submission covers — a
+    // signal for CloseReason::Other spans that outlive their command buffer. The registry is
+    // walked ~once per submission, never per draw, and the tracking stays on regardless of
+    // BB_GAME_VK_DIRECT_REPORT so the report has the number. A span found here is closed by this
+    // thread (BB_GAME_VK_DIRECT_SUBMIT_CLOSE): its worker may not reach the submission again, and
+    // an open build would pin its secondary and prep chunks.
     if (guest_dcb_addr != 0 && dwords != 0) {
         const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
-        u64 open_in_range = 0;
+        // Step 1: snapshot candidates under the registry lock only. g_registry_mutex and a
+        // ctx_mutex are never held together, and never two ctx_mutexes (RecorderShutdown,
+        // Report and this function share that order).
+        std::vector<std::shared_ptr<GameThreadCtx>> candidates;
         {
             std::scoped_lock lock{g_registry_mutex};
-            for (const std::unique_ptr<GameThreadCtx>& other : g_registry) {
+            for (const std::shared_ptr<GameThreadCtx>& other : g_registry) {
                 if (other.get() == ctx || !other->live.load(std::memory_order_acquire) ||
                     !other->has_open_span.load(std::memory_order_acquire)) {
                     continue;
                 }
                 const u64 addr = other->open_span_addr.load(std::memory_order_relaxed);
                 if (addr >= guest_dcb_addr && addr < end_addr) {
-                    ++open_in_range;
+                    candidates.push_back(other);
                 }
             }
         }
-        if (open_in_range != 0) {
-            g_count.other_ctx_open_at_submit.fetch_add(open_in_range, std::memory_order_relaxed);
+        if (!candidates.empty()) {
+            g_count.other_ctx_open_at_submit.fetch_add(candidates.size(),
+                                                       std::memory_order_relaxed);
+        }
+        if (!candidates.empty() && SubmitCloseOthersEnabled()) {
+            for (const std::shared_ptr<GameThreadCtx>& other : candidates) {
+                std::scoped_lock other_lk{other->ctx_mutex};
+                if (g_recorder_shutting_down.load(std::memory_order_acquire) ||
+                    !other->live.load(std::memory_order_acquire) || !other->build.open) {
+                    continue;
+                }
+                // Re-check the authoritative start address under the context's lock: the atomic
+                // hint may be stale by a publication in between.
+                const u64 start = other->build.span.start_addr;
+                if (start < guest_dcb_addr || start >= end_addr) {
+                    continue;
+                }
+                // No WalkTo on `other`: its worker walked every draw it emitted, and the trailing
+                // packets in the DCB belong to this submission's context.
+                CloseSpan(*other, CloseReason::Submit);
+                g_count.other_ctx_closed_at_submit.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
+    std::scoped_lock self_lk{ctx->ctx_mutex};
     DcbStream* stream = nullptr;
     if (guest_dcb_addr != 0 && dwords != 0) {
         const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
@@ -2117,9 +2187,16 @@ void Report() noexcept {
         u64 free_cmds = 0;
         u64 returned = 0;
         {
-            std::scoped_lock lock{g_registry_mutex};
-            contexts = g_registry.size();
-            for (const std::unique_ptr<GameThreadCtx>& ctx : g_registry) {
+            // Snapshot the registry and drop its lock: a context's ctx_mutex is taken one at a
+            // time afterwards (ctx_mutex -> return_mutex is the only nesting allowed here).
+            std::vector<std::shared_ptr<GameThreadCtx>> registry;
+            {
+                std::scoped_lock lock{g_registry_mutex};
+                registry = g_registry;
+            }
+            contexts = registry.size();
+            for (const std::shared_ptr<GameThreadCtx>& ctx : registry) {
+                std::scoped_lock ctx_lk{ctx->ctx_mutex};
                 std::scoped_lock entries{ctx->return_mutex};
                 owned += ctx->owned.size();
                 free_cmds += ctx->free_cmds.size();
@@ -2162,6 +2239,21 @@ void Report() noexcept {
                     (unsigned long long)predispatch_chunks,
                     (unsigned long long)predispatch_dispatches,
                     (unsigned long long)in_pass_spans);
+    }
+    if (ProfileEnabled()) {
+        static constexpr std::array<const char*, u32(DirectProf::Count)> kProfNames{{
+            "try_take_span", "try_execute_span", "execute_span", "flush_batch",
+            "apply_delta",   "inline_draw",      "compute_dispatch", "submit_signals",
+        }};
+        std::printf("Game VK direct profile (5 s):");
+        for (u32 i = 0; i < u32(DirectProf::Count); ++i) {
+            const u64 ns = g_count.prof_ns[i].exchange(0, std::memory_order_relaxed);
+            const u64 calls = g_count.prof_calls[i].exchange(0, std::memory_order_relaxed);
+            std::printf(" %s %.2fms/%llu=%.2fus", kProfNames[i], double(ns) / 1.0e6,
+                        (unsigned long long)calls,
+                        calls != 0 ? double(ns) / double(calls) / 1.0e3 : 0.0);
+        }
+        std::printf("\n");
     }
     const u64 published = g_count.spans_published.exchange(0, std::memory_order_relaxed);
     const u64 taken = g_count.spans_taken.exchange(0, std::memory_order_relaxed);
@@ -2224,12 +2316,14 @@ void Report() noexcept {
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::ClearState)].exchange(0),
                 (unsigned long long)g_count.close_reasons[u32(CloseReason::Other)].exchange(0));
     std::printf("Game VK direct span closes (other): non_contig %llu, invalid %llu, dcb_switch "
-                "%llu, imported_switch %llu, other_ctx_open_at_submit %llu\n",
+                "%llu, imported_switch %llu, other_ctx_open_at_submit %llu, "
+                "other_ctx_closed_at_submit %llu\n",
                 (unsigned long long)g_count.other_non_contig.exchange(0),
                 (unsigned long long)g_count.other_invalid.exchange(0),
                 (unsigned long long)g_count.other_dcb_switch.exchange(0),
                 (unsigned long long)g_count.other_imported_switch.exchange(0),
-                (unsigned long long)g_count.other_ctx_open_at_submit.exchange(0));
+                (unsigned long long)g_count.other_ctx_open_at_submit.exchange(0),
+                (unsigned long long)g_count.other_ctx_closed_at_submit.exchange(0));
     std::printf("Game VK direct in-pass misses: not_rendering %llu, diff_state %llu, not_sec "
                 "%llu, clear %llu, ctx_bar %llu, rt_bar %llu, not_predisp %llu, bad_set1 %llu, "
                 "not_ready %llu\n",
@@ -2447,6 +2541,30 @@ bool BatchEnabled() noexcept {
 bool PreDispatchEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH");
     return enabled;
+}
+
+bool MixedPassEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_MIXED_PASS");
+    return enabled;
+}
+
+bool TmaskSpanEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_TMASK_SPAN");
+    return enabled;
+}
+
+bool ProfileEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_PROFILE");
+    return enabled;
+}
+
+void NoteProfSample(DirectProf bucket, u64 ns) noexcept {
+    const u32 index = u32(bucket);
+    if (index >= u32(DirectProf::Count)) {
+        return;
+    }
+    g_count.prof_ns[index].fetch_add(ns, std::memory_order_relaxed);
+    g_count.prof_calls[index].fetch_add(1, std::memory_order_relaxed);
 }
 
 void NotePreDispatch(u32 waves, u32 chunks, u32 dispatches) noexcept {

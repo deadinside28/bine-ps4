@@ -383,8 +383,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                  v2_ready_index_ptr);
         return;
     }
-    DrawRecord(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch, ready_req_seq,
-               v2_ready_index_ptr);
+    {
+        const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::InlineDraw};
+        DrawRecord(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch,
+                   ready_req_seq, v2_ready_index_ptr);
+    }
 }
 
 
@@ -399,6 +402,7 @@ void Rasterizer::FlushPendingGameVkSpans() {
         std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
         return;
     }
+    const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::FlushBatch};
     // Take the run apart before anything below can re-enter this function (BeginRendering and
     // the scheduler's callbacks run inside it).
     PendingGameVkBatch batch = std::move(pending_game_vk);
@@ -457,6 +461,16 @@ void Rasterizer::FlushPendingGameVkSpans() {
                 scheduler, batch.set2, batch.table_epoch, dispatch_inv_epoch, all_chunks);
             GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
             dispatch_count = pre.dispatches;
+            // BB_GPU_PROFILE_SPLIT: the border before the secondaries' pass is charged here (a
+            // Mark ends the open pass), with a label naming what runs next.
+            if (auto* profiler = GpuProfiler::Get()) {
+                profiler->Mark(0x6A4E'0000ull ^ batch.formats_hash, [&batch] {
+                    return fmt::format("game vk secondaries {}x{} x {} ({} chunks), {} colours",
+                                       batch.state.width, batch.state.height,
+                                       batch.spans.size(), batch.total_chunks,
+                                       batch.state.num_color_attachments);
+                });
+            }
             scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, std::move(secondaries),
                                                             batch.was_rendering_same_pass);
         }
@@ -488,6 +502,7 @@ void Rasterizer::FlushPendingGameVkSpans() {
 }
 
 bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
+    const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::ExecuteSpan};
     const auto reject = [&span](GameVkDirect::ExecuteReject reason) {
         GameVkDirect::NoteExecuteReject(reason);
         GameVkDirect::ReleaseUnusedSpan(span);

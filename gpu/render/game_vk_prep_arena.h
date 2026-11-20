@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "common/types.h"
@@ -160,6 +161,13 @@ struct PrepChunkPool {
     std::unique_ptr<Chunk[]> chunks;
     std::atomic<u32> cursor{0};
     std::atomic<u64> completed_tick{0};
+    /// The chunks parked on a submission tick, `{chunk_index, wait_tick}`, in the order they were
+    /// parked: retirement walks this list instead of all 8192 chunks. A chunk cannot be reserved
+    /// while its tick is non-zero, so an entry stays valid until RetireUpTo/RetireIf frees it
+    /// (a later Discard/TrackSubmitted appends its newer tick as a second entry). A chunk lock is
+    /// never held while taking retire_mutex.
+    std::mutex retire_mutex;
+    std::vector<std::pair<u32, u64>> retire_list;
     /// Chunks a recording thread published and the GPU thread has not dispatched yet. Appended
     /// under the mutex, drained with a swap before a pass opens.
     std::mutex predispatch_mutex;
@@ -180,12 +188,18 @@ struct PrepChunkPool {
         chunks = std::make_unique<Chunk[]>(kPrepNumChunks);
         cursor.store(0, std::memory_order_relaxed);
         completed_tick.store(0, std::memory_order_relaxed);
+        std::scoped_lock lock{retire_mutex};
+        retire_list.clear();
     }
 
     void Reset() noexcept {
         chunks.reset();
         cursor.store(0, std::memory_order_relaxed);
         completed_tick.store(0, std::memory_order_relaxed);
+        {
+            std::scoped_lock lock{retire_mutex};
+            retire_list.clear();
+        }
         std::scoped_lock lock{predispatch_mutex};
         pending_predispatch.clear();
     }
@@ -234,24 +248,37 @@ struct PrepChunkPool {
             return;
         }
         count = std::min(count, kPrepCapacity - first_slot);
+        // Parked chunks are collected under the chunk lock and appended to the retirement list
+        // once the stripe is released: retire_mutex and a chunk lock are never held together.
+        std::vector<std::pair<u32, u64>> parked;
         for (u32 pos = first_slot; pos < first_slot + count;) {
             const u32 c = pos / kPrepChunkSlots;
             const u32 off = pos % kPrepChunkSlots;
             const u32 n = std::min(count - (pos - first_slot), kPrepChunkSlots - off);
             const u32 mask = ((u32{1} << n) - 1u) << off;
-            std::scoped_lock lk{LockFor(c)};
-            const u32 prev = chunks[c].live_mask.fetch_and(~mask, std::memory_order_acq_rel);
-            if ((prev & ~mask) == 0u) {
-                // A pre-dispatch may already read this chunk in a submitted wave: freeing it
-                // now would let the ring rewrite the inputs under that dispatch. Park the chunk
-                // on that tick instead; 0 (never dispatched) frees it immediately as before.
-                const u64 dispatched =
-                    chunks[c].dispatched_tick.load(std::memory_order_relaxed);
-                if (chunks[c].tick.load(std::memory_order_relaxed) == kRecordingTick) {
-                    chunks[c].tick.store(dispatched, std::memory_order_release);
+            {
+                std::scoped_lock lk{LockFor(c)};
+                const u32 prev = chunks[c].live_mask.fetch_and(~mask, std::memory_order_acq_rel);
+                if ((prev & ~mask) == 0u) {
+                    // A pre-dispatch may already read this chunk in a submitted wave: freeing it
+                    // now would let the ring rewrite the inputs under that dispatch. Park the
+                    // chunk on that tick instead; 0 (never dispatched) frees it immediately as
+                    // before.
+                    const u64 dispatched =
+                        chunks[c].dispatched_tick.load(std::memory_order_relaxed);
+                    if (chunks[c].tick.load(std::memory_order_relaxed) == kRecordingTick) {
+                        chunks[c].tick.store(dispatched, std::memory_order_release);
+                        if (dispatched != 0) {
+                            parked.emplace_back(c, dispatched);
+                        }
+                    }
                 }
             }
             pos += n;
+        }
+        if (!parked.empty()) {
+            std::scoped_lock lk{retire_mutex};
+            retire_list.insert(retire_list.end(), parked.begin(), parked.end());
         }
     }
 
@@ -261,18 +288,29 @@ struct PrepChunkPool {
             return;
         }
         const u32 clamped = std::min(count, kPrepCapacity - first_slot);
+        std::vector<std::pair<u32, u64>> parked;
         for (u32 pos = first_slot; pos < first_slot + clamped;) {
             const u32 c = pos / kPrepChunkSlots;
             const u32 off = pos % kPrepChunkSlots;
             const u32 n = std::min(clamped - (pos - first_slot), kPrepChunkSlots - off);
-            std::scoped_lock lk{LockFor(c)};
-            // A pre-dispatch wave that read this chunk must finish first, even when the span's
-            // own execution submission is earlier.
-            const u64 dispatched = chunks[c].dispatched_tick.load(std::memory_order_relaxed);
-            chunks[c].live_mask.store(0, std::memory_order_relaxed);
-            chunks[c].tick.store(tick != 0 ? std::max(tick, dispatched) : dispatched,
-                                 std::memory_order_release);
+            {
+                std::scoped_lock lk{LockFor(c)};
+                // A pre-dispatch wave that read this chunk must finish first, even when the
+                // span's own execution submission is earlier.
+                const u64 dispatched =
+                    chunks[c].dispatched_tick.load(std::memory_order_relaxed);
+                const u64 wait_tick = tick != 0 ? std::max(tick, dispatched) : dispatched;
+                chunks[c].live_mask.store(0, std::memory_order_relaxed);
+                chunks[c].tick.store(wait_tick, std::memory_order_release);
+                if (wait_tick != 0) {
+                    parked.emplace_back(c, wait_tick);
+                }
+            }
             pos += n;
+        }
+        if (!parked.empty()) {
+            std::scoped_lock lk{retire_mutex};
+            retire_list.insert(retire_list.end(), parked.begin(), parked.end());
         }
     }
 
@@ -286,11 +324,23 @@ struct PrepChunkPool {
                                         done, completed, std::memory_order_acq_rel,
                                         std::memory_order_relaxed)) {
         }
-        for (u32 c = 0; c < kPrepNumChunks; ++c) {
-            const u64 t = chunks[c].tick.load(std::memory_order_acquire);
-            if (t == 0 || t == kRecordingTick || t > completed) {
-                continue;
+        std::vector<std::pair<u32, u64>> ready;
+        {
+            // Take the entries this frontier covers out of the active list under its own lock;
+            // only the chunks actually parked are touched, never all 8192.
+            std::scoped_lock lk{retire_mutex};
+            std::size_t keep = 0;
+            for (std::size_t i = 0; i < retire_list.size(); ++i) {
+                if (retire_list[i].second <= completed) {
+                    ready.push_back(retire_list[i]);
+                } else {
+                    retire_list[keep++] = retire_list[i];
+                }
             }
+            retire_list.resize(keep);
+        }
+        for (const std::pair<u32, u64>& entry : ready) {
+            const u32 c = entry.first;
             std::scoped_lock lk{LockFor(c)};
             const u64 t2 = chunks[c].tick.load(std::memory_order_relaxed);
             if (t2 != 0 && t2 != kRecordingTick && t2 <= completed) {
@@ -305,11 +355,21 @@ struct PrepChunkPool {
         if (!Initialized()) {
             return;
         }
-        for (u32 c = 0; c < kPrepNumChunks; ++c) {
-            const u64 t = chunks[c].tick.load(std::memory_order_acquire);
-            if (t == 0 || t == kRecordingTick || !is_free(t)) {
-                continue;
+        std::vector<std::pair<u32, u64>> ready;
+        {
+            std::scoped_lock lk{retire_mutex};
+            std::size_t keep = 0;
+            for (std::size_t i = 0; i < retire_list.size(); ++i) {
+                if (is_free(retire_list[i].second)) {
+                    ready.push_back(retire_list[i]);
+                } else {
+                    retire_list[keep++] = retire_list[i];
+                }
             }
+            retire_list.resize(keep);
+        }
+        for (const std::pair<u32, u64>& entry : ready) {
+            const u32 c = entry.first;
             std::scoped_lock lk{LockFor(c)};
             const u64 t2 = chunks[c].tick.load(std::memory_order_relaxed);
             if (t2 != 0 && t2 != kRecordingTick && is_free(t2)) {

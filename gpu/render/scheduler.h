@@ -72,6 +72,21 @@ struct RenderState {
 };
 static_assert(std::has_unique_object_representations_v<RenderState>);
 
+/// Clears the clear flags and clear values of an open pass's stored state. A pass consumes its
+/// clears when it begins; a later BeginRendering of the same attachments must not see them as a
+/// different state, or it would close and re-begin the pass (and clear again). has_depth and
+/// has_stencil share their bytes with is_clear on the depth/stencil attachment: only the clear
+/// flags and values are touched here.
+inline void NormalizeOpenRenderState(RenderState& bine_state) noexcept {
+    for (auto& bine_color : bine_state.color_attachments) {
+        bine_color.is_clear = 0;
+        bine_color.clear_value = {};
+    }
+    bine_state.depth_stencil_attachment.depth_clear = 0;
+    bine_state.depth_stencil_attachment.stencil_clear = 0;
+    bine_state.depth_stencil_attachment.clear_value = {};
+}
+
 /// What a submission waits for and signals besides the scheduler's own timeline tick.
 struct SubmitInfo {
     static constexpr u32 MaxSemaphores = 4;
@@ -576,16 +591,26 @@ public:
         return S().is_rendering && S().pass_secondary_contents;
     }
 
-    /// Closes any open secondary-contents pass (keeping its attachments resumable with eLoad)
-    /// and clears a suspended secondary-contents bit (e.g., after MaybeSplit) so an inline draw
-    /// never resumes or enters a pass carrying VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT.
+    /// BB_SCHED_CLEAR_NORM: the clear flags of an open pass's stored state are zeroed once the
+    /// pass began (a later identical attachment state with clears must match the open one).
+    [[nodiscard]] static bool ClearNormEnabled() noexcept;
+
+    /// Closes any open secondary-only pass (keeping its attachments resumable with eLoad) and
+    /// clears a suspended secondary-contents bit (e.g., after MaybeSplit) so an inline draw never
+    /// resumes or enters a pass carrying VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT.
+    /// With VK_KHR_maintenance7 (BB_GAME_VK_DIRECT_MIXED_PASS) a pass opened with both bits
+    /// accepts inline draws and executeCommands, so nothing is closed.
     void PrepareInlinePass() {
-        if (S().is_rendering && S().pass_secondary_contents) {
-            const RenderState open_state = S().render_state;
-            EndRendering();
-            ResumeRendering(open_state);
+        if (S().is_rendering) {
+            if (S().pass_secondary_contents && !S().pass_inline_contents) {
+                const RenderState open_state = S().render_state;
+                EndRendering();
+                ResumeRendering(open_state);
+            }
+            return;
         }
         S().pass_secondary_contents = false;
+        S().pass_inline_contents = false;
     }
 
     /// Whether `EndRendering()` / a secondary left `state` suspended to resume with eLoad.
@@ -1021,6 +1046,9 @@ public:
         /// The open pass was begun with that bit: a segment cut re-begins it with the bit too
         /// (the executeCommands of the secondary may land in the resumed segment).
         bool pass_secondary_contents = false;
+        /// The open pass also accepts inline commands (VK_KHR_maintenance7's CONTENTS_INLINE:
+        /// it was begun with both contents bits, or without the secondary one).
+        bool pass_inline_contents = false;
     };
     RecordStream main_stream;
     /// BB_V2_READY_B_PASS_TRACE: EndRendering's caller observer (see SetPassEndObserver).

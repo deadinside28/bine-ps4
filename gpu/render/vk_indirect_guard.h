@@ -40,6 +40,12 @@ public:
 
     static bool Enabled();
 
+    /// Whether an indirect draw's arguments are checked before the draw. `profile_default` is the
+    /// active game profile's choice; BB_INDIRECT_DRAW_GUARD (set) overrides it both ways, and
+    /// BB_INDIRECT_GUARD=0 turns every guard off. The draw check is a compute dispatch and ends
+    /// the render pass the draw is in, so a game with many in-pass indirect draws turns it off.
+    static bool DrawGuardEnabled(bool profile_default = true);
+
     /// Records the check of the arguments at `offset` in `args` (outside a render pass); returns
     /// the buffer and offset to dispatch from.
     std::pair<vk::Buffer, u64> CheckArgs(const VideoCore::Buffer& args, u64 offset);

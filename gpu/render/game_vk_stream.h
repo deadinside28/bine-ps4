@@ -182,16 +182,44 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
 }
 
 /// The content digest a published span is validated with: a DCB ring buffer reuses addresses, so
-/// the start address alone does not name the packets the recorder walked. FNV-1a 64-bit, exposed
-/// as a step so the recorder can fold each walked packet in while the guest still owns it: a
-/// rollover overwrite after publication must not change what the recorded span hashed.
+/// the start address alone does not name the packets the recorder walked. An affine polynomial
+/// hash mod 2^64, exposed as a step so the recorder can fold each walked packet in while the
+/// guest still owns it: a rollover overwrite after publication must not change what the recorded
+/// span hashed. `H' = H * kPacketHashMult + Mix(word)` makes four dwords four independent
+/// multiplies (see HashPacketDwordsStep), so a long run does not serialize on one dependency
+/// chain like the old FNV-1a loop did.
 inline constexpr u64 kPacketHashInit = 0xCBF29CE484222325ull;
-inline constexpr u64 kPacketHashPrime = 0x100000001B3ull;
+inline constexpr u64 kPacketHashMult = 0xBF58476D1CE4E5B9ull;
+inline constexpr u64 kPacketHashMult2 = kPacketHashMult * kPacketHashMult;
+inline constexpr u64 kPacketHashMult3 = kPacketHashMult2 * kPacketHashMult;
+inline constexpr u64 kPacketHashMult4 = kPacketHashMult2 * kPacketHashMult2;
 
+/// The per-dword mixer (a bijective 64-bit sequence mixer of the dword's zero-extended value).
+inline u64 MixPacketDword(u32 w) noexcept {
+    const u64 x = u64(w) * 0x9E3779B97F4A7C15ull + 0x517CC1B727220A95ull;
+    return x ^ (x >> 32);
+}
+
+/// Folds `count` dwords into an affine state: stepping word by word and stepping the same words
+/// four at a time produce bit-identical results (mod 2^64), but the four-dword step's four
+/// mixers are independent, so the ALU pipelines overlap them instead of waiting on one chain.
 inline u64 HashPacketDwordsStep(u64 hash, const u32* words, u32 count) noexcept {
-    for (u32 i = 0; i < count; ++i) {
-        hash ^= words[i];
-        hash *= kPacketHashPrime;
+    if (count == 0) {
+        return hash;
+    }
+    while (count >= 4) {
+        const u64 m0 = MixPacketDword(words[0]);
+        const u64 m1 = MixPacketDword(words[1]);
+        const u64 m2 = MixPacketDword(words[2]);
+        const u64 m3 = MixPacketDword(words[3]);
+        hash = hash * kPacketHashMult4 + m0 * kPacketHashMult3 + m1 * kPacketHashMult2 +
+               m2 * kPacketHashMult + m3;
+        words += 4;
+        count -= 4;
+    }
+    while (count != 0) {
+        hash = hash * kPacketHashMult + MixPacketDword(*words++);
+        --count;
     }
     return hash;
 }
@@ -299,11 +327,33 @@ struct DcbStream {
     }
 };
 
+/// DB_RENDER_CONTROL bits 0..3 (depth_clear_enable, stencil_clear_enable, depth_copy,
+/// stencil_copy; gpu/gcn/regs_gfx7.inc): the only bits that alter a dynamic-rendering instance's
+/// attachments or clear ops. Compress/decompress/resummarize bits do not, so a write that keeps
+/// these four bits may stay inside a span.
+inline constexpr u32 kDbRenderControlPassMask = 0xFu;
+
+/// The targets a raw CB_TARGET_MASK enables: bit i is set when nibble i (target i's channel
+/// mask) is non-zero. A write that only changes which channels are written keeps this mask and
+/// is expressible through the dynamic colour write mask inside a continuing secondary.
+[[nodiscard]] constexpr u8 NonZeroColorTargetMask(u32 raw) noexcept {
+    u8 mask = 0;
+    for (u32 i = 0; i < 8; ++i) {
+        if (((raw >> (i * 4)) & 0xFu) != 0) {
+            mask |= u8(1u << i);
+        }
+    }
+    return mask;
+}
+
 /// BreaksSpan with the stream's shadow: a register write inside a pass range only splits the
 /// span when it changes a word the stream already knows, so a pass that repeats its targets or
-/// masks every draw does not end a span per draw.
+/// masks every draw does not end a span per draw. `allow_dynamic_write_mask`: a CB_TARGET_MASK
+/// write that keeps every target's enabled state (its write masks ride the dynamic state) and a
+/// DB_RENDER_CONTROL write that keeps bits 0..3 do not split it either.
 inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32* body,
-                                u32 body_words) noexcept {
+                                u32 body_words,
+                                bool allow_dynamic_write_mask = false) noexcept {
     switch (op) {
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
@@ -327,10 +377,23 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
         const u32 index = bank + sh_off;
         for (u32 k = 0; k < count; ++k) {
             const u32 word = index + k;
-            if (InPassRange(word) &&
-                (!stream.Has(word) || stream.shadow.reg_array[word] != body[1 + k])) {
-                return true;
+            if (!InPassRange(word)) {
+                continue;
             }
+            if (stream.Has(word) && stream.shadow.reg_array[word] == body[1 + k]) {
+                continue;
+            }
+            if (word == 0xA08E && allow_dynamic_write_mask && stream.Has(word) &&
+                NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
+                    NonZeroColorTargetMask(body[1 + k])) {
+                continue;
+            }
+            if (word == 0xA000 && stream.Has(word) &&
+                (stream.shadow.reg_array[word] & kDbRenderControlPassMask) ==
+                    (body[1 + k] & kDbRenderControlPassMask)) {
+                continue;
+            }
+            return true;
         }
         return false;
     }
@@ -341,9 +404,11 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
 
 /// Which of the kPassRanges sub-groups a breaking SetContextReg write touches (the report names
 /// it so a span split can be read without a debugger). -1: not a SetContextReg, or no sub-group
-/// word changed.
+/// word changed. The smart-filter skips apply here too, so the telemetry counts the same breaks
+/// BreaksSpanForStream does.
 inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const u32* body,
-                                     u32 body_words) noexcept {
+                                     u32 body_words,
+                                     bool allow_dynamic_write_mask = false) noexcept {
     if (op != BbCp::Op::SetContextReg || body == nullptr || body_words < 1) {
         return -1;
     }
@@ -353,6 +418,16 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
         const u32 word = index + k;
         if (!InPassRange(word) ||
             (stream.Has(word) && stream.shadow.reg_array[word] == body[1 + k])) {
+            continue;
+        }
+        if (word == 0xA08E && allow_dynamic_write_mask && stream.Has(word) &&
+            NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
+                NonZeroColorTargetMask(body[1 + k])) {
+            continue;
+        }
+        if (word == 0xA000 && stream.Has(word) &&
+            (stream.shadow.reg_array[word] & kDbRenderControlPassMask) ==
+                (body[1 + k] & kDbRenderControlPassMask)) {
             continue;
         }
         if (word == 0xA000 || word == 0xA002) {
