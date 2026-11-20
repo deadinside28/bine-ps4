@@ -108,6 +108,9 @@ Scheduler* g_scheduler = nullptr;
 BbLayer::GpuMemory* g_gpu_memory = nullptr;
 DynamicDeviceCaps g_caps{};
 std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
+/// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
+/// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
+std::atomic<u64> g_frame_index{0};
 /// Bumped on every initialize/shutdown: a context cached in another thread's `t_ctx` from an
 /// older session is never dereferenced after that session's contexts were destroyed.
 std::atomic<u64> g_session{0};
@@ -201,7 +204,7 @@ vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept {
     vk::Device device = g_instance->GetDevice();
     vk::ResultValue<std::vector<vk::CommandBuffer>> allocated =
         device.allocateCommandBuffers(info);
-    if (allocated.result != vk::Result::eSuccess) {
+    if (allocated.result != vk::Result::eSuccess || allocated.value.empty()) {
         return {};
     }
     for (std::size_t i = 0; i < allocated.value.size(); ++i) {
@@ -210,7 +213,7 @@ vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept {
             ctx.free_cmds.push_back(allocated.value[i]);
         }
     }
-    return allocated.value.empty() ? vk::CommandBuffer{} : allocated.value.front();
+    return allocated.value.back();
 }
 
 /// Gives every prep-arena chunk of an abandoned build back: the completed ones and the current
@@ -269,6 +272,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                              span.has_num_instances, span.final_num_instances);
         span.secondary_cmdbuf = build.cmdbuf;
         span.owner = &ctx;
+        span.publish_frame = g_frame_index.load(std::memory_order_acquire);
 
         SpanBucket& bucket = BucketOf(span.start_addr);
         std::scoped_lock lock{bucket.mutex};
@@ -1119,6 +1123,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
         return;
     }
     g_spans = std::make_unique<std::array<SpanBucket, kSpanStripes>>();
+    g_frame_index.store(0, std::memory_order_relaxed);
     Initialize();
     g_instance = &instance;
     g_scheduler = &scheduler;
@@ -1235,6 +1240,30 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
         return;
     }
     PushReturned(*owner, ReturnedCmd{cmd, retire_tick});
+}
+
+void OnFrameBoundary(Scheduler& scheduler) noexcept {
+    if (!g_initialized.load(std::memory_order_acquire) || g_spans == nullptr) {
+        return;
+    }
+    const u64 frame = g_frame_index.fetch_add(1, std::memory_order_acq_rel) + 1;
+    for (SpanBucket& bucket : *g_spans) {
+        std::scoped_lock lock{bucket.mutex};
+        for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
+            // Five frames without a take: the game is no longer about to walk this address.
+            if (frame <= it->publish_frame + 4) {
+                ++it;
+                continue;
+            }
+            RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
+            for (const SlotChunk& chunk : it->slot_chunks) {
+                DiscardChunk(chunk.first_slot, chunk.count);
+            }
+            it = bucket.spans.erase(it);
+            g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    RetireCompleted(scheduler);
 }
 
 /// Switches to the stream for `dcb_ptr` and applies the observer's pointers. A stream that is
