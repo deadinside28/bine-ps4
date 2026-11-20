@@ -105,25 +105,40 @@ void TestStaticHashes() {
     Check(GVK::HashInheritedPassState(blend) == inherited,
           "blend_control is not inherited pass state");
 
-    // DB_DEPTH_CONTROL is emitted per draw; it is not a pipeline static.
+    // DB_DEPTH_CONTROL is emitted per draw; it is not a pipeline static. Without a depth target
+    // the test stays off and Vulkan ignores the compare op, so the hash must not move.
     Gcn::Regs depth = changed();
-    depth.reg_array[0xA200] ^= 1;
+    depth.depth_control.depth_enable = 1;
     Check(GVK::HashGamePipelineStaticState(depth, prim) == statics,
           "depth_control is not a static hash input");
     Check(GVK::HashInheritedPassState(depth) == inherited,
           "depth_control is not inherited pass state");
+    Check(GVK::HashDynamicBaseState(depth) == dynamic,
+          "an inactive depth test is not dynamic base state");
+    depth.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    depth.depth_buffer.z_read_base = 4;
     Check(GVK::HashDynamicBaseState(depth) != dynamic,
-          "depth_control changes the dynamic base hash");
+          "a live depth test changes the dynamic base hash");
 
-    // DB_RENDER_CONTROL names the clear bits EmitDynamicState reads.
+    // DB_RENDER_CONTROL: only the clear bits EmitDynamicState reads are dynamic state, and a
+    // depth clear only matters while a depth write is enabled.
     Gcn::Regs render_control = changed();
-    render_control.reg_array[0xA000] ^= 1;
+    render_control.reg_array[0xA000] ^= 1; // depth_clear_enable, no depth write
     Check(GVK::HashGamePipelineStaticState(render_control, prim) == statics,
           "depth_render_control is not a static hash input");
     Check(GVK::HashInheritedPassState(render_control) == inherited,
           "depth_render_control is not inherited pass state");
-    Check(GVK::HashDynamicBaseState(render_control) != dynamic,
-          "depth_render_control changes the dynamic base hash");
+    Check(GVK::HashDynamicBaseState(render_control) == dynamic,
+          "an inactive depth clear is not dynamic base state");
+    Gcn::Regs depth_clear = changed();
+    depth_clear.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    depth_clear.depth_buffer.z_read_base = 4;
+    depth_clear.depth_control.depth_enable = 1;
+    depth_clear.depth_control.depth_write_enable = 1;
+    const u64 depth_write_hash = GVK::HashDynamicBaseState(depth_clear);
+    depth_clear.depth_render_control.depth_clear_enable = true;
+    Check(GVK::HashDynamicBaseState(depth_clear) != depth_write_hash,
+          "a live depth clear changes the dynamic base hash");
 
     // CB_TARGET_MASK selects the attachments: formats are static, the mask is inherited state.
     Gcn::Regs mask = changed();
@@ -572,15 +587,18 @@ void TestPlanIdSentinel() {
     GVK::Shutdown();
 }
 
-/// A span longer than one prep chunk must keep every completed chunk: 70 draws are 32 + 32 + 6,
-/// and only the 26 unused slots of the last chunk are given back.
+/// A span longer than one prep chunk must keep every completed chunk: the chunk size is the
+/// arena's kPrepChunkSlots (16), and only the unused slots of the last chunk are given back.
 void TestSpanSlotChunks() {
+    constexpr u32 kSlots = GVK::SpanSlots::kChunkSlots;
+    Check(kSlots == GVK::kPrepChunkSlots, "span chunks use the prep arena's chunk size");
+    constexpr u32 kDraws = kSlots * 4 + 6;
     GVK::SpanSlots slots;
     Check(slots.NeedsChunk(), "an empty build needs a chunk");
     Check(slots.Tail() == 0, "no chunk means no tail");
     std::vector<GVK::SlotChunk> chunks;
     u32 next_first = 100;
-    for (u32 draw = 0; draw < 70; ++draw) {
+    for (u32 draw = 0; draw < kDraws; ++draw) {
         if (slots.NeedsChunk()) {
             if (slots.held) {
                 chunks.push_back(slots.CompleteFull());
@@ -590,29 +608,153 @@ void TestSpanSlotChunks() {
         }
         slots.Advance();
     }
-    Check(chunks.size() == 2, "70 draws completed two full chunks");
-    Check(chunks.size() == 2 && chunks[0].first_slot == 100 && chunks[0].count == 32,
-          "the first chunk is 32 slots");
-    Check(chunks.size() == 2 && chunks[1].first_slot == 132 && chunks[1].count == 32,
-          "the second chunk is 32 slots");
-    Check(slots.Tail() == 26, "the last chunk has 26 slots left to discard");
+    Check(chunks.size() == 4, "the draws completed four full chunks");
+    Check(chunks.size() == 4 && chunks[0].first_slot == 100 && chunks[0].count == kSlots,
+          "the first chunk is kChunkSlots slots");
+    Check(chunks.size() == 4 && chunks[1].first_slot == 100 + kSlots &&
+              chunks[1].count == kSlots,
+          "the second chunk is kChunkSlots slots");
+    Check(chunks.size() == 4 && chunks[3].first_slot == 100 + 3 * kSlots &&
+              chunks[3].count == kSlots,
+          "the fourth chunk is kChunkSlots slots");
+    Check(slots.Tail() == kSlots - 6, "the last chunk has its unused slots left to discard");
     GVK::SlotChunk tail{};
-    Check(slots.SealTail(tail) && tail.first_slot == 164 && tail.count == 6,
-          "the last chunk holds the remaining 6 draws");
+    Check(slots.SealTail(tail) && tail.first_slot == 100 + 4 * kSlots && tail.count == 6,
+          "the last chunk holds the remaining draws");
     chunks.push_back(tail);
     Check(!slots.held && slots.Tail() == 0, "a sealed build has no current chunk");
-    Check(chunks.size() == 3, "the span publishes three chunks");
+    Check(chunks.size() == 5, "the span publishes five chunks");
 
     GVK::SpanSlots partial;
     partial.Begin(500);
     partial.Advance();
     partial.Advance();
-    Check(partial.Tail() == 30, "an abandoned tail returns its unused slots");
+    Check(partial.Tail() == kSlots - 2, "an abandoned tail returns its unused slots");
     partial.Release();
     Check(!partial.held && partial.Tail() == 0, "release forgets the chunk");
 }
 
-/// Two DCBs of the same thread interleave: switching back must not reset the first one's cursor
+/// The dynamic base hash is the draw-time re-emit key: it must name only the state
+/// EmitDynamicState and FillPassTransform read. Dead registers and disabled fields changing
+/// between draws of one span must not force a re-emit or reject the span.
+void TestDynamicBaseHashIgnoresInactiveState() {
+    Gcn::Regs base;
+    base.SetDefaults();
+    base.viewports[0].xscale = 960.0f;
+    base.viewports[0].yscale = -540.0f;
+    base.viewports[0].zscale = 1.0f;
+    base.screen_scissor.top_left_x = 0;
+    base.screen_scissor.top_left_y = 0;
+    base.screen_scissor.bottom_right_x = 1920;
+    base.screen_scissor.bottom_right_y = 1080;
+    base.depth_control.depth_enable = 0;
+    base.depth_control.stencil_enable = 0;
+    base.depth_control.depth_bounds_enable = 0;
+    base.polygon_control.enable_polygon_offset_front = false;
+    base.polygon_control.enable_polygon_offset_back = false;
+    base.polygon_control.enable_polygon_offset_para = false;
+    base.enable_primitive_restart = 0;
+    const u64 dynamic = GVK::HashDynamicBaseState(base);
+    const auto copy = [&] {
+        Gcn::Regs regs;
+        std::memcpy(&regs, &base, sizeof(regs));
+        return regs;
+    };
+
+    // Disabled depth/stencil fields, bias, bounds and the dead viewport depth range.
+    Gcn::Regs inactive = copy();
+    inactive.stencil_ref_front.stencil_test_val = 0x11;
+    inactive.stencil_ref_front.stencil_mask = 0x22;
+    inactive.stencil_ref_front.stencil_write_mask = 0x33;
+    inactive.stencil_ref_front.stencil_op_val = 0x44;
+    inactive.stencil_ref_back.stencil_test_val = 0x55;
+    inactive.stencil_control.stencil_fail_front = Gcn::StencilFunc::ReplaceOp;
+    inactive.poly_offset.depth_bias = 1.5f;
+    inactive.poly_offset.front_offset = 3.0f;
+    inactive.poly_offset.back_offset = 4.0f;
+    inactive.depth_bounds_min = 0.25f;
+    inactive.depth_bounds_max = 0.75f;
+    inactive.viewport_depths[0].zmin = 0.25f;
+    inactive.viewport_depths[0].zmax = 0.75f;
+    Check(GVK::HashDynamicBaseState(inactive) == dynamic,
+          "disabled depth/stencil, bias, bounds and viewport depths are not dynamic state");
+
+    // An inactive viewport and the restart index are dead too.
+    Gcn::Regs inactive_vp = copy();
+    Check(inactive_vp.viewports[1].xscale == 0.0f, "the second viewport starts disabled");
+    inactive_vp.viewports[1].xoffset = 64.0f;
+    inactive_vp.primitive_restart_index = 0xFFFF;
+    Check(GVK::HashDynamicBaseState(inactive_vp) == dynamic,
+          "an inactive viewport and the restart index are not dynamic state");
+
+    // Reserved DB_RENDER_CONTROL bits are not read; neither are the non-enable viewport flags.
+    Gcn::Regs inactive_bits = copy();
+    inactive_bits.reg_array[0xA000] |= 0xFFFFFFFCu;
+    inactive_bits.viewport_control.xy_transformed = true;
+    Check(GVK::HashDynamicBaseState(inactive_bits) == dynamic,
+          "reserved clear-control bits and viewport transform flags are not dynamic state");
+
+    // A live depth test, its compare op and a live depth clear all move the hash.
+    Gcn::Regs live_depth = copy();
+    live_depth.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    live_depth.depth_buffer.z_read_base = 4;
+    live_depth.depth_control.depth_enable = 1;
+    live_depth.depth_control.depth_func = Gcn::CompareFunc::Never;
+    const u64 depth_hash = GVK::HashDynamicBaseState(live_depth);
+    Check(depth_hash != dynamic, "a live depth test is dynamic state");
+    live_depth.depth_control.depth_func = Gcn::CompareFunc::Less;
+    Check(GVK::HashDynamicBaseState(live_depth) != depth_hash,
+          "a live depth compare op is dynamic state");
+
+    Gcn::Regs live_clear = copy();
+    live_clear.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    live_clear.depth_buffer.z_read_base = 4;
+    live_clear.depth_control.depth_enable = 1;
+    live_clear.depth_control.depth_write_enable = 1;
+    const u64 write_hash = GVK::HashDynamicBaseState(live_clear);
+    live_clear.depth_render_control.depth_clear_enable = true;
+    Check(GVK::HashDynamicBaseState(live_clear) != write_hash,
+          "a live depth clear is dynamic state");
+
+    // The first viewport is always hashed; the screen scissor reaches the combined scissor.
+    Gcn::Regs live_viewport = copy();
+    live_viewport.viewports[0].xscale = 480.0f;
+    Check(GVK::HashDynamicBaseState(live_viewport) != dynamic,
+          "an active viewport is dynamic state");
+    Gcn::Regs live_scissor = copy();
+    live_scissor.screen_scissor.bottom_right_x = 1919;
+    Check(GVK::HashDynamicBaseState(live_scissor) != dynamic,
+          "the combined scissor is dynamic state");
+
+    // A live stencil test hashes the front refs and ignores the dead back-face copy.
+    Gcn::Regs live_stencil = copy();
+    live_stencil.depth_buffer.stencil_info.format =
+        Gcn::DepthBuffer::StencilFormat::Stencil8;
+    live_stencil.depth_buffer.stencil_read_base = 4;
+    live_stencil.depth_control.stencil_enable = 1;
+    live_stencil.stencil_ref_front.stencil_test_val = 1;
+    const u64 stencil_hash = GVK::HashDynamicBaseState(live_stencil);
+    Check(stencil_hash != dynamic, "a live stencil test is dynamic state");
+    live_stencil.stencil_ref_front.stencil_test_val = 2;
+    Check(GVK::HashDynamicBaseState(live_stencil) != stencil_hash,
+          "a live stencil reference is dynamic state");
+    live_stencil.stencil_ref_back.stencil_test_val = 3;
+    Gcn::Regs front_only = live_stencil;
+    front_only.stencil_ref_back.stencil_test_val = 0;
+    Check(GVK::HashDynamicBaseState(live_stencil) == GVK::HashDynamicBaseState(front_only),
+          "the back-face stencil ref is dead while backface_enable is off");
+
+    // Primitive restart hashes only the enable bit.
+    Gcn::Regs restart = copy();
+    restart.enable_primitive_restart = 2;
+    Check(GVK::HashDynamicBaseState(restart) == dynamic,
+          "only bit 0 of the primitive restart enable is dynamic state");
+    restart.enable_primitive_restart = 1;
+    Check(GVK::HashDynamicBaseState(restart) != dynamic,
+          "the primitive restart enable bit is dynamic state");
+}
+
+
 /// or shadow, and the table must evict rather than grow without a bound.
 void TestDcbStreamsInterleave() {
     GVK::DcbStreamTable table;
@@ -1148,8 +1290,8 @@ void TestPrepArenaWithoutDevice() {
 }
 
 /// The chunk pool must hand out fixed chunks without a FIFO head-of-line block: a pinned chunk
-/// (never taken, never discarded) only loses its own 32 slots, and a half-discarded chunk must
-/// stay live until its remaining slots are given back.
+/// (never taken, never discarded) only loses its own kPrepChunkSlots slots, and a
+/// half-discarded chunk must stay live until its remaining slots are given back.
 void TestPrepChunkPool() {
     GVK::PrepChunkPool pool;
     Check(!pool.Initialized(), "a fresh chunk pool is uninitialized");
@@ -1200,7 +1342,7 @@ void TestPrepChunkPool() {
     u32 tail_first = ~0u;
     Check(tail.Reserve(GVK::kPrepChunkSlots, tail_first) && tail_first == 0,
           "the tail test reserves chunk 0");
-    tail.Discard(tail_first + 10, 22);
+    tail.Discard(tail_first + 10, GVK::kPrepChunkSlots - 10);
     for (u32 i = 1; i < GVK::kPrepNumChunks; ++i) {
         u32 slot = ~0u;
         Check(tail.Reserve(GVK::kPrepChunkSlots, slot), "the other chunks are reserved");
@@ -1282,6 +1424,7 @@ int main() {
     TestDirectoryMultiVariant();
     TestPlanIdSentinel();
     TestSpanSlotChunks();
+    TestDynamicBaseHashIgnoresInactiveState();
     TestSpanDeltaTracker();
     TestDcbStreamsInterleave();
     TestPacketClassification();

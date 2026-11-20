@@ -318,68 +318,96 @@ u64 HashInheritedPassState(const Gcn::Regs& regs) noexcept {
 
 u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept {
     u64 hash = Mix(kMix, 0x44594E414D4943ull); // "DYNamic"
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.viewport_control)]);
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.mode_control)]);
-    for (const auto& vp : regs.viewports) {
+    // Only the state EmitDynamicState and FillPassTransform actually read: disabled registers
+    // and fields Vulkan ignores must not force a re-emit (or a span reject).
+    const auto& ctl = regs.viewport_control;
+    hash = Mix(hash, u64(ctl.xscale_enable ? 1u : 0u) | (ctl.xoffset_enable ? 2u : 0u) |
+                         (ctl.yscale_enable ? 4u : 0u) | (ctl.yoffset_enable ? 8u : 0u) |
+                         (ctl.zscale_enable ? 16u : 0u) | (ctl.zoffset_enable ? 32u : 0u));
+    hash = Mix(hash, regs.clipper_control.dx_rasterization_kill ? 1u : 0u);
+    hash = Mix(hash, u64(regs.clipper_control.clip_space));
+    hash = Mix(hash, regs.IsClipDisabled() ? 1u : 0u);
+    hash = Mix(hash, regs.mode_control.vport_scissor_enable ? 1u : 0u);
+    // FillPassTransform always reads the first viewport's scale/offset (the enables decide
+    // whether they replace the identity).
+    hash = Mix(hash, u64(std::bit_cast<u32>(regs.viewports[0].xscale)) |
+                         (u64(std::bit_cast<u32>(regs.viewports[0].xoffset)) << 32));
+    hash = Mix(hash, u64(std::bit_cast<u32>(regs.viewports[0].yscale)) |
+                         (u64(std::bit_cast<u32>(regs.viewports[0].yoffset)) << 32));
+    const Gcn::Scissor combined = CombinedScissor(regs);
+    hash = Mix(hash, u64(u16(combined.top_left_x)) | (u64(u16(combined.top_left_y)) << 16) |
+                         (u64(u16(combined.bottom_right_x)) << 32) |
+                         (u64(u16(combined.bottom_right_y)) << 48));
+    for (u32 i = 0; i < Gcn::NUM_VIEWPORTS; ++i) {
+        const auto& vp = regs.viewports[i];
+        if (vp.xscale == 0) {
+            continue;
+        }
+        hash = Mix(hash, u64(i));
         hash = Mix(hash, u64(std::bit_cast<u32>(vp.xscale)) |
                              (u64(std::bit_cast<u32>(vp.xoffset)) << 32));
         hash = Mix(hash, u64(std::bit_cast<u32>(vp.yscale)) |
                              (u64(std::bit_cast<u32>(vp.yoffset)) << 32));
         hash = Mix(hash, u64(std::bit_cast<u32>(vp.zscale)) |
                              (u64(std::bit_cast<u32>(vp.zoffset)) << 32));
+        if (regs.mode_control.vport_scissor_enable) {
+            const auto& s = regs.viewport_scissors[i];
+            hash = Mix(hash, u64(s.top_left_x) | (u64(s.top_left_y) << 16) |
+                                 (u64(s.bottom_right_x) << 32) |
+                                 (u64(s.bottom_right_y) << 48));
+        }
     }
-    for (const auto& s : regs.viewport_scissors) {
-        hash = Mix(hash, u64(s.top_left_x) | (u64(s.top_left_y) << 16) |
-                             (u64(s.bottom_right_x) << 32) | (u64(s.bottom_right_y) << 48));
+    const auto& depth = regs.depth_control;
+    const bool depth_test = depth.depth_enable && regs.depth_buffer.DepthValid();
+    const bool depth_write =
+        depth_test && depth.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
+    hash = Mix(hash, u64(depth_test ? 1u : 0u) | (depth_write ? 2u : 0u) |
+                         (depth.depth_bounds_enable ? 4u : 0u));
+    // Vulkan ignores depthCompareOp while depthTestEnable is false.
+    hash = Mix(hash, depth_test ? u64(depth.depth_func) : 0ull);
+    if (depth.depth_bounds_enable) {
+        hash = Mix(hash, std::bit_cast<u32>(regs.depth_bounds_min));
+        hash = Mix(hash, std::bit_cast<u32>(regs.depth_bounds_max));
     }
-    for (const auto& depth : regs.viewport_depths) {
-        hash = Mix(hash, u64(std::bit_cast<u32>(depth.zmin)) |
-                             (u64(std::bit_cast<u32>(depth.zmax)) << 32));
+    const bool depth_bias = regs.polygon_control.NeedsBias();
+    hash = Mix(hash, depth_bias ? 1u : 0u);
+    if (depth_bias) {
+        const auto& offset = regs.poly_offset;
+        const bool front = regs.polygon_control.enable_polygon_offset_front;
+        hash = Mix(hash, front ? 1u : 0u);
+        hash = Mix(hash, std::bit_cast<u32>(offset.depth_bias));
+        hash = Mix(hash, std::bit_cast<u32>(front ? offset.front_offset : offset.back_offset));
+        hash = Mix(hash, std::bit_cast<u32>(front ? offset.front_scale : offset.back_scale));
     }
-    hash = Mix(hash, u64(regs.screen_scissor.top_left_x) |
-                         (u64(u16(regs.screen_scissor.top_left_y)) << 16) |
-                         (u64(u16(regs.screen_scissor.bottom_right_x)) << 32) |
-                         (u64(u16(regs.screen_scissor.bottom_right_y)) << 48));
-    hash = Mix(hash, u64(regs.window_scissor.top_left_x) |
-                         (u64(regs.window_scissor.top_left_y) << 16) |
-                         (u64(regs.window_scissor.bottom_right_x) << 32) |
-                         (u64(regs.window_scissor.bottom_right_y) << 48) |
-                         (u64(regs.window_scissor.window_offset_disable) << 63));
-    hash = Mix(hash, u64(regs.generic_scissor.top_left_x) |
-                         (u64(regs.generic_scissor.top_left_y) << 16) |
-                         (u64(regs.generic_scissor.bottom_right_x) << 32) |
-                         (u64(regs.generic_scissor.bottom_right_y) << 48));
-    hash = Mix(hash, u64(regs.window_offset.window_x_offset) |
-                         (u64(u16(regs.window_offset.window_y_offset)) << 32));
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.depth_control)]);
-    // EmitDynamicState reads the clear bits: a span recorded under another setting would clear
-    // (or fail to clear) depth/stencil differently.
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.depth_render_control)]);
-    hash = Mix(hash, std::bit_cast<u32>(regs.depth_bounds_min));
-    hash = Mix(hash, std::bit_cast<u32>(regs.depth_bounds_max));
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.polygon_control)]);
-    hash = Mix(hash, std::bit_cast<u32>(regs.poly_offset.depth_bias));
-    hash = Mix(hash, std::bit_cast<u32>(regs.poly_offset.front_scale));
-    hash = Mix(hash, std::bit_cast<u32>(regs.poly_offset.front_offset));
-    hash = Mix(hash, std::bit_cast<u32>(regs.poly_offset.back_scale));
-    hash = Mix(hash, std::bit_cast<u32>(regs.poly_offset.back_offset));
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.stencil_control)]);
-    hash = Mix(hash, u64(regs.stencil_ref_front.stencil_test_val) |
-                         (u64(regs.stencil_ref_front.stencil_mask) << 8) |
-                         (u64(regs.stencil_ref_front.stencil_write_mask) << 16) |
-                         (u64(regs.stencil_ref_front.stencil_op_val) << 24));
-    hash = Mix(hash, u64(regs.stencil_ref_back.stencil_test_val) |
-                         (u64(regs.stencil_ref_back.stencil_mask) << 8) |
-                         (u64(regs.stencil_ref_back.stencil_write_mask) << 16) |
-                         (u64(regs.stencil_ref_back.stencil_op_val) << 24));
+    const bool stencil_test = depth.stencil_enable && regs.depth_buffer.StencilValid();
+    hash = Mix(hash, stencil_test ? 1u : 0u);
+    if (stencil_test) {
+        const bool two_sided = depth.backface_enable;
+        hash = Mix(hash, u64(two_sided ? 1u : 0u) |
+                             (u64(regs.depth_render_control.stencil_clear_enable ? 2u : 0u)) |
+                             (u64(u32(depth.stencil_ref_func)) << 8));
+        hash = Mix(hash, regs.reg_array[RegWord(regs, regs.stencil_control)]);
+        hash = Mix(hash, u64(regs.stencil_ref_front.stencil_test_val) |
+                             (u64(regs.stencil_ref_front.stencil_mask) << 8) |
+                             (u64(regs.stencil_ref_front.stencil_write_mask) << 16) |
+                             (u64(regs.stencil_ref_front.stencil_op_val) << 24));
+        if (two_sided) {
+            hash = Mix(hash, u64(regs.stencil_ref_back.stencil_test_val) |
+                                 (u64(regs.stencil_ref_back.stencil_mask) << 8) |
+                                 (u64(regs.stencil_ref_back.stencil_write_mask) << 16) |
+                                 (u64(regs.stencil_ref_back.stencil_op_val) << 24));
+        }
+    }
     for (const float c : regs.blend_constants) {
         hash = Mix(hash, std::bit_cast<u32>(c));
     }
     hash = Mix(hash, std::bit_cast<u32>(regs.line_control.Width()));
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.clipper_control)]);
-    hash = Mix(hash, regs.enable_primitive_restart);
-    hash = Mix(hash, regs.primitive_restart_index);
+    hash = Mix(hash, (regs.enable_primitive_restart & 1) != 0 ? 1u : 0u);
     hash = Mix(hash, u64(regs.primitive_type));
+    hash = Mix(hash, GcnToVk::IsPrimitiveCulled(regs.primitive_type)
+                         ? u64(regs.polygon_control.CullingMode())
+                         : ~0ull);
+    hash = Mix(hash, u64(regs.polygon_control.front_face));
     return hash;
 }
 
