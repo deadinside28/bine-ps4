@@ -44,6 +44,7 @@
 #include "render/vk_draw_prep.h"
 #include "buffers/buffer_cache.h"
 #include "render/game_vk_execute.h"
+#include "render/game_vk_stream.h"
 #include "render/game_vk_recorder.h"
 #include "render/rasterizer.h"
 
@@ -57,6 +58,14 @@ constexpr u32 DbZInfo = 0xA010;
 constexpr u32 CbColor0Base = 0xA318;
 constexpr u32 CbColor0Cmask = 0xA31F;
 constexpr u32 CbColorStride = 0xF;
+// The skipped-span replay (game_vk_stream.h) re-derives these words from its own constants;
+// a change on either side must not silently stop replaying a target hint (or replay a non-hint).
+static_assert(CbColor0Base + 7 == CbColor0Cmask);
+static_assert(Vulkan::GameVkDirect::IsTargetHintReg(DbZInfo));
+static_assert(Vulkan::GameVkDirect::IsTargetHintReg(CbColor0Base));
+static_assert(Vulkan::GameVkDirect::IsTargetHintReg(CbColor0Cmask));
+static_assert(!Vulkan::GameVkDirect::IsTargetHintReg(CbColor0Base + 1));
+static_assert(!Vulkan::GameVkDirect::IsTargetHintReg(DbZInfo + 1));
 constexpr u32 NopHeader = 0xC0001000; ///< a NOP with one body dword
 
 constexpr u32 ComputeShOffset = 0x200;
@@ -558,27 +567,32 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                         const bool hash = rasterizer->GetDrawPreparation().Enabled();
                         const u32* span_at = level.at;
                         const u32* const span_end = level.at + span.dwords;
-                        while (span_at < span_end) {
-                            const u32 packet_header = *span_at;
-                            if ((packet_header >> 30) == 2) {
-                                ++span_at;
-                                continue;
+                        // The skipped packets' registers are replayed from the span's delta; the
+                        // only per-packet work left is the draw-preparation checksum and the
+                        // target-extent hints. Neither is on: no reason to walk the span again.
+                        if (hash || span.has_target_hint_reg) {
+                            while (span_at < span_end) {
+                                const u32 packet_header = *span_at;
+                                if ((packet_header >> 30) == 2) {
+                                    ++span_at;
+                                    continue;
+                                }
+                                if ((packet_header >> 30) != 3) {
+                                    break;
+                                }
+                                const u32 words = Header{packet_header}.BodyWords();
+                                if (span_at + 1 + words > span_end) {
+                                    break;
+                                }
+                                if (hash) {
+                                    gfx_reg_checksum =
+                                        HashRegisterPacket(gfx_reg_checksum, span_at, words + 1);
+                                }
+                                if (Header{packet_header}.Opcode() == Op::SetContextReg) {
+                                    SetContextRegHints(span_at + 1, words);
+                                }
+                                span_at += 1 + words;
                             }
-                            if ((packet_header >> 30) != 3) {
-                                break;
-                            }
-                            const u32 words = Header{packet_header}.BodyWords();
-                            if (span_at + 1 + words > span_end) {
-                                break;
-                            }
-                            if (hash) {
-                                gfx_reg_checksum =
-                                    HashRegisterPacket(gfx_reg_checksum, span_at, words + 1);
-                            }
-                            if (Header{packet_header}.Opcode() == Op::SetContextReg) {
-                                SetContextRegHints(span_at + 1, words);
-                            }
-                            span_at += 1 + words;
                         }
                         for (const auto& [word, value] : span.final_regs_delta) {
                             if (word >= Gcn::Regs::NumRegs || regs.reg_array[word] == value) {

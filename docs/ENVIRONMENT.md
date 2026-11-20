@@ -954,10 +954,11 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (1)
+## Experimental (2)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
 | Variable | What it does |
 |---|---|
 | `BB_GAME_VK_DIRECT_INHERITED_QUERIES` | =0 / 1 (default 1): allow BB_GAME_VK_DIRECT secondaries to execute inside active Vulkan occlusion queries when the device supports inheritedQueries |
+| `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |

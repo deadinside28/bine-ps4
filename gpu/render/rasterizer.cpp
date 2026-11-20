@@ -412,19 +412,39 @@ void Rasterizer::FlushPendingGameVkSpans() {
         all_chunks.insert(all_chunks.end(), span.slot_chunks.begin(), span.slot_chunks.end());
         secondaries.push_back(span.secondary_cmdbuf);
     }
-    // Adjacent 16-slot chunks become one contiguous run: one dispatch per run instead of one per
-    // chunk. The tracker below still sees the original chunks, so slots are retired per chunk.
-    std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
-    GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
-    const u32 dispatch_count = u32(coalesced_chunks.size());
-    // The prep rows every secondary's draws read, built by one dispatch per run for the whole
-    // batch (a dispatch may not sit inside a render pass).
-    scheduler.Record([chunks = std::move(coalesced_chunks),
-                      ready_set = batch.set2](vk::CommandBuffer cmdbuf) {
-        GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
-    });
-    scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
-                                            batch.was_rendering_same_pass);
+    u32 dispatch_count = 0;
+    if (GameVkDirect::PreDispatchEnabled()) {
+        if (batch.in_open_pass && scheduler.IsRenderingWith(batch.state) &&
+            scheduler.PassIsSecondaryContents()) {
+            // The prep rows were dispatched before the pass opened: just append the secondaries.
+            scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
+        } else {
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+            const GameVkDirect::PreDispatchResult pre = GameVkDirect::PreDispatchReadyChunks(
+                scheduler, batch.set2, batch.table_epoch, batch.invalidation_epoch, all_chunks);
+            GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
+            dispatch_count = pre.dispatches;
+            scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, std::move(secondaries),
+                                                            batch.was_rendering_same_pass);
+        }
+    } else {
+        // Adjacent 16-slot chunks become one contiguous run: one dispatch per run instead of one
+        // per chunk. The tracker below still sees the original chunks, so slots are retired per
+        // chunk.
+        std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
+        GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
+        dispatch_count = u32(coalesced_chunks.size());
+        // The prep rows every secondary's draws read, built by one dispatch per run for the whole
+        // batch (a dispatch may not sit inside a render pass).
+        scheduler.Record([chunks = std::move(coalesced_chunks),
+                          ready_set = batch.set2](vk::CommandBuffer cmdbuf) {
+            GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
+        });
+        scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
+                                                batch.was_rendering_same_pass);
+    }
     const u64 tick = scheduler.CurrentTick();
     for (PendingGameVkSpan& span : batch.spans) {
         for (const GameVkDirect::SlotChunk& chunk : span.slot_chunks) {
@@ -467,6 +487,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (pending_game_vk.active) {
         const bool joins =
             GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
+            (!pending_game_vk.in_open_pass ||
+             GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
+                                                  span.invalidation_epoch, span.set2)) &&
             pending_game_vk.spans.size() < 128 &&
             pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512 &&
             span.formats_hash == pending_game_vk.formats_hash &&
@@ -572,10 +595,96 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     PipelineRenderingFormats live_formats{};
     if (!FillInheritanceRenderingFormats(instance, pipeline->GetGraphicsKey(), state, live_formats) ||
         !GameVkDirect::SameRenderingFormats(live_formats, span.formats)) {
-        GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Formats, span,
-                                          span.formats_hash,
-                                          GameVkDirect::HashRenderingFormats(live_formats));
+        PipelineRenderingFormats key_formats{};
+        FillPipelineRenderingFormats(instance, pipeline->GetGraphicsKey(), key_formats);
+        const auto& ds = state.depth_stencil_attachment;
+        const bool live_fits = InheritanceFormatsFit(live_formats, key_formats,
+                                                     state.num_color_attachments, ds.has_depth,
+                                                     ds.has_stencil);
+        const bool span_fits =
+            InheritanceFormatsFit(span.formats, key_formats, span.formats.num_color_attachments,
+                                  span.formats.depth_format != vk::Format::eUndefined,
+                                  span.formats.stencil_format != vk::Format::eUndefined);
+        GameVkDirect::ReportExecuteFormats(span, live_formats, span_fits, live_fits,
+                                           GameVkDirect::HashRenderingFormats(live_formats));
         return reject(GameVkDirect::ExecuteReject::Formats);
+    }
+    // A pass that begins by clearing an attachment cannot share its instance with the spans
+    // before it: the run holds one span per clear.
+    bool has_clear = state.depth_stencil_attachment.depth_clear != 0 ||
+                     state.depth_stencil_attachment.stencil_clear != 0;
+    for (u32 i = 0; i < state.num_color_attachments; ++i) {
+        if (state.color_attachments[i].image_view && state.color_attachments[i].is_clear != 0) {
+            has_clear = true;
+            break;
+        }
+    }
+    const auto enqueue_batch = [&](bool in_open_pass, bool was_open) {
+        pending_game_vk = {};
+        pending_game_vk.active = true;
+        pending_game_vk.was_rendering_same_pass = was_open;
+        pending_game_vk.has_clear = has_clear;
+        pending_game_vk.in_open_pass = in_open_pass;
+        pending_game_vk.state = state;
+        pending_game_vk.formats = span.formats;
+        pending_game_vk.formats_hash = span.formats_hash;
+        pending_game_vk.table_epoch = span.table_epoch;
+        pending_game_vk.invalidation_epoch = span.invalidation_epoch;
+        pending_game_vk.set1 = span.set1;
+        pending_game_vk.set2 = span.set2;
+        pending_game_vk.scene_size = ctx.push_data.scene_size;
+        pending_game_vk.target_scale = {target_scale[0], target_scale[1]};
+        pending_game_vk.registry_generation = texture_cache.RegistryGeneration();
+        pending_game_vk.scene_started = scene_started;
+        pending_game_vk.upscaler_redirect = u32(upscaler->RedirectState());
+        pending_game_vk.inf_taa_redirect =
+            inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0;
+        pending_game_vk.mrt_mask = key.mrt_mask;
+        pending_game_vk.num_samples = key.num_samples;
+        pending_game_vk.motion_vectors = key.motion_vectors;
+        pending_game_vk.color_samples = key.color_samples;
+        pending_game_vk.depth_enable = bool(regs.depth_control.depth_enable);
+        pending_game_vk.depth_write_enable = bool(regs.depth_control.depth_write_enable);
+        pending_game_vk.stencil_enable = bool(regs.depth_control.stencil_enable);
+        pending_game_vk.native_viewport = native_viewport;
+        GameVkDirect::CopyPassRangeWords(regs, pending_game_vk.pass_regs.data());
+        pending_game_vk.spans.push_back(
+            {span.secondary_cmdbuf, span.owner, std::move(span.slot_chunks)});
+        pending_game_vk.total_chunks = u32(pending_game_vk.spans[0].slot_chunks.size());
+        // Cleanup of a taken span must not recycle it a second time.
+        span.secondary_cmdbuf = nullptr;
+        span.owner = nullptr;
+        span.slot_chunks.clear();
+        GameVkDirect::NoteSpanExecuted();
+        GameVkDirect::NoteDynamicHit(*published, span.draws);
+    };
+    if (GameVkDirect::PreDispatchEnabled()) {
+        // BB_GAME_VK_DIRECT_PREDISPATCH: the prep rows of this span may already be in the device
+        // table from its publication. Then the span can be appended to the pass that is already
+        // open for secondary contents: no EndRendering, no compute dispatch, no pass reopen.
+        const bool already_predispatched = GameVkDirect::AreChunksPreDispatched(
+            span.slot_chunks, span.table_epoch, span.invalidation_epoch, span.set2);
+        const bool set1_ok = Bindless::Available() && bool(Bindless::Set()) && span.set1 &&
+                             span.set1 == Bindless::Set();
+        const bool ready_ok = V2Ready::Available() && !V2Ready::HasPendingWork() &&
+                              !V2Ready::NeedsEpochSync() &&
+                              span.table_epoch == V2Ready::PublishedEpoch() &&
+                              span.invalidation_epoch == V2Ready::InvalidationEpoch() &&
+                              span.set2 == V2Ready::Set();
+        if (already_predispatched && !has_clear && !ctx.needs_barrier &&
+            !runtime.HasPendingBarriers() && scheduler.IsRenderingWith(state) &&
+            scheduler.PassIsSecondaryContents() && set1_ok && ready_ok) {
+            // The secondary executes inside the pass this inline stream keeps open: an active
+            // occlusion scope of the primary may only be inherited, never entered by a secondary
+            // that was recorded without inheritedQueries.
+            ASSERT(!scheduler.HasCarriedScope() || span.inherited_queries);
+            enqueue_batch(true, true);
+            GameVkDirect::NoteSpanInPass();
+            if (!GameVkDirect::BatchEnabled()) {
+                FlushPendingGameVkSpans();
+            }
+            return true;
+        }
     }
     // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
     // neither of which a render pass instance may hold. Remember whether the primary already had
@@ -601,9 +710,17 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
         span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
+        const char* why = !V2Ready::Available()                                ? "!avail"
+                          : span.table_epoch != V2Ready::PublishedEpoch()      ? "table_epoch"
+                          : span.invalidation_epoch != V2Ready::InvalidationEpoch()
+                              ? "inv_epoch"
+                          : (!set1 || !span.set1)                              ? "!set1"
+                          : span.set1 != set1                                  ? "set1_diff"
+                                                                               : "set2_diff";
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), "post_prepare_epoch %s", why);
         GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Epoch, span,
-                                          span.table_epoch, V2Ready::PublishedEpoch(),
-                                          "post_prepare_epoch");
+                                          span.table_epoch, V2Ready::PublishedEpoch(), detail);
         if (was_rendering_same_pass) {
             // The pass this span belonged to was closed for the prepare and is replayed inline:
             // its attachments already hold the pass's content, so the replay must load it.
@@ -616,52 +733,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         ctx.needs_barrier = false;
     }
     runtime.FlushBarriers();
-    // A pass that begins by clearing an attachment cannot share its instance with the spans
-    // before it: the run holds one span per clear.
-    bool has_clear = state.depth_stencil_attachment.depth_clear != 0 ||
-                     state.depth_stencil_attachment.stencil_clear != 0;
-    for (u32 i = 0; i < state.num_color_attachments; ++i) {
-        if (state.color_attachments[i].image_view && state.color_attachments[i].is_clear != 0) {
-            has_clear = true;
-            break;
-        }
-    }
-    pending_game_vk = {};
-    pending_game_vk.active = true;
-    pending_game_vk.was_rendering_same_pass = was_rendering_same_pass;
-    pending_game_vk.has_clear = has_clear;
-    pending_game_vk.state = state;
-    pending_game_vk.formats = span.formats;
-    pending_game_vk.formats_hash = span.formats_hash;
-    pending_game_vk.table_epoch = span.table_epoch;
-    pending_game_vk.invalidation_epoch = span.invalidation_epoch;
-    pending_game_vk.set1 = span.set1;
-    pending_game_vk.set2 = span.set2;
-    pending_game_vk.scene_size = ctx.push_data.scene_size;
-    pending_game_vk.target_scale = {target_scale[0], target_scale[1]};
-    pending_game_vk.registry_generation = texture_cache.RegistryGeneration();
-    pending_game_vk.scene_started = scene_started;
-    pending_game_vk.upscaler_redirect = u32(upscaler->RedirectState());
-    pending_game_vk.inf_taa_redirect =
-        inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0;
-    pending_game_vk.mrt_mask = key.mrt_mask;
-    pending_game_vk.num_samples = key.num_samples;
-    pending_game_vk.motion_vectors = key.motion_vectors;
-    pending_game_vk.color_samples = key.color_samples;
-    pending_game_vk.depth_enable = bool(regs.depth_control.depth_enable);
-    pending_game_vk.depth_write_enable = bool(regs.depth_control.depth_write_enable);
-    pending_game_vk.stencil_enable = bool(regs.depth_control.stencil_enable);
-    pending_game_vk.native_viewport = native_viewport;
-    GameVkDirect::CopyPassRangeWords(regs, pending_game_vk.pass_regs.data());
-    pending_game_vk.spans.push_back(
-        {span.secondary_cmdbuf, span.owner, std::move(span.slot_chunks)});
-    pending_game_vk.total_chunks = u32(pending_game_vk.spans[0].slot_chunks.size());
-    // Cleanup of a taken span must not recycle it a second time.
-    span.secondary_cmdbuf = nullptr;
-    span.owner = nullptr;
-    span.slot_chunks.clear();
-    GameVkDirect::NoteSpanExecuted();
-    GameVkDirect::NoteDynamicHit(*published, span.draws);
+    enqueue_batch(false, was_rendering_same_pass);
     if (!GameVkDirect::BatchEnabled() || has_clear) {
         FlushPendingGameVkSpans();
     }
@@ -673,6 +745,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                             u64 ready_req_seq,
                             const Vulkan::V2Ready::IndexBlock* ready_index,
                             const Vulkan::V2Ready::GpuPrepDraw* pre_dispatched) {
+    // A pass kept open for a pre-dispatched game span may hold only executeCommands: no inline
+    // draw may enter it. Close it (and clear a suspended secondary bit) so the next BeginRendering
+    // loads instead of clearing.
+    scheduler.PrepareInlinePass();
     // BB_SECTIONS: per-phase TSC ticks of this Ready draw; the total is published unless the
     // draw falls back off the Ready path below.
     V2Ready::DrawPhases ready_cpu{V2Ready::CpuB,
