@@ -99,6 +99,12 @@ struct Counters {
     std::atomic<u64> batched_spans{0};
     std::atomic<u64> batched_chunks{0};
     std::atomic<u64> batched_dispatches{0};
+    /// BB_GAME_VK_DIRECT_PREDISPATCH: compute waves dispatched ahead of a pass, the chunks they
+    /// covered, and spans executed inside an already open secondary-contents pass.
+    std::atomic<u64> predispatch_waves{0};
+    std::atomic<u64> predispatch_chunks{0};
+    std::atomic<u64> predispatch_dispatches{0};
+    std::atomic<u64> in_pass_spans{0};
 
     void Reset() {
         observed_draws.store(0, std::memory_order_relaxed);
@@ -138,6 +144,10 @@ struct Counters {
         batched_spans.store(0, std::memory_order_relaxed);
         batched_chunks.store(0, std::memory_order_relaxed);
         batched_dispatches.store(0, std::memory_order_relaxed);
+        predispatch_waves.store(0, std::memory_order_relaxed);
+        predispatch_chunks.store(0, std::memory_order_relaxed);
+        predispatch_dispatches.store(0, std::memory_order_relaxed);
+        in_pass_spans.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -207,6 +217,17 @@ struct GameThreadCtx {
         bool any_draw = false;
         /// The register writes up to the last accepted draw; PublishBuild finalizes it.
         SpanDeltaTracker delta{};
+        /// FNV-1a of the packets walked since `span.start_addr`: `pending_*` covers every word
+        /// seen so far, `committed_*` only the words up to the last accepted draw (what the
+        /// published span covers). The digest is folded in while the guest still owns the
+        /// packets, never re-read at publication: a ring-buffer rollover may have overwritten
+        /// them by then.
+        u64 pending_hash = 0;
+        u32 pending_dwords = 0;
+        u64 committed_hash = 0;
+        u32 committed_dwords = 0;
+        u32 committed_first_word = 0;
+        u32 committed_last_word = 0;
     } build{};
     /// Template-seeded register state for a sliced DCB (heap: never a thread_local, the port's
     /// TLS is size-checked). Initialized once with the CLEAR_STATE defaults.
@@ -323,7 +344,10 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         return;
     }
     RecordedSpan& span = build.span;
-    const bool publish = span.draws != 0 && build.cmdbuf;
+    // The digest committed at the last accepted draw is the span's content: re-reading the guest
+    // words here would hash whatever a ring-buffer rollover already wrote over them.
+    const bool publish = span.draws != 0 && build.cmdbuf && span.dwords != 0 &&
+                         build.committed_dwords == span.dwords;
     if (publish) {
         const vk::Result result = build.cmdbuf.end();
         if (result != vk::Result::eSuccess) {
@@ -351,17 +375,21 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         // past them (a rejected draw, packets outside the span) and must not be read here.
         build.delta.Finalize(span.final_regs_delta, span.has_index_base, span.final_index_base,
                              span.has_index_type, span.final_index_type,
-                             span.has_num_instances, span.final_num_instances);
+                             span.has_num_instances, span.final_num_instances,
+                             span.has_target_hint_reg);
         span.secondary_cmdbuf = build.cmdbuf;
         span.owner = &ctx;
         span.publish_frame = g_frame_index.load(std::memory_order_acquire);
-        // The packets are still owned by the guest and have not been submitted yet: hashing them
-        // here is what lets the CPU thread tell a ring buffer's reuse from the span it recorded.
-        if (span.dwords != 0) {
-            const u32* const words = reinterpret_cast<const u32*>(span.start_addr);
-            span.first_word = words[0];
-            span.last_word = words[span.dwords - 1];
-            span.packets_hash = HashPacketDwords(words, span.dwords);
+        // The digest was folded while the packets were walked; the publication never touches the
+        // guest words again (they may already belong to another frame).
+        span.first_word = build.committed_first_word;
+        span.last_word = build.committed_last_word;
+        span.packets_hash = build.committed_hash;
+        // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
+        // dispatch them ahead of the next pass instead of inside the batch flush.
+        if (PreDispatchEnabled()) {
+            EnqueuePreDispatch(span.slot_chunks, span.table_epoch, span.invalidation_epoch,
+                               span.set2);
         }
 
         SpanBucket& bucket = BucketOf(span.start_addr);
@@ -542,6 +570,12 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     ctx.build.last_pipeline = nullptr;
     ctx.build.last_dynamic_hash = 0;
     ctx.build.delta.Clear();
+    ctx.build.pending_hash = 0;
+    ctx.build.pending_dwords = 0;
+    ctx.build.committed_hash = 0;
+    ctx.build.committed_dwords = 0;
+    ctx.build.committed_first_word = 0;
+    ctx.build.committed_last_word = 0;
     return true;
 }
 
@@ -676,7 +710,17 @@ void ReportDrawReject(const char* reason, const char* detail, const DcbStream& s
     if (class_index == kClasses.size()) {
         return;
     }
-    if (printed[class_index].fetch_add(1, std::memory_order_relaxed) >= 4) {
+    // Boot `pipe_miss` rejects must not starve the bridge's steady-state misses: after 60 frames
+    // a separate budget (6 prints across frames) reports what still misses once boot is over.
+    static std::atomic<u32> printed_pipe_miss_steady{0};
+    const bool pipeline_miss_steady =
+        std::strcmp(reason, "pipe_miss") == 0 &&
+        g_frame_index.load(std::memory_order_relaxed) >= 60;
+    if (pipeline_miss_steady) {
+        if (printed_pipe_miss_steady.fetch_add(1, std::memory_order_relaxed) >= 6) {
+            return;
+        }
+    } else if (printed[class_index].fetch_add(1, std::memory_order_relaxed) >= 4) {
         return;
     }
     PipelineRenderingFormats formats{};
@@ -1111,6 +1155,14 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             CloseSpan(ctx, CloseReason::DrawReject);
             return true;
         }
+        // A draw at another address than the span's next word cannot be folded into this span:
+        // the skipped packets would replay a run the walk never saw. Close up to what was
+        // committed (the previous accepted draw) and let RecordDraw open a fresh span here.
+        if (ctx.build.open &&
+            packet_addr !=
+                ctx.build.span.start_addr + u64(ctx.build.pending_dwords) * 4) {
+            CloseSpan(ctx, CloseReason::Other);
+        }
         if (!RecordDraw(ctx, packet, body_words, packet_addr)) {
             CloseSpan(ctx, CloseReason::DrawReject);
         } else if (ctx.build.open) {
@@ -1122,6 +1174,22 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
                 ctx.build.delta.NoteIndexBase(stream.shadow.index_base_address.Address<u64>());
             }
             ctx.build.delta.CommitDraw();
+            const u32 draw_dwords = 1u + body_words;
+            if (ctx.build.committed_dwords == 0) {
+                // This draw opened the span at packet_addr. BeginSpan reset the digest, so the
+                // base seed is exactly what a full run over [start_addr, ...) hashes.
+                ctx.build.committed_first_word = packet[0];
+                ctx.build.pending_hash =
+                    HashPacketDwordsStep(kPacketHashInit, packet, draw_dwords);
+                ctx.build.pending_dwords = draw_dwords;
+            } else {
+                ctx.build.pending_hash = HashPacketDwordsStep(ctx.build.pending_hash, packet,
+                                                              draw_dwords);
+                ctx.build.pending_dwords += draw_dwords;
+            }
+            ctx.build.committed_hash = ctx.build.pending_hash;
+            ctx.build.committed_dwords = ctx.build.pending_dwords;
+            ctx.build.committed_last_word = packet[draw_dwords - 1];
         }
         return true;
     }
@@ -1153,6 +1221,25 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             }
         }
         CloseSpan(ctx, CloseReason::BreaksOp);
+    }
+    if (ctx.build.open) {
+        // The packet is inside the span when it sits exactly at the span's next word; it is
+        // folded into the digest here, while the guest still owns it. Anything else belongs to
+        // the GPU thread's own walk: close up to the last accepted draw.
+        if (packet_addr != ctx.build.span.start_addr + u64(ctx.build.pending_dwords) * 4) {
+            CloseSpan(ctx, CloseReason::Other);
+        } else {
+            const u32 count = 1u + body_words;
+            ctx.build.pending_hash =
+                HashPacketDwordsStep(ctx.build.pending_hash, packet, count);
+            ctx.build.pending_dwords += count;
+            if (op == BbCp::Op::SetContextReg && body_words >= 1 &&
+                IsTargetHintReg(BbCp::Bank::Context + (packet[1] & 0xFFFF))) {
+                // The skipped-span replay must emit this hint even when it does not hash the
+                // packets; the flag is committed with the next accepted draw.
+                ctx.build.delta.NoteTargetHintReg();
+            }
+        }
     }
     ctx.packet_words.clear();
     ApplyToShadow(stream, packet, body_words, op, &ctx.packet_words);
@@ -1212,6 +1299,18 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
         u32 body_words = 0;
         switch (ClassifyPacket(at, stop, body_words)) {
         case PacketClass::Filler:
+            // Padding inside an open span is part of the span's digest; a filler that does not
+            // continue the span's address breaks it (the walk jumped over a gap).
+            if (ctx.build.open) {
+                if (reinterpret_cast<u64>(at) ==
+                    ctx.build.span.start_addr + u64(ctx.build.pending_dwords) * 4) {
+                    ctx.build.pending_hash =
+                        HashPacketDwordsStep(ctx.build.pending_hash, at, 1);
+                    ++ctx.build.pending_dwords;
+                } else {
+                    CloseSpan(ctx, CloseReason::Other);
+                }
+            }
             ++at;
             continue;
         case PacketClass::Packet: {
@@ -1916,16 +2015,28 @@ void Report() noexcept {
             g_count.batched_chunks.exchange(0, std::memory_order_relaxed);
         const u64 batched_dispatches =
             g_count.batched_dispatches.exchange(0, std::memory_order_relaxed);
+        const u64 predispatch_waves =
+            g_count.predispatch_waves.exchange(0, std::memory_order_relaxed);
+        const u64 predispatch_chunks =
+            g_count.predispatch_chunks.exchange(0, std::memory_order_relaxed);
+        const u64 predispatch_dispatches =
+            g_count.predispatch_dispatches.exchange(0, std::memory_order_relaxed);
+        const u64 in_pass_spans = g_count.in_pass_spans.exchange(0, std::memory_order_relaxed);
         std::printf("Game VK direct pool: contexts %zu, owned %llu, free %llu, returned %llu, "
                     "buckets %llu; batches %llu flushes, %llu spans (%.1f spans/batch), %llu "
-                    "chunks -> %llu dispatches (%.1f dispatches/batch)\n",
+                    "chunks -> %llu dispatches (%.1f dispatches/batch); predispatch %llu waves, "
+                    "%llu chunks -> %llu dispatches, %llu in-pass spans\n",
                     contexts, (unsigned long long)owned, (unsigned long long)free_cmds,
                     (unsigned long long)returned, (unsigned long long)buckets,
                     (unsigned long long)flushes, (unsigned long long)batched_spans,
                     flushes != 0 ? double(batched_spans) / double(flushes) : 0.0,
                     (unsigned long long)batched_chunks,
                     (unsigned long long)batched_dispatches,
-                    flushes != 0 ? double(batched_dispatches) / double(flushes) : 0.0);
+                    flushes != 0 ? double(batched_dispatches) / double(flushes) : 0.0,
+                    (unsigned long long)predispatch_waves,
+                    (unsigned long long)predispatch_chunks,
+                    (unsigned long long)predispatch_dispatches,
+                    (unsigned long long)in_pass_spans);
     }
     const u64 published = g_count.spans_published.exchange(0, std::memory_order_relaxed);
     const u64 taken = g_count.spans_taken.exchange(0, std::memory_order_relaxed);
@@ -2087,6 +2198,36 @@ void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 exp
     }
 }
 
+void ReportExecuteFormats(const RecordedSpan& span, const PipelineRenderingFormats& live,
+                          bool span_fits_key, bool live_fits_key, u64 live_hash) noexcept {
+    static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+    if (!report) {
+        return;
+    }
+    static std::atomic<u32> printed_single{0};
+    static std::atomic<u32> printed_multi{0};
+    std::atomic<u32>& printed = span.draws >= 2 ? printed_multi : printed_single;
+    const u32 budget = span.draws >= 2 ? 6u : 4u;
+    if (printed.fetch_add(1, std::memory_order_relaxed) >= budget) {
+        return;
+    }
+    const auto& span_formats = span.formats;
+    const u64 vs = span.published != nullptr ? span.published->vs_pgm_addr : 0;
+    const u64 ps = span.published != nullptr ? span.published->ps_pgm_addr : 0;
+    std::printf("Game VK direct report: execute reject formats: draws %u, "
+                "span(c=%u d=%s s=%s ms=%d) live(c=%u d=%s s=%s ms=%d), vs %#llx ps %#llx, "
+                "fits span %d live %d, hash %#llx/%#llx\n",
+                span.draws, span_formats.num_color_attachments,
+                vk::to_string(span_formats.depth_format).c_str(),
+                vk::to_string(span_formats.stencil_format).c_str(),
+                u32(span_formats.rasterization_samples), live.num_color_attachments,
+                vk::to_string(live.depth_format).c_str(),
+                vk::to_string(live.stencil_format).c_str(),
+                u32(live.rasterization_samples), (unsigned long long)vs,
+                (unsigned long long)ps, int(span_fits_key), int(live_fits_key),
+                (unsigned long long)span.formats_hash, (unsigned long long)live_hash);
+}
+
 void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn::Regs& live_regs,
                            u64 expected_hash, u64 live_hash) noexcept {
     static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
@@ -2157,6 +2298,21 @@ void NoteSpanExecuted() noexcept {
 bool BatchEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_BATCH");
     return enabled;
+}
+
+bool PreDispatchEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH");
+    return enabled;
+}
+
+void NotePreDispatch(u32 waves, u32 chunks, u32 dispatches) noexcept {
+    g_count.predispatch_waves.fetch_add(waves, std::memory_order_relaxed);
+    g_count.predispatch_chunks.fetch_add(chunks, std::memory_order_relaxed);
+    g_count.predispatch_dispatches.fetch_add(dispatches, std::memory_order_relaxed);
+}
+
+void NoteSpanInPass() noexcept {
+    g_count.in_pass_spans.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteBatchFlushed(u32 spans, u32 chunks, u32 dispatches) noexcept {

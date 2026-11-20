@@ -171,8 +171,17 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
         span.invalidation_epoch != V2Ready::InvalidationEpoch() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
+        const char* why = !V2Ready::Available()                                ? "!avail"
+                          : span.table_epoch != V2Ready::PublishedEpoch()      ? "table_epoch"
+                          : span.invalidation_epoch != V2Ready::InvalidationEpoch()
+                              ? "inv_epoch"
+                          : (!set1 || !span.set1)                              ? "!set1"
+                          : span.set1 != set1                                  ? "set1_diff"
+                                                                               : "set2_diff";
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), "precheck_epoch %s", why);
         ReportExecuteReject(ExecuteReject::Epoch, span, span.table_epoch,
-                            V2Ready::PublishedEpoch(), "precheck_epoch");
+                            V2Ready::PublishedEpoch(), detail);
         return reject(ExecuteReject::Epoch);
     }
     return rasterizer.ExecuteGameVkSpan(span);

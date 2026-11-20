@@ -570,6 +570,24 @@ public:
         return S().is_rendering && S().render_state == bine_state;
     }
 
+    /// Whether the open pass was begun for secondary command buffers only: without
+    /// VK_KHR_maintenance7 an inline draw (or a copy/barrier) may not enter it.
+    [[nodiscard]] bool PassIsSecondaryContents() const noexcept {
+        return S().is_rendering && S().pass_secondary_contents;
+    }
+
+    /// Closes any open secondary-contents pass (keeping its attachments resumable with eLoad)
+    /// and clears a suspended secondary-contents bit (e.g., after MaybeSplit) so an inline draw
+    /// never resumes or enters a pass carrying VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT.
+    void PrepareInlinePass() {
+        if (S().is_rendering && S().pass_secondary_contents) {
+            const RenderState open_state = S().render_state;
+            EndRendering();
+            ResumeRendering(open_state);
+        }
+        S().pass_secondary_contents = false;
+    }
+
     /// Whether `EndRendering()` / a secondary left `state` suspended to resume with eLoad.
     [[nodiscard]] bool IsResumingWith(const RenderState& bine_state) const noexcept {
         return !S().is_rendering && S().resume_rendering && S().render_state == bine_state;
@@ -693,6 +711,18 @@ public:
     void ExecutePreRecordedSecondaries(const RenderState& bine_state,
                                        std::vector<vk::CommandBuffer> bine_secondaries,
                                        bool bine_resumePass = false);
+
+    /// BB_GAME_VK_DIRECT_PREDISPATCH: appends `bine_secondaries` to the pass that is already open
+    /// for secondary contents. The caller dispatched their prep rows before this call; an open
+    /// contents-secondary pass accepts executeCommands and nothing else.
+    void ExecutePreRecordedInOpenPass(std::vector<vk::CommandBuffer> bine_secondaries);
+
+    /// BB_GAME_VK_DIRECT_PREDISPATCH: executes `bine_secondaries` in `bine_state`, reusing the
+    /// open secondary-contents instance when it already describes that state, and leaves the pass
+    /// open for the next run. The caller has dispatched the prep rows and closed any other pass.
+    void ExecutePreRecordedSecondariesKeepOpen(const RenderState& bine_state,
+                                               std::vector<vk::CommandBuffer> bine_secondaries,
+                                               bool bine_resumePass = false);
 
     /// BB_GAME_VK_DIRECT: a span that belonged to the open pass was refused after the pass was
     /// closed for V2Ready::PreparePass. The inline replay that follows re-begins the same state;

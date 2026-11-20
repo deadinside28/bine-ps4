@@ -202,7 +202,18 @@ void Scheduler::BeginRendering(const RenderState& state) {
         return;
     }
     if (S().is_rendering && S().render_state == state) {
-        return;
+        // The same state may need another contents mode than the open instance has: a game
+        // span's executeCommands needs a secondary-contents pass and an inline draw cannot
+        // enter one. Close the instance and reopen in the requested mode; its attachments
+        // already hold the pass's content, so the reopen loads (never clears).
+        const bool want_secondary = S().next_pass_secondary;
+        S().next_pass_secondary = false;
+        if (S().pass_secondary_contents == want_secondary) {
+            return;
+        }
+        EndRendering();
+        S().resume_rendering = true;
+        S().next_pass_secondary = want_secondary;
     }
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);
     // A cut of the command stream (MaybeSplit) closed this render pass: it goes on in the next
@@ -223,9 +234,11 @@ void Scheduler::BeginRendering(const RenderState& state) {
         PassPool::NoteVulkanPass();
     }
     S().resume_rendering = false;
-    // `EndRendering` closes the previous pass and forgets its contents bit; the resume of this
-    // same state keeps it.
-    const bool secondary_contents = S().next_pass_secondary || S().pass_secondary_contents;
+    // A new render state starts from the caller's request only: the previous state's contents
+    // bit must not leak into it. A cut's resume of the same state keeps the bit (its
+    // executeCommands may land in the resumed segment, and such a pass may hold nothing else).
+    const bool secondary_contents =
+        S().next_pass_secondary || (resume && S().pass_secondary_contents);
     EndRendering();
     // BB_PASS_MT: the previous pass closed; it is handed over whole and the new one starts in a
     // fresh segment (MaybeSplit deferred its cut here). Draws cut earlier, before their dynamic
@@ -421,6 +434,50 @@ void Scheduler::ExecutePreRecordedSecondaries(const RenderState& state,
     InvalidateCommandDedup();
     V2SetSkip::Invalidate();
     S().resume_rendering = true;
+}
+
+void Scheduler::ExecutePreRecordedInOpenPass(std::vector<vk::CommandBuffer> secondaries) {
+    ASSERT(S().is_rendering && S().pass_secondary_contents && !S().secondary);
+    if (secondaries.empty()) {
+        return;
+    }
+    Record([secondaries = std::move(secondaries)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.executeCommands(secondaries);
+    });
+    // The secondaries left their own dynamic state (and descriptor memo) on the command buffer.
+    S().dynamic_state.Invalidate();
+    InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
+}
+
+void Scheduler::ExecutePreRecordedSecondariesKeepOpen(const RenderState& state,
+                                                      std::vector<vk::CommandBuffer> secondaries,
+                                                      bool resume_pass) {
+    if (secondaries.empty()) {
+        return;
+    }
+    if (S().is_rendering && S().render_state == state && S().pass_secondary_contents &&
+        !S().secondary) {
+        ExecutePreRecordedInOpenPass(std::move(secondaries));
+        return;
+    }
+    ASSERT(!S().is_rendering && !S().secondary);
+    if (resume_pass) {
+        S().render_state = state;
+        S().resume_rendering = true;
+    } else {
+        S().resume_rendering = false;
+    }
+    SetNextPassSecondaryContents(true);
+    BeginRendering(state);
+    Record([secondaries = std::move(secondaries)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.executeCommands(secondaries);
+    });
+    // Leave the pass open: the next pre-dispatched span of this state appends its commands
+    // here until an inline draw or a transfer needs the instance.
+    S().dynamic_state.Invalidate();
+    InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
 }
 
 void Scheduler::EndRendering() {
