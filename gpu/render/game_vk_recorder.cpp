@@ -609,7 +609,6 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     span.invalidation_epoch = env.invalidation_epoch;
     span.set1 = env.bindless_set;
     span.set2 = env.ready_set;
-    span.gpu_mem_valid_version = g_gpu_memory != nullptr ? g_gpu_memory->ValidVersion() : 0;
     span.gpu_write_seq = g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
     span.published = &pub;
     span.prim_topology = u32(regs.primitive_type);
@@ -1105,8 +1104,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     }
     if (indexed) {
         RecordedSpan& span = ctx.build.span;
-        NoteSpanIndexRange(span.index_ranges, span.index_range_count, span.index_ranges_overflow,
-                           index.va, index.byte_size, g_gpu_memory->BlockShift());
+        NoteSpanIndexRange(span.index_ranges, index.va, index.byte_size,
+                           g_gpu_memory->BlockShift());
     }
 
     if (!BeginSecondary(ctx)) {

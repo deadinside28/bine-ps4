@@ -57,53 +57,44 @@ struct SpanIndexBlockRange {
     u64 first_block = 0;
     u64 end_block = 0;
 };
-inline constexpr u32 kMaxTrackedIndexRanges = 32;
-
-/// Notes the blocks [va, va + size) covers, merging with an adjacent or overlapping range. After
-/// `kMaxTrackedIndexRanges` disjoint ranges the span refuses execution (overflow) instead of
-/// silently ignoring an index range whose blocks it cannot name.
-inline void NoteSpanIndexRange(std::array<SpanIndexBlockRange, kMaxTrackedIndexRanges>& ranges,
-                               u32& count, bool& overflow, u64 va, u64 size,
-                               u32 block_shift) noexcept {
-    if (overflow || size == 0) {
+/// Notes the blocks [va, va + size) covers into a sorted, coalesced vector of half-open block
+/// intervals [first_block, end_block). Never overflows.
+inline void NoteSpanIndexRange(std::vector<SpanIndexBlockRange>& ranges, u64 va, u64 size,
+                               u32 block_shift) {
+    if (size == 0) {
         return;
     }
-    // Overflow-safe end: `va + size - 1` wraps for an address near UINT64_MAX.
-    const u64 end_byte = size - 1 <= ~u64{0} - va ? va + size - 1 : ~u64{0};
-    const u64 first_block = va >> block_shift;
-    const u64 last_block = end_byte >> block_shift;
-    const u64 end_block = last_block < ~u64{0} ? last_block + 1 : ~u64{0};
-    u32 merged = 0;
-    for (u32 i = 0; i < count; ++i) {
-        SpanIndexBlockRange& r = ranges[i];
-        if (first_block <= r.end_block && end_block >= r.first_block) {
-            r.first_block = std::min(r.first_block, first_block);
-            r.end_block = std::max(r.end_block, end_block);
-            merged = i + 1;
-            break;
+    const u64 first = va >> block_shift;
+    const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
+    const u64 last_block = last_byte >> block_shift;
+    const u64 end = last_block == ~u64{0} ? ~u64{0} : last_block + 1;
+    if (!ranges.empty()) {
+        SpanIndexBlockRange& back = ranges.back();
+        if (first >= back.first_block && first <= back.end_block) {
+            if (end > back.end_block) {
+                back.end_block = end;
+            }
+            return;
         }
     }
-    if (merged == 0) {
-        if (count < kMaxTrackedIndexRanges) {
-            ranges[count++] = SpanIndexBlockRange{first_block, end_block};
-        } else {
-            overflow = true;
-        }
+    auto it = std::lower_bound(
+        ranges.begin(), ranges.end(), first,
+        [](const SpanIndexBlockRange& r, u64 f) { return r.end_block < f; });
+    if (it == ranges.end() || it->first_block > end) {
+        ranges.insert(it, {first, end});
         return;
     }
-    // A merge may have bridged two ranges (a large index buffer drawn in several slices): fold
-    // every later range that now touches the merged one.
-    for (u32 i = merged; i < count;) {
-        SpanIndexBlockRange& r = ranges[i];
-        SpanIndexBlockRange& m = ranges[merged - 1];
-        if (r.first_block <= m.end_block && r.end_block >= m.first_block) {
-            m.first_block = std::min(m.first_block, r.first_block);
-            m.end_block = std::max(m.end_block, r.end_block);
-            ranges[i] = ranges[count - 1];
-            --count;
-            continue;
-        }
-        ++i;
+    it->first_block = std::min(it->first_block, first);
+    u64 merged_end = std::max(it->end_block, end);
+    auto erase_begin = it + 1;
+    auto erase_end = erase_begin;
+    while (erase_end != ranges.end() && erase_end->first_block <= merged_end) {
+        merged_end = std::max(merged_end, erase_end->end_block);
+        ++erase_end;
+    }
+    it->end_block = merged_end;
+    if (erase_begin != erase_end) {
+        ranges.erase(erase_begin, erase_end);
     }
 }
 
@@ -127,13 +118,10 @@ struct RecordedSpan {
     u64 invalidation_epoch = 0;
     vk::DescriptorSet set1{};
     vk::DescriptorSet set2{};
-    u64 gpu_mem_valid_version = 0;
     u64 gpu_write_seq = 0;
-    /// The GpuMemory blocks every indexed draw of this span resolves in place; empty means no
-    /// indexed draw (or a refused one) and no GPU-write check at execution.
-    std::array<SpanIndexBlockRange, kMaxTrackedIndexRanges> index_ranges{};
-    u32 index_range_count = 0;
-    bool index_ranges_overflow = false;
+    /// Sorted, coalesced GpuMemory block ranges [first_block, end_block) covered by this span's
+    /// indexed draws; empty means no indexed draw and no GPU-write check at execution.
+    std::vector<SpanIndexBlockRange> index_ranges{};
     bool has_indexed = false;
     /// Every register word the span's packets wrote (absolute values), so the GPU thread can
     /// apply what its own walk would have written after skipping the span.

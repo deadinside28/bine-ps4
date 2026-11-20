@@ -167,21 +167,14 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     // An in-place index read reads guest RAM: a GPU write into those blocks may live only in a
     // VRAM mirror, so it must fall back inline before the span's commands run.
     if (span.has_indexed) {
-        if (span.index_ranges_overflow) {
-            ReportExecuteReject(ExecuteReject::Mem, span, span.index_range_count, 0,
-                                "index_range_overflow");
-            return reject(ExecuteReject::Mem);
-        }
         const u32 block_shift = memory.BlockShift();
         VideoCore::BufferCache& buffer_cache = rasterizer.GetBufferCache();
-        for (u32 i = 0; i < span.index_range_count; ++i) {
-            const u64 first_block = span.index_ranges[i].first_block;
-            const u64 end_block = span.index_ranges[i].end_block;
-            if (end_block <= first_block) {
+        for (const SpanIndexBlockRange& range : span.index_ranges) {
+            if (range.end_block <= range.first_block) {
                 continue;
             }
-            const u64 addr = first_block << block_shift;
-            const u64 size = (end_block - first_block) << block_shift;
+            const u64 addr = range.first_block << block_shift;
+            const u64 size = (range.end_block - range.first_block) << block_shift;
             if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
                 ReportExecuteReject(ExecuteReject::Mem, span, addr, size, "index_gpu_modified");
                 return reject(ExecuteReject::Mem);
