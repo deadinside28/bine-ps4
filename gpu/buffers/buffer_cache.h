@@ -50,6 +50,7 @@ struct MemorySource;
 
 namespace Vulkan {
 class GraphicsPipeline;
+class Rasterizer;
 struct SubmitInfo;
 class Runtime;
 class StagingBufferPool;
@@ -653,8 +654,11 @@ private:
     u64 LayerGrowthStart(u64 bine_lo, u64 bine_hi);
     /// Blocks [first, end) back in place (copy_back: what the GPU wrote in VRAM first).
     /// reason (statistics): 0 written binding, 1 mixed binding, 2 command write, 3 demotion
-    /// request, 4 copy back, 5 unmap, 6 idle.
-    void LayerDemote(u64 bine_firstBlock, u64 bine_endBlock, bool bine_copyBack, int bine_reason);
+    /// request, 4 copy back, 5 unmap, 6 idle, 7 unbound.
+    /// `since`: second a deferred demotion was first held back for an unsubmitted copy-back
+    /// (finding 2); 0 when this is the first attempt.
+    void LayerDemote(u64 bine_firstBlock, u64 bine_endBlock, bool bine_copyBack, int bine_reason,
+                     u32 bine_since = 0);
     /// Frees retired mirrors the GPU is done with.
     void LayerMaintain();
     /// Mirrored blocks not bound for BB_VRAM_IDLE_SECONDS go back in place.
@@ -675,6 +679,29 @@ private:
     void LayerForgetGpuData();
     /// The GPU's data in mirrors over [first, end) copied into the game's memory (blocks stay).
     void LayerCopyBack(u64 bine_firstBlock, u64 bine_endBlock);
+    /// (BB_LAYER_COPYBACK_SPLIT) The GPU's [from, from + bytes) of `mirror` copied into the game's
+    /// memory, cut at the guest's mappings: each copied piece loses its GPU-modified mark, a piece
+    /// with no buffer to copy through keeps it (counted; copied again later, never silently
+    /// dropped). Returns the bytes copied; `tick_out` (optional) the tick of the last copy recorded.
+    u64 LayerCopyBackRange(const Buffer* bine_mirror, VAddr bine_from, u64 bine_bytes, bool bine_split,
+                           u64* bine_tickOut = nullptr, bool bine_mirrorNotes = true);
+    /// (BB_LAYER_DEMOTE_COPY_WAIT) Demotions held back until their copy-back was submitted: with no
+    /// way to wait for the copy (a recording thread cannot submit the work it is inside), the block
+    /// stays in VRAM, valid and trapped, instead of being called in place before its copy has run.
+    struct LayerPendingDemote {
+        u64 first;
+        u64 end;
+        int reason;
+        u64 tick; ///< the copy-back's tick: the demotion ends once it is free (run)
+        u32 since; ///< second the demotion was first held back; 0: set at the next deferral
+    };
+    void LayerFinishPendingDemotes();
+    std::mutex layer_pending_demotes_mutex;
+    std::vector<LayerPendingDemote> layer_pending_demotes;
+    /// (BB_LAYER_PROMOTE_ARMABLE) Whether a write trap can protect the whole block: it lies in one
+    /// writable mapping, as LayerArmTraps requires. True when the check is off.
+    [[nodiscard]] bool LayerTrapArmable(u64 bine_block);
+
     /// Blocks of [first, end) that may go to VRAM become promotion candidates.
     void LayerQueuePromotion(u64 bine_firstBlock, u64 bine_endBlock);
     /// Unknown blocks (LayerEligible false) made volatile in a mirror (layer_volatile).
@@ -860,7 +887,27 @@ private:
     /// `may_record`: the scheduler may be flushed and copies recorded (not on the recording
     /// thread, which may be inside a render pass with its own commands half recorded).
     void LayerCopyBackForCpu(VAddr bine_address, bool bine_mayRecord);
+    /// (BB_LAYER_CPU_READ_SYNC) A CPU reader outside the layer's read traps is about to read
+    /// [address, address + size) (shader program code): the GPU's newest bytes there, in a mirror
+    /// only, are copied back first (one readback; waited for when `may_record`, else only when the
+    /// writes were submitted — a recording thread cannot wait for its own unsubmitted work).
+    /// False: nothing was there, or the GPU's writes were not submitted yet (counted).
+    friend class Vulkan::Rasterizer; // SyncProgramWrites reads program code on the GPU thread
+    bool LayerSyncCpuRead(VAddr bine_address, u64 bine_size, bool bine_mayRecord);
+    /// The same question without copying anything (the caller drains its pipe before the sync).
+    [[nodiscard]] bool LayerCpuReadPending(VAddr bine_address, u64 bine_size);
     std::atomic<u64> layer_read_trap_stale{0}; ///< recording thread hits on unsubmitted GPU data
+    /// Statistics: (2) GPU-modified bytes a copy-back had to leave marked; (5) demotions whose
+    /// copies were not submitted yet (could not be waited for); (4) bytes copied back for CPU
+    /// readers, and reads that could not be (unsubmitted GPU data).
+    std::atomic<u64> layer_copyback_kept_bytes{0};
+    std::atomic<u64> layer_copyback_unfinished{0};
+    std::atomic<u64> layer_cpu_read_sync_bytes{0}, layer_cpu_read_sync_stale{0};
+    /// (finding 1) GPU-modified bytes a demotion could not copy back and had to drop because the
+    /// caller needs the block in place at once (a written binding or command write). Kept and
+    /// counted apart from `kept`, which stays in VRAM for a later copy.
+    std::atomic<u64> layer_copyback_lost_bytes{0};
+
     u64 layer_watch_refreshes = 0;        ///< statistics: watched blocks uploaded again
     /// Statistics: trap hits announced; by the game's code on watched / other blocks; by other
     /// code on watched / other blocks.

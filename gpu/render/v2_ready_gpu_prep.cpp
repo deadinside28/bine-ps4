@@ -159,8 +159,28 @@ bool BuildPlan(const Pipeline& pipeline, ReadyGpuPrepPlan& plan) {
     plan = {};
     plan.version = Shader::AbiV2::ReadyGpuPrepPlanVersion;
     const bool multistage = pipeline.IsMultiStageReady();
-    plan.flags = multistage ? Shader::AbiV2::ReadyGpuPrepPlanMultistage : 0u;
+    const bool typed_hw = ShaderV2::ReadyTypedHwWanted() && FlatRootsUsable() && !multistage;
+    plan.flags = (multistage ? Shader::AbiV2::ReadyGpuPrepPlanMultistage : 0u) |
+                 (typed_hw ? Shader::AbiV2::ReadyGpuPrepPlanTypedHw : 0u);
     plan.row_stride = ReadyGpuRowBytes(multistage);
+    if (typed_hw && !multistage && pipeline.VertexPulled() && !pipeline.IsCompute()) {
+        // BB_V2_READY_TYPED_HW: the pulled attributes' V# locations are per pipeline; the prep
+        // shader reads their words from the draw's user data once and stores the resolved base.
+        const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
+        if (fetch.has_value()) {
+            plan.pull.stage = u32(Shader::SwStage::Vertex);
+            for (const auto& attrib : fetch->attributes) {
+                if (plan.pull.count >= Shader::AbiV2::ReadyGpuPrepMaxPulled ||
+                    attrib.sgpr_base >= 15) {
+                    break;
+                }
+                plan.pull.attr[plan.pull.count++] = Shader::AbiV2::ReadyGpuPrepPullAttr{
+                    .sgpr_base = attrib.sgpr_base,
+                    .dword_offset = attrib.dword_offset,
+                };
+            }
+        }
+    }
     const auto stages = pipeline.GetStages();
     for (u32 sw = 0; sw < Shader::AbiV2::ReadyGpuPrepMaxStages; ++sw) {
         const Shader::Info* info = stages[sw];

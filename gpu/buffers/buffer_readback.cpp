@@ -23,6 +23,7 @@
 #include "game_profile.h"
 #include "bblayer_gpu_memory.h"
 #include "bblayer_write_traps.h"
+#include "layer/buffer_cache_layer_internal.h"
 #include "common/alignment.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -361,6 +362,121 @@ void BufferCache::LayerCopyBackForCpu(VAddr bine_address, bool bine_mayRecord) {
     std::scoped_lock bine_lk{layer_read_trap_mutex};
     BbLayer::WriteTraps::Set(bine_from, block_size, BbLayer::WriteTraps::VramData, false);
     layer_read_trapped.Subtract(bine_from, block_size);
+}
+
+bool BufferCache::LayerCpuReadPending(VAddr bine_address, u64 bine_size) {
+    // (BB_LAYER_CPU_READ_SYNC, finding 4) A CPU reader (the shader program decoder) reads guest
+    // memory directly: bytes the GPU wrote into a mirror only are zeros/stale there until copied
+    // back. This asks whether there are such bytes in the range: no copy, no GPU wait.
+    if (!LayerCpuReadSyncOn() || bine_size == 0 || !LayerActive() ||
+        bine_address + bine_size < bine_address) {
+        return false;
+    }
+    const VAddr bine_end = bine_address + bine_size;
+    for (VAddr bine_block = bine_address >> block_shift; bine_block <= (bine_end - 1) >> block_shift;
+         ++bine_block) {
+        const VAddr bine_from = bine_block << block_shift;
+        const VAddr bine_lo = std::max(bine_address, bine_from);
+        const VAddr bine_hi = std::min(bine_end, bine_from + block_size);
+        if (bine_hi > bine_lo && gpu_modified_ranges.Intersects(bine_lo, bine_hi - bine_lo) &&
+            Layer().AnyValid(bine_block, bine_block + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BufferCache::LayerSyncCpuRead(VAddr bine_address, u64 bine_size, bool bine_mayRecord) {
+    if (!LayerCpuReadPending(bine_address, bine_size)) {
+        return false;
+    }
+    const VAddr bine_end = bine_address + bine_size;
+    bool bine_any = false;
+    for (VAddr bine_block = bine_address >> block_shift; bine_block <= (bine_end - 1) >> block_shift;
+         ++bine_block) {
+        const VAddr bine_from = bine_block << block_shift;
+        const VAddr bine_lo = std::max(bine_address, bine_from);
+        const VAddr bine_hi = std::min(bine_end, bine_from + block_size);
+        if (bine_hi <= bine_lo || !gpu_modified_ranges.Intersects(bine_lo, bine_hi - bine_lo)) {
+            continue;
+        }
+        const auto bine_mirror = Layer().MirrorAt(bine_from);
+        if (!Layer().AnyValid(bine_block, bine_block + 1) || !bine_mirror) {
+            continue;
+        }
+        const auto* bine_mirrorBuffer = static_cast<const Buffer*>(bine_mirror->owner);
+        // Only the asked range (a program is a few hundred bytes in a 64 KiB block).
+        boost::container::small_vector<vk::BufferCopy, 8> bine_copies;
+        boost::container::small_vector<VAddr, 8> bine_guests;
+        u64 bine_total = 0, bine_tick = 0;
+        gpu_modified_ranges.ForEachInRange(bine_lo, bine_hi - bine_lo, [&](VAddr bine_start, VAddr bine_stop) {
+            bine_copies.push_back({bine_mirrorBuffer->Offset(bine_start), bine_total,
+                                   bine_stop - bine_start});
+            bine_guests.push_back(bine_start);
+            bine_total += Common::AlignUp(bine_stop - bine_start, 64);
+            bine_tick = std::max(bine_tick, NewestGpuWrite(bine_start, bine_stop - bine_start));
+        });
+        if (bine_copies.empty()) {
+            continue; // taken back meanwhile
+        }
+        // The mirror at `tick` holds the bytes: waiting for a copy from it that is not run yet
+        // would read the older data (the same wait a read trap does).
+        if (bine_tick != 0 && !scheduler.IsFree(bine_tick)) {
+            if (bine_mayRecord) {
+                scheduler.Wait(bine_tick); // the caller drained its pipe: the submission may go
+            } else if (scheduler.IsSubmitted(bine_tick)) {
+                scheduler.GetWorkSemaphore()->Wait(bine_tick);
+            } else {
+                layer_cpu_read_sync_stale.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+        }
+        bool bine_copied = false;
+        bool bine_readback_copied = false;
+        u64 bine_synced = 0;
+        auto& bine_readback = SharedReadback(instance);
+        if (bine_readback.Available() && !BbToggle::Disabled(BbToggle::ReadbackQueue)) {
+            std::scoped_lock bine_lk{fast_readback_mutex};
+            if (const u8* bine_data = bine_readback.Copy(bine_mirrorBuffer, bine_copies, bine_total,
+                                                         scheduler.GetWorkSemaphore()->Handle(),
+                                                         bine_tick)) {
+                for (size_t bine_i = 0; bine_i < bine_copies.size(); ++bine_i) {
+                    memory->TryWriteBacking(std::bit_cast<u8*>(bine_guests[bine_i]),
+                                            bine_data + bine_copies[bine_i].dstOffset,
+                                            bine_copies[bine_i].size);
+                    bine_synced += bine_copies[bine_i].size;
+                }
+                bine_copied = true;
+                bine_readback_copied = true;
+            }
+        }
+        // (finding 4) The fallback used to subtract the marks of every requested range after this,
+        // copied or not. Only an in-stream copy that really took a piece takes its mark away
+        // (LayerCopyBackRange does that per piece); the marked intervals are copied, not the
+        // block around them.
+        if (!bine_copied && bine_mayRecord) {
+            for (size_t bine_i = 0; bine_i < bine_copies.size(); ++bine_i) {
+                bine_synced += LayerCopyBackRange(bine_mirrorBuffer, bine_guests[bine_i],
+                                                  bine_copies[bine_i].size, true);
+            }
+            bine_copied = bine_synced != 0;
+            if (bine_copied) {
+                scheduler.Finish();
+            }
+        }
+        if (!bine_copied) {
+            layer_cpu_read_sync_stale.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (bine_readback_copied) {
+            for (size_t bine_i = 0; bine_i < bine_copies.size(); ++bine_i) {
+                gpu_modified_ranges.Subtract(bine_guests[bine_i], bine_copies[bine_i].size);
+            }
+        }
+        layer_cpu_read_sync_bytes.fetch_add(bine_synced, std::memory_order_relaxed);
+        bine_any = true;
+    }
+    return bine_any;
 }
 
 void BufferCache::DownloadMemory(const Buffer* bine_arena, VAddr bine_deviceAddr, u64 bine_size) {

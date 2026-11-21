@@ -100,6 +100,40 @@ inline bool LayerTrapsOn() {
     return on;
 }
 
+/// Layer coherence flags (2026-11-20), each off by default for its A/B:
+/// - COPYBACK_SPLIT (finding 2): a copy-back in place cut at the guest's mappings; a piece with no
+///   buffer to copy through keeps its GPU-modified mark instead of losing the GPU's only copy.
+inline bool LayerCopyBackSplitOn() {
+    static const bool on = bb_env_on("BB_LAYER_COPYBACK_SPLIT") != 0;
+    return on;
+}
+/// - PROMOTE_ARM_FIRST (finding 1): write traps set before the snapshot copied into VRAM, and the
+///   hits of the window handled before anything is bound to the copy.
+inline bool LayerPromoteArmFirstOn() {
+    static const bool on = bb_env_on("BB_LAYER_PROMOTE_ARM_FIRST") != 0;
+    return on;
+}
+/// - PROMOTE_ARMABLE (finding 3): a block gets a VRAM copy only when a write trap can protect it
+///   whole (one writable mapping), else a CPU write there would never be seen.
+inline bool LayerPromoteArmableOn() {
+    static const bool on = bb_env_on("BB_LAYER_PROMOTE_ARMABLE") != 0;
+    return on;
+}
+/// - DEMOTE_COPY_WAIT (finding 5): a block is in place only once the copy-back recorded for it
+///   has run (waited for when it is already submitted; a demotion that cannot wait is finished by
+///   LayerMaintain after the copy's submission instead).
+inline bool LayerDemoteCopyWaitOn() {
+    static const bool on = bb_env_on("BB_LAYER_DEMOTE_COPY_WAIT") != 0;
+    return on;
+}
+/// - CPU_READ_SYNC (finding 4): a CPU reader outside the read traps (the shader program decoder)
+///   has the GPU's newest bytes of its range copied back from a VRAM mirror first.
+inline bool LayerCpuReadSyncOn() {
+    static const bool on = bb_env_on("BB_LAYER_CPU_READ_SYNC") != 0;
+    return on;
+}
+
+
 [[nodiscard]] bool LayerHasPendingTraps() noexcept;
 
 /// bbport BB_LAYER_MEMORY: the layer's memory module binds the game's memory (defined in

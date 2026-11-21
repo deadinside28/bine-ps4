@@ -56,6 +56,15 @@ struct ReservedFlatRow {
                                  std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                                  Shader::AbiV2::ReadyFlatArgs& out) noexcept;
 
+/// The same fill plus BB_V2_READY_TYPED_HW's pulled vertex attributes: the row is one draw's
+/// flat block followed by ReadyFlatPullAttr[8] at ReadyFlatPullAttrRowOffset. Returns false when
+/// neither a root/V# nor an attribute resolved (a zero row means every read keeps the page-table
+/// reader). `pull` empty keeps the plain fill.
+[[nodiscard]] bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                                std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                                Shader::AbiV2::ReadyFlatArgs& out,
+                                std::span<Shader::AbiV2::ReadyFlatPullAttr> pull) noexcept;
+
 /// The multistage variant: fills ReadyMultiStageFlatArgs (base + HS/DS/GS aux blocks) in
 /// ordinary memory, including the aux user data and T#/S# indices.
 [[nodiscard]] bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache,

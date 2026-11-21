@@ -59,6 +59,16 @@ void Rasterizer::NoteCopyIntoMemory(VAddr address, u64 size) {
 // last 64 copies are kept (a game copies far more a frame: a wait for each program check after
 // the ring filled cost a quarter of this thread).
 void Rasterizer::SyncProgramWrites(VAddr address, u64 size) {
+    // (BB_LAYER_CPU_READ_SYNC, finding 4) The code may be in a VRAM mirror only (the GPU copied
+    // it into place): the CPU's view has zeros or the bytes from before, and the draw is skipped
+    // as "not a whole program". Copied back before the caller reads it. On the GPU command thread
+    // the pipe is drained first, so the wait may submit the submission the copy is part of. A
+    // recording worker is not synced here: its reads of gpu_modified_ranges raced stage A
+    // (finding 3), and a program check that needs the sync runs on the GPU command thread anyway.
+    if (OnStageA() && buffer_cache.LayerCpuReadPending(address, size)) {
+        DrainDrawPipe();
+        buffer_cache.LayerSyncCpuRead(address, size, true);
+    }
     if (address + size <= copies_begin || address >= copies_end || !OnStageA()) {
         return;
     }

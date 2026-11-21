@@ -31,6 +31,7 @@
 namespace Vulkan {
 
 void Rasterizer::DispatchDirect() {
+    NoteStreamWork(); // BB_STREAM_SUBMIT: a dispatch is GPU work a mid-decode flush may hand over
     FlushPendingGameVkSpans();
     BbStats::dispatches.fetch_add(1, std::memory_order_relaxed);
     // bbport: like draws, handed to the draw recording thread after the pipeline selection.
@@ -739,6 +740,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+    NoteStreamWork(); // BB_STREAM_SUBMIT: a dispatch is GPU work a mid-decode flush may hand over
     FlushPendingGameVkSpans();
     // Here, not in DispatchIndirectRecord: the draw pipe replays the record once per packet.
     // The frame stats count indirect dispatches only when the census needs the total (it

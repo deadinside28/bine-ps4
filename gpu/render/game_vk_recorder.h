@@ -99,6 +99,40 @@ inline void NoteSpanIndexRange(std::vector<SpanIndexBlockRange>& ranges, u64 va,
     }
 }
 
+/// The byte size of one tracked index block range. `end_block` may be UINT64_MAX (the range
+/// reaches the top of the address space), and `blocks << block_shift` overflows in u64; the size
+/// saturates to the last representable byte instead of wrapping to a small or zero window, which
+/// would let HasGpuWrittenInRange miss a GPU write into an in-place index read.
+[[nodiscard]] inline u64 SpanIndexRangeBytes(const SpanIndexBlockRange& range,
+                                             u32 block_shift) noexcept {
+    if (range.end_block <= range.first_block) {
+        return 0;
+    }
+    const u64 blocks = range.end_block - range.first_block;
+    const u64 addr = range.first_block << block_shift;
+    const u64 max_size = ~u64{0} - addr;
+    if (blocks > (max_size >> block_shift)) {
+        return max_size != 0 ? max_size : 1;
+    }
+    return blocks << block_shift;
+}
+
+/// Whether a span [span_start, span_start + span_dwords*4) and a submitted guest range
+/// [submit_start, submit_start + submit_dwords*4) share at least one byte. Both ends saturate:
+/// a command buffer at the very top of the address space must not wrap and look disjoint.
+[[nodiscard]] inline bool SpanIntersectsSubmitRange(u64 span_start, u32 span_dwords,
+                                                    u64 submit_start,
+                                                    u32 submit_dwords) noexcept {
+    if (span_dwords == 0 || submit_dwords == 0) {
+        return false;
+    }
+    const u64 span_end = span_start + u64(span_dwords) * 4;
+    const u64 submit_end = submit_start + u64(submit_dwords) * 4;
+    const u64 span_hi = span_end < span_start ? ~u64{0} : span_end;
+    const u64 submit_hi = submit_end < submit_start ? ~u64{0} : submit_end;
+    return span_start < submit_hi && submit_start < span_hi;
+}
+
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
 struct RecordedSpan {
     u64 start_addr = 0; ///< guest address of the first draw packet the span covers
@@ -166,6 +200,14 @@ void ReleaseUnusedSpan(RecordedSpan& span) noexcept;
 /// its pool once `retire_tick` is 0 (never submitted) or the scheduler says it is free.
 void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_tick) noexcept;
 
+/// GPU thread: BB_GAME_VK_DIRECT_SUBMIT_TICK (default off) retires a flushed span's secondary and
+/// prep chunks at the tick of the submission that actually carries their commands, not at the
+/// CurrentTick() read while recording them (an earlier submission may be posted between the two,
+/// letting the ring overwrite the secondary inside the GPU's IB2). With the flag off this is the
+/// old immediate retirement at CurrentTick().
+void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
+                     std::span<const SlotChunk> chunks) noexcept;
+
 /// GPU thread, once per frame: evicts spans nobody took for several frames (their addresses are
 /// stale; their secondaries and prep chunks must not be held forever) and retires finished ones.
 void OnFrameBoundary(Scheduler& scheduler) noexcept;
@@ -209,6 +251,17 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// enabled) no longer breaks a span (BB_GAME_VK_DIRECT_TMASK_SPAN; on unless set to 0). Needs
 /// the dynamic colour write mask, which is what lets a continuing secondary carry the change.
 [[nodiscard]] bool TmaskSpanEnabled() noexcept;
+
+/// Whether a span's recorded pass constant `motion_param` is part of its environment key
+/// (BB_GAME_VK_DIRECT_MOTION_KEY; off by default): a span recorded with a stale UI-edge parameter
+/// would otherwise execute a push block no live inline draw would use.
+[[nodiscard]] bool MotionKeyEnabled() noexcept;
+
+/// BB_GAME_VK_DIRECT_CLEAR_KEEP (off by default): BeginRendering consumes a colour target's
+/// clear meta before the span commits. With the flag on the consumed (address, slice) pairs are
+/// kept and put back when the span is rejected after the pass began, so the inline fallback
+/// still executes the clear the game asked for.
+[[nodiscard]] bool ClearKeepEnabled() noexcept;
 
 /// BB_GAME_VK_DIRECT_PROFILE=1: a CPU-time breakdown of the direct path's entry points, printed
 /// by Report(). Off by default: a disabled bucket does no clock read at all.

@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (367)
+## Tuning (377)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -270,12 +270,18 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_KERNEL_CLAMP` | =0: without the effect kernel clamp fix |
 | `BB_KICK_BYTES` | =bytes (default 131072 on integrated GPUs, 32768 otherwise): recorded commands handed to the Vulkan recording threads at once outside a forced kick; each hand-over to a sleeping thread is a futex wake |
 | `BB_KIT_RESTORE` | =0: the online kit's code changes are not restored |
+| `BB_LAYER_COPYBACK_SPLIT` | =1: a copy-back from a VRAM mirror is cut at the guest's mappings; a piece no buffer holds keeps its GPU-modified mark (copied again later) instead of the GPU's only copy being dropped; where the caller needs the block in place at once (a written binding or a command write) the bytes that cannot be copied are counted as lost |
 | `BB_LAYER_CPU_MARK_SECONDS` | =N (default 5, 0: until handed out): CPU marks of layer blocks expire after N seconds |
+| `BB_LAYER_CPU_READ_SYNC` | =1: a CPU reader of shader program code (the pipeline decoder) copies the GPU's newest bytes of the range back from a VRAM mirror first (BB_LAYER_MEMORY; the reads do not go through the read traps) |
+| `BB_LAYER_DEMOTE_COPY_WAIT` | =1: a block sent back in place is in place only once the copy-back recorded for it has run; a demotion that cannot wait (the recording thread inside the copy's submission) is finished by the next maintenance pass after the copy was submitted (a block with GPU bytes no buffer can copy back stays in VRAM, valid and trapped, until a later copy-back takes them) |
 | `BB_LAYER_DOMAINS` | =0: mirrors not per game allocation |
 | `BB_LAYER_GPU_WRITES` | =0 / 1 / 2: where GPU writes may land in VRAM copies (0 nowhere, 1 default) |
+| `BB_LAYER_MAPFIXED_REPLACE` | =1: a guest MAP_FIXED mapping over memory it had is announced to the GPU side as an unmap and then a map (the layer demotes the blocks there, the page table entries are zeroed, mapped_ranges loses the range) |
 | `BB_LAYER_MIRROR_FLOOR_PERCENT` | =N (max 90): VRAM budget share kept for mirrors |
 | `BB_LAYER_MIRROR_GROWTH_MB` | =N (default 64, 0 none): room a growing mirror gets |
 | `BB_LAYER_MIRROR_HEADROOM_MB` | =N (0: the whole floor): mirror headroom |
+| `BB_LAYER_PROMOTE_ARMABLE` | =1: a block gets a VRAM copy only when its write trap can be set (whole in one CPU-writable mapping) |
+| `BB_LAYER_PROMOTE_ARM_FIRST` | =1: write traps are set before the loaded data is copied into VRAM, and a CPU write they catch sends the block back in place (no stale copy from the promotion window) |
 | `BB_LAYER_READ_TRAPS` | =1: data the GPU wrote into a VRAM copy only is trapped for CPU reads |
 | `BB_LAYER_RELOAD_RESET` | =0: blocks reloaded in place keep their state, as before |
 | `BB_LAYER_STITCH` | =0: bindings across heap pieces from the arena, as before (exploding vertices) |
@@ -384,6 +390,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_STAGING_KEEP_MB` | =N (default 512): upload staging kept when idle |
 | `BB_STAGING_VRAM_IDLE_MS` | =N (default 3000): VRAM staging given back after this long unused |
 | `BB_STREAM_BUFFER_MB` | =N: stream buffer size |
+| `BB_STREAM_SUBMIT` | =1 (experiment): while a guest submission's decode runs long, the work recorded so far goes to an idle GPU at a PM4 packet boundary (no waiting for the submission's end) |
+| `BB_STREAM_SUBMIT_US` | =N (default 300, clamped to 50..1000000): microseconds of decoding without a submission before BB_STREAM_SUBMIT checks the GPU |
 | `BB_SUBMIT_AHEAD` | =N (default 2): a frame's first submissions go straight to the GPU |
 | `BB_SUBMIT_LOCK` | =frame: a frame's last submission decoded under the lock |
 | `BB_SUBM_CONSTS` | =1: small read-only constants are not copied into the constant ring but read in place until the submission's EOP (integrated GPUs, needs BB_LAYER_MEMORY; old binder only); =shadow: the copy stays, a sample of the copied bytes is compared against guest memory at bind time and at the submission's EOP, summary every 5 s; default 0 |
@@ -448,6 +456,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_TSHARP_INDEX` | =1 (default 0, with BB_V2_READY): the draw's T#/S# bindless indices are computed on the CPU from the admission's own Resolve + spec key + publication and pushed in a 232-byte block (members 12..27); the module reads one instead of hashing the sharp, and runs the Set 2 hash lookup only for a 0xFFFF entry (a slot past the eight per stage, an unpublished or stale key). =verify compares every pushed index with the hash and counts disagreements (ReadyControlBuffer word 9). Needs maxPushConstantsSize >= 232; otherwise Ready keeps the 168-byte block and the hash lookup |
 | `BB_V2_READY_TYPED` | =0/1 (default 0, with BB_V2_READY): a read-only V# whose MTBUF (TBUFFER_LOAD_FORMAT_*) reads carry the data/number format in the instruction becomes Ready; the module decodes dfmt/nfmt/DST_SEL at run time through the guest page table (the decoder shared with BB_V2_READY_VERTEX_PULL). Typed stores/atomics, BUFFER_*_FORMAT_* V#-format reads and formats the v2 path does not lower keep the old path |
 | `BB_V2_READY_TYPED_FAST` | =0/1 (default 0, with BB_V2_READY): a typed element (a BB_V2_READY_TYPED buffer load or a BB_V2_READY_VERTEX_PULL pulled vertex) is read as one 16-byte-aligned physical chunk (two when the element straddles the chunk) behind one readable guard, instead of one 4-byte read per dword plus one for an unaligned element; the values are the same bits the old path returned |
+| `BB_V2_READY_TYPED_HW` | =0/1 (default 0, with BB_V2_READY, BB_V2_READY_FLAT_ROOTS and BB_V2_READY_VERTEX_PULL): a pulled vertex attribute's V# words and the resolved device address of its base prefix travel in the draw's flat row (filled by the recording CPU, or by BB_V2_GPU_FLAT_PREP), so the vertex module neither reads the V# through the guest page table per vertex nor walks the page table for an element inside the resolved prefix; an attribute the row could not resolve keeps the old reader. The uniform row stride grows by the attribute array whether the flag is on or off, so the default draw count and module shape are unchanged. Changes the module, so the flag is part of the stage state |
+| `BB_V2_READY_TYPED_SPEC` | =0/1 (default 0, with BB_V2_READY): a typed element whose format the module key already names is decoded by one module body per format with the component widths, number conversion and DST_SEL folded in, instead of the generic runtime decoder. The key already carries the format: an MTBUF instruction's dfmt/nfmt, a formatted V#'s through BufferFormatsState/TableFormatsState, a pulled attribute's through VertexStageHash; a formatted V#'s descriptor change after the draw was keyed is not followed at run time (the non-Ready path compiles per format too), while the sharp type/nil check stays. An element whose format is only known from the draw's V# at run time (an untyped pulled attribute) keeps the generic decoder. Changes the module, so the flag is part of the stage state |
 | `BB_V2_READY_UNIFORM_READS` | =0/1 (default 0, with BB_V2_READY): draft experiment, implemented but not measured — a scalar (S_LOAD/SRT) read broadcasts its address and value through the subgroup's first lane; kept only so the experiment is not lost |
 | `BB_V2_READY_VERTEX_PULL` | =0/1 (default 0, with BB_V2_READY): a Ready vertex module loads its fetch-shader attributes itself through the guest page table (V# read and data/number format decoded at run time) instead of Vulkan vertex input; the draw resolves and binds no vertex buffers. Only while every V# of the draw uses a decoded format (8..32-bit unorm/snorm/scaled/int, float 16/32, 10_11_11) |
 | `BB_V2_READY_WRITE_WAIT` | =0/1 (default 1 when BB_V2_READY is active): a CPU fallback of an ordered command write (DMA fill/copy, WRITE_DATA, GPU clock copy) waits only for the newest queued Ready draw whose SRT roots or raw V# buffers overlap it; =0 finishes the GPU before every such write |
@@ -491,7 +501,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (403)
+## Diagnostics (404)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -626,6 +636,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
 | `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit) every 5 s |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
+| `BB_GAME_VK_DIRECT_TICK_CHECK` | =1 (with BB_GAME_VK_DIRECT_SUBMIT_TICK=1; the recording tick of the old path is not a submitted one): assert that a recycled secondary's retirement tick is a submission already handed to the queue, and that a reused buffer's tick finished on the GPU (default: off) |
 | `BB_GARLIC_VRAM_RANGE` | =begin:end: VRAM copies only for guest addresses in that range |
 | `BB_GC_TRIGGER_MB` | =N: the texture collector starts at N MiB (tests) |
 | `BB_GNM_BUILD_CENSUS` | =1: at each libGnm draw import (sceGnmDrawIndex*), on the game's thread: how much of a draw's pipeline state the command buffer has set by then (run lengths, CLEAR_STATE, VS/PS/CB0/DB set in the run), every 5 s |
@@ -960,13 +971,17 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (4)
+## Experimental (8)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
 | Variable | What it does |
 |---|---|
+| `BB_GAME_VK_DIRECT_CLEAR_KEEP` | =1: a game span rejected after its pass began puts the consumed colour clear bits back, so the inline fallback still executes the game's clear (default: off) |
 | `BB_GAME_VK_DIRECT_INHERITED_QUERIES` | =0 / 1 (default 1): allow BB_GAME_VK_DIRECT secondaries to execute inside active Vulkan occlusion queries when the device supports inheritedQueries |
 | `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |
+| `BB_GAME_VK_DIRECT_MOTION_KEY` | =1: include the pass constant motion_param in a span's environment: a span recorded with a stale UI-edge parameter does not execute or join a batch (default: off) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
 | `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |
+| `BB_GAME_VK_DIRECT_SUBMIT_INTERSECT` | =1: a guest submission closes another GX thread's open span when their address ranges intersect, not only when the span starts inside the submission (default: off) |
+| `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =1: retire a flushed game span's secondary and prep chunks at the tick of the submission that actually carries their commands instead of the CurrentTick() read while recording them (default: off, the old tick) |

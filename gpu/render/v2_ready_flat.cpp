@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_ready_flat.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -15,6 +16,8 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "shader/abi_v2/ready.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
+#include "shader/frontend/fetch_shader.h"
 #include "shim/bbport_toggles.h"
 
 namespace Vulkan::V2Ready {
@@ -22,18 +25,32 @@ namespace {
 using Shader::AbiV2::ReadyFlatArgs;
 using Shader::AbiV2::ReadyFlatBufferSlot;
 
-constexpr u32 RowBytes = sizeof(ReadyFlatArgs);
+constexpr u32 RowBytesPlain = sizeof(ReadyFlatArgs);
+/// BB_V2_READY_TYPED_HW: the row carries the pulled-attribute array at
+/// ReadyFlatPullAttrRowOffset; the bytes between the flat block and the array stay zero.
+constexpr u32 RowBytesTypedHw =
+    Shader::AbiV2::ReadyFlatPullAttrRowOffsetSingle +
+    Shader::AbiV2::ReadyFlatPullAttrCount * u32(sizeof(Shader::AbiV2::ReadyFlatPullAttr));
 constexpr u32 RowAlign = 64;
 constexpr u32 SlabRows = 128;
-constexpr u32 SlabBytes = RowBytes * SlabRows;
+static_assert(RowBytesPlain == 512);
+static_assert(RowBytesTypedHw == 960);
+static_assert(((RowBytesPlain * SlabRows) % RowAlign) == 0);
+static_assert(((RowBytesTypedHw * SlabRows) % RowAlign) == 0);
 /// The window a small range is resolved in. Root SRTs and constant buffers are bump allocations
 /// of a few dozen bytes in one large source; resolving their whole 1 MiB window once turns
 /// thousands of per-allocation resolutions into one per window.
 constexpr u64 WindowBytes = u64{1} << 20;
 constexpr u32 WindowSets = 256; ///< two-way: 512 windows
 constexpr u32 LargeSets = 128;  ///< two-way: 256 exact ranges for V# buffers above a window
-static_assert(sizeof(ReadyFlatArgs) == 512);
-static_assert((SlabBytes % RowAlign) == 0);
+
+/// The row stride this process allocates: the typed-hw row only when the switch is on, so the
+/// default layout and stream-ring use stay byte for byte what they were.
+u32 RowBytes() noexcept {
+    static const u32 bytes = ShaderV2::ReadyTypedHwWanted() ? RowBytesTypedHw : RowBytesPlain;
+    return bytes;
+}
+u32 SlabBytes() noexcept { return RowBytes() * SlabRows; }
 
 /// The layer counters that change what a resolution answers: a promotion/demotion
 /// (BufferCache::LayerGeneration), a mirror block made valid or invalid
@@ -313,8 +330,68 @@ void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<
     }
 }
 
-/// `row_count` consecutive 512-byte rows of this thread's slab, or null when the ring has no room
-/// (the draw then keeps the page-table reader). `offset` is the byte offset in the stream buffer.
+/// BB_V2_READY_TYPED_HW: one pulled vertex attribute of the draw. The V# words are read from
+/// the same user-data table the module would read; `valid` marks them (a later guest write is
+/// covered by the Ready table trap, and the words are what the admission hashed). The element's
+/// base resolves only when one source holds its contiguous prefix whole; the module reads that
+/// prefix directly and keeps the page-table reader past it.
+void FillPullAttrs(RowContext& ctx, const Pipeline& pipeline, std::span<const u32> vs_ud,
+                   std::span<Shader::AbiV2::ReadyFlatPullAttr> out) noexcept {
+    if (!ShaderV2::ReadyTypedHwWanted() || out.empty() || pipeline.IsCompute() ||
+        !pipeline.VertexPulled()) {
+        return;
+    }
+    const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
+    if (!fetch.has_value()) {
+        return;
+    }
+    const size_t count = std::min(fetch->attributes.size(), out.size());
+    for (size_t i = 0; i < count; ++i) {
+        const Shader::Gcn::VertexAttribute& attrib = fetch->attributes[i];
+        if (attrib.sgpr_base >= 15 || attrib.sgpr_base + 1 >= vs_ud.size()) {
+            // The plan stops at the same attribute (BuildPlan), so the row's entries stay the
+            // fetch-shader indices and the module's fallback covers the rest.
+            break;
+        }
+        // The fetch shader's V# load: the draw's user-data pair -> guest table -> four sharp
+        // dwords, through the same safe snapshot the pull gate uses (never a raw host read).
+        const VAddr table = u64(vs_ud[attrib.sgpr_base]) |
+                            (u64(vs_ud[attrib.sgpr_base + 1] & 0xFFFFu) << 32);
+        std::array<u32, 4> words{};
+        if (table != 0) {
+            V2BindTables::Snapshot(table + u64(attrib.dword_offset) * 4, sizeof(words),
+                                   words);
+        }
+        Gcn::Buffer sharp;
+        std::memcpy(&sharp, words.data(), sizeof(sharp));
+        Shader::AbiV2::ReadyFlatPullAttr& entry = out[i];
+        entry.d0 = words[0];
+        entry.d1 = words[1];
+        entry.d2 = words[2];
+        entry.d3 = words[3];
+        // A null table reads as the zero page in the module's old path; valid 0 keeps the same
+        // zero values through the page-table fallback instead of pretending the V# was read.
+        entry.valid = table != 0 ? 1u : 0u;
+        const u64 size = sharp.GetSize();
+        if (size == 0 || size > BbLayer::WholeLimit) {
+            continue;
+        }
+        const u64 span = std::min<u64>(size, Shader::AbiV2::ReadyGpuPrepTypedHwPrefixBytes);
+        if (span < 4) {
+            continue;
+        }
+        const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, span);
+        if (bda == 0) {
+            continue;
+        }
+        entry.bda_lo = u32(bda);
+        entry.bda_hi = u32(bda >> 32);
+        entry.resolved_dwords = static_cast<u32>(std::min<u64>(span >> 2, 0xFFFFFFull));
+    }
+}
+
+/// `row_count` consecutive rows of this thread's slab, or null when the ring has no room (the
+/// draw then keeps the page-table reader). `offset` is the byte offset in the stream buffer.
 u8* CarveRows(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offset,
               u32 row_count = 1) noexcept {
     if (row_count == 0 || row_count > SlabRows) {
@@ -324,20 +401,22 @@ u8* CarveRows(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offse
         thread_state = std::make_unique<ThreadState>();
     }
     ThreadState& t = *thread_state;
+    const u32 row_bytes = RowBytes();
+    const u32 slab_bytes = SlabBytes();
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
     if (t.data != nullptr && t.rows + row_count <= SlabRows && t.tick != current_tick) {
         // The rows carved before this tick were committed in an older submission. If the ring
         // wrapped since, the slab may already belong to another allocation and Touch refuses.
-        if (!stream.Touch(t.offset, SlabBytes, t.lap, current_tick)) {
+        if (!stream.Touch(t.offset, slab_bytes, t.lap, current_tick)) {
             t.data = nullptr;
         } else {
             t.tick = current_tick;
         }
     }
     if (t.data == nullptr || t.rows + row_count > SlabRows) {
-        // A full ring waits for the GPU here (once per 128 draws); a refused wait would silently
-        // turn the flat path off for the rest of the session, so the wait is allowed.
-        const auto [data, slab_offset] = stream.Map(SlabBytes, RowAlign, true);
+        // A full ring waits for the GPU here (once per SlabRows draws); a refused wait would
+        // silently turn the flat path off for the rest of the session, so the wait is allowed.
+        const auto [data, slab_offset] = stream.Map(slab_bytes, RowAlign, true);
         if (data == nullptr) {
             return nullptr;
         }
@@ -353,8 +432,8 @@ u8* CarveRows(VideoCore::BufferCache& buffer_cache, u64 current_tick, u64& offse
     }
     const u32 row = t.rows;
     t.rows += row_count;
-    offset = t.offset + u64(row) * RowBytes;
-    return t.data + u64(row) * RowBytes;
+    offset = t.offset + u64(row) * row_bytes;
+    return t.data + u64(row) * row_bytes;
 }
 } // namespace
 
@@ -369,9 +448,10 @@ u64 ResolveSnapshot(VideoCore::BufferCache& buffer_cache) noexcept {
     return h ^ (h >> 31);
 }
 
-bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
-                   std::span<const u32> vs_ud, std::span<const u32> ps_ud,
-                   Shader::AbiV2::ReadyFlatArgs& out) noexcept {
+bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                  std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                  Shader::AbiV2::ReadyFlatArgs& out,
+                  std::span<Shader::AbiV2::ReadyFlatPullAttr> pull) noexcept {
     if (!FlatRootsUsable()) {
         return false;
     }
@@ -387,6 +467,7 @@ bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda);
     FillVSharp(ctx, pipeline, vertex, vs_ud, out.vs_vsharp);
     FillVSharp(ctx, pipeline, fragment, ps_ud, out.ps_vsharp);
+    FillPullAttrs(ctx, pipeline, vs_ud, pull);
     if (ctx.hits != 0) {
         BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
     }
@@ -396,7 +477,18 @@ bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     if (ctx.vsharp != 0) {
         BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
     }
-    return ctx.roots != 0 || ctx.vsharp != 0;
+    bool pull_ok = false;
+    for (const auto& entry : pull) {
+        pull_ok = pull_ok || entry.valid != 0;
+    }
+    return ctx.roots != 0 || ctx.vsharp != 0 || pull_ok;
+}
+
+bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+                   std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                   Shader::AbiV2::ReadyFlatArgs& out) noexcept {
+    return BuildFlatRow(buffer_cache, pipeline, vs_ud, ps_ud, out,
+                        std::span<Shader::AbiV2::ReadyFlatPullAttr>{});
 }
 
 u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
@@ -406,8 +498,18 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     }
     // The row is built on the stack and copied to the stream ring in one go: the ring is WC
     // memory, where a field-by-field write would flush partial cache lines per root and V#.
-    ReadyFlatArgs local{};
-    if (!BuildFlatArgs(buffer_cache, pipeline, vs_ud, ps_ud, local)) {
+    // BB_V2_READY_TYPED_HW grows the row by the pulled-attribute array; a plain row keeps the
+    // exact 512-byte record it had.
+    std::array<u8, RowBytesTypedHw> local{};
+    auto& flat = *reinterpret_cast<ReadyFlatArgs*>(local.data());
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
+    if (RowBytes() == RowBytesTypedHw) {
+        pull = std::span<Shader::AbiV2::ReadyFlatPullAttr>(
+            reinterpret_cast<Shader::AbiV2::ReadyFlatPullAttr*>(
+                local.data() + Shader::AbiV2::ReadyFlatPullAttrRowOffsetSingle),
+            Shader::AbiV2::ReadyFlatPullAttrCount);
+    }
+    if (!BuildFlatRow(buffer_cache, pipeline, vs_ud, ps_ud, flat, pull)) {
         // Nothing to read flat: a zero row BDA leaves every root and V# on the page-table reader,
         // exactly like a row of zeros would, so the carve and the push block can be skipped.
         BbStats::v2_ready_flat_empty.fetch_add(1u, std::memory_order_relaxed);
@@ -418,9 +520,9 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     if (row == nullptr) {
         return 0;
     }
-    std::memcpy(row, &local, sizeof(local));
+    std::memcpy(row, local.data(), RowBytes());
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
-    stream.Flush(offset, RowBytes);
+    stream.Flush(offset, RowBytes());
     BbStats::v2_ready_flat_rows.fetch_add(1u, std::memory_order_relaxed);
     return stream.BufferDeviceAddress() + offset;
 }
@@ -434,9 +536,9 @@ bool ReserveMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, u64 current_
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
-    constexpr u32 kMultiStageRows =
-        (sizeof(Shader::AbiV2::ReadyMultiStageFlatArgs) + RowBytes - 1u) / RowBytes;
-    static_assert(kMultiStageRows * RowBytes >= sizeof(Shader::AbiV2::ReadyMultiStageFlatArgs));
+    const u32 row_bytes = RowBytes();
+    const u32 kMultiStageRows = std::max<u32>(
+        1u, (u32(sizeof(Shader::AbiV2::ReadyMultiStageFlatArgs)) + row_bytes - 1u) / row_bytes);
     u64 offset = 0;
     u8* row = CarveRows(buffer_cache, current_tick, offset, kMultiStageRows);
     if (row == nullptr) {
@@ -516,7 +618,7 @@ u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
     }
     std::memcpy(reserved.data, &local, sizeof(local));
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
-    stream.Flush(reserved.offset, reserved.rows * RowBytes);
+    stream.Flush(reserved.offset, reserved.rows * RowBytes());
     BbStats::v2_ready_flat_rows.fetch_add(reserved.rows, std::memory_order_relaxed);
     return reserved.bda;
 }

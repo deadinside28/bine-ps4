@@ -189,6 +189,8 @@ inline std::atomic<std::uint64_t> write_shadow_copies{0}, write_shadow_bytes{0},
 /// Submissions sent early because the GPU had finished everything before them.
 inline std::atomic<std::uint64_t> idle_flushes{0};
 inline std::atomic<std::uint64_t> drain_flushes{0}; ///< submissions sent as the GPU reached the last one
+/// BB_STREAM_SUBMIT: submissions sent mid-decode as the GPU ran dry.
+inline std::atomic<std::uint64_t> stream_submits{0};
 /// EOP fences with data: decoded, and their labels written (a growing gap: lost fences, guest leaks).
 inline std::atomic<std::uint64_t> eop_decoded{0}, eop_written{0}, gpu_labels{0};
 /// sceGnmAreSubmitsAllowed calls, and those that answered no (submission lock held).

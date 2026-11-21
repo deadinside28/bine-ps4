@@ -581,8 +581,10 @@ public:
         return S().is_rendering;
     }
 
+    /// Whether the open pass is the one `bine_state` names: the consumed clears (the game's
+    /// registers still request them) do not make it another pass.
     [[nodiscard]] bool IsRenderingWith(const RenderState& bine_state) const {
-        return S().is_rendering && S().render_state == bine_state;
+        return S().is_rendering && SameOpenState(S().render_state, bine_state);
     }
 
     /// Whether the open pass was begun for secondary command buffers only: without
@@ -591,9 +593,39 @@ public:
         return S().is_rendering && S().pass_secondary_contents;
     }
 
+    /// Whether the passes this scheduler opens carry both CONTENTS bits (VK_KHR_maintenance7
+    /// mixed passes): a secondary recorded for them must inherit CONTENTS_INLINE, since the
+    /// flags of its VkCommandBufferInheritanceRenderingInfo must equal the primary's without
+    /// CONTENTS_SECONDARY (VUID-vkCmdExecuteCommands-flags-06026). Session constant.
+    [[nodiscard]] bool MixedPasses() const noexcept;
+
     /// BB_SCHED_CLEAR_NORM: the clear flags of an open pass's stored state are zeroed once the
     /// pass began (a later identical attachment state with clears must match the open one).
     [[nodiscard]] static bool ClearNormEnabled() noexcept;
+
+    /// The state as an open pass stores it: with BB_SCHED_CLEAR_NORM the clears were consumed by
+    /// the begin, so they are dropped. The caller's state (built from the still-set clear bits in
+    /// DB_RENDER_CONTROL) must be put through the same function before it is compared.
+    [[nodiscard]] static RenderState OpenState(const RenderState& bine_state) noexcept {
+        if (!ClearNormEnabled()) {
+            return bine_state;
+        }
+        RenderState norm = bine_state;
+        NormalizeOpenRenderState(norm);
+        return norm;
+    }
+
+    /// Whether the open (or suspended) instance `bine_open` describes the pass `bine_state` asks
+    /// for: only the clear bits and values may differ, they were consumed when it began. The
+    /// copy is made only when the states differ as they are: most comparisons are of an already
+    /// normalized state and stay one memcmp.
+    [[nodiscard]] static bool SameOpenState(const RenderState& bine_open,
+                                            const RenderState& bine_state) noexcept {
+        if (bine_open == bine_state) {
+            return true;
+        }
+        return ClearNormEnabled() && bine_open == OpenState(bine_state);
+    }
 
     /// Closes any open secondary-only pass (keeping its attachments resumable with eLoad) and
     /// clears a suspended secondary-contents bit (e.g., after MaybeSplit) so an inline draw never
@@ -615,12 +647,14 @@ public:
 
     /// Whether `EndRendering()` / a secondary left `state` suspended to resume with eLoad.
     [[nodiscard]] bool IsResumingWith(const RenderState& bine_state) const noexcept {
-        return !S().is_rendering && S().resume_rendering && S().render_state == bine_state;
+        return !S().is_rendering && S().resume_rendering &&
+               SameOpenState(S().render_state, bine_state);
     }
 
-    /// Whether BeginRendering(state) would start a new render pass.
+    /// Whether BeginRendering(state) would start a new render pass. Its consumed clears (still
+    /// set in `bine_state`) name the open pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& bine_state) const {
-        return !(S().is_rendering && S().render_state == bine_state);
+        return !(S().is_rendering && SameOpenState(S().render_state, bine_state));
     }
 
     /// BB_PASS_MT: a cut was deferred to the next pass boundary.
@@ -753,7 +787,7 @@ public:
     /// closed for V2Ready::PreparePass. The inline replay that follows re-begins the same state;
     /// the attachments already hold the pass's content, so it must load, not clear.
     void ResumeRendering(const RenderState& bine_state) noexcept {
-        if (!S().is_rendering && S().render_state == bine_state) {
+        if (!S().is_rendering && SameOpenState(S().render_state, bine_state)) {
             S().resume_rendering = true;
         }
     }
@@ -774,6 +808,15 @@ public:
         }
         priority_ops_cv.notify_one();
     }
+
+    /// Runs `func(submit_tick)` once the submission that carries the commands recorded before this
+    /// call is handed to the queue. `submit_tick` is the timeline value that submission signals, so
+    /// a resource released at that tick is never reused while the GPU still reads it: unlike
+    /// `CurrentTick()` at recording time, a submission posted in between cannot make the value
+    /// name an earlier submission. The callback runs on the submitting thread; it must not record
+    /// commands. A callback whose batch was already submitted runs at the next submission with a
+    /// later tick, which is why the caller may capture a weak owner.
+    void DeferToSubmission(Common::UniqueFunction<void, u64>&& bine_func);
 
     /// Held around every queue submission and present (the queue is shared).
     static std::mutex submit_mutex;
@@ -799,6 +842,9 @@ private:
     /// BB_ASYNC_SUBMIT: hands the submission to the recording threads (it goes out once its
     /// segments are recorded) instead of waiting for them here.
     void SubmitAsync(SubmitInfo& bine_info);
+
+    /// Runs the DeferToSubmission callbacks whose batch is covered by `bine_batch_seq`.
+    void RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick);
 
     std::unique_ptr<RecordChunk> AcquireChunk();
 
@@ -944,6 +990,16 @@ private:
     SubmissionBatch* batch = nullptr;
     std::vector<std::unique_ptr<SubmissionBatch>> all_batches;
     std::vector<SubmissionBatch*> free_batches; ///< guarded by recorder_mutex
+    /// The submission batch commands are recorded into now (its `seq`), read by
+    /// DeferToSubmission after the commands: a callback then runs at that submission's tick or a
+    /// later one, never earlier.
+    std::atomic<u64> current_batch_seq{0};
+    struct DeferredSubmission {
+        u64 batch_seq = 0;
+        Common::UniqueFunction<void, u64> func;
+    };
+    std::mutex submit_defer_mutex;
+    std::vector<DeferredSubmission> submit_deferred;
     bool frame_end_submission = false;
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)

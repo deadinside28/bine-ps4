@@ -2219,6 +2219,7 @@ void Rasterizer::RetireSubmission() {
 
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 toggle,
                             bool reads_guest_memory) {
+    NoteStreamWork(); // BB_STREAM_SUBMIT: an ordered task records GPU work (copies, labels)
     FlushPendingGameVkSpans();
     FlushPost(); // in order after the draws stage A queued for packing
     // BB_PASS_RECORD_SKIP: an ordered command between the draws of a pass being skipped ends the

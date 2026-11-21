@@ -1910,6 +1910,48 @@ void TestIndexRangeTracking() {
           "a one-byte range at UINT64_MAX stays inside the last block");
 }
 
+/// SpanIndexRangeBytes: the tracked block range is turned into a byte window for
+/// HasGpuWrittenInRange; a range that reaches the top of the address space must saturate instead
+/// of wrapping (a wrapped size made the check cover a tiny, wrong window).
+void TestSpanIndexRangeBytes() {
+    constexpr u32 shift = 16;
+    GVK::SpanIndexBlockRange range{4, 6};
+    Check(GVK::SpanIndexRangeBytes(range, shift) == 2 * 0x10000,
+          "a normal block range covers blocks << shift bytes");
+    range = {4, 4};
+    Check(GVK::SpanIndexRangeBytes(range, shift) == 0, "an empty block range is zero bytes");
+    range = {0, ~u64{0}};
+    Check(GVK::SpanIndexRangeBytes(range, shift) == ~u64{0},
+          "a range over the whole address space saturates instead of wrapping to zero");
+    range = {~u64{0} >> shift, (~u64{0} >> shift) + 1};
+    Check(GVK::SpanIndexRangeBytes(range, shift) == 0xFFFF,
+          "the last block saturates to the bytes left above its address");
+    range = {0, ~u64{0}};
+    Check(GVK::SpanIndexRangeBytes(range, 0) == ~u64{0},
+          "shift zero keeps the whole u64 range without overflow");
+}
+
+/// SpanIntersectsSubmitRange: a submission closes an open span only when their byte ranges really
+/// overlap; a span that starts before it and continues into it must not be missed, and a wrapped
+/// end at the top of the address space must not look disjoint.
+void TestSubmitRangeIntersection() {
+    Check(GVK::SpanIntersectsSubmitRange(0x100, 8, 0x110, 4),
+          "a span starting before the submission and continuing into it intersects");
+    Check(GVK::SpanIntersectsSubmitRange(0x110, 4, 0x100, 8),
+          "a span starting inside the submission intersects");
+    Check(!GVK::SpanIntersectsSubmitRange(0x100, 4, 0x110, 4),
+          "touching ranges with no shared byte do not intersect");
+    Check(!GVK::SpanIntersectsSubmitRange(0x200, 4, 0x100, 4),
+          "a span after the submission does not intersect");
+    Check(!GVK::SpanIntersectsSubmitRange(0x100, 0, 0x100, 4),
+          "an empty span intersects nothing");
+    const u64 top = ~u64{0} - 3;
+    Check(GVK::SpanIntersectsSubmitRange(top, 1, top, 1),
+          "a one-dword span at the top of the address space still intersects itself");
+    Check(!GVK::SpanIntersectsSubmitRange(top, 1, 0, 1),
+          "a span at the top does not wrap around onto address zero");
+}
+
 /// BB_GAME_VK_DIRECT_DEPTH_MASK: a pass instance that omits an inactive depth/stencil makes the
 /// secondary's inheritance omit it too; a bound, tested, written or depth-bounds-checked target
 /// keeps the key's formats.
@@ -2260,6 +2302,64 @@ void TestNormalizeOpenRenderState() {
           "normalizing keeps the attachment count and extents");
 }
 
+/// BB_SCHED_CLEAR_NORM: the game keeps the clear bits in DB_RENDER_CONTROL across a pass's
+/// draws. BeginRendering stores the open state with the clears consumed, so the next draw's
+/// still-clearing state must match it (the pass stays open and its depth/stencil are not cleared
+/// again) and only a difference outside the consumed clears may break the pass.
+void TestOpenPassClearNormMatchesLaterDraw() {
+    Check(Vulkan::Scheduler::ClearNormEnabled(),
+          "clear normalization is enabled in the test environment");
+    Vulkan::RenderState state{};
+    state.num_color_attachments = 2;
+    state.num_layers = 1;
+    state.width = 1920;
+    state.height = 1080;
+    for (u32 i = 0; i < 2; ++i) {
+        auto& color = state.color_attachments[i];
+        color.image_view = vk::ImageView(reinterpret_cast<VkImageView>(uintptr_t(0x5000 + i)));
+        color.image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+        color.is_clear = 1;
+        color.clear_value = {0x3F80'0000u + i, 0, 0, 0};
+    }
+    auto& ds = state.depth_stencil_attachment;
+    ds.image_view = vk::ImageView(reinterpret_cast<VkImageView>(uintptr_t(0x6000)));
+    ds.image_layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+    ds.has_depth = 1;
+    ds.depth_clear = 1;
+    ds.has_stencil = 1;
+    ds.stencil_clear = 1;
+    ds.clear_value = {0x3F80'0000u, 0};
+
+    // What Scheduler::BeginRendering stores for the instance it just began.
+    const Vulkan::RenderState open = Vulkan::Scheduler::OpenState(state);
+    Check(open.depth_stencil_attachment.depth_clear == 0 &&
+              open.depth_stencil_attachment.stencil_clear == 0 &&
+              open.depth_stencil_attachment.has_depth == 1 && open.color_attachments[1].is_clear == 0 &&
+              open.color_attachments[1].image_view == state.color_attachments[1].image_view,
+          "the open state keeps the attachments but not the consumed clears");
+
+    // The second draw of the pass: the registers still ask for the same clears; clear values no
+    // attachment reads any more must not matter either.
+    Vulkan::RenderState second = state;
+    second.color_attachments[1].clear_value[2] = 0xDEAD'BEEFu;
+    Check(Vulkan::Scheduler::SameOpenState(open, second),
+          "a second draw with the same clear bits joins the open pass (no break, no re-clear)");
+
+    // The clears alone never name a different pass (one draw's state has them, another's not).
+    Vulkan::RenderState cleared_once = state;
+    cleared_once.color_attachments[0].is_clear = 0;
+    cleared_once.depth_stencil_attachment.depth_clear = 0;
+    Check(Vulkan::Scheduler::SameOpenState(open, cleared_once),
+          "a state without the clear bits still names the same open pass");
+
+    // A real difference (another view) does break the pass.
+    Vulkan::RenderState other = second;
+    other.depth_stencil_attachment.image_view =
+        vk::ImageView(reinterpret_cast<VkImageView>(uintptr_t(0x7000)));
+    Check(!Vulkan::Scheduler::SameOpenState(open, other),
+          "another attachment still breaks the pass");
+}
+
 /// The prep ring's active retirement list: a chunk parked on a submission or pre-dispatch tick
 /// stays pinned until RetireUpTo/RetireIf covers it, then is reusable; no full-ring scan is
 /// needed and the list does not grow across cycles.
@@ -2346,8 +2446,11 @@ int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
     _putenv_s("BB_GAME_VK_DIRECT", "0");
+    _putenv_s("BB_SCHED_CLEAR_NORM", "1");
 #else
     setenv("BB_GAME_VK_DIRECT", "0", 1);
+    // ClearNormalization caches its first read: exercise its default-on form.
+    setenv("BB_SCHED_CLEAR_NORM", "1", 1);
 #endif
     TestStaticHashes();
     TestHashesIndependentOfTargetAddresses();
@@ -2380,11 +2483,14 @@ int main() {
     TestPrepPoolPreDispatchLifetime();
     TestSlotListSegmentRing();
     TestIndexRangeTracking();
+    TestSpanIndexRangeBytes();
+    TestSubmitRangeIntersection();
     TestDepthMaskFormats();
     TestPrepArenaWithoutDevice();
     TestHashPacketDwordsAssociativity();
     TestBreaksSpanSmartPassFiltering();
     TestNormalizeOpenRenderState();
+    TestOpenPassClearNormMatchesLaterDraw();
     TestRecorderHooksWithoutDevice();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

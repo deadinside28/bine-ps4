@@ -42,6 +42,7 @@
 #include "bblayer_gpu_memory.h"
 #include "bblayer_write_traps.h"
 #include "layer/buffer_cache_layer_internal.h"
+#include "layer/layer_copyback_plan.h"
 
 namespace VideoCore {
 
@@ -86,6 +87,19 @@ bool LayerTrapHandler(void* context, void* fault_address) {
 }
 } // namespace
 
+bool BufferCache::LayerTrapArmable(u64 block) {
+    if (!LayerTrapsOn() || !LayerPromoteArmableOn()) {
+        return true;
+    }
+    const VAddr address = block << block_shift;
+    int prot = 0, type = 0;
+    uintptr_t vma_end = 0;
+    if (!runtime_memory_vma_info(address, &prot, &type, &vma_end)) {
+        return false;
+    }
+    return BbLayer::BlockTrapArmable(prot, vma_end, address, block_size);
+}
+
 void BufferCache::LayerArmTraps(u64 first, u64 end) {
     if (!LayerTrapsOn()) {
         return;
@@ -127,7 +141,8 @@ void BufferCache::LayerArmTraps(u64 first, u64 end) {
             }
             vma_start = address;
         }
-        if (!(prot & 0x2) || vma_end < address + block_size || !layer_trap_armed.insert(block).second) {
+        if (!BbLayer::BlockTrapArmable(prot, vma_end, address, block_size) ||
+            !layer_trap_armed.insert(block).second) {
             flush();
             continue;
         }

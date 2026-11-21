@@ -242,6 +242,17 @@ enum class ReadyResourceDetail : u8 {
 /// guard instead of one 4-byte read per dword (plus one for an unaligned element).
 [[nodiscard]] bool ReadyTypedFastWanted();
 
+/// BB_V2_READY_TYPED_SPEC: a typed/formatted element whose dfmt/nfmt/DST_SEL the module key
+/// already names is decoded by a per-format module body with those constants folded in, instead
+/// of the generic runtime decoder. Changes the module, so it is part of the stage state.
+[[nodiscard]] bool ReadyTypedSpecWanted();
+
+/// BB_V2_READY_TYPED_HW: a pulled vertex attribute's V# words and resolved device address come
+/// from the draw's flat row (resolved once per draw on the CPU or by BB_V2_GPU_FLAT_PREP), so
+/// the module neither walks the page table for the V# per vertex nor for an element inside the
+/// resolved range. Needs BB_V2_READY_FLAT_ROOTS.
+[[nodiscard]] bool ReadyTypedHwWanted();
+
 /// BB_V2_READY_UNIFORM_READS: a scalar (S_LOAD/SRT) read's address and value are wave uniform;
 /// the module broadcasts them through the subgroup's first lane so the page check and the loads
 /// take the driver's scalar path instead of one divergent access per fragment.

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/assert.h"
 #include "common/types.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "vulkan/vk_common.h"
@@ -295,6 +296,10 @@ struct PrepChunkPool {
             const u32 n = std::min(clamped - (pos - first_slot), kPrepChunkSlots - off);
             {
                 std::scoped_lock lk{LockFor(c)};
+                // A chunk named by a submitted span is still owned by its recording: only
+                // Discard (after the span was refused) or a later Retire may have released it,
+                // and neither may race a submission of the same span.
+                ASSERT(chunks[c].tick.load(std::memory_order_relaxed) == kRecordingTick);
                 // A pre-dispatch wave that read this chunk must finish first, even when the
                 // span's own execution submission is earlier.
                 const u64 dispatched =

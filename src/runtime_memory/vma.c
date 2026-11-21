@@ -107,6 +107,14 @@ static void drop_range(uintptr_t start, uintptr_t end) {
 /* bbport: write traps (runtime_memory_trap, below), kept across the game's own changes. */
 static void trap_reapply(uintptr_t start, uintptr_t end);
 static void trap_forget(uintptr_t start, uintptr_t end, int had_mapping);
+/* BB_LAYER_MAPFIXED_REPLACE=1: a MAP_FIXED mapping over memory the guest had is announced to the
+ * GPU side as an unmap first (then the MAP), so the layer demotes the blocks there, the page table
+ * entries are zeroed and the range leaves mapped_ranges. Off: the MAP alone, as before. */
+static int mapfixed_replace(void) {
+    static int on=-1;
+    if (on<0) on=bb_env_on("BB_LAYER_MAPFIXED_REPLACE");
+    return on;
+}
 /* Places a host mapping; with MAP_FIXED it replaces what the guest had there. */
 static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
                      int kind, int type, uint64_t phys) {
@@ -123,6 +131,7 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
         ? map_phys(address,size,host_prot(prot),phys)
         : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
     if (mapped==MAP_FAILED) return NO_MEMORY;
+    if ((flags & MAP_FIXED_FLAG) && had_mapping && mapfixed_replace()) queue_hook(HOOK_UNMAP,address,size);
     drop_range(address,address+size);
     trap_forget(address,address+size,had_mapping); /* a new mapping starts without traps */
     if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
