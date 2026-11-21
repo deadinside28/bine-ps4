@@ -85,6 +85,9 @@ struct Me {
     std::atomic<u64> template_count{0};
     std::atomic<u64> ambiguous{0};
     std::atomic<u64> full{0};
+    /// Bumped on every change to what FindPipeline/FindCandidates answer: a new entry, an
+    /// upgraded or refreshed variant, a new template candidate, ambiguity or overflow.
+    std::atomic<u64> generation{0};
     std::atomic<bool> initialized{false};
 };
 
@@ -274,6 +277,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             me.storage.push_back(std::move(entry));
             slot.key.store(key + 1, std::memory_order_release);
             me.published.fetch_add(1, std::memory_order_relaxed);
+            me.generation.fetch_add(1, std::memory_order_release);
             break;
         }
         if (seen == key + 1 && slot.vs.load(std::memory_order_relaxed) == raw->vs_pgm_addr &&
@@ -306,6 +310,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
                 slot.miss_draws.store(0, std::memory_order_relaxed);
                 slot.hit_draws.store(0, std::memory_order_relaxed);
                 ReplaceTemplateVariant(me, *existing, raw);
+                me.generation.fetch_add(1, std::memory_order_release);
                 return;
             }
             return; // already published (or the refresh budget is spent); the copy is dropped
@@ -332,6 +337,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             slot.overflowed.store(0, std::memory_order_relaxed);
             slot.used.store(1, std::memory_order_release);
             me.template_count.fetch_add(1, std::memory_order_relaxed);
+            me.generation.fetch_add(1, std::memory_order_release);
             return;
         }
         if (slot.vs.load(std::memory_order_relaxed) != raw->vs_pgm_addr ||
@@ -354,6 +360,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
         } else {
             slot.overflowed.store(1, std::memory_order_release);
         }
+        me.generation.fetch_add(1, std::memory_order_release);
         return;
     }
 }
@@ -542,6 +549,9 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     me.storage.push_back(std::move(copy));
     slot->value.store(raw, std::memory_order_release);
     ReplaceTemplateVariant(me, entry, raw);
+    // The adaptive refresh replaces the exact entry and the template variant: a seed cache that
+    // holds the previous pointer must notice on its next draw.
+    me.generation.fetch_add(1, std::memory_order_release);
     slot->majority_updates.fetch_add(1, std::memory_order_relaxed);
     slot->miss_draws.store(0, std::memory_order_relaxed);
     slot->hit_draws.store(0, std::memory_order_relaxed);
@@ -554,6 +564,10 @@ DirectoryCounters GetDirectoryCounters() noexcept {
             me.template_count.load(std::memory_order_relaxed),
             me.ambiguous.load(std::memory_order_relaxed),
             me.full.load(std::memory_order_relaxed)};
+}
+
+u64 DirectoryGeneration() noexcept {
+    return State().generation.load(std::memory_order_acquire);
 }
 
 } // namespace Vulkan::GameVkDirect

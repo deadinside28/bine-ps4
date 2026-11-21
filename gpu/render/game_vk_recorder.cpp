@@ -63,8 +63,6 @@ struct SpanBucket {
 };
 
 struct Counters {
-    std::atomic<u64> observed_draws{0};
-    std::atomic<u64> recorded_draws{0};
     std::atomic<u64> spans_published{0};
     std::atomic<u64> spans_taken{0};
     std::atomic<u64> spans_executed{0};
@@ -128,8 +126,6 @@ struct Counters {
     std::array<std::atomic<u64>, u32(DirectProf::Count)> prof_calls{};
 
     void Reset() {
-        observed_draws.store(0, std::memory_order_relaxed);
-        recorded_draws.store(0, std::memory_order_relaxed);
         spans_published.store(0, std::memory_order_relaxed);
         spans_taken.store(0, std::memory_order_relaxed);
         spans_executed.store(0, std::memory_order_relaxed);
@@ -237,6 +233,27 @@ thread_local u64 t_ctx_session = 0;
 
 } // namespace
 
+/// BB_GAME_VK_DIRECT_PROFILE: time spent on the game threads' recording path. Per-context plain
+/// u64 counters (written under ctx_mutex, read by Report) instead of one atomic shared by every
+/// GX thread: an enabled profile must not add false sharing to the path it measures.
+enum class RecordProf : u8 {
+    Hook,
+    WalkTo,
+    RecordDraw,
+    ReadPassEnv,
+    PathBLookup,
+    SeedApply,
+    HashStatic,
+    HashDynamic,
+    ResolveIndex,
+    VkRecord,
+    Publish,
+    DeltaCommit,
+    ObserveRange,
+    Count
+};
+inline constexpr u32 kRecordProfCount = u32(RecordProf::Count);
+
 struct GameThreadCtx {
     /// The registry's reference, so a deferred retirement can lock the owner only if the session
     /// still owns it (see DeferSpanRetire). Weak: it must not keep the context alive by itself.
@@ -289,6 +306,11 @@ struct GameThreadCtx {
         std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> last_write_masks{};
         bool has_last_write_masks = false;
         bool any_draw = false;
+        /// The last vkCmdBindIndexBuffer this secondary emitted: the same binding is not re-sent.
+        vk::Buffer last_index_buffer{};
+        u64 last_index_offset = 0;
+        vk::IndexType last_index_type = vk::IndexType::eUint16;
+        bool has_last_index = false;
         /// The register writes up to the last accepted draw; PublishBuild finalizes it.
         SpanDeltaTracker delta{};
         /// FNV-1a of the packets walked since `span.start_addr`: `pending_*` covers every word
@@ -309,9 +331,103 @@ struct GameThreadCtx {
     /// Scratch: the words of one walked packet, before it is known whether the packet is in
     /// the open span (a rejected draw closes it).
     std::vector<u32> packet_words{};
+
+    /// BB_GAME_VK_DIRECT_PROFILE: per-thread recording cost. The counters are per context (only
+    /// its GX thread writes them; Report clears them), so there is no cross-thread contention on
+    /// a shared cache line. Atomic only because the lock-free ObserveDcbRange fast path records
+    /// without ctx_mutex while Report may read under it.
+    std::array<std::atomic<u64>, kRecordProfCount> prof_ns{};
+    std::array<std::atomic<u64>, kRecordProfCount> prof_calls{};
+    /// Draws this context walked and recorded. Per-context (no atomics on a shared line);
+    /// Report sums them across the registry.
+    u64 observed_draws = 0;
+    u64 recorded_draws = 0;
+
+    /// BB_GAME_VK_DIRECT_SEED_CACHE: the last template-seeded register file Path B built.
+    /// `version` is the stream's seed_version at the time: while it is unchanged the seed, the
+    /// chosen pipeline variant and the dynamic-state hash are still exactly what this draw needs.
+    struct SeedCache {
+        bool valid = false;
+        /// The stream's unique id (DcbStream::serial): an evicted entry can be replaced by a new
+        /// stream at the same address whose version happens to match. Never reused, so a stale
+        /// id cannot name another stream (the pointer itself is not kept: it may dangle).
+        u64 serial = 0;
+        u64 version = 0;
+        /// DirectoryGeneration() at the time the variant was chosen: a publication may replace
+        /// the chosen pointer in the exact slot and in the template table (upgrade, adaptive
+        /// refresh, a new candidate), and FindCandidates would then answer another variant.
+        u64 directory_generation = 0;
+        const PublishedPipeline* pub = nullptr;
+        u64 dynamic_hash = 0;
+    } seed_cache;
+
+    /// BB_GAME_VK_DIRECT_PREP_REUSE: the last resolved index binding, valid while neither the
+    /// GPU memory source list nor the mirror valid set moved.
+    struct IndexCache {
+        u64 va = 0;
+        u64 size = 0;
+        u64 source_version = 0;
+        u64 valid_version = 0;
+        u64 offset = 0;
+        vk::Buffer buffer{};
+        vk::IndexType type = vk::IndexType::eUint16;
+    } index_cache;
 };
 
 namespace {
+
+/// BB_GAME_VK_DIRECT_SEED_CACHE (off): skip the Path B template lookup, ApplyRegSnapshot and
+/// both state hashes while the stream's seed inputs did not change.
+bool SeedCacheEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_SEED_CACHE");
+    return on;
+}
+/// BB_GAME_VK_DIRECT_RANGE_FAST (off): ObserveDcbRange's repeated-call fast path runs without
+/// ctx_mutex. Streams are owner-thread state; a submission only closes the build.
+bool RangeFastEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_RANGE_FAST");
+    return on;
+}
+/// BB_GAME_VK_DIRECT_PREP_REUSE (off): skip a repeated index-buffer bind and reuse a resolved
+/// index binding while the GPU memory source/valid versions are unchanged.
+bool PrepReuseEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_REUSE");
+    return on;
+}
+/// BB_GAME_VK_DIRECT_PREP_NO_ZERO (off): the prep arena is zeroed once at allocation and only
+/// this recorder writes an input record, so the per-draw 384-byte memset is redundant.
+bool PrepNoZeroEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_NO_ZERO");
+    return on;
+}
+
+/// Times one game-thread recording scope into the context (BB_GAME_VK_DIRECT_PROFILE=1).
+class RecordProfScope {
+public:
+    RecordProfScope(GameThreadCtx& ctx, RecordProf bucket) noexcept : ctx{ctx}, bucket{bucket} {
+        if (ProfileEnabled()) {
+            start = std::chrono::steady_clock::now();
+            active = true;
+        }
+    }
+    ~RecordProfScope() noexcept {
+        if (active) {
+            const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count());
+            ctx.prof_ns[u32(bucket)].fetch_add(ns, std::memory_order_relaxed);
+            ctx.prof_calls[u32(bucket)].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    RecordProfScope(const RecordProfScope&) = delete;
+    RecordProfScope& operator=(const RecordProfScope&) = delete;
+
+private:
+    GameThreadCtx& ctx;
+    RecordProf bucket;
+    std::chrono::steady_clock::time_point start{};
+    bool active = false;
+};
 
 std::vector<std::shared_ptr<GameThreadCtx>> g_registry;
 
@@ -430,14 +546,43 @@ void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept {
     }
 }
 
+/// Clears one build for reuse. Unlike `build = {}` this keeps the span-delta vectors' capacity:
+/// a span close must not free and re-allocate them on every span.
+void ResetBuildState(GameThreadCtx::Build& build) noexcept {
+    build.open = false;
+    build.span = RecordedSpan{};
+    build.slots = SpanSlots{};
+    build.cmdbuf = vk::CommandBuffer{};
+    build.inheritance = vk::CommandBufferInheritanceInfo{};
+    build.rendering = vk::CommandBufferInheritanceRenderingInfo{};
+    build.last_pipeline = nullptr;
+    build.last_dynamic_hash = 0;
+    build.last_index_buffer = vk::Buffer{};
+    build.last_index_offset = 0;
+    build.last_index_type = vk::IndexType::eUint16;
+    build.has_last_index = false;
+    build.last_cpass = {};
+    build.last_write_masks = {};
+    build.has_last_write_masks = false;
+    build.any_draw = false;
+    build.delta.Clear();
+    build.pending_hash = 0;
+    build.pending_dwords = 0;
+    build.committed_hash = 0;
+    build.committed_dwords = 0;
+    build.committed_first_word = 0;
+    build.committed_last_word = 0;
+}
+
 void ResetBuild(GameThreadCtx& ctx) noexcept {
     ReleaseBuildChunks(ctx.build);
-    ctx.build = {};
+    ResetBuildState(ctx.build);
     NoteOpenSpan(ctx, false, 0);
 }
 
 /// Closes the open span: flushes the inputs, ends the secondary and publishes it.
 void PublishBuild(GameThreadCtx& ctx) noexcept {
+    const RecordProfScope bine_prof{ctx, RecordProf::Publish};
     GameThreadCtx::Build& build = ctx.build;
     if (!build.open) {
         return;
@@ -475,7 +620,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         build.delta.Finalize(span.final_regs_delta, span.has_index_base, span.final_index_base,
                              span.has_index_type, span.final_index_type,
                              span.has_num_instances, span.final_num_instances,
-                             span.has_target_hint_reg);
+                             span.has_target_hint_reg, DeltaFastEnabled());
         span.secondary_cmdbuf = build.cmdbuf;
         span.owner = &ctx;
         span.publish_frame = g_frame_index.load(std::memory_order_acquire);
@@ -533,7 +678,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
             PushReturned(ctx, {build.cmdbuf, 0});
         }
     }
-    ctx.build = {};
+    ResetBuildState(ctx.build);
     NoteOpenSpan(ctx, false, 0);
 }
 
@@ -572,8 +717,56 @@ void CloseSpanOther(GameThreadCtx& ctx, OtherClose what) noexcept {
 void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
                    std::vector<u32>* written = nullptr) noexcept {
     u64 checksum = 0;
+    const u64 old_vs = stream.shadow.vs_program.Address<u64>();
+    const u64 old_ps = stream.shadow.ps_program.Address<u64>();
+    // BB_GAME_VK_DIRECT_SEED_CACHE: a template seed and its hashes depend on the snapshot-range
+    // words and the program addresses; bump the stream's version only when one of them really
+    // takes another value (a rewritten viewport/format word must not invalidate the seed).
+    bool seed_changed = op == BbCp::Op::ClearState;
+    const auto note_seed_words = [&](u32 first, u32 count, const u32* values) {
+        if (first >= Gcn::Regs::NumRegs) {
+            return;
+        }
+        count = std::min(count, Gcn::Regs::NumRegs - first);
+        for (u32 i = 0; i < count; ++i) {
+            const u32 word = first + i;
+            if (InSnapshotRanges(word) && stream.shadow.reg_array[word] != values[i]) {
+                seed_changed = true;
+                return;
+            }
+        }
+    };
+    switch (op) {
+    case BbCp::Op::SetConfigReg:
+        if (body_words >= 1) {
+            note_seed_words(BbCp::Bank::Config + (packet[1] & 0xFFFF), body_words - 1,
+                            packet + 2);
+        }
+        break;
+    case BbCp::Op::SetContextReg:
+        if (body_words >= 1) {
+            note_seed_words(BbCp::Bank::Context + (packet[1] & 0xFFFF), body_words - 1,
+                            packet + 2);
+        }
+        break;
+    case BbCp::Op::SetUconfigReg:
+        if (body_words >= 1) {
+            note_seed_words(BbCp::Bank::Uconfig + (packet[1] & 0xFFFF), body_words - 1,
+                            packet + 2);
+        }
+        break;
+    default:
+        break;
+    }
     BbCp::CommandProcessor::ApplyGraphicsRegisterPacket(stream.shadow, packet, checksum, nullptr,
                                                         nullptr, false, 0);
+    if (old_vs != stream.shadow.vs_program.Address<u64>() ||
+        old_ps != stream.shadow.ps_program.Address<u64>()) {
+        seed_changed = true;
+    }
+    if (seed_changed) {
+        ++stream.seed_version;
+    }
     const u32* body = packet + 1;
     switch (op) {
     case BbCp::Op::ClearState:
@@ -783,6 +976,9 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
                       &span.recorded_cpass);
     ctx.build.last_cpass = span.recorded_cpass;
     ctx.build.has_last_write_masks = false;
+    // A fresh command buffer starts with no bound index buffer: the first indexed draw must
+    // emit its binding even if the previous secondary ended with the same one.
+    ctx.build.has_last_index = false;
     ctx.build.cmdbuf = cmd;
     return true;
 }
@@ -799,37 +995,98 @@ struct IndexSource {
     u64 byte_size = 0;
 };
 
+/// The guest range one indexed draw reads, derived from the register file alone.
+struct IndexRange {
+    bool index16 = true;
+    u32 size = 2;
+    u64 base = 0;
+    u32 count = 0;
+    u64 byte_size = 0;
+};
+
+bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out) noexcept {
+    out = {};
+    out.index16 = regs.index_buffer_type.index_type == Gcn::IndexType::Index16;
+    out.size = out.index16 ? 2u : 4u;
+    out.base = regs.index_base_address.Address<u64>() + u64(index_offset) * out.size;
+    out.count = regs.num_indices;
+    if (out.base == 0 || out.count == 0) {
+        return false;
+    }
+    out.byte_size = u64(out.count) * out.size;
+    // The in-place binding may not wrap the top of the address space.
+    return out.byte_size - 1 <= ~u64{0} - out.base;
+}
+
 bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
                   IndexSource& out) noexcept {
     if (g_gpu_memory == nullptr) {
         return false;
     }
-    const bool index16 = regs.index_buffer_type.index_type == Gcn::IndexType::Index16;
-    const u32 size = index16 ? 2u : 4u;
-    const u64 base = regs.index_base_address.Address<u64>() + u64(index_offset) * size;
-    const u32 count = regs.num_indices;
-    if (base == 0 || count == 0) {
+    IndexRange range{};
+    if (!ResolveIndexRange(regs, index_offset, range)) {
         return false;
     }
-    const u64 byte_size = u64(count) * size;
     BbLayer::InPlaceBinding binding{};
-    if (!g_gpu_memory->ResolveInPlaceNoPopulate(base, byte_size, binding)) {
+    if (!g_gpu_memory->ResolveInPlaceNoPopulate(range.base, range.byte_size, binding)) {
         return false;
     }
     // A read-only mirror keeps the identical bytes in guest RAM, so the in-place binding stays
     // valid; a GPU write into the index range is checked by the executor (HasGpuWrittenInRange)
     // before the span's in-place binding is used. Such a draw stays inline.
-    if (byte_size - 1 > ~u64{0} - base) {
-        return false;
-    }
     out.buffer = vk::Buffer(binding.buffer);
     out.offset = binding.offset;
-    out.type = index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
-    out.count = count;
+    out.type = range.index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+    out.count = range.count;
     out.first_index = 0;
-    out.va = base;
-    out.byte_size = byte_size;
+    out.va = range.base;
+    out.byte_size = range.byte_size;
     return static_cast<bool>(out.buffer);
+}
+
+/// BB_GAME_VK_DIRECT_PREP_REUSE: a repeated index draw (same range, no source or mirror change)
+/// reuses the previous in-place binding instead of translating and searching the source list
+/// again. The answer carries the versions it was derived under, exactly like InPlaceBinding.
+bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
+                        u32 index_offset, IndexSource& out) noexcept {
+    if (!PrepReuseEnabled() || g_gpu_memory == nullptr) {
+        return ResolveIndex(regs, op, index_offset, out);
+    }
+    IndexRange range{};
+    if (!ResolveIndexRange(regs, index_offset, range)) {
+        return false;
+    }
+    GameThreadCtx::IndexCache& cache = ctx.index_cache;
+    const u64 source_version = g_gpu_memory->SourceVersion();
+    const u64 valid_version = g_gpu_memory->ValidVersion();
+    // The type is part of the key: 16-bit indices with twice the count and 32-bit indices with
+    // half the count name the same base and byte size, and only the type (and count) tell them
+    // apart. With equal type and byte size the count follows.
+    const vk::IndexType range_type =
+        range.index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+    if (cache.buffer && cache.va == range.base && cache.size == range.byte_size &&
+        cache.type == range_type && cache.source_version == source_version &&
+        cache.valid_version == valid_version) {
+        out.buffer = cache.buffer;
+        out.offset = cache.offset;
+        out.type = cache.type;
+        out.count = range.count;
+        out.first_index = 0;
+        out.va = range.base;
+        out.byte_size = range.byte_size;
+        return true;
+    }
+    if (!ResolveIndex(regs, op, index_offset, out)) {
+        return false;
+    }
+    cache.va = out.va;
+    cache.size = out.byte_size;
+    cache.source_version = source_version;
+    cache.valid_version = valid_version;
+    cache.offset = out.offset;
+    cache.buffer = out.buffer;
+    cache.type = out.type;
+    return true;
 }
 
 /// BB_GAME_VK_DIRECT_REPORT: a small sample of each distinct reject class (boot `no_env` must
@@ -919,13 +1176,19 @@ void ReportDrawReject(const char* reason, const char* detail, const DcbStream& s
 }
 
 bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packet_addr) noexcept {
+    const RecordProfScope bine_prof{ctx, RecordProf::RecordDraw};
     DcbStream& stream = ctx.streams.Active();
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
     const bool indexed = IsIndexedDraw(op);
     const u32 index_offset = op == BbCp::Op::DrawIndexOffset2 ? packet[1] : 0;
 
     PassEnv env{};
-    if (!ReadPassEnv(env)) {
+    bool env_ok = false;
+    {
+        const RecordProfScope bine_env{ctx, RecordProf::ReadPassEnv};
+        env_ok = ReadPassEnv(env);
+    }
+    if (!env_ok) {
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "no_env", stream, nullptr);
         return false;
@@ -988,135 +1251,171 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
 
     // Path B: a sliced DCB. Seed from every template variant of the (vs, ps) pair and keep the
     // ones whose static words the slice actually wrote still agree.
+    // BB_GAME_VK_DIRECT_SEED_CACHE: while the stream's seed_version is unchanged, the template,
+    // the seeded register file and both hashes built for the previous draw are still exactly
+    // what this draw needs: only the per-draw index/program fields are refreshed.
+    bool seed_cache_hit = false;
+    u64 seed_dynamic_hash = 0;
+    u64 seed_generation = 0;
     if (effective == nullptr) {
-        std::array<const PublishedPipeline*, kMaxTemplateVariants> candidates{};
-        const u32 candidate_count = FindCandidates(vs, ps, candidates);
-        const PublishedPipeline* first_ineligible = nullptr;
-        bool saw_ineligible = false;
-        bool saw_no_plan = false;
-        std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
-        u32 matching_count = 0;
-        for (u32 i = 0; i < candidate_count; ++i) {
-            const PublishedPipeline* const candidate = candidates[i];
-            if (candidate == nullptr) {
-                continue;
-            }
-            if (!candidate->eligible) {
-                if (first_ineligible == nullptr) {
-                    first_ineligible = candidate;
-                }
-                saw_ineligible = true;
-                continue;
-            }
-            if (!candidate->handle || candidate->plan_id == kInvalidPlanId) {
-                saw_no_plan = true;
-                continue;
-            }
-            if (!SnapshotMatchesWrittenStatics(candidate->snapshot, stream.shadow, stream.known,
-                                               Gcn::Regs::NumRegs)) {
-                continue;
-            }
-            matching[matching_count++] = candidate;
-        }
-        const u64 formats_hint =
-            (ctx.build.open && ctx.build.span.published != nullptr)
-                ? ctx.build.span.published->formats_hash
-                : stream.last_formats_hash;
-        if (matching_count > 1 && formats_hint != 0) {
-            u32 kept = 0;
-            for (u32 i = 0; i < matching_count; ++i) {
-                if (matching[i]->formats_hash == formats_hint) {
-                    matching[kept++] = matching[i];
-                }
-            }
-            if (kept != 0) {
-                matching_count = kept;
-            }
-        }
-        if (matching_count > 1 && stream.last_inherited_hash != 0) {
-            u32 kept = 0;
-            for (u32 i = 0; i < matching_count; ++i) {
-                if (matching[i]->inherited_state_hash == stream.last_inherited_hash) {
-                    matching[kept++] = matching[i];
-                }
-            }
-            if (kept != 0) {
-                matching_count = kept;
-            }
-        }
-        if (matching_count != 0) {
-            u32 best = 0;
-            u32 best_score = 0;
-            u64 best_hits = 0;
-            for (u32 i = 0; i < matching_count; ++i) {
-                u32 score = 0;
-                if (formats_hint != 0 && matching[i]->formats_hash == formats_hint) {
-                    score += 2;
-                }
-                if (stream.last_inherited_hash != 0 &&
-                    matching[i]->inherited_state_hash == stream.last_inherited_hash) {
-                    ++score;
-                }
-                const u64 hits = matching[i]->use_hits.load(std::memory_order_relaxed);
-                // Equal scores (0 included) fall back to the variant that served the most
-                // draws: a pass whose hint is unknown must not flip between variants.
-                if (i == 0 || score > best_score || (score == best_score && hits > best_hits)) {
-                    best_score = score;
-                    best_hits = hits;
-                    best = i;
-                }
-            }
-            pub = matching[best];
-        } else {
-            g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
-            if (candidate_count == 0) {
-                g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-                ReportDrawReject("pipe_miss", "no_candidate", stream, nullptr, candidate_count);
-            } else if (saw_ineligible) {
-                g_count.pipe_ineligible.fetch_add(1, std::memory_order_relaxed);
-                ReportDrawReject("pipe_ineligible", nullptr, stream, first_ineligible,
-                                 candidate_count);
-            } else if (saw_no_plan) {
-                g_count.pipe_no_plan.fetch_add(1, std::memory_order_relaxed);
-                ReportDrawReject("pipe_no_plan", nullptr, stream, nullptr, candidate_count);
-            } else {
-                g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-                ReportDrawReject("pipe_miss", "statics", stream, nullptr, candidate_count);
-            }
-            return false;
-        }
-
+        const bool cached = SeedCacheEnabled() && ctx.seed_cache.valid &&
+                            ctx.seed_cache.serial == stream.serial &&
+                            ctx.seed_cache.version == stream.seed_version &&
+                            ctx.seed_cache.directory_generation == DirectoryGeneration() &&
+                            ctx.seed_cache.pub != nullptr;
         Gcn::Regs& seeded = *ctx.effective_regs;
-        if (stream.clear_state_seen) {
-            std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
+        if (cached) {
+            seed_cache_hit = true;
+            pub = ctx.seed_cache.pub;
+            seed_dynamic_hash = ctx.seed_cache.dynamic_hash;
         } else {
-            ApplyRegSnapshot(pub->snapshot, seeded);
-            for (const u32 word : stream.written_snapshot_words) {
-                if (word < Gcn::Regs::NumRegs) {
-                    seeded.reg_array[word] = stream.shadow.reg_array[word];
+            // Read before the lookup: a publication racing the recording then only makes the
+            // next draw miss (conservative), never reuse a variant the lookup did not see.
+            seed_generation = DirectoryGeneration();
+            u32 candidate_count = 0;
+            {
+                const RecordProfScope bine_prof{ctx, RecordProf::PathBLookup};
+                std::array<const PublishedPipeline*, kMaxTemplateVariants> candidates{};
+                candidate_count = FindCandidates(vs, ps, candidates);
+                const PublishedPipeline* first_ineligible = nullptr;
+                bool saw_ineligible = false;
+                bool saw_no_plan = false;
+                std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
+                u32 matching_count = 0;
+                for (u32 i = 0; i < candidate_count; ++i) {
+                    const PublishedPipeline* const candidate = candidates[i];
+                    if (candidate == nullptr) {
+                        continue;
+                    }
+                    if (!candidate->eligible) {
+                        if (first_ineligible == nullptr) {
+                            first_ineligible = candidate;
+                        }
+                        saw_ineligible = true;
+                        continue;
+                    }
+                    if (!candidate->handle || candidate->plan_id == kInvalidPlanId) {
+                        saw_no_plan = true;
+                        continue;
+                    }
+                    if (!SnapshotMatchesWrittenStatics(candidate->snapshot, stream.shadow,
+                                                       stream.known, Gcn::Regs::NumRegs)) {
+                        continue;
+                    }
+                    matching[matching_count++] = candidate;
+                }
+                const u64 formats_hint =
+                    (ctx.build.open && ctx.build.span.published != nullptr)
+                        ? ctx.build.span.published->formats_hash
+                        : stream.last_formats_hash;
+                if (matching_count > 1 && formats_hint != 0) {
+                    u32 kept = 0;
+                    for (u32 i = 0; i < matching_count; ++i) {
+                        if (matching[i]->formats_hash == formats_hint) {
+                            matching[kept++] = matching[i];
+                        }
+                    }
+                    if (kept != 0) {
+                        matching_count = kept;
+                    }
+                }
+                if (matching_count > 1 && stream.last_inherited_hash != 0) {
+                    u32 kept = 0;
+                    for (u32 i = 0; i < matching_count; ++i) {
+                        if (matching[i]->inherited_state_hash == stream.last_inherited_hash) {
+                            matching[kept++] = matching[i];
+                        }
+                    }
+                    if (kept != 0) {
+                        matching_count = kept;
+                    }
+                }
+                if (matching_count != 0) {
+                    u32 best = 0;
+                    u32 best_score = 0;
+                    u64 best_hits = 0;
+                    for (u32 i = 0; i < matching_count; ++i) {
+                        u32 score = 0;
+                        if (formats_hint != 0 && matching[i]->formats_hash == formats_hint) {
+                            score += 2;
+                        }
+                        if (stream.last_inherited_hash != 0 &&
+                            matching[i]->inherited_state_hash == stream.last_inherited_hash) {
+                            ++score;
+                        }
+                        const u64 hits = matching[i]->use_hits.load(std::memory_order_relaxed);
+                        // Equal scores (0 included) fall back to the variant that served the
+                        // most draws: a pass whose hint is unknown must not flip between
+                        // variants.
+                        if (i == 0 || score > best_score ||
+                            (score == best_score && hits > best_hits)) {
+                            best_score = score;
+                            best_hits = hits;
+                            best = i;
+                        }
+                    }
+                    pub = matching[best];
+                } else {
+                    g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+                    if (candidate_count == 0) {
+                        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("pipe_miss", "no_candidate", stream, nullptr,
+                                         candidate_count);
+                    } else if (saw_ineligible) {
+                        g_count.pipe_ineligible.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("pipe_ineligible", nullptr, stream, first_ineligible,
+                                         candidate_count);
+                    } else if (saw_no_plan) {
+                        g_count.pipe_no_plan.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("pipe_no_plan", nullptr, stream, nullptr,
+                                         candidate_count);
+                    } else {
+                        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("pipe_miss", "statics", stream, nullptr,
+                                         candidate_count);
+                    }
+                    return false;
                 }
             }
-            seeded.vs_program = stream.shadow.vs_program;
-            seeded.ps_program = stream.shadow.ps_program;
-            seeded.index_base_address = stream.shadow.index_base_address;
-            seeded.index_buffer_type = stream.shadow.index_buffer_type;
-            seeded.num_indices = stream.shadow.num_indices;
-            seeded.num_instances = stream.shadow.num_instances;
-            seeded.index_offset = stream.shadow.index_offset;
+            {
+                const RecordProfScope bine_prof{ctx, RecordProf::SeedApply};
+                if (stream.clear_state_seen) {
+                    std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
+                } else {
+                    ApplyRegSnapshot(pub->snapshot, seeded);
+                    for (const u32 word : stream.written_snapshot_words) {
+                        if (word < Gcn::Regs::NumRegs) {
+                            seeded.reg_array[word] = stream.shadow.reg_array[word];
+                        }
+                    }
+                }
+            }
         }
+        // The per-draw registers are never part of the template seed: a sliced DCB writes them
+        // before every draw, and the seed cache keeps them out of its key.
+        seeded.vs_program = stream.shadow.vs_program;
+        seeded.ps_program = stream.shadow.ps_program;
+        seeded.index_base_address = stream.shadow.index_base_address;
+        seeded.index_buffer_type = stream.shadow.index_buffer_type;
+        seeded.num_indices = stream.shadow.num_indices;
+        seeded.num_instances = stream.shadow.num_instances;
+        seeded.index_offset = stream.shadow.index_offset;
         if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
                          seeded.num_indices == 0)) ||
             (!indexed && seeded.num_indices == 0)) {
             g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-            ReportDrawReject("index", "slice", stream, pub, candidate_count);
+            ReportDrawReject("index", "slice", stream, pub, 0);
             return false;
         }
-        if (HashGamePipelineStaticState(seeded, u32(seeded.primitive_type)) !=
-            pub->static_regs_hash) {
-            g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
-            g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-            ReportDrawReject("pipe_miss", "seed_hash", stream, pub, candidate_count);
-            return false;
+        if (!seed_cache_hit) {
+            const RecordProfScope bine_prof{ctx, RecordProf::HashStatic};
+            if (HashGamePipelineStaticState(seeded, u32(seeded.primitive_type)) !=
+                pub->static_regs_hash) {
+                g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+                g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                ReportDrawReject("pipe_miss", "seed_hash", stream, pub, 0);
+                return false;
+            }
         }
         formats = pub->formats;
         effective = &seeded;
@@ -1170,13 +1469,14 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     }
 
     IndexSource index{};
-    if (indexed && !ResolveIndex(*effective, op, index_offset, index)) {
-        g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-        ReportDrawReject("index", nullptr, stream, pub);
-        CloseSpan(ctx, CloseReason::DrawReject);
-        return false;
-    }
     if (indexed) {
+        const RecordProfScope bine_prof{ctx, RecordProf::ResolveIndex};
+        if (!ResolveIndexCached(ctx, *effective, op, index_offset, index)) {
+            g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
+            ReportDrawReject("index", nullptr, stream, pub);
+            CloseSpan(ctx, CloseReason::DrawReject);
+            return false;
+        }
         RecordedSpan& span = ctx.build.span;
         NoteSpanIndexRange(span.index_ranges, index.va, index.byte_size,
                            g_gpu_memory->BlockShift());
@@ -1194,7 +1494,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         CloseSpan(ctx, CloseReason::DrawReject);
         return false;
     }
-    std::memset(input, 0, sizeof(*input));
+    // BB_GAME_VK_DIRECT_PREP_NO_ZERO: the arena is zeroed once at allocation and only this
+    // recorder writes an input record, so the unused fields (flags, aux user data, verify
+    // row) are still zero; the classic path re-zeroes the whole 384-byte record per draw.
+    if (!PrepNoZeroEnabled()) {
+        std::memset(input, 0, sizeof(*input));
+    }
     input->plan_id = pub->plan_id;
     input->table_epoch = env.table_epoch;
     input->table_masks = env.table_masks;
@@ -1209,6 +1514,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                                       input->ps_ud.size()),
                 input->ps_ud.begin());
 
+    const RecordProfScope bine_vk_prof{ctx, RecordProf::VkRecord};
     const vk::Pipeline handle = pub->handle;
     if (ctx.build.last_pipeline != handle) {
         cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
@@ -1222,7 +1528,10 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         cmd.pushConstants(layout, AllGraphicsStageBits, 0, sizeof(cur_cpass), &cur_cpass);
         ctx.build.last_cpass = cur_cpass;
     }
-    const u64 dynamic_hash = HashDynamicBaseState(*effective);
+    const u64 dynamic_hash = seed_cache_hit ? seed_dynamic_hash : [&] {
+        const RecordProfScope bine_prof{ctx, RecordProf::HashDynamic};
+        return HashDynamicBaseState(*effective);
+    }();
     if (ctx.build.last_dynamic_hash != dynamic_hash) {
         EmitDynamicState(cmd, *effective, env.target_scale, env.caps,
                          pub->write_masks.data());
@@ -1247,7 +1556,16 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     const u32 first_vertex = effective->index_offset;
     const u32 count = effective->num_indices;
     if (indexed) {
-        cmd.bindIndexBuffer(index.buffer, index.offset, index.type);
+        if (!PrepReuseEnabled() || !ctx.build.has_last_index ||
+            ctx.build.last_index_buffer != index.buffer ||
+            ctx.build.last_index_offset != index.offset ||
+            ctx.build.last_index_type != index.type) {
+            cmd.bindIndexBuffer(index.buffer, index.offset, index.type);
+            ctx.build.last_index_buffer = index.buffer;
+            ctx.build.last_index_offset = index.offset;
+            ctx.build.last_index_type = index.type;
+            ctx.build.has_last_index = true;
+        }
         cmd.drawIndexed(count, instances, index.first_index, s32(first_vertex), 0);
     } else {
         cmd.draw(count, instances, first_vertex, 0);
@@ -1262,7 +1580,17 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     ctx.build.any_draw = true;
     stream.last_formats_hash = pub->formats_hash;
     stream.last_inherited_hash = span.expected_inherited_hash;
-    g_count.recorded_draws.fetch_add(1, std::memory_order_relaxed);
+    // BB_GAME_VK_DIRECT_SEED_CACHE: a successfully recorded Path B draw leaves exactly the seed
+    // this stream's version names. A cache hit keeps the entry it just used.
+    if (SeedCacheEnabled() && !seed_cache_hit && effective == ctx.effective_regs.get()) {
+        ctx.seed_cache.valid = true;
+        ctx.seed_cache.serial = stream.serial;
+        ctx.seed_cache.version = stream.seed_version;
+        ctx.seed_cache.directory_generation = seed_generation;
+        ctx.seed_cache.pub = pub;
+        ctx.seed_cache.dynamic_hash = dynamic_hash;
+    }
+    ++ctx.recorded_draws;
     return true;
 }
 
@@ -1308,6 +1636,10 @@ GameThreadCtx* CtxForThread() noexcept {
     g_registry.push_back(std::move(owned));
     t_ctx_owner = g_registry.back();
     t_ctx_session = g_session.load(std::memory_order_acquire);
+    for (u32 i = 0; i < kRecordProfCount; ++i) {
+        t_ctx_owner->prof_ns[i].store(0, std::memory_order_relaxed);
+        t_ctx_owner->prof_calls[i].store(0, std::memory_order_relaxed);
+    }
     return t_ctx_owner.get();
 }
 
@@ -1329,7 +1661,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     }
     if (op == BbCp::Op::DrawIndex2 || op == BbCp::Op::DrawIndexOffset2 ||
         op == BbCp::Op::DrawIndexAuto) {
-        g_count.observed_draws.fetch_add(1, std::memory_order_relaxed);
+        ++ctx.observed_draws;
         ctx.packet_words.clear();
         ApplyToShadow(stream, packet, body_words, op, &ctx.packet_words);
         if ((packet[0] & 1) != 0) {
@@ -1349,6 +1681,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         if (!RecordDraw(ctx, packet, body_words, packet_addr)) {
             CloseSpan(ctx, CloseReason::DrawReject);
         } else if (ctx.build.open) {
+            const RecordProfScope bine_delta{ctx, RecordProf::DeltaCommit};
             for (const u32 word : ctx.packet_words) {
                 ctx.build.delta.RecordWrite(word, stream.shadow.reg_array[word]);
             }
@@ -1477,6 +1810,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
 }
 
 void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept {
+    const RecordProfScope bine_prof{ctx, RecordProf::WalkTo};
     if (cmdptr == 0) {
         return;
     }
@@ -1938,6 +2272,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     stream->known.fill(0);
     stream->clear_state_seen = false;
     stream->written_snapshot_words.clear();
+    ++stream->seed_version;
     return stream;
 }
 
@@ -1948,6 +2283,21 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
     GameThreadCtx* ctx = CtxForThread();
     if (ctx == nullptr) {
         return;
+    }
+    const RecordProfScope bine_prof{*ctx, RecordProf::ObserveRange};
+    // BB_GAME_VK_DIRECT_RANGE_FAST: `streams`/`last_range_*` are owner-thread state (a submission
+    // only closes the build, never the streams), so the repeated-call check does not need the
+    // context lock. The slow path still does: it may close the open span another thread waits on.
+    if (RangeFastEnabled()) {
+        DcbStream* const active = ctx->streams.active;
+        if (active != nullptr && active->dcb == dcb_ptr && active->walk_begin == beginptr &&
+            active->walk_end == endptr) {
+            return;
+        }
+        if (ctx->last_range_dcb == dcb_ptr && ctx->last_range_begin == beginptr &&
+            ctx->last_range_end == endptr) {
+            return;
+        }
     }
     std::scoped_lock ctx_lk{ctx->ctx_mutex};
     if (!ctx->live.load(std::memory_order_relaxed)) {
@@ -1990,6 +2340,7 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
         } else {
             s->shadow.SetDefaults();
         }
+        ++s->seed_version;
     } else if (s->walk_begin != beginptr || s->walk_cursor == 0) {
         // A chunk rollover or a jump into the buffer keeps the stream's shadow; only the walk
         // state restarts. Never switch `active` away from another DCB's open span.
@@ -2016,6 +2367,7 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
     if (!ctx->live.load(std::memory_order_relaxed)) {
         return;
     }
+    const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
     (void)PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
     WalkTo(*ctx, cmdptr);
 }
@@ -2034,6 +2386,7 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
     if (!ctx->live.load(std::memory_order_relaxed)) {
         return;
     }
+    const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
     if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
         return;
     }
@@ -2050,6 +2403,7 @@ void ObserveRunAnchor(const u32* cmdbuf) {
     if (!ctx->live.load(std::memory_order_relaxed)) {
         return;
     }
+    const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
     if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
         return;
     }
@@ -2065,6 +2419,7 @@ void CloseDcbSpan(u64 dcb_ptr) {
     if (!ctx->live.load(std::memory_order_relaxed)) {
         return;
     }
+    const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
     u64 beginptr = 0, endptr = 0, cmdptr = 0;
     if (!ReadDcb(dcb_ptr, beginptr, endptr, cmdptr)) {
         if (ctx->streams.active != nullptr && ctx->streams.active->dcb == dcb_ptr) {
@@ -2086,6 +2441,7 @@ void CloseAddrSpan(const u32* cmdbuf) {
     if (!ctx->live.load(std::memory_order_relaxed)) {
         return;
     }
+    const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
     if (ResolveAddrStream(*ctx, reinterpret_cast<u64>(cmdbuf), true) == nullptr) {
         return;
     }
@@ -2206,6 +2562,7 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
         stream->last_formats_hash = 0;
         stream->last_inherited_hash = 0;
         stream->written_snapshot_words.clear();
+        ++stream->seed_version;
     }
     // The next frame's first hooked range must re-arm instead of hitting the fast path.
     ctx->last_range_dcb = 0;
@@ -2321,11 +2678,15 @@ void Report() noexcept {
     if (!Enabled()) {
         return;
     }
+    u64 observed_ctx = 0;
+    u64 recorded_ctx = 0;
     {
         std::size_t contexts = 0;
         u64 owned = 0;
         u64 free_cmds = 0;
         u64 returned = 0;
+        std::array<u64, kRecordProfCount> record_ns{};
+        std::array<u64, kRecordProfCount> record_calls{};
         {
             // Snapshot the registry and drop its lock: a context's ctx_mutex is taken one at a
             // time afterwards (ctx_mutex -> return_mutex is the only nesting allowed here).
@@ -2341,7 +2702,31 @@ void Report() noexcept {
                 owned += ctx->owned.size();
                 free_cmds += ctx->free_cmds.size();
                 returned += ctx->returned.size();
+                observed_ctx += ctx->observed_draws;
+                recorded_ctx += ctx->recorded_draws;
+                ctx->observed_draws = 0;
+                ctx->recorded_draws = 0;
+                for (u32 i = 0; i < kRecordProfCount; ++i) {
+                    record_ns[i] += ctx->prof_ns[i].exchange(0, std::memory_order_relaxed);
+                    record_calls[i] += ctx->prof_calls[i].exchange(0, std::memory_order_relaxed);
+                }
             }
+        }
+        if (ProfileEnabled()) {
+            static constexpr std::array<const char*, kRecordProfCount> kRecordProfNames{{
+                "hook",      "walk_to",    "record_draw", "read_env",   "path_b_lookup",
+                "seed_apply", "hash_static", "hash_dynamic", "resolve_index", "vk_record",
+                "publish",   "delta_commit", "observe_range",
+            }};
+            std::printf("Game VK direct record profile (report interval, game threads):");
+            for (u32 i = 0; i < kRecordProfCount; ++i) {
+                std::printf(" %s %.2fms/%llu=%.2fus", kRecordProfNames[i],
+                            double(record_ns[i]) / 1.0e6, (unsigned long long)record_calls[i],
+                            record_calls[i] != 0
+                                ? double(record_ns[i]) / double(record_calls[i]) / 1.0e3
+                                : 0.0);
+            }
+            std::printf("\n");
         }
         u64 buckets = 0;
         if (g_spans) {
@@ -2398,8 +2783,8 @@ void Report() noexcept {
     const u64 published = g_count.spans_published.exchange(0, std::memory_order_relaxed);
     const u64 taken = g_count.spans_taken.exchange(0, std::memory_order_relaxed);
     const u64 executed = g_count.spans_executed.exchange(0, std::memory_order_relaxed);
-    const u64 recorded = g_count.recorded_draws.exchange(0, std::memory_order_relaxed);
-    const u64 observed = g_count.observed_draws.exchange(0, std::memory_order_relaxed);
+    const u64 recorded = recorded_ctx;
+    const u64 observed = observed_ctx;
     if (published == 0 && taken == 0 && recorded == 0 && observed == 0) {
         return;
     }

@@ -134,6 +134,10 @@ struct DirectoryCounters {
     u64 full = 0;
 };
 [[nodiscard]] DirectoryCounters GetDirectoryCounters() noexcept;
+/// Bumped whenever a publication changes what FindPipeline/FindCandidates answer (a new entry, an
+/// upgraded or refreshed variant, a new template candidate, ambiguity or overflow). A caller that
+/// caches a chosen variant across draws compares it instead of assuming the answer is immutable.
+[[nodiscard]] u64 DirectoryGeneration() noexcept;
 
 } // namespace GameVkDirect
 } // namespace Vulkan
