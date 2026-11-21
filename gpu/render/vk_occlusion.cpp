@@ -218,7 +218,7 @@ void OcclusionQueries::Resolve() {
             profiler->MarkInPass(0x0CC1'0000ull, [] { return std::string{"occlusion resolve"}; });
         }
     }
-    scheduler.Record([this, first, count, num_events, clear_total, stream = stream.Handle(),
+    scheduler.RecordInternal("internal dispatch: occlusion resolve", 0, 1, [this, first, count, num_events, clear_total, stream = stream.Handle(),
                       entries_offset, entries_size, scales_offset, scales_size](vk::CommandBuffer cmdbuf) {
         if (clear_total) {
             cmdbuf.fillBuffer(total->Handle(), 0, 8, 0);

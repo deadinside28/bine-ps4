@@ -11,6 +11,8 @@
 #include "bbport_free_check.h"
 #include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
+#include "render/submit_mutex.h"
+#include "render/thread_stacks.h"
 #include "bbport_copy.h"
 #include "bbport_threads.h"
 #include "bbport_toggles.h"
@@ -609,6 +611,25 @@ void Rasterizer::GpuWatchdog(u64 tick) {
                     "waiting for each other\n",
                     (unsigned long long)tick, (unsigned long long)done, (unsigned long long)recording,
                     (unsigned long long)(draw_pipe ? draw_pipe->Backlog() : 0));
+    }
+    // What the port waits for: the running ordered submission's stage, the oldest ordered chunk
+    // still waiting for its recording, the owner of submit_mutex, and the host copies. With
+    // BB_GPU_WATCHDOG_STACKS=1 every thread's stack follows (the loader's SIGUSR2 dump), so the
+    // thread that keeps the task out is named with its frames.
+    static const bool bine_watchdog_diag = WatchdogDiagEnabled();
+    if (bine_watchdog_diag) {
+        std::printf("%s", scheduler.DescribeOrdered().c_str());
+        std::printf("  submit_mutex: %s\n", Scheduler::submit_mutex.Describe().c_str());
+        // The present queue is the graphics queue (Instance::GetPresentQueue), so a driver blocked
+        // in vkQueuePresentKHR keeps the submitting task out through this mutex: this names that
+        // call instead of only its stage.
+        std::printf("  queue mutex: %s\n", QueueMutex().Describe().c_str());
+        std::printf("  host copies pending: %zu\n", BbCopy::Pending());
+        std::fflush(stdout);
+        static std::atomic<u32> bine_dumps{0};
+        if (bine_dumps.fetch_add(1, std::memory_order_relaxed) < 3) {
+            DumpAllThreadStacks("gpu watchdog");
+        }
     }
     std::fflush(stdout);
 }

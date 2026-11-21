@@ -14,7 +14,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "render/vk_breadcrumbs.h"
-#include "render/submit_waits.h"
+#include "render/vk_submit_sync.h"
+#include "textures/texture_view_trace.h"
 #include "vulkan/instance.h"
 
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
@@ -28,6 +29,7 @@ namespace {
 constexpr u32 MaxStreams = 16;
 constexpr u32 StreamStride = 64; // bytes of the marker buffer per stream (a cache line)
 constexpr u64 RingSize = 1u << 15;
+constexpr u32 PassRingSize = 4096; // BB_PASS_TRACE descriptions; a hang is reported at once
 constexpr u32 ArgSlots = 4096;                     // indirect dispatch arguments, 16 bytes each
 constexpr u64 ArgsOffset = MaxStreams * StreamStride; // where they start in the buffer
 
@@ -42,10 +44,22 @@ struct Stream {
     std::unique_ptr<Entry[]> ring;
 };
 
+struct PassEntry {
+    u64 id = 0;
+    PassTrace pass;
+    /// Seqlock: odd while NotePass writes the entry. A report (watchdog, device lost) may read it
+    /// on another thread at the same time; a mixed pass description would name the wrong
+    /// attachments, which is what BB_PASS_TRACE exists to prevent.
+    std::atomic<u32> seq{0};
+};
+
 std::array<Stream, MaxStreams> streams;
+std::array<PassEntry, PassRingSize> pass_infos;
+std::atomic<u32> next_pass_info{1};
 std::atomic<u32> num_streams{0};
 bool enabled = false;
 bool draw_crumbs_enabled = false;
+bool internal_crumbs_enabled = false;
 std::once_flag init_once;
 vk::Buffer marker_buffer{};
 VmaAllocation marker_allocation{};
@@ -100,6 +114,7 @@ void Init(const Instance& instance) {
     }
     args = markers + ArgsOffset / sizeof(u32);
     enabled = true;
+    internal_crumbs_enabled = bb_env_on("BB_INTERNAL_CRUMBS");
     const char* bc_env = bb_env("BB_BREADCRUMBS");
     draw_crumbs_enabled = bb_env_on("BB_DRAW_BREADCRUMBS") ||
                           (bc_env != nullptr &&
@@ -133,8 +148,143 @@ const char* KindName(Kind kind) {
         return "dispatch";
     case Kind::DispatchIndirect:
         return "indirect dispatch";
+    case Kind::Internal:
+        return "internal";
     }
     return "?";
+}
+
+const char* LoadName(u32 op) {
+    switch (static_cast<vk::AttachmentLoadOp>(op)) {
+    case vk::AttachmentLoadOp::eLoad:
+        return "load";
+    case vk::AttachmentLoadOp::eClear:
+        return "clear";
+    case vk::AttachmentLoadOp::eDontCare:
+        return "dontCare";
+    case vk::AttachmentLoadOp::eNone:
+        return "none";
+    default:
+        return "?";
+    }
+}
+
+const char* StoreName(u32 op) {
+    switch (static_cast<vk::AttachmentStoreOp>(op)) {
+    case vk::AttachmentStoreOp::eStore:
+        return "store";
+    case vk::AttachmentStoreOp::eDontCare:
+        return "dontCare";
+    case vk::AttachmentStoreOp::eNone:
+        return "none";
+    default:
+        return "?";
+    }
+}
+
+void PrintPassAttachment(char slot, u32 index, const PassAttachmentTrace& a, u32 pass_tick) {
+    if (a.view == 0) {
+        return;
+    }
+    std::printf("\n        %c%u view %#llx", slot, index, (unsigned long long)a.view);
+    if (a.known) {
+        const u32 age = pass_tick > a.created_pass ? pass_tick - a.created_pass : 0;
+        std::printf(" = image %llu %#llx+%#x %ux%ux%u %s, %u sample(s), usage %#x",
+                    (unsigned long long)a.image_uid, (unsigned long long)a.address,
+                    (unsigned)a.guest_size, (unsigned)a.width, (unsigned)a.height,
+                    (unsigned)a.depth, vk::to_string(static_cast<vk::Format>(a.format)).c_str(),
+                    (unsigned)a.samples, (unsigned)a.usage);
+        if (a.htile) {
+            std::printf(", htile %#llx", (unsigned long long)a.htile);
+        }
+        if (a.cmask) {
+            std::printf(", cmask %#llx", (unsigned long long)a.cmask);
+        }
+        if (a.fmask) {
+            std::printf(", fmask %#llx", (unsigned long long)a.fmask);
+        }
+        std::printf(", created %u pass(es) before", age);
+    } else {
+        std::printf(" (not registered)");
+    }
+    std::printf("; load %s, store %s, layout %s", LoadName(a.load), StoreName(a.store),
+                vk::to_string(static_cast<vk::ImageLayout>(a.layout)).c_str());
+    if (a.stencil_load) {
+        std::printf(", stencil load %s", LoadName(a.stencil_load));
+    }
+    const VideoCore::TextureViewTrace::Lookup now =
+        VideoCore::TextureViewTrace::LookupView(a.view);
+    // A registration newer than the snapshot taken when the pass began: the handle was freed and
+    // reused after the pass was recorded. A handle that merely had been reused before the pass is
+    // the same registration as in the snapshot (`created_pass` matches) and is not reported.
+    const bool recreated_after =
+        a.known && now.known && now.info.created_pass > a.created_pass;
+    if (now.freed && !recreated_after) {
+        std::printf("\n          -> FREED %u pass(es) ago, still named by the pass",
+                    (unsigned)now.freed_age);
+    } else if (recreated_after) {
+        // `a.created_pass` is the old view's creation, not the pass being reported: the age that
+        // means "after the pass was recorded" is against the pass's own tick.
+        const u32 after =
+            now.info.created_pass > pass_tick ? now.info.created_pass - pass_tick : 0;
+        if (after != 0) {
+            std::printf("\n          -> the handle was re-created %u pass(es) after this pass "
+                        "was recorded",
+                        (unsigned)after);
+        } else {
+            std::printf("\n          -> the handle was re-created in the same pass");
+        }
+        std::printf(" (image %llu %#llx now; image %llu %#llx in the pass): the record names a "
+                    "reused handle",
+                    (unsigned long long)now.info.image_uid,
+                    (unsigned long long)now.info.address,
+                    (unsigned long long)a.image_uid, (unsigned long long)a.address);
+        if (now.freed) {
+            std::printf("\n          -> and the new registration is FREED %u pass(es) ago",
+                        (unsigned)now.freed_age);
+        }
+    } else if (!now.known && a.known) {
+        std::printf("\n          -> no longer registered (freed long ago or the registry was "
+                    "pruned), still named by the pass");
+    }
+}
+
+/// BB_PASS_TRACE: the attachments of a noted render pass and whether their images were freed.
+void PrintPassTrace(u32 id) {
+    const PassEntry& entry = pass_infos[id & (PassRingSize - 1)];
+    PassTrace pass{};
+    bool consistent = false;
+    // A pass is ~0.8 KiB: a retry copies it at most a few times, only in a hang report.
+    // The copy is a seqlock read of a diagnostic record: NotePass (another thread) can only be
+    // writing this slot while it is being reused for a newer pass, and the two seq reads below
+    // then reject the copy. The report is a post-hang snapshot, so a retry costs nothing.
+    for (u32 attempt = 0; attempt < 8 && !consistent; ++attempt) {
+        const u32 before = entry.seq.load(std::memory_order_acquire);
+        if ((before & 1) != 0) {
+            continue; // NotePass is writing this slot
+        }
+        if (entry.id != id) {
+            break; // the slot was reused: the description is gone
+        }
+        pass = entry.pass;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        consistent = entry.seq.load(std::memory_order_acquire) == before;
+    }
+    if (!consistent) {
+        std::printf("\n      pass description #%u no longer kept or being written", id);
+        return;
+    }
+    std::printf("\n      pass #%u %ux%u x %u layer(s), %u colour(s)%s%s%s", id,
+                (unsigned)pass.width, (unsigned)pass.height, (unsigned)pass.layers,
+                (unsigned)pass.num_colors, pass.resumed ? ", resumed (loads)" : "",
+                pass.mixed ? ", mixed contents" : "",
+                pass.secondary_contents ? ", secondary contents" : "");
+    const u32 count = std::min<u32>(pass.num_colors, 8);
+    for (u32 i = 0; i < count; ++i) {
+        PrintPassAttachment('c', i, pass.colors[i], pass.pass_tick);
+    }
+    PrintPassAttachment('d', 0, pass.depth, pass.pass_tick);
+    std::printf("\n");
 }
 
 void PrintEntry(const Stream& stream, u64 id, const char* label) {
@@ -148,6 +298,9 @@ void PrintEntry(const Stream& stream, u64 id, const char* label) {
     switch (c.kind) {
     case Kind::Pass:
         std::printf(" %s", c.name ? c.name : "?");
+        if (c.pass_info != ~0u) {
+            PrintPassTrace(c.pass_info);
+        }
         break;
     case Kind::Draw:
     case Kind::DrawIndexed:
@@ -183,6 +336,15 @@ void PrintEntry(const Stream& stream, u64 id, const char* label) {
         }
         break;
     }
+    case Kind::Internal:
+        std::printf(" %s", c.name ? c.name : "?");
+        if (c.bytes) {
+            std::printf(", %llu bytes", (unsigned long long)c.bytes);
+        }
+        if (c.count[0]) {
+            std::printf(", %u groups", c.count[0]);
+        }
+        break;
     }
     for (u32 i = 0; i < 2; ++i) {
         if (c.program[i]) {
@@ -271,6 +433,10 @@ bool DrawCrumbsEnabled() noexcept {
     return enabled && draw_crumbs_enabled;
 }
 
+bool InternalCrumbsEnabled() noexcept {
+    return enabled && internal_crumbs_enabled;
+}
+
 u32 Note(u32 stream_index, const Crumb& crumb) {
     if (stream_index >= MaxStreams) {
         return 0;
@@ -284,6 +450,17 @@ u32 Note(u32 stream_index, const Crumb& crumb) {
         args_notes[crumb.args_slot] = {id, stream_index, crumb.hash[0]};
     }
     return u32(id);
+}
+
+u32 NotePass(const PassTrace& pass) {
+    const u32 id = next_pass_info.fetch_add(1, std::memory_order_relaxed);
+    PassEntry& entry = pass_infos[id & (PassRingSize - 1)];
+    const u32 seq = entry.seq.load(std::memory_order_relaxed);
+    entry.seq.store(seq + 1, std::memory_order_release); // odd: the reader retries
+    entry.pass = pass;
+    entry.id = id;
+    entry.seq.store(seq + 2, std::memory_order_release);
+    return id;
 }
 
 void Mark(vk::CommandBuffer cmdbuf, u32 stream, u32 id, bool after) {
@@ -354,7 +531,8 @@ void PrintDeviceFault() {
 } // namespace
 
 void ReportDeviceLost(const char* where) {
-    SubmitWaits::Report("device lost");
+    // BB_SUBMIT_SYNC_LOG: the queue wait that did not complete, even without breadcrumbs.
+    SubmitSync::Report("at device lost");
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
     static std::atomic<bool> done{false};
     if (!enabled && !fault_instance) {
@@ -380,6 +558,37 @@ void ReportStuck(const char* where) {
     if (enabled && !reported.test_and_set()) {
         Report("while the GPU makes no progress", where);
     }
+}
+
+namespace {
+/// Whether any stream's marker is short of its last recorded command.
+bool AnyUnfinished() {
+    const u32 count = std::min(num_streams.load(), MaxStreams);
+    for (u32 s = 0; s < count; ++s) {
+        const Stream& stream = streams[s];
+        const u64 last = stream.next.load() - 1;
+        if (last == 0) {
+            continue;
+        }
+        const u32 marker = markers[s * StreamStride / sizeof(u32)];
+        const u64 newest = last * 2 + 1;
+        const u64 value = marker ? newest - u32(u32(newest) - marker) : 0;
+        const u64 finished = value ? value / 2 - (value & 1 ? 0 : 1) : 0;
+        if (finished < last) {
+            return true;
+        }
+    }
+    return false;
+}
+} // Anonymous namespace
+
+void ReportUnfinished(const char* where) {
+    static std::atomic<u32> reports{0};
+    if (!enabled || !AnyUnfinished() ||
+        reports.fetch_add(1, std::memory_order_relaxed) >= 16) {
+        return;
+    }
+    Report("while the GPU has not finished recorded work", where);
 }
 
 namespace {

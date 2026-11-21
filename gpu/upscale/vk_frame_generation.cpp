@@ -20,6 +20,7 @@
 #include "ffx_vk_portable.h"
 #include "bbgpu/shaders/fg_display_lut_comp.h"
 #include "render/scheduler.h"
+#include "render/vk_submit_sync.h"
 #include "upscale/fg_profile.h"
 #include "upscale/ffx_shaders.h"
 #include "upscale/vk_fsr_amd.h"
@@ -161,6 +162,7 @@ FrameGeneration::FrameGeneration(const Instance& instance_, Scheduler& scheduler
         vk::SemaphoreTypeCreateInfo timeline{.semaphoreType = vk::SemaphoreType::eTimeline,
                                              .initialValue = 0};
         compute_semaphore = Check(device.createSemaphoreUnique({.pNext = &timeline}));
+        SubmitSync::NoteTimeline(*compute_semaphore);
         compute_pool = Check(device.createCommandPoolUnique({
             .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
             .queueFamilyIndex = instance.GetComputeQueueFamilyIndex(),
@@ -998,7 +1000,14 @@ void FrameGeneration::WorkerLoop(std::stop_token stop) {
             .pSignalSemaphoreInfos = &signal,
         };
         {
-            std::scoped_lock lock{instance.AsyncComputeMutex(), Scheduler::submit_mutex};
+            std::scoped_lock compute_lock{instance.AsyncComputeMutex()};
+            SubmitLock submit_lock{Scheduler::submit_mutex, "framegen.submit"};
+            SubmitLock queue_lock{QueueMutex(), "framegen.queue-submit"};
+            if (SubmitSync::Enabled()) {
+                SubmitSync::Record(instance.GetDevice(), instance.GetAsyncComputeQueue(),
+                                   SubmitKind::FrameGen,
+                                   {waits.data(), release_semaphore ? 2u : 1u}, {&signal, 1});
+            }
             Check<"submit the frame generation">(instance.GetAsyncComputeQueue().submit2(submit));
         }
     }

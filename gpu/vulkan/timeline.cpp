@@ -12,6 +12,7 @@
 
 #include "common/assert.h"
 #include "render/vk_breadcrumbs.h"
+#include "render/vk_submit_sync.h"
 #include "vulkan/instance.h"
 
 extern "C" uint64_t runtime_tsc_frequency(void);
@@ -29,6 +30,7 @@ Semaphore::Semaphore(const Instance& instance_) : instance{instance_} {
     auto [result, created] = instance.GetDevice().createSemaphoreUnique(create_info.get());
     ASSERT_MSG(result == vk::Result::eSuccess, "timeline semaphore: {}", vk::to_string(result));
     semaphore = std::move(created);
+    SubmitSync::NoteTimeline(*semaphore);
 }
 
 Semaphore::~Semaphore() = default;

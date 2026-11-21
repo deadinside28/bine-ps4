@@ -41,7 +41,8 @@
 #include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "render/game_vk_recorder.h"
-#include "render/submit_waits.h"
+#include "render/vk_breadcrumbs.h"
+#include "render/vk_submit_sync.h"
 #include "core/emulator_settings.h"
 #include "bbport_sections.h"
 #include "cp/command_processor.h"
@@ -421,7 +422,6 @@ void CommandProcessor::ReportStall(const char* why) {
     if (rasterizer) {
         out += rasterizer->DescribeSignals();
     }
-    out += Vulkan::SubmitWaits::Describe();
     out += "  last labels written for the guest (oldest first):\n";
     out += Diagnostics::RecentLabels(40);
     // The command thread's frames (the runtime's SIGUSR2 handler prints its frame-pointer chain
@@ -434,6 +434,13 @@ void CommandProcessor::ReportStall(const char* why) {
     }
     std::fputs(out.c_str(), stdout);
     std::fflush(stdout);
+    // BB_SUBMIT_SYNC_LOG: the queue's waits and the signals submitted for them.
+    Vulkan::SubmitSync::Report(why);
+    if (bb_env_on("BB_BREADCRUMBS_STALL")) {
+        // The stall may be the guest's own (loading, a lock); this shows the last recorded command
+        // the GPU marker has not finished (which may not be submitted yet).
+        Vulkan::Breadcrumbs::ReportUnfinished(why);
+    }
     Diagnostics::DumpRolledBackLabels(40);
     std::fflush(stderr);
 #ifndef _WIN32

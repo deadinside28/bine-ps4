@@ -32,6 +32,7 @@
 #include "buffers/buffer_cache.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
+#include "render/vk_submit_sync.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "render/runtime.h"
@@ -120,7 +121,17 @@ public:
             .commandBufferInfoCount = 1,
             .pCommandBufferInfos = &bine_command,
         };
-        if (queue.submit2(bine_submit, *fence) != vk::Result::eSuccess) {
+        vk::Result bine_submitResult;
+        {
+            // A different queue, but vkDeviceWaitIdle (swapchain recreation) is device-wide.
+            Vulkan::SubmitLock bine_queue_lock{Vulkan::QueueMutex(), "readback.submit"};
+            if (Vulkan::SubmitSync::Enabled()) {
+                Vulkan::SubmitSync::Record(device, queue, Vulkan::SubmitKind::Readback,
+                                           {&bine_wait, 1}, {});
+            }
+            bine_submitResult = queue.submit2(bine_submit, *fence);
+        }
+        if (bine_submitResult != vk::Result::eSuccess) {
             return nullptr;
         }
         const auto bine_result = device.waitForFences(*fence, vk::True, UINT64_MAX);

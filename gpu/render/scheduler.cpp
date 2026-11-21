@@ -6,8 +6,8 @@
 #include "render/multi_draw.h"
 #include "render/pass_mt.h"
 #include "render/pass_pool.h"
+#include "render/pass_trace.h"
 #include "render/scheduler.h"
-#include "render/submit_waits.h"
 #include "render/v2_set_skip.h"
 #include "render/vk_game_secondaries.h"
 #include "render/vk_low_latency.h"
@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <execinfo.h>
+#include <fmt/format.h>
 #include <set>
 #include <tuple>
 #include <string>
@@ -39,7 +40,23 @@
 
 namespace Vulkan {
 
-std::mutex Scheduler::submit_mutex;
+SubmitMutex Scheduler::submit_mutex;
+
+u64 Scheduler::NowNs() noexcept {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count());
+}
+
+void Scheduler::NoteOrderedStage(u32 bine_stage, u64 bine_tick) noexcept {
+    if (!WatchdogDiagEnabled()) {
+        return;
+    }
+    ordered_stage_since_ns.store(NowNs(), std::memory_order_relaxed);
+    ordered_tick.store(bine_tick, std::memory_order_relaxed);
+    ordered_tid.store(u32(gettid()), std::memory_order_relaxed);
+    ordered_stage.store(bine_stage, std::memory_order_release);
+}
 
 namespace {
 // ProducerScope state of this thread: the producer function it is in (any scheduler).
@@ -125,6 +142,19 @@ vk::CommandBuffer BeginCommandBuffer(CommandPool& pool) {
     return cmdbuf;
 }
 
+/// BB_INTERNAL_CRUMBS: writes the two markers naming the end of a command stream (a submission
+/// segment) before it is ended, so a hang at a submission boundary names the boundary instead of
+/// the last draw. The id is noted by the producer when the end is enqueued (NoteStreamEndId), not
+/// here: this may run later on the recording thread, after the producer noted the next segment's
+/// commands, and the report expects the ids in recording order.
+void MarkCommandStreamEnd(vk::CommandBuffer cmdbuf, u32 stream, u32 id) {
+    if (id == 0) {
+        return;
+    }
+    Breadcrumbs::Mark(cmdbuf, stream, id, false);
+    Breadcrumbs::Mark(cmdbuf, stream, id, true);
+}
+
 } // namespace
 
 Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
@@ -132,7 +162,6 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
       work_semaphore{instance}, command_pool{instance, &work_semaphore} {
     crumb_stream = Breadcrumbs::NewStream(
         instance, threaded_recording ? "draws: game and presenter" : "presentation");
-    SubmitWaits::RegisterTimeline(work_semaphore.Handle(), threaded_recording ? "draw" : "present");
     // BB_VK_RECORD_THREAD=0 records on the calling thread.
     if (threaded_recording && !bb_env_off("BB_VK_RECORD_THREAD")) {
         S().record_chunk = AcquireChunk();
@@ -363,8 +392,17 @@ void Scheduler::BeginRendering(const RenderState& state) {
         });
     }
     const bool pass_crumb = Breadcrumbs::Enabled() && !Breadcrumbs::DrawCrumbsEnabled();
-    const u32 crumb_id =
-        pass_crumb ? Breadcrumbs::Note(crumb_stream, {.name = "render pass"}) : 0u;
+    u32 crumb_id = 0;
+    if (pass_crumb) {
+        Breadcrumbs::Crumb crumb{.name = "render pass"};
+        if (GameVkPassTrace::Enabled()) {
+            // BB_PASS_TRACE: the GPU hangs at a pass begin; keep what it was recorded with.
+            Breadcrumbs::PassTrace trace{};
+            GameVkPassTrace::Describe(state, resume, mixed_pass, secondary_contents, trace);
+            crumb.pass_info = Breadcrumbs::NotePass(trace);
+        }
+        crumb_id = Breadcrumbs::Note(crumb_stream, crumb);
+    }
     S().pass_crumb_id = crumb_id;
     const u32 stream = crumb_stream;
     if (workers.empty()) {
@@ -826,7 +864,7 @@ void Scheduler::MaybeSplit() {
     }
     if (async_submit) {
         // Its recording thread ends the segment's command buffer (the pool is that thread's).
-        Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+        Record([stream = crumb_stream, end_id = NoteStreamEndId()](vk::CommandBuffer cmdbuf) { MarkCommandStreamEnd(cmdbuf, stream, end_id); Check(cmdbuf.end()); });
     }
     HandOver();
     ++current_segment;
@@ -852,7 +890,7 @@ void Scheduler::CutSegment() {
     CarrySuspend(false);
     if (async_submit) {
         // Its recording thread ends the segment's command buffer (the pool is that thread's).
-        Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+        Record([stream = crumb_stream, end_id = NoteStreamEndId()](vk::CommandBuffer cmdbuf) { MarkCommandStreamEnd(cmdbuf, stream, end_id); Check(cmdbuf.end()); });
     }
     HandOver();
     ++current_segment;
@@ -885,7 +923,7 @@ bool Scheduler::ReservePassSegment(RecordStream& stream, RecordStream* prologue)
         EndRendering();
     }
     CarrySuspend(false);
-    Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+    Record([stream = crumb_stream, end_id = NoteStreamEndId()](vk::CommandBuffer cmdbuf) { MarkCommandStreamEnd(cmdbuf, stream, end_id); Check(cmdbuf.end()); });
     HandOver();
     const auto reserve = [this](RecordStream& reserved) {
         ++current_segment;
@@ -948,7 +986,7 @@ void Scheduler::SealStream() {
         EndRendering();
     }
     // Its recording thread ends the segment's command buffer (the pool is that thread's).
-    Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+    Record([stream = crumb_stream, end_id = NoteStreamEndId()](vk::CommandBuffer cmdbuf) { MarkCommandStreamEnd(cmdbuf, stream, end_id); Check(cmdbuf.end()); });
     HandOver();
     {
         std::scoped_lock lk{recorder_mutex};
@@ -1151,7 +1189,7 @@ void Scheduler::EnterDirectMode() {
             batch->handed[current_segment] == 0 && S().full_chunks.empty() && CurrentChunk().Empty();
         if (!untouched) {
             // Its recording thread ends the segment's command buffer (the pool is that thread's).
-            Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+            Record([stream = crumb_stream, end_id = NoteStreamEndId()](vk::CommandBuffer cmdbuf) { MarkCommandStreamEnd(cmdbuf, stream, end_id); Check(cmdbuf.end()); });
             HandOver();
             ++current_segment;
             S().pass_split_pending = false; // the segment ended here (BB_PASS_MT)
@@ -1187,6 +1225,7 @@ void Scheduler::LeaveDirectSegment() {
     } else {
         CarrySuspend(false);
     }
+    NoteStreamEnd(current_cmdbuf);
     Check(current_cmdbuf.end());
     current_cmdbuf = vk::CommandBuffer{};
     direct_mode = false;
@@ -1323,6 +1362,66 @@ void Scheduler::RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick) {
         u64 tick = bine_tick;
         func(std::move(tick));
     }
+}
+
+u32 Scheduler::NoteStreamEndId() {
+    if (!Breadcrumbs::InternalCrumbsEnabled()) {
+        return 0;
+    }
+    return Breadcrumbs::Note(crumb_stream,
+                             {.kind = Breadcrumbs::Kind::Internal, .name = "command stream end"});
+}
+
+void Scheduler::NoteStreamEnd(vk::CommandBuffer cmdbuf) {
+    MarkCommandStreamEnd(cmdbuf, crumb_stream, NoteStreamEndId());
+}
+
+std::string Scheduler::DescribeOrdered() {
+    const auto ms_since = [](u64 since) {
+        if (since == 0) {
+            return 0.0;
+        }
+        return double(NowNs() - since) / 1'000'000.0;
+    };
+    std::string out;
+    const u32 stage = ordered_stage.load(std::memory_order_acquire);
+    if (stage != 0) {
+        static constexpr const char* names[] = {"none", "host copies (BbCopy::WaitAsync)",
+                                                "submit_mutex", "vkQueueSubmit2 (bind sparse / submit)",
+                                                "after-submit (timeline, deferred, free batch)"};
+        const u32 tid = ordered_tid.load(std::memory_order_relaxed);
+        out += fmt::format("  ordered submission: tick {} in \"{}\" for {:.1f} ms (thread {} {})\n",
+                           ordered_tick.load(std::memory_order_relaxed), names[std::min(stage, 4u)],
+                           ms_since(ordered_stage_since_ns.load(std::memory_order_relaxed)), tid,
+                           ThreadName(tid));
+    } else {
+        out += "  ordered submission: none running\n";
+    }
+    std::unique_lock lk{recorder_mutex, std::try_to_lock};
+    if (!lk.owns_lock()) {
+        out += fmt::format("  ordered queue: recorder_mutex is held; {} chunk(s) queued\n",
+                           ordered_queued.load(std::memory_order_acquire));
+        return out;
+    }
+    out += fmt::format("  ordered queue: {} chunk(s), running={}, open streams {}, batches {}\n",
+                       ordered_queue.size(), ordered_running,
+                       open_streams.load(std::memory_order_acquire), next_batch_seq - 1);
+    if (!ordered_queue.empty()) {
+        const RecordChunk& head = **NextOrdered();
+        const u32 recorded = head.batch->recorded[head.segment];
+        const u32 handed = head.batch->handed[head.segment];
+        out += fmt::format("    head: batch {} segment {} after {} (recorded {}/{}, open {}), "
+                           "recording tick {} queued {:.1f} ms ago\n",
+                           head.batch->seq, head.segment, head.after, recorded, handed,
+                           u32(head.batch->open[head.segment]), head.diag_tick,
+                           ms_since(head.diag_since_ns));
+    }
+    for (size_t i = 0; i < workers.size(); ++i) {
+        const Worker& worker = *workers[i];
+        out += fmt::format("    bb:VkRecorder{}: {} chunk(s) queued, busy={}, sleeping={}\n", i,
+                           worker.queue.size(), worker.busy, worker.sleeping);
+    }
+    return out;
 }
 
 u64 Scheduler::Flush(SubmitInfo& info) {
@@ -1509,19 +1608,21 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
         .signalSemaphoreInfoCount = info.num_signal_semas,
         .pSignalSemaphoreInfos = signals.data(),
     };
-    for (auto& operation : info.before_submit) {
-        operation();
-    }
-    SubmitWaits::Record(renders_frames ? "draw" : "present", "QueueSubmit", info.scheduler_tick,
-                        info.wait_semas.data(), info.wait_ticks.data(), info.num_wait_semas,
-                        info.signal_semas.data(), info.signal_ticks.data(), info.num_signal_semas);
     vk::Result result;
     {
+        SubmitLock queue_lock{QueueMutex(), "scheduler.queue-submit"};
+        for (auto& operation : info.before_submit) {
+            operation();
+        }
+        if (SubmitSync::Enabled()) {
+            SubmitSync::Record(instance.GetDevice(), instance.GetGraphicsQueue(), info.submit_kind,
+                               {waits.data(), info.num_wait_semas},
+                               {signals.data(), info.num_signal_semas});
+        }
         BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
         result = instance.GetGraphicsQueue().submit2(submit, info.fence);
     }
     if (result == vk::Result::eErrorDeviceLost) {
-        SubmitWaits::Report("device lost at submit");
         Breadcrumbs::ReportDeviceLost("submit");
     }
     Check<"submit commands">(result);
@@ -1549,7 +1650,7 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     if (async_submit) {
         return SubmitAsync(info);
     }
-    std::scoped_lock lk{submit_mutex};
+    SubmitLock lk{submit_mutex, "scheduler.SubmitExecution"};
     const u64 tick = work_semaphore.NextTick();
     info.scheduler_tick = tick;
     if (on_submit) {
@@ -1590,6 +1691,7 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
         }
     }
     for (u32 i = 0; i < count; ++i) {
+        NoteStreamEnd(cmdbufs[i]);
         Check(cmdbufs[i].end());
     }
     info.AddSignal(work_semaphore.Handle(), tick);
@@ -1645,12 +1747,13 @@ u64 Scheduler::SubmitAsync(SubmitInfo& info) {
     {
         BB_SECTION(SubmitRecord);
         if (direct_segment) {
+            NoteStreamEnd(current_cmdbuf);
             Check(current_cmdbuf.end());
             current_cmdbuf = vk::CommandBuffer{};
             direct_mode = false;
             direct_segment = false;
         } else {
-            Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
+            Record([stream = crumb_stream, end_id = NoteStreamEndId()](vk::CommandBuffer cmdbuf) { MarkCommandStreamEnd(cmdbuf, stream, end_id); Check(cmdbuf.end()); });
         }
     }
     // Guest memory copies into staging this submission reads: on the copy threads by then.
@@ -1659,7 +1762,9 @@ u64 Scheduler::SubmitAsync(SubmitInfo& info) {
     // Goes out once the commands handed over before it are recorded (an ordered task: in order
     // with the other submissions and after the copies and signals queued before it).
     RecordOrdered([this, submitted = batch, info = std::move(info), tick]() mutable {
+        NoteOrderedStage(1, tick); // host copies
         BbCopy::WaitAsync();
+        NoteOrderedStage(2, tick); // submit_mutex
         std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
         u32 count = 0;
         for (const auto cmdbuf : submitted->segments) {
@@ -1668,14 +1773,17 @@ u64 Scheduler::SubmitAsync(SubmitInfo& info) {
             }
         }
         {
-            std::scoped_lock lk{submit_mutex};
+            SubmitLock lk{submit_mutex, "scheduler.ordered-submit"};
+            NoteOrderedStage(3, tick); // vkQueueSubmit2 (and the sparse binds before it)
             QueueSubmit({cmdbufs.data(), count}, info);
         }
+        NoteOrderedStage(4, tick); // timeline, deferred callbacks, free list
         BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
         NoteSubmitted(tick);
         RunSubmissionDeferred(submitted->seq, tick);
         std::scoped_lock lk{recorder_mutex};
         free_batches.push_back(submitted);
+        NoteOrderedStage(0, 0);
     });
     {
         BB_SECTION(SubmitKick);

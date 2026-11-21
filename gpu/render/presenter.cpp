@@ -22,6 +22,7 @@
 #include "textures/texture_cache.h"
 #include "bbport_settings.h"
 #include "render/bindless.h"
+#include "render/submit_mutex.h"
 #include "render/vk_low_latency.h"
 #include "upscale/vk_frame_generation.h"
 #include "upscale/vk_temporal_upscaler.h"
@@ -164,7 +165,7 @@ void Presenter::SetHDR(bool bine_enable) {
     }
     if (swapchain.GetHDR() != bine_enable) {
         // Changing HDR recreates the swapchain and waits for the device: exclude queue submits.
-        std::scoped_lock bine_lock{Scheduler::submit_mutex};
+        SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.SetHDR"};
         swapchain.SetHDR(bine_enable);
     }
     hdr.store(bine_enable, std::memory_order_relaxed);
@@ -852,7 +853,7 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
     // Recreate waits for the device. Recording threads must not submit to its queues meanwhile
     // (#211); the recreation after a failed present below already uses this same mutex.
     const auto bine_recreate = [&] {
-        std::scoped_lock bine_lock{Scheduler::submit_mutex};
+        SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.recreate"};
         swapchain.Recreate(bine_width, bine_height);
     };
     // A resized window (or one minimised at the last try) needs a new swapchain.
@@ -928,6 +929,7 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
         BbTimeline::Note(BbTimeline::WaitSubmitEnd);
     }
     SubmitInfo bine_info{};
+    bine_info.submit_kind = SubmitKind::Present;
     bine_info.AddWait(swapchain.GetImageAcquiredSemaphore());
     if (!bine_blank) {
         bine_info.AddWait(bine_frame->ready_semaphore, bine_frame->ready_tick);
@@ -947,7 +949,7 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
         bine_generatedTick = bine_presentTick;
     }
     {
-        std::scoped_lock bine_lock{Scheduler::submit_mutex};
+        SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.present"};
         BbStats::WaitTimer bine_timer{BbStats::present_call_ns};
         if (!swapchain.Present(bine_presentId)) {
             swapchain.Recreate(bine_width, bine_height);

@@ -503,7 +503,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (407)
+## Diagnostics (412)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -520,6 +520,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_BDA_LOG` | set: GPU addresses of buffer sources, to place a GPUVM fault |
 | `BB_BIG_ALLOC_STACKS` | =1: call stacks of device memory allocations of 64 MiB and more |
 | `BB_BIG_BINDINGS` | =bytes: buffer bindings at least that large by shader and slot, every 10 s |
+| `BB_BREADCRUMBS_STALL` | =1: on a stall, name the recorded command the GPU marker has not finished (it may not be submitted yet; needs BB_BREADCRUMBS) |
 | `BB_BREADCRUMB_READS` | =1 / 0: breadcrumbs of T# and V# reads everywhere / nowhere (default: NVIDIA only) |
 | `BB_BUFFER_STATS` | =1: how many frames behind the GPU is when a frame starts |
 | `BB_CACHE_TRACE` | =1: the pipeline cache preload's decisions: each metastage it skips or rejects and why (a diagnostic of stale pipelines) |
@@ -669,6 +670,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GPU_PROFILE_DRAWS` | =1: the GPU profiler times every draw |
 | `BB_GPU_PROFILE_SPLIT` | =1: the GPU profiler separates GPU work from submission gaps, lists the 10 heaviest labels, and gives commands after a dispatch their own label until the next mark |
 | `BB_GPU_PROFILE_TOP` | =N: the GPU profiler prints the N heaviest labels (default 30) |
+| `BB_GPU_WATCHDOG_STACKS` | =1: when the GPU watchdog fires, print every thread's stack (the loader's SIGUSR2 dump), the ordered submission's stage and the owners of submit_mutex and QueueMutex |
 | `BB_GPU_WRITE_WATCH` | =hex address: GPU writes noted over the 64 KiB page holding it |
 | `BB_GUEST_HOOK_TRAPS` | =1: guest hooks stay int3 traps instead of native detours |
 | `BB_GUEST_WHOLE_CHUNKS` | =1 (tests): as if offset mappings failed (the NVIDIA path) |
@@ -697,6 +699,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_INF_CAM_LOG` | =1: inFAMOUS camera position and view direction every 0.5 s (the upscaler's camera tracking; =path: written there) |
 | `BB_INF_JITTER_LOG_TARGETS` | =1: inFAMOUS: the scene pass's MRT and depth addresses and view extents (for BB_PASS_DUMP) |
 | `BB_INPLACE_READ_CHECK` | =1: checks of the GPU's in-place reads of game memory |
+| `BB_INTERNAL_CRUMBS` | =1: crumbs on our own copies, clears, barrier batches, internal dispatches (V2 Ready prep, indirect guards, occlusion resolve, prep arena) and the end of every command stream, so a hang between two draws names the command it is stuck in (needs BB_BREADCRUMBS; costs markers) |
 | `BB_LABEL_TRAP` | =1 / 2: with BB_FREE_CHECK, read-only label pages first |
 | `BB_LANG_TABLES` | set: the sell regions' language tables (#269) |
 | `BB_LAYER_BOUND_STATS` | =1: per-block bound stamps and the layer report by block bound (costly: every block of every binding) |
@@ -752,6 +755,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PASS_PRELUDE_STATS` | =1: every 5 s, why dispatches inside an open render pass were not moved into its prelude |
 | `BB_PASS_RECORD_MAX` | =N (default 0, no limit): the certified passes BB_PASS_RECORD_SKIP=1 may skip per frame; N > 0 is the bisection switch that keeps the first N passes of a frame on the record and draws the rest as before |
 | `BB_PASS_RECORD_TASKS` | =1 (default off): BB_PASS_RECORD_SKIP=1 also skips passes that begin after a task (the task itself still runs on the sequencer before the pass's segment); off, such passes stay on the ordinary path |
+| `BB_PASS_TRACE` | =1: keep a description of every render pass in the breadcrumbs (attachments: image, format, size, usage, htile/cmask/fmask, load/store, layout) and whether the image behind a view was freed or its handle reused while the recorded pass still named it; off: nothing is registered |
 | `BB_PENDING_STATS` | set: pending notes and granules a second, by level |
 | `BB_PICK_DEBUG` | =1: the frame picker logs each distinct draw state of a pick capture |
 | `BB_PIN_CLEAR_LOG` | set: large releases of GPU-pinned memory that were cleared |
@@ -835,7 +839,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_STALL_THREADS` | =0: a stall report covers the command thread only |
 | `BB_STREAM_STATS` | =1: what a frame streams |
 | `BB_SUBMIT_PROFILE` | =1: every 5 s, CommandProcessor::SubmitGfx's wall time on the submitting thread (steady_clock, includes waits) by site (DCB copy + submitted-copy inspection, draw-prep build, BB_GAME_ASYNC scan, BB_GAME_VK_DIRECT tail, Ready admission, record fold, submission order lock and queue) in us per submission and ms/s; off by default |
-| `BB_SUBMIT_WAITS` | =1: a ring of the last 256 queue submissions (thread, tick, wait/signal semaphores with values), printed at a stall or device loss; checks for a timeline signal lower than one already submitted and for a wait whose signal is not in the queue yet |
+| `BB_SUBMIT_SYNC_CHECK` | =1: at vkQueueSubmit2, report a timeline wait whose signal was not submitted before it, and a signal submitted after such a pending wait on the same queue (with stacks); implies BB_SUBMIT_SYNC_LOG |
+| `BB_SUBMIT_SYNC_LOG` | =1: keep the last 256 vkQueueSubmit2 calls (thread, queue, wait/signal semaphores and values); at a stall or device-lost report, print each queue's head (unfinished submission) with its waits, whether each signal was submitted and when, and the last 16 submissions |
 | `BB_SUBM_CONSTS_SAMPLE` | =N with BB_SUBM_CONSTS=shadow: every Nth small constant binding is sampled (default 4) |
 | `BB_TAA_DIAGNOSTICS` | set: TAA diagnostic image dumps |
 | `BB_TEST_VPAD` | =1 (tests): a virtual Xbox-like gamepad |

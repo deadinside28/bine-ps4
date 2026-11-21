@@ -1656,6 +1656,8 @@ void RecorderShutdown() noexcept {
     // Invalidates every thread's cached `t_ctx` before its context is destroyed.
     g_session.fetch_add(1, std::memory_order_acq_rel);
     if (g_instance != nullptr) {
+        // Device-wide wait (as on swapchain recreation): every queue call takes QueueMutex.
+        SubmitLock bine_queue_lock{QueueMutex(), "recorder.waitIdle"};
         (void)g_instance->GetDevice().waitIdle();
     }
     Report();
