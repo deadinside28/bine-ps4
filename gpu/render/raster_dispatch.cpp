@@ -19,6 +19,7 @@
 #include "common/thread.h"
 #include <string>
 #include <filesystem>
+#include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
 #include "render/shader_replace.h"
@@ -357,6 +358,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool split_verify = draw_split_verify;
     BB_SECTION(DispatchRecord);
     FlushForIdleGpu();
+    // BB_GAME_VK_IDLE_FLUSH: BB_GAME_VK_DIRECT records the dispatch into the same stream the span
+    // path hands over; a dispatch is as much GPU work as three draws toward the submission cap.
+    NoteGameVkIdleWork(GameVkIdleFlushPolicy::DispatchUnits);
     ++work_after_early;
     buffer_cache.NewPacket();
     FrameCapture::Poll();

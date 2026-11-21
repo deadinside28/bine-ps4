@@ -204,9 +204,10 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
 /// prep chunks at the tick of the submission that actually carries their commands, not at the
 /// CurrentTick() read while recording them (an earlier submission may be posted between the two,
 /// letting the ring overwrite the secondary inside the GPU's IB2). With the flag off this is the
-/// old immediate retirement at CurrentTick().
+/// old immediate retirement at CurrentTick(). `bine_atSubmission`: retire at the submission tick
+/// regardless (BB_GAME_VK_IDLE_FLUSH hands its spans over mid-DCB and cannot use a recording tick).
 void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
-                     std::span<const SlotChunk> chunks) noexcept;
+                     std::span<const SlotChunk> chunks, bool bine_atSubmission = false) noexcept;
 
 /// GPU thread, once per frame: evicts spans nobody took for several frames (their addresses are
 /// stale; their secondaries and prep chunks must not be held forever) and retires finished ones.

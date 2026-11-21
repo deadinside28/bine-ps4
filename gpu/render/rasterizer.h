@@ -121,7 +121,10 @@ public:
 
     /// BB_GAME_VK_DIRECT_BATCH: executes the pending run now (a no-op when none is pending, and
     /// on threads that must not record: only the command processor thread mutates the run).
-    void FlushPendingGameVkSpans();
+    /// BB_GAME_VK_DIRECT: executes the run of same-pass spans recorded since the last flush.
+    /// `bine_retireAtSubmission`: the submission that carries them has not taken its timeline
+    /// tick yet (a mid-DCB hand-over), so retire the secondaries at its actual tick.
+    void FlushPendingGameVkSpans(bool bine_retireAtSubmission = false);
 
     [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
         return (buffer_cache);
@@ -2002,6 +2005,20 @@ private:
     /// The recording thread, before each draw or dispatch: the work recorded so far goes to an idle
     /// GPU without waiting for the end of the guest submission (raster_signals.cpp).
     void FlushForIdleGpu();
+    /// BB_GAME_VK_IDLE_FLUSH: the same for BB_GAME_VK_DIRECT, whose spans are recorded by the GPU
+    /// command thread and never pass DrawRecord (raster_signals.cpp).
+    void FlushForIdleGpuGameVk();
+    /// Records GPU work of the direct decode (draws of a span, an inline fallback draw, a compute
+    /// dispatch) and asks the policy whether the tick may be handed over now (raster_signals.cpp).
+    void NoteGameVkIdleWork(u32 bine_units);
+    /// Work the direct decode has recorded in the current timeline tick (a submission elsewhere
+    /// resets it: see NoteGameVkIdleWork). Not the pending run: a pass change executes that run
+    /// into the scheduler's stream long before the submission.
+    u32 game_vk_idle_units = 0;
+    /// The unit count of the next driver probe; a busy answer never clears `game_vk_idle_units`,
+    /// it only moves this forward (half of BB_GAME_VK_IDLE_FLUSH_DRAWS).
+    u32 game_vk_idle_next_check = 0;
+    u64 game_vk_idle_units_tick = 0;
     u32 recorded_since_flush = 0;
     /// steady_clock nanoseconds of the last submission (written by both pipeline stages).
     std::atomic<s64> last_flush_ns{0};

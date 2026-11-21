@@ -1837,6 +1837,53 @@ bool IsReadyRangeBacked(VAddr addr, u64 size) noexcept {
     return BbLayer::GpuMemory::Get().IsRangeBackedForPageTable(addr, size);
 }
 
+bool AnyReadyRangeBacked(VAddr addr, u64 size) noexcept {
+    if (size == 0) {
+        return false;
+    }
+    if (!Available()) {
+        return true; // nothing to prove: keep the caller's conservative answer
+    }
+    State& s = *state;
+    if (const auto fn = s.test_backing_fn.load(std::memory_order_acquire); fn != nullptr) {
+        return fn(addr, size);
+    }
+    if (s.buffer_cache == nullptr || !VideoCore::BufferCache::LayerPagedActive()) {
+        return true;
+    }
+    // A Ready module reads guest memory only through the page table's window; a range outside it
+    // is not read by any Ready draw, resolved or not (`IsReadyRangeBacked`, the "all" predicate,
+    // would also be false for a range that only partly leaves the window: this one is the "any").
+    const VAddr window_end = Shader::PageTableBase + Shader::PageTableSpan;
+    if (addr >= window_end) {
+        return false;
+    }
+    // The part of the write inside the window (a write larger than the window keeps its inside
+    // part; clamping first also keeps `addr + size` from overflowing).
+    const VAddr start = std::max<VAddr>(addr, Shader::PageTableBase);
+    const VAddr end = addr + std::min<u64>(size, u64(window_end - addr));
+    if (start >= end) {
+        return false;
+    }
+    // The page table has one entry per GpuMemory block (not necessarily 64 KiB: the sparse
+    // buffer's alignment); a block's entry exists only when the whole block is a backed import,
+    // so asking "is this block backed" is exactly "can a Ready read land in it". No memo table
+    // here: the admission memo is keyed at 64 KiB, which the block shift may not be.
+    const u32 shift = BbLayer::GpuMemory::Get().BlockShift();
+    if (shift < 12 || shift > 24) {
+        return true; // an unexpected granularity: keep the old wait
+    }
+    const u64 block_size = u64{1} << shift;
+    const u64 first = start >> shift;
+    const u64 last = (end - 1) >> shift;
+    for (u64 block = first; block <= last; ++block) {
+        if (BbLayer::GpuMemory::Get().IsRangeBackedForPageTable(block << shift, block_size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool StageRootsBacked(u16 root_ptr_mask, std::span<const u32> ud,
                       std::span<const u32> root_read_bytes) noexcept {
     if (!Available()) {

@@ -3,6 +3,7 @@
 #include "render/v2_ready_reads.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -133,9 +134,23 @@ struct State {
     std::atomic<u64> unknown_tick{0};
     // Statistics (per frame line).
     std::atomic<u64> checks{0}, waits{0}, wait_cycles{0}, resolved{0}, skipped{0}, unknown{0},
-        lost{0}, vsharp{0}, worker{0}, probe_ok{0}, probe_bad{0};
+        lost{0}, vsharp{0}, worker{0}, probe_ok{0}, probe_bad{0}, unknown_skipped{0};
+    /// Per-branch why a draw's reads could not be bounded (Unbounded).
+    std::array<std::atomic<u64>, 6> unbounded{};
     u32 logged = 0;
 };
+
+/// Why NoteEntry could not bound a draw's reads (diagnostics: the first branch that failed).
+enum class Unbounded : u32 {
+    Stage,      ///< a stage the Ready read enumeration does not know
+    Root,       ///< an SRT root pointer or length missing from the user data
+    Constants,  ///< a constants descriptor's root missing
+    Resolve,    ///< a storage V# the bind tables could not resolve
+    Large,      ///< a storage range above MaxRangeBytes
+    VertexPull, ///< BB_V2_READY_VERTEX_PULL could not bound a pulled attribute
+    Count,
+};
+static_assert(u32(Unbounded::Count) == 6);
 
 State& GetState() {
     static State* state = new State;
@@ -148,11 +163,18 @@ void RaiseUnknown(State& s, u64 tick) {
     }
 }
 
+/// Counts one unresolvable read and returns false (NoteEntry's failure).
+bool NoteUnbounded(State& s, Unbounded why) {
+    s.unbounded[u32(why)].fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 /// Notes one draw's reads: the SRT roots its S_LOADs read (bounded by V2Ready::RootSpans at
 /// compile time) and the raw V# buffers of its plan, resolved from the same user data and tables
 /// the GPU will read. False when a read cannot be bounded. `probe` is the last range noted (the
 /// self-check looks it up again), `sharp` says a V# buffer was among them.
-bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
+bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
+    Ranges& ranges = s.ranges;
     for (const auto* stage : e.pipeline->GetStages()) {
         if (!stage) {
             continue;
@@ -176,7 +198,7 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
             ud = e.aux_ud[2];
             break;
         default:
-            return false;
+            return NoteUnbounded(s, Unbounded::Stage);
         }
         const u32 st = u32(stage->sw_stage);
         const auto& summary = e.pipeline->GetV2StageSummary(st);
@@ -190,7 +212,7 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
                                        root < summary.pending_read_bytes.size()
                                            ? summary.pending_read_bytes[root] : 0u);
             if (root + 1 >= ud.size() || bytes == 0) {
-                return false;
+                return NoteUnbounded(s, Unbounded::Root);
             }
             const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
             if (address != 0) {
@@ -202,7 +224,7 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
             if (desc.kind == ShaderV2::DescriptorKind::Constants) {
                 const u32 root = desc.source[0];
                 if (root + 1 >= ud.size()) {
-                    return false;
+                    return NoteUnbounded(s, Unbounded::Constants);
                 }
                 const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
                 const u64 bytes = u64(desc.immediate[0]) + u64(desc.dwords) * 4;
@@ -217,7 +239,7 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
             }
             std::array<u32, 8> words{};
             if (desc.dwords < 3 || !V2BindTables::Resolve(desc, ud, words)) {
-                return false;
+                return NoteUnbounded(s, Unbounded::Resolve);
             }
             // As the module computes it (ReadyLoad): a 40-bit base, Gcn::Buffer::GetSize.
             const VAddr base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
@@ -227,7 +249,7 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
                 continue;
             }
             if (size > MaxRangeBytes) {
-                return false;
+                return NoteUnbounded(s, Unbounded::Large);
             }
             ranges.Note(base, size, e.tick);
             probe = base;
@@ -238,7 +260,7 @@ bool NoteEntry(Ranges& ranges, const Entry& e, VAddr& probe, bool& sharp) {
         if (vertex && !V2VertexPull::NoteReads(*e.pipeline, ud, [&](VAddr address, u64 bytes) {
                 ranges.Note(address, bytes, e.tick);
             })) {
-            return false;
+            return NoteUnbounded(s, Unbounded::VertexPull);
         }
     }
     return true;
@@ -367,6 +389,11 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
 
 u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
     State& s = GetState();
+    static const bool unknown_scoped = bb_env_on("BB_READY_UNKNOWN_SCOPED");
+    // Whether an unresolved draw could read this write at all: outside the page table's window
+    // (or a window whose blocks are not backed) no Ready module reaches the bytes. Asked before
+    // the range lock: the page-table lookup takes its own locks.
+    const bool unknown_applies = !unknown_scoped || V2Ready::AnyReadyRangeBacked(address, size);
     // The driver ioctl (throttled) and the tick stay out of the lock over the range table: a
     // `done` read a moment early only makes the lookup more conservative.
     auto* semaphore = scheduler.GetWorkSemaphore();
@@ -394,7 +421,7 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
         s.resolved.fetch_add(1, std::memory_order_relaxed);
         VAddr last = 0;
         bool sharp = false;
-        if (!NoteEntry(s.ranges, e, last, sharp)) {
+        if (!NoteEntry(s, e, last, sharp)) {
             s.unknown.fetch_add(1, std::memory_order_relaxed);
             RaiseUnknown(s, e.tick);
         } else {
@@ -409,7 +436,16 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
     }
     u64 newest = s.ranges.Newest(address, size, done);
     if (const u64 unknown = s.unknown_tick.load(std::memory_order_relaxed); unknown > done) {
-        newest = std::max(newest, unknown);
+        // BB_READY_UNKNOWN_SCOPED: an unresolved draw's reads are unknown, not everywhere: the
+        // module still reads guest memory only through the Ready page table. A CPU fallback write
+        // outside that window (flexible RAM, labels, counters) is read by no Ready draw - not even
+        // an unresolved one - so waiting for it only drains the GPU (in D1 one such write a frame
+        // stalled bb:GpuComm for 40-70 ms). Inside the window every write still waits.
+        if (unknown_applies) {
+            newest = std::max(newest, unknown);
+        } else {
+            s.unknown_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (ShaderV2::ReadyLog()) {
         // Self-check of the live table: a range just noted (a root or a V# buffer) must be found
@@ -544,6 +580,28 @@ void PrintSummary() {
                 (unsigned long long)requests.tasks.load(std::memory_order_relaxed),
                 (unsigned long long)requests.flushes.load(std::memory_order_relaxed),
                 (unsigned long long)requests.watchdogs.load(std::memory_order_relaxed));
+    const u64 unknown_skipped = s.unknown_skipped.exchange(0, std::memory_order_relaxed);
+    const auto reason = [&s](Unbounded why) {
+        return s.unbounded[u32(why)].exchange(0, std::memory_order_relaxed);
+    };
+    const u64 reasons[] = {reason(Unbounded::Stage), reason(Unbounded::Root),
+                           reason(Unbounded::Constants), reason(Unbounded::Resolve),
+                           reason(Unbounded::Large), reason(Unbounded::VertexPull)};
+    u64 reason_sum = 0;
+    for (const u64 n : reasons) {
+        reason_sum += n;
+    }
+    if (reason_sum != 0 || unknown_skipped != 0) {
+        // The branch that made a draw unbounded (a diagnostic of the fallback draws in D1) and
+        // the writes BB_READY_UNKNOWN_SCOPED spared because no Ready read can reach them.
+        std::printf("Ready CPU-write unbounded draws by reason: stage %llu, root %llu, constants "
+                    "%llu, resolve %llu, large %llu, vertex-pull %llu; unknown writes skipped "
+                    "(not Ready-readable) %llu\n",
+                    (unsigned long long)reasons[0], (unsigned long long)reasons[1],
+                    (unsigned long long)reasons[2], (unsigned long long)reasons[3],
+                    (unsigned long long)reasons[4], (unsigned long long)reasons[5],
+                    (unsigned long long)unknown_skipped);
+    }
 }
 
 } // namespace Vulkan::V2ReadyReads

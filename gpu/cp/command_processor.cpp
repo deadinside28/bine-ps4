@@ -40,6 +40,7 @@
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
 #include "render/vk_breadcrumbs.h"
 #include "render/vk_submit_sync.h"
@@ -648,6 +649,12 @@ void CommandProcessor::AfterBatch() {
             return;
         }
         rasterizer->SignalAfterGpu([this, generation] { SignalGpuIdle(generation); });
+        if (Vulkan::GameVkIdleFlushEnabled() && Vulkan::GameVkDirect::Enabled()) {
+            // BB_GAME_VK_IDLE_FLUSH: the D1 counterpart of the pipe-signals branch above. Without
+            // it the signals wait for BB_HONEST_IDLE_US (200 us) of an idle command thread while
+            // the GPU already has nothing to run. D1 only: a direct run off keeps the old path.
+            rasterizer->SubmitForSignals(); // at once if the GPU has run dry
+        }
         return;
     }
     bool idle;

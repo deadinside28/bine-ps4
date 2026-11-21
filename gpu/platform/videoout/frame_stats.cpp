@@ -766,6 +766,16 @@ void PrintGuestSide(double window, u32 frames) {
         std::printf("Stream submit: %.1f submissions/frame sent mid-decode (GPU idle)\n",
                     stream / double(frames));
     }
+    if (const u64 idle = BbStats::game_vk_idle_flushes.exchange(0);
+        idle != 0 || BbStats::game_vk_idle_checks.load(std::memory_order_relaxed) != 0) {
+        const u64 caps = BbStats::game_vk_idle_caps.exchange(0);
+        const u64 checks = BbStats::game_vk_idle_checks.exchange(0);
+        const u64 busy = BbStats::game_vk_idle_busy.exchange(0);
+        std::printf("Game VK idle flush: %.1f submissions/frame sent mid-DCB (GPU idle) + %.1f at "
+                    "the cap; %.1f checks/frame, %.1f%% found the GPU busy\n",
+                    idle / double(frames), caps / double(frames), checks / double(frames),
+                    checks != 0 ? 100.0 * double(busy) / double(checks) : 0.0);
+    }
     uint64_t sleeps = 0, sleep_ns = 0;
     runtime_sleep_stats(&sleeps, &sleep_ns);
     if (sleeps != 0 && frames != 0) {
