@@ -910,9 +910,10 @@ void FrameGeneration::InterpolateAsync(vk::Image color, u64 id, bool reset) {
         copy(color, color_copy, w, h);
         copy(motion, motion_copy, rw, rh);
     });
-    // The frame goes out now; the interpolation waits for it on the compute queue.
-    job.graphics_tick = scheduler.CurrentTick();
-    scheduler.Flush();
+    // The frame goes out now; the interpolation waits for it on the compute queue. The tick is
+    // the one the submission actually signals: another producer may take one between a sampled
+    // CurrentTick() and the Flush.
+    job.graphics_tick = scheduler.Flush();
     {
         std::scoped_lock lock{job_mutex};
         job.value = ++compute_issued;

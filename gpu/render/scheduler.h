@@ -29,6 +29,7 @@
 #include "common/unique_function.h"
 #include "render/dynamic_state.h"
 #include "render/record_chunk.h"
+#include "render/submit_order.h"
 #include "render/vk_breadcrumbs.h"
 #include "render/vk_game_secondaries.h"
 #include "vulkan/command_pool.h"
@@ -100,6 +101,9 @@ struct SubmitInfo {
     /// Low latency (render/vk_low_latency): the frame this submission draws or presents, for
     /// the driver (VK_NV_low_latency2); 0: none. The draw scheduler fills it in itself.
     u64 present_id = 0;
+    /// The tick of this scheduler's timeline the submission signals. Set before the submit
+    /// callback runs, so the callback (sparse binds) can tell which submission it goes out with.
+    u64 scheduler_tick = 0;
     /// Queue operations that go out right before the submission, in queue order (sparse
     /// binds): with BB_ASYNC_SUBMIT the submission itself goes out later, on a recording thread.
     std::vector<std::function<void()>> before_submit;
@@ -135,9 +139,11 @@ public:
     }
 
     /// Submits what was recorded (it signals the current tick, with `info`'s waits and
-    /// signals); the next commands belong to the next tick.
-    void Flush(SubmitInfo& bine_info);
-    void Flush();
+    /// signals); the next commands belong to the next tick. Returns the tick the submission
+    /// signals: with another producer taking ticks (BB_SUBMIT_ORDER, and always possible
+    /// without it), CurrentTick() read before the call may name someone else's submission.
+    u64 Flush(SubmitInfo& bine_info);
+    u64 Flush();
 
     /// Submits and waits until the GPU has run it.
     void Finish();
@@ -374,13 +380,8 @@ public:
     /// Waits until the submission signalling `tick` is in the queue. Another thread's
     /// submission waiting for the tick on the same queue must not go first (BB_ASYNC_SUBMIT
     /// submits from the recording threads): the queue would wait for a later submission.
-    void WaitSubmitted(u64 bine_tick) {
-        u64 bine_submitted = submitted_tick.load(std::memory_order_acquire);
-        while (bine_submitted < bine_tick) {
-            submitted_tick.wait(bine_submitted, std::memory_order_acquire);
-            bine_submitted = submitted_tick.load(std::memory_order_acquire);
-        }
-    }
+    /// BB_TICK_WAIT_WATCHDOG: in a wait that does not end, prints the ticks every 5 s.
+    void WaitSubmitted(u64 bine_tick);
 
     /// WaitSubmitted for a thread that must not submit itself: its Record would go into the
     /// sequencer's chunk while stage B records into it (reserved for the recording side). Waits
@@ -840,8 +841,8 @@ private:
     void AllocateWorkerCommandBuffers();
     SubmissionBatch* AcquireBatch();
     /// BB_ASYNC_SUBMIT: hands the submission to the recording threads (it goes out once its
-    /// segments are recorded) instead of waiting for them here.
-    void SubmitAsync(SubmitInfo& bine_info);
+    /// segments are recorded) instead of waiting for them here. Returns the tick it signals.
+    u64 SubmitAsync(SubmitInfo& bine_info);
 
     /// Runs the DeferToSubmission callbacks whose batch is covered by `bine_batch_seq`.
     void RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick);
@@ -949,7 +950,8 @@ private:
 
     void RecorderThread(std::stop_token bine_stoken, u32 bine_index);
 
-    void SubmitExecution(SubmitInfo& bine_info);
+    /// Submits the recorded commands; both return the tick the submission signals.
+    u64 SubmitExecution(SubmitInfo& bine_info);
 
     void PriorityOpsThread(std::stop_token bine_stop);
     /// Submits `cmdbufs` with `info`'s waits and signals (submit_mutex held).
@@ -957,6 +959,8 @@ private:
 
 private:
     const Instance& instance;
+    /// BB_SUBMIT_ORDER: one producer at a time from its tick to its ordered submission.
+    SubmitOrderGate submit_order;
     u32 crumb_stream = 0; ///< GPU breadcrumbs (vk_breadcrumbs.h)
     Semaphore work_semaphore;
     CommandPool command_pool;
@@ -1004,10 +1008,16 @@ private:
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
     /// The last tick handed to the queue (WaitSubmitted) and the waiters of WaitSubmittedNoSubmit.
+    /// Several producers post submissions in the order they took their ticks (BB_SUBMIT_ORDER);
+    /// their ordered tasks still run one at a time, but the watermark only ever rises: a lower
+    /// NoteSubmitted (a task ordered before one already noted) must not take WaitSubmitted back.
     void NoteSubmitted(u64 bine_tick) noexcept {
         {
             std::scoped_lock lk{submitted_cv_mutex};
-            submitted_tick.store(bine_tick, std::memory_order_release);
+            const u64 noted = submitted_tick.load(std::memory_order_relaxed);
+            if (noted < bine_tick) {
+                submitted_tick.store(bine_tick, std::memory_order_release);
+            }
         }
         submitted_tick.notify_all();
         submitted_cv.notify_all();

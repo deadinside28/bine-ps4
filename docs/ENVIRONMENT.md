@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (378)
+## Tuning (379)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -395,6 +395,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_STREAM_SUBMIT_US` | =N (default 300, clamped to 50..1000000): microseconds of decoding without a submission before BB_STREAM_SUBMIT checks the GPU |
 | `BB_SUBMIT_AHEAD` | =N (default 2): a frame's first submissions go straight to the GPU |
 | `BB_SUBMIT_LOCK` | =frame: a frame's last submission decoded under the lock |
+| `BB_SUBMIT_ORDER` | =1: a timeline tick, the submit callback and the ordered submission that signals it under one lock (two producers otherwise may enqueue their submissions in the other order than they took their ticks: the queue signals a lower value after a higher one) |
 | `BB_SUBM_CONSTS` | =1: small read-only constants are not copied into the constant ring but read in place until the submission's EOP (integrated GPUs, needs BB_LAYER_MEMORY; old binder only); =shadow: the copy stays, a sample of the copied bytes is compared against guest memory at bind time and at the submission's EOP, summary every 5 s; default 0 |
 | `BB_SWAPCHAIN_IMAGES` | =N: swapchain images |
 | `BB_TEXTURE_HELPER` | =0 / 1: spinning texture helper thread (default: with cores to spare) |
@@ -502,7 +503,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (405)
+## Diagnostics (407)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -834,10 +835,12 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_STALL_THREADS` | =0: a stall report covers the command thread only |
 | `BB_STREAM_STATS` | =1: what a frame streams |
 | `BB_SUBMIT_PROFILE` | =1: every 5 s, CommandProcessor::SubmitGfx's wall time on the submitting thread (steady_clock, includes waits) by site (DCB copy + submitted-copy inspection, draw-prep build, BB_GAME_ASYNC scan, BB_GAME_VK_DIRECT tail, Ready admission, record fold, submission order lock and queue) in us per submission and ms/s; off by default |
+| `BB_SUBMIT_WAITS` | =1: a ring of the last 256 queue submissions (thread, tick, wait/signal semaphores with values), printed at a stall or device loss; checks for a timeline signal lower than one already submitted and for a wait whose signal is not in the queue yet |
 | `BB_SUBM_CONSTS_SAMPLE` | =N with BB_SUBM_CONSTS=shadow: every Nth small constant binding is sampled (default 4) |
 | `BB_TAA_DIAGNOSTICS` | set: TAA diagnostic image dumps |
 | `BB_TEST_VPAD` | =1 (tests): a virtual Xbox-like gamepad |
 | `BB_TICK_LOG` | set: ranges marked written by the GPU most often, per 5 s |
+| `BB_TICK_WAIT_WATCHDOG` | =1: waits for a submission/timeline value print the recording, submitted and GPU ticks every 5 s while they do not end |
 | `BB_TILE_BACK_LOG` | set: which shader a 'Tile back' line is for |
 | `BB_TIMELINE` | =file: a timeline of frames on their way to the GPU |
 | `BB_TIMELINE_START` | =seconds (default 30): BB_TIMELINE starts recording this late |

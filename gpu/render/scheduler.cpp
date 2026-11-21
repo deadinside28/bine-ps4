@@ -7,6 +7,7 @@
 #include "render/pass_mt.h"
 #include "render/pass_pool.h"
 #include "render/scheduler.h"
+#include "render/submit_waits.h"
 #include "render/v2_set_skip.h"
 #include "render/vk_game_secondaries.h"
 #include "render/vk_low_latency.h"
@@ -127,9 +128,11 @@ vk::CommandBuffer BeginCommandBuffer(CommandPool& pool) {
 } // namespace
 
 Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
-    : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+    : instance{instance}, submit_order{bb_env_on("BB_SUBMIT_ORDER") != 0},
+      work_semaphore{instance}, command_pool{instance, &work_semaphore} {
     crumb_stream = Breadcrumbs::NewStream(
         instance, threaded_recording ? "draws: game and presenter" : "presentation");
+    SubmitWaits::RegisterTimeline(work_semaphore.Handle(), threaded_recording ? "draw" : "present");
     // BB_VK_RECORD_THREAD=0 records on the calling thread.
     if (threaded_recording && !bb_env_off("BB_VK_RECORD_THREAD")) {
         S().record_chunk = AcquireChunk();
@@ -721,6 +724,43 @@ void Scheduler::WaitHostCopies() {
     BbCopy::WaitAsync();
 }
 
+void Scheduler::WaitSubmitted(u64 tick) {
+    u64 submitted = submitted_tick.load(std::memory_order_acquire);
+    if (submitted >= tick) {
+        return;
+    }
+    static const bool watchdog = bb_env_on("BB_TICK_WAIT_WATCHDOG") != 0;
+    if (!watchdog) {
+        while (submitted < tick) {
+            submitted_tick.wait(submitted, std::memory_order_acquire);
+            submitted = submitted_tick.load(std::memory_order_acquire);
+        }
+        return;
+    }
+    // BB_TICK_WAIT_WATCHDOG: the wait has no timeout (a timeout would let the caller's work
+    // overtake the queued submission); print what the ticks are instead, so a wait that never
+    // ends (an inverted or a lost submission) names itself.
+    std::unique_lock lk{submitted_cv_mutex};
+    const auto start = std::chrono::steady_clock::now();
+    auto next_report = start + std::chrono::seconds(5);
+    while ((submitted = submitted_tick.load(std::memory_order_acquire)) < tick) {
+        submitted_cv.wait_for(lk, std::chrono::seconds(1));
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_report) {
+            continue;
+        }
+        next_report = now + std::chrono::seconds(5);
+        work_semaphore.Refresh();
+        std::printf("GPU tick wait: submission %llu not handed to the queue after %lld s "
+                    "(recording %llu, handed to the queue %llu, GPU finished %llu)\n",
+                    (unsigned long long)tick,
+                    (long long)std::chrono::duration_cast<std::chrono::seconds>(now - start).count(),
+                    (unsigned long long)CurrentTick(), (unsigned long long)submitted,
+                    (unsigned long long)work_semaphore.KnownGpuTick());
+        std::fflush(stdout);
+    }
+}
+
 void Scheduler::KickRecording(bool force) {
     ProducerScope producer{*this, "KickRecording"};
     if (S().secondary) [[unlikely]] {
@@ -1285,7 +1325,7 @@ void Scheduler::RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick) {
     }
 }
 
-void Scheduler::Flush(SubmitInfo& info) {
+u64 Scheduler::Flush(SubmitInfo& info) {
     if (S().secondary) [[unlikely]] {
         // A submission cannot be recorded from inside the secondary: leave the capture first (the
         // caller's buffer is discarded by its owner) and let the submission be recorded on the
@@ -1294,7 +1334,7 @@ void Scheduler::Flush(SubmitInfo& info) {
         S().secondary_abort = true;
         (void)EndSecondary(S().render_state);
     }
-    SubmitExecution(info);
+    return SubmitExecution(info);
 }
 void Scheduler::PaceSubmitDepth() {
     static const u64 depth = [] {
@@ -1317,14 +1357,13 @@ void Scheduler::PaceSubmitDepth() {
     }
 }
 
-void Scheduler::Flush() {
+u64 Scheduler::Flush() {
     SubmitInfo info{};
-    Flush(info);
+    return Flush(info);
 }
 
 void Scheduler::Finish() {
-    const u64 tick = CurrentTick();
-    Flush();
+    const u64 tick = Flush();
     Wait(tick);
 }
 
@@ -1473,12 +1512,16 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
     for (auto& operation : info.before_submit) {
         operation();
     }
+    SubmitWaits::Record(renders_frames ? "draw" : "present", "QueueSubmit", info.scheduler_tick,
+                        info.wait_semas.data(), info.wait_ticks.data(), info.num_wait_semas,
+                        info.signal_semas.data(), info.signal_ticks.data(), info.num_signal_semas);
     vk::Result result;
     {
         BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
         result = instance.GetGraphicsQueue().submit2(submit, info.fence);
     }
     if (result == vk::Result::eErrorDeviceLost) {
+        SubmitWaits::Report("device lost at submit");
         Breadcrumbs::ReportDeviceLost("submit");
     }
     Check<"submit commands">(result);
@@ -1486,7 +1529,7 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
     recorded_submissions.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Scheduler::SubmitExecution(SubmitInfo& info) {
+u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     PaceSubmitDepth();
     if (tls_stream != nullptr) {
         static std::atomic<bool> reported{false};
@@ -1504,11 +1547,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         PassMt::FinishSubmission(); // the submission's last pass has no later boundary
     }
     if (async_submit) {
-        SubmitAsync(info);
-        return;
+        return SubmitAsync(info);
     }
     std::scoped_lock lk{submit_mutex};
     const u64 tick = work_semaphore.NextTick();
+    info.scheduler_tick = tick;
     if (on_submit) {
         on_submit(info);
     }
@@ -1563,10 +1606,18 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     CarryResume(false);
     PopPendingOperations();
+    return tick;
 }
 
-void Scheduler::SubmitAsync(SubmitInfo& info) {
+u64 Scheduler::SubmitAsync(SubmitInfo& info) {
+    // BB_SUBMIT_ORDER: the tick, the submit callback (sparse binds take their memory tick there),
+    // the ordered task and the batch that names the next submission's tick under one lock. Two
+    // producers otherwise enqueue in the other order than they took their ticks: the queue then
+    // signals a lower timeline value after a higher one, and a bindSparse may wait for a signal
+    // behind it.
+    std::unique_lock order_lock = submit_order.Lock();
     const u64 tick = work_semaphore.NextTick();
+    info.scheduler_tick = tick;
     if (on_submit) {
         BB_SECTION(SubmitCallback);
         on_submit(info);
@@ -1643,10 +1694,16 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         });
     }
     CarryResume(false);
+    // The batch (and so the next tick's "current" value) is named above; the deferred operations
+    // here may record (a job's binds) and must not hold another producer out of its submission.
+    if (order_lock.owns_lock()) {
+        order_lock.unlock();
+    }
     {
         BB_SECTION(SubmitPop);
         PopPendingOperations();
     }
+    return tick;
 }
 
 void Scheduler::PriorityOpsThread(std::stop_token stop) {

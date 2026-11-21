@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <thread>
 
 #include <limits>
 #include <x86intrin.h>
@@ -80,15 +81,42 @@ void Semaphore::Wait(u64 tick) {
         .pSemaphores = &handle,
         .pValues = &tick,
     };
+    // BB_TICK_WAIT_WATCHDOG: an eternal wait (an inverted or lost submission, a wait for a signal
+    // behind it in the same queue) prints what the ticks are instead of hanging silently.
+    static const bool watchdog = bb_env_on("BB_TICK_WAIT_WATCHDOG") != 0;
+    const u64 timeout = watchdog ? 1'000'000'000ull : std::numeric_limits<u64>::max();
+    const auto start = std::chrono::steady_clock::now();
+    auto next_report = start + std::chrono::seconds(5);
     for (;;) {
-        const vk::Result result =
-            instance.GetDevice().waitSemaphores(&wait, std::numeric_limits<u64>::max());
+        const vk::Result result = instance.GetDevice().waitSemaphores(&wait, timeout);
         if (result == vk::Result::eSuccess) {
             break;
         }
         if (result == vk::Result::eErrorDeviceLost) {
             Breadcrumbs::ReportDeviceLost("waiting for a submission");
             ASSERT_MSG(false, "Device lost while waiting for a submission");
+        }
+        if (!watchdog) {
+            continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_report) {
+            next_report = now + std::chrono::seconds(5);
+            std::printf("GPU timeline wait: tick %llu not reached after %lld s (recording %llu, GPU "
+                        "finished %llu, semaphore 0x%llx, wait result %s)\n",
+                        (unsigned long long)tick,
+                        (long long)std::chrono::duration_cast<std::chrono::seconds>(now - start)
+                            .count(),
+                        (unsigned long long)CurrentTick(),
+                        (unsigned long long)KnownGpuTick(),
+                        (unsigned long long)u64(static_cast<VkSemaphore>(handle)),
+                        vk::to_string(result).c_str());
+            std::fflush(stdout);
+        }
+        if (result != vk::Result::eTimeout) {
+            // Not a timeout and not a loss: the driver returned something else and a tight loop
+            // would spin on it.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
     // waitSemaphores proved the GPU passed `tick`, but Refresh may return without an ioctl (the

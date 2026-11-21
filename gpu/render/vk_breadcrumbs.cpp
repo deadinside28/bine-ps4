@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "render/vk_breadcrumbs.h"
+#include "render/submit_waits.h"
 #include "vulkan/instance.h"
 
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
@@ -353,6 +354,7 @@ void PrintDeviceFault() {
 } // namespace
 
 void ReportDeviceLost(const char* where) {
+    SubmitWaits::Report("device lost");
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
     static std::atomic<bool> done{false};
     if (!enabled && !fault_instance) {
