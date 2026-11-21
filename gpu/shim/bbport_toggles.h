@@ -227,6 +227,10 @@ inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
+/// BB_DRAW_STAT_SPANS: the draws a recorded Direct span executed (Rasterizer::Draw is not called
+/// for them, so BbStats::draws alone undercounts a D1 frame). The frame line prints its own
+/// us/draw when the flag is on; the classic counters stay untouched for comparable logs.
+inline std::atomic<std::uint64_t> span_draws{0};
 /// BB_SHADER_V2=on: the draws whose selected pipeline has a v2 stage (per-frame rate, frame stats).
 inline std::atomic<std::uint64_t> v2_draws{0};
 /// BB_FAST_DRAW_STATE: draws whose dynamic state was reused, the ones only its colour write

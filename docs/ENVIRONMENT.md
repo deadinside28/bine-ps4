@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (383)
+## Tuning (387)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -198,8 +198,12 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_ASYNC` | =0/off (default): nothing is published, stage A walks the tables itself; =1: the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) and the submission thread scans each command buffer, for stage A; =sub: the submission scan only (no GX walk, which cannot be reused while the SRT pages are untrapped); =verify: both, and stage A also walks the tables live and compares |
 | `BB_GAME_VK_DIRECT` | =1: the game's own GX threads record their draws into their own Vulkan secondaries (needs BB_V2_READY=1; BB_V2_GPU_FLAT_PREP, BB_V2_READY_FLAT_ROOTS, BB_V2_READY_TSHARP_INDEX and BB_V2_READY_VERTEX_PULL turn on with it unless set to 0); =verify: the GPU thread compares each span with its own register walk and draws it only when they agree |
 | `BB_GAME_VK_DIRECT_BATCH` | =1: batch consecutive same-pass BB_GAME_VK_DIRECT spans into one compute prep dispatch and one vkCmdExecuteCommands call (set to 0 to execute each span individually) |
+| `BB_GAME_VK_DIRECT_DELTA_FAST` | =1: finalize a span's register delta with reusable dense stamp arrays and an in-place sort instead of a vector copy and std::stable_sort (default: off) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT` | =0: dispatch coalesced prep chunks separately instead of packing a wave into a single slot-list compute dispatch (default: on) |
+| `BB_GAME_VK_DIRECT_PREP_NO_ZERO` | =1: skip the per-draw 384-byte memset of the prep input record; the arena is zeroed once at allocation and only the recorder writes a record (default: off) |
+| `BB_GAME_VK_DIRECT_PREP_REUSE` | =1: skip a repeated index-buffer bind and reuse a resolved index binding while the GPU memory source and mirror valid versions are unchanged (default: off) |
+| `BB_GAME_VK_DIRECT_RANGE_FAST` | =1: ObserveDcbRange's repeated-call fast path runs without the context lock; streams are owner-thread state and a submission only closes the build (default: off) |
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
@@ -507,7 +511,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (413)
+## Diagnostics (414)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -565,6 +569,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DRAW_BREADCRUMBS` | =1 (default 0): emit per-draw VK_AMD_buffer_marker breadcrumbs instead of pass-level and dispatch-level breadcrumbs |
 | `BB_DRAW_CENSUS` | =1: every 5 s, how many draws the previous frame already had and what differs, and stage B time by draws in a render pass (render/draw_census.h) |
 | `BB_DRAW_SPLIT` | =verify: check that the prepared draw binding context is unchanged by the record phase; prints mismatches every 5 s |
+| `BB_DRAW_STAT_SPANS` | =1: print the recorded-span draws and a us/draw corrected for them next to the classic Frame stats line (default: off) |
 | `BB_DRAW_WATCH` | =1: draws whose viewport, targets or textures differ from the previous frame's |
 | `BB_DRAW_WATCH_TEXTURES` | set: BB_DRAW_WATCH also lists bound textures |
 | `BB_DUMP_DIR` | =dir: where upscaler dumps go (default out/dump) |
@@ -642,7 +647,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
-| `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit) every 5 s |
+| `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit, and the game threads' walk/record/seed/hash/publish) every 5 s |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
 | `BB_GAME_VK_DIRECT_TICK_CHECK` | =1 (with BB_GAME_VK_DIRECT_SUBMIT_TICK=1; the recording tick of the old path is not a submitted one): assert that a recycled secondary's retirement tick is a submission already handed to the queue, and that a reused buffer's tick finished on the GPU (default: off) |
 | `BB_GARLIC_VRAM_RANGE` | =begin:end: VRAM copies only for guest addresses in that range |
@@ -986,7 +991,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (10)
+## Experimental (11)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -997,6 +1002,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |
 | `BB_GAME_VK_DIRECT_MOTION_KEY` | =1: include the pass constant motion_param in a span's environment: a span recorded with a stale UI-edge parameter does not execute or join a batch (default: off) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
+| `BB_GAME_VK_DIRECT_SEED_CACHE` | =1: a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |
 | `BB_GAME_VK_DIRECT_SUBMIT_INTERSECT` | =1: a guest submission closes another GX thread's open span when their address ranges intersect, not only when the span starts inside the submission (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =1: retire a flushed game span's secondary and prep chunks at the tick of the submission that actually carries their commands instead of the CurrentTick() read while recording them (default: off, the old tick) |

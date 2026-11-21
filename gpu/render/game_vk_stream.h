@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -294,6 +295,14 @@ struct DcbStream {
     /// Every snapshot-range word this stream has written at least once: a template's snapshot
     /// is seeded with these values instead of its own.
     std::vector<u32> written_snapshot_words{};
+    /// Bumped whenever something the template seed and its hashes depend on actually changed:
+    /// a snapshot-range word took another value or became known, a program address moved, or
+    /// the stream's known/written bookkeeping was reset. A draw that finds it unchanged reuses
+    /// the last seeded register file, its pipeline and its hashes instead of re-running Path B.
+    u64 seed_version = 0;
+    /// A process-wide unique id: the table may evict a stream and allocate another at the same
+    /// address, and a seed cache that only compares pointers would then accept a stale seed.
+    u64 serial = 0;
 
     void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr) noexcept {
         if (count == 0 || word >= Gcn::Regs::NumRegs) {
@@ -305,6 +314,10 @@ struct DcbStream {
             known[bit / 64] |= u64{1} << (bit % 64);
             if (!was_known && InSnapshotRanges(bit)) {
                 written_snapshot_words.push_back(bit);
+                // The first write of a word makes SnapshotMatchesWrittenStatics compare it
+                // from now on, and it moves the seed from the template's value to the shadow's
+                // even when the written value equals the default: invalidate the seed.
+                ++seed_version;
             }
             if (written != nullptr) {
                 written->push_back(bit);
@@ -499,6 +512,14 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
     return -1;
 }
 
+/// BB_GAME_VK_DIRECT_DELTA_FAST (off by default): finalize a span's register delta with reusable
+/// dense stamp arrays instead of a vector copy and std::stable_sort. The replayed state is
+/// identical (last write wins per word, ascending word order).
+inline bool DeltaFastEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_DELTA_FAST");
+    return on;
+}
+
 /// The register writes one open span must replay when the GPU thread skips its packets. Only
 /// writes up to the LAST accepted draw are committed: packets after it (or the writes of a
 /// rejected draw) are outside the span and the GPU thread walks them itself. Pure, so the
@@ -543,6 +564,11 @@ struct SpanDeltaTracker {
         committed_has_target_hint_reg = false;
     }
     void RecordWrite(u32 word, u32 value) {
+        // Every writer only names words inside the register file (MarkKnown bounds the packet
+        // words); a stray word is dropped here so both finalize paths see the same list.
+        if (word >= Gcn::Regs::NumRegs) {
+            return;
+        }
         pending_writes.emplace_back(word, value);
     }
     void NoteIndexBase(u64 value) noexcept {
@@ -584,23 +610,55 @@ struct SpanDeltaTracker {
         pending_has_target_hint_reg = false;
     }
     /// The span's replay state: committed writes with last-write-wins per word, in ascending
-    /// word order (deterministic: a stable sort keeps insertion order within one word).
+    /// word order (deterministic). BB_GAME_VK_DIRECT_DELTA_FAST dedupes through dense per-word
+    /// stamp/slot arrays and an in-place sort instead of a vector copy plus std::stable_sort
+    /// (which allocates a merge buffer and compares every write); the output is identical.
     void Finalize(std::vector<std::pair<u32, u32>>& out_delta, bool& out_has_index_base,
                   u64& out_index_base, bool& out_has_index_type, u32& out_index_type,
                   bool& out_has_num_instances, u32& out_num_instances,
-                  bool& out_has_target_hint_reg) const {
-        std::vector<std::pair<u32, u32>> ordered = committed_writes;
-        std::stable_sort(ordered.begin(), ordered.end(),
-                         [](const auto& a, const auto& b) { return a.first < b.first; });
+                  bool& out_has_target_hint_reg, bool fast = false) {
         out_delta.clear();
-        out_delta.reserve(ordered.size());
-        for (std::size_t i = 0; i < ordered.size();) {
-            std::size_t last = i;
-            while (last + 1 < ordered.size() && ordered[last + 1].first == ordered[i].first) {
-                ++last;
+        if (fast && !committed_writes.empty()) {
+            // A generation stamp keeps the dedupe allocation-free run after run: only the words
+            // the span actually wrote are touched, and the unique list is reused.
+            if (stamp_.size() != Gcn::Regs::NumRegs) {
+                stamp_.assign(Gcn::Regs::NumRegs, 0);
+                slot_.assign(Gcn::Regs::NumRegs, 0);
+                stamp_gen_ = 0;
             }
-            out_delta.push_back(ordered[last]);
-            i = last + 1;
+            if (++stamp_gen_ == 0) {
+                stamp_.assign(Gcn::Regs::NumRegs, 0);
+                stamp_gen_ = 1;
+            }
+            unique_.clear();
+            for (const auto& [word, value] : committed_writes) {
+                if (word >= Gcn::Regs::NumRegs) {
+                    continue;
+                }
+                if (stamp_[word] != stamp_gen_) {
+                    stamp_[word] = stamp_gen_;
+                    slot_[word] = u32(unique_.size());
+                    unique_.emplace_back(word, value);
+                } else {
+                    unique_[slot_[word]].second = value;
+                }
+            }
+            std::sort(unique_.begin(), unique_.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            out_delta.assign(unique_.begin(), unique_.end());
+        } else if (!committed_writes.empty()) {
+            std::vector<std::pair<u32, u32>> ordered = committed_writes;
+            std::stable_sort(ordered.begin(), ordered.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            out_delta.reserve(ordered.size());
+            for (std::size_t i = 0; i < ordered.size();) {
+                std::size_t last = i;
+                while (last + 1 < ordered.size() && ordered[last + 1].first == ordered[i].first) {
+                    ++last;
+                }
+                out_delta.push_back(ordered[last]);
+                i = last + 1;
+            }
         }
         out_has_index_base = committed_has_index_base;
         if (committed_has_index_base) {
@@ -616,6 +674,13 @@ struct SpanDeltaTracker {
         }
         out_has_target_hint_reg = committed_has_target_hint_reg;
     }
+
+    /// Scratch of the fast finalize: per-word generation and position, and the deduped list.
+    /// Heap-allocated on the first non-empty finalize; never freed by Clear().
+    std::vector<u32> stamp_{};
+    std::vector<u32> slot_{};
+    std::vector<std::pair<u32, u32>> unique_{};
+    u32 stamp_gen_ = 0;
 };
 
 /// Whether a continuing stream must reset: a fresh stream, a DCB reusing its buffer from a new
@@ -640,6 +705,7 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
     stream.last_formats_hash = 0;
     stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
+    ++stream.seed_version;
 }
 
 /// The same reset for a DCB chunk rollover inside one persistent context: the buffer moved to a
@@ -656,6 +722,7 @@ inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 
     stream.last_formats_hash = 0;
     stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
+    ++stream.seed_version;
 }
 
 inline void ExtendStreamEnd(DcbStream& stream, u64 endptr) noexcept {
@@ -744,9 +811,13 @@ private:
     }
 
     DcbStream* Create(u64 stream_key) noexcept {
+        // One process-wide counter: a seed cache held by another thread must never mistake a
+        // re-allocated stream for the one whose version it remembers.
+        static std::atomic<u64> next_serial{0};
         auto stream = std::make_unique<DcbStream>();
         stream->dcb = stream_key;
         stream->shadow.SetDefaults();
+        stream->serial = next_serial.fetch_add(1, std::memory_order_relaxed) + 1;
         stream->last_use = ++use_seq;
         streams.push_back(std::move(stream));
         return streams.back().get();

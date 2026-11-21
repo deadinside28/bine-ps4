@@ -473,6 +473,13 @@ void TestDirectory() {
     auto first = MakeEntry(vs_a, ps_a, 0xAA, 0xBB, 0x11, 0x21, 0x31, true);
     const GVK::PublishedPipeline* const first_raw = first.get();
     GVK::PublishPipeline(std::move(first));
+    const u64 generation_after_first = GVK::DirectoryGeneration();
+
+    // A publication that changes nothing is dropped and must not invalidate a seed cache.
+    auto duplicate = MakeEntry(vs_a, ps_a, 0xAA, 0xBB, 0x11, 0x21, 0x31, true);
+    GVK::PublishPipeline(std::move(duplicate));
+    Check(GVK::DirectoryGeneration() == generation_after_first,
+          "a dropped duplicate does not bump the directory generation");
 
     Check(GVK::FindPipeline(vs_a, ps_a, 0xAA) == first_raw, "the exact key finds its pipeline");
     Check(GVK::FindPipeline(vs_a, ps_a, 0xAC) == nullptr, "another static hash misses");
@@ -487,6 +494,8 @@ void TestDirectory() {
     const GVK::PublishedPipeline* const second_raw = second.get();
     GVK::PublishPipeline(std::move(second));
     const GVK::DirectoryCounters after_conflict = GVK::GetDirectoryCounters();
+    Check(GVK::DirectoryGeneration() > generation_after_first,
+          "a new template candidate bumps the directory generation");
     Check(after_conflict.ambiguous == before_conflict.ambiguous + 1,
           "a conflicting template marks the pair ambiguous");
     Check(GVK::FindTemplate(vs_a, ps_a, 0xBB) == nullptr,
@@ -1495,6 +1504,30 @@ void TestPipelineRegSnapshot() {
           "an unwritten static word is not compared");
 }
 
+/// The adaptive refresh (NoteDynamicMismatch) replaces the chosen variant without a publication
+/// through PublishPipeline: the seed cache's generation key must notice it as well.
+void TestDirectoryAdaptiveRefreshGeneration() {
+    GVK::Initialize();
+    constexpr u64 vs = 0x91000;
+    constexpr u64 ps = 0x92000;
+    auto entry = MakeEntry(vs, ps, 0xE1, 0xE2, 0xE3, 0xE4, 0xD1, true);
+    const GVK::PublishedPipeline* const raw = entry.get();
+    GVK::PublishPipeline(std::move(entry));
+    Check(GVK::FindPipeline(vs, ps, 0xE1) == raw, "the refresh test finds its entry");
+    const u64 generation = GVK::DirectoryGeneration();
+    Gcn::Regs live{};
+    live.SetDefaults();
+    live.blend_constants[0] = 0.5f; // a dynamic word inside the snapshot
+    const u64 live_hash = GVK::HashDynamicBaseState(live);
+    GVK::NoteDynamicMismatch(*raw, live, live_hash, 64);
+    Check(GVK::DirectoryGeneration() > generation,
+          "an adaptive refresh bumps the directory generation");
+    const GVK::PublishedPipeline* const refreshed = GVK::FindPipeline(vs, ps, 0xE1);
+    Check(refreshed != nullptr && refreshed != raw && refreshed->dynamic_base_hash == live_hash,
+          "the refreshed entry replaces the exact key");
+    GVK::Shutdown();
+}
+
 void TestDirectoryMultiVariant() {
     GVK::Initialize();
     constexpr u64 vs = 0x60000;
@@ -1580,6 +1613,118 @@ void TestSpanDeltaTracker() {
     Check(out.empty(), "an index base adds no raw register word to the delta");
     Check(has_index_base && index_base == 0x12C01E0210ull,
           "the full 40-bit index base survives without a 0xA1F9 write");
+}
+
+/// BB_GAME_VK_DIRECT_DELTA_FAST must reproduce the classic vector copy plus std::stable_sort
+/// exactly: one value per word (the last write), ascending word order, same flags.
+void TestSpanDeltaTrackerFastFinalize() {
+    const auto finalize = [](GVK::SpanDeltaTracker& delta, bool fast,
+                             std::vector<std::pair<u32, u32>>& out) {
+        bool has_index_base = false;
+        u64 index_base = 0;
+        bool has_index_type = false;
+        u32 index_type = 0;
+        bool has_num_instances = false;
+        u32 num_instances = 1;
+        bool has_target_hint_reg = false;
+        delta.Finalize(out, has_index_base, index_base, has_index_type, index_type,
+                       has_num_instances, num_instances, has_target_hint_reg, fast);
+    };
+
+    GVK::SpanDeltaTracker empty;
+    std::vector<std::pair<u32, u32>> fast_out;
+    std::vector<std::pair<u32, u32>> slow_out;
+    finalize(empty, true, fast_out);
+    Check(fast_out.empty(), "an empty tracker finalizes to nothing on the fast path");
+    finalize(empty, false, slow_out);
+    Check(fast_out == slow_out, "both finalize paths agree on an empty tracker");
+
+    // Duplicates in one commit and across commits, out of word order, plus the top word.
+    const std::array<std::pair<u32, u32>, 9> writes{{
+        {0xC242, 7},
+        {0xA1E0, 5},
+        {0xC242, 9},
+        {0xA000, 1},
+        {0xA1E0, 6},
+        {Gcn::Regs::NumRegs - 1, 0x5A5A},
+        {0xA000, 2},
+        {0xA205, 3},
+        {0xA1E0, 0x11},
+    }};
+    GVK::SpanDeltaTracker delta;
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+        delta.RecordWrite(writes[i].first, writes[i].second);
+        if (i == 4) {
+            delta.CommitDraw();
+        }
+    }
+    delta.CommitDraw();
+    finalize(delta, true, fast_out);
+    finalize(delta, false, slow_out);
+    Check(fast_out == slow_out, "the fast delta equals the stable-sort delta");
+    Check(fast_out.size() == 5 && fast_out.front().first == 0xA000 &&
+              fast_out.front().second == 2 && fast_out.back().first == Gcn::Regs::NumRegs - 1 &&
+              fast_out.back().second == 0x5A5A,
+          "the fast delta keeps last-write-wins in ascending word order");
+
+    // A word outside the register file is not a stream write: both paths must ignore it.
+    delta.RecordWrite(Gcn::Regs::NumRegs, 0xDEAD);
+    Check(delta.pending_writes.empty(), "an out-of-range register word is dropped");
+
+    // A second span must reuse the dense scratch without leaking the previous span's words
+    // (the generation stamp is the only thing that separates them).
+    delta.Clear();
+    delta.RecordWrite(0xA200, 0x77);
+    delta.RecordWrite(0xA1E0, 0x88);
+    delta.RecordWrite(0xA200, 0x99);
+    delta.CommitDraw();
+    finalize(delta, true, fast_out);
+    finalize(delta, true, fast_out);
+    finalize(delta, false, slow_out);
+    Check(fast_out == slow_out, "the reused fast scratch equals the stable-sort delta");
+    Check(fast_out.size() == 2 && fast_out[0].first == 0xA1E0 &&
+              fast_out[0].second == 0x88 && fast_out[1].first == 0xA200 &&
+              fast_out[1].second == 0x99,
+          "the reused fast scratch carries only the second span's words");
+
+    // A second finalize of a cleared tracker must not leak the previous span's words.
+    delta.Clear();
+    finalize(delta, true, fast_out);
+    Check(fast_out.empty(), "Clear empties the fast path's reuse scratch");
+}
+
+/// BB_GAME_VK_DIRECT_SEED_CACHE keys on the stream's seed_version: every input the template
+/// seed and its hashes depend on must bump it, and nothing else may.
+void TestDcbStreamSeedVersion() {
+    GVK::DcbStream stream;
+    Check(stream.seed_version == 0, "a fresh stream starts at version 0");
+    stream.MarkKnown(0xA200, 1); // DB_DEPTH_CONTROL: a snapshot word
+    Check(stream.seed_version == 1,
+          "the first write of a snapshot word invalidates the seed");
+    stream.MarkKnown(0xA200, 1);
+    Check(stream.seed_version == 1, "rewriting a known snapshot word keeps the seed");
+    stream.MarkKnown(0xA1F9, 2); // VGT_DMA_BASE_HI/VGT_DMA_BASE: per-draw, not snapshot words
+    Check(stream.seed_version == 1, "a per-draw word does not invalidate the seed");
+    Check(stream.Has(0xA1F9) && stream.Has(0xA1FA), "the per-draw words are known");
+    stream.MarkKnown(0xA1FB, 1); // an unknown, non-snapshot word
+    Check(stream.seed_version == 1, "an unknown non-snapshot word does not invalidate");
+    Check(stream.Has(0xA1FB), "the written word is known");
+
+    const u64 before_reset = stream.seed_version;
+    GVK::ResetStreamCursor(stream, 0x1000, 0x2000, 0x1010);
+    Check(stream.seed_version == before_reset + 1, "a stream reset invalidates the seed");
+    Check(stream.written_snapshot_words.empty() && !stream.Has(0xA200),
+          "the reset forgets the known and written snapshot words");
+    GVK::AdvanceStreamChunk(stream, 0x3000, 0x4000, 0x3010);
+    Check(stream.seed_version == before_reset + 2, "a chunk rollover invalidates the seed");
+
+    // The cache also holds the stream's identity: an evicted entry may be replaced at the same
+    // address, and only a unique serial tells the two apart.
+    GVK::DcbStreamTable table;
+    GVK::DcbStream* const first = table.Select(0x5000);
+    GVK::DcbStream* const second = table.Select(0x6000);
+    Check(first->serial != 0 && second->serial != 0 && first->serial != second->serial,
+          "created streams get unique serials");
 }
 
 /// The streaming digest the recorder folds in while it walks: an overwrite of the ring buffer
@@ -2519,11 +2664,14 @@ int main() {
     TestKnownState();
     TestPipelineRegSnapshot();
     TestDirectory();
+    TestDirectoryAdaptiveRefreshGeneration();
     TestDirectoryMultiVariant();
     TestPlanIdSentinel();
     TestSpanSlotChunks();
     TestDynamicBaseHashIgnoresInactiveState();
     TestSpanDeltaTracker();
+    TestSpanDeltaTrackerFastFinalize();
+    TestDcbStreamSeedVersion();
     TestTargetHintFlagTracking();
     TestDcbStreamsInterleave();
     TestPacketClassification();

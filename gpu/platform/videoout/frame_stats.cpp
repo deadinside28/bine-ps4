@@ -423,7 +423,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
     // GPU command thread CPU time per draw: comparable between builds even when the scene
     // (and so the frame rate) differs a little.
     static u64 window_draws = 0, window_gpu_us = 0, window_v2_draws = 0,
-               window_bindless_draws = 0, window_bindless_stable = 0;
+               window_bindless_draws = 0, window_bindless_stable = 0, window_span_draws = 0;
     static std::array<u64, sizeof(BbStats::v2_bindless_refusals) /
                                sizeof(BbStats::v2_bindless_refusals[0])>
         window_refusals{};
@@ -434,6 +434,15 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                                    ? double(gpu_us - window_gpu_us) / (all_draws - window_draws)
                                    : 0.0;
     const double draws_per_frame = frames ? double(all_draws - window_draws) / frames : 0.0;
+    // BB_DRAW_STAT_SPANS: a recorded span's draws never enter Rasterizer::Draw, so the classic
+    // us/draw denominator only names the fallback draws. The span line prints the real total.
+    static const bool span_stat = bb_env_on("BB_DRAW_STAT_SPANS");
+    const u64 all_span_draws = BbStats::span_draws.load(std::memory_order_relaxed);
+    const u64 span_window_draws = all_span_draws - window_span_draws;
+    const u64 total_window_draws = (all_draws - window_draws) + span_window_draws;
+    const double total_us_per_draw =
+        total_window_draws != 0 ? double(gpu_us - window_gpu_us) / double(total_window_draws)
+                                : 0.0;
     const double v2_draws_per_frame =
         frames ? double(all_v2_draws - window_v2_draws) / frames : 0.0;
     const u64 all_bindless_draws =
@@ -466,6 +475,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         refusal_total += refusal_delta[i];
     }
     window_draws = all_draws;
+    window_span_draws = all_span_draws;
     window_v2_draws = all_v2_draws;
     window_bindless_draws = all_bindless_draws;
     window_bindless_stable = all_bindless_stable;
@@ -503,6 +513,12 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                 BbStats::present_call_ns.exchange(0) / (window * 1e7),
                 frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
                 frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+    if (span_stat) {
+        std::printf("Frame span stats: %.0f span draws/frame, %.2f us/draw over all draws "
+                    "(%llu span draws in the window)\n",
+                    frames ? double(span_window_draws) / frames : 0.0, total_us_per_draw,
+                    static_cast<unsigned long long>(span_window_draws));
+    }
     // BB_V2_BINDLESS census: the v2 draws that did not reach set 1, by the pipeline's first
     // refusal reason. Counted in RecordDrawBindings, so a replacement draw is not counted.
     if (refusal_total != 0) {

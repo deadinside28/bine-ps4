@@ -594,6 +594,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.slot_chunks.clear();
             GameVkDirect::NoteSpanExecuted();
             GameVkDirect::NoteDynamicHit(*published, span.draws);
+            BbStats::span_draws.fetch_add(span.draws, std::memory_order_relaxed);
             NoteGameVkIdleWork(span.draws);
             return true;
         }
@@ -776,6 +777,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         ctx.clear_keep.clear();
         GameVkDirect::NoteSpanExecuted();
         GameVkDirect::NoteDynamicHit(*published, span.draws);
+        BbStats::span_draws.fetch_add(span.draws, std::memory_order_relaxed);
     };
     if (GameVkDirect::PreDispatchEnabled()) {
         // BB_GAME_VK_DIRECT_PREDISPATCH: the prep rows of this span may already be in the device
