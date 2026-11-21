@@ -25,10 +25,10 @@ namespace Vulkan::V2ReadyReads {
 /// GPU before every CPU command write while Ready is active (the coarse rule of eb04e8c).
 [[nodiscard]] bool RangesWanted();
 
-/// BB_READY_WAIT_PIPE=1: a trap write that finds the draw pipe busy (a draw committed but not
-/// recorded yet, so the read table cannot show whether it reads the range) asks for an ordered
-/// flush task, waits for it, and looks again, instead of lifting the trap and letting the store
-/// land under that draw.
+/// BB_READY_WAIT_PIPE (on by default, =0 disables): a trap write that finds the draw pipe busy
+/// (a draw committed but not recorded yet, so the read table cannot show whether it reads the
+/// range) asks for an ordered flush task, waits for it, and looks again, instead of lifting the
+/// trap and letting the store land under that draw.
 [[nodiscard]] bool PipeWaitWanted();
 
 /// BB_V2_READY_TRAP_TABLES diagnostic: a trap write found the draw pipe busy while it looked for
