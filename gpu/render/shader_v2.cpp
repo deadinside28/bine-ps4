@@ -805,9 +805,11 @@ u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
 
 bool ReadyWanted() {
     static const bool on = [] {
-        const char* value = bb_env("BB_V2_READY");
-        return bb_env_on("BB_V2_READY") ||
-            (value && (std::strcmp(value, "verify") == 0 || std::strcmp(value, "measure") == 0));
+        const BbEnvReadyMode mode = bb_env_ready_mode();
+        if (mode == BB_ENV_READY_FULL) {
+            std::printf("V2 ready: BB_V2_READY=full preset\n");
+        }
+        return mode != BB_ENV_READY_OFF;
     }();
     return on;
 }
@@ -825,10 +827,7 @@ bool ReadyImagesWanted() {
 }
 
 bool ReadyVerifyWanted() {
-    static const bool on = [] {
-        const char* value = bb_env("BB_V2_READY");
-        return value && std::strcmp(value, "verify") == 0;
-    }();
+    static const bool on = [] { return bb_env_ready_mode() == BB_ENV_READY_VERIFY; }();
     return on;
 }
 

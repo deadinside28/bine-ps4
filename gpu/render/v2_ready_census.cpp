@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "render/pipeline.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
@@ -172,10 +173,14 @@ struct ProgramDraw {
     /// BB_V2_READY_CENSUS: the ready_resource sub-class of each counted draw (only this reason
     /// fills these; the shares answer which resource property blocks the Ready subset).
     std::atomic<u64> detail_draws[u32(ShaderV2::ReadyResourceDetail::Count)];
+    /// BB_V2_READY_TRACE_UNADMITTED: for a gate_gnm_unadmitted draw, why BeginDraw found no slot.
+    std::atomic<u32> slot_misses[u32(BbGnmReady::SlotRefusal::Count)];
 };
 
 ProgramDraw g_program_draws[kProgramSets * kProgramWays];
 std::atomic<u64> g_program_dropped{0};
+/// Every gate_gnm_unadmitted draw by slot refusal (the programs' rows sum here).
+std::atomic<u32> g_slot_misses[u32(BbGnmReady::SlotRefusal::Count)];
 
 struct ChunkEntry {
     std::atomic<u64> key{0}; ///< chunk address + 1
@@ -247,17 +252,29 @@ const RegistryEntry* RegistryFind(u64 addr, u32 stage) noexcept {
 }
 
 void CountProgramDraw(u64 hash, u64 addr, u32 stage, ReadyRefusal reason, bool no_slot,
-                      u32 detail = 0) noexcept {
+                      u32 detail = 0, BbGnmReady::SlotRefusal slot = BbGnmReady::SlotRefusal::None,
+                      bool count_draw = true) noexcept {
     const u64 key = ProgramKey(hash, addr, stage, reason);
     const u32 first = u32(Mix64(key, 0x50524F47u) & (kProgramSets - 1)) * kProgramWays;
     const auto count = [&](ProgramDraw& p) {
-        p.draws.fetch_add(1, std::memory_order_relaxed);
-        (no_slot ? p.no_slot : p.with_slot).fetch_add(1, std::memory_order_relaxed);
-        p.reason.store(u32(reason), std::memory_order_relaxed);
-        if (reason == ReadyRefusal::ReadyResource &&
-            detail < u32(ShaderV2::ReadyResourceDetail::Count)) {
-            p.detail_draws[detail].fetch_add(1, std::memory_order_relaxed);
-            g_ready_detail_draws[detail].fetch_add(1, std::memory_order_relaxed);
+        if (count_draw) {
+            p.draws.fetch_add(1, std::memory_order_relaxed);
+            (no_slot ? p.no_slot : p.with_slot).fetch_add(1, std::memory_order_relaxed);
+            p.reason.store(u32(reason), std::memory_order_relaxed);
+            if (reason == ReadyRefusal::ReadyResource &&
+                detail < u32(ShaderV2::ReadyResourceDetail::Count)) {
+                p.detail_draws[detail].fetch_add(1, std::memory_order_relaxed);
+                g_ready_detail_draws[detail].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        // A slot miss names why the draw had no admitted slot; None is either the stage mismatch
+        // (the draw took a slot, the pipeline's stage state did not match one in it) or a plain
+        // pipeline cached with GateGnm before this draw's admission (the cached-pipeline hole the
+        // ready-path trace above names separately).
+        if (reason == ReadyRefusal::GateGnm && slot < BbGnmReady::SlotRefusal::Count &&
+            (count_draw ? slot != BbGnmReady::SlotRefusal::None : true)) {
+            p.slot_misses[u32(slot)].fetch_add(1, std::memory_order_relaxed);
+            g_slot_misses[u32(slot)].fetch_add(1, std::memory_order_relaxed);
         }
     };
     for (u32 way = 0; way < kProgramWays; ++way) {
@@ -495,6 +512,32 @@ void NoteNonReadyDraw(const Pipeline& pipeline, bool cp_admitted) {
                                              u64(info->sw_stage) + 0x9E37u));
         }
     }
+}
+
+void NoteGateGnmSlotRefusal(const Pipeline& pipeline, BbGnmReady::SlotRefusal refusal) {
+    if (!Enabled()) {
+        return;
+    }
+    const u32 stage_idx = pipeline.ReadyRefusalStage();
+    const auto stages = pipeline.GetStages();
+    const Shader::Info* info = nullptr;
+    if (stage_idx < stages.size() && stages[stage_idx] != nullptr) {
+        info = stages[stage_idx];
+    } else if (!stages.empty()) {
+        for (const Shader::Info* candidate : stages) {
+            if (candidate != nullptr) {
+                info = candidate;
+                break;
+            }
+        }
+    }
+    if (info == nullptr) {
+        return;
+    }
+    // count_draw=false: NoteNonReadyDraw owns the per-program draw counter (it runs on the draw
+    // pipe's post thread with the same program); this call only carries the stage-A refusal.
+    CountProgramDraw(info->pgm_hash, info->pgm_base, u32(info->sw_stage),
+                     ReadyRefusal::GateGnm, true, 0u, refusal, false);
 }
 
 void NoteNoStageHeader(u64 vs_addr, u64 ps_addr) {
@@ -791,6 +834,31 @@ void Report() {
     }
     std::printf("\n");
 
+    // BB_V2_READY_TRACE_UNADMITTED: for the gate_gnm_unadmitted draws, why BeginDraw had no slot
+    // (the fold's own refusal class, or which check of the published slot moved).
+    u32 slot_total = 0;
+    for (u32 i = 0; i < u32(BbGnmReady::SlotRefusal::Count); ++i) {
+        slot_total += g_slot_misses[i].load(std::memory_order_relaxed);
+    }
+    if (slot_total != 0) {
+        std::array<u32, u32(BbGnmReady::SlotRefusal::Count)> slot_order{};
+        for (u32 i = 0; i < slot_order.size(); ++i) slot_order[i] = i;
+        std::ranges::sort(slot_order, [](u32 a, u32 b) {
+            return g_slot_misses[a].load(std::memory_order_relaxed) >
+                   g_slot_misses[b].load(std::memory_order_relaxed);
+        });
+        std::printf("BbGnmReadyCensus gate_gnm slots (BB_V2_READY_TRACE_UNADMITTED):");
+        u32 shown_slots = 0;
+        for (u32 i : slot_order) {
+            const u32 n = g_slot_misses[i].load(std::memory_order_relaxed);
+            if (n == 0) break;
+            std::printf(" %s %u (%.1f%%);", BbGnmReady::SlotRefusalName(BbGnmReady::SlotRefusal(i)),
+                        n, pct(n, slot_total));
+            if (++shown_slots >= 10) break;
+        }
+        std::printf("\n");
+    }
+
     std::ranges::sort(order, [](u32 a, u32 b) {
         return g_cp_nocand_by_reason[a].load(std::memory_order_relaxed) >
                g_cp_nocand_by_reason[b].load(std::memory_order_relaxed);
@@ -831,6 +899,18 @@ void Report() {
                     ReasonName(reason),
                     e != nullptr && e->reason[0] != '\0' ? ": " : "",
                     e != nullptr ? e->reason : "");
+        if (reason == ReadyRefusal::GateGnm) {
+            std::printf("{");
+            bool any_slot = false;
+            for (u32 s = 0; s < u32(BbGnmReady::SlotRefusal::Count); ++s) {
+                const u32 n = p.slot_misses[s].load(std::memory_order_relaxed);
+                if (n == 0) continue;
+                std::printf("%s%s %u", any_slot ? ", " : "",
+                            BbGnmReady::SlotRefusalName(BbGnmReady::SlotRefusal(s)), n);
+                any_slot = true;
+            }
+            std::printf("%s};", any_slot ? "" : "no diagnostic (TRACE off)");
+        }
     }
     std::printf("\n");
 

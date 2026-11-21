@@ -67,6 +67,9 @@ static int name_has(const char *entry, size_t length, const char *part) {
 enum { BB_ENV_SETTING, BB_ENV_TUNING, BB_ENV_DEBUG, BB_ENV_INTERNAL, BB_ENV_BUILD,
        BB_ENV_EXPERIMENTAL };
 static void print_environment(void) {
+    /* BB_V2_READY=full expands into its switches here, before the list is read: the run's log
+     * then shows the whole set, and the explicitly set overrides next to it. */
+    bb_env_apply_ready_preset();
     static const struct { const char *name; int kind; } known[] = {
 #define BB_ENV(name, kind, text) {#name, BB_ENV_##kind},
 #include "../gpu/shim/bb_env_vars.def"

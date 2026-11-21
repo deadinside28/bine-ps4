@@ -311,13 +311,21 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     const bool ready_draw = pipeline && pipeline->UsesReady() && pipelined;
     ready_cpu.publish = ready_draw;
+    // BB_V2_READY_TRACE_UNADMITTED (diagnostic, default off). Read once per process.
+    static const bool trace_unadmitted = bb_env_on("BB_V2_READY_TRACE_UNADMITTED");
+    if (trace_unadmitted && pipeline != nullptr && !pipeline->UsesReady() &&
+        pipeline->ReadyRefusal() == ShaderV2::ReadyRefusal::GateGnm) {
+        // The selection ran inside the draw's ScopedDraw on this (stage A) thread: the admission
+        // refusal is thread-local here, while RecordBindings (the census' other call site) runs on
+        // the post thread and cannot see it.
+        V2ReadyCensus::NoteGateGnmSlotRefusal(*pipeline, BbGnmReady::LastSlotRefusal());
+    }
     if (ready_draw) {
         ready_cpu.Note(V2Ready::PhA_Slots, slots_ticks);
         ready_cpu.Note(V2Ready::PhA_Pipeline, pipeline_ticks);
         // BB_V2_READY_TRACE_UNADMITTED (diagnostic, default off): a Ready pipeline whose stages
         // read admitted images/samplers was selected for a draw the CP did not admit. That is the
         // gate hole the cached-pipeline paths can leave open.
-        static const bool trace_unadmitted = bb_env_on("BB_V2_READY_TRACE_UNADMITTED");
         if (trace_unadmitted) {
             bool needs_admission = false;
             for (const auto* stage : pipeline->GetStages()) {
