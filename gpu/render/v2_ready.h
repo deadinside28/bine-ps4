@@ -176,6 +176,11 @@ void NotePageTableUnmapped() noexcept;
 /// Checks whether `[addr, addr + size)` is inside `[PageTableBase, +PageTableSpan)` and backed
 /// by GPU-visible guest sources across its 64 KiB page-table blocks.
 [[nodiscard]] bool IsReadyRangeBacked(VAddr addr, u64 size) noexcept;
+/// True when at least one page-table block of `[addr, addr + size)` (the granularity is
+/// GpuMemory::BlockShift()) is backed: a Ready module (resolved or not) can read those bytes.
+/// False: no Ready read can land there. The complement of `IsReadyRangeBacked`, which requires
+/// every block of its range.
+[[nodiscard]] bool AnyReadyRangeBacked(VAddr addr, u64 size) noexcept;
 [[nodiscard]] bool StageRootsBacked(u16 root_ptr_mask, std::span<const u32> ud,
                                     std::span<const u32> root_read_bytes = {}) noexcept;
 [[nodiscard]] bool StageInlineBuffersBacked(

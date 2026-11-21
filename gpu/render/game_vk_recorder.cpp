@@ -1760,8 +1760,8 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
 }
 
 void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
-                     std::span<const SlotChunk> chunks) noexcept {
-    if (!SubmitTickEnabled()) {
+                     std::span<const SlotChunk> chunks, bool at_submission) noexcept {
+    if (!at_submission && !SubmitTickEnabled()) {
         // Old behaviour (default): the tick of the recording, not of the submission.
         const u64 tick = scheduler.CurrentTick();
         for (const SlotChunk& chunk : chunks) {

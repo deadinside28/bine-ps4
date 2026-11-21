@@ -191,6 +191,11 @@ inline std::atomic<std::uint64_t> idle_flushes{0};
 inline std::atomic<std::uint64_t> drain_flushes{0}; ///< submissions sent as the GPU reached the last one
 /// BB_STREAM_SUBMIT: submissions sent mid-decode as the GPU ran dry.
 inline std::atomic<std::uint64_t> stream_submits{0};
+/// BB_GAME_VK_IDLE_FLUSH: submissions sent mid-DCB from the game span path as the GPU ran dry,
+/// those started at the cap while the previous tick still ran, the checks that reached the draw
+/// threshold, and those that found the GPU still busy.
+inline std::atomic<std::uint64_t> game_vk_idle_flushes{0}, game_vk_idle_caps{0};
+inline std::atomic<std::uint64_t> game_vk_idle_checks{0}, game_vk_idle_busy{0};
 /// EOP fences with data: decoded, and their labels written (a growing gap: lost fences, guest leaks).
 inline std::atomic<std::uint64_t> eop_decoded{0}, eop_written{0}, gpu_labels{0};
 /// sceGnmAreSubmitsAllowed calls, and those that answered no (submission lock held).

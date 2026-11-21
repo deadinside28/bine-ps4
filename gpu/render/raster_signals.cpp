@@ -5,10 +5,12 @@
 
 #include "memory/chunk_epoch.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
+#include <algorithm>
 #include <fmt/format.h>
 #include "shim/bb_env.h"
 
 #include "bbport_free_check.h"
+#include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
 #include "render/submit_mutex.h"
@@ -498,6 +500,87 @@ void Rasterizer::FlushForIdleGpu() {
         return; // the GPU still has work: the submission ends as before
     }
     BbStats::idle_flushes.fetch_add(1, std::memory_order_relaxed);
+    Flush();
+}
+
+void Rasterizer::NoteGameVkIdleWork(u32 units) {
+    // BB_GAME_VK_IDLE_FLUSH: in BB_GAME_VK_DIRECT the spans are recorded into their own secondaries
+    // and executed on the GPU command thread; DrawRecord (and FlushForIdleGpu) never sees them.
+    // A long DCB then waits for the guest submission's end while the GPU runs dry (inFAMOUS on a
+    // Steam Deck: 20 submissions a frame instead of 40, the GPU idle half the time).
+    // Inline fallback draws and dispatches record into the same stream and count too: with the
+    // whole frame's geometry rejected they are what the decode spends its time on.
+    static const bool counts = GameVkIdleFlushCounts();
+    // The draw pipe (not used in a direct run, but a combination must not race) records on
+    // stage B; a secondary capture must not be ended by a submission from inside it either.
+    if (!counts || UseDrawPipe() || DrawPipe::InPassWorker() || scheduler.InSecondary()) {
+        return;
+    }
+    const u64 tick = scheduler.CurrentTick();
+    if (tick != game_vk_idle_units_tick) {
+        // A submission went out since the last unit: what it carried is not part of this tick.
+        game_vk_idle_units_tick = tick;
+        game_vk_idle_units = 0;
+        game_vk_idle_next_check = 0;
+    }
+    game_vk_idle_units = std::min<u32>(game_vk_idle_units + units, 1u << 20);
+    FlushForIdleGpuGameVk();
+}
+
+void Rasterizer::FlushForIdleGpuGameVk() {
+    static const bool enabled = GameVkIdleFlushCounts();
+    // With the draw pipe (BB_DRAW_PIPE=1 in a direct run) stage B records and submits by itself;
+    // a second producer here would only contend with it.
+    if (!enabled || UseDrawPipe()) {
+        return;
+    }
+    static const GameVkIdleFlushPolicy policy = GameVkIdleFlushConfig();
+    if (!policy.Active()) {
+        return; // BB_GAME_VK_IDLE_FLUSH_DRAWS=0: never
+    }
+    if (game_vk_idle_next_check == 0) {
+        game_vk_idle_next_check = policy.draws;
+    }
+    // Asking the driver is an ioctl (throttled internally too): probe once per half interval,
+    // whatever the span rate of the decode. A busy answer does not drop the accumulated volume.
+    if (game_vk_idle_units < game_vk_idle_next_check) {
+        return;
+    }
+    game_vk_idle_next_check = policy.RetryAt(game_vk_idle_units);
+    // The command processor's stream only: another thread's submission would order its work
+    // against this one's (FlushPendingGameVkSpans refuses those threads as well).
+    if (liverpool != nullptr &&
+        std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
+        return;
+    }
+    BbStats::game_vk_idle_checks.fetch_add(1, std::memory_order_relaxed);
+    const u64 tick = scheduler.CurrentTick();
+    if (scheduler.IsFree(tick - 1)) {
+        // The GPU has run dry: hand everything over now.
+        game_vk_idle_units = 0;
+        game_vk_idle_next_check = policy.draws;
+        BbStats::game_vk_idle_flushes.fetch_add(1, std::memory_order_relaxed);
+    } else if (tick >= 2 && policy.CapReached(game_vk_idle_units) &&
+               scheduler.IsFree(tick - 2)) {
+        // The previous tick still runs but the one before it is done: start a new, bounded tick
+        // instead of letting this one grow into a 40 ms submission (the GPU keeps 1-2 in flight).
+        game_vk_idle_units = 0;
+        game_vk_idle_next_check = policy.draws;
+        BbStats::game_vk_idle_caps.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        // The GPU still has work: the run goes out with the next submission as before, but the
+        // volume stays counted and the next probe comes half an interval later.
+        BbStats::game_vk_idle_busy.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Everything recorded since the last submission goes out, pending run or not (the run may
+    // already sit in the scheduler's stream after a pass change).
+    // The submission closes the run's pass, as every submission boundary does. The next span of
+    // the same attachments begins again from its own state: the colour clears the opening span
+    // consumed are gone from that state, and a pass that really asks for a clear must get one.
+    // Mixed passes and a carried occlusion scope go through the same suspend/resume the ordinary
+    // submission boundary already uses.
+    FlushPendingGameVkSpans(true);
     Flush();
 }
 

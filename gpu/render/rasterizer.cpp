@@ -407,7 +407,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 
 
 
-void Rasterizer::FlushPendingGameVkSpans() {
+void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     if (!pending_game_vk.active) {
         return;
     }
@@ -507,7 +507,7 @@ void Rasterizer::FlushPendingGameVkSpans() {
     }
     for (PendingGameVkSpan& span : batch.spans) {
         GameVkDirect::DeferSpanRetire(scheduler, span.owner, span.secondary_cmdbuf,
-                                      span.slot_chunks);
+                                      span.slot_chunks, retire_at_submission);
     }
     GameVkDirect::NoteBatchFlushed(u32(batch.spans.size()), batch.total_chunks, dispatch_count);
     GameVkDirect::RetireCompleted(scheduler);
@@ -594,6 +594,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.slot_chunks.clear();
             GameVkDirect::NoteSpanExecuted();
             GameVkDirect::NoteDynamicHit(*published, span.draws);
+            NoteGameVkIdleWork(span.draws);
             return true;
         }
         // A different pass, or a state the recorded secondaries cannot share: execute what is
@@ -803,6 +804,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             if (!GameVkDirect::BatchEnabled()) {
                 FlushPendingGameVkSpans();
             }
+            NoteGameVkIdleWork(span.draws);
             return true;
         }
         // Wave G14 diagnostics: which precondition of the branch above failed first. Only
@@ -882,6 +884,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (!GameVkDirect::BatchEnabled() || has_clear) {
         FlushPendingGameVkSpans();
     }
+    NoteGameVkIdleWork(span.draws);
     return true;
 }
 
@@ -932,6 +935,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // cannot hold, and the traps and uploads it consumes are what the inline replay needs.
         if (!scheduler.InSecondary()) {
             FlushForIdleGpu();
+            // BB_GAME_VK_IDLE_FLUSH: an inline (fallback) draw is GPU work of the direct decode,
+            // recorded in the same stream as the spans; it counts toward the D1 submission cap.
+            NoteGameVkIdleWork(1);
             buffer_cache.NewPacket();
         }
         if (DrawPipe::OnStageB()) {
