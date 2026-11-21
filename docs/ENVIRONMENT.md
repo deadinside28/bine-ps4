@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (377)
+## Tuning (378)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -326,6 +326,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_HOLES` | =1 (experiment): paged reads skip memory the game never wrote |
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
+| `BB_PASS_DB_CTL_FILTER` | =1 (default 0): a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change stay inside a span, while a rising clear bit or a changed copy/resummarize/decompress bit still breaks; =exp:N: on while experiment bit N (1<<N) is set, for an A/B inside one run (BB_EXPERIMENT_CYCLE) |
 | `BB_PASS_LIGHT_VERTEX` | =memo (with BB_PASS_LIGHT): when the light draw's packet carries no V#s (a packet-less pool pass), it reads them from the fetch shader's attributes, memoizes the vertex layout and reuses the previous draw's resolved streams while its V#s are byte-identical and the buffer memo still holds; =pull: Ready vertex modules load their fetch attributes themselves (V2VertexPull), so the light draw binds no vertex streams. =pull needs BB_V2_READY=1 and switches every Ready vertex module to the pulled form, not only the light draws. Default off: the full vertex resolution |
 | `BB_PASS_MT` | =0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
 | `BB_PASS_POOL_LOCK` | =0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet); =calls: the lock only around each call into the shared caches (BufferCache::PoolLock, the texture cache's lock), the workers record in parallel (experimental: without plan 2's conflict handling the frame may be wrong) |
@@ -738,7 +739,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PAGED_COPY_CROSSING` | =0 (tests): copy programs paged for size alone are not paged |
 | `BB_PAGED_VERIFY` | =1: verify every block a paged binding reads |
 | `BB_PARTIAL_TRACE` | set: partial image refreshes |
-| `BB_PASS_BREAK_TRACE` | =1: what ended each render pass |
+| `BB_PASS_BREAK_TRACE` | =1: what ended each render pass, and how many span breaks the BB_PASS_* filters prevented |
 | `BB_PASS_DUMP` | =addr[@WxH],scene-color0,scene-depth,...: rows of those render targets at each display pass (with BB_PASS_DUMP_TRIGGER) |
 | `BB_PASS_DUMP_AT` | =hex address: BB_PASS_DUMP's images also before the first draw into that target |
 | `BB_PASS_DUMP_STEP` | =N (default 8): BB_PASS_DUMP every Nth row |
