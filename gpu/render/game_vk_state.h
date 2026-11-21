@@ -110,7 +110,10 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
 
 /// Render-target and depth/stencil target identity: attachment base addresses and extents
 /// CB_TARGET_MASK/CB_SHADER_MASK select, depth/stencil addresses, the screen scissor and the
-/// colour/depth views. A command buffer that continues a pass may not change any of them.
+/// colour/depth views. A command buffer that continues a pass may not change the attachments it
+/// writes; CB_SHADER_MASK may still change the component/export mask of a draw that uses the same
+/// attachments (BB_PASS_DB_CTL_FILTER keeps such a change inside a span), which only makes this
+/// hash a weaker variant hint.
 [[nodiscard]] u64 HashInheritedPassState(const Gcn::Regs& regs) noexcept;
 
 /// Dynamic state the secondary emits itself (viewports, scissors, depth/stencil, blend

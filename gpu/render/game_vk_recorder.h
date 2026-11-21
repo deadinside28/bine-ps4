@@ -251,6 +251,11 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// enabled) no longer breaks a span (BB_GAME_VK_DIRECT_TMASK_SPAN; on unless set to 0). Needs
 /// the dynamic colour write mask, which is what lets a continuing secondary carry the change.
 [[nodiscard]] bool TmaskSpanEnabled() noexcept;
+/// Whether a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change no longer break a
+/// span, while a rising clear bit or a changed copy/resummarize/decompress bit still does
+/// (BB_PASS_DB_CTL_FILTER; off). =exp:N: on while experiment bit N (1ull << N) is set, for an A/B
+/// inside one run (BB_EXPERIMENT_CYCLE).
+[[nodiscard]] bool DbCtlFilterEnabled() noexcept;
 
 /// Whether a span's recorded pass constant `motion_param` is part of its environment key
 /// (BB_GAME_VK_DIRECT_MOTION_KEY; off by default): a span recorded with a stale UI-edge parameter
