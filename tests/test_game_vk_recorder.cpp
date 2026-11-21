@@ -2255,6 +2255,66 @@ void TestBreaksSpanSmartPassFiltering() {
           "an unknown render-control word breaks the span");
 }
 
+/// BB_PASS_DB_CTL_FILTER: a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change
+/// stay inside a span; a rising clear or a changed copy/resummarize/decompress bit still breaks.
+void TestBreaksSpanDbCtlFilter() {
+    GVK::DcbStream stream;
+    stream.shadow.SetDefaults();
+    stream.shadow.reg_array[0xA000] = 0x0000'0003; // depth + stencil clear
+    stream.shadow.reg_array[0xA08F] = 0x0000'00FF;
+    stream.MarkKnown(0xA000, 1);
+    stream.MarkKnown(0xA08F, 1);
+    const auto breaks = [&](u32 index, u32 value, bool db_ctl) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanForStream(stream, BbCp::Op::SetContextReg, body, 2, false, db_ctl);
+    };
+
+    Check(breaks(0x008F, 0x0000'000F, false),
+          "without the filter a shader mask change breaks the span");
+    Check(!breaks(0x008F, 0x0000'000F, true),
+          "a shader mask change keeps the span with the filter");
+    // A two-word packet: the unchanged CB_TARGET_MASK and the tolerated CB_SHADER_MASK change.
+    stream.shadow.reg_array[0xA08E] = 0x0000'000F;
+    stream.MarkKnown(0xA08E, 1);
+    const u32 multi[3] = {0x008E, 0x0000'000F, 0x0000'000F};
+    Check(!GVK::BreaksSpanForStream(stream, BbCp::Op::SetContextReg, multi, 3, false, true),
+          "a packet whose only change is the shader mask keeps the span");
+    Check(GVK::BreaksSpanForStream(stream, BbCp::Op::SetContextReg, multi, 3, false, false),
+          "the same packet without the filter breaks the span");
+
+    Check(breaks(0x0000, 0x0000'0001, false),
+          "without the filter a falling clear bit breaks the span");
+    Check(!breaks(0x0000, 0x0000'0001, true),
+          "dropping stencil_clear after the pass began keeps the span");
+    Check(!breaks(0x0000, 0x0000'0002, true), "dropping depth_clear keeps the span");
+    Check(!breaks(0x0000, 0x0000'0000, true), "dropping both clear bits keeps the span");
+    Check(!breaks(0x0000, 0x0000'0023, true),
+          "a compress-disable bit change keeps the span (the default filter ignores it too)");
+    Check(!breaks(0x0000, 0x0000'0083, true), "a copy-centroid bit change keeps the span");
+
+    stream.shadow.reg_array[0xA000] = 0x0000'0000;
+    Check(breaks(0x0000, 0x0000'0001, true), "a rising depth_clear bit breaks the span");
+    stream.shadow.reg_array[0xA000] = 0x0000'0002;
+    Check(breaks(0x0000, 0x0000'0001, true),
+          "a stencil_clear that rises while depth_clear falls is a new clear and breaks");
+    stream.shadow.reg_array[0xA000] = 0x0000'0004; // depth_copy
+    Check(breaks(0x0000, 0x0000'0008, true), "a copy-bit change breaks the span");
+    stream.shadow.reg_array[0xA000] = 0x0000'0000;
+    Check(breaks(0x0000, 0x0000'0010, true), "a resummarize change breaks the span");
+    Check(breaks(0x0000, 0x0000'0200, true), "a decompress change breaks the span");
+
+    const auto bucket = [&](u32 index, u32 value, bool db_ctl) {
+        const u32 body[2] = {index, value};
+        return GVK::BreaksSpanPassRangeBucket(stream, BbCp::Op::SetContextReg, body, 2, false,
+                                              db_ctl);
+    };
+    Check(bucket(0x008F, 0x0000'000F, true) == -1,
+          "a kept shader mask change names no break bucket");
+    stream.shadow.reg_array[0xA000] = 0x0000'0003;
+    Check(bucket(0x0000, 0x0000'0001, true) == -1,
+          "a falling clear bit names no break bucket");
+}
+
 /// The open pass's stored state loses only its clear flags and clear values: has_depth and
 /// has_stencil share their bytes with is_clear and must survive, as do views, layouts, extents.
 void TestNormalizeOpenRenderState() {
@@ -2489,6 +2549,7 @@ int main() {
     TestPrepArenaWithoutDevice();
     TestHashPacketDwordsAssociativity();
     TestBreaksSpanSmartPassFiltering();
+    TestBreaksSpanDbCtlFilter();
     TestNormalizeOpenRenderState();
     TestOpenPassClearNormMatchesLaterDraw();
     TestRecorderHooksWithoutDevice();
