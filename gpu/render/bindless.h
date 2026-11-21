@@ -55,6 +55,11 @@ void ReleaseSampler(vk::Sampler sampler);
 /// known to have reached (retired slots are reused between them).
 void NotifyTick(u64 tick);
 void NotifyGpuTick(u64 tick);
+/// BB_BINDLESS_READY_TICK (on by default, =0 disables): Ready draws also keep the retire tick
+/// current (RecordReadyBindings and PublishReadyResources call NotifyTick), and a view released
+/// after the GPU finished its last submission keeps its descriptor until Collect clears it past
+/// that tick.
+[[nodiscard]] bool ReadyTickWanted();
 /// Reads the timeline's progress and frees the slots the GPU passed (the presenter calls this
 /// once per frame; the read is the semaphore's throttled one).
 void PollGpu(Scheduler& scheduler);

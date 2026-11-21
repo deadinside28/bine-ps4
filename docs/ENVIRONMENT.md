@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (381)
+## Tuning (383)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -132,6 +132,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_AUTO_NOHIZ` | =0 (run.sh): no automatic RADV_DEBUG=nohiz on the GPUs that need it |
 | `BB_AVPLAYER_ASYNC_READY` | =1: movie StateReady on the controller thread, as before (crashed at 200+ FPS) |
 | `BB_BDA_DEDICATED_MB` | =N: buffers with GPU addresses get dedicated memory from N MiB |
+| `BB_BINDLESS_READY_TICK` | on by default since 2026-11-21, =0 disables (with BB_V2_READY): Ready draws also keep the bindless retire tick current (RecordReadyBindings and PublishReadyResources call NotifyTick), so a view or sampler released while the GPU is still behind retires at the recording tick instead of a frozen one and its set-1 slot is not handed out again until the GPU passes it; a guest view released by the deferred image cleanup keeps its descriptor until Collect clears it, and ReleaseExternalView invalidates the memos that cached its slot |
 | `BB_BIND_MEMO` | =0: every resource binding takes the full path (no memo) |
 | `BB_BIND_MEMO_FAST` | =0: a reading binding's in-place answer is reused only while the global CPU-change epoch holds (as before); =verify: same-frame in-place hits are checked against the full path (mismatches must be 0) |
 | `BB_BIND_MEMO_SLOTS` | =2^n: slots of the reading-binding memo per thread (default 32768) |
@@ -365,6 +366,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
 | `BB_READY_VALUE_REGISTRY` | =shadow (default off, with BB_V2_READY): the by-value T#/S# registry runs beside the command-processor admission scan and changes no decision; it derives each T#/S# Ready specialization from the resolved sharp words, caches it (growing, never evicting) together with the GPU registration memo keyed by table epoch/invalidation epoch/written-target generation/registration sequence, registers the CP's CB/DB render targets once per changed register signature, and prints hit rate, derivation mismatches, lookup cost and unique counts per window; off adds only cached-bool checks and no table work to the scan |
+| `BB_READY_WAIT_PIPE` | on by default since 2026-11-21, =0 disables (with BB_V2_READY_TRAP_TABLES): a trap write that finds the draw pipe busy (a draw committed but not recorded yet, so its reads are not in the table; this includes the case where the newest matching read found is an older draw the GPU already finished) asks the producer for an ordered flush task and waits for it before looking again and lifting the trap; =0 keeps the old early return that let the store land under a draw still being recorded |
 | `BB_REGS_FULL_RESET` | set: the whole register file reset, as before |
 | `BB_RENDER_RESOURCE_CACHE_MB` | =N (160: the game's own): the game's render resource cache size |
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
@@ -505,7 +507,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (412)
+## Diagnostics (413)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -522,6 +524,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_BDA_LOG` | set: GPU addresses of buffer sources, to place a GPUVM fault |
 | `BB_BIG_ALLOC_STACKS` | =1: call stacks of device memory allocations of 64 MiB and more |
 | `BB_BIG_BINDINGS` | =bytes: buffer bindings at least that large by shader and slot, every 10 s |
+| `BB_BINDLESS_TICK_CHECK` | =1 (diagnostic, default 0): counts (and prints the first few) bindless releases whose retire tick the GPU already passed, image and sampler separately, and of those the ones released while the port was still recording beyond the GPU; the frame line prints the window's counts. Confirms or refutes a frozen NotifyTick under BB_V2_READY (BB_BINDLESS_READY_TICK) |
 | `BB_BREADCRUMBS_STALL` | =1: on a stall, name the recorded command the GPU marker has not finished (it may not be submitted yet; needs BB_BREADCRUMBS) |
 | `BB_BREADCRUMB_READS` | =1 / 0: breadcrumbs of T# and V# reads everywhere / nowhere (default: NVIDIA only) |
 | `BB_BUFFER_STATS` | =1: how many frames behind the GPU is when a frame starts |
