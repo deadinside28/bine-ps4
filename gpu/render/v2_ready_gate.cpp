@@ -98,7 +98,9 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(ShaderV2::ReadyMotionWanted()) << 21) |
                       (u64(multistage) << 22) |
                       (u64(GpuFlatPrepUsable()) << 23) |
-                      (u64(ShaderV2::ReadyFormattedWanted()) << 24);
+                      (u64(ShaderV2::ReadyFormattedWanted()) << 24) |
+                      (u64(ShaderV2::ReadyTypedSpecWanted()) << 25) |
+                      (u64(ShaderV2::ReadyTypedHwWanted() && FlatRootsUsable()) << 26);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

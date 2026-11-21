@@ -172,7 +172,11 @@ bool Begin(Scheduler& scheduler, const Instance& instance,
     // The struct's pointers must name the recorder's own storage, not the caller's stack
     // (PipelineRenderingFormats::operator= rebinds them; said out loud for the AMD chain).
     recorder->formats.sample_counts.pColorAttachmentSamples = recorder->formats.color_samples.data();
-    recorder->rendering = recorder->formats.InheritanceRenderingInfo({});
+    // With mixed passes the primary carries CONTENTS_INLINE|CONTENTS_SECONDARY and this secondary
+    // must declare INLINE (VUID-vkCmdExecuteCommands-flags-06026); otherwise both are empty.
+    recorder->rendering = recorder->formats.InheritanceRenderingInfo(
+        scheduler.MixedPasses() ? vk::RenderingFlags{vk::RenderingFlagBits::eContentsInlineKHR}
+                                : vk::RenderingFlags{});
     recorder->inheritance = vk::CommandBufferInheritanceInfo{};
     recorder->inheritance.renderPass = nullptr;
     recorder->inheritance.pNext = &recorder->rendering;

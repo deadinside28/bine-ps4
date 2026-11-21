@@ -523,7 +523,8 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
     } else {
         auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuDrawRow*>(data);
         std::memset(row, 0, sizeof(*row));
-        V2Ready::BuildFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud, row->flat);
+        V2Ready::BuildFlatRow(buffer_cache, pipeline, push.vs_ud, push.ps_ud, row->flat,
+                              row->pull);
         row->vs_ud = push.vs_ud;
         row->ps_ud = push.ps_ud;
         row->image_index = push.image_index;

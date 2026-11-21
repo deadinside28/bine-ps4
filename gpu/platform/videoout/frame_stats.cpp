@@ -761,6 +761,10 @@ void PrintGuestSide(double window, u32 frames) {
                     "GPU reached the last one\n",
                     early / double(frames), draining / double(frames));
     }
+    if (const u64 stream = BbStats::stream_submits.exchange(0)) {
+        std::printf("Stream submit: %.1f submissions/frame sent mid-decode (GPU idle)\n",
+                    stream / double(frames));
+    }
     uint64_t sleeps = 0, sleep_ns = 0;
     runtime_sleep_stats(&sleeps, &sleep_ns);
     if (sleeps != 0 && frames != 0) {

@@ -44,6 +44,7 @@
 #include "bblayer_gpu_memory.h"
 #include "bblayer_write_traps.h"
 #include "layer/buffer_cache_layer_internal.h"
+#include "layer/layer_copyback_plan.h"
 
 namespace VideoCore {
 
@@ -117,6 +118,7 @@ void BufferCache::LayerPromote(const std::vector<u64>& blocks) {
         u64 run_first = ~0ULL, run_end = 0;
         for (u64 block = a; block < b; ++block) {
             if (Layer().AnyValid(block, block + 1) || LayerRecentlyDemoted(block, block + 1) ||
+                !LayerTrapArmable(block) ||
                 !(LayerEligible(block) || layer_watched.Contains(block, block + 1) ||
                   layer_edge_blocks.Contains(block, block + 1))) {
                 if (run_first != ~0ULL) {
@@ -472,11 +474,30 @@ u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
     memory_tracker->UnmarkRegionAsGpuModified(from, bytes);
     gpu_modified_ranges.Subtract(from, bytes);
     memory_tracker->MarkRegionAsCpuModified(from, bytes);
+    // (BB_LAYER_PROMOTE_ARM_FIRST, finding 1) The traps go on before the snapshot is copied: a
+    // CPU write between the copy's source and the traps being set was seen by neither (no trap,
+    // no announced write) and left a stale copy in VRAM that the GPU then read (garbage on
+    // textures and vertices).
+    static const bool arm_first = LayerPromoteArmFirstOn();
+    if (arm_first) {
+        LayerArmTraps(first, end);
+    }
     SynchronizeMemory(target, from, static_cast<u32>(bytes), false, false);
+    if (arm_first) {
+        // A write the traps saw while the copy was recorded or run: those blocks go back in
+        // place (their copy may hold the bytes from before the write) before anything binds it.
+        // An announced one (the upload queue) is re-uploaded into the copy instead.
+        LayerForgetGpuData();
+        LayerFlushUploads();
+        if (LayerHasPendingTraps()) {
+            LayerProcessTraps();
+        }
+    } else {
+        LayerArmTraps(first, end); // writes nobody announces send it back in place
+    }
     if (LayerVerifyOn()) {
         LayerVerifyForget(first, end); // a fresh copy: compared from its next binding
     }
-    LayerArmTraps(first, end); // writes nobody announces send it back in place
     // Paged bindings find the mirror (a merge moved its other blocks too). Not all of it: a
     // mirror of a GiB rewrote 16k entries for every run moved into it (160k in a frame).
     LayerRepublish(first, end);
@@ -541,34 +562,103 @@ u64 BufferCache::LayerGrowthStart(u64 lo, u64 hi) {
 
 static std::array<std::atomic<u64>, 8> layer_demoted_bytes{};
 
-void BufferCache::LayerDemote(u64 first, u64 end, bool copy_back, int reason) {
+void BufferCache::LayerDemote(u64 first, u64 end, bool copy_back, int reason, u32 since) {
     BbStats::Timer timer{BbStats::t_layer[2]};
+    static const bool copy_wait = LayerDemoteCopyWaitOn();
+    if (copy_wait) {
+        // A copy-back recorded for these blocks may still be on its way: finish it first (wait
+        // for a submitted copy). A demotion of a block whose copy is in flight would call it in
+        // place while that copy is still to run, and the copy could land after newer CPU data.
+        LayerFinishPendingDemotes();
+        if (BbLayer::DeferDemote(reason)) {
+            std::scoped_lock lk{layer_pending_demotes_mutex};
+            for (const auto& pending : layer_pending_demotes) {
+                if (pending.first < end && first < pending.end) {
+                    return; // still in flight: the block stays valid and trapped
+                }
+            }
+        }
+    }
     LayerForgetGpuData();
     std::vector<std::pair<u64, u64>> runs;
     Layer().ForEachValid(first, end, [&](u64 a, u64 b) { runs.emplace_back(a, b); });
     if (runs.empty()) {
         return;
     }
+    // (finding 2/5) Waiting for the copy-back needs its pieces marked apart: the demotion that
+    // waits must not drop the marks of what no buffer holds.
+    const bool split = LayerCopyBackSplitOn() || copy_wait;
     for (const auto& [a, b] : runs) {
         const VAddr from = a << block_shift;
         const u64 bytes = (b - a) << block_shift;
+        u64 copy_tick = 0, marked = 0, copied_bytes = 0;
         if (copy_back) {
             // What the GPU wrote in VRAM goes back into the game's memory first (each part from
             // the mirror holding it).
             ForEachValidPiece(Layer(), a, b, block_shift,
                               [&](const BbLayer::MemorySource& mirror, u64 pa, u64 pb) {
                 auto* buffer = static_cast<Buffer*>(mirror.owner);
+                // Collected first: a Subtract inside ForEachInRange would move the ranges walked.
+                std::vector<std::pair<VAddr, u64>> written;
                 gpu_modified_ranges.ForEachInRange(pa << block_shift, (pb - pa) << block_shift,
                                                    [&](VAddr w_from, VAddr w_to) {
-                    if (const auto target = LayerInPlace(w_from, w_to - w_from)) {
-                        const vk::BufferCopy copy{buffer->Offset(w_from), target->second,
-                                                  w_to - w_from};
-                        BbFreeCheck::NoteGpuWrite(w_from, w_to - w_from, 0,
-                                                  BbFreeCheck::MirrorCopyBack);
-                        runtime.CopyBuffer(buffer, target->first, std::span{&copy, 1});
-                    }
+                    written.emplace_back(w_from, w_to - w_from);
                 });
+                for (const auto& [w_from, w_bytes] : written) {
+                    marked += w_bytes;
+                    u64 tick = 0;
+                    copied_bytes +=
+                        LayerCopyBackRange(buffer, w_from, w_bytes, split, &tick, split);
+                    if (tick != 0) {
+                        copy_tick = std::max(copy_tick, tick);
+                    }
+                }
             });
+            // (BB_LAYER_DEMOTE_COPY_WAIT, finding 5) In place only once the copy-back has run: a
+            // CPU read (or a newer write the copy lands over) before that met the old bytes.
+            // Waiting on a submission this thread is still recording would submit half a frame:
+            // then the demotion is deferred, the block stays in VRAM, valid and trapped, and
+            // LayerMaintain finishes it once the copy has run (finding 2: the wait used to be a
+            // counter only in the standard path).
+            if (copy_wait && copy_tick != 0 && !scheduler.IsFree(copy_tick)) {
+                const u32 now_second = BbStats::coarse_second.load(std::memory_order_relaxed);
+                if (scheduler.IsSubmitted(copy_tick)) {
+                    scheduler.GetWorkSemaphore()->Wait(copy_tick);
+                } else if (BbLayer::DeferDemote(reason) &&
+                           (since == 0 || now_second - since < 5)) {
+                    {
+                        std::scoped_lock lk{layer_pending_demotes_mutex};
+                        layer_pending_demotes.push_back(
+                            {a, b, reason, copy_tick, since != 0 ? since : now_second});
+                    }
+                    // The fault that sent it back lifted the pages' protection; the block is not
+                    // in place yet, so its write trap goes on again (written meanwhile: another
+                    // hit, another demotion).
+                    LayerDisarmTraps(a, b, false);
+                    LayerArmTraps(a, b);
+                    continue;
+                } else {
+                    layer_copyback_unfinished.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        // (finding 1) A piece no buffer holds stays the GPU's only copy of those bytes. Where the
+        // caller needs the block in place at once (a written binding, a command write) it cannot
+        // stay in VRAM: those bytes are counted lost, never silently dropped. Else the run stays
+        // valid and trapped, and a later copy-back takes it (with BB_LAYER_COPYBACK_SPLIT alone
+        // too: splitting without waiting keeps the marks; the retry is a later copy-back).
+        // (finding 2) Only a split copy-back (BB_LAYER_COPYBACK_SPLIT, or the wait below that
+        // implies it) keeps what it could not take: with both flags off the old demotion (drop
+        // the marks and go in place) stays, as the flags' contract says.
+        const u64 kept = split && marked > copied_bytes ? marked - copied_bytes : 0;
+        if (kept != 0) {
+            if (BbLayer::DeferDemote(reason)) {
+                layer_copyback_kept_bytes.fetch_add(kept, std::memory_order_relaxed);
+                LayerDisarmTraps(a, b, false);
+                LayerArmTraps(a, b);
+                continue;
+            }
+            layer_copyback_lost_bytes.fetch_add(kept, std::memory_order_relaxed);
         }
         (void)from;
         (void)bytes;
@@ -607,11 +697,22 @@ void BufferCache::LayerDemote(u64 first, u64 end, bool copy_back, int reason) {
         }
         LayerRepublish(a, b); // paged bindings find them in place
         memory_tracker->UnmarkRegionAsGpuModified(from, bytes);
-        gpu_modified_ranges.Subtract(from, bytes);
+        // (finding 2) A split copy-back took away what it copied; what it could not copy (no
+        // buffer holds it) stays marked and counted, never silently dropped. A demotion that
+        // needs the block in place at once takes the rest (counted lost above).
+        if (!copy_back || !split || kept != 0) {
+            gpu_modified_ranges.Subtract(from, bytes);
+        }
     }
     // Mirrors left without valid blocks go once the GPU is past the commands recorded so far.
     for (const auto& mirror : Layer().MirrorsIn(first << block_shift, end << block_shift)) {
         if (Layer().AnyValid(mirror.base >> block_shift, (mirror.base + mirror.size) >> block_shift)) {
+            continue;
+        }
+        // (finding 1) Bytes the GPU wrote here and no copy-back could take yet: the mirror is
+        // their only copy, it stays until a later copy-back has them (never dropped with it).
+        // Only with a split copy-back: with the flags off the mirror goes as it always did.
+        if (split && gpu_modified_ranges.Intersects(mirror.base, mirror.size)) {
             continue;
         }
         Layer().RemoveMirror(mirror.base);
@@ -803,6 +904,7 @@ void BufferCache::LayerTrimMirrorPool(u64 keep) {
 }
 
 void BufferCache::LayerMaintain() {
+    LayerFinishPendingDemotes();
     LayerProcessTraps();
     // Pooled mirrors: all freed while VRAM is short, else those past the cap or a minute old.
     if (static u32 pool_second = 0;
@@ -1024,6 +1126,24 @@ void BufferCache::LayerMaintain() {
                     (unsigned long long)(layer_demoted_bytes[6].load() >> 20),
                     (unsigned long long)(layer_demoted_bytes[7].load() >> 20),
                     (unsigned long long)(layer_copied_back_bytes >> 20));
+        if (LayerCopyBackSplitOn() || LayerDemoteCopyWaitOn() || LayerCpuReadSyncOn()) {
+            static std::atomic<u64> pending_printed{0};
+            {
+                std::scoped_lock lk{layer_pending_demotes_mutex};
+                pending_printed.store(layer_pending_demotes.size(), std::memory_order_relaxed);
+            }
+            std::printf("Layer coherence: %llu KiB of GPU data kept marked (no buffer to copy it "
+                        "back), %llu KiB dropped for a block needed in place at once; %llu "
+                        "demotions not waited for an unsubmitted copy, %llu pending; CPU reads "
+                        "synced %llu KiB, %llu not (GPU writes unsubmitted)\n",
+                        (unsigned long long)(layer_copyback_kept_bytes.exchange(0) >> 10),
+                        (unsigned long long)(layer_copyback_lost_bytes.exchange(0) >> 10),
+                        (unsigned long long)layer_copyback_unfinished.exchange(0),
+                        (unsigned long long)pending_printed.load(std::memory_order_relaxed),
+                        (unsigned long long)(layer_cpu_read_sync_bytes.exchange(0) >> 10),
+                        (unsigned long long)layer_cpu_read_sync_stale.exchange(0));
+        }
+
         // What keeps blocks in place for good (until handed out again), and the loaded data the
         // module has no copy of: over a long session the copies' share fell (84 % -> 50 %).
         const auto mib = [&](const auto& list) {

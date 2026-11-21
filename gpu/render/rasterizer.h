@@ -43,6 +43,7 @@ class CommandProcessor;
 #include "render/vertex_layout_memo.h"
 #include "render/vk_draw_pipe.h"
 #include "render/post_draw_thread.h"
+#include "render/stream_submit.h"
 #include "render/scene_jitter_state.h"
 #include "render/vk_draw_prep.h"
 #include "render/v2_root_cache.h"
@@ -417,6 +418,19 @@ public:
     void UnmapMemory(VAddr bine_addr, u64 bine_size);
 
     u64 Flush();
+    /// BB_STREAM_SUBMIT: the GPU work recorded since the last submission (a span run, an inline
+    /// draw, a dispatch, an ordered copy). A relaxed store: only StreamSubmitAtBoundary reads it.
+    void NoteStreamWork() noexcept {
+        static const bool enabled = bb_env_on("BB_STREAM_SUBMIT");
+        if (enabled) {
+            stream_dirty.store(true, std::memory_order_relaxed);
+        }
+    }
+    /// BB_STREAM_SUBMIT: at a PM4 packet boundary of a long decode, hands the work recorded so far
+    /// to the GPU when it has run dry (Rasterizer::Flush: it closes the pass, publishes the
+    /// signals and submits). False: nothing was submitted (the flag is off, the threshold has not
+    /// passed, or the GPU still has work).
+    bool StreamSubmitAtBoundary();
     void Finish();
     /// BB_PASS_DUMP (diagnostics): rows of chosen render targets at each display pass.
     void DumpPassImages(char bine_tag);
@@ -987,6 +1001,9 @@ private:
         vk::DescriptorSet set1{};
         vk::DescriptorSet set2{};
         u32 scene_size = 0;
+        /// The pass constant `motion_param` the run was recorded with; a span whose value moved
+        /// must not join (BB_GAME_VK_DIRECT_MOTION_KEY).
+        u32 motion_param = 0;
         std::array<float, 2> target_scale{1.0f, 1.0f};
         u64 registry_generation = 0;
         bool scene_started = false;
@@ -1155,6 +1172,9 @@ private:
         using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
         std::array<RenderTargetInfo, (Gcn::NUM_COLOR_BUFFERS)> cb_descs{};
         RenderTargetInfo db_desc{};
+        /// BB_GAME_VK_DIRECT_CLEAR_KEEP: the colour targets whose clear meta BindColorAttachments
+        /// consumed for the pass being begun, so a span rejected after the begin can restore it.
+        std::vector<std::pair<VAddr, u32>> clear_keep{};
         /// BB_V2_READY_INDEX_ON_WORKERS: stage A's copy of the admission worker's T#/S# index
         /// block for this draw. RecordReadyBindings uses it only while its table epoch and
         /// mirror generation still match, and otherwise walks the descriptors as before.
@@ -1985,6 +2005,9 @@ private:
     u32 recorded_since_flush = 0;
     /// steady_clock nanoseconds of the last submission (written by both pipeline stages).
     std::atomic<s64> last_flush_ns{0};
+    /// BB_STREAM_SUBMIT: work recorded since the last submission, and the gate that paces the
+    /// mid-decode checks (see stream_submit.h). Padded apart: the stores come from draw recording.
+    alignas(64) std::atomic<bool> stream_dirty{false};
 };
 
 } // namespace Vulkan

@@ -21,6 +21,7 @@
 #include <tuple>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -195,24 +196,28 @@ bool Scheduler::ClearNormEnabled() noexcept {
     return enabled;
 }
 
+bool Scheduler::MixedPasses() const noexcept {
+    return GameVkDirect::Enabled() && GameVkDirect::MixedPassEnabled() &&
+           instance.HasMaintenance7();
+}
+
 void Scheduler::BeginRendering(const RenderState& state) {
     // VK_KHR_maintenance7 + BB_GAME_VK_DIRECT_MIXED_PASS: a game span's executeCommands may join
     // a pass opened by an inline draw (and the other way around) instead of breaking it. The
     // instance then carries CONTENTS_INLINE and CONTENTS_SECONDARY together.
-    const bool mixed_pass = GameVkDirect::Enabled() && GameVkDirect::MixedPassEnabled() &&
-                            instance.HasMaintenance7();
+    const bool mixed_pass = MixedPasses();
     if (S().secondary) [[unlikely]] {
         // BB_VK_GAME_SECONDARIES: the primary already has this pass open (the recording of the
         // secondary runs inside it); a different pass cannot be opened from a
         // RENDER_PASS_CONTINUE secondary, so the capture is abandoned.
-        if (S().is_rendering && S().render_state == state) {
+        if (S().is_rendering && SameOpenState(S().render_state, state)) {
             return;
         }
         VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PassBegin);
         S().secondary_abort = true;
         return;
     }
-    if (S().is_rendering && S().render_state == state) {
+    if (S().is_rendering && SameOpenState(S().render_state, state)) {
         // The same state may need another contents mode than the open instance has: a game
         // span's executeCommands needs a secondary-contents pass and an inline draw cannot
         // enter one. Close the instance and reopen in the requested mode; its attachments
@@ -229,10 +234,15 @@ void Scheduler::BeginRendering(const RenderState& state) {
         S().next_pass_secondary = want_secondary;
     }
     render_pass_serial.fetch_add(1, std::memory_order_relaxed);
+    // The pass consumes its clears when it begins; the stored open state drops them
+    // (BB_SCHED_CLEAR_NORM), so the resume compare and the stored state use the caller's state
+    // put through the same normalization. The attachments and clear values still come from the
+    // original `state`: only a real begin clears.
+    const RenderState norm = OpenState(state);
     // A cut of the command stream (MaybeSplit) closed this render pass: it goes on in the next
     // command buffer, its attachments not cleared again.
-    const bool resume = S().resume_rendering && !S().is_rendering && S().render_state == state;
-    if (!S().is_rendering && S().render_state == state && S().pass_end_caller) {
+    const bool resume = S().resume_rendering && !S().is_rendering && S().render_state == norm;
+    if (!S().is_rendering && S().render_state == norm && S().pass_end_caller) {
         // Approximate bytes stored and loaded again: 4 per colour texel, 5 per depth/stencil.
         const u64 texels = u64(state.width) * state.height * std::max<u16>(state.num_layers, 1);
         const u64 bytes = 2 * texels *
@@ -261,7 +271,7 @@ void Scheduler::BeginRendering(const RenderState& state) {
     CutPendingSegmentBeforePass();
     CarrySuspend(false);
     S().is_rendering = true;
-    S().render_state = state;
+    S().render_state = norm;
     // The bit is part of the pass: a cut that closes and re-opens it (resume) must keep it, or
     // the secondary's executeCommands would sit in a pass begun without it.
     S().pass_secondary_contents = secondary_contents;
@@ -313,11 +323,6 @@ void Scheduler::BeginRendering(const RenderState& state) {
     pass.stencil = pass.depth;
     pass.stencil.loadOp = load(ds.stencil_clear);
     pass.stencil.clearValue = vk::ClearValue{.depthStencil = {.stencil = ds.clear_value[1]}};
-    // The clears were consumed by the begin above: the stored state must not ask for them again
-    // when the same attachments are re-begun (a resume, another contents mode, another segment).
-    if (ClearNormEnabled()) {
-        NormalizeOpenRenderState(S().render_state);
-    }
     pass.info = {
         .flags = mixed_pass ? (vk::RenderingFlagBits::eContentsInlineKHR |
                                vk::RenderingFlagBits::eContentsSecondaryCommandBuffers)
@@ -405,7 +410,7 @@ bool Scheduler::EndSecondary(const RenderState& state) {
     // The secondary's commands do not describe the primary's state: the pass the primary has
     // open continues (a failed capture may have ended it in the tracker).
     S().is_rendering = true;
-    S().render_state = state;
+    S().render_state = OpenState(state);
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
     // A refused draw may have memoized its descriptor sets in the discarded secondary; the
@@ -447,7 +452,7 @@ void Scheduler::ExecutePreRecordedSecondaries(const RenderState& state,
     }
     ASSERT(!S().is_rendering && !S().secondary);
     if (resume_pass) {
-        S().render_state = state;
+        S().render_state = OpenState(state);
         S().resume_rendering = true;
     } else {
         S().resume_rendering = false;
@@ -486,14 +491,14 @@ void Scheduler::ExecutePreRecordedSecondariesKeepOpen(const RenderState& state,
     if (secondaries.empty()) {
         return;
     }
-    if (S().is_rendering && S().render_state == state && S().pass_secondary_contents &&
-        !S().secondary) {
+    if (S().is_rendering && SameOpenState(S().render_state, state) &&
+        S().pass_secondary_contents && !S().secondary) {
         ExecutePreRecordedInOpenPass(std::move(secondaries));
         return;
     }
     ASSERT(!S().is_rendering && !S().secondary);
     if (resume_pass) {
-        S().render_state = state;
+        S().render_state = OpenState(state);
         S().resume_rendering = true;
     } else {
         S().resume_rendering = false;
@@ -1250,6 +1255,36 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
     }
 }
 
+void Scheduler::DeferToSubmission(Common::UniqueFunction<void, u64>&& bine_func) {
+    // The commands recorded before the caller's call belong to the current batch or an earlier
+    // one. Reading the batch after recording means the callback can only be run later than the
+    // commands' submission, never earlier (see the declaration).
+    const u64 seq = current_batch_seq.load(std::memory_order_acquire);
+    std::scoped_lock lk{submit_defer_mutex};
+    submit_deferred.push_back({seq, std::move(bine_func)});
+}
+
+void Scheduler::RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick) {
+    std::vector<Common::UniqueFunction<void, u64>> ready;
+    {
+        std::scoped_lock lk{submit_defer_mutex};
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < submit_deferred.size(); ++i) {
+            DeferredSubmission& entry = submit_deferred[i];
+            if (entry.batch_seq > bine_batch_seq) {
+                submit_deferred[keep++] = std::move(entry);
+            } else {
+                ready.push_back(std::move(entry.func));
+            }
+        }
+        submit_deferred.resize(keep);
+    }
+    for (Common::UniqueFunction<void, u64>& func : ready) {
+        u64 tick = bine_tick;
+        func(std::move(tick));
+    }
+}
+
 void Scheduler::Flush(SubmitInfo& info) {
     if (S().secondary) [[unlikely]] {
         // A submission cannot be recorded from inside the secondary: leave the capture first (the
@@ -1351,6 +1386,7 @@ SubmissionBatch* Scheduler::AcquireBatch() {
     }
     next->Reset();
     next->seq = next_batch_seq++;
+    current_batch_seq.store(next->seq, std::memory_order_release);
     return next;
 }
 
@@ -1516,6 +1552,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     info.AddSignal(work_semaphore.Handle(), tick);
     QueueSubmit({cmdbufs.data(), count}, info);
     NoteSubmitted(tick);
+    RunSubmissionDeferred(batch->seq, tick);
     // No semaphore query here (an ioctl per submission): PopPendingOperations asks when an
     // operation waits, the GPU signal thread on every fence.
     AllocateWorkerCommandBuffers();
@@ -1585,6 +1622,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         }
         BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
         NoteSubmitted(tick);
+        RunSubmissionDeferred(submitted->seq, tick);
         std::scoped_lock lk{recorder_mutex};
         free_batches.push_back(submitted);
     });

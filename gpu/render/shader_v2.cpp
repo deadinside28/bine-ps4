@@ -866,6 +866,18 @@ bool ReadyTypedFastWanted() {
     return on;
 }
 
+bool ReadyTypedSpecWanted() {
+    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_SPEC"); }();
+    return on;
+}
+
+bool ReadyTypedHwWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_HW") && ReadyFlatRootsWanted();
+    }();
+    return on;
+}
+
 bool ReadyUniformReadsWanted() {
     static const bool on = [] {
         return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_READS");

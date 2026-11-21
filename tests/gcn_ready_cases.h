@@ -121,6 +121,59 @@ void TestReadyVertexPull() {
     ExpectEq(CountStorageBufferVariables(fast_words), 1,
              "pulled wide module binds only the page table");
 
+    // BB_V2_READY_TYPED_SPEC: a typed fetch attribute carries dfmt/nfmt in the instruction and
+    // the stage hash, so the module gets a folded element decoder and a pulled decoder per
+    // format, next to the generic ones.
+    Spirv::VertexStageInfo typed = vertex;
+    typed.pulled.clear();
+    typed.pulled.push_back({.dest_vgpr = 4, .sgpr_base = 2, .dword_offset = 0,
+                            .data_format = 14, .num_format = 7});
+    typed.pulled.push_back({.dest_vgpr = 8, .sgpr_base = 2, .dword_offset = 4,
+                            .inst_offset = 12, .instance_data = 1, .data_format = 14,
+                            .num_format = 7});
+    Spirv::ReadyInfo spec{};
+    spec.page_shift = 16;
+    spec.typed_spec = true;
+    std::vector<u32> spec_words;
+    Spirv::Error spec_error;
+    if (!Generate(insts, Spirv::Stage::Vertex, spec_words, spec_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &typed, nullptr, false, nullptr, nullptr,
+                  false, 0, &spec)) {
+        Expect(false, "pulled Ready module with per-format decoders builds: " +
+                          spec_error.reason);
+        return;
+    }
+    Expect(Validate(spec_words), "pulled per-format module validates for Vulkan 1.1");
+    ExpectEq(CountOpcode(spec_words, spv::Op::OpFunction), 7,
+             "pulled spec module: main, page reader, layout, generic and folded elements, "
+             "generic and folded fetch");
+    ExpectEq(CountStorageBufferVariables(spec_words), 1,
+             "pulled spec module binds only the page table");
+
+    // BB_V2_READY_TYPED_HW: the draw's flat row supplies the V# words and the resolved base; the
+    // module reads that entry behind the zero-row fallback and passes the BDA to the element
+    // decoder. The pull entry read is inline in main, so the function count does not grow.
+    Spirv::ReadyInfo hw{};
+    hw.page_shift = 16;
+    hw.typed_spec = true;
+    hw.typed_hw = true;
+    hw.flat_roots = true;
+    hw.tsharp_index = true;
+    std::vector<u32> hw_words;
+    Spirv::Error hw_error;
+    if (!Generate(insts, Spirv::Stage::Vertex, hw_words, hw_error, nullptr, nullptr, 64,
+                  nullptr, nullptr, false, nullptr, &typed, nullptr, false, nullptr, nullptr,
+                  false, 0, &hw)) {
+        Expect(false, "pulled Ready module with the flat pull entry builds: " +
+                          hw_error.reason);
+        return;
+    }
+    Expect(Validate(hw_words), "pulled flat-entry module validates for Vulkan 1.1");
+    ExpectEq(CountOpcode(hw_words, spv::Op::OpFunction), 8,
+             "pulled flat-entry module: flat roots add the wide reader (7 + 1)");
+    ExpectEq(CountStorageBufferVariables(hw_words), 1,
+             "pulled flat-entry module binds only the page table");
+
     // Outside Ready there is no page table to read through: refused, never a silent input.
     std::vector<u32> plain;
     Spirv::Error refusal;
@@ -141,7 +194,8 @@ void TestReadyTypedLoads() {
         ~Env() { ::unsetenv("BB_V2_READY_TYPED"); }
     };
     const auto generate = [&](u32 dfmt, u32 nfmt, bool store, std::string_view refusal,
-                              bool tfe = false, bool fast = false, u32 cost = 0) {
+                              bool tfe = false, bool fast = false, u32 cost = 0,
+                              bool spec = false) {
         GcnInst buffer = Make(store ? "TBUFFER_STORE_FORMAT_XYZW" : "TBUFFER_LOAD_FORMAT_XYZW",
                               Encoding::MTBUF, InstCategory::VectorMemory);
         buffer.control.mtbuf.count = 4;
@@ -163,16 +217,20 @@ void TestReadyTypedLoads() {
         Spirv::Error error;
         // BB_V2_READY_TYPED_FAST: the element's dwords come from one 16-byte wide read, so the
         // module carries the wide reader and still binds only the page table.
+        // BB_V2_READY_TYPED_SPEC: the instruction's format is in the key, so the module carries
+        // an element decoder with the format folded in next to the generic one.
         Spirv::ReadyInfo mode{};
         mode.page_shift = 16;
         mode.typed_fast = fast;
+        mode.typed_spec = spec;
         mode.cost = cost;
         const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
                                  nullptr, nullptr, !refusal.empty(), nullptr, nullptr, nullptr,
                                  false, nullptr, nullptr, false, 0, &mode);
         const std::string label = "typed dfmt=" + std::to_string(dfmt) + " nfmt=" +
                                   std::to_string(nfmt) + (store ? " store" : "") +
-                                  (fast ? " fast" : "") + (cost == 3 ? " nohash" : "");
+                                  (fast ? " fast" : "") + (spec ? " spec" : "") +
+                                  (cost == 3 ? " nohash" : "");
         if (!refusal.empty()) {
             Expect(!ok && error.reason == refusal, label + ": refuses " + std::string(refusal));
             return;
@@ -184,8 +242,9 @@ void TestReadyTypedLoads() {
         const std::string ok_label = label + ": ";
         Expect(Validate(words), ok_label + "module validates for Vulkan 1.1");
         Expect(!error.uses_flat_ud, ok_label + "does not read flattened user data");
-        ExpectEq(CountOpcode(words, spv::Op::OpFunction), fast ? 5 : 4,
-                 ok_label + "main, page reader, layout and element decoders");
+        const u32 expected_functions = 4u + (fast ? 1u : 0u) + (spec ? 1u : 0u);
+        ExpectEq(CountOpcode(words, spv::Op::OpFunction), expected_functions,
+                 ok_label + "main, page reader, layout, element and optional readers/decoders");
         ExpectEq(CountStorageBufferVariables(words), 1,
                  ok_label + "binds only the page table");
         Expect(CountOpcode(words, spv::Op::OpFunctionCall) != 0,
@@ -207,7 +266,7 @@ void TestReadyTypedLoads() {
             }
         }
         const std::pair<u32, u32> formats[] = {
-            {1, 7}, {2, 7}, {4, 0}, {4, 3}, {6, 7}, {7, 7},
+            {1, 7}, {2, 7}, {4, 0}, {4, 3}, {4, 2}, {2, 3}, {6, 7}, {7, 7},
             {8, 0}, {9, 1}, {10, 4}, {12, 7}, {13, 4}, {14, 7},
         };
         for (const auto& [dfmt, nfmt] : formats) {
@@ -219,6 +278,13 @@ void TestReadyTypedLoads() {
         for (const auto& [dfmt, nfmt] : formats) {
             generate(dfmt, nfmt, false, {}, false, true);
         }
+        // BB_V2_READY_TYPED_SPEC: each translation-time format gets one folded decoder next to
+        // the generic one; every format the decoder lowers must build and validate that way.
+        for (const auto& [dfmt, nfmt] : formats) {
+            generate(dfmt, nfmt, false, {}, false, false, 0, true);
+        }
+        generate(1, 0, false, {}, false, true, 0, true);
+        generate(2, 7, false, {}, false, true, 0, true);
         generate(1, 0, false, {}, false, true);   // one 8-bit component, unaligned stride
         generate(4, 4, false, {}, false, true);   // one 32-bit dword
         // BB_V2_READY_COST=nohash only replaces the T#/S# lookup, so the wide readers stay on:
@@ -1656,18 +1722,21 @@ void TestReadyGpuFlatPrep() {
     ExpectEq(ReadyGpuPrepPlanStride, 16384, "gpu prep plan stride");
     ExpectEq(sizeof(ReadyGpuPrepDispatchPush), 40, "gpu prep dispatch push");
     ExpectEq(sizeof(ReadyGpuPrepControl), 32, "gpu prep verify control");
-    // Rows: ReadyFlatArgs first, then the user data and packed index halves.
-    ExpectEq(sizeof(ReadyGpuDrawRow), 704, "gpu prep single row size");
-    ExpectEq(ReadyGpuRowBytes(false), 704, "gpu prep single row stride");
+    // Rows: ReadyFlatArgs first, then the user data and packed index halves, then the
+    // BB_V2_READY_TYPED_HW pulled-attribute array (704/1856 stay the offsets the module reads).
+    ExpectEq(sizeof(ReadyGpuDrawRow), 960, "gpu prep single row size");
+    ExpectEq(ReadyGpuRowBytes(false), 960, "gpu prep single row stride");
     ExpectEq(ReadyGpuRowVsUdOffset(false), 512, "gpu prep single vs_ud");
     ExpectEq(ReadyGpuRowPsUdOffset(false), 576, "gpu prep single ps_ud");
     ExpectEq(ReadyGpuRowImageIndexOffset(false), 640, "gpu prep single image_index");
     ExpectEq(ReadyGpuRowSamplerIndexOffset(false), 672, "gpu prep single sampler_index");
-    ExpectEq(sizeof(ReadyGpuMultiDrawRow), 1856, "gpu prep multistage row size");
-    ExpectEq(ReadyGpuRowBytes(true), 1856, "gpu prep multistage row stride");
+    ExpectEq(ReadyFlatPullAttrRowOffsetSingle, 704, "gpu prep single pulled attributes");
+    ExpectEq(sizeof(ReadyGpuMultiDrawRow), 2112, "gpu prep multistage row size");
+    ExpectEq(ReadyGpuRowBytes(true), 2112, "gpu prep multistage row stride");
     ExpectEq(ReadyGpuRowVsUdOffset(true), 1664, "gpu prep multistage vs_ud");
     ExpectEq(ReadyGpuRowImageIndexOffset(true), 1792, "gpu prep multistage image_index");
     ExpectEq(ReadyGpuRowSamplerIndexOffset(true), 1824, "gpu prep multistage sampler_index");
+    ExpectEq(ReadyFlatPullAttrRowOffsetMulti, 1856, "gpu prep multistage pulled attributes");
     // Compact push: 48 bytes of pass constants, the draw id at 48.
     ExpectEq(sizeof(ReadyCompactPassPush), 48, "gpu prep compact pass block");
     ExpectEq(ReadyCompactDrawIdOffset, 48, "gpu prep draw id offset");

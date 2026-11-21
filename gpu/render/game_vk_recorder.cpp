@@ -202,19 +202,38 @@ bool SubmitCloseOthersEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SUBMIT_CLOSE");
     return enabled;
 }
+bool SubmitTickEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SUBMIT_TICK");
+    return enabled;
+}
+bool TickCheckEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_TICK_CHECK");
+    return enabled;
+}
+bool SubmitIntersectEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SUBMIT_INTERSECT");
+    return enabled;
+}
 std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
 std::atomic<u64> g_frame_index{0};
-/// Bumped on every initialize/shutdown: a context cached in another thread's `t_ctx` from an
-/// older session is never dereferenced after that session's contexts were destroyed.
+/// Bumped on every initialize/shutdown: a context cached in another thread's `t_ctx_owner` from
+/// an older session is never dereferenced after that session's contexts were destroyed.
 std::atomic<u64> g_session{0};
-thread_local GameThreadCtx* t_ctx = nullptr;
+/// The calling thread's context. A `shared_ptr`, not a raw pointer: RecorderShutdown may destroy
+/// the registry entry between CtxForThread's session check and the hook's ctx_mutex, and a raw
+/// pointer would then lock a freed mutex. The hook holding this reference keeps the context alive
+/// while RecorderShutdown's per-context ctx_mutex serializes the pool's destruction with it.
+thread_local std::shared_ptr<GameThreadCtx> t_ctx_owner;
 thread_local u64 t_ctx_session = 0;
 
 } // namespace
 
 struct GameThreadCtx {
+    /// The registry's reference, so a deferred retirement can lock the owner only if the session
+    /// still owns it (see DeferSpanRetire). Weak: it must not keep the context alive by itself.
+    std::weak_ptr<GameThreadCtx> self;
     /// Guards the context's mutable state (pool, owned, free_cmds, streams, build,
     /// last_range_*, effective_regs, packet_words). OnSubmitGfx may close another thread's open
     /// span; the strict order is: g_registry_mutex before ctx_mutex, never held together, and
@@ -233,7 +252,9 @@ struct GameThreadCtx {
     /// moves an entry into `free_cmds` only after the scheduler says its tick is free.
     std::mutex return_mutex;
     std::vector<ReturnedCmd> returned{};
-    std::vector<vk::CommandBuffer> free_cmds{};
+    /// Idle buffers with the tick their last use was retired at: under BB_GAME_VK_DIRECT_TICK_CHECK
+    /// reuse asserts the GPU passed it (a zero tick is a buffer never submitted).
+    std::vector<ReturnedCmd> free_cmds{};
 
     /// The DCBs this thread walks; each keeps its own shadow and cursor (heap-allocated).
     DcbStreamTable streams{};
@@ -313,7 +334,7 @@ void DrainReturned(GameThreadCtx& ctx) noexcept {
         for (std::size_t i = 0; i < ctx.returned.size(); ++i) {
             const ReturnedCmd& entry = ctx.returned[i];
             if (entry.retire_tick == 0 || (sem != nullptr && entry.retire_tick <= done)) {
-                ctx.free_cmds.push_back(entry.cmd);
+                ctx.free_cmds.push_back(entry);
             } else {
                 ctx.returned[keep++] = entry;
             }
@@ -328,18 +349,33 @@ void DrainReturned(GameThreadCtx& ctx) noexcept {
 }
 
 vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept {
+    const auto take_free = [&ctx]() -> vk::CommandBuffer {
+        const ReturnedCmd entry = ctx.free_cmds.back();
+        ctx.free_cmds.pop_back();
+        if (TickCheckEnabled() && entry.retire_tick != 0 && g_scheduler != nullptr) {
+            // The buffer may only re-enter a recording once the GPU finished the submission that
+            // last executed it: reuse before that rewrites commands inside the GPU's IB2. Ask the
+            // driver first (debug flag only): the known tick may lag behind the completion.
+            Semaphore* const sem = g_scheduler->GetWorkSemaphore();
+            if (sem != nullptr) {
+                sem->Refresh();
+            }
+            const u64 done = sem != nullptr ? sem->KnownGpuTick() : 0;
+            ASSERT_MSG(entry.retire_tick <= done,
+                       "Game VK direct: a secondary is reused at GPU tick {} before its retirement "
+                       "tick {} finished (submitted tick {})",
+                       done, entry.retire_tick, g_scheduler->SubmittedTick());
+        }
+        return entry.cmd;
+    };
     // The common case: a recycled buffer is already waiting. Draining here would lock and read
     // the timeline on every span even though nothing is needed.
     if (!ctx.free_cmds.empty()) {
-        const vk::CommandBuffer cmd = ctx.free_cmds.back();
-        ctx.free_cmds.pop_back();
-        return cmd;
+        return take_free();
     }
     DrainReturned(ctx);
     if (!ctx.free_cmds.empty()) {
-        const vk::CommandBuffer cmd = ctx.free_cmds.back();
-        ctx.free_cmds.pop_back();
-        return cmd;
+        return take_free();
     }
     if (g_instance == nullptr || !ctx.pool) {
         return {};
@@ -359,7 +395,7 @@ vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept {
     for (std::size_t i = 0; i < allocated.value.size(); ++i) {
         ctx.owned.push_back(allocated.value[i]);
         if (i + 1 < allocated.value.size()) {
-            ctx.free_cmds.push_back(allocated.value[i]);
+            ctx.free_cmds.push_back(ReturnedCmd{allocated.value[i], 0});
         }
     }
     return allocated.value.back();
@@ -701,7 +737,13 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
         PushReturned(ctx, {cmd, 0});
         return false;
     }
-    ctx.build.rendering = span.formats.InheritanceRenderingInfo(vk::RenderingFlags{});
+    // The secondary's inheritance flags must equal the primary's minus CONTENTS_SECONDARY
+    // (VUID-vkCmdExecuteCommands-flags-06026). A mixed pass (session constant) begins every
+    // instance with CONTENTS_INLINE|CONTENTS_SECONDARY, so the secondary declares INLINE too.
+    const bool mixed_pass = g_scheduler != nullptr && g_scheduler->MixedPasses();
+    ctx.build.rendering = span.formats.InheritanceRenderingInfo(
+        mixed_pass ? vk::RenderingFlags{vk::RenderingFlagBits::eContentsInlineKHR}
+                   : vk::RenderingFlags{});
     ctx.build.inheritance = vk::CommandBufferInheritanceInfo{};
     ctx.build.inheritance.renderPass = nullptr;
     ctx.build.inheritance.occlusionQueryEnable =
@@ -1100,6 +1142,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (span.formats_hash != HashRenderingFormats(formats) ||
             span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
             span.set1 != env.bindless_set || span.set2 != env.ready_set ||
+            (MotionKeyEnabled() && span.recorded_cpass.motion_param != env.ui_motion_param) ||
             (span.has_indexed &&
              span.gpu_write_seq !=
                  (g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0))) {
@@ -1217,14 +1260,16 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
 }
 
 GameThreadCtx* CtxForThread() noexcept {
-    // `t_ctx` is only valid while the session is alive: RecorderShutdown destroys every context
-    // after WaitIdle, so the shutdown flag must be checked before the pointer is dereferenced.
+    // `t_ctx_owner` is only valid while the session is alive: RecorderShutdown destroys every
+    // context after WaitIdle, so the shutdown flag must be checked before the pointer is
+    // dereferenced. The shared_ptr keeps the context (and its mutex) alive through the hook even
+    // if shutdown takes the registry entry in between.
     if (!g_initialized.load(std::memory_order_acquire) ||
         g_recorder_shutting_down.load(std::memory_order_acquire)) {
         return nullptr;
     }
     const u64 session = g_session.load(std::memory_order_acquire);
-    GameThreadCtx* ctx = t_ctx;
+    GameThreadCtx* ctx = t_ctx_owner.get();
     if (ctx != nullptr && t_ctx_session == session &&
         !g_recorder_shutting_down.load(std::memory_order_acquire) &&
         ctx->live.load(std::memory_order_acquire)) {
@@ -1236,6 +1281,7 @@ GameThreadCtx* CtxForThread() noexcept {
     }
     auto owned = std::make_shared<GameThreadCtx>();
     ctx = owned.get();
+    owned->self = owned;
     const vk::CommandPoolCreateInfo pool_info{
         // Transient: every secondary is one-time submit and usually short-lived. Reset the
         // buffer (not the whole pool): reuse resets one buffer instead of a pool-wide barrier.
@@ -1253,9 +1299,9 @@ GameThreadCtx* CtxForThread() noexcept {
     // table creates it that way). The executor re-checks the inherited pass and dynamic state,
     // not the pipeline's static registers.
     g_registry.push_back(std::move(owned));
-    t_ctx = ctx;
+    t_ctx_owner = g_registry.back();
     t_ctx_session = g_session.load(std::memory_order_acquire);
-    return ctx;
+    return t_ctx_owner.get();
 }
 
 void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept;
@@ -1588,7 +1634,7 @@ void RecorderShutdown() noexcept {
         (void)g_instance->GetDevice().waitIdle();
     }
     Report();
-    t_ctx = nullptr;
+    t_ctx_owner = nullptr;
     std::vector<std::shared_ptr<GameThreadCtx>> doomed;
     {
         std::scoped_lock lock{g_registry_mutex};
@@ -1674,7 +1720,45 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
     if (owner == nullptr || !cmd) {
         return;
     }
+    if (retire_tick != 0 && TickCheckEnabled() && g_scheduler != nullptr) {
+        // The tick must name a submission that is already in the queue: a later tick than the
+        // last handed to the queue cannot have covered this command buffer yet.
+        const u64 submitted = g_scheduler->SubmittedTick();
+        ASSERT_MSG(retire_tick <= submitted,
+                   "Game VK direct: a secondary is retired at tick {} before its submission (last "
+                   "submitted {})",
+                   retire_tick, submitted);
+    }
     PushReturned(*owner, ReturnedCmd{cmd, retire_tick});
+}
+
+void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
+                     std::span<const SlotChunk> chunks) noexcept {
+    if (!SubmitTickEnabled()) {
+        // Old behaviour (default): the tick of the recording, not of the submission.
+        const u64 tick = scheduler.CurrentTick();
+        for (const SlotChunk& chunk : chunks) {
+            TrackSubmittedRange(chunk.first_slot, chunk.count, tick);
+        }
+        RecycleSecondary(owner, cmd, tick);
+        return;
+    }
+    // The commands were just recorded; the submission that carries them takes its tick at its
+    // own Flush. Holding a weak owner keeps the context (and its mutex) alive if the callback is
+    // still pending when the session shuts down.
+    std::weak_ptr<GameThreadCtx> weak;
+    if (owner != nullptr) {
+        weak = owner->self;
+    }
+    std::vector<SlotChunk> slots(chunks.begin(), chunks.end());
+    scheduler.DeferToSubmission([weak, cmd, slots = std::move(slots)](u64 tick) {
+        for (const SlotChunk& chunk : slots) {
+            TrackSubmittedRange(chunk.first_slot, chunk.count, tick);
+        }
+        if (const std::shared_ptr<GameThreadCtx> alive = weak.lock()) {
+            RecycleSecondary(alive.get(), cmd, tick);
+        }
+    });
 }
 
 void OnFrameBoundary(Scheduler& scheduler) noexcept {
@@ -1839,6 +1923,9 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
         return;
     }
     std::scoped_lock ctx_lk{ctx->ctx_mutex};
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return; // RecorderShutdown already destroyed this context's pool under the same lock
+    }
     DcbStream* const active = ctx->streams.active;
     // The same hooked method on the same buffer repeats many times per packet: no lookup, no
     // walk. The context lock is already held: a submission on another thread may close this
@@ -1899,6 +1986,9 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
     }
     // Serializes this thread's walk with a submission on another thread that closes its span.
     std::scoped_lock ctx_lk{ctx->ctx_mutex};
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return;
+    }
     (void)PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
     WalkTo(*ctx, cmdptr);
 }
@@ -1914,6 +2004,9 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
     }
     std::scoped_lock ctx_lk{ctx->ctx_mutex};
     const u64 ptr = reinterpret_cast<u64>(cmdbuf);
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
         return;
     }
@@ -1927,6 +2020,9 @@ void ObserveRunAnchor(const u32* cmdbuf) {
     }
     std::scoped_lock ctx_lk{ctx->ctx_mutex};
     const u64 ptr = reinterpret_cast<u64>(cmdbuf);
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (ResolveAddrStream(*ctx, ptr, false) == nullptr) {
         return;
     }
@@ -1939,6 +2035,9 @@ void CloseDcbSpan(u64 dcb_ptr) {
         return;
     }
     std::scoped_lock ctx_lk{ctx->ctx_mutex};
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return;
+    }
     u64 beginptr = 0, endptr = 0, cmdptr = 0;
     if (!ReadDcb(dcb_ptr, beginptr, endptr, cmdptr)) {
         if (ctx->streams.active != nullptr && ctx->streams.active->dcb == dcb_ptr) {
@@ -1957,6 +2056,9 @@ void CloseAddrSpan(const u32* cmdbuf) {
         return;
     }
     std::scoped_lock ctx_lk{ctx->ctx_mutex};
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (ResolveAddrStream(*ctx, reinterpret_cast<u64>(cmdbuf), true) == nullptr) {
         return;
     }
@@ -1977,6 +2079,11 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     // an open build would pin its secondary and prep chunks.
     if (guest_dcb_addr != 0 && dwords != 0) {
         const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
+        // BB_GAME_VK_DIRECT_SUBMIT_INTERSECT: a span that started before the range and continues
+        // into it is submitted in part now and must close too. The address hint names only the
+        // start, so the wider candidate sweep keeps every span that starts before the range's
+        // end; the authoritative intersection is checked under the context's lock.
+        const bool intersect = SubmitIntersectEnabled();
         // Step 1: snapshot candidates under the registry lock only. g_registry_mutex and a
         // ctx_mutex are never held together, and never two ctx_mutexes (RecorderShutdown,
         // Report and this function share that order).
@@ -1989,7 +2096,7 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
                     continue;
                 }
                 const u64 addr = other->open_span_addr.load(std::memory_order_relaxed);
-                if (addr >= guest_dcb_addr && addr < end_addr) {
+                if (intersect ? addr < end_addr : (addr >= guest_dcb_addr && addr < end_addr)) {
                     candidates.push_back(other);
                 }
             }
@@ -2005,10 +2112,13 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
                     !other->live.load(std::memory_order_acquire) || !other->build.open) {
                     continue;
                 }
-                // Re-check the authoritative start address under the context's lock: the atomic
-                // hint may be stale by a publication in between.
+                // Re-check the authoritative span under the context's lock: the atomic hint may
+                // be stale by a publication in between.
                 const u64 start = other->build.span.start_addr;
-                if (start < guest_dcb_addr || start >= end_addr) {
+                const u32 span_dwords = other->build.span.dwords;
+                if (intersect ? !SpanIntersectsSubmitRange(start, span_dwords, guest_dcb_addr,
+                                                           dwords)
+                              : (start < guest_dcb_addr || start >= end_addr)) {
                     continue;
                 }
                 // No WalkTo on `other`: its worker walked every draw it emitted, and the trailing
@@ -2019,6 +2129,9 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
         }
     }
     std::scoped_lock self_lk{ctx->ctx_mutex};
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return;
+    }
     DcbStream* stream = nullptr;
     if (guest_dcb_addr != 0 && dwords != 0) {
         const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
@@ -2550,6 +2663,16 @@ bool MixedPassEnabled() noexcept {
 
 bool TmaskSpanEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_TMASK_SPAN");
+    return enabled;
+}
+
+bool MotionKeyEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_MOTION_KEY");
+    return enabled;
+}
+
+bool ClearKeepEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_CLEAR_KEEP");
     return enabled;
 }
 

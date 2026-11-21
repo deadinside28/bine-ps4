@@ -6,6 +6,7 @@
 #include <bit>
 #include <vulkan/vulkan_format_traits.hpp>
 #include "gnm_lib/bbport_gnm_objects.h"
+#include "render/game_vk_recorder.h"
 #include "render/settled_census.h"
 #include "render/raster_internal.h"
 #include "render/v2_jitter_shader.h"
@@ -866,6 +867,11 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             FrameCapture::Note(bine_note);
         }
         const bool bine_isClear = texture_cache.IsMetaCleared(bine_colBuf.CmaskAddress(), bine_slice);
+        if (bine_isClear && GameVkDirect::ClearKeepEnabled()) {
+            // TouchMeta below consumes the bit; the caller may still reject the span after this
+            // pass began, and the inline fallback then needs the clear back (CLEAR_KEEP).
+            bine_ctx.clear_keep.emplace_back(bine_colBuf.CmaskAddress(), bine_slice);
+        }
         texture_cache.TouchMeta(bine_colBuf.CmaskAddress(), bine_slice, false);
 
         constexpr auto bine_colorAccess =

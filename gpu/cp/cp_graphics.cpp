@@ -511,7 +511,20 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
     }
     Walk& walk = work.walk;
     const CpFastPath fast_mode = FastPathMode();
+    // BB_STREAM_SUBMIT: a long submission's decode hands the work it has recorded to an idle GPU
+    // at a PM4 packet boundary (every 16 packets: a clock read per packet would cost more than the
+    // gate saves). Off: one cached-flag check per submission.
+    static const bool stream_submit = bb_env_on("BB_STREAM_SUBMIT");
+    u32 stream_packets = 0;
     while (!walk.Done()) {
+        if (stream_submit && rasterizer != nullptr && ++stream_packets >= 16) {
+            stream_packets = 0;
+            // Not while a packet waits: its handler flushes for its own signals, and a submission
+            // between the wait's retries would only order work around it.
+            if (work.waiting_at == nullptr) {
+                rasterizer->StreamSubmitAtBoundary();
+            }
+        }
         if (num_commands.load(std::memory_order_relaxed) != 0 && rasterizer != nullptr) {
             // The queue's commands may render, copy or wait for the GPU: a pending run of
             // recorded spans executes before them.
@@ -560,6 +573,9 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                     } else if (rasterizer == nullptr) {
                         Vulkan::GameVkDirect::ReleaseUnusedSpan(span);
                     } else if (Vulkan::GameVkDirect::TryExecuteSpan(*rasterizer, *this, regs, span)) {
+                        // BB_STREAM_SUBMIT: a span joined or opened the run this submission records;
+                        // a rejected one falls back to the inline draw below, which notes its own.
+                        rasterizer->NoteStreamWork();
                         // The skipped packets' replay and the register delta after the span ran:
                         // BB_GAME_VK_DIRECT_PROFILE times them apart from the execute itself.
                         const Vulkan::GameVkDirect::DirectProfScope bine_apply_delta_prof{

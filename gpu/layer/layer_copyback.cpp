@@ -39,8 +39,98 @@
 #include "bblayer_gpu_memory.h"
 #include "bblayer_write_traps.h"
 #include "layer/buffer_cache_layer_internal.h"
+#include "layer/layer_copyback_plan.h"
 
 namespace VideoCore {
+
+u64 BufferCache::LayerCopyBackRange(const Buffer* bine_mirror, VAddr bine_from, u64 bine_bytes,
+                                    bool bine_split, u64* bine_tickOut, bool bine_mirrorNotes) {
+    if (bine_mirror == nullptr || bine_bytes == 0) {
+        return 0;
+    }
+    const auto copy_piece = [&](VAddr bine_a, u64 bine_size) {
+        const auto target = LayerInPlace(bine_a, bine_size);
+        if (!target) {
+            return false;
+        }
+        const vk::BufferCopy copy{bine_mirror->Offset(bine_a), target->second, bine_size};
+        if (bine_mirrorNotes) {
+            // A copy-back of a reading binding notes these; a demotion never did (its old side
+            // effects stay as they were when the flags are off).
+            BbWriteLog::NoteMirrorCopy(bine_a, bine_size);
+        }
+        BbFreeCheck::NoteGpuWrite(bine_a, bine_size, 0, BbFreeCheck::MirrorCopyBack);
+        runtime.CopyBuffer(bine_mirror, target->first, std::span{&copy, 1});
+        if (bine_mirrorNotes) {
+            BbMem::ChunkEpoch::Bump(bine_a, bine_size);
+            layer_copied_back_bytes += bine_size;
+            layer_copy_back_tick = scheduler.CurrentTick();
+            if (bine_tickOut != nullptr) {
+                *bine_tickOut = layer_copy_back_tick;
+            }
+        }
+        gpu_modified_ranges.Subtract(bine_a, bine_size); // only what really went back
+        return true;
+    };
+    if (!bine_split) {
+        return copy_piece(bine_from, bine_bytes) ? bine_bytes : 0;
+    }
+    const auto pieces = BbLayer::PlanCopyBack(bine_from, bine_bytes, [](VAddr at, u64 at_most) {
+        const auto span = Layer().ResolvePrefix(at, at_most);
+        return span ? span->size : u64{0};
+    });
+    u64 copied = 0;
+    for (const auto& piece : pieces) {
+        if (!piece.copyable) {
+            continue; // no buffer holds it: another chunk's slot, a hole; the caller counts it
+        }
+        if (copy_piece(piece.from, piece.size)) {
+            copied += piece.size;
+        }
+    }
+    return copied;
+}
+
+void BufferCache::LayerFinishPendingDemotes() {
+    // A demotion may call this to settle its own block before going on; from inside the finish
+    // loop the pending list is already swapped out and a nested call would only spin.
+    static thread_local bool in_finish = false;
+    if (in_finish) {
+        return;
+    }
+    std::vector<LayerPendingDemote> pending;
+    {
+        std::scoped_lock lk{layer_pending_demotes_mutex};
+        if (layer_pending_demotes.empty()) {
+            return;
+        }
+        pending.swap(layer_pending_demotes);
+    }
+    in_finish = true;
+    for (const auto& entry : pending) {
+        // The copy-back recorded for the block: done once its tick is free. Waiting here is the
+        // point of the flag (a maintain thread is not inside the copy's own submission, so a
+        // submitted tick is safe to wait for); not submitted yet: the block stays in VRAM and is
+        // tried again, for up to five seconds (maintenance runs many times per frame on the
+        // recording thread, so a count of passes would give up before its submission).
+        if (!scheduler.IsFree(entry.tick)) {
+            const u32 now_second = BbStats::coarse_second.load(std::memory_order_relaxed);
+            if (scheduler.IsSubmitted(entry.tick)) {
+                scheduler.GetWorkSemaphore()->Wait(entry.tick);
+            } else if (entry.since == 0 || now_second - entry.since < 5) {
+                std::scoped_lock lk{layer_pending_demotes_mutex};
+                layer_pending_demotes.push_back(
+                    {entry.first, entry.end, entry.reason, entry.tick,
+                     entry.since != 0 ? entry.since : now_second});
+                continue;
+            } else {
+                layer_copyback_unfinished.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        LayerDemote(entry.first, entry.end, true, entry.reason, entry.since ? entry.since : 1);
+    }
+    in_finish = false;
+}
 
 void BufferCache::LayerCopyBack(u64 first, u64 end) {
     LayerForgetGpuData();
@@ -52,26 +142,33 @@ void BufferCache::LayerCopyBack(u64 first, u64 end) {
                       [&](const BbLayer::MemorySource& mirror, u64 a, u64 b) {
                           pieces.emplace_back(a, b, static_cast<Buffer*>(mirror.owner));
                       });
+    static const bool split = LayerCopyBackSplitOn();
     for (const auto& [a, b, buffer] : pieces) {
         const VAddr from = a << block_shift;
         const u64 bytes = (b - a) << block_shift;
         if (!gpu_modified_ranges.Intersects(from, bytes)) {
             continue;
         }
+        // Copied before any mark is taken away: a Subtract inside ForEachInRange would move the
+        // ranges it is walking (finding 2: it was subtracted after, copied or not).
+        std::vector<std::pair<VAddr, u64>> written;
         gpu_modified_ranges.ForEachInRange(from, bytes, [&](VAddr w_from, VAddr w_to) {
-            if (const auto target = LayerInPlace(w_from, w_to - w_from)) {
-                const vk::BufferCopy copy{buffer->Offset(w_from), target->second, w_to - w_from};
-                BbWriteLog::NoteMirrorCopy(w_from, w_to - w_from);
-                BbFreeCheck::NoteGpuWrite(w_from, w_to - w_from, 0, BbFreeCheck::MirrorCopyBack);
-                runtime.CopyBuffer(buffer, target->first, std::span{&copy, 1});
-                BbMem::ChunkEpoch::Bump(w_from, w_to - w_from);
-                layer_copied_back_bytes += w_to - w_from;
-                layer_copy_back_tick = scheduler.CurrentTick();
-            }
+            written.emplace_back(w_from, w_to - w_from);
         });
-        gpu_modified_ranges.Subtract(from, bytes);
+        for (const auto& [w_from, w_bytes] : written) {
+            const u64 copied = LayerCopyBackRange(buffer, w_from, w_bytes, split);
+            if (copied != w_bytes && split) {
+                // The block stays valid: a later copy-back finds the rest marked and can try
+                // again (another chunk's buffer slot was busy). Never silently dropped.
+                layer_copyback_kept_bytes.fetch_add(w_bytes - copied, std::memory_order_relaxed);
+            }
+        }
+        if (!split) {
+            gpu_modified_ranges.Subtract(from, bytes);
+        }
     }
 }
+
 
 // BB_LAYER_PROBE=1 (diagnostics): a GPU write kept in place because the CPU once wrote the block
 // makes its pages no access; the CPU's first access after it is counted (by code address, read or

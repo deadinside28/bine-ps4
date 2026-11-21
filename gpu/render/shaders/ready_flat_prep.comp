@@ -33,7 +33,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer InputRef { uint words[96]; };
-layout(buffer_reference, std430, buffer_reference_align = 64) buffer PlanRef { uint words[3589]; };
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer PlanRef { uint words[4096]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer RowRef { uint words[]; };
 // Guest words are arbitrary 4-byte addresses: a 64-byte aligned reference here would claim an
 // alignment the page-table reader does not hold.
@@ -62,6 +62,16 @@ const uint PlanRowStride = 2u;
 const uint PlanStageMask = 3u;
 const uint PlanStages = 4u;
 const uint PlanMultistage = 1u;
+const uint PlanTypedHw = 2u;
+// ReadyGpuPrepPull follows the five 2868-byte stage slices: 16 + 5 * 2868 = 14356.
+const uint PlanPull = 3589u;
+const uint PlanPullCount = 0u;
+const uint PlanPullStage = 1u;
+const uint PlanPullAttr = 2u;
+const uint PlanPullAttrStride = 2u; // sgpr_base, dword_offset
+const uint MaxPulled = 8u;
+// BB_V2_READY_TYPED_HW: the contiguous prefix one V# or pulled attribute resolves.
+const uint TypedHwPrefixBytes = 1u << 20;
 
 // ReadyGpuPrepStage words, relative to the stage's first word (stride 717 words).
 const uint StRootMask = 0u;
@@ -112,6 +122,11 @@ const uint RowSingleVsUd = 128u;
 const uint RowSinglePsUd = 144u;
 const uint RowSingleImage = 160u;
 const uint RowSingleSampler = 168u;
+// BB_V2_READY_TYPED_HW: the pulled attribute array follows ReadyGpuDrawRow (704 B) and
+// ReadyGpuMultiDrawRow (1856 B); one entry is eight words.
+const uint RowSinglePull = 176u;
+const uint RowMultiPull = 464u;
+const uint PullAttrWords = 8u;
 
 const uint AuxSlotNone = 0xFFFFFFFFu;
 const uint NoIndex = 0xFFFFu;
@@ -297,6 +312,7 @@ void Main() {
     const uint stage_mask = plan.words[PlanStageMask];
     const uint row_stride = plan.words[PlanRowStride];
     const bool multistage = (flags & PlanMultistage) != 0u;
+    const bool typed_hw = (flags & PlanTypedHw) != 0u;
     const uint64_t row_bda = PackUvec2(pc.rows_bda) + uint64_t(row_id) * uint64_t(row_stride);
     RowRef row = RowRef(row_bda);
 
@@ -405,13 +421,16 @@ void Main() {
             if (size == 0u) {
                 continue;
             }
-            const uint resolved_dwords = min(size >> 2, 0xFFFFFFu);
+            // BB_V2_READY_TYPED_HW: a large V# resolves its first contiguous prefix instead of
+            // nothing; elements past it keep the page-table reader. The page walk is bounded.
+            const uint span = typed_hw ? min(size, TypedHwPrefixBytes) : size;
+            const uint resolved_dwords = min(span >> 2, 0xFFFFFFu);
             if (resolved_dwords == 0u) {
                 continue;
             }
             const uint64_t address = (uint64_t(words[0]) |
                                       (uint64_t(words[1] & 0xFFu) << 32)) & 0xFFFFFFFFFFFFul;
-            const uint64_t bda = ResolveRange(address, uint64_t(size), page_shift);
+            const uint64_t bda = ResolveRange(address, uint64_t(span), page_shift);
             if (bda == 0) {
                 continue;
             }
@@ -459,6 +478,65 @@ void Main() {
             const uint shift = (entry % 2u) * 16u;
             const uint at = aux ? sampler_base + word : main_sampler + word;
             row.words[at] = (row.words[at] & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+        }
+    }
+
+    // BB_V2_READY_TYPED_HW: the VS's pulled attributes. The V# words are read once per draw
+    // through the page table; the module then never reads the V# table again, and the element's
+    // resolved prefix lets it skip the page walk when the range is contiguous.
+    if (typed_hw && plan.words[PlanPull + PlanPullCount] != 0u) {
+        const uint pull_stage = plan.words[PlanPull + PlanPullStage];
+        if (pull_stage == 3u) { // Shader::SwStage::Vertex
+            uint ud[16];
+            for (uint i = 0u; i < 16u; ++i) {
+                ud[i] = in_rec.words[InVsUd + i];
+            }
+            const uint count = min(plan.words[PlanPull + PlanPullCount], MaxPulled);
+            const uint base = multistage ? RowMultiPull : RowSinglePull;
+            for (uint a = 0u; a < count; ++a) {
+                const uint sgpr = plan.words[PlanPull + PlanPullAttr + a * PlanPullAttrStride];
+                const uint dwo = plan.words[PlanPull + PlanPullAttr + a * PlanPullAttrStride + 1u];
+                if (sgpr >= 15u) {
+                    continue;
+                }
+                const uint64_t table = (uint64_t(ud[sgpr]) |
+                                        (uint64_t(ud[sgpr + 1u] & 0xFFFFu) << 32)) &
+                                       0xFFFFFFFFFFFFul;
+                uint words[4];
+                bool readable = true;
+                for (uint j = 0u; j < 4u; ++j) {
+                    bool mapped = false;
+                    const uint64_t address = (table + uint64_t(dwo) * 4u + uint64_t(j) * 4u) &
+                                             0xFFFFFFFFFFFFul;
+                    words[j] = GuestWord(address, page_shift, mapped);
+                    readable = readable && mapped;
+                }
+                if (!readable) {
+                    continue; // the module keeps the page-table V# read for this attribute
+                }
+                const uint at = base + a * PullAttrWords;
+                for (uint j = 0u; j < 4u; ++j) {
+                    row.words[at + j] = words[j];
+                }
+                row.words[at + 7u] = 1u;
+                const uint stride = (words[1] >> 16) & 0x3FFFu;
+                const uint records = words[2];
+                const uint size = stride == 0u ? records : stride * records;
+                if (size == 0u) {
+                    continue;
+                }
+                const uint span = min(size, TypedHwPrefixBytes);
+                const uint64_t address = (uint64_t(words[0]) |
+                                          (uint64_t(words[1] & 0xFFu) << 32)) &
+                                         0xFFFFFFFFFFFFul;
+                const uint64_t bda = ResolveRange(address, uint64_t(span), page_shift);
+                if (bda == 0) {
+                    continue;
+                }
+                row.words[at + 4u] = uint(bda & 0xFFFFFFFFul);
+                row.words[at + 5u] = uint(bda >> 32);
+                row.words[at + 6u] = min(span >> 2, 0xFFFFFFu);
+            }
         }
     }
 

@@ -175,7 +175,10 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                 continue;
             }
             const u64 addr = range.first_block << block_shift;
-            const u64 size = (range.end_block - range.first_block) << block_shift;
+            const u64 size = SpanIndexRangeBytes(range, block_shift);
+            if (size == 0) {
+                continue;
+            }
             if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
                 ReportExecuteReject(ExecuteReject::Mem, span, addr, size, "index_gpu_modified");
                 return reject(ExecuteReject::Mem);

@@ -186,6 +186,13 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 Rasterizer::~Rasterizer() {
+    // Stop the pipeline's own threads before RecorderShutdown destroys every game context: their
+    // stage B packets and drain may still enter a recorder hook (a raw context or a secondary
+    // push), and shutdown's contract is that no hook runs after it. PostDrawThread goes first
+    // (declared after draw_pipe: it must run its last records into the pipe, and the pipe drains
+    // before it goes).
+    post_thread.reset();
+    draw_pipe.reset();
     if (pending_game_vk.active) {
         // No scheduler work during destruction: only give the arena chunks and secondaries back
         // (their owners' pools are destroyed by RecorderShutdown just below).
@@ -490,12 +497,9 @@ void Rasterizer::FlushPendingGameVkSpans() {
         scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
                                                 batch.was_rendering_same_pass);
     }
-    const u64 tick = scheduler.CurrentTick();
     for (PendingGameVkSpan& span : batch.spans) {
-        for (const GameVkDirect::SlotChunk& chunk : span.slot_chunks) {
-            GameVkDirect::TrackSubmittedRange(chunk.first_slot, chunk.count, tick);
-        }
-        GameVkDirect::RecycleSecondary(span.owner, span.secondary_cmdbuf, tick);
+        GameVkDirect::DeferSpanRetire(scheduler, span.owner, span.secondary_cmdbuf,
+                                      span.slot_chunks);
     }
     GameVkDirect::NoteBatchFlushed(u32(batch.spans.size()), batch.total_chunks, dispatch_count);
     GameVkDirect::RetireCompleted(scheduler);
@@ -542,6 +546,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.formats_hash == pending_game_vk.formats_hash &&
             GameVkDirect::SameRenderingFormats(span.formats, pending_game_vk.formats) &&
             span.recorded_cpass.scene_size == pending_game_vk.scene_size &&
+            (!GameVkDirect::MotionKeyEnabled() ||
+             span.recorded_cpass.motion_param == pending_game_vk.motion_param) &&
             span.recorded_target_scale == pending_game_vk.target_scale &&
             target_scale[0] == pending_game_vk.target_scale[0] &&
             target_scale[1] == pending_game_vk.target_scale[1] &&
@@ -600,6 +606,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     ctx.needs_barrier = false;
     ctx.attachment_feedback_loop = false;
     ctx.push_data.scene_size = 0;
+    ctx.clear_keep.clear();
     // Every exit, an early reject and a normal return alike, must clear the images this draw
     // marked as targets (`is_target` outliving the span breaks the next binding) and flush the
     // barriers it armed (a pending barrier may not land inside a render pass).
@@ -625,20 +632,36 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     } scope_cleanup{*this, ctx};
     PrepareRenderState(pipeline, ctx);
     const RenderState state = BeginRendering(pipeline, ctx);
+    // BB_GAME_VK_DIRECT_CLEAR_KEEP: the begin above consumed the colour targets' clear meta. A
+    // reject below lets the inline replay begin the same pass again, and without the bits put
+    // back the game's requested clear would never execute (stale/white target contents).
+    const auto restore_kept_clears = [&ctx, this] {
+        for (const auto& kept : ctx.clear_keep) {
+            texture_cache.TouchMeta(kept.first, kept.second, true);
+        }
+        ctx.clear_keep.clear();
+    };
+    const auto reject_after_begin = [&](GameVkDirect::ExecuteReject reason) {
+        restore_kept_clears();
+        return reject(reason);
+    };
     if (scheduler.SecondaryAborted()) {
         GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Other, span, 0, 0,
                                           "secondary_aborted");
-        return reject(GameVkDirect::ExecuteReject::Other);
+        return reject_after_begin(GameVkDirect::ExecuteReject::Other);
     }
     // The secondary's draws read the pass constants its own recording resolved; a republished
-    // scene size or a moved target scale would change them under the recorded commands.
+    // scene size, a moved target scale or UI-edge parameter would change them under the recorded
+    // commands.
     if (ctx.push_data.scene_size != span.recorded_cpass.scene_size ||
+        (GameVkDirect::MotionKeyEnabled() &&
+         ctx.push_data.motion_param != span.recorded_cpass.motion_param) ||
         target_scale[0] != span.recorded_target_scale[0] ||
         target_scale[1] != span.recorded_target_scale[1]) {
         GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Other, span,
                                           span.recorded_cpass.scene_size,
                                           ctx.push_data.scene_size, "scale_or_scene");
-        return reject(GameVkDirect::ExecuteReject::Other);
+        return reject_after_begin(GameVkDirect::ExecuteReject::Other);
     }
     // The secondary was recorded with its own inheritance info; executing it inside this pass
     // is only legal while the live instance names exactly the same attachments (VUIDs
@@ -686,7 +709,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                                   span.formats.stencil_format != vk::Format::eUndefined);
         GameVkDirect::ReportExecuteFormats(span, live_formats, span_fits, live_declares_fit,
                                            GameVkDirect::HashRenderingFormats(live_formats));
-        return reject(GameVkDirect::ExecuteReject::Formats);
+        return reject_after_begin(GameVkDirect::ExecuteReject::Formats);
     }
     // A pass that begins by clearing an attachment cannot share its instance with the spans
     // before it: the run holds one span per clear.
@@ -717,6 +740,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.set1 = span.set1;
         pending_game_vk.set2 = span.set2;
         pending_game_vk.scene_size = ctx.push_data.scene_size;
+        pending_game_vk.motion_param = ctx.push_data.motion_param;
         pending_game_vk.target_scale = {target_scale[0], target_scale[1]};
         pending_game_vk.registry_generation = texture_cache.RegistryGeneration();
         pending_game_vk.scene_started = scene_started;
@@ -739,6 +763,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         span.secondary_cmdbuf = nullptr;
         span.owner = nullptr;
         span.slot_chunks.clear();
+        // This pass instance really executes: the consumed clear bits are part of it now.
+        ctx.clear_keep.clear();
         GameVkDirect::NoteSpanExecuted();
         GameVkDirect::NoteDynamicHit(*published, span.draws);
     };
@@ -837,7 +863,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             // its attachments already hold the pass's content, so the replay must load it.
             scheduler.ResumeRendering(state);
         }
-        return reject(GameVkDirect::ExecuteReject::Epoch);
+        return reject_after_begin(GameVkDirect::ExecuteReject::Epoch);
     }
     if (ctx.needs_barrier) {
         V2SetSkip::Invalidate();
@@ -856,6 +882,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                             u64 ready_req_seq,
                             const Vulkan::V2Ready::IndexBlock* ready_index,
                             const Vulkan::V2Ready::GpuPrepDraw* pre_dispatched) {
+    NoteStreamWork(); // BB_STREAM_SUBMIT: an inline draw is GPU work a mid-decode flush may hand over
     // A pass kept open for a pre-dispatched game span may hold only executeCommands: no inline
     // draw may enter it. Close it (and clear a suspended secondary bit) so the next BeginRendering
     // loads instead of clearing.
@@ -866,6 +893,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                   pipeline && pipeline->UsesReady() && V2Ready::CpuEnabled()};
     V2Ready::ActivePhases active_phases{ready_cpu};
     auto& ctx = W().draw_bindings;
+    ctx.clear_keep.clear();
     ctx.ready_index = ready_index != nullptr ? *ready_index : Vulkan::V2Ready::IndexBlock{};
     const bool split_verify = draw_split_verify;
     BB_SECTION(DrawRecord);
@@ -1893,6 +1921,7 @@ void Rasterizer::CutPendingPassBefore(const RenderState& state) {
     const u64 current_tick = scheduler.CurrentTick();
     SubmitInfo info{};
     scheduler.Flush(info);
+    stream_dirty.store(false, std::memory_order_relaxed); // everything recorded so far is queued
     BbTimeline::Note(BbTimeline::VulkanSubmit, current_tick, DrawPipe::OnStageB() ? 1 : 0);
     return current_tick;
 }

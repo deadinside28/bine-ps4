@@ -114,6 +114,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .one_walk = ShaderV2::ReadyOneWalkWanted(),
         .srt_direct = ShaderV2::ReadySrtDirectWanted(),
         .typed_fast = ShaderV2::ReadyTypedFastWanted(),
+        .typed_spec = ShaderV2::ReadyTypedSpecWanted(),
+        .typed_hw = ShaderV2::ReadyTypedHwWanted() && V2Ready::FlatRootsUsable(),
         .cost = ShaderV2::ReadyCostMode(),
         .tsharp_index = V2Ready::IndexUsable(),
         .flat_roots = V2Ready::FlatRootsUsable(),
