@@ -24,7 +24,20 @@ bool Requested() {
     return on;
 }
 
+bool ReadyTickWanted() {
+    static const bool on = !bb_env_off("BB_BINDLESS_READY_TICK");
+    return on;
+}
+
 namespace {
+
+/// BB_BINDLESS_TICK_CHECK=1: count (and print the first few) releases whose retire tick the GPU
+/// already passed while the Port was still recording: such a slot may be handed out again at
+/// once, while the commands recorded after the retire tick may still run.
+bool TickCheckWanted() {
+    static const bool on = bb_env_on("BB_BINDLESS_TICK_CHECK") != 0;
+    return on;
+}
 
 std::atomic<u64> g_release_epoch{1};
 
@@ -53,6 +66,9 @@ struct State {
     u32 next_external_id = 0x80000000u;
     std::atomic<u64> tick{1};
     std::atomic<u64> gpu_tick{0};
+    /// BB_BINDLESS_TICK_CHECK: the newest recording position PollGpu saw (not the retire tick:
+    /// the question is whether the GPU had caught up with what was being recorded).
+    std::atomic<u64> recording_tick{0};
     u64 collected_gpu_tick = 0;
     bool ready = false;
 };
@@ -315,14 +331,49 @@ u32 AcquireImageLocked(State& s, BindlessImageKind kind, u64 view_id, vk::ImageV
     return index;
 }
 
+/// BB_BINDLESS_TICK_CHECK: a release whose retire tick is not newer than the GPU's known tick
+/// may be collected (and its index reused) at the very next Acquire. `live` additionally says
+/// the Port was still recording beyond the GPU at the last PollGpu, so commands that could name
+/// the slot may be in flight.
+void NoteRetireCheck(State& s, u64 tick, bool sampler) {
+    const u64 gpu = s.gpu_tick.load(std::memory_order_relaxed);
+    if (tick > gpu) {
+        return;
+    }
+    (sampler ? BbStats::v2_bindless_stale_retire_smp : BbStats::v2_bindless_stale_retire_img)
+        .fetch_add(1, std::memory_order_relaxed);
+    const u64 recording = s.recording_tick.load(std::memory_order_relaxed);
+    if (recording <= gpu) {
+        return;
+    }
+    BbStats::v2_bindless_stale_retire_live.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<u32> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::printf("Bindless tick check: %s slot retired at tick %llu <= GPU %llu while recording "
+                    "%llu; it may be reused before the GPU passed the recording\n",
+                    sampler ? "sampler" : "image", (unsigned long long)tick,
+                    (unsigned long long)gpu, (unsigned long long)recording);
+        std::fflush(stdout);
+    }
+}
+
 /// Releases every bindless slot of a view. True when a slot was actually freed (and may be
-/// handed out again, which is what invalidates a cached index).
-bool ReleaseViewLocked(State& s, u64 view_id) {
+/// handed out again, which is what invalidates a cached index). `clear_now`: write the null
+/// element before the caller destroys the view.
+///
+/// A guest view is released from TextureCache's DeferOperation, which runs only once the GPU
+/// finished the tick captured at the deletion; the image is already untracked and unregistered
+/// there, so no draw recorded after the deletion can resolve it, and the view handle is destroyed
+/// right after this call. With BB_BINDLESS_READY_TICK the element may therefore keep the old view
+/// until Collect clears it: no submitted command names the slot, and Collect runs before the
+/// index is handed out again (past the recording tick in the same mode).
+bool ReleaseViewLocked(State& s, u64 view_id, bool clear_now) {
     const auto it = s.view_slots.find(view_id);
     if (it == s.view_slots.end()) {
         return false;
     }
     const u64 tick = s.tick.load(std::memory_order_relaxed);
+    const bool check = TickCheckWanted();
     bool released = false;
     for (u32 i = 0; i < BindlessImageKindCount; ++i) {
         const auto kind = BindlessImageKind(i);
@@ -330,9 +381,14 @@ bool ReleaseViewLocked(State& s, u64 view_id) {
             const u32 index = s.images[i]->ReleaseKey(key, tick);
             if (index != InvalidIndex) {
                 released = true;
-                // The handle dies now; the element must not name it even for the few frames
-                // before Collect hands the index out again.
-                WriteImage(s, kind, index, VK_NULL_HANDLE, NullImageLayout(kind));
+                if (check) {
+                    NoteRetireCheck(s, tick, false);
+                }
+                if (clear_now) {
+                    // The handle dies now; the element must not name it even for the few frames
+                    // before Collect hands the index out again.
+                    WriteImage(s, kind, index, VK_NULL_HANDLE, NullImageLayout(kind));
+                }
             }
         }
     }
@@ -404,7 +460,9 @@ void ReleaseView(u64 view_id) {
     // The epoch is what invalidates a cached index: bump it only when the pool can hand the
     // slot out again. A release of a view that held none (the guest drops an image the binder
     // never sampled) must not wipe every v2 binding memo for the next frame.
-    if (ReleaseViewLocked(s, view_id)) {
+    // BB_BINDLESS_READY_TICK: this call runs from the deferred image cleanup (the GPU finished
+    // the submission the view was last recorded in), so the element may stay until Collect.
+    if (ReleaseViewLocked(s, view_id, !ReadyTickWanted())) {
         g_release_epoch.fetch_add(1, std::memory_order_relaxed);
         // The Ready registry's memos hold bindless indices: a released slot invalidates them,
         // and its memo stamp carries that (the memo hit does not read the release epoch).
@@ -424,11 +482,15 @@ void ReleaseExternalView(vk::ImageView view) {
     }
     const u32 view_id = it->second;
     s.external_view_ids.erase(it);
-    // No epoch bump: these are the upscaler's and the port's own views, acquired through
-    // AcquireExternalImage, and no v2 memo caches their ids (the samplers and images that do
-    // are guest views released through ReleaseView/ReleaseSampler). Their slot reuse is
-    // harmless for the same reason.
-    ReleaseViewLocked(s, view_id);
+    // Host-owned views are destroyed right after this call (the upscaler's view cache rotates
+    // them without waiting for the GPU), so the element must be cleared now. BB_BINDLESS_READY_TICK
+    // still invalidates every memo that cached the slot index: the external id range can hand
+    // the slot to another view while a recorded command still names the old element.
+    const bool released = ReleaseViewLocked(s, view_id, true);
+    if (released && ReadyTickWanted()) {
+        g_release_epoch.fetch_add(1, std::memory_order_relaxed);
+        BbResources::ReadyValues::NoteMemoEpoch();
+    }
 }
 
 void ReleaseSampler(vk::Sampler sampler) {
@@ -437,11 +499,17 @@ void ReleaseSampler(vk::Sampler sampler) {
     }
     State& s = *state;
     std::scoped_lock lock{s.mutex};
-    const u32 index =
-        s.samplers->ReleaseKey(HandleBits(sampler), s.tick.load(std::memory_order_relaxed));
+    const u64 tick = s.tick.load(std::memory_order_relaxed);
+    const u32 index = s.samplers->ReleaseKey(HandleBits(sampler), tick);
     if (index != InvalidIndex) {
+        if (TickCheckWanted()) {
+            NoteRetireCheck(s, tick, true);
+        }
         g_release_epoch.fetch_add(1, std::memory_order_relaxed);
         BbResources::ReadyValues::NoteMemoEpoch();
+        // The sampler cache destroys the handle right after this call, so the element must not
+        // keep naming it (a sampler descriptor with a dead VkSampler hangs RADV). Only the slot's
+        // reuse is deferred: with BB_BINDLESS_READY_TICK it waits for the recording tick.
         WriteSampler(s, index, s.fallback_sampler);
     }
 }
@@ -452,7 +520,13 @@ u64 ReleaseEpoch() noexcept {
 
 void NotifyTick(u64 tick) {
     if (state != nullptr) {
-        state->tick.store(tick, std::memory_order_relaxed);
+        // Monotonic: a pass worker (or a publisher running in order later) may report an older
+        // recording position after the sequencer reported a newer one, and a retire tick that
+        // falls backwards would let a slot be reused under commands already recorded.
+        u64 known = state->tick.load(std::memory_order_relaxed);
+        while (known < tick &&
+               !state->tick.compare_exchange_weak(known, tick, std::memory_order_relaxed)) {
+        }
     }
 }
 
@@ -470,6 +544,9 @@ void PollGpu(Scheduler& scheduler) {
         return;
     }
     const u64 submitted = scheduler.CurrentTick();
+    if (TickCheckWanted()) {
+        state->recording_tick.store(submitted, std::memory_order_relaxed);
+    }
     if (submitted <= 1) {
         return;
     }

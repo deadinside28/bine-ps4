@@ -442,7 +442,12 @@ void TextureCache::GarbageCollectSamplers() {
         // this: the bump precedes the destroy, so a reader past it falls back to GetSampler.
         sampler_epoch.fetch_add(1, std::memory_order_release);
         // BB_V2_BINDLESS: the set-1 sampler slot names this handle; retire it before the
-        // sampler cache destroys the handle.
+        // sampler cache destroys the handle. BB_BINDLESS_READY_TICK: retire at this recording's
+        // tick: a sampler taken by a Ready draw no longer calls AcquireSampler on every use, so
+        // the last NotifyTick may be older than the draws that still name the slot.
+        if (Vulkan::Bindless::ReadyTickWanted()) {
+            Vulkan::Bindless::NotifyTick(scheduler.CurrentTick());
+        }
         Vulkan::Bindless::ReleaseSampler(samplers.at(key).Handle());
         sampler_lru.Free(samplers.at(key).lru_id);
         samplers.erase(key);

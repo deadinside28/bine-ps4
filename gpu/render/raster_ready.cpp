@@ -777,6 +777,13 @@ bool Rasterizer::PrepareVerifyReferenceRowFor(const GraphicsPipeline& pipeline,
 }
 
 void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContext& ctx) {
+    // BB_BINDLESS_READY_TICK: a Ready draw's set-1 indices are acquired by PublishReadyResources
+    // and named by this push block. Without this, `tick` freezes with BB_V2_READY (and
+    // PLAIN_UPGRADE sends almost every draw here) while PollGpu moves gpu_tick: a released slot
+    // would retire below the GPU and be handed out again while commands may still name it.
+    if (Bindless::ReadyTickWanted()) {
+        Bindless::NotifyTick(scheduler.CurrentTick());
+    }
     Shader::AbiV2::ReadyPushData push;
     for (const auto* stage : pipeline.GetStages()) {
         if (!stage) continue;
@@ -996,6 +1003,12 @@ void Rasterizer::UpdateReadyMipBias() {
 u32 Rasterizer::PublishReadyResources() {
     if (!V2Ready::Available()) {
         return 0;
+    }
+    // BB_BINDLESS_READY_TICK: the same reason as RecordReadyBindings: this is where a Ready
+    // draw's images and samplers are acquired, so the retire tick of a release must not fall
+    // behind the submission that will name the result.
+    if (Bindless::ReadyTickWanted()) {
+        Bindless::NotifyTick(scheduler.CurrentTick());
     }
     thread_local std::vector<V2Ready::PendingImageSlot> pending_images;
     thread_local std::vector<V2Ready::PendingSamplerSlot> pending_samplers;

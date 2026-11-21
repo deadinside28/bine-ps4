@@ -248,6 +248,11 @@ inline std::atomic<std::uint64_t> v2_bindless_draws{0};
 /// layout changed, and binds that found their array full (they use slot 0).
 inline std::atomic<std::uint64_t> v2_bindless_stable_draws{0}, v2_bindless_relayouts{0},
     v2_bindless_pool_full{0};
+/// BB_BINDLESS_TICK_CHECK=1 (diagnostic): slots retired at a tick the GPU already passed (the
+/// next Acquire may hand them out at once), image and sampler separately, and of those the ones
+/// released while the Port was still recording beyond the GPU.
+inline std::atomic<std::uint64_t> v2_bindless_stale_retire_img{0},
+    v2_bindless_stale_retire_smp{0}, v2_bindless_stale_retire_live{0};
 /// BB_V2_TABLE=1: draws recorded with a set-2 row, and those whose every V# resolved (the
 /// shader reads PushData and all buffers from the row).
 inline std::atomic<std::uint64_t> v2_table_draws{0}, v2_table_full_draws{0};
