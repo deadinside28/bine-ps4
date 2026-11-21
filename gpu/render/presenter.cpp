@@ -496,10 +496,11 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& bine_attr
 
     BbStats::frame_number.fetch_add(1, std::memory_order_relaxed);
     bine_frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
-    bine_frame->ready_tick = draw_scheduler.CurrentTick();
     SubmitInfo bine_info{};
     draw_scheduler.NoteFrameEndSubmission();
-    draw_scheduler.Flush(bine_info);
+    // The tick the submission actually signals: the frame's present waits for it, and another
+    // producer may have taken CurrentTick() between reading it and the Flush.
+    bine_frame->ready_tick = draw_scheduler.Flush(bine_info);
     bine_frame->present_id = LowLatency::Get().RenderSubmitEnd(); // the frame's last submission
     BbTimeline::Note(BbTimeline::PipeTask, 5, bine_frame->ready_tick);
 
@@ -941,10 +942,10 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
     bine_info.AddSignal(swapchain.GetPresentReadySemaphore());
     const u64 bine_presentId = !bine_blank && bine_last && !bine_source ? bine_frame->present_id : 0;
     bine_info.present_id = bine_presentId; // low latency: the frame's own present
+    const u64 bine_presentTick = present_scheduler.Flush(bine_info);
     if (bine_generated) {
-        bine_generatedTick = present_scheduler.CurrentTick();
+        bine_generatedTick = bine_presentTick;
     }
-    present_scheduler.Flush(bine_info);
     {
         std::scoped_lock bine_lock{Scheduler::submit_mutex};
         BbStats::WaitTimer bine_timer{BbStats::present_call_ns};

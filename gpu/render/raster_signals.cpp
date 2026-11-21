@@ -623,7 +623,6 @@ void Rasterizer::WaitPreviousFrame() {
     if (previous != 0 && previous < now) {
         semaphore->Wait(previous);
     }
-    scheduler.Flush(); // this frame's commands go to the GPU, their tick is the next wait
-    previous = now;
+    previous = scheduler.Flush(); // this frame's commands go to the GPU, their tick is the next wait
 }
 } // namespace Vulkan

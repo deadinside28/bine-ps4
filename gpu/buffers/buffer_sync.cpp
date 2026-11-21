@@ -37,6 +37,7 @@
 #include "vulkan/platform.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/submit_waits.h"
 #include "textures/texture_cache.h"
 #include "buffers/buffer_cache_internal.h"
 
@@ -464,7 +465,12 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info) {
     // recording thread), after the submissions still on their way there.
     auto bine_binds = std::make_shared<std::vector<ArenaBinds>>(std::move(pending_binds));
     pending_binds.clear();
-    bine_info.before_submit.push_back([this, bine_binds, bine_waitTick, bine_waitSema, bine_signalTick, bine_signalSema] {
+    const u64 bine_tick = bine_info.scheduler_tick;
+    bine_info.before_submit.push_back([this, bine_binds, bine_waitTick, bine_waitSema, bine_signalTick,
+                                      bine_signalSema, bine_tick] {
+        // The bindSparse goes out before this submission's own signal (in the same queue): a wait
+        // on a tick at or past it would never be satisfied.
+        Vulkan::SubmitWaits::NoteBindWait(bine_waitTick, bine_tick);
         std::vector<vk::SparseBufferMemoryBindInfo> bine_bufferBinds;
         bine_bufferBinds.reserve(bine_binds->size());
         u64 bine_ranges = 0;
