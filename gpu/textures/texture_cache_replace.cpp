@@ -241,6 +241,10 @@ void TextureCache::DropTextureReplacement(Image& image, const char* why) {
     // Commands already recorded may name this image and its views: they go with the GPU's
     // current tick, as a deleted image's do.
     scheduler.DeferOperation([this, dead = std::move(dead)]() mutable {
+        // BB_BINDLESS_READY_TICK: see TextureCache::DeleteImage: retire at this recording's tick.
+        if (Vulkan::Bindless::ReadyTickWanted()) {
+            Vulkan::Bindless::NotifyTick(scheduler.CurrentTick());
+        }
         for (const ImageViewId view_id : dead->view_ids) {
             // BB_V2_BINDLESS: the replacement's views are about to be destroyed.
             Vulkan::Bindless::ReleaseView(u64(view_id.index) + 1);

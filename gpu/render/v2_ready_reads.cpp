@@ -134,6 +134,10 @@ struct State {
     // Statistics (per frame line).
     std::atomic<u64> checks{0}, waits{0}, wait_cycles{0}, resolved{0}, skipped{0}, unknown{0},
         lost{0}, vsharp{0}, worker{0}, probe_ok{0}, probe_bad{0};
+    /// A trap write that found the draw pipe busy: no queued read over its range at all, the
+    /// newest queued read already finished (a later unrecorded draw may still read it), and the
+    /// ones BB_READY_WAIT_PIPE flushed first (diagnostic of the early return).
+    std::atomic<u64> no_tick_pipe{0}, stale_tick_pipe{0}, pipe_flushed{0};
     u32 logged = 0;
 };
 
@@ -250,6 +254,11 @@ bool RangesWanted() {
     // BB_PASS_POOL=stream records into segments submitted later: the tick a draw is noted with
     // is not proven to be the one that carries it, so that mode keeps Finish().
     static const bool on = !bb_env_off("BB_V2_READY_WRITE_WAIT") && !PassPool::StreamEnabled();
+    return on;
+}
+
+bool PipeWaitWanted() {
+    static const bool on = bb_env_on("BB_READY_WAIT_PIPE") != 0;
     return on;
 }
 
@@ -506,6 +515,25 @@ void NoteWorkerStore(VAddr address, u64 size) {
     }
 }
 
+void NotePipeBusy(bool tick_zero, bool flushed) {
+    State& s = GetState();
+    if (flushed) {
+        s.pipe_flushed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    (tick_zero ? s.no_tick_pipe : s.stale_tick_pipe).fetch_add(1, std::memory_order_relaxed);
+    // A diagnostic line only: the counts are in the window summary. BB_V2_READY_TRAP_STATS is the
+    // existing switch of the trap write's attribution; BB_READY_WAIT_PIPE is the fix that keeps
+    // the write from landing under an unrecorded draw.
+    static const bool tell = PipeWaitWanted() || bb_env_on("BB_V2_READY_TRAP_STATS") != 0;
+    static std::atomic<u32> told{0};
+    if (tell && told.fetch_add(1, std::memory_order_relaxed) < 4) {
+        std::printf("Ready CPU-write: the draw pipe is busy and the newest queued read over the "
+                    "write is %s; BB_READY_WAIT_PIPE=1 flushes before lifting\n",
+                    tick_zero ? "missing" : "already finished");
+    }
+}
+
 void NoteWait(u64 cycles) {
     State& s = GetState();
     s.waits.fetch_add(1, std::memory_order_relaxed);
@@ -544,6 +572,16 @@ void PrintSummary() {
                 (unsigned long long)requests.tasks.load(std::memory_order_relaxed),
                 (unsigned long long)requests.flushes.load(std::memory_order_relaxed),
                 (unsigned long long)requests.watchdogs.load(std::memory_order_relaxed));
+    const u64 no_tick_pipe = s.no_tick_pipe.exchange(0, std::memory_order_relaxed);
+    const u64 stale_tick_pipe = s.stale_tick_pipe.exchange(0, std::memory_order_relaxed);
+    const u64 pipe_flushed = s.pipe_flushed.exchange(0, std::memory_order_relaxed);
+    if (no_tick_pipe != 0 || stale_tick_pipe != 0 || pipe_flushed != 0) {
+        std::printf("Ready CPU-write: draw pipe busy with no queued read %llu times, with only a "
+                    "finished one %llu; flushed first %llu (BB_READY_WAIT_PIPE=%d)\n",
+                    (unsigned long long)no_tick_pipe,
+                    (unsigned long long)stale_tick_pipe,
+                    (unsigned long long)pipe_flushed, int(PipeWaitWanted()));
+    }
 }
 
 } // namespace Vulkan::V2ReadyReads
@@ -625,20 +663,11 @@ void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
         return;
     }
     const bool ranges = V2ReadyReads::RangesWanted();
-    u64 tick = 0;
-    if (ranges) {
-        // Stage B logs a draw's reads as it records them. This thread is not stage A: no drain
-        // here (DrainDrawPipe is stage A's). The draws committed but not recorded yet are still
-        // covered: the flush task below goes after them in the draw pipe.
-        tick = V2ReadyReads::TestTick(scheduler);
-        tick = std::max(tick, V2ReadyReads::NewestOver(scheduler, address, size));
-        if (tick == 0 || scheduler.IsFree(tick)) {
-            return;
-        }
-    }
+    const u64 start = __rdtsc();
+    V2ReadyReads::FlushRequests& requests = V2ReadyReads::GetFlushRequests();
     // A long wait prints what is stuck; it never lets the write through (the store follows the
     // fault handler's return, and the queued draws would then read the new bytes).
-    const auto watchdog = [this, tick](const char* what, u64 waited) {
+    const auto watchdog = [this](const char* what, u64 tick, u64 waited) {
         V2ReadyReads::FlushRequests& requests = V2ReadyReads::GetFlushRequests();
         requests.watchdogs.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<u32> reports{0};
@@ -672,7 +701,7 @@ void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
                     (unsigned long long)requested);
         std::fflush(stdout);
     };
-    const auto request_flush = [this, tick]() -> u64 {
+    const auto request_flush = [this](u64 tick) -> u64 {
         V2ReadyReads::FlushRequests& requests = V2ReadyReads::GetFlushRequests();
         u64 number;
         bool send = false;
@@ -693,26 +722,24 @@ void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
         }
         return number;
     };
-    const u64 start = __rdtsc();
-    V2ReadyReads::FlushRequests& requests = V2ReadyReads::GetFlushRequests();
-    // Only a tick still being recorded needs a flush request: a tick below the recording one is
-    // already in a submission on its way to the queue.
-    if (!ranges || (!scheduler.IsSubmitted(tick) && tick >= scheduler.CurrentTick())) {
-        u64 request = 0;
+    // Waits until the flush task numbered `request` ran. A task that snapshotted the requests
+    // before this one is asked for again. `stop_when_submitted` keeps the old shortcut for a
+    // known tick (a tick below the recording one is already in a submission on its way); the pipe
+    // flush waits for the task itself, because only the task proves the queued draws were
+    // recorded, and there is no tick to fall back on when the lookup found none.
+    const auto wait_flush = [&](u64 request, u64 tick, bool stop_when_submitted) {
         for (;;) {
-            if (request == 0) {
-                request = request_flush();
-            }
             bool covered = false;
             {
                 std::unique_lock lk{requests.mutex};
-                auto next_report = std::chrono::steady_clock::now() + V2ReadyReads::GuestWaitWatchdog;
+                auto next_report =
+                    std::chrono::steady_clock::now() + V2ReadyReads::GuestWaitWatchdog;
                 while (requests.served < request && requests.queued) {
                     if (requests.cv.wait_until(lk, next_report) == std::cv_status::timeout) {
                         const auto now = std::chrono::steady_clock::now();
                         if (now >= next_report) {
                             lk.unlock();
-                            watchdog("a flush request", 5000);
+                            watchdog("a flush request", tick, 5000);
                             lk.lock();
                             next_report = std::chrono::steady_clock::now() +
                                           V2ReadyReads::GuestWaitWatchdog;
@@ -721,23 +748,67 @@ void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
                 }
                 covered = requests.served >= request;
             }
-            if (covered || (ranges && scheduler.IsSubmitted(tick))) {
-                break; // the flush task ran after the request, or the tick went out meanwhile
+            // The flush task ran after the request, or the tick went out meanwhile.
+            if (covered || (stop_when_submitted && tick != 0 && scheduler.IsSubmitted(tick))) {
+                return;
             }
-            // The task's snapshot of the requests was taken before this one: ask once more
-            // (unless a submission covered the tick meanwhile).
-            request = 0;
+            // The task's snapshot of the requests was taken before this one: ask once more.
+            request = request_flush(tick);
         }
+    };
+    u64 tick = 0;
+    bool waited = false;
+    if (ranges) {
+        // Stage B logs a draw's reads as it records them. This thread is not stage A: no drain
+        // here (DrainDrawPipe is stage A's). The draws committed but not recorded yet are still
+        // covered: the flush task below goes after them in the draw pipe.
+        tick = V2ReadyReads::TestTick(scheduler);
+        tick = std::max(tick, V2ReadyReads::NewestOver(scheduler, address, size));
+        if (!DrawPipeIdle()) {
+            // A draw is still being recorded, so it is not in the read table: the lookup above
+            // cannot see that it reads this range. This is true when it found nothing, and also
+            // when its newest answer is an older draw the GPU already finished. The flush task
+            // goes after the draws handed over before this write; wait for the task itself, then
+            // look again.
+            if (V2ReadyReads::PipeWaitWanted()) {
+                // The request itself is identified by the submission being recorded: the lookup
+                // tick may be 0 or an already finished draw, but the flush covers what this
+                // recording hands over before the write.
+                const u64 request_tick = scheduler.CurrentTick();
+                wait_flush(request_flush(request_tick), request_tick, false);
+                waited = true;
+                V2ReadyReads::NotePipeBusy(tick == 0, true);
+                tick = V2ReadyReads::TestTick(scheduler);
+                tick = std::max(tick, V2ReadyReads::NewestOver(scheduler, address, size));
+            } else {
+                V2ReadyReads::NotePipeBusy(tick == 0, false);
+            }
+        }
+        if (tick == 0 || scheduler.IsFree(tick)) {
+            if (waited) {
+                V2ReadyReads::NoteWait(__rdtsc() - start);
+            }
+            return;
+        }
+    }
+    // Only a tick still being recorded needs a flush request: a tick below the recording one is
+    // already in a submission on its way to the queue.
+    if (!ranges || (!scheduler.IsSubmitted(tick) && tick >= scheduler.CurrentTick())) {
+        wait_flush(request_flush(tick), tick, ranges);
+        waited = true;
     }
     if (ranges) {
         // No timeout: skipping the submission wait would let the store land under the queued
         // reads. Past a watchdog interval the wait says what is stuck and goes on.
         scheduler.WaitSubmittedNoSubmit(
             tick, V2ReadyReads::GuestWaitWatchdog,
-            [&watchdog] { watchdog("a submission handed to the queue", 5000); });
+            [&watchdog, tick] { watchdog("a submission handed to the queue", tick, 5000); });
         scheduler.GetWorkSemaphore()->Wait(tick);
+        waited = true;
     }
-    V2ReadyReads::NoteWait(__rdtsc() - start);
+    if (waited) {
+        V2ReadyReads::NoteWait(__rdtsc() - start);
+    }
 }
 
 
