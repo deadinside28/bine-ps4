@@ -209,6 +209,11 @@ void TextureCache::DeleteImage(ImageId image_id) {
     // The image and its views go once the GPU is done with them.
     scheduler.DeferOperation([this, image_id] {
         Image& dead = slot_images[image_id];
+        // BB_BINDLESS_READY_TICK: the retire tick must be the position of the recording that
+        // may still name these views, not whatever bindless draw happened to be recorded last.
+        if (Vulkan::Bindless::ReadyTickWanted()) {
+            Vulkan::Bindless::NotifyTick(scheduler.CurrentTick());
+        }
         for (const auto& backing : dead.backing_images) {
             for (const ImageViewId view_id : backing.image_view_ids) {
                 // BB_V2_BINDLESS: the view's set-1 slot must not outlive the handle.

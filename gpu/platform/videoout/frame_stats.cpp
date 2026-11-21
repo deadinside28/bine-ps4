@@ -551,6 +551,24 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
             std::printf("\n");
         }
     }
+    if (bb_env_on("BB_BINDLESS_TICK_CHECK")) {
+        // A slot retired at or below the GPU's tick is collectable at the next Acquire; the
+        // second counter says the Port was still recording beyond it, so a command that names
+        // the slot may be in flight and read the element after its reuse.
+        const u64 img =
+            BbStats::v2_bindless_stale_retire_img.exchange(0, std::memory_order_relaxed);
+        const u64 smp =
+            BbStats::v2_bindless_stale_retire_smp.exchange(0, std::memory_order_relaxed);
+        const u64 live =
+            BbStats::v2_bindless_stale_retire_live.exchange(0, std::memory_order_relaxed);
+        if (img != 0 || smp != 0 || live != 0) {
+            std::printf("Bindless tick check: %llu image / %llu sampler slots retired at or below "
+                        "the GPU tick, %llu of them while recording was still ahead of the GPU\n",
+                        static_cast<unsigned long long>(img),
+                        static_cast<unsigned long long>(smp),
+                        static_cast<unsigned long long>(live));
+        }
+    }
     if (Vulkan::ShaderV2::ReadyWanted()) {
         static u64 last_ready = 0;
         const u64 ready = BbStats::v2_ready_draws.load(std::memory_order_relaxed);
