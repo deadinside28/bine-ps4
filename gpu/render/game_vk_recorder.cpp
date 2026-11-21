@@ -25,6 +25,7 @@
 #include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/ready.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
 #include "vulkan/timeline.h"
 
@@ -106,6 +107,10 @@ struct Counters {
     std::array<std::atomic<u64>, 256> breaks_op_opcode{};
     /// The same breaks for SetContextReg, by kPassRanges sub-group (BreaksSpanPassRangeBucket).
     std::array<std::atomic<u64>, 7> breaks_pass_bucket{};
+    /// BB_PASS_DB_CTL_FILTER + BB_PASS_BREAK_TRACE: span breaks the filter prevented, split by the
+    /// word the ordinary rule would have split on (DB_RENDER_CONTROL / CB_SHADER_MASK).
+    std::atomic<u64> breaks_prevented_db_ctl{0};
+    std::atomic<u64> breaks_prevented_cb_smask{0};
     /// Batching (BB_GAME_VK_DIRECT_BATCH): pass instances executed and the spans/chunks they held.
     std::atomic<u64> batch_flushes{0};
     std::atomic<u64> batched_spans{0};
@@ -165,6 +170,8 @@ struct Counters {
         for (std::atomic<u64>& count : breaks_pass_bucket) {
             count.store(0, std::memory_order_relaxed);
         }
+        breaks_prevented_db_ctl.store(0, std::memory_order_relaxed);
+        breaks_prevented_cb_smask.store(0, std::memory_order_relaxed);
         batch_flushes.store(0, std::memory_order_relaxed);
         batched_spans.store(0, std::memory_order_relaxed);
         batched_chunks.store(0, std::memory_order_relaxed);
@@ -1314,6 +1321,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
     // every target-mask write still splits the span.
     const bool tmask_dynamic = g_caps.color_write_mask && TmaskSpanEnabled();
+    const bool db_ctl_filter = DbCtlFilterEnabled();
     if (op == BbCp::Op::ClearState) {
         CloseSpan(ctx, CloseReason::ClearState);
         ApplyToShadow(stream, packet, body_words, op);
@@ -1369,12 +1377,13 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         return true;
     }
     if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words,
-                                              tmask_dynamic)) {
+                                              tmask_dynamic, db_ctl_filter)) {
         if (ctx.build.span.draws != 0) {
             g_count.breaks_op_opcode[u8(op)].fetch_add(1, std::memory_order_relaxed);
             if (op == BbCp::Op::SetContextReg) {
                 const s32 bucket =
-                    BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words, tmask_dynamic);
+                    BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words, tmask_dynamic,
+                                              db_ctl_filter);
                 if (bucket >= 0 && bucket < 7) {
                     g_count.breaks_pass_bucket[u32(bucket)].fetch_add(1,
                                                                       std::memory_order_relaxed);
@@ -1397,6 +1406,22 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             }
         }
         CloseSpan(ctx, CloseReason::BreaksOp);
+    } else if (ctx.build.open && ctx.build.span.draws != 0 && db_ctl_filter) {
+        // BB_PASS_BREAK_TRACE: name the packet the ordinary rule would have split on, so a run
+        // with the filter on still tells what it kept. The second walk runs only while the trace
+        // is on; the counters are diagnostic and never read on the hot path. Counted per packet
+        // (a packet that changes both tolerated words counts once), not per actual span boundary.
+        static const bool trace = bb_env_on("BB_PASS_BREAK_TRACE");
+        if (trace &&
+            BreaksSpanForStream(stream, op, packet + 1, body_words, tmask_dynamic, false)) {
+            const s32 bucket = BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words,
+                                                         tmask_dynamic, false);
+            if (bucket == 0) {
+                g_count.breaks_prevented_db_ctl.fetch_add(1, std::memory_order_relaxed);
+            } else if (bucket == 4) {
+                g_count.breaks_prevented_cb_smask.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     if (ctx.build.open) {
         // The packet is inside the span when it sits exactly at the span's next word; it is
@@ -2487,6 +2512,14 @@ void Report() noexcept {
                         (unsigned long long)bucket_breaks[6]);
         }
     }
+    static const bool break_trace = bb_env_on("BB_PASS_BREAK_TRACE");
+    if (break_trace) {
+        std::printf("Game VK direct breaks prevented: db_ctl %llu, cb_smask %llu\n",
+                    (unsigned long long)g_count.breaks_prevented_db_ctl.exchange(
+                        0, std::memory_order_relaxed),
+                    (unsigned long long)g_count.breaks_prevented_cb_smask.exchange(
+                        0, std::memory_order_relaxed));
+    }
 }
 
 void NoteExecuteReject(ExecuteReject reason) noexcept {
@@ -2664,6 +2697,27 @@ bool MixedPassEnabled() noexcept {
 bool TmaskSpanEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_TMASK_SPAN");
     return enabled;
+}
+
+bool DbCtlFilterEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_PASS_DB_CTL_FILTER");
+    // =exp:N: the same decision while experiment bit N is set, so one run with
+    // BB_EXPERIMENT_CYCLE gives an A/B on the same scene. The mode is read per packet: a toggle
+    // changes the decision from the next packet on (each packet's break decision is independent,
+    // so an open span simply ends or continues at that packet).
+    static const std::uint64_t experiment = [] {
+        const char* value = bb_env("BB_PASS_DB_CTL_FILTER");
+        if (value == nullptr || std::strncmp(value, "exp:", 4) != 0) {
+            return std::uint64_t{0};
+        }
+        char* end = nullptr;
+        const unsigned long bit = strtoul(value + 4, &end, 10);
+        if (end == value + 4 || end == nullptr || *end != '\0') {
+            return std::uint64_t{0};
+        }
+        return bit < 64 ? std::uint64_t{1} << bit : std::uint64_t{0};
+    }();
+    return enabled || (experiment != 0 && BbToggle::Experiment(experiment));
 }
 
 bool MotionKeyEnabled() noexcept {

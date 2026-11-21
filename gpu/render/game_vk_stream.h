@@ -333,6 +333,25 @@ struct DcbStream {
 /// these four bits may stay inside a span.
 inline constexpr u32 kDbRenderControlPassMask = 0xFu;
 
+/// BB_PASS_DB_CTL_FILTER: the DB_RENDER_CONTROL bits whose *rise* or change needs a new span.
+/// Bits 0..1 clear the depth/stencil when a pass begins; a clear bit falling (1 -> 0) after the
+/// clear was consumed changes nothing. Bits 2..4 (copies, resummarize) and 9 (decompress) select
+/// another operation entirely, so any change still ends the span. Bits 5..8 (compress-disable,
+/// copy_centroid, copy_sample) do not alter the pass instance and the default filter already
+/// ignores them; the copy bits 2..3 carry their own options.
+inline constexpr u32 kDbRenderControlClearMask = 0x3u;
+inline constexpr u32 kDbRenderControlOpMask = 0x21Cu;
+
+/// BB_PASS_DB_CTL_FILTER: whether a DB_RENDER_CONTROL write keeps the pass the open span carries.
+/// A clear bit may only fall; the operation bits must be unchanged.
+[[nodiscard]] inline bool DbRenderControlKeepsPass(u32 before, u32 after) noexcept {
+    if ((before & kDbRenderControlOpMask) != (after & kDbRenderControlOpMask)) {
+        return false;
+    }
+    // `after` may not set a clear bit `before` did not have (0 -> 1 is a new clear).
+    return (after & kDbRenderControlClearMask & ~before) == 0;
+}
+
 /// The targets a raw CB_TARGET_MASK enables: bit i is set when nibble i (target i's channel
 /// mask) is non-zero. A write that only changes which channels are written keeps this mask and
 /// is expressible through the dynamic colour write mask inside a continuing secondary.
@@ -351,9 +370,13 @@ inline constexpr u32 kDbRenderControlPassMask = 0xFu;
 /// masks every draw does not end a span per draw. `allow_dynamic_write_mask`: a CB_TARGET_MASK
 /// write that keeps every target's enabled state (its write masks ride the dynamic state) and a
 /// DB_RENDER_CONTROL write that keeps bits 0..3 do not split it either.
+/// `db_ctl_filter` (BB_PASS_DB_CTL_FILTER): a falling DB_RENDER_CONTROL clear bit and any
+/// CB_SHADER_MASK change stay inside; a rising clear bit or a changed copy/resummarize/decompress
+/// bit still splits. Both filters keep the span's own per-draw state: the draw records its
+/// pipeline and dynamic state into the secondary, never the pass instance.
 inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32* body,
-                                u32 body_words,
-                                bool allow_dynamic_write_mask = false) noexcept {
+                                u32 body_words, bool allow_dynamic_write_mask = false,
+                                bool db_ctl_filter = false) noexcept {
     switch (op) {
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
@@ -388,9 +411,20 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
                     NonZeroColorTargetMask(body[1 + k])) {
                 continue;
             }
-            if (word == 0xA000 && stream.Has(word) &&
-                (stream.shadow.reg_array[word] & kDbRenderControlPassMask) ==
-                    (body[1 + k] & kDbRenderControlPassMask)) {
+            if (word == 0xA000 && stream.Has(word)) {
+                const u32 before = stream.shadow.reg_array[word];
+                const u32 after = body[1 + k];
+                if (db_ctl_filter && DbRenderControlKeepsPass(before, after)) {
+                    continue;
+                }
+                if (!db_ctl_filter && (before & kDbRenderControlPassMask) ==
+                                          (after & kDbRenderControlPassMask)) {
+                    continue;
+                }
+            }
+            if (word == 0xA08F && db_ctl_filter) {
+                // The shader output mask is per-draw pipeline state: the continuing secondary
+                // carries it through the draw's own pipeline, never through the pass instance.
                 continue;
             }
             return true;
@@ -407,8 +441,8 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
 /// word changed. The smart-filter skips apply here too, so the telemetry counts the same breaks
 /// BreaksSpanForStream does.
 inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const u32* body,
-                                     u32 body_words,
-                                     bool allow_dynamic_write_mask = false) noexcept {
+                                     u32 body_words, bool allow_dynamic_write_mask = false,
+                                     bool db_ctl_filter = false) noexcept {
     if (op != BbCp::Op::SetContextReg || body == nullptr || body_words < 1) {
         return -1;
     }
@@ -425,9 +459,18 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
                 NonZeroColorTargetMask(body[1 + k])) {
             continue;
         }
-        if (word == 0xA000 && stream.Has(word) &&
-            (stream.shadow.reg_array[word] & kDbRenderControlPassMask) ==
-                (body[1 + k] & kDbRenderControlPassMask)) {
+        if (word == 0xA000 && stream.Has(word)) {
+            const u32 before = stream.shadow.reg_array[word];
+            const u32 after = body[1 + k];
+            if (db_ctl_filter && DbRenderControlKeepsPass(before, after)) {
+                continue;
+            }
+            if (!db_ctl_filter && (before & kDbRenderControlPassMask) ==
+                                      (after & kDbRenderControlPassMask)) {
+                continue;
+            }
+        }
+        if (word == 0xA08F && db_ctl_filter) {
             continue;
         }
         if (word == 0xA000 || word == 0xA002) {
