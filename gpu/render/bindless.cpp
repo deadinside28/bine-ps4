@@ -25,7 +25,7 @@ bool Requested() {
 }
 
 bool ReadyTickWanted() {
-    static const bool on = bb_env_on("BB_BINDLESS_READY_TICK") != 0;
+    static const bool on = !bb_env_off("BB_BINDLESS_READY_TICK");
     return on;
 }
 

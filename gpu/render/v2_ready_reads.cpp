@@ -258,7 +258,7 @@ bool RangesWanted() {
 }
 
 bool PipeWaitWanted() {
-    static const bool on = bb_env_on("BB_READY_WAIT_PIPE") != 0;
+    static const bool on = !bb_env_off("BB_READY_WAIT_PIPE");
     return on;
 }
 
@@ -529,7 +529,8 @@ void NotePipeBusy(bool tick_zero, bool flushed) {
     static std::atomic<u32> told{0};
     if (tell && told.fetch_add(1, std::memory_order_relaxed) < 4) {
         std::printf("Ready CPU-write: the draw pipe is busy and the newest queued read over the "
-                    "write is %s; BB_READY_WAIT_PIPE=1 flushes before lifting\n",
+                    "write is %s; BB_READY_WAIT_PIPE=0 is set, so the trap is lifted without a "
+                    "flush\n",
                     tick_zero ? "missing" : "already finished");
     }
 }
