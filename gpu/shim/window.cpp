@@ -18,6 +18,7 @@
 #include "bbport_settings.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 
 
 namespace {
@@ -397,7 +398,8 @@ bool WindowSDL::PollEvents() {
                 std::printf("Window: closed (%s): the game ends\n",
                             event.type == SDL_EVENT_QUIT ? "quit" : "close button");
                 if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted() ||
-                    Vulkan::ShaderV2::ReadyGpuFlatPrepVerify()) {
+                    Vulkan::ShaderV2::ReadyGpuFlatPrepVerify() ||
+                    Vulkan::V2ReadyCensus::Enabled()) {
                     Vulkan::V2Ready::PrintSummary(true);
                 }
             }

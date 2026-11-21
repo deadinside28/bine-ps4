@@ -16,6 +16,10 @@ namespace Vulkan {
 class Pipeline;
 }
 
+namespace BbGnmReady {
+enum class SlotRefusal : std::uint8_t;
+}
+
 namespace Vulkan::V2ReadyCensus {
 
 bool Enabled();
@@ -52,6 +56,12 @@ void NoteRecordFallback(std::string_view reason);
 /// A draw whose pipeline is not Ready (the call site is RecordDrawBindings). `cp_admitted` is
 /// BbGnmReady::HasAdmittedDraw() for the same draw: no slot vs a gate refusal on an admitted one.
 void NoteNonReadyDraw(const Pipeline& pipeline, bool cp_admitted);
+
+/// BB_V2_READY_TRACE_UNADMITTED: the draw-level reason `gate_gnm_unadmitted` and `slots` missing.
+/// The pipeline selection runs on stage A inside the draw's ScopedDraw, so the admission refusal
+/// is still thread-local there; RecordBindings runs on the draw pipe's post thread and cannot see
+/// it. Counts the program only (the draw itself is counted by NoteNonReadyDraw or UsesReady).
+void NoteGateGnmSlotRefusal(const Pipeline& pipeline, BbGnmReady::SlotRefusal refusal);
 
 /// The CP scan could not read either stage header (the draw has no program words).
 void NoteNoStageHeader(std::uint64_t vs_addr, std::uint64_t ps_addr);

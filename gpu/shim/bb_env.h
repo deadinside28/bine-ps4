@@ -7,23 +7,112 @@
 #ifndef BB_ENV_H
 #define BB_ENV_H
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
-/// The variable's text, or NULL when it is not set.
+#ifndef _WIN32
+/* The preset writes its switches with setenv. A strict C translation unit (no _GNU_SOURCE) gets
+ * no declaration from glibc's stdlib.h; this one is the same as glibc's. */
+extern int setenv(const char* name, const char* value, int overwrite);
+#endif
+
+/// One switch of the BB_V2_READY=full preset.
+typedef struct BbEnvReadyPreset {
+    const char* name;
+    const char* value;
+} BbEnvReadyPreset;
+
+/// BB_V2_READY=full: the maintained set of the functional Ready switches (their names are in
+/// docs/ENVIRONMENT.md). An entry is written into the environment only when its variable is
+/// not set, so `BB_V2_READY=full BB_V2_READY_TYPED=0` keeps TYPED off. Diagnostics, experiments
+/// and the switches that start worker threads are left out on purpose: the Steam Deck budget
+/// (four cores, 15 W) does not pay for extra Ready workers.
+static const BbEnvReadyPreset bb_env_ready_preset_entries[] = {
+    // Wider admission: the functional set the 2026-11 runs measured as growth of the Ready share.
+    {"BB_V2_READY_IMAGES", "1"},
+    {"BB_V2_READY_VERTEX_PULL", "1"},
+    {"BB_V2_READY_TYPED", "1"},
+    {"BB_V2_READY_FORMATTED", "1"},
+    {"BB_V2_READY_RECT_QUAD", "1"},
+    {"BB_V2_READY_GEOM_TESS", "1"},
+    {"BB_V2_READY_LANE_OPS", "1"},
+    {"BB_V2_READY_MIP_BIAS", "1"},
+    {"BB_V2_READY_MOTION", "1"},
+    {"BB_V2_READY_PLAIN_UPGRADE", "1"},
+    // The read path and the draw's flat arguments:
+    {"BB_V2_READY_PAGE_CACHE", "1"},
+    {"BB_V2_READY_ONE_WALK", "1"},
+    {"BB_V2_READY_SRT_DIRECT", "1"},
+    {"BB_V2_READY_TSHARP_INDEX", "1"},
+    {"BB_V2_READY_INDEX_MEMO", "1"},
+    {"BB_V2_READY_FLAT_ROOTS", "1"},
+    {"BB_V2_GPU_FLAT_PREP", "1"},
+    {"BB_V2_READY_TYPED_FAST", "1"},
+    // Admission: the libGnm record verdict and the traps that keep its tables safe.
+    {"BB_V2_READY_TRAP_TABLES", "1"},
+    {"BB_V2_READY_TRAP_PAGES", "1"},
+    {"BB_V2_READY_ADMIT_RECORD", "1"},
+    {"BB_V2_READY_SCAN_OFF_CAPTURED", "1"},
+    {"BB_V2_READY_ADMIT_FAST", "1"},
+    {"BB_V2_READY_WRITE_WAIT", "1"},
+    // The O(1) contracts admit a table that is a libGnm/libc registered command-buffer range
+    // without the draw-time mprotect trap or chunk epoch. Bloodborne's G-buffer draws were 80 %
+    // of `gate_gnm_unadmitted` on the chunk check (the trap/epoch moved between publication and
+    // the draw) while their tables are exactly those registered ranges (2026-11-21 measurement).
+    {"BB_GNM_LIB_ADMIT_CONTRACTS", "1"},
+    // Stage B's measured-safe per-pass gates (already on by default; named so the preset is whole).
+    {"BB_V2_READY_B_STEP_GATE", "1"},
+    {"BB_V2_READY_B_GATE_DEFER", "1"},
+    {"BB_V2_READY_B_VERTEX_TRIM", "1"},
+};
+
+/// Copies the preset's switches into the environment, never overwriting a variable the caller
+/// set (even an empty one). Cheap to call often: an unchanged variable is not written.
+static inline void bb_env_apply_ready_preset(void) {
+    const char* ready = getenv("BB_V2_READY");
+    if (ready == NULL || strcmp(ready, "full") != 0) {
+        return;
+    }
+    for (size_t i = 0; i < sizeof(bb_env_ready_preset_entries) / sizeof(bb_env_ready_preset_entries[0]);
+         ++i) {
+        const BbEnvReadyPreset* entry = &bb_env_ready_preset_entries[i];
+        if (getenv(entry->name) == NULL) {
+            setenv(entry->name, entry->value, 0);
+        }
+    }
+}
+
+/// The variable's text, or NULL when it is not set. The first read in a translation unit also
+/// expands BB_V2_READY=full, so every later read (here or through getenv) sees the preset.
+/// 0: not expanded, 1: one thread is expanding, 2: done: setenv must not run beside a getenv
+/// (glibc moves environ), and two first reads may start on two threads of the same TU.
 static inline const char* bb_env(const char* name) {
+    static int preset_state = 0;
+    if (__atomic_load_n(&preset_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&preset_state, &expected, 1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            bb_env_apply_ready_preset();
+            __atomic_store_n(&preset_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&preset_state, __ATOMIC_ACQUIRE) != 2) {
+                /* The other thread is writing the preset into the environment. */
+            }
+        }
+    }
     return getenv(name);
 }
 
 /// Set and starting with '1' (BB_X=1).
 static inline int bb_env_on(const char* name) {
-    const char* value = getenv(name);
+    const char* value = bb_env(name);
     return value && value[0] == '1';
 }
 
 /// Set and starting with '0' (BB_X=0: a feature on by default switched off).
 static inline int bb_env_off(const char* name) {
-    const char* value = getenv(name);
+    const char* value = bb_env(name);
     return value && value[0] == '0';
 }
 
@@ -40,9 +129,36 @@ static inline const char* bb_shader_v2_mode(void) {
     return value;
 }
 
+/// BB_V2_READY's value, as the Ready code reads it. `full` is the preset above; `1*`, `verify`
+/// and `measure` keep their old meanings, anything else stays off.
+typedef enum BbEnvReadyMode {
+    BB_ENV_READY_OFF = 0,
+    BB_ENV_READY_ON,
+    BB_ENV_READY_VERIFY,
+    BB_ENV_READY_MEASURE,
+    BB_ENV_READY_FULL,
+} BbEnvReadyMode;
+
+static inline BbEnvReadyMode bb_env_ready_mode(void) {
+    const char* value = bb_env("BB_V2_READY");
+    if (value && value[0] == '1') {
+        return BB_ENV_READY_ON;
+    }
+    if (value && strcmp(value, "verify") == 0) {
+        return BB_ENV_READY_VERIFY;
+    }
+    if (value && strcmp(value, "measure") == 0) {
+        return BB_ENV_READY_MEASURE;
+    }
+    if (value && strcmp(value, "full") == 0) {
+        return BB_ENV_READY_FULL;
+    }
+    return BB_ENV_READY_OFF;
+}
+
 /// The variable as a number (decimal, or hex after 0x), or `fallback` when it is not set or empty.
 static inline long long bb_env_int(const char* name, long long fallback) {
-    const char* value = getenv(name);
+    const char* value = bb_env(name);
     if (!value || !value[0]) {
         return fallback;
     }
@@ -52,7 +168,7 @@ static inline long long bb_env_int(const char* name, long long fallback) {
 
 /// The variable as a decimal fraction, or `fallback` when it is not set or empty.
 static inline double bb_env_float(const char* name, double fallback) {
-    const char* value = getenv(name);
+    const char* value = bb_env(name);
     return value && value[0] ? strtod(value, NULL) : fallback;
 }
 

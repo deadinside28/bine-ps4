@@ -31,6 +31,7 @@ extern "C" uint64_t runtime_tsc_frequency(void);
 extern "C" int runtime_memory_pool_fd(void);
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_ready_reads.h"
 #include "render/skip_census.h"
@@ -581,7 +582,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         Vulkan::V2Ready::PrintPassTrace();
         Vulkan::V2ReadyReads::PrintSummary();
         if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted() ||
-            Vulkan::ShaderV2::ReadyGpuFlatPrepVerify()) {
+            Vulkan::ShaderV2::ReadyGpuFlatPrepVerify() || Vulkan::V2ReadyCensus::Enabled()) {
             Vulkan::V2Ready::PrintSummary();
         }
     }

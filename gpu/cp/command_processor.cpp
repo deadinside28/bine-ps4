@@ -26,6 +26,7 @@
 #include "bbport_ce_stats.h"
 #include "bbport_free_check.h"
 #include "bbport_threads.h"
+#include "cp_submit_profile.h"
 #include "bbport_timeline.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
@@ -706,6 +707,7 @@ void CommandProcessor::SignalGpuIdle(u64 generation) {
 // ---- Submissions -----------------------------------------------------------------------------
 
 void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb, bool force_copy) {
+    BbCpSubmitProfile::Scope prof_total{BbCpSubmitProfile::Total};
     Queue& queue = queues[GfxQueueId];
     auto work = std::make_unique<Work>();
     work->queue = GfxQueueId;
@@ -719,36 +721,41 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
     // BB_COPY_GPU_BUFFERS: one copy per submission, alive until it is decoded (the guest reused
     // the memory before this thread got to it: "PM4 type 0" while an area loads).
     std::shared_ptr<SubmittedCopy> copy;
-    if (force_copy || EmulatorSettings.IsCopyGpuBuffers()) {
-        copy = std::make_shared<SubmittedCopy>();
-        copy->data.resize(dcb.size() + ccb.size());
-        std::memcpy(copy->data.data(), dcb.data(), dcb.size_bytes());
-        std::memcpy(copy->data.data() + dcb.size(), ccb.data(), ccb.size_bytes());
-        copy->guest_dcb = force_copy ? copy->data.data() : dcb.data();
-        copy->dcb_dwords = dcb.size();
-        copy->guest_ccb = force_copy ? copy->data.data() + dcb.size() : ccb.data();
-        copy->ccb_dwords = ccb.size();
-        copy->submitted = std::chrono::steady_clock::now();
-        dcb = {copy->data.data(), copy->dcb_dwords};
-        ccb = {copy->data.data() + copy->dcb_dwords, copy->ccb_dwords};
-    }
-    if (contracts && !ccb.empty()) {
-        order_lock.lock();
-        // A CCB the walk could not follow leaves the constant engine's own accounting to run.
-        work->ccb_prescanned = BbGnmAdmitContracts::ObservePairedCcb(ccb);
-    }
-    if (copy) {
-        Diagnostics::InspectSubmittedCopy(*copy);
-        Diagnostics::RepairSubmittedCopy(
-            *copy, BbStats::guest_submit_stamp.load(std::memory_order_relaxed) + 1);
-        Diagnostics::RememberSubmittedCopy(copy);
-        work->copy = std::move(copy);
+    {
+        const BbCpSubmitProfile::Scope prof_copy{BbCpSubmitProfile::Copy};
+        if (force_copy || EmulatorSettings.IsCopyGpuBuffers()) {
+            copy = std::make_shared<SubmittedCopy>();
+            copy->data.resize(dcb.size() + ccb.size());
+            std::memcpy(copy->data.data(), dcb.data(), dcb.size_bytes());
+            std::memcpy(copy->data.data() + dcb.size(), ccb.data(), ccb.size_bytes());
+            copy->guest_dcb = force_copy ? copy->data.data() : dcb.data();
+            copy->dcb_dwords = dcb.size();
+            copy->guest_ccb = force_copy ? copy->data.data() + dcb.size() : ccb.data();
+            copy->ccb_dwords = ccb.size();
+            copy->submitted = std::chrono::steady_clock::now();
+            dcb = {copy->data.data(), copy->dcb_dwords};
+            ccb = {copy->data.data() + copy->dcb_dwords, copy->ccb_dwords};
+        }
+        if (contracts && !ccb.empty()) {
+            order_lock.lock();
+            // A CCB the walk could not follow leaves the constant engine's own accounting to run.
+            work->ccb_prescanned = BbGnmAdmitContracts::ObservePairedCcb(ccb);
+        }
+        if (copy) {
+            Diagnostics::InspectSubmittedCopy(*copy);
+            Diagnostics::RepairSubmittedCopy(
+                *copy, BbStats::guest_submit_stamp.load(std::memory_order_relaxed) + 1);
+            Diagnostics::RememberSubmittedCopy(copy);
+            work->copy = std::move(copy);
+        }
     }
     work->dcb = dcb;
     work->ccb = ccb;
     // The draw preparation workers' copy is made before the queue lock, which this thread needs.
     auto* draw_prep = rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
+    BbCpSubmitProfile::Scope prof_prep{BbCpSubmitProfile::DrawPrep};
     auto prepared = draw_prep ? draw_prep->Build(dcb) : nullptr;
+    prof_prep.End();
     {
         // Numbering, the BB_GAME_ASYNC scan and enqueueing keep the three orders the same.
         // The scan walks the whole buffer to mirror the GPU's register file across submissions
@@ -768,37 +775,55 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         (void)fold_installed;
         const u64 guest_dcb_addr =
             reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data());
-        BbGameAsync::ObserveSubmission(
-            dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
+        {
+            const BbCpSubmitProfile::Scope prof_async{BbCpSubmitProfile::Async};
+            BbGameAsync::ObserveSubmission(
+                dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
+        }
         if (Vulkan::GameVkDirect::Enabled()) {
             // BB_GAME_VK_DIRECT: the game's DCB writers may have stopped before the buffer's end;
             // walk and publish the tail of what it submitted.
+            const BbCpSubmitProfile::Scope prof_direct{BbCpSubmitProfile::Direct};
             Vulkan::GameVkDirect::OnSubmitGfx(guest_dcb_addr, static_cast<u32>(dcb.size()));
         }
-        BbGnmReady::ObserveSubmission(
-            dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
+        {
+            const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};
+            BbGnmReady::ObserveSubmission(
+                dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
+        }
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
         // previous submission left, in this same submission order. With the async flag only the
         // job is queued here; the command processor's copy keeps the words alive for the worker.
-        BbGnmShadow::ObserveSubmission(
-            dcb.data(), static_cast<std::uint32_t>(dcb.size()),
-            guest_dcb_addr, work->stamp, &BbGnmReady::HasPublishedDraw, work->copy);
-        std::scoped_lock lock{queue.mutex};
-        if (draw_prep) {
-            work->seq = gfx_submit_seq++;
-            draw_prep->Enqueue(work->seq, std::move(prepared));
+        {
+            const BbCpSubmitProfile::Scope prof_shadow{BbCpSubmitProfile::Shadow};
+            BbGnmShadow::ObserveSubmission(
+                dcb.data(), static_cast<std::uint32_t>(dcb.size()),
+                guest_dcb_addr, work->stamp, &BbGnmReady::HasPublishedDraw, work->copy);
         }
-        BbFreeCheck::NoteSubmit(work->seq, work->copy ? work->copy->guest_dcb : dcb.data(),
-                                dcb.size_bytes());
-        queue.works.push_back(std::move(work));
+        std::scoped_lock lock{queue.mutex};
+        {
+            const BbCpSubmitProfile::Scope prof_queue{BbCpSubmitProfile::Queue};
+            if (draw_prep) {
+                work->seq = gfx_submit_seq++;
+                draw_prep->Enqueue(work->seq, std::move(prepared));
+            }
+            BbFreeCheck::NoteSubmit(work->seq, work->copy ? work->copy->guest_dcb : dcb.data(),
+                                    dcb.size_bytes());
+            queue.works.push_back(std::move(work));
+        }
     }
     order_lock.unlock();
-    std::scoped_lock lock{submit_mutex};
-    ++num_submits;
-    ++submissions_total;
-    BbTimeline::Note(BbTimeline::GuestSubmit, 0, submissions_total);
-    work_retired = false;
-    submit_cv.notify_one();
+    {
+        std::scoped_lock lock{submit_mutex};
+        ++num_submits;
+        ++submissions_total;
+        BbTimeline::Note(BbTimeline::GuestSubmit, 0, submissions_total);
+        work_retired = false;
+        submit_cv.notify_one();
+        prof_total.End(); // the window's Total includes the queue push and the notify above
+    }
+    // Outside submit_mutex: the diagnostic's stdout write must not hold the submitters' lock.
+    BbCpSubmitProfile::MaybeReport();
 }
 
 void CommandProcessor::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {

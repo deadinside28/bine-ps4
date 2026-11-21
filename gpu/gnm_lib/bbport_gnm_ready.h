@@ -230,6 +230,40 @@ void PublishPairReady(bool ready) noexcept;
 [[nodiscard]] bool PublishedPairReady(u64 guest_draw_addr, u64 submit_stamp,
                                       bool& ready) noexcept;
 
+/// BB_V2_READY_TRACE_UNADMITTED: why the draw now being recorded had no usable admission slot.
+/// The Record* values are the refusal the fold published for this same draw (a compact verdict
+/// ring, on only while the diagnostic is on); the rest are BeginDraw's own slot checks.
+enum class SlotRefusal : u8 {
+    None = 0,
+    NoSlot,           ///< no ring entry (or the address hash now names another packet)
+    StampMismatch,    ///< the slot belongs to another submission of the same packet address
+    Seqlock,          ///< the slot was rewritten while it was read
+    GpuWrite,         ///< a GPU-side write is in flight and the read is not one-shot covered
+    Chunks,           ///< a read chunk is not trapped or was written since the admission
+    OneShot,          ///< a command-buffer range the admission relied on was written
+    Epoch,            ///< the bindless table epoch moved since the admission
+    Context,          ///< the Ready context became unavailable
+    SeqNotCovered,    ///< the draw's T#/S# registrations are not published yet
+    RecordHooks,      ///< the fold refused: libGnm hooks do not cover the draw
+    RecordSeq,        ///< the fold refused: a write/epoch moved while it read the tables
+    RecordNoStage,    ///< the fold refused: it saw no shader program
+    RecordNoCandidate,///< the fold refused: nothing published for the draw's programs
+    RecordResolve,    ///< the fold refused: a table location did not resolve
+    RecordUntrapped,  ///< the fold refused: a read chunk is not trapped
+    RecordCe,         ///< the fold refused: the constant engine touches a root
+    RecordRegister,   ///< the fold refused: a T#/S# did not register
+    RecordProv,       ///< the fold refused: the draw's user data is not fully from libGnm
+    RecordAdmitted,   ///< the fold admitted the draw, yet BeginDraw found no usable slot
+    RecordNoVerdict,  ///< the diagnostic ring has no verdict for this draw
+    Count,
+};
+
+const char* SlotRefusalName(SlotRefusal reason) noexcept;
+
+/// The last BeginDraw refusal on this thread (None when it took a slot). Read by the draw's
+/// census right after the pipeline selection, before the thread's next BeginDraw.
+SlotRefusal LastSlotRefusal() noexcept;
+
 /// The scan's per-draw answer (HandleDrawPacket), in the order the scan reaches the checks.
 enum class DrawDecisionReason : u8 {
     Early = 0,

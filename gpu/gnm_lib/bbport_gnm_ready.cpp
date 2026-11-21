@@ -401,6 +401,14 @@ thread_local u64 tls_req_seq = 0;
 /// The ring index of tls_slot (test hooks hold their slots outside the ring, so the pointer
 /// difference cannot name it). AdmittedSlotSeq combines it with tls_seq.
 thread_local u32 tls_slot_index = 0;
+/// BB_V2_READY_TRACE_UNADMITTED: why the current BeginDraw found no usable slot.
+thread_local SlotRefusal tls_slot_refusal = SlotRefusal::None;
+
+/// Read once. The diagnostic pays a cached bool on BeginDraw and one publication per folded draw.
+bool TraceSlotWanted() {
+    static const bool on = bb_env_on("BB_V2_READY_TRACE_UNADMITTED");
+    return on;
+}
 
 template <typename F>
 bool Guarded(F&& body) noexcept {
@@ -926,6 +934,56 @@ void PublishDrawDecision(const DrawDecision& decision, u64 submit_stamp) noexcep
 
 thread_local ScanRecord* tls_consume_log = nullptr;
 thread_local ScanExecution* tls_consume_replay = nullptr;
+
+/// BB_V2_READY_TRACE_UNADMITTED: the fold's verdict for one draw, for BeginDraw to name why the
+/// draw it is recording has no slot. Same ring as the shadow above (the two modes are mutually
+/// exclusive: RecordAdmissionActive excludes =shadow), written for every outcome.
+void PublishRecordVerdictDiag(u64 cmdptr, u64 stamp, SlotRefusal verdict) noexcept {
+    if (!TraceSlotWanted() || cmdptr == 0) {
+        return;
+    }
+    const u32 id = g_decision_next.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);
+    DrawDecisionSlot& slot = g_decisions[id];
+    const u64 seq = slot.seq.load(std::memory_order_relaxed);
+    const u64 odd_seq = (seq + 1u) | 1u;
+    slot.seq.store(odd_seq, std::memory_order_release);
+    slot.cmdptr = cmdptr;
+    slot.stamp = stamp;
+    slot.stage_digest = 0;
+    slot.reason = u8(verdict);
+    slot.admitted_count = 0;
+    slot.seq_rejected = false;
+    slot.tsc = 0;
+    slot.seq.store(odd_seq + 1u, std::memory_order_release);
+    g_decision_index[IndexHash(cmdptr)].store(id + 1u, std::memory_order_release);
+}
+
+SlotRefusal PublishedRecordVerdictDiag(u64 cmdptr, u64 stamp) noexcept {
+    if (!TraceSlotWanted() || cmdptr == 0) {
+        return SlotRefusal::RecordNoVerdict;
+    }
+    const u32 packed = g_decision_index[IndexHash(cmdptr)].load(std::memory_order_acquire);
+    if (packed == 0) {
+        return SlotRefusal::RecordNoVerdict;
+    }
+    const DrawDecisionSlot& slot = g_decisions[packed - 1];
+    const u64 seq = slot.seq.load(std::memory_order_acquire);
+    if ((seq & 1u) != 0) {
+        return SlotRefusal::RecordNoVerdict;
+    }
+    const u64 seen_cmdptr = slot.cmdptr;
+    const u64 seen_stamp = slot.stamp;
+    const u8 reason = slot.reason;
+    if (slot.seq.load(std::memory_order_acquire) != seq || seen_cmdptr != cmdptr ||
+        seen_stamp != stamp) {
+        return SlotRefusal::RecordNoVerdict;
+    }
+    const auto reason_class = SlotRefusal(reason);
+    if (reason_class < SlotRefusal::RecordHooks || reason_class > SlotRefusal::RecordAdmitted) {
+        return SlotRefusal::RecordNoVerdict;
+    }
+    return reason_class;
+}
 
 void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, u64 buf_start,
                       u64 buf_end, u64 dcb_lo, u64 dcb_hi, ScanExecution* exec) noexcept {
@@ -1787,19 +1845,34 @@ const DrawSlot* LookupSlot(u64 addr, u64 stamp, u64* out_seq, bool* out_mismatch
 }
 
 /// Whether the slot a submission published is still safe to record (the checks BeginDraw does).
-bool SlotStillAdmissible(const DrawSlot& slot, u64 seq) noexcept {
+SlotRefusal CheckSlotStillAdmissible(const DrawSlot& slot, u64 seq) noexcept {
     // Under BB_GNM_LIB_ADMIT_CONTRACTS a draw whose tables are all one-shot command-buffer ranges
     // does not wait for the global "a GPU write is in flight" counter: what it depends on is the
     // ranges themselves, asked again here (a GPU write or a CE dump over one of them taints it
     // before the bytes change).
     const bool need_gpu_seq = slot.chunk_count != 0 || !BbGnmAdmitContracts::Enabled();
-    return (!need_gpu_seq || (BbGameAsync::GpuWriteSeq() & 0xFFFFull) == 0) &&
-           ChunksTrappedAndHold(slot.chunks, slot.chunk_count, slot.chunk_epoch) &&
-           (slot.oneshot.count == 0 || BbGnmAdmitContracts::OneShotRangesClean(slot.oneshot)) &&
-           slot.invalidation_epoch == Vulkan::V2Ready::InvalidationEpoch() &&
-           !Vulkan::V2Ready::ContextUnavailable() &&
-           Vulkan::V2Ready::IsPublishedSeqCovered(slot.required_seq) &&
-           slot.seq.load(std::memory_order_acquire) == seq;
+    if (need_gpu_seq && (BbGameAsync::GpuWriteSeq() & 0xFFFFull) != 0) {
+        return SlotRefusal::GpuWrite;
+    }
+    if (!ChunksTrappedAndHold(slot.chunks, slot.chunk_count, slot.chunk_epoch)) {
+        return SlotRefusal::Chunks;
+    }
+    if (slot.oneshot.count != 0 && !BbGnmAdmitContracts::OneShotRangesClean(slot.oneshot)) {
+        return SlotRefusal::OneShot;
+    }
+    if (slot.invalidation_epoch != Vulkan::V2Ready::InvalidationEpoch()) {
+        return SlotRefusal::Epoch;
+    }
+    if (Vulkan::V2Ready::ContextUnavailable()) {
+        return SlotRefusal::Context;
+    }
+    if (!Vulkan::V2Ready::IsPublishedSeqCovered(slot.required_seq)) {
+        return SlotRefusal::SeqNotCovered;
+    }
+    if (slot.seq.load(std::memory_order_acquire) != seq) {
+        return SlotRefusal::Seqlock;
+    }
+    return SlotRefusal::None;
 }
 
 /// BB_V2_READY_SCAN_ASYNC: one queued submission scan. `dwords`/`count` are the port's submitted
@@ -1928,6 +2001,37 @@ void RunScanTask(void* context) noexcept {
 }
 
 } // namespace
+
+const char* SlotRefusalName(SlotRefusal reason) noexcept {
+    switch (reason) {
+    case SlotRefusal::None: return "none";
+    case SlotRefusal::NoSlot: return "no-slot";
+    case SlotRefusal::StampMismatch: return "stamp";
+    case SlotRefusal::Seqlock: return "seqlock";
+    case SlotRefusal::GpuWrite: return "gpu-write";
+    case SlotRefusal::Chunks: return "chunks";
+    case SlotRefusal::OneShot: return "one-shot";
+    case SlotRefusal::Epoch: return "epoch";
+    case SlotRefusal::Context: return "context";
+    case SlotRefusal::SeqNotCovered: return "seq";
+    case SlotRefusal::RecordHooks: return "record-hooks";
+    case SlotRefusal::RecordSeq: return "record-seq";
+    case SlotRefusal::RecordNoStage: return "record-no-stage";
+    case SlotRefusal::RecordNoCandidate: return "record-no-candidate";
+    case SlotRefusal::RecordResolve: return "record-resolve";
+    case SlotRefusal::RecordUntrapped: return "record-untrapped";
+    case SlotRefusal::RecordCe: return "record-ce";
+    case SlotRefusal::RecordRegister: return "record-register";
+    case SlotRefusal::RecordProv: return "record-prov";
+    case SlotRefusal::RecordAdmitted: return "record-admitted";
+    case SlotRefusal::RecordNoVerdict: return "record-no-verdict";
+    default: return "?";
+    }
+}
+
+SlotRefusal LastSlotRefusal() noexcept {
+    return tls_slot_refusal;
+}
 
 bool Wanted() noexcept {
     const int forced = g_test_wanted.load(std::memory_order_acquire);
@@ -2408,6 +2512,7 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     if ((SharpHooksInstalled() & kHookAllCovered) == 0) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_hooks.fetch_add(1, std::memory_order_relaxed);
+        PublishRecordVerdictDiag(addr, submit_stamp, SlotRefusal::RecordHooks);
         return false;
     }
     const bool admit_contracts = BbGnmAdmitContracts::Enabled();
@@ -2417,6 +2522,7 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
         (!admit_contracts && (gpu_seq & 0xFFFFull) != 0)) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
+        PublishRecordVerdictDiag(addr, submit_stamp, SlotRefusal::RecordSeq);
         return false;
     }
 
@@ -2432,31 +2538,41 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     mark(BbGnmShadow::kFoldVerdictAdmit);
     if (verdict.admitted_count == 0) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
+        // No cause from the fold is reported as "no verdict", not as a moved sequence.
+        SlotRefusal why = SlotRefusal::RecordNoVerdict;
         switch (verdict.reason) {
         case BbResources::AdmitReason::NoStage:
             g_record_refused_nostage.fetch_add(1, std::memory_order_relaxed);
+            why = SlotRefusal::RecordNoStage;
             break;
         case BbResources::AdmitReason::NoCandidate:
             g_record_refused_nocandidate.fetch_add(1, std::memory_order_relaxed);
+            why = SlotRefusal::RecordNoCandidate;
             break;
         case BbResources::AdmitReason::Resolve:
             g_record_refused_resolve.fetch_add(1, std::memory_order_relaxed);
+            why = SlotRefusal::RecordResolve;
             break;
         case BbResources::AdmitReason::Untrapped:
             g_record_refused_untrapped.fetch_add(1, std::memory_order_relaxed);
+            why = SlotRefusal::RecordUntrapped;
             break;
         case BbResources::AdmitReason::Ce:
             g_record_refused_ce.fetch_add(1, std::memory_order_relaxed);
+            why = SlotRefusal::RecordCe;
             break;
         case BbResources::AdmitReason::Register:
             g_record_refused_register.fetch_add(1, std::memory_order_relaxed);
+            why = SlotRefusal::RecordRegister;
             break;
         case BbResources::AdmitReason::Prov:
             g_record_refused_prov.fetch_add(1, std::memory_order_relaxed);
+            why = SlotRefusal::RecordProv;
             break;
         case BbResources::AdmitReason::None:
             break;
         }
+        PublishRecordVerdictDiag(addr, submit_stamp, why);
         return false;
     }
 
@@ -2479,6 +2595,7 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
         mark(BbGnmShadow::kFoldVerdictLate);
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
+        PublishRecordVerdictDiag(addr, submit_stamp, SlotRefusal::RecordSeq);
         return false;
     }
     mark(BbGnmShadow::kFoldVerdictLate);
@@ -2534,6 +2651,7 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
                     verdict.vs_motion_buf);
     mark(BbGnmShadow::kFoldVerdictSlot);
     g_record_draws_admitted.fetch_add(1, std::memory_order_relaxed);
+    PublishRecordVerdictDiag(addr, submit_stamp, SlotRefusal::RecordAdmitted);
     return true;
 }
 
@@ -2681,10 +2799,16 @@ void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb
 }
 
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
+    // BB_V2_READY_TRACE_UNADMITTED: the refusal is thread-local and only read by the census when
+    // the flag is on, so the writes below are behind this cached check (off: no TLS write).
+    const bool trace_slot = TraceSlotWanted();
     tls_slot = nullptr;
     tls_seq = 0;
     tls_req_seq = 0;
     tls_slot_index = 0;
+    if (trace_slot) {
+        tls_slot_refusal = SlotRefusal::None;
+    }
     if (!Wanted() || guest_draw_addr == 0) {
         return false;
     }
@@ -2698,6 +2822,9 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     if (g_scan_mode.load(std::memory_order_acquire) == int(BbGnmReadyQueue::Mode::Async) &&
         !BbGnmReadyQueue::WaitForStamp(submit_stamp)) {
         g_draws_rejected_no_slot.fetch_add(1, std::memory_order_relaxed);
+        if (trace_slot) {
+            tls_slot_refusal = SlotRefusal::NoSlot;
+        }
         return false;
     }
 
@@ -2708,7 +2835,7 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     u64 seq = 0;
     bool mismatch = false;
     const DrawSlot* slot = LookupSlot(addr, submit_stamp, &seq, &mismatch);
-    if (overlap_pending && (slot == nullptr || !SlotStillAdmissible(*slot, seq))) {
+    if (overlap_pending && (slot == nullptr || CheckSlotStillAdmissible(*slot, seq) != SlotRefusal::None)) {
         (void)WaitOverlapDraw(addr, submit_stamp);
         seq = 0;
         mismatch = false;
@@ -2723,14 +2850,30 @@ bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         } else {
             g_draws_rejected_no_slot.fetch_add(1, std::memory_order_relaxed);
         }
+        if (trace_slot) {
+            tls_slot_refusal = mismatch ? SlotRefusal::StampMismatch : SlotRefusal::NoSlot;
+            // The fold's own answer for this draw names the refusal when the slot never existed.
+            // Only the record-admission mode writes that ring; in =shadow it holds the scan's
+            // DrawDecisionReason values, whose 10/11 alias RecordHooks/RecordSeq.
+            if (RecordAdmissionActive()) {
+                const SlotRefusal recorded = PublishedRecordVerdictDiag(addr, submit_stamp);
+                if (recorded != SlotRefusal::RecordNoVerdict) {
+                    tls_slot_refusal = recorded;
+                }
+            }
+        }
         return false;
     }
 
-    if (!SlotStillAdmissible(*slot, seq)) {
+    const SlotRefusal stale = CheckSlotStillAdmissible(*slot, seq);
+    if (stale != SlotRefusal::None) {
         if (overlap_pending) {
             NoteOverlapPlain();
         }
         g_draws_rejected_unready.fetch_add(1, std::memory_order_relaxed);
+        if (trace_slot) {
+            tls_slot_refusal = stale;
+        }
         return false;
     }
 
@@ -2750,7 +2893,7 @@ bool ProbeDrawAdmission(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     bool mismatch = false;
     const DrawSlot* const slot =
         LookupSlot(guest_draw_addr & kAddressMask, submit_stamp, &seq, &mismatch);
-    return slot != nullptr && SlotStillAdmissible(*slot, seq);
+    return slot != nullptr && CheckSlotStillAdmissible(*slot, seq) == SlotRefusal::None;
 }
 
 bool HasPublishedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
