@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "vulkan/swapchain.h"
 #include "shim/bb_env.h"
+#include "render/submit_mutex.h"
 #include "render/vk_low_latency.h"
 
 #include <algorithm>
@@ -217,9 +218,16 @@ void Swapchain::Create(u32 width_, u32 height_) {
 void Swapchain::DestroyResources() {
     const vk::Device device = instance.GetDevice();
     // The semaphores and views may still be in use by the last presents.
-    if (const auto result = device.waitIdle(); result != vk::Result::eSuccess) {
+    vk::Result idle_result = vk::Result::eSuccess;
+    {
+        // Device-wide wait: externally synchronized with every queue call, including a present
+        // released from submit_mutex by BB_PRESENT_UNLOCKED.
+        SubmitLock bine_queue_lock{QueueMutex(), "swapchain.waitIdle"};
+        idle_result = device.waitIdle();
+    }
+    if (idle_result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Device idle wait before swapchain changes: {}",
-                    vk::to_string(result));
+                    vk::to_string(idle_result));
     }
     for (const auto view : views) {
         device.destroyImageView(view);
@@ -281,7 +289,11 @@ bool Swapchain::Present(u64 present_id) {
         .pImageIndices = &image_index,
     };
     const auto present_start = BbTimeline::Now();
-    const vk::Result result = instance.GetPresentQueue().presentKHR(info);
+    vk::Result result;
+    {
+        SubmitLock bine_queue_lock{QueueMutex(), "swapchain.present"};
+        result = instance.GetPresentQueue().presentKHR(info);
+    }
     BbTimeline::Note(BbTimeline::Presented, 0, u64(BbTimeline::Now() - present_start));
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;

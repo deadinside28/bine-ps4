@@ -593,7 +593,7 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     const vk::Pipeline pipeline = *me->pipeline;
     const vk::PipelineLayout layout = *me->compute_layout;
     const vk::DescriptorSet set = V2Ready::Set();
-    scheduler.Record([pipeline, layout, set, push, after_stages, after_access](vk::CommandBuffer cmd) {
+    scheduler.RecordInternal("internal dispatch: v2 ready prep", 0, 1, [pipeline, layout, set, push, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
             .srcStageMask = vk::PipelineStageFlagBits2::eHost |
                             vk::PipelineStageFlagBits2::eComputeShader |
@@ -808,7 +808,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     const vk::Pipeline pipeline = *me->pipeline;
     const vk::PipelineLayout layout = *me->compute_layout;
     const vk::DescriptorSet set = V2Ready::Set();
-    scheduler.Record([pipeline, layout, set, pushes, after_stages, after_access](vk::CommandBuffer cmd) {
+    scheduler.RecordInternal("internal dispatch: v2 ready prep batch", 0, 0, [pipeline, layout, set, pushes, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
             .srcStageMask = vk::PipelineStageFlagBits2::eHost |
                             vk::PipelineStageFlagBits2::eComputeShader |

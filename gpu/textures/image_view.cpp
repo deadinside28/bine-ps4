@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "shader/resource.h"
 #include "textures/image.h"
+#include "textures/texture_view_trace.h"
 #include "render/gcn_to_vk.h"
 #include "vulkan/instance.h"
 
@@ -148,6 +149,27 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
     ASSERT_MSG(result == vk::Result::eSuccess, "image view: {}", vk::to_string(result));
     image_view = std::move(view);
 
+    if (VideoCore::TextureViewTrace::Enabled()) {
+        // BB_PASS_TRACE: a scalar snapshot only; the hang report asks whether this view was freed
+        // or its handle reused while a recorded pass still named it.
+        VideoCore::TextureViewTrace::ViewInfo trace{};
+        trace.view = u64(static_cast<VkImageView>(*image_view));
+        trace.image_uid = image.image_uid;
+        trace.address = image.info.guest_address;
+        trace.guest_size = image.info.guest_size;
+        trace.format = u32(create_info.format);
+        trace.width = image.info.size.width;
+        trace.height = image.info.size.height;
+        trace.depth = image.info.size.depth;
+        trace.usage = u32(image.usage_flags);
+        trace.samples = image.info.num_samples;
+        trace.htile = image.info.meta_info.htile_addr;
+        trace.cmask = image.info.meta_info.cmask_addr;
+        trace.fmask = image.info.meta_info.fmask_addr;
+        trace.created_pass = VideoCore::TextureViewTrace::CurrentPass();
+        VideoCore::TextureViewTrace::RegisterView(trace);
+    }
+
     const char* aspect_name = aspect & vk::ImageAspectFlagBits::eDepth     ? "depth"
                               : aspect & vk::ImageAspectFlagBits::eStencil ? "stencil"
                                                                            : "color";
@@ -160,6 +182,9 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
                           info.range.base.layer + info.range.extent.layers - 1, aspect_name);
 }
 
-ImageView::~ImageView() = default;
+ImageView::~ImageView() {
+    VideoCore::TextureViewTrace::UnregisterView(
+        u64(static_cast<VkImageView>(image_view.get())));
+}
 
 } // namespace VideoCore

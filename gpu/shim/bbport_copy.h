@@ -42,4 +42,7 @@ void FlushBatch();
 /// has finished.
 void WaitAsync();
 
+/// Copies and tasks in flight (diagnostics: an ordered submission waits for them in WaitAsync).
+std::size_t Pending();
+
 } // namespace BbCopy

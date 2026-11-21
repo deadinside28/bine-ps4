@@ -100,6 +100,10 @@ public:
     /// Ordered chunks: the command chunks of `segment` (and all of the segments before it)
     /// that must be recorded before this chunk runs.
     u32 after = 0;
+    /// Diagnostics only (Scheduler::DescribeOrdered): the recording tick and time of the first
+    /// ordered task pushed into the chunk.
+    u64 diag_tick = 0;
+    u64 diag_since_ns = 0;
 
 private:
     /// The recording thread last read these cache lines: the first write to each has to take

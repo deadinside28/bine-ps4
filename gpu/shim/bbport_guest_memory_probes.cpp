@@ -3,6 +3,7 @@
 // bbport guest memory: startup checks of what the driver can do with the game's memory.
 #include "bbport_guest_memory_internal.h"
 #include "shim/bb_env.h"
+#include "render/submit_mutex.h"
 
 namespace BbGuestMemory::detail {
 /// Runs `record` on the graphics queue and waits; false on any failure.
@@ -29,8 +30,12 @@ bool RunOnce(const Vulkan::Instance& instance, Record&& record) {
                                 vk::PipelineStageFlagBits::eHost, {}, to_host, {}, {});
             if (cmd.end() == vk::Result::eSuccess) {
                 const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &cmd};
-                ok = instance.GetGraphicsQueue().submit(submit, fence) == vk::Result::eSuccess &&
-                     dev.waitForFences(fence, true, 5'000'000'000ull) == vk::Result::eSuccess;
+                {
+                    Vulkan::SubmitLock bine_queue_lock{Vulkan::QueueMutex(), "guest-probe.submit"};
+                    ok = instance.GetGraphicsQueue().submit(submit, fence) ==
+                         vk::Result::eSuccess;
+                }
+                ok = ok && dev.waitForFences(fence, true, 5'000'000'000ull) == vk::Result::eSuccess;
             }
         }
     }
@@ -231,10 +236,15 @@ bool HostImportWorks(const Vulkan::Instance& instance, const char*& why) {
                                                              .pBinds = &bind};
             const auto [fence_result, fence] = dev.createFence({});
             why = "binding imported memory into a sparse buffer";
-            if (fence_result == vk::Result::eSuccess &&
-                instance.GetGraphicsQueue().bindSparse(
-                    vk::BindSparseInfo{.bufferBindCount = 1, .pBufferBinds = &buffer_bind},
-                    fence) == vk::Result::eSuccess &&
+            bool bine_bound = false;
+            if (fence_result == vk::Result::eSuccess) {
+                Vulkan::SubmitLock bine_queue_lock{Vulkan::QueueMutex(), "guest-probe.bindSparse"};
+                bine_bound =
+                    instance.GetGraphicsQueue().bindSparse(
+                        vk::BindSparseInfo{.bufferBindCount = 1, .pBufferBinds = &buffer_bind},
+                        fence) == vk::Result::eSuccess;
+            }
+            if (bine_bound &&
                 dev.waitForFences(fence, true, 5'000'000'000ull) == vk::Result::eSuccess) {
                 // GPU writes through the sparse buffer, CPU reads through the guest view; CPU
                 // writes through the guest view, the GPU copies them through the sparse buffer.

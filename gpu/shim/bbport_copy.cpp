@@ -22,6 +22,9 @@ namespace BbCopy {
 namespace {
 
 thread_local bool in_copy_thread = false;
+/// Copies and tasks in flight, for the GPU watchdog: read without the pool's lock and without
+/// constructing the pool (the watchdog may fire before the first copy).
+std::atomic<std::size_t> pending_public{0};
 
 class Pool {
 public:
@@ -58,9 +61,14 @@ public:
             const u64 epoch = epoch_base + epochs.size() - 1;
             ++epochs.back().pending;
             ++pending;
+            pending_public.store(pending, std::memory_order_release);
             async_tasks.push_back({std::move(task), epoch});
         }
         cv.notify_one();
+    }
+
+    std::size_t Pending() const {
+        return pending_public.load(std::memory_order_acquire);
     }
 
     void WaitAll() {
@@ -138,6 +146,7 @@ private:
         std::unique_lock lk{mutex};
         --epochs[epoch - epoch_base].pending;
         --pending;
+        pending_public.store(pending, std::memory_order_release);
         if (draining) {
             return;
         }
@@ -280,6 +289,10 @@ void WaitAsync() {
         batch.bytes = 0;
     }
     GetPool().WaitAll();
+}
+
+std::size_t Pending() {
+    return pending_public.load(std::memory_order_acquire);
 }
 
 void ParallelFor(std::size_t count, const std::function<void(std::size_t)>& task) {

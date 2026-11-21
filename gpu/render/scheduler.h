@@ -21,6 +21,7 @@
 #include <mutex>
 #include <queue>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -29,9 +30,11 @@
 #include "common/unique_function.h"
 #include "render/dynamic_state.h"
 #include "render/record_chunk.h"
+#include "render/submit_mutex.h"
 #include "render/submit_order.h"
 #include "render/vk_breadcrumbs.h"
 #include "render/vk_game_secondaries.h"
+#include "render/vk_submit_sync.h"
 #include "vulkan/command_pool.h"
 #include "vulkan/timeline.h"
 
@@ -98,6 +101,8 @@ struct SubmitInfo {
     vk::Fence fence{};
     u32 num_wait_semas = 0;
     u32 num_signal_semas = 0;
+    /// BB_SUBMIT_SYNC_LOG: what the submission is, for the queue-wait report.
+    SubmitKind submit_kind = SubmitKind::Game;
     /// Low latency (render/vk_low_latency): the frame this submission draws or presents, for
     /// the driver (VK_NV_low_latency2); 0: none. The draw scheduler fills it in itself.
     u64 present_id = 0;
@@ -128,6 +133,8 @@ using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 
 class Scheduler {
 public:
+    /// Diagnostics: steady-clock nanoseconds (ordered-submission stages).
+    static u64 NowNs() noexcept;
     /// `threaded_recording`: commands passed to Record() are recorded by recording threads.
     explicit Scheduler(const Instance& bine_instance, bool bine_threadedRecording = false);
     ~Scheduler();
@@ -376,6 +383,35 @@ public:
             Breadcrumbs::Mark(bine_cmdbuf, bine_stream, bine_id, true);
         });
     }
+
+    /// Record() for one of our own commands (a copy, a clear, a barrier batch, an internal
+    /// dispatch): between breadcrumbs naming it when BB_INTERNAL_CRUMBS=1, so a hang between
+    /// two draw crumbs lands on the command it is stuck in (vk_breadcrumbs.h).
+    /// `bine_bytes`: the transfer's size; `bine_groups`: an internal dispatch's group count.
+    template <typename Func>
+    void RecordInternal(const char* bine_name, u64 bine_bytes, u32 bine_groups, Func&& bine_func) {
+        if (!Breadcrumbs::InternalCrumbsEnabled()) {
+            Record(std::forward<Func>(bine_func));
+            return;
+        }
+        Breadcrumbs::Crumb crumb{.kind = Breadcrumbs::Kind::Internal, .name = bine_name,
+                                 .bytes = bine_bytes};
+        crumb.count[0] = bine_groups;
+        RecordCrumb(crumb, std::forward<Func>(bine_func));
+    }
+    template <typename Func>
+    void RecordInternal(const char* bine_name, u64 bine_bytes, Func&& bine_func) {
+        RecordInternal(bine_name, bine_bytes, 0, std::forward<Func>(bine_func));
+    }
+
+    /// The end of a command stream, and so of a segment of the submission about to be sent:
+    /// with BB_INTERNAL_CRUMBS=1 a hang at a submission boundary names the boundary instead of
+    /// the last draw of the segment. Called on the thread that ends the command buffer.
+    void NoteStreamEnd(vk::CommandBuffer bine_cmdbuf);
+    /// The id for such a crumb, noted by the caller (the producer) so that the ids keep the
+    /// recording order of the commands; 0 when BB_INTERNAL_CRUMBS is off. A deferred end
+    /// (Record's closure) must take the id here and only write the two marks where it ends.
+    u32 NoteStreamEndId();
 
     /// Waits until the submission signalling `tick` is in the queue. Another thread's
     /// submission waiting for the tick on the same queue must not go first (BB_ASYNC_SUBMIT
@@ -819,8 +855,14 @@ public:
     /// later tick, which is why the caller may capture a weak owner.
     void DeferToSubmission(Common::UniqueFunction<void, u64>&& bine_func);
 
-    /// Held around every queue submission and present (the queue is shared).
-    static std::mutex submit_mutex;
+    /// Held around every queue submission and present (the queue is shared). Records its owner
+    /// for the GPU watchdog; the queue calls themselves take QueueMutex (submit_mutex.h).
+    static SubmitMutex submit_mutex;
+
+    /// Diagnostics (GPU watchdog): what the ordered submissions wait for — the running task's
+    /// stage (host copies, submit_mutex, vkQueueSubmit2, after-submit), or the oldest queued
+    /// chunk and how far the recording it waits for has come.
+    std::string DescribeOrdered();
 
 private:
     static constexpr u32 MaxSegments = SubmissionBatch::MaxSegments;
@@ -932,11 +974,22 @@ private:
             return;
         }
         auto bine_command = [bine_func = std::forward<Func>(bine_func)](vk::CommandBuffer) mutable { bine_func(); };
-        if (!OrderedChunk().Push(std::move(bine_command))) {
+        RecordChunk& bine_chunk = OrderedChunk();
+        if (bine_chunk.Empty() && WatchdogDiagEnabled()) {
+            // Diagnostics (DescribeOrdered): the recording tick this chunk was queued at.
+            bine_chunk.diag_tick = CurrentTick();
+            bine_chunk.diag_since_ns = NowNs();
+        }
+        if (!bine_chunk.Push(std::move(bine_command))) {
             auto bine_full = AcquireChunk();
             S().ordered_chunk.swap(bine_full);
             S().ordered_full.push_back(std::move(bine_full));
-            const bool bine_pushed = OrderedChunk().Push(std::move(bine_command));
+            RecordChunk& bine_next = OrderedChunk();
+            if (WatchdogDiagEnabled()) {
+                bine_next.diag_tick = CurrentTick();
+                bine_next.diag_since_ns = NowNs();
+            }
+            const bool bine_pushed = bine_next.Push(std::move(bine_command));
             ASSERT(bine_pushed);
         }
     }
@@ -1025,6 +1078,13 @@ private:
     std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
     std::mutex submitted_cv_mutex;      ///< orders the store above with the waiters' predicate
     std::condition_variable submitted_cv;
+    /// Diagnostics: the ordered submission running now (stage 1 host copies, 2 submit_mutex,
+    /// 3 queue submit, 4 after-submit). 0: none; a queued task is described by its chunk.
+    void NoteOrderedStage(u32 bine_stage, u64 bine_tick) noexcept;
+    std::atomic<u32> ordered_stage{0};
+    std::atomic<u64> ordered_tick{0};
+    std::atomic<u32> ordered_tid{0};
+    std::atomic<u64> ordered_stage_since_ns{0};
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t split_bytes = 0;            ///< segment length at which the stream is cut

@@ -1041,8 +1041,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         .pColorAttachments = &attachment,
     });
     {
-        // Font atlas uploads submit to the graphics queue themselves.
-        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
+        // Font atlas uploads submit to the graphics queue themselves: the queue calls need
+        // QueueMutex as well (the same order as Scheduler::QueueSubmit: submit_mutex, then queue).
+        Vulkan::SubmitLock submit_lock{Vulkan::Scheduler::submit_mutex, "overlay.draw"};
+        Vulkan::SubmitLock queue_lock{Vulkan::QueueMutex(), "overlay.draw"};
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
     }
     cmdbuf.endRendering();

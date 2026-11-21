@@ -103,6 +103,30 @@ void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
     dst->Content().flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
+/// BB_INTERNAL_CRUMBS: the size a transfer's crumb names; the sum costs nothing while the flag
+/// is off (one static check), and a hang in a copy with a wrong size is what the crumb is for.
+u64 CrumbBufferBytes(std::span<const vk::BufferCopy> copies) {
+    if (!Breadcrumbs::InternalCrumbsEnabled()) {
+        return 0;
+    }
+    u64 total = 0;
+    for (const auto& copy : copies) {
+        total += copy.size;
+    }
+    return total;
+}
+
+u64 CrumbImageBytes(std::span<const vk::BufferImageCopy> copies, vk::Format format) {
+    if (!Breadcrumbs::InternalCrumbsEnabled()) {
+        return 0;
+    }
+    u64 total = 0;
+    for (const auto& copy : copies) {
+        total += BufferImageCopySize(copy, format);
+    }
+    return total;
+}
+
 } // namespace
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
@@ -232,7 +256,7 @@ void Runtime::FlushBarriers() {
                         (unsigned long long)u64(B().pending_stages), (unsigned long long)images_only.load());
         }
     }
-    scheduler.Record([barrier = vk::MemoryBarrier2{
+    scheduler.RecordInternal("barriers", 0, [barrier = vk::MemoryBarrier2{
                           .srcStageMask = B().pending_stages,
                           .srcAccessMask = B().pending_writes,
                           .dstStageMask = Stage::eAllCommands,
@@ -349,7 +373,8 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     if (needs_flush) {
         FlushBarriers();
     }
-    scheduler.Record([src = src->Handle(), dst = dst->Handle(),
+    scheduler.RecordInternal("buffer copy", CrumbBufferBytes(copies),
+                            [src = src->Handle(), dst = dst->Handle(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyBuffer(src, dst, u32(regions.size()), regions.data());
     });
@@ -453,6 +478,8 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
     }
     // BB_PASS_PRELUDE: before the open pass, which then goes on (its later draws see the fill
     // through the prelude's barrier; nothing it recorded so far touched the range).
+    // BB_INTERNAL_CRUMBS: left unnamed: the fill is recorded where the pass begins, so a crumb
+    // noted now would be marked inside the pass and name a different gap (a rare path).
     if (TakePreludeWrite(dst, offset, size) &&
         scheduler.RecordBeforePass([dst = dst->Handle(), offset, size, value](vk::CommandBuffer cmdbuf) {
             cmdbuf.fillBuffer(dst, offset, size, value);
@@ -463,7 +490,7 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
     if (IsBufferAccessed(dst, offset, size, true)) {
         FlushBarriers();
     }
-    scheduler.Record([dst = dst->Handle(), offset, size, value](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordInternal("buffer fill", size, [dst = dst->Handle(), offset, size, value](vk::CommandBuffer cmdbuf) {
         cmdbuf.fillBuffer(dst, offset, size, value);
     });
     AccessBuffer(dst, offset, size, Stage::eClear, AccessBit::eTransferWrite);
@@ -486,7 +513,8 @@ void Runtime::CopyFromGuestChunk(vk::Buffer src, const VideoCore::Buffer* dst,
     if (needs_flush) {
         FlushBarriers();
     }
-    scheduler.Record([src, dst = dst->Handle(),
+    scheduler.RecordInternal("guest chunk copy", CrumbBufferBytes(copies),
+                            [src, dst = dst->Handle(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyBuffer(src, dst, u32(regions.size()), regions.data());
     });
@@ -511,7 +539,8 @@ void Runtime::UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<c
     constexpr size_t Piece = 32 * 1024; // vkCmdUpdateBuffer takes 64 KiB at most
     for (size_t at = 0; at < data.size(); at += Piece) {
         const auto piece = data.subspan(at, std::min(Piece, data.size() - at));
-        scheduler.Record([dst = dst->Handle(), to = offset + at,
+        scheduler.RecordInternal("buffer update", piece.size_bytes(),
+                                [dst = dst->Handle(), to = offset + at,
                           bytes = scheduler.RecordData(piece)](vk::CommandBuffer cmdbuf) {
             cmdbuf.updateBuffer(dst, to, bytes.size_bytes(), bytes.data());
         });
@@ -541,7 +570,8 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
     if (needs_flush) {
         FlushBarriers();
     }
-    scheduler.Record([src = src->Handle(), image = dst->GetImage(),
+    scheduler.RecordInternal("image upload", CrumbImageBytes(copies, format),
+                            [src = src->Handle(), image = dst->GetImage(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyBufferToImage(src, image, Layout::eTransferDstOptimal, u32(regions.size()),
                                  regions.data());
@@ -573,7 +603,8 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
     if (needs_flush) {
         FlushBarriers();
     }
-    scheduler.Record([image = src->GetImage(), dst = dst->Handle(),
+    scheduler.RecordInternal("image download", CrumbImageBytes(copies, src->info.pixel_format),
+                            [image = src->GetImage(), dst = dst->Handle(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyImageToBuffer(image, Layout::eTransferSrcOptimal, dst, u32(regions.size()),
                                  regions.data());
@@ -604,7 +635,8 @@ void Runtime::CopyImageRegions(VideoCore::Image* src, VideoCore::Image* dst,
         scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
         return;
     }
-    scheduler.Record([src = src->GetImage(), dst = dst->GetImage(),
+    scheduler.RecordInternal("image copy", 0,
+                            [src = src->GetImage(), dst = dst->GetImage(),
                       regions = scheduler.RecordData(regions)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyImage(src, Layout::eTransferSrcOptimal, dst, Layout::eTransferDstOptimal,
                          u32(regions.size()), regions.data());
@@ -678,7 +710,8 @@ void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* ds
     PrepareTransfer(src, dst, Stage::eCopy, IsBufferAccessed(buffer, offset, size, true));
     vk::BufferImageCopy upload = download;
     upload.imageSubresource.aspectMask = dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
-    scheduler.Record([src = src->GetImage(), dst = dst->GetImage(), buffer = buffer->Handle(),
+    scheduler.RecordInternal("image copy through buffer", size,
+                            [src = src->GetImage(), dst = dst->GetImage(), buffer = buffer->Handle(),
                       download, upload](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyImageToBuffer(src, Layout::eTransferSrcOptimal, buffer, download);
         const vk::MemoryBarrier2 written{
@@ -800,7 +833,8 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                                                      dst_range.base.layer, dst_layers};
     const vk::Extent3D extent{src->info.size.width, src->info.size.height, 1};
     if (resolve) {
-        scheduler.Record([src = src->GetImage(), dst = dst->GetImage(),
+        scheduler.RecordInternal("image resolve", 0,
+                                [src = src->GetImage(), dst = dst->GetImage(),
                           region = vk::ImageResolve{.srcSubresource = src_layers_info,
                                                     .dstSubresource = dst_layers_info,
                                                     .extent = extent}](vk::CommandBuffer cmdbuf) {
@@ -836,7 +870,7 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
     const vk::ImageSubresourceRange vk_range{vk::ImageAspectFlagBits::eColor, range.base.level,
                                              range.extent.levels, range.base.layer,
                                              range.extent.layers};
-    scheduler.Record([image = dst->GetImage(), color = value.color,
+    scheduler.RecordInternal("image clear", 0, [image = dst->GetImage(), color = value.color,
                       vk_range](vk::CommandBuffer cmdbuf) {
         cmdbuf.clearColorImage(image, Layout::eTransferDstOptimal, color, vk_range);
     });

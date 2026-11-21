@@ -37,7 +37,7 @@
 #include "vulkan/platform.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
-#include "render/submit_waits.h"
+#include "render/vk_submit_sync.h"
 #include "textures/texture_cache.h"
 #include "buffers/buffer_cache_internal.h"
 
@@ -459,6 +459,9 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info) {
     bind_wait_tick = 0;
     const auto bine_signalSema = memory_semaphore.Handle();
     const u64 bine_signalTick = memory_semaphore.NextTick();
+    // The arena binds are signalled by vkQueueBindSparse, not by a submit2: the ring checks must
+    // not call a wait on this timeline pending (vk_submit_sync.h).
+    Vulkan::SubmitSync::NoteBindSignal(bine_signalSema);
     bine_info.AddWait(bine_signalSema, bine_signalTick);
 
     // The binds go into the queue right before the submission (BB_ASYNC_SUBMIT: later, from a
@@ -470,7 +473,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info) {
                                       bine_signalSema, bine_tick] {
         // The bindSparse goes out before this submission's own signal (in the same queue): a wait
         // on a tick at or past it would never be satisfied.
-        Vulkan::SubmitWaits::NoteBindWait(bine_waitTick, bine_tick);
+        Vulkan::SubmitSync::NoteBindWait(bine_waitTick, bine_tick);
         std::vector<vk::SparseBufferMemoryBindInfo> bine_bufferBinds;
         bine_bufferBinds.reserve(bine_binds->size());
         u64 bine_ranges = 0;

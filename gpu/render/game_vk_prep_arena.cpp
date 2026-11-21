@@ -470,7 +470,8 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             const u64 slot_list_bda =
                 me->slot_list->BufferDeviceAddress() + u64(base_index) * sizeof(u32);
             const u32 count = total_draws;
-            scheduler.Record([slot_list_bda, count, ready_set](vk::CommandBuffer cmdbuf) {
+            scheduler.RecordInternal("internal dispatch: prep arena slot list", 0, (count + 63) / 64,
+                                    [slot_list_bda, count, ready_set](vk::CommandBuffer cmdbuf) {
                 DispatchSlotListVk(cmdbuf, ready_set, slot_list_bda, count);
                 EmitPrepBarrier(cmdbuf);
             });
@@ -479,7 +480,8 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         }
     }
     result.dispatches = u32(coalesced.size());
-    scheduler.Record([chunks = std::move(coalesced),
+    scheduler.RecordInternal("internal dispatch: prep arena chunks", 0, 0,
+                            [chunks = std::move(coalesced),
                       ready_set](vk::CommandBuffer cmdbuf) {
         DispatchChunks(cmdbuf, ready_set, chunks);
     });
