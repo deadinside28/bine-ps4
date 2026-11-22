@@ -27,7 +27,9 @@ typedef struct BbEnvReadyPreset {
 /// docs/ENVIRONMENT.md). An entry is written into the environment only when its variable is
 /// not set, so `BB_V2_READY=full BB_V2_READY_TYPED=0` keeps TYPED off. Diagnostics, experiments
 /// and the switches that start worker threads are left out on purpose: the Steam Deck budget
-/// (four cores, 15 W) does not pay for extra Ready workers.
+/// (four cores, 15 W) does not pay for extra Ready workers. BB_V2_READY_FLAT_ONLY also stays out:
+/// BB_V2_READY=verify cannot compare its flat reads (the flat-only module has no page-table arm),
+/// so only the 2026-11-22 Bloodborne D0 frames cover it; =1 remains an explicit opt-in.
 static const BbEnvReadyPreset bb_env_ready_preset_entries[] = {
     // Wider admission: the functional set the 2026-11 runs measured as growth of the Ready share.
     // Vertex pull is deliberately not here: D0 draws keep the hardware vertex fetch, and only
@@ -47,14 +49,31 @@ static const BbEnvReadyPreset bb_env_ready_preset_entries[] = {
     {"BB_V2_READY_PAGE_CACHE", "1"},
     {"BB_V2_READY_ONE_WALK", "1"},
     {"BB_V2_READY_SRT_DIRECT", "1"},
+    {"BB_V2_READY_UNIFORM_READS", "1"},
     {"BB_V2_READY_TSHARP_INDEX", "1"},
     {"BB_V2_READY_INDEX_MEMO", "1"},
+    {"BB_V2_READY_UNIFORM_INDEX", "1"},
+    {"BB_V2_READY_LAZY_SHARP", "1"},
     {"BB_V2_READY_FLAT_ROOTS", "1"},
     {"BB_V2_GPU_FLAT_PREP", "1"},
+    {"BB_V2_READY_BDA_CONST", "1"},
+    // The typed decoders promoted by the 2026-11-22 Deck G-buffer series: TYPED_SPEC,
+    // TYPED_LAZY_WINDOW and TYPED_FAST gave verify 0 and 24 artifact-free frames on D0.
+    // TYPED_PULL and the pulled-attribute reads of TYPED_HW need BB_V2_READY_VERTEX_PULL
+    // (D1 / BB_PASS_LIGHT_VERTEX=pull) and were measured with it in the same series; TYPED_HW
+    // also sizes the CPU flat row (960 vs 512 bytes) whether vertex pull is on or off, and a
+    // draw without pulled attributes does not read that part.
+    {"BB_V2_READY_TYPED_SPEC", "1"},
+    {"BB_V2_READY_TYPED_PULL", "1"},
+    {"BB_V2_READY_TYPED_HW", "1"},
+    {"BB_V2_READY_TYPED_LAZY_WINDOW", "1"},
     {"BB_V2_READY_TYPED_FAST", "1"},
     // Admission: the libGnm record verdict and the traps that keep its tables safe.
     {"BB_V2_READY_TRAP_TABLES", "1"},
-    {"BB_V2_READY_TRAP_PAGES", "1"},
+    // The earlier preset armed the 4 KiB page guard; its mprotect cost on every table trap was
+    // 1000-1900/frame on Bloodborne (2026-11-22 Neon audit), so the whole-chunk wait (the code
+    // default) is the preset value again.
+    {"BB_V2_READY_TRAP_PAGES", "0"},
     {"BB_V2_READY_ADMIT_RECORD", "1"},
     {"BB_V2_READY_SCAN_OFF_CAPTURED", "1"},
     {"BB_V2_READY_ADMIT_FAST", "1"},

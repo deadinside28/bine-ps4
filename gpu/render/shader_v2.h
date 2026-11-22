@@ -332,6 +332,13 @@ enum class ReadyResourceDetail : u8 {
 /// row; `Verify` additionally builds and compares the CPU reference row.
 [[nodiscard]] bool ReadyGpuFlatPrepWanted();
 [[nodiscard]] bool ReadyGpuFlatPrepVerify();
+/// BB_V2_GPU_FLAT_PREP_SINGLE: the single-draw compute dispatch a draw recorded outside an open
+/// pass takes. Default on; =0 builds that draw's host row instead, so a thin pass pays no
+/// compute dispatch and no full pipeline barriers for one row.
+[[nodiscard]] bool ReadyGpuFlatPrepSingleWanted();
+/// BB_V2_GPU_FLAT_PREP_NARROW: the post-dispatch barrier waits only for the graphics stages the
+/// batch's plans actually fill rows for, instead of eAllGraphics.
+[[nodiscard]] bool ReadyGpuFlatPrepNarrowWanted();
 
 /// BB_V2_READY_COST (diagnostic, default off): a SPIR-V variant with one cost component removed,
 /// to attribute the Ready draw's GPU time: 1 no page-table read, 2 no physical load (the walk
