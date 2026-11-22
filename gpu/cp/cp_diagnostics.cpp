@@ -25,6 +25,7 @@
 #include "common/time_points.h"
 #include "core/emulator_settings.h"
 #include "cp/cp_diagnostics.h"
+#include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
 
 template <>
@@ -510,17 +511,36 @@ void RememberSubmittedCopy(std::shared_ptr<const SubmittedCopy> copy) {
 }
 
 void ReportBadPacket(uintptr_t base, std::size_t dwords, const u32* at, u64 seq, int depth,
-                     const SubmittedCopy* copy) {
+                     const SubmittedCopy* copy, const JumpInfo* jump) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(at);
+    // The walk decodes a private copy of the submitted buffer when BB_COPY_GPU_BUFFERS is on
+    // (default): its malloc'ed address is in no guest VMA. The mapping that matters is the one of
+    // the dword in guest memory the copy stands for.
+    const bool copied =
+        copy && depth == 0 && base == reinterpret_cast<uintptr_t>(copy->data.data());
+    const uintptr_t guest_address =
+        copied ? reinterpret_cast<uintptr_t>(copy->guest_dcb + (at - copy->data.data())) : address;
     int prot = 0, type = -1;
     uintptr_t end = 0;
-    runtime_memory_vma_info(address, &prot, &type, &end);
+    runtime_memory_vma_info(guest_address, &prot, &type, &end);
     std::fprintf(stderr,
                  "Bad PM4 packet at %#llx: dword %#x, %#llx bytes into a %#llx-byte buffer at %#llx "
-                 "(IB depth %d, submission %llu; memory type %d, prot %#x)\n",
+                 "(IB depth %d, submission %llu; guest %#llx, memory type %d, prot %#x)\n",
                  (unsigned long long)address, *at, (unsigned long long)(address - base),
                  (unsigned long long)(dwords * 4), (unsigned long long)base, depth,
-                 (unsigned long long)seq, type, prot);
+                 (unsigned long long)seq, (unsigned long long)guest_address, type, prot);
+    if (jump && jump->kind != JumpInfo::Kind::None) {
+        std::fprintf(stderr,
+                     "  last jump: %s from %#llx (+%#llx) to %#llx, %u dwords; header %#x, body "
+                     "%08x %08x %08x %08x\n",
+                     JumpKindName(jump->kind),
+                     (unsigned long long)reinterpret_cast<uintptr_t>(jump->from),
+                     (unsigned long long)(jump->from - reinterpret_cast<const u32*>(base)),
+                     (unsigned long long)reinterpret_cast<uintptr_t>(jump->to), jump->dwords,
+                     jump->header, jump->body[0], jump->body[1], jump->body[2], jump->body[3]);
+    } else {
+        std::fprintf(stderr, "  last jump: none since this buffer began\n");
+    }
     const u32* first = reinterpret_cast<const u32*>(std::max(base, address - 64));
     const u32* last = std::min(reinterpret_cast<const u32*>(base) + dwords, at + 16);
     for (const u32* p = first; p < last; p += 8) {

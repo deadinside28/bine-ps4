@@ -69,7 +69,7 @@ constexpr u32 kOpDrawIndex2 = 0x27;
 constexpr u32 kOpDrawIndexAuto = 0x2D;
 constexpr u32 kOpDrawIndexOffset2 = 0x35;
 constexpr u32 kOpIndirectBuffer = 0x3F;
-constexpr u32 kOpCondExec = 0x45;
+constexpr u32 kOpCondExec = 0x22; // COND_EXEC (0x45 is COND_WRITE)
 constexpr u32 kOpLoadShReg = 0x5F;
 constexpr u32 kOpLoadContextReg = 0x61;
 constexpr u32 kOpSetContextReg = 0x69;
@@ -956,7 +956,7 @@ bool ScanCondExec(const u32* body, u32 body_words, std::size_t& skip) {
     if (body_words < 3) {
         return false;
     }
-    const auto cond = BbCp::CondExec::From(body);
+    const auto cond = BbCp::CondExec::From(body, body_words);
     if (cond.Dwords() == 0) {
         return true;
     }
@@ -1030,6 +1030,11 @@ bool ScanSubmissionBuffer(const u32* words, std::size_t dwords, u64 guest_base, 
                     return false;
                 }
                 at += 1 + body_words + skip;
+                // A correct count lands on a packet: a malformed skip leaves the mirror unknown.
+                if (!BbCp::CondExecLegacy() && at < dwords &&
+                    (words[at] >> 30) != 2 && (words[at] >> 30) != 3) {
+                    return false;
+                }
                 continue;
             }
         }

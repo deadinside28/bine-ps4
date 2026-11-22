@@ -4,10 +4,12 @@
 // COND_EXEC and malformed buffers, on hand-built command buffers (no GPU, no game).
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "cp_decoder.h"
+#include "cp_packets.h"
 
 using namespace BbCp;
 
@@ -126,21 +128,68 @@ void PartialWritesClearStateAndEvents() {
     assert(r[Bank::Context + 0x10] == 0x77 && r[Reg::VgtDmaBase] == 0);
 }
 
+void CondExecLayouts() {
+    // CIK/GFX7 (the PS4): count in the fourth body dword, after a reserved one.
+    const u32 cik[4] = {0x1000, 0x12, 0x3FFF, 9};
+    const auto four = CondExec::From(cik, 4);
+    assert(four.Address() == 0x12'0000'1000 && four.Dwords() == 9 && four.BodyDwords() == 4);
+    // The reserved dword's low bits are not the count: the bug's 4-word packet skipped by them.
+    const u32 reserved_count[4] = {0x1000, 0, 0x2, 5};
+    assert(CondExec::From(reserved_count, 4).Dwords() == 5);
+    // Before CIK: three body dwords, the count in the third.
+    const u32 older[3] = {0x1000, 0, 4};
+    const auto three = CondExec::From(older, 3);
+    assert(three.Dwords() == 4 && three.BodyDwords() == 3);
+}
+
 void ConditionalExecution() {
     for (const u32 skip : {0u, 1u}) {
-        Decoder decoder;
-        Recorder sink;
-        sink.decoder = &decoder;
-        sink.skip = skip;
-        Stream s;
-        // COND_EXEC over the next 4 dwords: a 3-dword SET_CONTEXT_REG (header + offset + value)
-        // and a filler.
-        s.Packet(Op::CondExec, {0x1000, 0, 4}).Set(Op::SetContextReg, 0x30, {9}).Filler();
-        s.Packet(Op::DrawIndexAuto, {3, 0x2});
-        decoder.Decode(s.words, sink);
-        assert(decoder.Registers()[Bank::Context + 0x30] == (skip ? 0u : 9u));
-        assert(decoder.Stats().draws == 1);
+        {
+            Decoder decoder;
+            Recorder sink;
+            sink.decoder = &decoder;
+            sink.skip = skip;
+            Stream s;
+            // The 3-body-dword form over the next 4 dwords: a 3-dword SET_CONTEXT_REG (header,
+            // offset, value) and a filler.
+            s.Packet(Op::CondExec, {0x1000, 0, 4}).Set(Op::SetContextReg, 0x30, {9}).Filler();
+            s.Packet(Op::DrawIndexAuto, {3, 0x2});
+            decoder.Decode(s.words, sink);
+            assert(decoder.Registers()[Bank::Context + 0x30] == (skip ? 0u : 9u));
+            assert(decoder.Stats().draws == 1);
+        }
+        {
+            // The 4-body-dword CIK form; the reserved dword's low bits (2) must not be taken for
+            // the count (the walk would land inside the SET_CONTEXT_REG).
+            Decoder decoder;
+            Recorder sink;
+            sink.decoder = &decoder;
+            sink.skip = skip;
+            Stream s;
+            s.Packet(Op::CondExec, {0x1000, 0, 0x2, 4})
+                .Set(Op::SetContextReg, 0x31, {7})
+                .Filler();
+            s.Packet(Op::DrawIndexAuto, {3, 0x2});
+            decoder.Decode(s.words, sink);
+            assert(decoder.Registers()[Bank::Context + 0x31] == (skip ? 0u : 7u));
+            assert(decoder.Stats().draws == 1 && decoder.Stats().bad == 0);
+        }
     }
+}
+
+void CondExecBadTarget() {
+    // A count that lands inside the next packet stops the decoder instead of running its words.
+    Decoder decoder;
+    Recorder sink;
+    sink.decoder = &decoder;
+    sink.skip = 1;
+    Stream s;
+    s.Packet(Op::CondExec, {0x1000, 0, 0x2, 1}).Set(Op::SetContextReg, 0x32, {5});
+    decoder.Decode(s.words, sink);
+    assert(decoder.Stats().bad == 1 && decoder.Stats().draws == 0);
+    assert(decoder.Registers()[Bank::Context + 0x32] == 0);
+    assert(!sink.events.empty() && sink.events.back() ==
+                                       "bad COND_EXEC did not land on a packet header depth 0");
 }
 
 void MalformedBuffers() {
@@ -236,9 +285,13 @@ void ChainedIndirectBuffer() {
 } // namespace
 
 int main() {
+    // The default reading is under test; BB_CP_COND_EXEC_LEGACY is cached on its first call.
+    unsetenv("BB_CP_COND_EXEC_LEGACY");
     RegistersAndDraws();
     PartialWritesClearStateAndEvents();
+    CondExecLayouts();
     ConditionalExecution();
+    CondExecBadTarget();
     MalformedBuffers();
     CursorObserverAndOwnerStorage();
     ChainedIndirectBuffer();
