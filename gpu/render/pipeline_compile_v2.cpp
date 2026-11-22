@@ -130,6 +130,10 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
         .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
         .allow_formatted = ShaderV2::ReadyFormattedWanted(),
+        .uniform_flat = ShaderV2::ReadyUniformFlatWanted() && V2Ready::FlatRootsUsable(),
+        .flat_only = ShaderV2::ReadyFlatOnlyWanted() && V2Ready::FlatRootsUsable(),
+        .bda_const = ShaderV2::ReadyBdaConstWanted(),
+        .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
     };
     const u32 subgroup_size = ShaderV2::EffectiveSubgroupSize(info, code, profile);
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),

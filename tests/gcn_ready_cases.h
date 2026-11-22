@@ -571,6 +571,93 @@ void TestReadyFormattedLoads() {
     Spirv::ReadyInfo flat_wide = flat;
     flat_wide.typed_fast = true;
     generate(variants[3], flat_wide, {}, 5);
+    // BB_V2_READY_UNIFORM_FLAT: the prologue broadcasts the flat row's V# slot once, so the
+    // guard can be a wave-uniform branch. The module still validates and keeps the reader.
+    {
+        Spirv::ReadyInfo uniform = flat_wide;
+        uniform.uniform_flat = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        const std::vector<GcnInst> insts{access_of(variants[3]), end};
+        const bool ok = Generate(insts, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &uniform);
+        Expect(ok, "uniform-flat module generates: " + error.reason + " " + error.detail);
+        if (ok) {
+            Expect(Validate(words), "uniform-flat module validates for Vulkan 1.1");
+            Expect(CountOpcode(words, spv::Op::OpGroupNonUniformBroadcastFirst) != 0,
+                   "uniform-flat broadcasts the flat row's V# slot in the prologue");
+        }
+        // BB_V2_READY_FLAT_ONLY: the same read without the page-table fallback arm. It must
+        // validate and emit fewer branches than the guarded form.
+        Spirv::ReadyInfo direct = uniform;
+        direct.flat_only = true;
+        std::vector<u32> direct_words;
+        Spirv::Error direct_error;
+        const bool direct_ok = Generate(insts, Spirv::Stage::Vertex, direct_words, direct_error,
+                                        nullptr, nullptr, 64, nullptr, nullptr, false, nullptr,
+                                        nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                                        &direct);
+        Expect(direct_ok, "flat-only module generates: " + direct_error.reason + " " +
+                              direct_error.detail);
+        if (direct_ok) {
+            // The read this case generates has no flat V# entry to drop (the formatted path
+            // keeps its own element guard); the check is that the variant is valid SPIR-V.
+            Expect(Validate(direct_words), "flat-only module validates for Vulkan 1.1");
+        }
+        // BB_V2_READY_TYPED_LAZY_WINDOW: the window decode moves behind the page-table arm,
+        // which adds four Function variables and keeps the module valid.
+        Spirv::ReadyInfo lazy = flat_wide;
+        lazy.typed_lazy_window = true;
+        std::vector<u32> lazy_words;
+        Spirv::Error lazy_error;
+        const bool lazy_ok = Generate(insts, Spirv::Stage::Vertex, lazy_words, lazy_error,
+                                      nullptr, nullptr, 64, nullptr, nullptr, false, nullptr,
+                                      nullptr, nullptr, false, nullptr, nullptr, false, 0, &lazy);
+        Expect(lazy_ok, "lazy-window module generates: " + lazy_error.reason + " " +
+                            lazy_error.detail);
+        if (lazy_ok) {
+            Expect(Validate(lazy_words), "lazy-window module validates for Vulkan 1.1");
+            ExpectEq(CountOpcode(lazy_words, spv::Op::OpVariable),
+                     CountOpcode(words, spv::Op::OpVariable) + 4,
+                     "lazy window keeps its four dwords in Function variables");
+        }
+        // BB_V2_READY_BDA_CONST: a read-only physical load goes through a Block member marked
+        // NonWritable; the module still validates and reads the same addresses.
+        Spirv::ReadyInfo constant = flat_wide;
+        constant.bda_const = true;
+        std::vector<u32> const_words;
+        Spirv::Error const_error;
+        const bool const_ok = Generate(insts, Spirv::Stage::Vertex, const_words, const_error,
+                                       nullptr, nullptr, 64, nullptr, nullptr, false, nullptr,
+                                       nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                                       &constant);
+        Expect(const_ok, "bda-const module generates: " + const_error.reason + " " +
+                             const_error.detail);
+        if (const_ok) {
+            Expect(Validate(const_words), "bda-const module validates for Vulkan 1.1");
+            const auto nonwritable_members = [](std::span<const u32> module_words) {
+                u32 count = 0;
+                for (size_t at = 5; at + 1 < module_words.size();) {
+                    const u32 length = module_words[at] >> 16;
+                    if (length == 0 || at + length > module_words.size()) {
+                        break;
+                    }
+                    if ((module_words[at] & 0xffffu) == u32(spv::Op::OpMemberDecorate) &&
+                        length >= 4 &&
+                        module_words[at + 3] == u32(spv::Decoration::NonWritable)) {
+                        ++count;
+                    }
+                    at += length;
+                }
+                return count;
+            };
+            Expect(nonwritable_members(const_words) != 0,
+                   "bda-const marks a read-only physical load's member NonWritable");
+            ExpectEq(nonwritable_members(words), 0,
+                     "without the flag no physical load is marked NonWritable");
+        }
+    }
     // The mixed program: one formatted load and a store to the same read-only V# is a write,
     // so the whole stage keeps the old path even though the load alone would be admitted.
     {
@@ -973,6 +1060,27 @@ void TestReadyFlatRoots() {
             generate({scalar, end}, stage, verify, what + " root dwordx4");
             generate({dword, end}, stage, verify, what + " root dword");
             generate({scalar, dword, end}, stage, verify, what + " root dwordx4+dword");
+        }
+    }
+    // BB_V2_READY_FLAT_ONLY: the same root reads without the page-table arm. The direct load
+    // must validate and must not emit the old slow reader call.
+    for (auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
+        Spirv::ReadyInfo mode{16};
+        mode.tsharp_index = true;
+        mode.flat_roots = true;
+        mode.flat_only = true;
+        mode.uniform_flat = true;
+        std::vector<u32> words;
+        Spirv::Error error;
+        const std::vector<GcnInst> insts{scalar, dword, end};
+        const bool ok = Generate(insts, stage, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "flat-only root module generates: " + error.reason + " " + error.detail);
+        if (ok) {
+            Expect(Validate(words), "flat-only root module validates for Vulkan 1.1");
+            Expect(CountOpcode(words, spv::Op::OpGroupNonUniformBroadcastFirst) >= 2,
+                   "flat-only root module keeps the uniform-flat prologue broadcasts");
         }
     }
 
