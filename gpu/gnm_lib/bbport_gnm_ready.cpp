@@ -1791,6 +1791,11 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
                 return false;
             }
             at += skip;
+            // A correct count lands on a packet: the mirror cannot follow a malformed skip.
+            if (!BbCp::CondExecLegacy() && at < dword_count &&
+                (dwords[at] >> 30) != 2 && (dwords[at] >> 30) != 3) {
+                return false;
+            }
             continue;
         }
 
