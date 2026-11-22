@@ -333,18 +333,63 @@ struct SetPredication : Body<SetPredication, 2> {
     }
 };
 
+/// BB_CP_COND_EXEC_LEGACY=1: read every COND_EXEC with the 3-body-dword layout, as before the
+/// 4-dword CIK form was handled (the old reading then skips by the reserved dword's low bits).
+bool CondExecLegacy();
+/// The body dwords a COND_EXEC is read with: its own, or 3 with BB_CP_COND_EXEC_LEGACY.
+u32 CondExecLayoutDwords(u32 body_words);
+
 /// COND_EXEC: skip the next dwords if the 32-bit value at the address is 0.
-struct CondExec : Body<CondExec, 3> {
+/// CIK/GFX7 (the PS4) has four body dwords: address lo/hi, a reserved dword, then `exec_count`;
+/// the older form has three, the count in the third (Mesa's ac_emit_cp_cond_exec for GFX6).
+struct CondExec : Body<CondExec, 4> {
+    static CondExec From(const u32* body, u32 body_words) {
+        CondExec b{};
+        b.words = std::min(CondExecLayoutDwords(body_words), 4u);
+        std::memcpy(b.w, body, b.words * sizeof(u32));
+        return b;
+    }
     u64 Address() const {
         return Body::Address(0, 1, 16, ~3u);
     }
     u32 Command() const {
-        return Bits(1, 28, 4);
+        return Bits(words >= 4 ? 2 : 1, 28, 4);
     }
     u32 Dwords() const {
-        return Bits(2, 0, 14);
+        return Bits(words >= 4 ? 3 : 2, 0, 14);
     }
+    /// The body dwords this reading used (3 or 4): diagnostics.
+    u32 BodyDwords() const {
+        return words;
+    }
+
+private:
+    u32 words = 3;
 };
+
+/// The walk's last non-sequential move (a recorded span or a COND_EXEC skip): what a bad packet
+/// report needs to tell a jump into garbage from a buffer the game wrote wrong.
+struct JumpInfo {
+    enum class Kind : u8 { None, Span, CondExec };
+    Kind kind = Kind::None;
+    const u32* from = nullptr;
+    const u32* to = nullptr; ///< where the jump moved the walk
+    u32 dwords = 0;          ///< the dwords the jump moved over (header first)
+    u32 header = 0;
+    u32 body[4]{};
+};
+
+inline const char* JumpKindName(JumpInfo::Kind kind) {
+    switch (kind) {
+    case JumpInfo::Kind::None:
+        return "none";
+    case JumpInfo::Kind::Span:
+        return "span";
+    case JumpInfo::Kind::CondExec:
+        return "COND_EXEC";
+    }
+    return "?";
+}
 
 /// INDIRECT_BUFFER (and _CONST): a command buffer called from this one. With the chain bit it
 /// replaces the current buffer: the command processor never returns to the rest of it.

@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (387)
+## Tuning (388)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -158,6 +158,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_SKIP_SAME` | =0: off (default on): of the game's copy shader calls only the copies that change their destinations run (checked on thread bb:CopyFilter) |
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
+| `BB_CP_COND_EXEC_LEGACY` | =1: read every COND_EXEC with the old 3-body-dword layout (the 4-dword CIK form is read by default) |
 | `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
@@ -511,7 +512,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (414)
+## Diagnostics (415)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -550,6 +551,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_COPY_SHADER_TRACE` | set: the copy shader's buffers every 2 s |
 | `BB_COPY_WHERE` | =1: the copy shader's sources and destinations per frame, VRAM or in place (log lines) |
 | `BB_CP_CENSUS` | =1: every 5 s, the compute queues' submissions, dispatches, WAIT_REG_MEM, semaphore waits/signals and releases per frame and per virtual queue |
+| `BB_CP_JUMP_TRACE` | =1: the body layout of the COND_EXECs seen (first of each) and their counts every 5 s; a bad-packet report always prints the last jump |
 | `BB_DCB_STATS` | =1: structure of the graphics command buffers |
 | `BB_DCB_THREADS` | =1 (with BB_GNM_LIB): which guest threads write draw command buffers (setVsharpInUserData calls per thread and distinct DrawCommandBuffer objects), printed every ~5 s |
 | `BB_DEBUG_KEEP` | tools/debug_attach.sh --keep sets it: gdb detaches instead of killing the process |

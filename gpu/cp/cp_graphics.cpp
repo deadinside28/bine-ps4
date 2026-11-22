@@ -189,6 +189,52 @@ void WatchCommandWrite(const char* what, VAddr address, u64 bytes, const void* d
                 (unsigned long long)address, (unsigned long long)bytes, f[0], f[1], f[2], f[3],
                 f[4], f[5]);
 }
+
+/// The walk's non-sequential move, for the bad-packet report that may follow it.
+void NoteJump(JumpInfo& jump, JumpInfo::Kind kind, const u32* from, u32 dwords) {
+    jump.kind = kind;
+    jump.from = from;
+    jump.to = from + dwords;
+    jump.dwords = dwords;
+    jump.header = dwords != 0 ? from[0] : 0;
+    for (u32 i = 0; i < 4; ++i) {
+        jump.body[i] = i + 1 < dwords ? from[i + 1] : 0;
+    }
+}
+
+/// BB_CP_JUMP_TRACE: which body layout the COND_EXECs use. A 3-body-dword packet is the form
+/// before CIK, 4 the CIK/PS4 one; the first of each layout is printed once, the counts every 5 s.
+void NoteCondExecForm(u32 body_words, const u32* packet, const u32* body) {
+    static std::atomic<u32> seen{0};
+    const u32 form = std::min(body_words, 15u);
+    const u32 bit = 1u << form;
+    if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+        const auto word = [body, body_words](u32 i) { return i < body_words ? body[i] : 0u; };
+        std::fprintf(stderr,
+                     "COND_EXEC form: %u body dwords, first header %#x, body %08x %08x %08x "
+                     "%08x\n",
+                     body_words, packet[0], word(0), word(1), word(2), word(3));
+    }
+    static std::atomic<u64> three{0}, four{0}, other{0};
+    if (body_words == 3) {
+        three.fetch_add(1, std::memory_order_relaxed);
+    } else if (body_words == 4) {
+        four.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        other.fetch_add(1, std::memory_order_relaxed);
+    }
+    static std::atomic<u64> last_ms{0};
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    u64 last = last_ms.load(std::memory_order_relaxed);
+    if (now >= last + 5000 && last_ms.compare_exchange_strong(last, now)) {
+        std::fprintf(stderr, "COND_EXEC forms so far: 3-word %llu, 4-word %llu, other %llu\n",
+                     (unsigned long long)three.load(std::memory_order_relaxed),
+                     (unsigned long long)four.load(std::memory_order_relaxed),
+                     (unsigned long long)other.load(std::memory_order_relaxed));
+    }
+}
 } // namespace
 
 // ---- Submission start and end ----------------------------------------------------------------
@@ -644,6 +690,7 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                                 (void)rasterizer->GetDrawPreparation().NextDraw();
                             }
                         }
+                        NoteJump(level.last_jump, JumpInfo::Kind::Span, level.at, span.dwords);
                         level.at += span.dwords;
                         level.prev_at = nullptr;
                         continue;
@@ -772,7 +819,7 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             }
             Diagnostics::ReportBadPacket(reinterpret_cast<uintptr_t>(level.begin),
                                          size_t(level.end - level.begin), level.at, work.seq,
-                                         level.depth, work.copy.get());
+                                         level.depth, work.copy.get(), &level.last_jump);
             UNREACHABLE_MSG("PM4 type {} packet ({:#x})", type, header);
         }
         level.prev_at = level.at;
@@ -1208,7 +1255,11 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         LOG_WARNING(Render_Vulkan, "GET_LOD_STATS not done");
         break;
     case Op::CondExec: {
-        const auto cond = CondExec::From(body);
+        static const bool jump_trace = bb_env_on("BB_CP_JUMP_TRACE") != 0;
+        if (jump_trace) {
+            NoteCondExecForm(body_words, packet, body);
+        }
+        const auto cond = CondExec::From(body, body_words);
         if (cond.Command() != 0) {
             LOG_WARNING(Render, "COND_EXEC with a reserved command");
         }
@@ -1225,7 +1276,75 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             skip = value == 0;
         }
         if (skip) {
-            level.at = std::min(level.end, level.at + 1 + body_words + cond.Dwords());
+            const std::size_t remaining = std::size_t(level.end - level.at);
+            std::size_t offset = std::size_t(1 + body_words) + cond.Dwords();
+            if (offset > remaining) {
+                offset = remaining;
+            }
+            const u32* const target = level.at + offset;
+            NoteJump(level.last_jump, JumpInfo::Kind::CondExec, packet, u32(offset));
+            // The count read from the wrong dword of a 4-dword CIK packet put the walk inside
+            // the next packet once: its words ran as packets, a garbage SET_SH_REG with real
+            // arguments and the draw behind it hung the GPU. A correct count always lands on a
+            // packet (or the buffer's end).
+            const bool target_is_packet =
+                target == level.end || ((*target >> 30) == 2) || ((*target >> 30) == 3);
+            if (!CondExecLegacy() && !target_is_packet) {
+                // A live buffer (read where the game writes it, not a SubmittedCopy) may not have
+                // the target packet yet: wait for it, as a bad header is waited for below.
+                bool became_packet = false;
+                if (!(work.copy && level.begin == work.copy->data.data())) {
+                    static const long wait_us = [] {
+                        const char* env = bb_env("BB_PM4_WAIT_US");
+                        return env ? std::atol(env) : 20000L;
+                    }();
+                    const auto until = std::chrono::steady_clock::now() +
+                                       std::chrono::microseconds(wait_us);
+                    while (std::chrono::steady_clock::now() < until) {
+                        const u32 type =
+                            *reinterpret_cast<const volatile u32*>(target) >> 30;
+                        if (type == 2 || type == 3) {
+                            became_packet = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                }
+                static std::atomic<u64> bad_targets{0};
+                if (!became_packet) {
+                    const u64 n = bad_targets.fetch_add(1, std::memory_order_relaxed) + 1;
+                    static std::atomic<u64> last_report_ms{0};
+                    const u64 now = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count());
+                    u64 last = last_report_ms.load(std::memory_order_relaxed);
+                    if (n <= 16 ||
+                        (now >= last + 5000 &&
+                         last_report_ms.compare_exchange_strong(last, now))) {
+                        const auto word = [body, body_words](u32 i) {
+                            return i < body_words ? body[i] : 0u;
+                        };
+                        std::fprintf(stderr,
+                                     "COND_EXEC skip to a non-packet dword: header %#x (%u body "
+                                     "dwords) at guest %#llx, skip %u, target guest %#llx dword "
+                                     "%#x; the walk ends there (%llu so far)\n",
+                                     packet[0], body_words,
+                                     (unsigned long long)GuestPacket(level, packet),
+                                     cond.Dwords(),
+                                     (unsigned long long)GuestPacket(level, target), *target,
+                                     (unsigned long long)n);
+                        std::fprintf(stderr, "  COND_EXEC body %08x %08x %08x %08x\n", word(0),
+                                     word(1), word(2), word(3));
+                    }
+                }
+                if (became_packet) {
+                    level.at = target;
+                } else {
+                    level.at = level.end;
+                }
+            } else {
+                level.at = target;
+            }
             return Step::Moved;
         }
         break;

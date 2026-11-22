@@ -171,6 +171,9 @@ private:
         int recoveries = 0;
         const u32* guest_begin = nullptr; ///< `begin` in guest memory (the buffer may be a copy)
         u64 stamp = 0; ///< the submission's BbStats::guest_submit_stamp (BB_GAME_ASYNC)
+        /// The last move that was not a step over the packet just walked (a recorded span or a
+        /// COND_EXEC skip): a bad packet that follows is reported with it.
+        JumpInfo last_jump{};
     };
     /// Guest address of a packet in a level (the walk may see a copy of the buffer).
     static u64 GuestPacket(const Level& level, const u32* packet) {
@@ -201,6 +204,7 @@ private:
             level.prev_at = nullptr;
             level.prev_header = 0;
             level.guest_begin = guest ? guest : level.begin;
+            level.last_jump = {};
         }
         bool Done() const {
             return top < 0;
