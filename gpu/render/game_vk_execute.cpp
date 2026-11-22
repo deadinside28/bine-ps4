@@ -169,8 +169,9 @@ void VerifyPrintMismatch(const VerifyDraw& recorded, const GraphicsPipeline& liv
     std::printf(
         "Game VK direct verify: span %#llx+%u (%u draws), draw %u: pipeline differs in %s; "
         "recorded %p plan %u vs %#llx ps %#llx (guest %#llx/%#llx) mrt %#x ca %u ns %u "
-        "cs %08x blend %016llx; live %p vs %#llx ps %#llx mrt %#x ca %u ns %u cs %08x "
-        "blend %016llx; ready img %u smp %u keys %#llx\n",
+        "cs %08x blend %016llx stages %llx/%llx/%llx v2 %#x; live %p vs %#llx ps %#llx "
+        "mrt %#x ca %u ns %u cs %08x blend %016llx stages %llx/%llx/%llx v2 %#x; "
+        "ready img %u smp %u keys %#llx\n",
         (unsigned long long)g_verify.span_start, g_verify.span_dwords, g_verify.span_draws,
         g_verify.next_draw - 1,
         differs,
@@ -189,12 +190,19 @@ void VerifyPrintMismatch(const VerifyDraw& recorded, const GraphicsPipeline& liv
                                  ? VerifyHashBytes(rec_key->blend_controls.data(),
                                                    sizeof(rec_key->blend_controls))
                                  : 0),
+        rec_key != nullptr ? (unsigned long long)rec_key->stage_hashes[0] : 0ull,
+        rec_key != nullptr ? (unsigned long long)rec_key->stage_hashes[1] : 0ull,
+        rec_key != nullptr ? (unsigned long long)rec_key->stage_hashes[2] : 0ull,
+        rec_key != nullptr ? rec_key->v2_stages : 0u,
         reinterpret_cast<void*>(static_cast<VkPipeline>(live.Handle())),
         (unsigned long long)live_stages.vs, (unsigned long long)live_stages.ps,
         live_key.mrt_mask, live_key.num_color_attachments, live_key.num_samples,
         live_key.color_samples[0],
         (unsigned long long)VerifyHashBytes(live_key.blend_controls.data(),
                                             sizeof(live_key.blend_controls)),
+        (unsigned long long)live_key.stage_hashes[0],
+        (unsigned long long)live_key.stage_hashes[1],
+        (unsigned long long)live_key.stage_hashes[2], live_key.v2_stages,
         recorded.images, recorded.samplers, (unsigned long long)recorded.res_key_hash);
 }
 } // namespace

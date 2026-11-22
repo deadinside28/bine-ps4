@@ -26,12 +26,12 @@ namespace GameVkDirect {
 /// The register words a recorded secondary's fixed state depends on: everything HashStatics,
 /// HashInheritedPassState, HashDynamicBaseState, EmitDynamicState, FillPassTransform and
 /// BuildFormatsFromRegsImpl read, plus a few hardware holes between them. `last` is exclusive.
-/// Copying only these ranges keeps a pipeline's seed snapshot at ~1.4 KiB.
+/// Copying only these ranges keeps a pipeline's seed snapshot at ~1.7 KiB.
 struct SnapshotRange {
     u32 first;
     u32 last;
 };
-inline constexpr std::array<SnapshotRange, 18> kSnapshotRanges{{
+inline constexpr std::array<SnapshotRange, 22> kSnapshotRanges{{
     {0xA000, 0xA00E}, ///< DB_RENDER_CONTROL..PA_SC_SCREEN_SCISSOR
     {0xA010, 0xA018}, ///< DB_Z_INFO..DB_DEPTH_SLICE
     {0xA080, 0xA083}, ///< PA_SC_WINDOW_OFFSET..PA_SC_WINDOW_SCISSOR_BR
@@ -40,14 +40,18 @@ inline constexpr std::array<SnapshotRange, 18> kSnapshotRanges{{
     {0xA103, 0xA104}, ///< VGT_MULTI_PRIM_IB_RESET_INDX
     {0xA105, 0xA10E}, ///< CB_BLEND_RED..DB_STENCILREFMASK_BF
     {0xA10F, 0xA16F}, ///< PA_CL_VPORT_XSCALE_0..PA_CL_VPORT_ZOFFSET_15
-    {0xA1C4, 0xA1C6}, ///< SPI_SHADER_Z_FORMAT, SPI_SHADER_COL_FORMAT
+    {0xA16F, 0xA187}, ///< PA_CL_UCP_0_X..PA_CL_UCP_5_W: the user clip planes (module content)
+    {0xA191, 0xA1B9}, ///< SPI_PS_INPUT_CNTL_0..SPI_BARYC_CNTL: the fragment inputs (module)
+    {0xA1C3, 0xA1C6}, ///< SPI_SHADER_POS_FORMAT, SPI_SHADER_Z_FORMAT, SPI_SHADER_COL_FORMAT
     {0xA1E0, 0xA1E8}, ///< CB_BLEND0_CONTROL..CB_BLEND7_CONTROL
     {0xA200, 0xA208}, ///< DB_DEPTH_CONTROL..PA_CL_VS_OUT_CNTL
     {0xA282, 0xA283}, ///< PA_SU_LINE_CNTL
     {0xA292, 0xA293}, ///< PA_SC_MODE_CNTL_0
     {0xA2A5, 0xA2A6}, ///< VGT_MULTI_PRIM_IB_RESET_EN
+    {0xA2A8, 0xA2AA}, ///< VGT_INSTANCE_STEP_RATE_0/1: the pulled instance step (module content)
     {0xA2D5, 0xA2D7}, ///< VGT_SHADER_STAGES_EN, VGT_LS_HS_CONFIG
     {0xA2DF, 0xA2E4}, ///< PA_SU_POLY_OFFSET_DB_FMT_CNTL..BACK_OFFSET
+    {0xA2F8, 0xA2F9}, ///< PA_SC_AA_CONFIG: the sample count the coverage inputs select
     {0xA318, 0xA390}, ///< CB_COLOR0_BASE..CB_COLOR7_*: targets and their views
     {0xC242, 0xC243}, ///< VGT_PRIMITIVE_TYPE
 }};
@@ -97,9 +101,10 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
 
 /// A fixed-function pipeline state hash over the fields GraphicsPipelineKey takes from the
 /// registers (the attachment formats/samples, blend, logic op, primitive assembly, clip and
-/// depth format). Target addresses, extents, viewports, scissors and the depth/stencil test
-/// (dynamic state) are not part of it. The same registers always give the same value on the
-/// recording and on the consuming side.
+/// depth format) plus HashModuleInputs, the draw state the v2 stage modules bake in. Target
+/// addresses, extents, viewports, scissors and the depth/stencil test (dynamic state) are not
+/// part of it. The same registers always give the same value on the recording and on the
+/// consuming side.
 [[nodiscard]] u64 HashGamePipelineStaticState(const Gcn::Regs& regs, u32 prim_topology) noexcept;
 
 /// The same hash without the parts derived from colour/depth attachment formats: a sliced DCB
@@ -107,6 +112,16 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
 /// static state, and the (vs, ps) template may supply the formats.
 [[nodiscard]] u64 HashGamePipelineStaticStateNoFormats(const Gcn::Regs& regs,
                                                        u32 prim_topology) noexcept;
+
+/// The draw state the v2 stage modules bake in that the fixed-function key alone does not name:
+/// the fragment stage's interpolant registers (SPI_PS_INPUT_ENA/ADDR/CNTL, SPI_PS_IN_CONTROL,
+/// SPI_BARYC_CNTL, SPI_SHADER_POS_FORMAT, the sample count the coverage inputs select) and the
+/// vertex stage's output/clip state (PA_CL_VS_OUT_CNTL, PA_CL_CLIP_CNTL's user-plane enable,
+/// PA_CL_UCP_*, VGT_INSTANCE_STEP_RATE_*). The pipeline store keys its module by this state, so
+/// two draws with one fixed-function key but another module state are different pipelines; a
+/// directory entry published for one must not serve the other. Folded into HashStatics, so the
+/// exact key, the span check and the seed hash all see it. A pure function of the register file.
+[[nodiscard]] u64 HashModuleInputs(const Gcn::Regs& regs) noexcept;
 
 /// Render-target and depth/stencil target identity: attachment base addresses and extents
 /// CB_TARGET_MASK/CB_SHADER_MASK select, depth/stencil addresses, the screen scissor and the

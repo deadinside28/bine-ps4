@@ -202,6 +202,148 @@ void TestStaticHashes() {
           "DB_SHADER_CONTROL is part of the formats half");
 }
 
+/// The v2 stage modules are keyed by more than the fixed-function state: the fragment inputs,
+/// the vertex exports/clip planes and the instance step rates must split the static hash (and
+/// the seed snapshot must carry them), while viewport/scissor state must not. A written module
+/// word that names another module excludes a sliced DCB's candidate (SnapshotMatchesWrittenStatics).
+void TestModuleInputsInStaticHash() {
+    Gcn::Regs regs;
+    regs.SetDefaults();
+    regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::Vs;
+    regs.vs_program.address = 0x11000;
+    regs.ps_program.address = 0x22000;
+    regs.primitive_type = Gcn::PrimitiveType::TriangleList;
+    regs.num_interp = 2;
+    regs.ps_inputs[0].input_offset = 3;
+    regs.ps_inputs[1].flat_shade = 1;
+    regs.ps_inputs[1].input_offset = 7;
+    const u32 prim = u32(regs.primitive_type);
+    const u64 statics = GVK::HashGamePipelineStaticState(regs, prim);
+    const u64 plain = GVK::HashGamePipelineStaticStateNoFormats(regs, prim);
+
+    const auto changed = [&] {
+        Gcn::Regs copy;
+        std::memcpy(&copy, &regs, sizeof(regs));
+        return copy;
+    };
+    const auto must_split = [&](Gcn::Regs variant, const char* what) {
+        Check(GVK::HashGamePipelineStaticState(variant, prim) != statics, what);
+        Check(GVK::HashGamePipelineStaticStateNoFormats(variant, prim) != plain, what);
+    };
+    {
+        Gcn::Regs v = changed();
+        v.ps_input_ena.sample_coverage_ena = 1;
+        must_split(v, "SPI_PS_INPUT_ENA changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.ps_input_addr.persp_center_ena = 1;
+        must_split(v, "SPI_PS_INPUT_ADDR changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.ps_inputs[1].flat_shade = 0;
+        must_split(v, "SPI_PS_INPUT_CNTL changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.num_interp = 1;
+        must_split(v, "SPI_PS_IN_CONTROL changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.barycentric_control.front_face_all_bits = 1;
+        must_split(v, "SPI_BARYC_CNTL changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.shader_pos_format.pos0 = Gcn::ShaderExportComp::FourComp;
+        must_split(v, "SPI_SHADER_POS_FORMAT changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.vs_output_control.use_vtx_point_size = 1;
+        must_split(v, "PA_CL_VS_OUT_CNTL changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.clipper_control.user_clip_plane_enable = 1;
+        v.clip_user_data[0].data_x = 0x3F800000;
+        must_split(v, "an enabled user clip plane changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.vgt_instance_step_rate_0 = 4;
+        must_split(v, "VGT_INSTANCE_STEP_RATE_0 changes the static hash");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.ps_input_ena.sample_coverage_ena = 1;
+        v.ps_input_addr.sample_coverage_ena = 1;
+        v.aa_config.msaa_num_samples = 2;
+        must_split(v, "the sample count changes the static hash when coverage selects it");
+    }
+    // State the module ignores and dynamic state must not split an entry.
+    {
+        Gcn::Regs v = changed();
+        v.clip_user_data[0].data_x = 0x3F800000;
+        Check(GVK::HashGamePipelineStaticState(v, prim) == statics,
+              "a plane without an enabled mask leaves the hash alone");
+        v.aa_config.msaa_num_samples = 2;
+        Check(GVK::HashGamePipelineStaticState(v, prim) == statics,
+              "AA_CONFIG without sample coverage leaves the hash alone");
+    }
+    {
+        Gcn::Regs v = changed();
+        v.viewports[0].xscale = 1.0f;
+        v.screen_scissor.top_left_x = 3;
+        Check(GVK::HashGamePipelineStaticState(v, prim) == statics,
+              "viewport and scissor are dynamic state");
+    }
+
+    Check(GVK::InSnapshotRanges(0xA16F) && GVK::InSnapshotRanges(0xA191) &&
+              GVK::InSnapshotRanges(0xA1C3) && GVK::InSnapshotRanges(0xA2A8) &&
+              GVK::InSnapshotRanges(0xA2F8),
+          "the snapshot ranges name the module input words");
+    GVK::PipelineRegSnapshot snap;
+    GVK::CaptureRegSnapshot(regs, snap);
+    Gcn::Regs applied;
+    applied.SetDefaults();
+    GVK::ApplyRegSnapshot(snap, applied);
+    applied.vs_program = regs.vs_program;
+    applied.ps_program = regs.ps_program;
+    Check(GVK::HashGamePipelineStaticState(applied, prim) == statics,
+          "the snapshot reproduces the module inputs");
+
+    // A written module word that names another module contradicts the snapshot; a written word
+    // outside the module's inputs (an unused SPI_PS_INPUT_CNTL slot, a plane without an enabled
+    // mask) does not.
+    std::array<u64, kKnownWords> written{};
+    Gcn::Regs other = regs;
+    other.ps_inputs[1].flat_shade = 0;
+    written[0xA192 / 64] |= u64{1} << (0xA192 % 64); // SPI_PS_INPUT_CNTL_1
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, other, written, Gcn::Regs::NumRegs),
+          "a written SPI_PS_INPUT_CNTL names the module");
+    std::fill(written.begin(), written.end(), 0);
+    Gcn::Regs unused = regs;
+    unused.ps_inputs[5].flat_shade = 1;
+    written[0xA196 / 64] |= u64{1} << (0xA196 % 64); // beyond num_interp
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, unused, written, Gcn::Regs::NumRegs),
+          "an unused interpolant slot is not module content");
+    std::fill(written.begin(), written.end(), 0);
+    Gcn::Regs plane = regs;
+    plane.clip_user_data[0].data_x = 0x3F800000;
+    written[0xA16F / 64] |= u64{1} << (0xA16F % 64);
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, plane, written, Gcn::Regs::NumRegs),
+          "a plane with no enabled mask is not module content");
+    Gcn::Regs clip = changed();
+    clip.clipper_control.user_clip_plane_enable = 1;
+    GVK::PipelineRegSnapshot clip_snap;
+    GVK::CaptureRegSnapshot(clip, clip_snap);
+    Check(!GVK::SnapshotMatchesWrittenStatics(clip_snap, plane, written, Gcn::Regs::NumRegs),
+          "a written plane of an enabled mask names the module");
+}
+
 /// The attachment formats BuildFormatsFromRegsImpl derives must be the ones the same registers
 /// give FillPipelineRenderingFormatsImpl through a GraphicsPipelineKey.
 /// Target addresses are inherited pass state: the same pipeline is drawn into double-buffered
@@ -2740,6 +2882,7 @@ int main() {
     setenv("BB_SCHED_CLEAR_NORM", "1", 1);
 #endif
     TestStaticHashes();
+    TestModuleInputsInStaticHash();
     TestHashesIndependentOfTargetAddresses();
     TestFormatsMatchKey();
     TestFormatsSafeOnCorruptState();
