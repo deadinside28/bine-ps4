@@ -13,6 +13,10 @@
 
 #include "common/types.h"
 
+namespace BbCp {
+struct JumpInfo;
+}
+
 namespace BbCp::Diagnostics {
 
 struct SubmittedCopy;
@@ -28,9 +32,10 @@ void ScanDcb(std::span<const u32> dcb, int depth);
 /// WAIT_REG_MEM outcomes: 0 display buffer label, 1 pending fence, 2 met at once, 3 waited.
 void NoteWait(int outcome, double ms = 0);
 
-/// A packet that cannot be decoded: where, in which buffer, what surrounds it.
+/// A packet that cannot be decoded: where, in which buffer, what surrounds it, and the last move
+/// that was not a step over a packet (a recorded span or a COND_EXEC skip).
 void ReportBadPacket(uintptr_t base, std::size_t dwords, const u32* at, u64 seq, int depth,
-                     const SubmittedCopy* copy = nullptr);
+                     const SubmittedCopy* copy = nullptr, const JumpInfo* jump = nullptr);
 
 /// Where a label for the guest is (a fence, an end-of-pipe or release event's value).
 enum class LabelStep : u8 {

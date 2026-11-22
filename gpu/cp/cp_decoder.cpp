@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "cp_decoder.h"
 
+#include "cp_packets.h"
+
 namespace BbCp {
 
 bool Decoder::ApplyRegisters(const Packet& packet) {
@@ -168,8 +170,20 @@ void Cursor::Skip(u32 dwords) {
     if (levels.empty()) {
         return;
     }
-    auto& rest = levels.back().rest;
-    rest = rest.subspan(std::min<size_t>(dwords, rest.size()));
+    auto& level = levels.back();
+    level.rest = level.rest.subspan(std::min<size_t>(dwords, level.rest.size()));
+    if (level.rest.empty()) {
+        return;
+    }
+    // A jump must land on a packet (or the buffer's end): a count read from the wrong dword of
+    // COND_EXEC once put the walk inside the body of the next packet and ran its words as packets.
+    // BB_CP_COND_EXEC_LEGACY keeps the old walk (the jump is where it was).
+    const u32 type = level.rest[0] >> 30;
+    if (!CondExecLegacy() && type != 2 && type != 3) {
+        ++decoder.stats.bad;
+        sink.OnBadPacket(level.rest, "COND_EXEC did not land on a packet header", level.depth);
+        levels.clear();
+    }
 }
 
 void Decoder::Decode(std::span<const u32> buffer, Sink& sink, int depth) {
@@ -224,8 +238,8 @@ void Decoder::Decode(std::span<const u32> buffer, Sink& sink, int depth) {
             sink.OnDispatch({true, 0, 0, 0, packet->Word(0), packet->Word(1), packet});
             break;
         case Op::CondExec: {
-            const u64 address = (packet->Word(0) & ~3u) | u64(packet->Word(1) & 0xFFFF) << 32;
-            cursor.Skip(sink.ConditionalSkip(address, packet->Word(2) & 0x3FFF, *packet));
+            const auto cond = CondExec::From(packet->body.data(), u32(packet->body.size()));
+            cursor.Skip(sink.ConditionalSkip(cond.Address(), cond.Dwords(), *packet));
             break;
         }
         default:
