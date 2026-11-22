@@ -61,13 +61,38 @@ struct WitnessBuffer {
     std::array<u32, 8> immediate{};
 };
 
+/// One sampled image or sampler of a program's v2 plan, as the recording thread needs it: the
+/// binding's dword sources, the module's compile-time specialization, and (for samplers) the
+/// S# edits the module bakes in. The recording thread resolves the draw's own T#/S# and derives
+/// the live spec key; a draw whose module specialization differs is drawn by the old path.
+struct WitnessResource {
+    u8 kind = 0; ///< ShaderV2::DescriptorKind
+    u8 dwords = 0;
+    u16 usage = 0; ///< GcnV2::Plan::ResourceUsage bits
+    u32 sampler_edits = 0;
+    u8 table_mask = 0;
+    u8 bindless_kind = 0;
+    bool force_degamma = false;
+    bool apply_scene_mip_bias = false;
+    u32 expected_spec_key = 0; ///< ReadyImageSpecKey / ReadySamplerSpecKey of the module
+    std::array<u32, 8> source{};
+    std::array<u32, 8> table_offset{};
+    std::array<u32, 8> immediate{};
+};
+
 /// The format-bearing part of one shader program, published once by the GPU thread: the v2
-/// plan's formatted buffer V#s (BUFFER_*_FORMAT_* lowers to code chosen by the draw's V#). A
-/// recording thread resolves them from its own draw's user data and hashes the words.
+/// plan's formatted buffer V#s (BUFFER_*_FORMAT_* lowers to code chosen by the draw's V#) and
+/// the sampled images/samplers the module specialized for. A recording thread resolves them
+/// from its own draw's user data and hashes (or compares) the words/keys.
 struct ProgramWitness {
     std::vector<WitnessBuffer> formatted_buffers;
-    /// False when the program's formats could not be named (a stage without a v2 plan): an
-    /// entry that cannot witness them is published ineligible instead of aliasing another format.
+    /// Every bindless sampled image and sampler of the plan with the compilation's expected
+    /// spec key: D1 must register the draw's own T#/S# and only record a draw whose live spec
+    /// key matches the one the module was compiled for.
+    std::vector<WitnessResource> ready_resources;
+    /// False when the program's formats could not be named (a stage without a v2 plan, a
+    /// bindless resource without a compile-time spec key): an entry that cannot witness them is
+    /// published ineligible instead of aliasing another format/specialization.
     bool valid = false;
 };
 
@@ -152,13 +177,17 @@ struct PassEnv {
     /// value before its draws run, and a span that wants to join an open pass may only do so when
     /// the value matches what that pass holds.
     float jitter_ndc[2] = {0.0f, 0.0f};
+    /// BB_V2_READY_MIP_BIAS: the temporal upscaler's scene LOD bias is active. A D1-recorded
+    /// Ready draw must match RecordAllowed's rule: with the bias active only a module that bakes
+    /// it (and has no vertex-ready resources) may run, and without it a baking module may not.
+    bool scene_mip_bias_active = false;
     /// BB_V2_JITTER_SHADER: BbStats::gpu_frames when the environment was published. The jitter
     /// buffer holds the frame's phase, so a direct span recorded against a value from another
     /// frame must not write it into the pass (see RecordDraw); the inline path republishes.
     u64 frame = 0;
     /// Explicit padding: PublishPassEnv compares the whole struct word by word, so every byte
     /// must have a defined value.
-    u8 reserved[2]{};
+    u8 reserved[1]{};
     u64 invalidation_epoch = 0;
     DynamicDeviceCaps caps{};
 };

@@ -462,12 +462,47 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         V2JitterShader::BufferAddress() != 0;
     const bool jitter_open_matches =
         !jitter_on || (jitter_pass_valid && jitter_pass_ndc == batch.jitter_ndc);
+    // D1 registers the draws' T#/S# on the game threads after the batch was enqueued; the flush
+    // is where the batch's registration sequence must be published before the prep rows read the
+    // tables. Protect the batch's targets while PreparePass runs PublishReadyResources: the
+    // ScopeCleanup of the opening span cleared is_target, so without this guard re-queued targets
+    // would transit to sampled layouts right before the pass's own secondaries use them.
+    const auto prepare_ready_tables = [&batch, this] {
+        if (!V2Ready::Available() ||
+            !(V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() ||
+              !V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq))) {
+            return;
+        }
+        boost::container::small_vector<std::pair<VideoCore::ImageId, u32>, 10> saved_targets;
+        saved_targets.reserve(batch.target_images.size());
+        for (const VideoCore::ImageId id : batch.target_images) {
+            if (!id) {
+                continue;
+            }
+            auto& binding_state = texture_cache.GetImage(id).BindingState();
+            saved_targets.emplace_back(id, u32{binding_state.is_target});
+            binding_state.is_target = 1u;
+        }
+        (void)V2Ready::PreparePass(*this);
+        for (auto it = saved_targets.rbegin(); it != saved_targets.rend(); ++it) {
+            texture_cache.GetImage(it->first).BindingState().is_target = it->second;
+        }
+    };
+    // The batch's draws read Set 2: if their sequence is still unpublished after the prepare
+    // (a table allocation failure), the rows read NoIndex. The guest packets are already skipped,
+    // so the flush cannot fall back per draw; count it instead of misrendering silently.
+    const auto note_ready_coverage = [&batch] {
+        if (V2Ready::Available() && !V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq)) {
+            GameVkDirect::NoteFlushReadyUncovered();
+        }
+    };
     if (GameVkDirect::PreDispatchEnabled()) {
         const u64 live_inv_epoch =
             V2Ready::Available() ? V2Ready::InvalidationEpoch() : batch.invalidation_epoch;
         const bool ready_clean =
             !V2Ready::Available() ||
-            (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync());
+            (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync() &&
+             V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq));
         if (batch.in_open_pass && batch.invalidation_epoch == live_inv_epoch && ready_clean &&
             jitter_open_matches && scheduler.IsRenderingWith(batch.state) &&
             scheduler.PassIsSecondaryContents()) {
@@ -494,29 +529,8 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 jitter_pass_valid = true;
                 b_pass_jitter_ndc = batch.jitter_ndc;
             }
-            if (V2Ready::Available() &&
-                (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())) {
-                // Protect batch.state's render targets while PreparePass runs
-                // PublishReadyResources: ScopeCleanup cleared is_target when the opening span
-                // returned, so without this guard PublishReadyResources would transit re-queued
-                // targets to SHADER_READ_ONLY / DEPTH_STENCIL_READ_ONLY right before
-                // ExecutePreRecordedSecondariesKeepOpen opens the pass.
-                boost::container::small_vector<std::pair<VideoCore::ImageId, u32>, 10>
-                    saved_targets;
-                saved_targets.reserve(batch.target_images.size());
-                for (const VideoCore::ImageId id : batch.target_images) {
-                    if (!id) {
-                        continue;
-                    }
-                    auto& binding_state = texture_cache.GetImage(id).BindingState();
-                    saved_targets.emplace_back(id, u32{binding_state.is_target});
-                    binding_state.is_target = 1u;
-                }
-                (void)V2Ready::PreparePass(*this);
-                for (auto it = saved_targets.rbegin(); it != saved_targets.rend(); ++it) {
-                    texture_cache.GetImage(it->first).BindingState().is_target = it->second;
-                }
-            }
+            prepare_ready_tables();
+            note_ready_coverage();
             const u64 dispatch_inv_epoch =
                 V2Ready::Available() ? V2Ready::InvalidationEpoch() : live_inv_epoch;
             const GameVkDirect::PreDispatchResult pre = GameVkDirect::PreDispatchReadyChunks(
@@ -553,6 +567,9 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             jitter_pass_valid = true;
             b_pass_jitter_ndc = batch.jitter_ndc;
         }
+        // Pre-dispatch off: the same table publication contract applies to the batch's draws.
+        prepare_ready_tables();
+        note_ready_coverage();
         std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
         GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
         dispatch_count = u32(coalesced_chunks.size());
@@ -637,6 +654,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
              GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
                                                   live_inv_epoch, span.set2)) &&
             V2Ready::Available() &&
+            // The batch's prep rows are dispatched at its flush (or already are, for an open
+            // pass): a draw whose T#/S# registration is not published yet must not join, it
+            // must become its own span so the full path runs PreparePass before the pass opens.
+            V2Ready::IsPublishedSeqCovered(span.ready_req_seq) &&
             ((!GameVkDirect::BatchAcrossReadyWork() || pending_game_vk.in_open_pass)
                  ? (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync())
                  : true) &&
@@ -661,6 +682,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                                              std::move(span.slot_chunks),
                                              std::move(span.ready_reads)});
             pending_game_vk.total_chunks += chunks;
+            pending_game_vk.max_ready_req_seq =
+                std::max(pending_game_vk.max_ready_req_seq, span.ready_req_seq);
             span.secondary_cmdbuf = nullptr;
             span.owner = nullptr;
             span.slot_chunks.clear();
@@ -815,6 +838,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.formats_hash = span.formats_hash;
         pending_game_vk.table_epoch = span.table_epoch;
         pending_game_vk.table_masks = span.table_masks;
+        pending_game_vk.max_ready_req_seq = span.ready_req_seq;
         // The live epoch, not the span's: the flush hands it to PreDispatchReadyChunks so
         // chunks a bump staled are re-dispatched, and AreChunksPreDispatched joins only when
         // the batch's chunks were dispatched under that same live epoch.
@@ -866,6 +890,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                              span.set1 == Bindless::Set();
         const bool ready_ok = V2Ready::Available() && !V2Ready::HasPendingWork() &&
                               !V2Ready::NeedsEpochSync() &&
+                              V2Ready::IsPublishedSeqCovered(span.ready_req_seq) &&
                               span.table_epoch == V2Ready::PublishedEpoch() &&
                               span.table_masks == live_table_masks &&
                               span.set2 == V2Ready::Set();
@@ -919,6 +944,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // publication for the marks PrepareRenderState made for this draw is per-span overhead. The
     // epoch re-check below still refuses the span when a real table publication moved.
     if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() ||
+        !V2Ready::IsPublishedSeqCovered(span.ready_req_seq) ||
         (!was_rendering_same_pass && V2Ready::HasWrittenTargets())) {
         // PreparePass returns whether it emitted a coarse barrier (or updated the page table),
         // not whether the tables are ready; a republished written target that needed no layout
@@ -951,6 +977,21 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             scheduler.ResumeRendering(state);
         }
         return reject_after_begin(GameVkDirect::ExecuteReject::Epoch);
+    }
+    // The draws' own T#/S# must be registered and published before the prep rows read Set 2:
+    // otherwise the lookup misses by value and the module reads NoIndex. The prepare above runs
+    // because the sequence was uncovered; a table failure (allocation, context unavailable)
+    // leaves it uncovered, and this is the last point a real fallback still exists: reject, and
+    // the command processor draws the packets inline (the ordinary admission path registers them
+    // and falls back to the non-Ready twin if it must).
+    if (!V2Ready::IsPublishedSeqCovered(span.ready_req_seq)) {
+        GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::ReadySeq, span,
+                                          span.ready_req_seq, V2Ready::PublishedSeq(),
+                                          "post_prepare_seq");
+        if (was_rendering_same_pass) {
+            scheduler.ResumeRendering(state);
+        }
+        return reject_after_begin(GameVkDirect::ExecuteReject::ReadySeq);
     }
     if (ctx.needs_barrier) {
         V2SetSkip::Invalidate();

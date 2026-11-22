@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -27,8 +28,11 @@
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_reads.h"
+#include "resources/ready_image_values.h"
+#include "resources/ready_sampler_values.h"
 #include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/ready.h"
+#include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
@@ -91,6 +95,11 @@ struct Counters {
     std::atomic<u64> spans_evicted{0};
     std::atomic<u64> verify_checked{0};
     std::atomic<u64> verify_mismatch{0};
+    /// Verify mode's per-draw pipeline comparison (one span carries several pipelines): checked
+    /// draw selections, mismatches, and recorded draws the ordinary walk never reached.
+    std::atomic<u64> verify_pipeline_checked{0};
+    std::atomic<u64> verify_pipeline_mismatch{0};
+    std::atomic<u64> verify_pipeline_missing{0};
     /// The three reasons behind spans_rejected_env (sums to it).
     std::atomic<u64> env_no_env{0};
     std::atomic<u64> env_jitter{0};
@@ -109,6 +118,10 @@ struct Counters {
     std::atomic<u64> pipe_miss_statics{0};
     std::atomic<u64> pipe_miss_seed{0};
     std::atomic<u64> pipe_miss_witness{0};
+    /// Draws a matching entry was found for but whose T#/S# registration did not reach an
+    /// admitting answer (Missing/ContextUnavailable, or a table that refused the value): the
+    /// draw takes the old path instead of recording against unpublished tables.
+    std::atomic<u64> pipe_miss_register{0};
     /// BB_GAME_VK_DIRECT_GATE_CHECK: D1-recorded draws whose stage roots/buffers touch CE RAM or
     /// are not backed for the page table (the per-draw gate the old path asks before its Ready
     /// pipeline; the publication path does not).
@@ -118,9 +131,6 @@ struct Counters {
     /// resources were not admitted for this draw, so the old path takes the non-Ready twin).
     std::atomic<u64> gate_admit{0};
     std::atomic<u64> gate_unready{0};
-    /// The default admission gate: draws whose Ready stage state the GNM admission refuses (they
-    /// go to the old path instead of being recorded with the wrong baked resource specs).
-    std::atomic<u64> admit_miss{0};
     /// no_candidate subtypes: one of the two program addresses is zero in the sliced shadow.
     std::atomic<u64> pipe_miss_ps_zero{0};
     std::atomic<u64> pipe_miss_vs_zero{0};
@@ -139,8 +149,13 @@ struct Counters {
     std::atomic<u64> exec_hash_dynamic{0};
     std::atomic<u64> exec_mem{0};
     std::atomic<u64> exec_epoch{0};
+    std::atomic<u64> exec_ready_seq{0};
     std::atomic<u64> exec_formats{0};
     std::atomic<u64> exec_other{0};
+    /// BB_GAME_VK_DIRECT: a flushed batch whose Ready registration sequence was still not
+    /// published after its PreparePass (a fatal table failure): its draws read NoIndex. Counted
+    /// instead of silently misrendering; the guest packets were already skipped.
+    std::atomic<u64> flush_ready_uncovered{0};
     std::array<std::atomic<u64>, kCloseReasonCount> close_reasons{};
     /// The CloseReason::Other breakdown: a span that ended because the walk lost continuity, a
     /// packet word did not classify, or the thread switched DCB/imported stream.
@@ -192,6 +207,9 @@ struct Counters {
         spans_evicted.store(0, std::memory_order_relaxed);
         verify_checked.store(0, std::memory_order_relaxed);
         verify_mismatch.store(0, std::memory_order_relaxed);
+        verify_pipeline_checked.store(0, std::memory_order_relaxed);
+        verify_pipeline_mismatch.store(0, std::memory_order_relaxed);
+        verify_pipeline_missing.store(0, std::memory_order_relaxed);
         env_no_env.store(0, std::memory_order_relaxed);
         env_jitter.store(0, std::memory_order_relaxed);
         env_sets.store(0, std::memory_order_relaxed);
@@ -204,11 +222,11 @@ struct Counters {
         pipe_miss_statics.store(0, std::memory_order_relaxed);
         pipe_miss_seed.store(0, std::memory_order_relaxed);
         pipe_miss_witness.store(0, std::memory_order_relaxed);
+        pipe_miss_register.store(0, std::memory_order_relaxed);
         gate_ce.store(0, std::memory_order_relaxed);
         gate_unbacked.store(0, std::memory_order_relaxed);
         gate_admit.store(0, std::memory_order_relaxed);
         gate_unready.store(0, std::memory_order_relaxed);
-        admit_miss.store(0, std::memory_order_relaxed);
         pipe_miss_ps_zero.store(0, std::memory_order_relaxed);
         pipe_miss_vs_zero.store(0, std::memory_order_relaxed);
         pipe_miss_pair_unknown.store(0, std::memory_order_relaxed);
@@ -226,8 +244,10 @@ struct Counters {
         exec_hash_dynamic.store(0, std::memory_order_relaxed);
         exec_mem.store(0, std::memory_order_relaxed);
         exec_epoch.store(0, std::memory_order_relaxed);
+        exec_ready_seq.store(0, std::memory_order_relaxed);
         exec_formats.store(0, std::memory_order_relaxed);
         exec_other.store(0, std::memory_order_relaxed);
+        flush_ready_uncovered.store(0, std::memory_order_relaxed);
         for (std::atomic<u64>& reason : close_reasons) {
             reason.store(0, std::memory_order_relaxed);
         }
@@ -1418,7 +1438,6 @@ bool DrawWitness(const PublishedPipeline& entry, const ProgramWitness& vs_witnes
 bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
                     std::span<const u32> ps_ud) noexcept;
 bool GateFilterEnabled() noexcept;
-bool AdmitGateEnabled() noexcept;
 
 enum class WitnessCheck : u8 {
     Match,
@@ -1426,32 +1445,256 @@ enum class WitnessCheck : u8 {
     Unresolved, ///< a plan is not published yet or a V# cannot be read
 };
 
-/// Whether the draw's live formats select `entry`. With the switch off every entry matches (the
-/// old behaviour; the entry still carries its witness for a later run).
+/// Resolves one plan T#/S# from the draw's own user data (the binder's read).
+bool WitnessResourceWords(const WitnessResource& resource, std::span<const u32> ud,
+                          std::array<u32, 8>& dwords) noexcept {
+    ShaderV2::DescriptorBinding binding{};
+    binding.kind = ShaderV2::DescriptorKind(resource.kind);
+    binding.dwords = resource.dwords;
+    binding.usage = resource.usage;
+    binding.sampler_edits = resource.sampler_edits;
+    binding.table_mask = resource.table_mask;
+    binding.source = resource.source;
+    binding.table_offset = resource.table_offset;
+    binding.immediate = resource.immediate;
+    return V2BindTables::Resolve(binding, ud, dwords);
+}
+
+/// The module's compile-time specialization must name this draw's T#/S# before its secondary can
+/// be recorded: otherwise the bound resource is read by code baked for another dimension/format/
+/// sample class, and the Ready prep lookup would miss its table entry (NoIndex: null descriptors).
+/// A null T# is skipped like the admission scan skips it; a null S# is compared like any other.
+WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
+                                    std::span<const u32> ud) noexcept {
+    for (const WitnessResource& resource : witness.ready_resources) {
+        std::array<u32, 8> dwords{};
+        if (!WitnessResourceWords(resource, ud, dwords)) {
+            return WitnessCheck::Unresolved;
+        }
+        if (resource.kind == u8(ShaderV2::DescriptorKind::SampledImage)) {
+            const BbResources::ReadyValues::ImageLookup lookup = BbResources::ReadyValues::LookupImage(
+                dwords, resource.usage, resource.force_degamma);
+            if (!lookup.value.matched) {
+                return WitnessCheck::Unresolved;
+            }
+            if (lookup.value.is_null) {
+                continue;
+            }
+            if (lookup.value.spec_key != resource.expected_spec_key ||
+                lookup.value.bindless_kind != resource.bindless_kind) {
+                return WitnessCheck::Mismatch;
+            }
+        } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
+            const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
+            const BbResources::ReadyValues::SamplerLookup lookup =
+                BbResources::ReadyValues::LookupSampler(raw4, resource.usage,
+                                                        resource.sampler_edits,
+                                                        resource.apply_scene_mip_bias);
+            if (!lookup.value.matched) {
+                return WitnessCheck::Unresolved;
+            }
+            if (lookup.value.spec_key != resource.expected_spec_key) {
+                return WitnessCheck::Mismatch;
+            }
+        }
+    }
+    return WitnessCheck::Match;
+}
+
+WitnessCheck CheckReadyResources(const PublishedPipeline& entry,
+                                 const ProgramWitness& vs_witness,
+                                 const ProgramWitness* ps_witness,
+                                 std::span<const u32> vs_ud,
+                                 std::span<const u32> ps_ud,
+                                 bool scene_mip_bias_active) noexcept {
+    if (const WitnessCheck vs = CheckOneStageResources(vs_witness, vs_ud);
+        vs != WitnessCheck::Match) {
+        return vs;
+    }
+    if (ps_witness != nullptr) {
+        if (const WitnessCheck ps = CheckOneStageResources(*ps_witness, ps_ud);
+            ps != WitnessCheck::Match) {
+            return ps;
+        }
+    }
+    // RecordAllowed's scene-mip-bias rule: a G-buffer Ready draw may only run when the module
+    // baked the bias the upscaler is using now (the bias changes the sampled level, so a module
+    // compiled for another state reads the wrong mip).
+    if (entry.pipeline != nullptr && entry.pipeline->UsesReadyImages() &&
+        std::popcount(entry.pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5) {
+        const bool mismatch =
+            scene_mip_bias_active
+                ? (!ShaderV2::ReadyMipBiasWanted() ||
+                   !entry.pipeline->UsesReadySceneMipBias() ||
+                   entry.pipeline->StageHasReadyResources(u32(Shader::SwStage::Vertex)))
+                : entry.pipeline->UsesReadySceneMipBias();
+        if (mismatch) {
+            return WitnessCheck::Mismatch;
+        }
+    }
+    return WitnessCheck::Match;
+}
+
+/// Register the chosen draw's own T#/S# and return the sequence the GPU thread must publish
+/// before the secondary runs. The by-value memo answers most draws without the table lock; a miss
+/// runs the same PreRegister call the admission scan runs, including the edited S# the module
+/// reads.
+WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<const u32> ud,
+                                       u64& required_seq) noexcept {
+    for (const WitnessResource& resource : witness.ready_resources) {
+        std::array<u32, 8> dwords{};
+        if (!WitnessResourceWords(resource, ud, dwords)) {
+            return WitnessCheck::Unresolved;
+        }
+        if (resource.kind == u8(ShaderV2::DescriptorKind::SampledImage)) {
+            const BbResources::ReadyValues::ImageLookup lookup = BbResources::ReadyValues::LookupImage(
+                dwords, resource.usage, resource.force_degamma);
+            if (!lookup.value.matched) {
+                return WitnessCheck::Unresolved;
+            }
+            if (lookup.value.is_null) {
+                continue;
+            }
+            const u32 spec_key = lookup.value.spec_key;
+            if (spec_key != resource.expected_spec_key ||
+                lookup.value.bindless_kind != resource.bindless_kind) {
+                return WitnessCheck::Mismatch;
+            }
+            if (lookup.memo_valid) {
+                const BbResources::ReadyValues::ValueStatus status = lookup.value.memo.status;
+                if (status != BbResources::ReadyValues::ValueStatus::PublishedEligible &&
+                    status != BbResources::ReadyValues::ValueStatus::Pending) {
+                    return WitnessCheck::Mismatch;
+                }
+                required_seq = std::max(required_seq, lookup.value.memo.required_seq);
+                continue;
+            }
+            const BbResources::ReadyValues::ValueEpoch epoch =
+                BbResources::ReadyValues::CaptureMemoEpoch();
+            const V2Ready::ReadyRegisterResult result =
+                V2Ready::PreRegisterImageSlot(dwords, spec_key);
+            BbResources::ReadyValues::MemoFill fill;
+            fill.status = result.status == V2Ready::RegStatus::PublishedEligible
+                              ? BbResources::ReadyValues::ValueStatus::PublishedEligible
+                          : result.status == V2Ready::RegStatus::Pending
+                              ? BbResources::ReadyValues::ValueStatus::Pending
+                          : result.status == V2Ready::RegStatus::ContextUnavailable
+                              ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
+                              : BbResources::ReadyValues::ValueStatus::Missing;
+            fill.required_seq = result.required_seq;
+            fill.image_tag = result.image_tag;
+            fill.image_gen = result.image_gen;
+            fill.epoch = epoch;
+            (void)BbResources::ReadyValues::NoteImageMemo(dwords, resource.usage,
+                                                          resource.force_degamma, fill);
+            if (result.status != V2Ready::RegStatus::PublishedEligible &&
+                result.status != V2Ready::RegStatus::Pending) {
+                return WitnessCheck::Mismatch;
+            }
+            required_seq = std::max(required_seq, result.required_seq);
+        } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
+            std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
+            const BbResources::ReadyValues::SamplerLookup lookup =
+                BbResources::ReadyValues::LookupSampler(raw4, resource.usage,
+                                                        resource.sampler_edits,
+                                                        resource.apply_scene_mip_bias);
+            if (!lookup.value.matched) {
+                return WitnessCheck::Unresolved;
+            }
+            const u32 spec_key = lookup.value.spec_key;
+            if (spec_key != resource.expected_spec_key) {
+                return WitnessCheck::Mismatch;
+            }
+            if (lookup.memo_valid) {
+                const BbResources::ReadyValues::ValueStatus status = lookup.value.memo.status;
+                if (status != BbResources::ReadyValues::ValueStatus::PublishedEligible &&
+                    status != BbResources::ReadyValues::ValueStatus::Pending) {
+                    return WitnessCheck::Mismatch;
+                }
+                required_seq = std::max(required_seq, lookup.value.memo.required_seq);
+            } else {
+                const BbResources::ReadyValues::ValueEpoch epoch =
+                    BbResources::ReadyValues::CaptureMemoEpoch();
+                const V2Ready::ReadyRegisterResult result =
+                    V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
+                BbResources::ReadyValues::MemoFill fill;
+                fill.status = result.status == V2Ready::RegStatus::PublishedEligible
+                                  ? BbResources::ReadyValues::ValueStatus::PublishedEligible
+                              : result.status == V2Ready::RegStatus::Pending
+                                  ? BbResources::ReadyValues::ValueStatus::Pending
+                              : result.status == V2Ready::RegStatus::ContextUnavailable
+                                  ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
+                                  : BbResources::ReadyValues::ValueStatus::Missing;
+                fill.required_seq = result.required_seq;
+                fill.epoch = epoch;
+                (void)BbResources::ReadyValues::NoteSamplerMemo(
+                    raw4, resource.usage, resource.sampler_edits, fill,
+                    resource.apply_scene_mip_bias);
+                if (result.status != V2Ready::RegStatus::PublishedEligible &&
+                    result.status != V2Ready::RegStatus::Pending) {
+                    return WitnessCheck::Mismatch;
+                }
+                required_seq = std::max(required_seq, result.required_seq);
+            }
+            // The module reads the S# with the plan's edits applied; the edited sharp is another
+            // table entry and needs its own publication before the shader reads it.
+            if (resource.sampler_edits != 0) {
+                const u32 edited0 =
+                    GcnV2::Plan::ApplySamplerEdits(raw4[0], resource.sampler_edits);
+                if (edited0 != raw4[0]) {
+                    const std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
+                    const V2Ready::ReadyRegisterResult edited =
+                        V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
+                    if (edited.status != V2Ready::RegStatus::PublishedEligible &&
+                        edited.status != V2Ready::RegStatus::Pending) {
+                        return WitnessCheck::Mismatch;
+                    }
+                    required_seq = std::max(required_seq, edited.required_seq);
+                }
+            }
+        }
+    }
+    return WitnessCheck::Match;
+}
+
+WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
+                                        std::span<const u32> vs_ud,
+                                        std::span<const u32> ps_ud,
+                                        u64& required_seq) noexcept {
+    if (!WitnessEnabled() || entry.pipeline == nullptr) {
+        return WitnessCheck::Match;
+    }
+    const ProgramWitness* const vs_witness = FindProgramWitness(entry.vs_pgm_addr);
+    if (vs_witness == nullptr || !vs_witness->valid) {
+        return WitnessCheck::Unresolved;
+    }
+    const ProgramWitness* const ps_witness =
+        entry.ps_pgm_addr != 0 ? FindProgramWitness(entry.ps_pgm_addr) : nullptr;
+    if (entry.ps_pgm_addr != 0 && (ps_witness == nullptr || !ps_witness->valid)) {
+        return WitnessCheck::Unresolved;
+    }
+    if (const WitnessCheck vs = RegisterOneStageResources(*vs_witness, vs_ud, required_seq);
+        vs != WitnessCheck::Match) {
+        return vs;
+    }
+    if (ps_witness != nullptr) {
+        if (const WitnessCheck ps = RegisterOneStageResources(*ps_witness, ps_ud, required_seq);
+            ps != WitnessCheck::Match) {
+            return ps;
+        }
+    }
+    return WitnessCheck::Match;
+}
+
+/// Whether the draw's live formats and T#/S# specializations select `entry`. With the switch off
+/// every entry matches (the old behaviour; the entry still carries its witness for a later run).
 WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u32> vs_ud,
-                              std::span<const u32> ps_ud) noexcept {
+                              std::span<const u32> ps_ud,
+                              bool scene_mip_bias_active) noexcept {
     // The gate diagnostic is independent of the witness switch; DrawGatesAllow is one cached
     // flag check when BB_GAME_VK_DIRECT_GATE_CHECK is off.
     if (!DrawGatesAllow(entry, vs_ud, ps_ud) && GateFilterEnabled()) {
         return WitnessCheck::Mismatch;
-    }
-    // The default correctness gate: the ordinary path would hand this draw to the non-Ready
-    // twin, so the entry's baked resource specs do not name its T#/S#.
-    if (AdmitGateEnabled() && entry.pipeline != nullptr) {
-        for (const Shader::Info* const stage : entry.pipeline->GetStages()) {
-            if (stage == nullptr) {
-                continue;
-            }
-            const u32 st = u32(stage->sw_stage);
-            if (!entry.pipeline->StageHasReadyResources(st)) {
-                continue;
-            }
-            if (!BbGnmReady::IsStageAdmitted(st, stage->pgm_hash,
-                                             entry.pipeline->ReadyStageState(st))) {
-                g_count.admit_miss.fetch_add(1, std::memory_order_relaxed);
-                return WitnessCheck::Mismatch;
-            }
-        }
     }
     if (!WitnessEnabled()) {
         return WitnessCheck::Match;
@@ -1472,7 +1715,11 @@ WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u3
     if (!DrawWitness(entry, *vs_witness, ps_witness, vs_ud, ps_ud, witness)) {
         return WitnessCheck::Unresolved;
     }
-    return witness == entry.witness ? WitnessCheck::Match : WitnessCheck::Mismatch;
+    if (witness != entry.witness) {
+        return WitnessCheck::Mismatch;
+    }
+    return CheckReadyResources(entry, *vs_witness, ps_witness, vs_ud, ps_ud,
+                               scene_mip_bias_active);
 }
 
 /// BB_GAME_VK_DIRECT_GATE_CHECK (off): the per-draw Ready gates (V2Ready::PipelineAllowed) are
@@ -1482,18 +1729,6 @@ WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u3
 /// sends such a draw to the old path instead of recording it.
 bool GateCheckEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_GATE_CHECK");
-    return enabled;
-}
-
-/// BB_GAME_VK_DIRECT_ADMIT=1 (diagnostic, off): ask the GNM admission the ordinary path asks
-/// before it draws a Ready pipeline. The admission is published per draw into the command
-/// processor's thread-local slot (BbGnmReady::BeginDraw) at fold time; a game GX thread that
-/// records a draw inside the draw hook has no such slot, so on that thread the check answers
-/// "not admitted" for every stage with ready resources. It is still a useful experiment (it
-/// names exactly the image-bearing pipelines: with them excluded the TYPED+D1 frame is clean),
-/// but it is not a per-draw admission decision and must not be on by default.
-bool AdmitGateEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_ADMIT");
     return enabled;
 }
 
@@ -1655,7 +1890,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             HashRenderingFormats(formats) == exact->formats_hash) {
             // The exact key names the programs and the fixed state, not the V# formats the
             // pipeline's module baked in: another format is another pipeline (witness).
-            const WitnessCheck witness = CheckDrawWitness(*exact, vs_ud, ps_ud);
+            const WitnessCheck witness = CheckDrawWitness(*exact, vs_ud, ps_ud,
+                                                          env.scene_mip_bias_active);
             if (witness == WitnessCheck::Match) {
                 pub = exact;
                 effective = &stream.shadow;
@@ -1681,7 +1917,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                       ctx.seed_cache.fetch_addr == fetch_addr &&
                       ctx.seed_cache.pub != nullptr;
         if (cached &&
-            CheckDrawWitness(*ctx.seed_cache.pub, vs_ud, ps_ud) != WitnessCheck::Match) {
+            CheckDrawWitness(*ctx.seed_cache.pub, vs_ud, ps_ud, env.scene_mip_bias_active) !=
+                WitnessCheck::Match) {
             // The cached variant was published for another format, or its V# is unreadable now:
             // the candidate pass below may still find a matching variant of the pair.
             cached = false;
@@ -1730,7 +1967,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                                                        stream.known, Gcn::Regs::NumRegs)) {
                         continue;
                     }
-                    const WitnessCheck witness = CheckDrawWitness(*candidate, vs_ud, ps_ud);
+                    const WitnessCheck witness = CheckDrawWitness(*candidate, vs_ud, ps_ud,
+                                                                  env.scene_mip_bias_active);
                     if (witness != WitnessCheck::Match) {
                         saw_witness_mismatch |= witness == WitnessCheck::Mismatch;
                         saw_witness_unresolved |= witness == WitnessCheck::Unresolved;
@@ -1870,6 +2108,22 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         }
         formats = pub->formats;
         effective = &seeded;
+    }
+
+    // Register the chosen draw's own T#/S# before its secondary can read the Ready tables: the
+    // prep lookup is by value, so a draw whose sharp was never published reads NoIndex (null
+    // descriptors). A failed registration falls back to the old path, which registers and draws
+    // with its own admission answer; registering the image here is the Step B half D1 never had.
+    u64 draw_ready_req_seq = 0;
+    if (const WitnessCheck registered =
+            RegisterDrawReadyResources(*pub, vs_ud, ps_ud, draw_ready_req_seq);
+        registered != WitnessCheck::Match) {
+        NoteWitnessMiss(false);
+        g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss_register.fetch_add(1, std::memory_order_relaxed);
+        ReportDrawReject("pipe_miss", "witness_register", stream, pub);
+        return false;
     }
 
     // BB_GAME_VK_DIRECT_DEPTH_MASK: the pass instance the span will continue omits an unattached
@@ -2037,6 +2291,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     ctx.build.slots.Advance();
     RecordedSpan& span = ctx.build.span;
     ++span.draws;
+    span.ready_req_seq = std::max(span.ready_req_seq, draw_ready_req_seq);
+    if (VerifyMode()) {
+        // Per-draw handles: a continuing secondary may bind several pipelines, so VerifyPipeline
+        // must compare each draw's selection with the handle its own recorded draw bound.
+        span.draw_pipelines.push_back(handle);
+    }
     span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
     span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
     span.has_indexed = span.has_indexed || indexed;
@@ -3057,15 +3317,47 @@ u64 FetchWitnessSpec(const Shader::Gcn::FetchShaderData* fetch) noexcept {
     return hash;
 }
 
-/// The format-bearing V#s of one stage's v2 plan, in descriptor order. A stage without a v2
-/// module cannot name them: the publication is then ineligible rather than aliasing formats.
+/// The format-bearing V#s and the bindless sampled images/samplers of one stage's v2 plan, in
+/// descriptor order. A stage without a v2 module cannot name them: the publication is then
+/// ineligible rather than aliasing formats.
 ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage) noexcept {
     ProgramWitness witness;
     if ((graphics.V2Stages() & (1u << sw_stage)) == 0) {
         return witness;
     }
     witness.valid = true;
+    const bool force_degamma = graphics.ReadyForceDegamma(sw_stage);
     for (const ShaderV2::DescriptorBinding& descriptor : graphics.V2Descriptors(sw_stage)) {
+        if (descriptor.kind == ShaderV2::DescriptorKind::SampledImage ||
+            descriptor.kind == ShaderV2::DescriptorKind::Sampler) {
+            // A stage that compiled a Ready module reads every sampled image and sampler through
+            // the set-1 arrays (its translator runs with bindless off, so DescriptorBinding::
+            // bindless describes the other module and says nothing here); each has the compile-
+            // time key the module specialized. A stage without a Ready module has no key and
+            // takes the old path, where its own module names the resource.
+            if (!descriptor.has_ready_spec_key) {
+                if (graphics.UsesReady()) {
+                    witness.valid = false;
+                    return witness;
+                }
+                continue;
+            }
+            WitnessResource resource{};
+            resource.kind = u8(descriptor.kind);
+            resource.dwords = descriptor.dwords;
+            resource.usage = descriptor.usage;
+            resource.sampler_edits = descriptor.sampler_edits;
+            resource.table_mask = descriptor.table_mask;
+            resource.bindless_kind = descriptor.bindless_kind;
+            resource.force_degamma = force_degamma;
+            resource.apply_scene_mip_bias = descriptor.apply_scene_mip_bias;
+            resource.expected_spec_key = descriptor.ready_spec_key;
+            resource.source = descriptor.source;
+            resource.table_offset = descriptor.table_offset;
+            resource.immediate = descriptor.immediate;
+            witness.ready_resources.push_back(resource);
+            continue;
+        }
         if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer ||
             (descriptor.usage & u16(GcnV2::Plan::UsageFormatted)) == 0) {
             continue;
@@ -3270,6 +3562,9 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
     env.jitter_scene = jitter_scene;
     env.jitter_ndc[0] = jitter_ndc[0];
     env.jitter_ndc[1] = jitter_ndc[1];
+    // The scene mip bias decides whether a G-buffer Ready module may draw at all (RecordAllowed);
+    // the recording threads see it through the environment so they can fall back per draw.
+    env.scene_mip_bias_active = V2Ready::SceneMipBiasActive();
     // The jitter buffer holds one frame's phase; RecordDraw refuses a scene span recorded against
     // another frame's value (the inline path republishes the live one).
     env.frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
@@ -3418,6 +3713,13 @@ void Report() noexcept {
                 (unsigned long long)g_count.spans_evicted.exchange(0),
                 (unsigned long long)g_count.verify_checked.exchange(0),
                 (unsigned long long)g_count.verify_mismatch.exchange(0));
+    if (VerifyMode()) {
+        std::printf("Game VK direct verify pipeline: %llu checked, %llu mismatch, %llu recorded "
+                    "draws not reached\n",
+                    (unsigned long long)g_count.verify_pipeline_checked.exchange(0),
+                    (unsigned long long)g_count.verify_pipeline_mismatch.exchange(0),
+                    (unsigned long long)g_count.verify_pipeline_missing.exchange(0));
+    }
     std::printf("Game VK direct env rejects: no_env %llu, jitter %llu, sets %llu, "
                 "jitter_stale %llu\n",
                 (unsigned long long)g_count.env_no_env.exchange(0),
@@ -3426,7 +3728,7 @@ void Report() noexcept {
                 (unsigned long long)g_count.env_jitter_stale.exchange(0));
     std::printf("Game VK direct pipeline rejects: miss %llu, ineligible %llu, no-plan %llu, "
                 "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, seed %llu, "
-                "witness %llu, admit %llu\n",
+                "witness %llu, register %llu\n",
                 (unsigned long long)g_count.pipe_miss.exchange(0),
                 (unsigned long long)g_count.pipe_ineligible.exchange(0),
                 (unsigned long long)g_count.pipe_no_plan.exchange(0),
@@ -3436,7 +3738,7 @@ void Report() noexcept {
                 (unsigned long long)g_count.pipe_miss_statics.exchange(0),
                 (unsigned long long)g_count.pipe_miss_seed.exchange(0),
                 (unsigned long long)g_count.pipe_miss_witness.exchange(0),
-                (unsigned long long)g_count.admit_miss.exchange(0));
+                (unsigned long long)g_count.pipe_miss_register.exchange(0));
     std::printf("Game VK direct no-candidate pairs: ps_zero %llu, vs_zero %llu, pair_unknown "
                 "%llu\n",
                 (unsigned long long)g_count.pipe_miss_ps_zero.exchange(0),
@@ -3520,14 +3822,17 @@ void Report() noexcept {
         }
     }
     std::printf("Game VK direct execute rejects: hash_static %llu, hash_dynamic %llu, "
-                "mem %llu, epoch %llu, formats %llu, other %llu (total %llu)\n",
+                "mem %llu, epoch %llu, ready_seq %llu, formats %llu, other %llu (total %llu); "
+                "flush ready-uncovered %llu\n",
                 (unsigned long long)g_count.exec_hash_static.exchange(0),
                 (unsigned long long)g_count.exec_hash_dynamic.exchange(0),
                 (unsigned long long)g_count.exec_mem.exchange(0),
                 (unsigned long long)g_count.exec_epoch.exchange(0),
+                (unsigned long long)g_count.exec_ready_seq.exchange(0),
                 (unsigned long long)g_count.exec_formats.exchange(0),
                 (unsigned long long)g_count.exec_other.exchange(0),
-                (unsigned long long)exec_total);
+                (unsigned long long)exec_total,
+                (unsigned long long)g_count.flush_ready_uncovered.exchange(0));
     std::printf("Game VK direct span closes: breaks_op %llu, breaks_reg %llu, draw_reject %llu, "
                 "env %llu, submit %llu, close_hook %llu, rollover %llu, clear_state %llu, "
                 "other %llu\n",
@@ -3620,6 +3925,9 @@ void NoteExecuteReject(ExecuteReject reason) noexcept {
         break;
     case ExecuteReject::Mem: g_count.exec_mem.fetch_add(1, std::memory_order_relaxed); break;
     case ExecuteReject::Epoch: g_count.exec_epoch.fetch_add(1, std::memory_order_relaxed); break;
+    case ExecuteReject::ReadySeq:
+        g_count.exec_ready_seq.fetch_add(1, std::memory_order_relaxed);
+        break;
     case ExecuteReject::Formats:
         g_count.exec_formats.fetch_add(1, std::memory_order_relaxed);
         break;
@@ -3634,7 +3942,7 @@ void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 exp
         return;
     }
     // Per class: the early formats/mem rejects must not starve the bridge's hash/other samples.
-    static std::array<std::atomic<u32>, 6> printed{};
+    static std::array<std::atomic<u32>, 7> printed{};
     const u32 index = std::min<u32>(u32(reason), u32(printed.size() - 1));
     if (printed[index].fetch_add(1, std::memory_order_relaxed) >= 4) {
         return;
@@ -3645,6 +3953,7 @@ void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 exp
     case ExecuteReject::HashDynamic: name = "hash_dynamic"; break;
     case ExecuteReject::Mem: name = "mem"; break;
     case ExecuteReject::Epoch: name = "epoch"; break;
+    case ExecuteReject::ReadySeq: name = "ready_seq"; break;
     case ExecuteReject::Formats: name = "formats"; break;
     case ExecuteReject::Other: break;
     }
@@ -3865,6 +4174,23 @@ void NoteVerify(bool mismatch) noexcept {
     if (mismatch) {
         g_count.verify_mismatch.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void NoteVerifyPipeline(bool mismatch) noexcept {
+    g_count.verify_pipeline_checked.fetch_add(1, std::memory_order_relaxed);
+    if (mismatch) {
+        g_count.verify_pipeline_mismatch.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NoteVerifyPipelineMissing(u32 missing) noexcept {
+    if (missing != 0) {
+        g_count.verify_pipeline_missing.fetch_add(missing, std::memory_order_relaxed);
+    }
+}
+
+void NoteFlushReadyUncovered() noexcept {
+    g_count.flush_ready_uncovered.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace Vulkan::GameVkDirect

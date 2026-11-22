@@ -34,12 +34,11 @@ struct VerifyState {
     u32 index_type = 0;
     bool has_num_instances = false;
     u32 num_instances = 1;
-    /// The pipeline the recorded entry named: the ordinary path must select the same object,
-    /// else the recorded secondary would have drawn with another module (the witness classes).
-    vk::Pipeline expected_pipeline{};
-    /// The recorded entry's programs, for the diagnostic line.
-    u64 vs_pgm = 0;
-    u64 ps_pgm = 0;
+    /// The pipeline each recorded draw of the span bound, in walk order: one continuing secondary
+    /// may bind several pipelines, so comparing every draw with the span's first one reports the
+    /// later draws as false mismatches.
+    std::vector<vk::Pipeline> draw_pipelines;
+    u32 next_draw = 0;
     bool armed = false;
 };
 VerifyState g_verify;
@@ -55,31 +54,40 @@ void VerifyArm(const RecordedSpan& span, const u32* end) noexcept {
     g_verify.index_type = span.final_index_type;
     g_verify.has_num_instances = span.has_num_instances;
     g_verify.num_instances = span.final_num_instances;
-    g_verify.expected_pipeline =
-        span.published != nullptr ? span.published->handle : vk::Pipeline{};
-    g_verify.vs_pgm = span.published != nullptr ? span.published->vs_pgm_addr : 0;
-    g_verify.ps_pgm = span.published != nullptr ? span.published->ps_pgm_addr : 0;
+    // Only reallocates when the span carries more draws than the previous one: verify runs are
+    // diagnostic and one span's list is reused across spans.
+    g_verify.draw_pipelines.assign(span.draw_pipelines.begin(), span.draw_pipelines.end());
+    g_verify.next_draw = 0;
     g_verify.armed = true;
 }
 
 void VerifyPipeline(const Pipeline& pipeline) noexcept {
-    if (!g_verify.armed || !g_verify.expected_pipeline) {
+    if (!g_verify.armed) {
         return;
     }
-    if (pipeline.Handle() == g_verify.expected_pipeline) {
+    const bool recorded = g_verify.next_draw < g_verify.draw_pipelines.size();
+    const vk::Pipeline expected =
+        recorded ? g_verify.draw_pipelines[g_verify.next_draw] : vk::Pipeline{};
+    const u32 draw = g_verify.next_draw++;
+    const bool mismatch = !recorded || pipeline.Handle() != expected;
+    NoteVerifyPipeline(mismatch);
+    if (!mismatch) {
         return;
     }
-    NoteVerify(true);
     static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
     static std::atomic<u32> told{0};
     if (report && told.fetch_add(1, std::memory_order_relaxed) < 8) {
-        std::printf("Game VK direct verify: the walk selected another pipeline than the recorded "
-                    "entry named (vs %#llx ps %#llx, expected %p live %p)\n",
-                    (unsigned long long)g_verify.vs_pgm,
-                    (unsigned long long)g_verify.ps_pgm,
-                    reinterpret_cast<void*>(
-                        static_cast<VkPipeline>(g_verify.expected_pipeline)),
-                    reinterpret_cast<void*>(static_cast<VkPipeline>(pipeline.Handle())));
+        if (!recorded) {
+            std::printf("Game VK direct verify: the walk drew more pipelines than the span "
+                        "recorded (draw %u, live %p)\n",
+                        draw,
+                        reinterpret_cast<void*>(static_cast<VkPipeline>(pipeline.Handle())));
+        } else {
+            std::printf("Game VK direct verify: draw %u selected another pipeline than the "
+                        "recorded entry named (expected %p live %p)\n",
+                        draw, reinterpret_cast<void*>(static_cast<VkPipeline>(expected)),
+                        reinterpret_cast<void*>(static_cast<VkPipeline>(pipeline.Handle())));
+        }
     }
 }
 
@@ -141,7 +149,16 @@ void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
             }
         }
     }
-    g_verify = {};
+    // The ordinary walk skipped a draw the recorder published (e.g. an empty draw the old path
+    // never reaches): report it apart from a mismatch so the pipeline denominator stays exact.
+    if (g_verify.next_draw < g_verify.draw_pipelines.size()) {
+        NoteVerifyPipelineMissing(u32(g_verify.draw_pipelines.size() - g_verify.next_draw));
+    }
+    g_verify.armed = false;
+    g_verify.next_draw = 0;
+    g_verify.draw_pipelines.clear();
+    g_verify.delta.clear();
+    g_verify.end = nullptr;
 }
 
 bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Regs& regs,

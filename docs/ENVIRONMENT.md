@@ -525,7 +525,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (417)
+## Diagnostics (416)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -662,7 +662,6 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
-| `BB_GAME_VK_DIRECT_ADMIT` | =1 (diagnostic): a D1-recorded draw asks the GNM admission the ordinary path asks before it draws a Ready pipeline; the admission is published into the command processor's thread-local slot at fold time, so a game GX thread recording inside the draw hook has no slot and the check rejects every stage with ready resources. With those image-bearing pipelines excluded the TYPED+D1 frame is clean, so the check names the corrupting class, but it is not a per-draw admission decision (default: off) |
 | `BB_GAME_VK_DIRECT_GATE_CHECK` | =1: count the draws the per-draw Ready gates the old path asks would refuse among the draws D1 records (stage roots or V# buffers in CE RAM or not backed for the page table, an unready program, a stage state the GNM admission did not admit); the report prints the counts every 5 s (default: off) |
 | `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit, and the game threads' walk/record/seed/hash/publish) every 5 s |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
