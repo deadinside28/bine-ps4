@@ -3,6 +3,7 @@
 #include "render/game_vk_directory.h"
 
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
 
@@ -85,6 +86,7 @@ struct Me {
     std::atomic<u64> template_count{0};
     std::atomic<u64> ambiguous{0};
     std::atomic<u64> full{0};
+    std::atomic<u64> template_overflowed{0};
     /// Bumped on every change to what FindPipeline/FindCandidates answer: a new entry, an
     /// upgraded or refreshed variant, a new template candidate, ambiguity or overflow.
     std::atomic<u64> generation{0};
@@ -358,7 +360,17 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
                 me.ambiguous.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            slot.overflowed.store(1, std::memory_order_release);
+            // The event, not the pair: a pair that keeps overflowing must not count (or print)
+            // once per publication.
+            if (slot.overflowed.exchange(1, std::memory_order_acq_rel) == 0) {
+                if (me.template_overflowed.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    std::printf(
+                        "Game VK direct report: template table overflowed for vs %#llx ps %#llx "
+                        "(more than %u static variants; the pair cannot be recorded)\n",
+                        (unsigned long long)raw->vs_pgm_addr,
+                        (unsigned long long)raw->ps_pgm_addr, kMaxTemplateVariants);
+                }
+            }
         }
         me.generation.fetch_add(1, std::memory_order_release);
         return;
@@ -563,7 +575,39 @@ DirectoryCounters GetDirectoryCounters() noexcept {
     return {me.published.load(std::memory_order_relaxed),
             me.template_count.load(std::memory_order_relaxed),
             me.ambiguous.load(std::memory_order_relaxed),
-            me.full.load(std::memory_order_relaxed)};
+            me.full.load(std::memory_order_relaxed),
+            me.template_overflowed.load(std::memory_order_relaxed)};
+}
+
+TemplatePair LookupTemplatePair(u64 vs_pgm_addr, u64 ps_pgm_addr, u32& variants) noexcept {
+    variants = 0;
+    Me& me = State();
+    const u64 key = Mix(vs_pgm_addr, ps_pgm_addr);
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots; ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        const TemplateSlot& slot = me.templates[index];
+        if (slot.used.load(std::memory_order_acquire) == 0) {
+            return TemplatePair::Unknown;
+        }
+        if (slot.vs.load(std::memory_order_relaxed) != vs_pgm_addr ||
+            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr) {
+            continue;
+        }
+        variants = slot.variant_count.load(std::memory_order_acquire);
+        if (variants == 0) {
+            // Shutdown clears the count before the slot's `used` flag; a used slot with no
+            // variants answers nothing, not "known with zero".
+            return TemplatePair::Unknown;
+        }
+        if (slot.overflowed.load(std::memory_order_acquire) != 0) {
+            return TemplatePair::Overflowed;
+        }
+        if (variants > kMaxTemplateVariants) {
+            return TemplatePair::Overflowed;
+        }
+        return variants > 1 ? TemplatePair::Ambiguous : TemplatePair::Known;
+    }
+    return TemplatePair::Unknown;
 }
 
 u64 DirectoryGeneration() noexcept {

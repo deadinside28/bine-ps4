@@ -432,6 +432,14 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         secondaries.push_back(span.secondary_cmdbuf);
     }
     u32 dispatch_count = 0;
+    // BB_V2_JITTER_SHADER: the jitter buffer is per pass, not per draw. A run opened here must
+    // hold the value its draws were recorded with; a run may append to a pass that is already
+    // open only when that pass holds the same value (the secondary cannot write it itself).
+    const bool jitter_on =
+        v2_jitter_shader != nullptr && V2JitterShader::Enabled() &&
+        V2JitterShader::BufferAddress() != 0;
+    const bool jitter_open_matches =
+        !jitter_on || (jitter_pass_valid && jitter_pass_ndc == batch.jitter_ndc);
     if (GameVkDirect::PreDispatchEnabled()) {
         const u64 live_inv_epoch =
             V2Ready::Available() ? V2Ready::InvalidationEpoch() : batch.invalidation_epoch;
@@ -439,13 +447,29 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             !V2Ready::Available() ||
             (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync());
         if (batch.in_open_pass && batch.invalidation_epoch == live_inv_epoch && ready_clean &&
-            scheduler.IsRenderingWith(batch.state) && scheduler.PassIsSecondaryContents()) {
+            jitter_open_matches && scheduler.IsRenderingWith(batch.state) &&
+            scheduler.PassIsSecondaryContents()) {
             // The prep rows were dispatched before the pass opened and no table work or
             // invalidation landed since: just append the secondaries.
+            if (jitter_on) {
+                // The open pass holds this value; keep the environment's copy in sync so a later
+                // inline draw of the pass publishes what the buffer really holds.
+                b_pass_jitter_ndc = batch.jitter_ndc;
+            }
             scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
         } else {
             if (scheduler.IsRendering()) {
                 scheduler.EndRendering();
+            }
+            if (jitter_on) {
+                if (!jitter_pass_valid || jitter_pass_ndc != batch.jitter_ndc) {
+                    // force_write: the cache is per instance but the recording thread that last
+                    // wrote the buffer may be another one; the value changed, so write it.
+                    v2_jitter_shader->UpdatePassJitter(scheduler, batch.jitter_ndc, true);
+                }
+                jitter_pass_ndc = batch.jitter_ndc;
+                jitter_pass_valid = true;
+                b_pass_jitter_ndc = batch.jitter_ndc;
             }
             if (V2Ready::Available() &&
                 (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync())) {
@@ -492,7 +516,19 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     } else {
         // Adjacent 16-slot chunks become one contiguous run: one dispatch per run instead of one
         // per chunk. The tracker below still sees the original chunks, so slots are retired per
-        // chunk.
+        // chunk. Pre-dispatch off still needs the pass's jitter in the buffer: no dispatch may
+        // sit inside a render pass, so end it and write the value first.
+        if (scheduler.IsRendering()) {
+            scheduler.EndRendering();
+        }
+        if (jitter_on) {
+            if (!jitter_pass_valid || jitter_pass_ndc != batch.jitter_ndc) {
+                v2_jitter_shader->UpdatePassJitter(scheduler, batch.jitter_ndc, true);
+            }
+            jitter_pass_ndc = batch.jitter_ndc;
+            jitter_pass_valid = true;
+            b_pass_jitter_ndc = batch.jitter_ndc;
+        }
         std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
         GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
         dispatch_count = u32(coalesced_chunks.size());
@@ -559,16 +595,21 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.recorded_target_scale == pending_game_vk.target_scale &&
             target_scale[0] == pending_game_vk.target_scale[0] &&
             target_scale[1] == pending_game_vk.target_scale[1] &&
+            (!v2_jitter_shader || !V2JitterShader::Enabled() ||
+             span.jitter_ndc == pending_game_vk.jitter_ndc) &&
             span.table_epoch == pending_game_vk.table_epoch &&
             span.table_masks == live_table_masks &&
             pending_game_vk.table_masks == live_table_masks &&
-            pending_game_vk.invalidation_epoch == live_inv_epoch &&
+            (pending_game_vk.invalidation_epoch == live_inv_epoch ||
+             (GameVkDirect::BatchAcrossReadyWork() && !pending_game_vk.in_open_pass)) &&
             span.set1 == pending_game_vk.set1 && span.set2 == pending_game_vk.set2 &&
             (!pending_game_vk.in_open_pass ||
              GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
                                                   live_inv_epoch, span.set2)) &&
-            V2Ready::Available() && !V2Ready::HasPendingWork() &&
-            !V2Ready::NeedsEpochSync() &&
+            V2Ready::Available() &&
+            ((!GameVkDirect::BatchAcrossReadyWork() || pending_game_vk.in_open_pass)
+                 ? (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync())
+                 : true) &&
             pending_game_vk.table_epoch == V2Ready::PublishedEpoch() &&
             key.mrt_mask == pending_game_vk.mrt_mask &&
             key.num_samples == pending_game_vk.num_samples &&
@@ -752,6 +793,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.scene_size = ctx.push_data.scene_size;
         pending_game_vk.motion_param = ctx.push_data.motion_param;
         pending_game_vk.target_scale = {target_scale[0], target_scale[1]};
+        pending_game_vk.jitter_scene = span.jitter_scene;
+        pending_game_vk.jitter_ndc = span.jitter_ndc;
         pending_game_vk.registry_generation = texture_cache.RegistryGeneration();
         pending_game_vk.scene_started = scene_started;
         pending_game_vk.upscaler_redirect = u32(upscaler->RedirectState());
@@ -1645,11 +1688,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // handle (and the key the directory names) and the pass constants, sets and table epoch.
     if (GameVkDirect::Enabled() && pipeline->UsesReady()) {
         GameVkDirect::NotePublishPipeline(*pipeline, *pipeline, regs);
+        // Only a scene pass reads the jitter buffer; every other pass must hold the zero the
+        // inline pass start would write there, not the last scene value still kept above.
+        const bool jitter_scene =
+            b_pass_pixel_jitter[0] != 0.0f || b_pass_pixel_jitter[1] != 0.0f;
+        const std::array<float, 2> published_jitter =
+            jitter_scene ? b_pass_jitter_ndc : std::array<float, 2>{};
         GameVkDirect::PublishDrawEnv(instance, scheduler,
                                      pipeline_cache.GetProfile().sparse_page_shift,
                                      ctx.push_data.scene_size, ctx.push_data.motion_param,
                                      target_scale.data(),
-                                     draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f);
+                                     draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f,
+                                     jitter_scene, published_jitter.data());
     }
     ph_dynamic.End();
     V2Ready::DrawPhases::Phase ph_census{ready_cpu, V2Ready::PhB_Census};

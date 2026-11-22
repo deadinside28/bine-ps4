@@ -62,6 +62,17 @@ struct SpanBucket {
     std::vector<RecordedSpan> spans;
 };
 
+/// A distinct (vs, ps) pair a no_candidate reject named, with how many rejects it caused
+/// (BB_GAME_VK_DIRECT_REPORT diagnostics). The table is a small open-addressed set: the level has
+/// far more pairs than the old four slots, and the report needs the *hot* ones.
+constexpr u32 kMissPairSlots = 512;
+struct MissPair {
+    std::atomic<u64> key{0};
+    std::atomic<u64> vs{0};
+    std::atomic<u64> ps{0};
+    std::atomic<u64> count{0};
+};
+
 struct Counters {
     std::atomic<u64> spans_published{0};
     std::atomic<u64> spans_taken{0};
@@ -75,11 +86,36 @@ struct Counters {
     std::atomic<u64> spans_evicted{0};
     std::atomic<u64> verify_checked{0};
     std::atomic<u64> verify_mismatch{0};
+    /// The three reasons behind spans_rejected_env (sums to it).
+    std::atomic<u64> env_no_env{0};
+    std::atomic<u64> env_jitter{0};
+    std::atomic<u64> env_sets{0};
+    /// BB_V2_JITTER_SHADER: the scene pass's published jitter came from another frame, so it is
+    /// not the phase this frame's pass must hold (see RecordDraw).
+    std::atomic<u64> env_jitter_stale{0};
     /// Pipeline reject breakdown (sums to spans_rejected_pipeline).
     std::atomic<u64> pipe_miss{0};
     std::atomic<u64> pipe_ineligible{0};
     std::atomic<u64> pipe_no_plan{0};
     std::atomic<u64> pipe_fmt_mismatch{0};
+    /// The pipe_miss sub-reasons: no (vs, ps) template at all, a template whose written statics
+    /// match no variant, and a matched candidate whose seeded hash disagreed.
+    std::atomic<u64> pipe_miss_nocand{0};
+    std::atomic<u64> pipe_miss_statics{0};
+    std::atomic<u64> pipe_miss_seed{0};
+    /// no_candidate subtypes: one of the two program addresses is zero in the sliced shadow.
+    std::atomic<u64> pipe_miss_ps_zero{0};
+    std::atomic<u64> pipe_miss_vs_zero{0};
+    std::atomic<u64> pipe_miss_pair_unknown{0};
+    /// no_candidate pairs by what the template table knows about them (indexed by TemplatePair):
+    /// Unknown means the pair was never published, so only the inline path can teach it; the
+    /// other kinds have variants and need their statics matched instead. Counted at reject time,
+    /// independent of whether the bounded pair table below still had room for the pair.
+    std::array<std::atomic<u64>, 4> pipe_miss_pair_kind{};
+    /// no_candidate pairs (diagnostics): a bounded set of distinct pairs with their reject counts.
+    std::array<MissPair, kMissPairSlots> pipe_miss_pair{};
+    /// BB_GAME_VK_DIRECT_REPORT periodic samples: total printed beyond the boot budget.
+    std::atomic<u32> reject_samples{0};
     /// Execute reject breakdown (sums to spans_rejected_execute).
     std::atomic<u64> exec_hash_static{0};
     std::atomic<u64> exec_hash_dynamic{0};
@@ -138,10 +174,30 @@ struct Counters {
         spans_evicted.store(0, std::memory_order_relaxed);
         verify_checked.store(0, std::memory_order_relaxed);
         verify_mismatch.store(0, std::memory_order_relaxed);
+        env_no_env.store(0, std::memory_order_relaxed);
+        env_jitter.store(0, std::memory_order_relaxed);
+        env_sets.store(0, std::memory_order_relaxed);
+        env_jitter_stale.store(0, std::memory_order_relaxed);
         pipe_miss.store(0, std::memory_order_relaxed);
         pipe_ineligible.store(0, std::memory_order_relaxed);
         pipe_no_plan.store(0, std::memory_order_relaxed);
         pipe_fmt_mismatch.store(0, std::memory_order_relaxed);
+        pipe_miss_nocand.store(0, std::memory_order_relaxed);
+        pipe_miss_statics.store(0, std::memory_order_relaxed);
+        pipe_miss_seed.store(0, std::memory_order_relaxed);
+        pipe_miss_ps_zero.store(0, std::memory_order_relaxed);
+        pipe_miss_vs_zero.store(0, std::memory_order_relaxed);
+        pipe_miss_pair_unknown.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& kind : pipe_miss_pair_kind) {
+            kind.store(0, std::memory_order_relaxed);
+        }
+        for (MissPair& pair : pipe_miss_pair) {
+            pair.key.store(0, std::memory_order_relaxed);
+            pair.vs.store(0, std::memory_order_relaxed);
+            pair.ps.store(0, std::memory_order_relaxed);
+            pair.count.store(0, std::memory_order_relaxed);
+        }
+        reject_samples.store(0, std::memory_order_relaxed);
         exec_hash_static.store(0, std::memory_order_relaxed);
         exec_hash_dynamic.store(0, std::memory_order_relaxed);
         exec_mem.store(0, std::memory_order_relaxed);
@@ -873,6 +929,8 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     span.published = &pub;
     span.prim_topology = u32(regs.primitive_type);
     span.recorded_target_scale = {env.target_scale[0], env.target_scale[1]};
+    span.jitter_scene = env.jitter_scene;
+    span.jitter_ndc = {env.jitter_ndc[0], env.jitter_ndc[1]};
     Shader::AbiV2::ReadyCompactPassPush& pass = span.recorded_cpass;
     pass = {};
     FillPassTransform(regs, env.target_scale, pass);
@@ -1089,9 +1147,57 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
     return true;
 }
 
+/// BB_GAME_VK_DIRECT_REPORT: remembers the distinct (vs, ps) pairs a no_candidate reject named,
+/// so the report can print the hot pairs from the level instead of the boot budget's samples.
+/// Open-addressed with a bounded probe; a full table drops the new pair (counters only).
+void NoteMissPair(u64 vs, u64 ps) noexcept {
+    static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+    if (!report) {
+        return;
+    }
+    {
+        u32 variants = 0;
+        const auto kind = LookupTemplatePair(vs, ps, variants);
+        g_count.pipe_miss_pair_kind[u32(kind)].fetch_add(1, std::memory_order_relaxed);
+    }
+    u64 key = vs * 0x9E3779B97F4A7C15ull ^ ps;
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdull;
+    key ^= key >> 33;
+    key |= 1; // 0 means "empty"
+    u32 index = u32(key) & (kMissPairSlots - 1);
+    for (u32 probe = 0; probe < 8; ++probe, index = (index + 1) & (kMissPairSlots - 1)) {
+        MissPair& pair = g_count.pipe_miss_pair[index];
+        const u64 seen = pair.key.load(std::memory_order_acquire);
+        if (seen == key) {
+            pair.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (seen != 0) {
+            continue;
+        }
+        u64 expected = 0;
+        if (pair.key.compare_exchange_strong(expected, key, std::memory_order_acq_rel)) {
+            pair.vs.store(vs, std::memory_order_relaxed);
+            pair.ps.store(ps, std::memory_order_relaxed);
+            pair.count.store(1, std::memory_order_relaxed);
+            return;
+        }
+        if (expected == key) {
+            pair.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
 /// BB_GAME_VK_DIRECT_REPORT: a small sample of each distinct reject class (boot `no_env` must
 /// not starve the bridge's `pipe_miss`), with the state the directory lookup saw and what the
 /// sliced stream had written. Cheap when the variable is unset (one static read).
+///
+/// The first four rejects of each class are printed as they happen (boot). After that every
+/// 65536th reject of the class is sampled until 48 extra lines were printed: the level's rejects
+/// arrive long after the frame counter passed its boot threshold, so a frame-based "steady"
+/// budget used to be spent entirely on loading and left the level unexplained.
 void ReportDrawReject(const char* reason, const char* detail, const DcbStream& stream,
                       const PublishedPipeline* pub, u32 candidates = 0) noexcept {
     static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
@@ -1113,17 +1219,15 @@ void ReportDrawReject(const char* reason, const char* detail, const DcbStream& s
     if (class_index == kClasses.size()) {
         return;
     }
-    // Boot `pipe_miss` rejects must not starve the bridge's steady-state misses: after 60 frames
-    // a separate budget (6 prints across frames) reports what still misses once boot is over.
-    static std::atomic<u32> printed_pipe_miss_steady{0};
-    const bool pipeline_miss_steady =
-        std::strcmp(reason, "pipe_miss") == 0 &&
-        g_frame_index.load(std::memory_order_relaxed) >= 60;
-    if (pipeline_miss_steady) {
-        if (printed_pipe_miss_steady.fetch_add(1, std::memory_order_relaxed) >= 6) {
-            return;
-        }
-    } else if (printed[class_index].fetch_add(1, std::memory_order_relaxed) >= 4) {
+    const u32 seen = printed[class_index].fetch_add(1, std::memory_order_relaxed);
+    const bool boot_sample = seen < 4;
+    // Every 4096th reject of the class, not every 65536th: a level can stay below 65536 rejects
+    // of one class, and then the boot samples are all the report ever shows.
+    const bool periodic_sample = !boot_sample && (seen & 0xFFF) == 0;
+    if (!boot_sample && !periodic_sample) {
+        return;
+    }
+    if (periodic_sample && g_count.reject_samples.fetch_add(1, std::memory_order_relaxed) >= 48) {
         return;
     }
     PipelineRenderingFormats formats{};
@@ -1167,6 +1271,19 @@ void ReportDrawReject(const char* reason, const char* detail, const DcbStream& s
                     (unsigned long long)stream.dcb, (unsigned long long)stream.walk_begin,
                     (unsigned long long)stream.walk_end, (unsigned long long)stream.walk_cursor);
     }
+    if (std::strcmp(reason, "pipe_miss") == 0) {
+        u32 variants = 0;
+        const char* pair = "unknown";
+        switch (LookupTemplatePair(vs, ps, variants)) {
+        case TemplatePair::Known: pair = "known"; break;
+        case TemplatePair::Ambiguous: pair = "ambiguous"; break;
+        case TemplatePair::Overflowed: pair = "OVERFLOWED"; break;
+        case TemplatePair::Unknown: break;
+        }
+        std::printf("Game VK direct report:   template %s (%u variants), vs_known %d ps_known %d\n",
+                    pair, variants, int(stream.RangeKnown(0x2C48, 2)),
+                    int(stream.RangeKnown(0x2C08, 2)));
+    }
     if (pub != nullptr) {
         std::printf("Game VK direct report:   published formats_hash %#llx plan_id %u eligible %d "
                     "ineligible_flags %#x inherited_hash %#llx\n",
@@ -1190,16 +1307,31 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     }
     if (!env_ok) {
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
+        g_count.env_no_env.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "no_env", stream, nullptr);
         return false;
     }
     if (!env.jitter_zero) {
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
+        g_count.env_jitter.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "jitter", stream, nullptr);
+        return false;
+    }
+    // BB_V2_JITTER_SHADER: a scene span carries the pass's NDC jitter so the GPU thread can put
+    // it into the pass's BDA buffer before the span's draws run. The value is the one the last
+    // inline draw published; after a frame boundary it belongs to the previous frame's phase, and
+    // writing it would shift this frame's scene by the wrong sub-pixel offset. Refuse the draw
+    // and let the inline path open the pass (or publish) with the live phase instead.
+    if (env.jitter_scene &&
+        env.frame != BbStats::gpu_frames.load(std::memory_order_relaxed)) {
+        g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
+        g_count.env_jitter_stale.fetch_add(1, std::memory_order_relaxed);
+        ReportDrawReject("env", "jitter_stale", stream, nullptr);
         return false;
     }
     if (!env.ready_layout || !env.bindless_set || !env.ready_set) {
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
+        g_count.env_sets.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "layout_or_sets", stream, nullptr);
         return false;
     }
@@ -1359,6 +1491,15 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
                     if (candidate_count == 0) {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                        g_count.pipe_miss_nocand.fetch_add(1, std::memory_order_relaxed);
+                        if (vs == 0) {
+                            g_count.pipe_miss_vs_zero.fetch_add(1, std::memory_order_relaxed);
+                        } else if (ps == 0) {
+                            g_count.pipe_miss_ps_zero.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            g_count.pipe_miss_pair_unknown.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        NoteMissPair(vs, ps);
                         ReportDrawReject("pipe_miss", "no_candidate", stream, nullptr,
                                          candidate_count);
                     } else if (saw_ineligible) {
@@ -1371,8 +1512,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                                          candidate_count);
                     } else {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-                        ReportDrawReject("pipe_miss", "statics", stream, nullptr,
-                                         candidate_count);
+                        g_count.pipe_miss_statics.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("pipe_miss", "statics", stream, nullptr, candidate_count);
                     }
                     return false;
                 }
@@ -1413,6 +1554,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 pub->static_regs_hash) {
                 g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                g_count.pipe_miss_seed.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_miss", "seed_hash", stream, pub, 0);
                 return false;
             }
@@ -2646,7 +2788,7 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 
 void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shift,
                     u32 scene_size, u32 motion_param, const float target_scale[2],
-                    bool jitter_zero) noexcept {
+                    bool jitter_zero, bool jitter_scene, const float jitter_ndc[2]) noexcept {
     (void)scheduler;
     if (!g_initialized.load(std::memory_order_acquire)) {
         return;
@@ -2667,6 +2809,12 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
     env.target_scale[0] = target_scale[0];
     env.target_scale[1] = target_scale[1];
     env.jitter_zero = jitter_zero;
+    env.jitter_scene = jitter_scene;
+    env.jitter_ndc[0] = jitter_ndc[0];
+    env.jitter_ndc[1] = jitter_ndc[1];
+    // The jitter buffer holds one frame's phase; RecordDraw refuses a scene span recorded against
+    // another frame's value (the inline path republishes the live one).
+    env.frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
     env.invalidation_epoch = V2Ready::InvalidationEpoch();
     env.caps = g_caps;
     env.caps.max_viewport_width = instance.GetMaxViewportWidth();
@@ -2812,13 +2960,91 @@ void Report() noexcept {
                 (unsigned long long)g_count.spans_evicted.exchange(0),
                 (unsigned long long)g_count.verify_checked.exchange(0),
                 (unsigned long long)g_count.verify_mismatch.exchange(0));
+    std::printf("Game VK direct env rejects: no_env %llu, jitter %llu, sets %llu, "
+                "jitter_stale %llu\n",
+                (unsigned long long)g_count.env_no_env.exchange(0),
+                (unsigned long long)g_count.env_jitter.exchange(0),
+                (unsigned long long)g_count.env_sets.exchange(0),
+                (unsigned long long)g_count.env_jitter_stale.exchange(0));
     std::printf("Game VK direct pipeline rejects: miss %llu, ineligible %llu, no-plan %llu, "
-                "formats %llu (total %llu)\n",
+                "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, seed %llu\n",
                 (unsigned long long)g_count.pipe_miss.exchange(0),
                 (unsigned long long)g_count.pipe_ineligible.exchange(0),
                 (unsigned long long)g_count.pipe_no_plan.exchange(0),
                 (unsigned long long)g_count.pipe_fmt_mismatch.exchange(0),
-                (unsigned long long)pipe_total);
+                (unsigned long long)pipe_total,
+                (unsigned long long)g_count.pipe_miss_nocand.exchange(0),
+                (unsigned long long)g_count.pipe_miss_statics.exchange(0),
+                (unsigned long long)g_count.pipe_miss_seed.exchange(0));
+    std::printf("Game VK direct no-candidate pairs: ps_zero %llu, vs_zero %llu, pair_unknown "
+                "%llu\n",
+                (unsigned long long)g_count.pipe_miss_ps_zero.exchange(0),
+                (unsigned long long)g_count.pipe_miss_vs_zero.exchange(0),
+                (unsigned long long)g_count.pipe_miss_pair_unknown.exchange(0));
+    std::printf("Game VK direct no-candidate pair kinds: unknown %llu, known %llu, ambiguous "
+                "%llu, overflowed %llu\n",
+                (unsigned long long)g_count.pipe_miss_pair_kind[u32(TemplatePair::Unknown)]
+                    .exchange(0),
+                (unsigned long long)g_count.pipe_miss_pair_kind[u32(TemplatePair::Known)].exchange(0),
+                (unsigned long long)g_count.pipe_miss_pair_kind[u32(TemplatePair::Ambiguous)]
+                    .exchange(0),
+                (unsigned long long)g_count.pipe_miss_pair_kind[u32(TemplatePair::Overflowed)]
+                    .exchange(0));
+    {
+        // The distinct (vs, ps) pairs the latest no_candidate rejects named, with what the
+        // template table knows about each: a level that misses forever either never published
+        // the pair or overflowed its variants.
+        const DirectoryCounters dir_now = GetDirectoryCounters();
+        std::printf("Game VK direct directory: %llu pipelines, %llu templates, %llu ambiguous, "
+                    "%llu full, %llu template overflowed\n",
+                    (unsigned long long)dir_now.published, (unsigned long long)dir_now.templates,
+                    (unsigned long long)dir_now.ambiguous, (unsigned long long)dir_now.full,
+                    (unsigned long long)dir_now.template_overflowed);
+        struct TopPair {
+            u64 vs = 0;
+            u64 ps = 0;
+            u64 count = 0;
+        };
+        std::array<TopPair, 8> top{};
+        std::size_t top_n = 0;
+        for (MissPair& pair : g_count.pipe_miss_pair) {
+            const u64 count = pair.count.exchange(0, std::memory_order_relaxed);
+            if (count == 0) {
+                continue;
+            }
+            const TopPair now{pair.vs.load(std::memory_order_relaxed),
+                              pair.ps.load(std::memory_order_relaxed), count};
+            if (now.vs == 0 && now.ps == 0) {
+                // A slot whose key landed before its vs/ps: the count is not attributable yet.
+                continue;
+            }
+            std::size_t at = top_n;
+            while (at > 0 && top[at - 1].count < now.count) {
+                --at;
+            }
+            if (at >= top.size()) {
+                continue;
+            }
+            const std::size_t last = std::min(top_n, top.size() - 1);
+            for (std::size_t i = last; i > at; --i) {
+                top[i] = top[i - 1];
+            }
+            top[at] = now;
+            top_n = std::min(top_n + 1, top.size());
+        }
+        for (std::size_t i = 0; i < top_n; ++i) {
+            u32 variants = 0;
+            const TemplatePair kind = LookupTemplatePair(top[i].vs, top[i].ps, variants);
+            const char* name = kind == TemplatePair::Known      ? "known"
+                               : kind == TemplatePair::Ambiguous  ? "ambiguous"
+                               : kind == TemplatePair::Overflowed ? "OVERFLOWED"
+                                                                  : "unknown";
+            std::printf("Game VK direct miss pair: vs %#llx ps %#llx, %llu rejects, template %s "
+                        "(%u variants)\n",
+                        (unsigned long long)top[i].vs, (unsigned long long)top[i].ps,
+                        (unsigned long long)top[i].count, name, variants);
+        }
+    }
     std::printf("Game VK direct execute rejects: hash_static %llu, hash_dynamic %llu, "
                 "mem %llu, epoch %llu, formats %llu, other %llu (total %llu)\n",
                 (unsigned long long)g_count.exec_hash_static.exchange(0),
@@ -3068,6 +3294,11 @@ void NoteSpanExecuted() noexcept {
 
 bool BatchEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_BATCH");
+    return enabled;
+}
+
+bool BatchAcrossReadyWork() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_BATCH_READY");
     return enabled;
 }
 

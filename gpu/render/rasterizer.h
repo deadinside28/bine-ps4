@@ -1021,6 +1021,10 @@ private:
         bool stencil_enable = false;
         bool native_viewport = false;
         std::array<u32, GameVkDirect::kPassRangeWordCount> pass_regs{};
+        /// BB_V2_JITTER_SHADER: the pass's NDC jitter at the time its span was recorded, so a
+        /// flush that opens the run's pass writes the value the draws were recorded with.
+        std::array<float, 2> jitter_ndc{0.0f, 0.0f};
+        bool jitter_scene = false;
         std::vector<PendingGameVkSpan> spans{};
         u32 total_chunks = 0;
     };
@@ -1156,6 +1160,18 @@ private:
     } b_scene_jitter{};
     std::unique_ptr<Vbao> vbao; // bbport: GT-VBAO in place of the game's SSAO (docs/vbao.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
+    /// BB_V2_JITTER_SHADER: the current draw's scene-pass sub-pixel jitter in pixels, the value
+    /// its v2 vertex shader reads from the pass BDA buffer. A direct span records only whether
+    /// the draw is jittered; the GPU thread writes the pass's value when it opens the pass.
+    std::array<float, 2> b_pass_pixel_jitter{};
+    /// BB_V2_JITTER_SHADER: the NDC value the pass-start write put into the BDA buffer (the same
+    /// for every draw of the pass); published with the environment so a direct span carries it.
+    std::array<float, 2> b_pass_jitter_ndc{};
+    /// BB_V2_JITTER_SHADER: the NDC jitter the currently open pass's BDA buffer holds, as the
+    /// last pass-start write computed it. A direct span that wants to join an open pass may only
+    /// do so when this matches; a span that opens its own pass writes its value first.
+    std::array<float, 2> jitter_pass_ndc{};
+    bool jitter_pass_valid = false;
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
     UiPlacement ui_placement;
     /// A solid fill of the UI on the edges of the game's screen reaches the output's edges.

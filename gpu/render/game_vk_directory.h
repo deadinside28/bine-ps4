@@ -81,9 +81,22 @@ struct PassEnv {
     u32 ui_motion_param = 0; ///< UiComposition::EdgeParam of the open pass (0: none)
     float target_scale[2] = {1.0f, 1.0f};
     bool jitter_zero = true;
+    /// BB_V2_JITTER_SHADER: this draw is a scene pass draw whose v2 vertex shader applies the
+    /// sub-pixel jitter from the pass's BDA buffer. A direct span carries the flag so the GPU
+    /// thread writes the right buffer value when it opens the span's pass.
+    bool jitter_scene = false;
+    /// BB_V2_JITTER_SHADER: the NDC shift the pass's BDA buffer held when this draw was recorded.
+    /// The buffer is per pass, not per draw; a direct span that opens its own pass writes the
+    /// value before its draws run, and a span that wants to join an open pass may only do so when
+    /// the value matches what that pass holds.
+    float jitter_ndc[2] = {0.0f, 0.0f};
+    /// BB_V2_JITTER_SHADER: BbStats::gpu_frames when the environment was published. The jitter
+    /// buffer holds the frame's phase, so a direct span recorded against a value from another
+    /// frame must not write it into the pass (see RecordDraw); the inline path republishes.
+    u64 frame = 0;
     /// Explicit padding: PublishPassEnv compares the whole struct word by word, so every byte
     /// must have a defined value.
-    u8 reserved[3]{};
+    u8 reserved[2]{};
     u64 invalidation_epoch = 0;
     DynamicDeviceCaps caps{};
 };
@@ -132,8 +145,21 @@ struct DirectoryCounters {
     u64 templates = 0;
     u64 ambiguous = 0;
     u64 full = 0;
+    /// Template entries that hit kMaxTemplateVariants: FindCandidates answers 0 for them, so a
+    /// draw of such a (vs, ps) pair can never be recorded however often it is drawn.
+    u64 template_overflowed = 0;
 };
 [[nodiscard]] DirectoryCounters GetDirectoryCounters() noexcept;
+
+/// What the template table knows about a (vs, ps) pair (BB_GAME_VK_DIRECT_REPORT diagnostics).
+enum class TemplatePair : u8 {
+    Unknown,   ///< no publication of the pair
+    Known,     ///< variants are selectable
+    Ambiguous, ///< several static variants (still selectable)
+    Overflowed ///< kMaxTemplateVariants reached: FindCandidates refuses the pair
+};
+[[nodiscard]] TemplatePair LookupTemplatePair(u64 vs_pgm_addr, u64 ps_pgm_addr,
+                                              u32& variants) noexcept;
 /// Bumped whenever a publication changes what FindPipeline/FindCandidates answer (a new entry, an
 /// upgraded or refreshed variant, a new template candidate, ambiguity or overflow). A caller that
 /// caches a chosen variant across draws compares it instead of assuming the answer is immutable.

@@ -500,7 +500,9 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                 draw_jitter = pass_pixel_jitter;
             }
         }
+        b_pass_pixel_jitter = pass_pixel_jitter;
     } else {
+        b_pass_pixel_jitter = {};
         // BB_INF_TAA_JITTER: the scene's sub-pixel shift is a viewport offset, not a changed
         // projection matrix. It moves every rasterized draw by the same fraction of a pixel, whether
         // its vertex shader builds clip.xy from the camera constant buffer or from a per-instance
@@ -650,10 +652,14 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         }
         const bool force_write =
             !InOrder() || &W() != &main_worker || pass_runner != nullptr || pool_stream != nullptr;
-        v2_jitter_shader->UpdatePassJitter(
-            scheduler,
-            V2JitterShader::ComputeNdcJitter(pass_pixel_jitter, jxscale, jyscale, target_scale),
-            force_write);
+        const std::array<float, 2> jitter_ndc = V2JitterShader::ComputeNdcJitter(
+            pass_pixel_jitter, jxscale, jyscale, target_scale);
+        v2_jitter_shader->UpdatePassJitter(scheduler, jitter_ndc, force_write);
+        // The direct flush opens some passes itself; it writes this value before its draws run
+        // and may append to this pass only while the value still matches.
+        b_pass_jitter_ndc = jitter_ndc;
+        jitter_pass_ndc = jitter_ndc;
+        jitter_pass_valid = true;
     }
     {
         V2Ready::DrawPhases::Phase ph{V2Ready::Active(), V2Ready::PhB_DynState};
