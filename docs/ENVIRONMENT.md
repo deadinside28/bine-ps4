@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (402)
+## Tuning (401)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -199,7 +199,6 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
 | `BB_GAME_ASYNC` | =0/off (default): nothing is published, stage A walks the tables itself; =1: the game's own GX threads flatten each draw's resource tables (dcb.drawIndex* hooks) and the submission thread scans each command buffer, for stage A; =sub: the submission scan only (no GX walk, which cannot be reused while the SRT pages are untrapped); =verify: both, and stage A also walks the tables live and compares |
 | `BB_GAME_VK_DIRECT` | =1: the game's own GX threads record their draws into their own Vulkan secondaries (needs BB_V2_READY=1; BB_V2_GPU_FLAT_PREP, BB_V2_READY_FLAT_ROOTS, BB_V2_READY_TSHARP_INDEX and BB_V2_READY_VERTEX_PULL turn on with it unless set to 0); =verify: each recorded span is not executed; the GPU thread walks its packets through the ordinary path and compares the walk's registers with the span's recorded delta (the draw pipe stays off in this mode unless BB_DRAW_PIPE is set explicitly, so the ordinary path is what draws) |
-| `BB_GAME_VK_DIRECT_ADMIT` | =0: a D1-recorded draw no longer asks the GNM admission the ordinary path asks before it draws a Ready pipeline; without the check a draw whose stage state the admission did not admit is recorded with a plan whose baked T#/S# spec keys do not name its resources (the compute prep then misses the bindless lookup and the draw reads null descriptors). Default: on, the draw goes to the old path instead |
 | `BB_GAME_VK_DIRECT_BATCH` | =1: batch consecutive same-pass BB_GAME_VK_DIRECT spans into one compute prep dispatch and one vkCmdExecuteCommands call (set to 0 to execute each span individually) |
 | `BB_GAME_VK_DIRECT_DELTA_FAST` | =1: finalize a span's register delta with reusable dense stamp arrays and an in-place sort instead of a vector copy and std::stable_sort (default: off) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
@@ -526,7 +525,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (416)
+## Diagnostics (417)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -663,6 +662,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
+| `BB_GAME_VK_DIRECT_ADMIT` | =1 (diagnostic): a D1-recorded draw asks the GNM admission the ordinary path asks before it draws a Ready pipeline; the admission is published into the command processor's thread-local slot at fold time, so a game GX thread recording inside the draw hook has no slot and the check rejects every stage with ready resources. With those image-bearing pipelines excluded the TYPED+D1 frame is clean, so the check names the corrupting class, but it is not a per-draw admission decision (default: off) |
 | `BB_GAME_VK_DIRECT_GATE_CHECK` | =1: count the draws the per-draw Ready gates the old path asks would refuse among the draws D1 records (stage roots or V# buffers in CE RAM or not backed for the page table, an unready program, a stage state the GNM admission did not admit); the report prints the counts every 5 s (default: off) |
 | `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit, and the game threads' walk/record/seed/hash/publish) every 5 s |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
