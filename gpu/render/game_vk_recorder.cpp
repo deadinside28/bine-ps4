@@ -1485,15 +1485,15 @@ bool GateCheckEnabled() noexcept {
     return enabled;
 }
 
-/// The GNM admission is the ordinary path's last per-draw gate (GateReadySelection): a Ready
-/// pipeline whose stage state was not admitted for this draw's resources is handed to its
-/// non-Ready twin. D1 records from the publication's static state, so without this check it
-/// records such a draw with a plan whose baked T#/S# spec keys do not name the draw's resources;
-/// the compute prep then misses the bindless lookup and the draw reads null descriptors (the
-/// white UI frame and missing HUD of the TYPED+D1 corruption). Checking the thread-local
-/// admission of the game thread's current draw is a few comparisons; on by default.
+/// BB_GAME_VK_DIRECT_ADMIT=1 (diagnostic, off): ask the GNM admission the ordinary path asks
+/// before it draws a Ready pipeline. The admission is published per draw into the command
+/// processor's thread-local slot (BbGnmReady::BeginDraw) at fold time; a game GX thread that
+/// records a draw inside the draw hook has no such slot, so on that thread the check answers
+/// "not admitted" for every stage with ready resources. It is still a useful experiment (it
+/// names exactly the image-bearing pipelines: with them excluded the TYPED+D1 frame is clean),
+/// but it is not a per-draw admission decision and must not be on by default.
 bool AdmitGateEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_ADMIT");
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_ADMIT");
     return enabled;
 }
 
