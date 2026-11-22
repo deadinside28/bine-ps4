@@ -625,12 +625,23 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
          !regs.viewport_control.yscale_enable);
     const auto& key = pipeline->GetGraphicsKey();
+    // The inline path reports each accepted draw to the upscaler between PrepareRenderState and
+    // BeginRendering. The span's draws were recorded without that walk, so the hook runs here, at
+    // the same point of the command stream, with the values captured per draw.
+    bool upscaler_noted = false;
+    const auto note_upscaler_draws = [&] {
+        if (upscaler_noted) {
+            return;
+        }
+        upscaler_noted = true;
+        NoteUpscalerSpan(span, W().draw_bindings);
+    };
 
     // Fast join path: a continuing run of the same pass needs no target resolve, no prepare and
     // no pass begin of its own; the whole run executes when a packet a secondary cannot carry
     // ends it (the flush hooks) or this span no longer fits the run.
     if (pending_game_vk.active) {
-        const bool joins =
+        bool joins =
             GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
             pending_game_vk.spans.size() < 128 &&
             pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512 &&
@@ -676,6 +687,18 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             (inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0) ==
                 pending_game_vk.inf_taa_redirect &&
             GameVkDirect::MatchesPassRangeWords(regs, pending_game_vk.pass_regs.data());
+        if (joins) {
+            // The batch's pass was begun with the upscaler state before this span's hook ran. A
+            // draw that moves the upscaler into its UI phase must begin its own redirected pass:
+            // flush the batch and take the full path instead of appending to the stale one.
+            note_upscaler_draws();
+            if (u32(upscaler->RedirectState()) != pending_game_vk.upscaler_redirect ||
+                (inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0) !=
+                    pending_game_vk.inf_taa_redirect) {
+                FlushPendingGameVkSpans();
+                joins = false;
+            }
+        }
         if (joins) {
             const u32 chunks = u32(span.slot_chunks.size());
             pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
@@ -736,6 +759,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         }
     } scope_cleanup{*this, ctx};
     PrepareRenderState(pipeline, ctx);
+    note_upscaler_draws();
     const RenderState state = BeginRendering(pipeline, ctx);
     // BB_GAME_VK_DIRECT_CLEAR_KEEP: the begin above consumed the colour targets' clear meta. A
     // reject below lets the inline replay begin the same pass again, and without the bits put
@@ -2030,6 +2054,23 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                          ctx.cb_descs[0].first, ctx.db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
+    }
+}
+
+void Rasterizer::NoteUpscalerSpan(const GameVkDirect::RecordedSpan& span,
+                                  const DrawBindingContext& ctx) {
+    // The span's draws replaced the inline walk that would have reported each of them: without
+    // this the upscaler never runs its scene upscale at the first Ready UI draw, ui_phase stays
+    // false, and ApplyTargetRedirect rolls the UI pass back to the guest buffer (HUD lost).
+    if (!upscaler->Enabled() || !InOrder()) {
+        return;
+    }
+    for (const GameVkDirect::SpanUpscalerDraw& note : span.upscaler_draws) {
+        if (note.pipeline == nullptr) {
+            continue;
+        }
+        upscaler->OnDraw(note.pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                         ctx.cb_descs[0].first, ctx.db_desc.first, note.native_viewport);
     }
 }
 

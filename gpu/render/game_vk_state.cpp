@@ -480,7 +480,8 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept {
         const bool two_sided = depth.backface_enable;
         hash = Mix(hash, u64(two_sided ? 1u : 0u) |
                              (u64(regs.depth_render_control.stencil_clear_enable ? 2u : 0u)) |
-                             (u64(u32(depth.stencil_ref_func)) << 8));
+                             (u64(u32(depth.stencil_ref_func)) << 8) |
+                             (u64(two_sided ? u32(depth.stencil_bf_func) : 0u) << 16));
         hash = Mix(hash, regs.reg_array[RegWord(regs, regs.stencil_control)]);
         hash = Mix(hash, u64(regs.stencil_ref_front.stencil_test_val) |
                              (u64(regs.stencil_ref_front.stencil_mask) << 8) |
@@ -867,6 +868,11 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
                     u64(live_depth.stencil_ref_func))) {
             return;
         }
+        if (expected_two_sided &&
+            differs("stencil_bf_func", u64(expected_depth.stencil_bf_func),
+                    u64(live_depth.stencil_bf_func))) {
+            return;
+        }
         if (differs("stencil_control",
                     expected.reg_array[RegWord(expected, expected.stencil_control)],
                     live.reg_array[RegWord(live, live.stencil_control)])) {
@@ -1084,22 +1090,24 @@ void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
         const auto& sc = regs.stencil_control;
         const bool two_sided = depth.backface_enable;
         const auto ops = [&](const Gcn::StencilRefMask& ref, Gcn::StencilFunc fail,
-                             Gcn::StencilFunc zpass, Gcn::StencilFunc zfail, auto face) {
+                             Gcn::StencilFunc zpass, Gcn::StencilFunc zfail,
+                             Gcn::CompareFunc compare, auto face) {
             cmd.setStencilOp(face, GcnToVk::StencilOp(fail), GcnToVk::StencilOp(zpass),
-                             GcnToVk::StencilOp(zfail), GcnToVk::CompareOp(depth.stencil_ref_func));
+                             GcnToVk::StencilOp(zfail), GcnToVk::CompareOp(compare));
             const bool op = UsesOpValue(fail, zpass, zfail);
-            cmd.setStencilReference(face, StencilReference(op, depth.stencil_ref_func, ref));
+            cmd.setStencilReference(face, StencilReference(op, compare, ref));
             cmd.setStencilWriteMask(face, regs.depth_render_control.stencil_clear_enable
                                               ? 0u
                                               : ref.stencil_write_mask);
             cmd.setStencilCompareMask(face, ref.stencil_mask);
         };
         ops(regs.stencil_ref_front, sc.stencil_fail_front, sc.stencil_zpass_front,
-            sc.stencil_zfail_front, vk::StencilFaceFlagBits::eFront);
+            sc.stencil_zfail_front, depth.stencil_ref_func, vk::StencilFaceFlagBits::eFront);
         ops(two_sided ? regs.stencil_ref_back : regs.stencil_ref_front,
             two_sided ? sc.stencil_fail_back : sc.stencil_fail_front,
             two_sided ? sc.stencil_zpass_back : sc.stencil_zpass_front,
             two_sided ? sc.stencil_zfail_back : sc.stencil_zfail_front,
+            two_sided ? depth.stencil_bf_func : depth.stencil_ref_func,
             vk::StencilFaceFlagBits::eBack);
     }
     cmd.setBlendConstants(&regs.blend_constants[0]);

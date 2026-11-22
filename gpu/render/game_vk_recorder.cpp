@@ -36,6 +36,7 @@
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
+#include "upscale/ui_composition.h"
 #include "vulkan/instance.h"
 #include "vulkan/timeline.h"
 
@@ -2362,6 +2363,17 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     RecordedSpan& span = ctx.build.span;
     ++span.draws;
     span.ready_req_seq = std::max(span.ready_req_seq, draw_ready_req_seq);
+    // The inline path reports every single-target draw to the temporal upscaler before its pass
+    // begins (Rasterizer::NoteUpscalerDraw). The span's draws are executed in place of that walk,
+    // so capture what the hook reads and let the executor replay it in draw order.
+    if (pub->pipeline != nullptr &&
+        std::popcount(pub->pipeline->GetGraphicsKey().mrt_mask) == 1) {
+        SpanUpscalerDraw note;
+        note.pipeline = pub->pipeline;
+        const auto& vp = effective->viewports[0];
+        note.native_viewport = UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2);
+        span.upscaler_draws.push_back(note);
+    }
     if (VerifyMode()) {
         // Per-draw entries: a continuing secondary may bind several pipelines, so VerifyPipeline
         // must compare each draw's selection with the handle its own recorded draw bound, and the

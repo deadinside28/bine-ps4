@@ -158,6 +158,17 @@ struct VerifyDraw {
     u32 first_instance = 0;
 };
 
+/// The temporal upscaler's per-draw hook (Rasterizer::NoteUpscalerDraw / OnDraw) sees every draw
+/// of the inline path; a D1 span replaces that walk, so the values the hook reads are captured
+/// here in draw order and replayed when the executor begins the span's pass. Without it the
+/// upscaler never enters its UI phase for a run of Ready UI draws: the UI pass is not redirected
+/// and the HUD is drawn into the guest buffer the presenter does not show.
+struct SpanUpscalerDraw {
+    const GraphicsPipeline* pipeline = nullptr;
+    /// UiComposition::NativeViewport of the draw's own viewport (1920x1080 when true).
+    bool native_viewport = false;
+};
+
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
 struct RecordedSpan {
     u64 start_addr = 0; ///< guest address of the first draw packet the span covers
@@ -169,6 +180,8 @@ struct RecordedSpan {
     /// BB_V2_READY_WRITE_WAIT: the draws of this span (pipeline and user data), one entry each,
     /// for the GPU thread's flush to log with the submission tick (ReadyDrawReads).
     std::vector<ReadyDrawReads> ready_reads{};
+    /// The span's draws that take the temporal upscaler's single-target hook, in draw order.
+    std::vector<SpanUpscalerDraw> upscaler_draws{};
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
     u64 expected_static_hash = 0;
