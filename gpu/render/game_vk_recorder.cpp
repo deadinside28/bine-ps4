@@ -132,6 +132,10 @@ struct Counters {
     /// resources were not admitted for this draw, so the old path takes the non-Ready twin).
     std::atomic<u64> gate_admit{0};
     std::atomic<u64> gate_unready{0};
+    /// Draws with a nonzero base vertex/base instance read from the fetch shader's user-data
+    /// SGPRs (the class the ordinary path's GetDrawOffsets passes as firstVertex/firstInstance).
+    std::atomic<u64> draw_base_vertex{0};
+    std::atomic<u64> draw_base_instance{0};
     /// no_candidate subtypes: one of the two program addresses is zero in the sliced shadow.
     std::atomic<u64> pipe_miss_ps_zero{0};
     std::atomic<u64> pipe_miss_vs_zero{0};
@@ -228,6 +232,8 @@ struct Counters {
         gate_unbacked.store(0, std::memory_order_relaxed);
         gate_admit.store(0, std::memory_order_relaxed);
         gate_unready.store(0, std::memory_order_relaxed);
+        draw_base_vertex.store(0, std::memory_order_relaxed);
+        draw_base_instance.store(0, std::memory_order_relaxed);
         pipe_miss_ps_zero.store(0, std::memory_order_relaxed);
         pipe_miss_vs_zero.store(0, std::memory_order_relaxed);
         pipe_miss_pair_unknown.store(0, std::memory_order_relaxed);
@@ -2291,7 +2297,31 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                       sizeof(u32), &row);
 
     const u32 instances = effective->num_instances.NumInstances();
-    const u32 first_vertex = effective->index_offset;
+    // The base offsets the ordinary path passes (GetDrawOffsets): the v2 vertex module replaces
+    // the fetch shader's base-vertex/base-instance SGPRs with the draw's BaseVertex/BaseInstance
+    // builtins, so a Ready draw whose base lives in user data must carry the same values here.
+    // An indexed draw's `index_offset` replaces the fetch base vertex; the instance base is
+    // always the draw's own.
+    u32 first_vertex = effective->index_offset;
+    u32 first_instance = 0;
+    {
+        const auto& ud = effective->vs_program.user_data;
+        const s32 base_vertex_sgpr = pub->fetch_vertex_offset_sgpr;
+        const s32 base_instance_sgpr = pub->fetch_instance_offset_sgpr;
+        if (first_vertex == 0 && base_vertex_sgpr >= 0 &&
+            base_vertex_sgpr < s32(ud.size())) {
+            first_vertex = ud[base_vertex_sgpr];
+            if (first_vertex != 0) {
+                g_count.draw_base_vertex.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (base_instance_sgpr >= 0 && base_instance_sgpr < s32(ud.size())) {
+            first_instance = ud[base_instance_sgpr];
+            if (first_instance != 0) {
+                g_count.draw_base_instance.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     const u32 count = effective->num_indices;
     if (indexed) {
         if (!PrepReuseEnabled() || !ctx.build.has_last_index ||
@@ -2304,9 +2334,10 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             ctx.build.last_index_type = index.type;
             ctx.build.has_last_index = true;
         }
-        cmd.drawIndexed(count, instances, index.first_index, s32(first_vertex), 0);
+        cmd.drawIndexed(count, instances, index.first_index, s32(first_vertex),
+                        first_instance);
     } else {
-        cmd.draw(count, instances, first_vertex, 0);
+        cmd.draw(count, instances, first_vertex, first_instance);
     }
 
     ctx.build.slots.Advance();
@@ -2319,6 +2350,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         // diagnostic needs that draw's resource summary.
         verify_draw.handle = handle;
         verify_draw.entry = pub;
+        verify_draw.first_vertex = first_vertex;
+        verify_draw.first_instance = first_instance;
         span.draw_pipelines.push_back(verify_draw);
     }
     span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
@@ -3497,6 +3530,10 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     // layout hash: the pair's own user data names the table each attribute reads.
     const auto& fetch = graphics.GetFetchShader();
     entry->fetch_spec_hash = FetchWitnessSpec(fetch.has_value() ? &*fetch : nullptr);
+    entry->fetch_vertex_offset_sgpr =
+        fetch.has_value() ? fetch->vertex_offset_sgpr : -1;
+    entry->fetch_instance_offset_sgpr =
+        fetch.has_value() ? fetch->instance_offset_sgpr : -1;
     if (fetch.has_value()) {
         entry->fetch_attributes.reserve(fetch->attributes.size());
         for (const Shader::Gcn::VertexAttribute& attr : fetch->attributes) {
@@ -3724,6 +3761,11 @@ void Report() noexcept {
                 published != 0 ? double(recorded) / double(published) : 0.0,
                 (unsigned long long)dir.published, (unsigned long long)dir.templates,
                 (unsigned long long)dir.ambiguous, (unsigned long long)dir.full);
+    std::printf("Game VK direct base offsets: %llu draws with a fetch base vertex, %llu with a "
+                "base instance\n",
+                (unsigned long long)g_count.draw_base_vertex.exchange(0, std::memory_order_relaxed),
+                (unsigned long long)g_count.draw_base_instance.exchange(0,
+                                                                        std::memory_order_relaxed));
     const u64 pipe_total =
         g_count.spans_rejected_pipeline.exchange(0, std::memory_order_relaxed);
     const u64 exec_total = g_count.spans_rejected_execute.exchange(0, std::memory_order_relaxed);

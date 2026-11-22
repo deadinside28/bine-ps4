@@ -151,6 +151,11 @@ struct VerifyDraw {
     u64 res_key_hash = 0;
     u32 images = 0;
     u32 samplers = 0;
+    /// The draw call's base offsets the recorder wrote (the ordinary path's GetDrawOffsets):
+    /// verify compares them too, since a wrong base vertex/instance draws the right pipeline
+    /// with the wrong vertices and the register/index checks cannot see it.
+    u32 first_vertex = 0;
+    u32 first_instance = 0;
 };
 
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
