@@ -905,6 +905,13 @@ bool ReadyLazySharpWanted() {
     return on;
 }
 
+bool ReadyIndexPrologueWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_INDEX_PROLOGUE");
+    }();
+    return on;
+}
+
 bool ReadyFlatRootsWanted() {
     static const bool on = [] {
         if (!ReadyWanted()) {

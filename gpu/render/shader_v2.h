@@ -276,6 +276,11 @@ enum class ReadyResourceDetail : u8 {
 /// position, so a draw with a CPU index never loads the descriptor.
 [[nodiscard]] bool ReadyLazySharpWanted();
 
+/// BB_V2_READY_INDEX_PROLOGUE (with BB_V2_READY_TSHARP_INDEX and BB_V2_READY_FLAT_ROOTS): the
+/// pickers take the flat row BDA and the control epoch from the shader prologue instead of
+/// recomputing the row and loading the epoch per image sample.
+[[nodiscard]] bool ReadyIndexPrologueWanted();
+
 /// BB_V2_READY_FLAT_ROOTS: the draw's root SRTs and its dense V# slots are resolved on the CPU
 /// into ReadyFlatArgs device addresses and pushed as one BDA (members 28..29); a module reads a
 /// root word or a typed element straight from that address, with no page walk. Needs the index
