@@ -371,6 +371,10 @@ private:
         /// another state is another pipeline.
         u64 vs_v2_state = 0;
         u64 ps_v2_state = 0;
+        /// BB_V2_READY_TYPED_PULL, Ready pulled pipeline only: the draw's V# dfmt/nfmt are
+        /// folded into the module, so a draw with another fetched sharp set is another pipeline
+        /// even though vs_v2_state names only the number format and conversion. 0 otherwise.
+        u64 ready_fetch = 0;
         /// The same states after V2Ready::StageState (page shift and the ready flags applied):
         /// what the upgrade probe hands to the admission lookup, kept here so a plain hit does
         /// not rehash per draw (0 when the stage has none).

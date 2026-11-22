@@ -115,6 +115,26 @@ bool CanPull(const Shader::Info& vs, const Shader::Gcn::FetchShaderData& fetch,
     return true;
 }
 
+void PulledFormat(const Shader::Info& vs, const Shader::Gcn::VertexAttribute& attrib,
+                  u8& data_format, u8& num_format) noexcept {
+    data_format = attrib.data_format;
+    num_format = attrib.num_format;
+    if (data_format != 0 || !ShaderV2::ReadyTypedPullWanted()) {
+        // A typed fetch names its format itself; without BB_V2_READY_TYPED_PULL the module is
+        // shared across vertex formats and reads the format from the V# at run time (the old
+        // module shape and key).
+        return;
+    }
+    // A BUFFER_LOAD_FORMAT_* fetch leaves dfmt/nfmt to the V#. TYPED_SPEC folds that format into
+    // the pulled decoder, so the stage hash must name it: this is the pulled counterpart of a
+    // formatted V# reaching the stage key through BufferFormatsState. CanPull has already
+    // refused a V# format Decodable rejects; one the typed decoder still refuses keeps the
+    // generic decoder, with this format named by the stage state all the same.
+    const ::Gcn::Buffer sharp = attrib.GetSharp(vs);
+    data_format = u8(sharp.data_format);
+    num_format = u8(sharp.num_format);
+}
+
 bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
                 GcnV2::Spirv::VertexStageInfo& out) {
     if (!vs.has_fetch_shader) {
@@ -128,14 +148,17 @@ bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
     out.attributes.clear();
     out.pulled.clear();
     for (const auto& attrib : fetch->attributes) {
+        u8 data_format{};
+        u8 num_format{};
+        PulledFormat(vs, attrib, data_format, num_format);
         out.pulled.push_back({
             .dest_vgpr = attrib.dest_vgpr,
             .sgpr_base = attrib.sgpr_base,
             .dword_offset = attrib.dword_offset,
             .inst_offset = attrib.inst_offset,
             .instance_data = attrib.instance_data,
-            .data_format = attrib.data_format,
-            .num_format = attrib.num_format,
+            .data_format = data_format,
+            .num_format = num_format,
         });
     }
     return true;

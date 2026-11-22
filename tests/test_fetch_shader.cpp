@@ -8,10 +8,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 
 #include "gcn/decoder.h"
+#include "gcn/sharps.h"
 #include "render/shader_capture.h"
+#include "render/shader_v2.h"
+#include "render/v2_vertex_pull.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/params.h"
@@ -88,6 +92,64 @@ int main() {
     info.fetch_shader_sgpr_base = Shader::ShaderParams::NumShaderUserData - 1;
     Check(Shader::Gcn::ParseFetchShaderRef(info) == nullptr,
           "a fetch shader pair outside the user data parses to nothing");
+
+    // BB_V2_READY_TYPED_PULL: a BUFFER_LOAD_FORMAT_* fetch has no instruction format (the V#'
+    // supplies it). The pulled stage state must then carry the V#'s dfmt/nfmt, because
+    // VertexStageHash keys the folded decoder by those two fields; a typed fetch keeps the
+    // format its instruction names.
+    setenv("BB_V2_READY", "1", 1);
+    setenv("BB_V2_READY_VERTEX_PULL", "1", 1);
+    setenv("BB_V2_READY_TYPED_SPEC", "1", 1);
+    setenv("BB_V2_READY_TYPED_PULL", "1", 1);
+    Shader::guest_read_hook = nullptr;
+    std::array<u32, 8> vsharp_words{};
+    Gcn::Buffer vsharp{};
+    vsharp.data_format = u32(Gcn::DataFormat::Format32_32_32);
+    vsharp.num_format = u32(Gcn::NumberFormat::Float);
+    vsharp.stride = 32;
+    vsharp.num_records = 4;
+    std::memcpy(vsharp_words.data() + 1, &vsharp, sizeof(vsharp));
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> pull_ud{};
+    const u64 vsharp_address = reinterpret_cast<u64>(vsharp_words.data());
+    pull_ud[4] = u32(vsharp_address);
+    pull_ud[5] = u32(vsharp_address >> 32);
+    Shader::Info pull_info{};
+    pull_info.user_data = pull_ud;
+    Shader::Gcn::VertexAttribute attrib{};
+    attrib.sgpr_base = 4;
+    attrib.dword_offset = 1;
+    u8 pulled_dfmt = 0;
+    u8 pulled_nfmt = 0;
+    Vulkan::V2VertexPull::PulledFormat(pull_info, attrib, pulled_dfmt, pulled_nfmt);
+    Check(pulled_dfmt == u8(Gcn::DataFormat::Format32_32_32),
+          "an untyped fetch takes the V#'s data format");
+    Check(pulled_nfmt == u8(Gcn::NumberFormat::Float),
+          "an untyped fetch takes the V#'s number format");
+    attrib.data_format = u8(Gcn::DataFormat::Format8_8_8_8);
+    attrib.num_format = u8(Gcn::NumberFormat::Unorm);
+    Vulkan::V2VertexPull::PulledFormat(pull_info, attrib, pulled_dfmt, pulled_nfmt);
+    Check(pulled_dfmt == u8(Gcn::DataFormat::Format8_8_8_8) &&
+              pulled_nfmt == u8(Gcn::NumberFormat::Unorm),
+          "a typed fetch keeps its instruction format");
+
+    // The module key names the format the folded decoder bakes: a pulled stage state that
+    // differs only in the copied V# format must not share a cached module.
+    GcnV2::Spirv::VertexStageInfo stage_a{};
+    stage_a.pulled.push_back({.dest_vgpr = 0,
+                              .sgpr_base = 4,
+                              .dword_offset = 1,
+                              .inst_offset = 0,
+                              .instance_data = 0,
+                              .data_format = u8(Gcn::DataFormat::Format32_32_32),
+                              .num_format = u8(Gcn::NumberFormat::Float)});
+    GcnV2::Spirv::VertexStageInfo stage_b = stage_a;
+    Check(Vulkan::ShaderV2::VertexStageHash(stage_a) ==
+              Vulkan::ShaderV2::VertexStageHash(stage_b),
+          "equal pulled stage states share a module key");
+    stage_b.pulled[0].data_format = u8(Gcn::DataFormat::Format8_8_8_8);
+    Check(Vulkan::ShaderV2::VertexStageHash(stage_a) !=
+              Vulkan::ShaderV2::VertexStageHash(stage_b),
+          "a pulled state with another V# format is another module key");
 
     std::printf("fetch-shader-test: PASS\n");
     return 0;

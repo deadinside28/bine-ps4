@@ -77,7 +77,9 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
     // index, the typed element's wide read, the uniform read and the flat roots all change the
     // emitted module, so each is part of the key, like allow_images/verify. cost is two bits
     // (0..3): bits 11..12; srt_direct is 13, tsharp_index 14, typed_fast 15, uniform_reads 16,
-    // one_walk 17, flat_roots 18, lane_ops 19, scene_mip_bias 20, allow_motion 21, multistage 22.
+    // one_walk 17, flat_roots 18, lane_ops 19, scene_mip_bias 20, allow_motion 21, multistage 22,
+    // uniform_index 27, lazy_sharp 28 (both change the emitted index/load shape; lazy is off in
+    // verify, so its bit is too, matching the module the builder emits there).
     // IndexUsable() also covers the device's push limit, so a run that turns the flag off keeps
     // the old module shape. gpu_flat_prep (23) selects the compact 52-byte push block and the
     // compute-prepared row; a formatted read's runtime decoder is module content too (24). The
@@ -100,7 +102,9 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(GpuFlatPrepUsable()) << 23) |
                       (u64(ShaderV2::ReadyFormattedWanted()) << 24) |
                       (u64(ShaderV2::ReadyTypedSpecWanted()) << 25) |
-                      (u64(ShaderV2::ReadyTypedHwWanted() && FlatRootsUsable()) << 26);
+                      (u64(ShaderV2::ReadyTypedHwWanted() && FlatRootsUsable()) << 26) |
+                      (u64(ShaderV2::ReadyUniformIndexWanted()) << 27) |
+                      (u64(ShaderV2::ReadyLazySharpWanted() && IndexUsable() && !verify) << 28);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

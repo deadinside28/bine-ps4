@@ -247,6 +247,14 @@ enum class ReadyResourceDetail : u8 {
 /// of the generic runtime decoder. Changes the module, so it is part of the stage state.
 [[nodiscard]] bool ReadyTypedSpecWanted();
 
+/// BB_V2_READY_TYPED_PULL (with BB_V2_READY_TYPED_SPEC): a pulled attribute loaded by
+/// BUFFER_LOAD_FORMAT_* has no instruction format, so the draw's V# dfmt/nfmt is copied into the
+/// pulled stage state (and its VertexStageHash) and the folded decoder can cover it too; a V#
+/// format the typed decoder does not take keeps the generic decoder with that format still
+/// keyed. Off keeps one shared pulled module across V# formats, whose decoder reads the format
+/// at run time.
+[[nodiscard]] bool ReadyTypedPullWanted();
+
 /// BB_V2_READY_TYPED_HW: a pulled vertex attribute's V# words and resolved device address come
 /// from the draw's flat row (resolved once per draw on the CPU or by BB_V2_GPU_FLAT_PREP), so
 /// the module neither walks the page table for the V# per vertex nor for an element inside the
@@ -257,6 +265,16 @@ enum class ReadyResourceDetail : u8 {
 /// the module broadcasts them through the subgroup's first lane so the page check and the loads
 /// take the driver's scalar path instead of one divergent access per fragment.
 [[nodiscard]] bool ReadyUniformReadsWanted();
+
+/// BB_V2_READY_UNIFORM_INDEX: a Ready T#/S# bindless index whose sharp operands are statically
+/// wave uniform is broadcast through the subgroup's first lane and not decorated NonUniform, so
+/// the driver keeps the array access scalar and does not wrap each sample in a waterfall loop.
+[[nodiscard]] bool ReadyUniformIndexWanted();
+
+/// BB_V2_READY_LAZY_SHARP (with BB_V2_READY_TSHARP_INDEX): a descriptor S_LOAD used only by one
+/// image's T#/S# operand is emitted in that image's hash-fallback branch, not at its guest
+/// position, so a draw with a CPU index never loads the descriptor.
+[[nodiscard]] bool ReadyLazySharpWanted();
 
 /// BB_V2_READY_FLAT_ROOTS: the draw's root SRTs and its dense V# slots are resolved on the CPU
 /// into ReadyFlatArgs device addresses and pushed as one BDA (members 28..29); a module reads a
