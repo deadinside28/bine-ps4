@@ -28,11 +28,14 @@ namespace GameVkDirect {
 
 inline constexpr u32 kDirectorySlots = 4096;
 inline constexpr u32 kTemplateSlots = 1024;
-/// A (vs, ps) pair usually has a handful of fixed-function variants (formats, blend, topology).
-/// The template table keeps them all so a sliced DCB can pick by the words its slice wrote.
-inline constexpr u32 kMaxTemplateVariants = 8;
+/// A (vs, ps) pair usually has a handful of fixed-function variants (formats, blend, topology)
+/// and, for an uber-shader, several fetch shaders. The template table keeps them all so a sliced
+/// DCB can pick by the words its slice wrote and by the fetch address its user data names.
+inline constexpr u32 kMaxTemplateVariants = 16;
 /// plan ids are 0-based: an entry without one must not be mistaken for plan 0.
 inline constexpr u32 kInvalidPlanId = ~0u;
+/// The guest virtual address mask of a fetch shader pointer (48-bit, like the old path's reads).
+inline constexpr u64 kFetchAddressMask = 0xFFFFFFFFFFFFull;
 
 /// What a published pipeline names; immutable after publication.
 struct PublishedPipeline {
@@ -42,7 +45,8 @@ struct PublishedPipeline {
     bool multistage = false;
     bool eligible = false; ///< no fixed-function vertex bindings, single-stage Ready
     /// Why `eligible` is false (0 for an eligible entry): 1 formats, 2 no plan, 4 a
-    /// fixed-function vertex input, 8 a Ready pipeline that does not pull its attributes.
+    /// fixed-function vertex input, 8 a Ready pipeline that does not pull its attributes,
+    /// 16 a motion-vector pipeline (D1 cannot reproduce its jitter state).
     u8 ineligible_flags = 0;
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
@@ -54,6 +58,20 @@ struct PublishedPipeline {
     u8 vgt_shader_stages_en = 0;
     u64 vs_pgm_addr = 0;
     u64 ps_pgm_addr = 0;
+    /// The vertex fetch shader this variant was selected for: the 48-bit guest address its
+    /// pipeline baked into the pulled vertex module (0 for a pair without a fetch shader). The
+    /// same (vs, ps) and fixed-function state is used with several uber-shader fetch layouts, so
+    /// this must be part of the exact key and of a sliced DCB's candidate match.
+    u64 fetch_addr = 0;
+    /// The VS user-data SGPR pair that held `fetch_addr` (from Shader::Info; -1: none). Recorded
+    /// for diagnostics and for the per-program table the game threads read.
+    s32 fetch_sgpr_base = -1;
+    /// The pipeline writes motion vectors (GraphicsPipelineKey::motion_vectors) and takes the
+    /// scene mip bias. D1 cannot reproduce either from registers alone (the audit's open
+    /// question): a motion-vector pipeline is published ineligible (flag 16), while the scene
+    /// mip bias, which only shifts the sampled level, stays a diagnostic.
+    bool motion_vectors = false;
+    bool scene_mip_bias = false;
     /// The registers the pipeline's static state and a secondary's dynamic state were derived
     /// from; a sliced DCB seeds its shadow from this.
     PipelineRegSnapshot snapshot{};
@@ -112,14 +130,21 @@ void PublishPassEnv(const PassEnv& env) noexcept;
 /// GPU thread: adds an entry (a repeat of the same key is ignored). The template table learns
 /// the (vs, ps) pair and its ambiguity from every publication, eligible or not.
 void PublishPipeline(std::unique_ptr<PublishedPipeline> entry);
+/// GPU thread: the vertex program's fetch-shader user-data pair (Shader::Info's
+/// fetch_shader_sgpr_base), so a recording thread can read the live fetch address from the
+/// draw's own user data without touching the shader cache. -1: no fetch shader.
+void PublishProgramFetch(u64 vs_pgm_addr, s32 fetch_sgpr_base) noexcept;
+/// Any thread: the fetch-shader user-data pair of a vertex program; -1 when unknown.
+[[nodiscard]] s32 FindProgramFetch(u64 vs_pgm_addr) noexcept;
 /// Exact key lookup.
 [[nodiscard]] const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
-                                                    u64 static_regs_hash) noexcept;
+                                                    u64 static_regs_hash,
+                                                    u64 fetch_addr) noexcept;
 /// Whether the exact key already has an eligible entry the draw may use without a publication:
 /// it was recorded with this dynamic state, or its bounded snapshot refresh budget is spent (the
 /// directory then keeps the last snapshot). Lock-free, no allocation.
 [[nodiscard]] bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
-                                  u64 dynamic_base_hash) noexcept;
+                                  u64 fetch_addr, u64 dynamic_base_hash) noexcept;
 /// The unique (vs, ps) template whose non-format static state agrees with `plain_static_hash`;
 /// null when the pair never appeared, is ambiguous, or its state differs.
 [[nodiscard]] const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
