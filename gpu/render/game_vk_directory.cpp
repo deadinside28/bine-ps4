@@ -7,6 +7,8 @@
 #include <cstring>
 #include <type_traits>
 
+#include "render/pipeline.h"
+
 namespace Vulkan::GameVkDirect {
 
 static_assert(std::is_trivially_copyable_v<PassEnv>,
@@ -38,6 +40,12 @@ inline u64 KeyHash(u64 vs, u64 ps, u64 static_hash, u64 fetch_addr) noexcept {
 /// dynamic state. The first publication already carries the recording thread's state; shadow
 /// cascades and other double-buffered state would otherwise re-allocate one object per draw.
 constexpr u32 kSnapshotRefreshLimit = 4;
+/// How many times an eligible entry may follow a changed v2 module state. The stage hash is the
+/// module the live path selected; a directory entry that keeps the first module of a (vs, ps,
+/// static, fetch) key aliases every later specialization of the same fixed-function state (a UI
+/// draw whose texture class was not known on the first publication). Bounded like the snapshot
+/// refresh: a pair that alternates between two modules must not allocate one object per draw.
+constexpr u32 kStageRefreshLimit = 8;
 /// The adaptive refresh budget of one exact key at runtime (NoteDynamicMismatch).
 constexpr u32 kMajorityRefreshLimit = 32;
 /// A dominant mismatch must have served this many draws before its snapshot replaces the entry.
@@ -54,6 +62,8 @@ struct EntrySlot {
     std::atomic<const PublishedPipeline*> value{nullptr};
     /// Bounded replacements of an eligible entry (see kSnapshotRefreshLimit); 0 for the first.
     std::atomic<u32> snapshot_updates{0};
+    /// Bounded replacements after the pipeline's v2 module state changed (kStageRefreshLimit).
+    std::atomic<u32> stage_updates{0};
     /// Adaptive (majority-mismatch) refreshes of this key (kMajorityRefreshLimit).
     std::atomic<u32> majority_updates{0};
     /// Hash of the dynamic state that keeps mismatching, and the draw counts on both sides.
@@ -308,6 +318,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             slot.fetch.store(raw->fetch_addr, std::memory_order_relaxed);
             slot.value.store(raw, std::memory_order_relaxed);
             slot.snapshot_updates.store(0, std::memory_order_relaxed);
+            slot.stage_updates.store(0, std::memory_order_relaxed);
             slot.majority_updates.store(0, std::memory_order_relaxed);
             slot.miss_dynamic_hash.store(0, std::memory_order_relaxed);
             slot.miss_draws.store(0, std::memory_order_relaxed);
@@ -336,9 +347,24 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
                                  existing->dynamic_base_hash != raw->dynamic_base_hash &&
                                  slot.snapshot_updates.load(std::memory_order_relaxed) <
                                      kSnapshotRefreshLimit;
-            if (upgrade || refresh) {
+            // A Ready module is a specialization of the draw state (the T#/S# classes, the
+            // fetch/vertex state). The directory key names only the fixed-function half, so the
+            // first publication of a key must not keep serving a later draw whose live path
+            // selected another module: the witness checks the T#/S# spec keys, not every module
+            // field. Follow the live module while the budget lasts; once it is spent the entry
+            // stops flipping (a pair alternating forever stays on its last module).
+            const bool stage_change =
+                existing != nullptr && existing->eligible && raw->eligible &&
+                existing->pipeline != nullptr && raw->pipeline != nullptr &&
+                existing->pipeline->GetGraphicsKey().stage_hashes !=
+                    raw->pipeline->GetGraphicsKey().stage_hashes &&
+                slot.stage_updates.load(std::memory_order_relaxed) < kStageRefreshLimit;
+            if (upgrade || refresh || stage_change) {
                 if (refresh) {
                     slot.snapshot_updates.fetch_add(1, std::memory_order_release);
+                }
+                if (stage_change) {
+                    slot.stage_updates.fetch_add(1, std::memory_order_release);
                 }
                 // The old object stays alive in `storage` until Shutdown; no reader keeps a
                 // stale copy.
