@@ -18,6 +18,7 @@
 #include "layer/bblayer_gpu_memory.h"
 #include "render/bindless.h"
 #include "render/game_vk_directory.h"
+#include "render/game_vk_execute.h"
 #include "render/game_vk_stream.h"
 #include "render/pipeline.h"
 #include "render/pipeline_rendering_formats.h"
@@ -1540,7 +1541,8 @@ WitnessCheck CheckReadyResources(const PublishedPipeline& entry,
 /// runs the same PreRegister call the admission scan runs, including the edited S# the module
 /// reads.
 WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<const u32> ud,
-                                       u64& required_seq) noexcept {
+                                       u64& required_seq, u32& images, u32& samplers,
+                                       u64& res_key_hash) noexcept {
     for (const WitnessResource& resource : witness.ready_resources) {
         std::array<u32, 8> dwords{};
         if (!WitnessResourceWords(resource, ud, dwords)) {
@@ -1567,6 +1569,9 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
                     return WitnessCheck::Mismatch;
                 }
                 required_seq = std::max(required_seq, lookup.value.memo.required_seq);
+                ++images;
+                res_key_hash = WitnessMix(res_key_hash, u64(spec_key) |
+                                                          (u64(lookup.value.bindless_kind) << 32));
                 continue;
             }
             const BbResources::ReadyValues::ValueEpoch epoch =
@@ -1592,8 +1597,10 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
                 return WitnessCheck::Mismatch;
             }
             required_seq = std::max(required_seq, result.required_seq);
-        } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
-            std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
+            ++images;
+            res_key_hash = WitnessMix(res_key_hash, u64(spec_key) |
+                                                      (u64(lookup.value.bindless_kind) << 32));
+        } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {            std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
             const BbResources::ReadyValues::SamplerLookup lookup =
                 BbResources::ReadyValues::LookupSampler(raw4, resource.usage,
                                                         resource.sampler_edits,
@@ -1652,6 +1659,9 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
                     required_seq = std::max(required_seq, edited.required_seq);
                 }
             }
+            ++samplers;
+            res_key_hash = WitnessMix(res_key_hash, u64(spec_key) |
+                                                      (u64(resource.sampler_edits) << 32));
         }
     }
     return WitnessCheck::Match;
@@ -1660,7 +1670,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
 WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
                                         std::span<const u32> vs_ud,
                                         std::span<const u32> ps_ud,
-                                        u64& required_seq) noexcept {
+                                        u64& required_seq, VerifyDraw* detail) noexcept {
     if (!WitnessEnabled() || entry.pipeline == nullptr) {
         return WitnessCheck::Match;
     }
@@ -1673,15 +1683,25 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
     if (entry.ps_pgm_addr != 0 && (ps_witness == nullptr || !ps_witness->valid)) {
         return WitnessCheck::Unresolved;
     }
-    if (const WitnessCheck vs = RegisterOneStageResources(*vs_witness, vs_ud, required_seq);
+    u32 images = 0;
+    u32 samplers = 0;
+    u64 res_key_hash = 0xcbf29ce484222325ull;
+    if (const WitnessCheck vs = RegisterOneStageResources(*vs_witness, vs_ud, required_seq, images,
+                                                          samplers, res_key_hash);
         vs != WitnessCheck::Match) {
         return vs;
     }
     if (ps_witness != nullptr) {
-        if (const WitnessCheck ps = RegisterOneStageResources(*ps_witness, ps_ud, required_seq);
+        if (const WitnessCheck ps = RegisterOneStageResources(*ps_witness, ps_ud, required_seq,
+                                                              images, samplers, res_key_hash);
             ps != WitnessCheck::Match) {
             return ps;
         }
+    }
+    if (detail != nullptr) {
+        detail->images = images;
+        detail->samplers = samplers;
+        detail->res_key_hash = res_key_hash;
     }
     return WitnessCheck::Match;
 }
@@ -2115,8 +2135,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     // descriptors). A failed registration falls back to the old path, which registers and draws
     // with its own admission answer; registering the image here is the Step B half D1 never had.
     u64 draw_ready_req_seq = 0;
-    if (const WitnessCheck registered =
-            RegisterDrawReadyResources(*pub, vs_ud, ps_ud, draw_ready_req_seq);
+    VerifyDraw verify_draw{};
+    if (const WitnessCheck registered = RegisterDrawReadyResources(
+            *pub, vs_ud, ps_ud, draw_ready_req_seq, VerifyMode() ? &verify_draw : nullptr);
         registered != WitnessCheck::Match) {
         NoteWitnessMiss(false);
         g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
@@ -2293,9 +2314,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     ++span.draws;
     span.ready_req_seq = std::max(span.ready_req_seq, draw_ready_req_seq);
     if (VerifyMode()) {
-        // Per-draw handles: a continuing secondary may bind several pipelines, so VerifyPipeline
-        // must compare each draw's selection with the handle its own recorded draw bound.
-        span.draw_pipelines.push_back(handle);
+        // Per-draw entries: a continuing secondary may bind several pipelines, so VerifyPipeline
+        // must compare each draw's selection with the handle its own recorded draw bound, and the
+        // diagnostic needs that draw's resource summary.
+        verify_draw.handle = handle;
+        verify_draw.entry = pub;
+        span.draw_pipelines.push_back(verify_draw);
     }
     span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
     span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
@@ -3579,6 +3603,7 @@ void Report() noexcept {
     if (!Enabled()) {
         return;
     }
+    ResetVerifyWindow();
     u64 observed_ctx = 0;
     u64 recorded_ctx = 0;
     {

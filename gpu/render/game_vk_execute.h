@@ -12,6 +12,7 @@ namespace BbCp {
 class CommandProcessor;
 }
 namespace Vulkan {
+class GraphicsPipeline;
 class Pipeline;
 class Rasterizer;
 namespace GameVkDirect {
@@ -29,7 +30,10 @@ void VerifyArm(const RecordedSpan& span, const u32* end) noexcept;
 void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept;
 /// Verify mode: the draw's selected pipeline must be the one the recorded entry named (the
 /// register comparison alone cannot see an aliased pipeline; only a mismatch is counted).
-void VerifyPipeline(const Pipeline& pipeline) noexcept;
+void VerifyPipeline(const GraphicsPipeline& pipeline) noexcept;
+/// Verify mode: Report starts a new window; the per-window limit of printed mismatch details
+/// restarts so the steady-state draws are not crowded out by the loading screens.
+void ResetVerifyWindow() noexcept;
 /// Verify mode: a span's packets are being walked normally; no other span may be armed.
 [[nodiscard]] bool VerifyArmed() noexcept;
 
