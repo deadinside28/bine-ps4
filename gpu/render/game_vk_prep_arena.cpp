@@ -7,6 +7,7 @@
 
 #include "buffers/buffer.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
@@ -257,6 +258,12 @@ void EnqueuePreDispatch(std::span<const SlotChunk> chunks, u64 table_epoch,
     if (!PrepArenaAvailable() || chunks.empty()) {
         return;
     }
+    // A queued wave is optional work: while the prep module waits for deleted plans to retire
+    // or for an epoch sync, queueing it would dispatch rows under a table the module cannot
+    // vouch for. The flush below still prepares the batch's own chunks.
+    if (!V2Ready::SafeForGpu()) {
+        return;
+    }
     std::scoped_lock lock{me->pool.predispatch_mutex};
     for (const SlotChunk& chunk : chunks) {
         if (chunk.count == 0 || chunk.first_slot >= kPrepCapacity) {
@@ -308,6 +315,19 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
     PreDispatchResult result{};
     if (!PrepArenaAvailable()) {
         return result;
+    }
+    // The game threads recorded their rows against the pass environment they last saw; the
+    // pass's own PreparePass (and any table republication since) may have moved the epoch or the
+    // masks the compute lookup compares an entry against (ready_flat_prep.comp: entry_epoch ==
+    // epoch). Stage B rewrites the same fields right before its dispatch; a D1 batch would
+    // otherwise look up under a stale epoch and turn the draw's T#/S# into misses. The dispatch
+    // and its chunk bookkeeping use the live environment too, so a re-dispatch is not skipped as
+    // already prepared under an epoch the tables no longer carry.
+    if (V2Ready::Available()) {
+        table_epoch = V2Ready::PublishedEpoch();
+        if (V2Ready::Set()) {
+            ready_set = V2Ready::Set();
+        }
     }
     std::vector<PendingPrepChunk> queued;
     {
@@ -427,6 +447,23 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             }
         }
         merged.push_back(chunk);
+    }
+    // The slots being dispatched carry the epoch/masks the shader's table lookup compares with:
+    // patch them to the live values before the dispatch records, and flush the host-visible
+    // records. The chunk is sealed (its generation matched under the chunk lock), so no game
+    // thread writes these slots until it is retired.
+    if (V2Ready::Available()) {
+        const u32 live_epoch = u32(table_epoch);
+        const u32 live_masks = u32(V2Ready::PublishedTableMasks());
+        for (const SlotChunk& chunk : merged) {
+            for (u32 i = 0; i < chunk.count; ++i) {
+                if (auto* input = InputPtr(chunk.first_slot + i); input != nullptr) {
+                    input->table_epoch = live_epoch;
+                    input->table_masks = live_masks;
+                }
+            }
+            FlushInputs(chunk.first_slot, chunk.count);
+        }
     }
     std::vector<SlotChunk> coalesced;
     CoalesceSlotChunks(merged, coalesced);

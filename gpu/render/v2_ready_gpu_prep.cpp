@@ -288,12 +288,6 @@ bool PlanId(const Pipeline& pipeline, u32& out_id) {
     return true;
 }
 
-bool SafeForGpu() {
-    return me != nullptr && me->deleted.load(std::memory_order_acquire) ==
-                                 me->published.load(std::memory_order_acquire) &&
-           !V2Ready::NeedsEpochSync();
-}
-
 /// The lookup state a verify row's answer depends on, in one value: the layer fingerprint, the
 /// bindless-mirror generation and the table epoch/masks. Only equality is read. Splitmix64 is
 /// applied to the running accumulator per part: a plain XOR would annihilate two equal parts, and
@@ -311,6 +305,12 @@ u64 VerifySnapshot(VideoCore::BufferCache& buffer_cache, u32 epoch, u32 masks) n
 }
 
 } // namespace
+
+bool SafeForGpu() {
+    return me != nullptr && me->deleted.load(std::memory_order_acquire) ==
+                                 me->published.load(std::memory_order_acquire) &&
+           !V2Ready::NeedsEpochSync();
+}
 
 bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
                 vk::DescriptorSetLayout ready_set_layout, vk::DeviceAddress zero_bda) {

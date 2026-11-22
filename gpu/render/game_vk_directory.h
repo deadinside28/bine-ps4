@@ -37,6 +37,40 @@ inline constexpr u32 kInvalidPlanId = ~0u;
 /// The guest virtual address mask of a fetch shader pointer (48-bit, like the old path's reads).
 inline constexpr u64 kFetchAddressMask = 0xFFFFFFFFFFFFull;
 
+/// One fetch-shader attribute the D1 witness resolves from a draw's user data: the fields
+/// VertexAttribute::GetSharp uses for the V# (the table pointer SGPR pair, the V#'s dword offset
+/// in that table and the typed-format override).
+struct WitnessAttribute {
+    u8 sgpr_base = 0;
+    u8 dword_offset = 0;
+    u8 data_format = 0;
+    u8 num_format = 0;
+    u8 inst_offset = 0;
+};
+
+/// One format-bearing V# of a program's v2 plan, as the draw's user data resolves it: the same
+/// source words ShaderV2::MakeDescriptor stores. Word 3 (dst_sel/num_format/data_format/type)
+/// is the part the module's decode depends on, so the witness hashes it.
+struct WitnessBuffer {
+    u8 kind = 0; ///< ShaderV2::DescriptorKind
+    u8 dwords = 0;
+    u16 usage = 0; ///< GcnV2::Plan::ResourceUsage bits
+    u8 table_mask = 0;
+    std::array<u32, 8> source{};
+    std::array<u32, 8> table_offset{};
+    std::array<u32, 8> immediate{};
+};
+
+/// The format-bearing part of one shader program, published once by the GPU thread: the v2
+/// plan's formatted buffer V#s (BUFFER_*_FORMAT_* lowers to code chosen by the draw's V#). A
+/// recording thread resolves them from its own draw's user data and hashes the words.
+struct ProgramWitness {
+    std::vector<WitnessBuffer> formatted_buffers;
+    /// False when the program's formats could not be named (a stage without a v2 plan): an
+    /// entry that cannot witness them is published ineligible instead of aliasing another format.
+    bool valid = false;
+};
+
 /// What a published pipeline names; immutable after publication.
 struct PublishedPipeline {
     vk::Pipeline handle{};
@@ -66,6 +100,16 @@ struct PublishedPipeline {
     /// The VS user-data SGPR pair that held `fetch_addr` (from Shader::Info; -1: none). Recorded
     /// for diagnostics and for the per-program table the game threads read.
     s32 fetch_sgpr_base = -1;
+    /// The fetch shader's static layout (attribute list, typed formats) as one hash. The per-draw
+    /// part of the witness is each attribute's V# word 3, which the recording thread resolves
+    /// from its own draw's user data.
+    u64 fetch_spec_hash = 0;
+    std::vector<WitnessAttribute> fetch_attributes;
+    /// The format witness of the draw this entry was published for: the fetch attributes' V#
+    /// word 3 plus the two programs' formatted V# word 3, hashed. Two draws of one exact key
+    /// with another format cannot share the entry (BB_GAME_VK_DIRECT_WITNESS).
+    u64 witness = 0;
+    bool witness_valid = false;
     /// The pipeline writes motion vectors (GraphicsPipelineKey::motion_vectors) and takes the
     /// scene mip bias. D1 cannot reproduce either from registers alone (the audit's open
     /// question): a motion-vector pipeline is published ineligible (flag 16), while the scene
@@ -136,6 +180,14 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry);
 void PublishProgramFetch(u64 vs_pgm_addr, s32 fetch_sgpr_base) noexcept;
 /// Any thread: the fetch-shader user-data pair of a vertex program; -1 when unknown.
 [[nodiscard]] s32 FindProgramFetch(u64 vs_pgm_addr) noexcept;
+/// GPU thread: the format witness of one shader program. The first publication wins; the plan is
+/// a property of the program's code, not of the draw that happened to publish it.
+void PublishProgramWitness(u64 pgm_addr, ProgramWitness witness) noexcept;
+/// Any thread: a program's format witness; null while the GPU thread has not published it.
+[[nodiscard]] const ProgramWitness* FindProgramWitness(u64 pgm_addr) noexcept;
+/// Recording threads: a draw's format witness disagreed with its entry (`resolved` false: a V#
+/// could not be read, so the draw was not recorded).
+void NoteWitnessMiss(bool resolved) noexcept;
 /// Exact key lookup.
 [[nodiscard]] const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
                                                     u64 static_regs_hash,
@@ -173,6 +225,11 @@ struct DirectoryCounters {
     /// Template entries that hit kMaxTemplateVariants: FindCandidates answers 0 for them, so a
     /// draw of such a (vs, ps) pair can never be recorded however often it is drawn.
     u64 template_overflowed = 0;
+    /// Draws whose live format witness did not match the entry (another V# format: the old path
+    /// draws them until its own publication reaches the directory), and draws whose V# could not
+    /// be resolved at all (the entry is not used).
+    u64 witness_miss = 0;
+    u64 witness_unresolved = 0;
 };
 [[nodiscard]] DirectoryCounters GetDirectoryCounters() noexcept;
 

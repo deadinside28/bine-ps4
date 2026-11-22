@@ -30,6 +30,7 @@
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_reads.h"
+#include "render/game_vk_execute.h"
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_state.h"
@@ -1698,6 +1699,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // A prepare step above (a ready publish, a copy) refused the capture.
         DiscardAbortedDrawBindings(ctx);
         return;
+    }
+    // BB_GAME_VK_DIRECT=verify: the draw the walk reaches must select the pipeline the recorded
+    // entry named; the register delta alone cannot see an aliased module.
+    if (GameVkDirect::VerifyMode()) {
+        GameVkDirect::VerifyPipeline(*pipeline);
     }
     BeginDraw(pipeline, state, is_indexed,
               regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx,

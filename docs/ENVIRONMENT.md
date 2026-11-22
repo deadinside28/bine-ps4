@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (400)
+## Tuning (401)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -207,6 +207,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_PREP_REUSE` | =1: skip a repeated index-buffer bind and reuse a resolved index binding while the GPU memory source and mirror valid versions are unchanged (default: off) |
 | `BB_GAME_VK_DIRECT_RANGE_FAST` | =1: ObserveDcbRange's repeated-call fast path runs without the context lock; streams are owner-thread state and a submission only closes the build (default: off) |
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
+| `BB_GAME_VK_DIRECT_WITNESS` | =0: a directory entry no longer checks the draw's live V# formats (the fetch shader's attributes and the two v2 plans' formatted buffers) against the formats its pipeline was published for; the check keeps a draw from being recorded with a module built for another format (default: on) |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
@@ -524,7 +525,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (415)
+## Diagnostics (416)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -661,6 +662,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
+| `BB_GAME_VK_DIRECT_GATE_CHECK` | =1: count the draws whose stage roots or V# buffers touch CE RAM or are not backed for the page table among the draws D1 records (the per-draw Ready gates the old path asks); the report prints the counts every 5 s (default: off) |
 | `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit, and the game threads' walk/record/seed/hash/publish) every 5 s |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
 | `BB_GAME_VK_DIRECT_TICK_CHECK` | =1 (with BB_GAME_VK_DIRECT_SUBMIT_TICK=1; the recording tick of the old path is not a submitted one): assert that a recycled secondary's retirement tick is a submission already handed to the queue, and that a reused buffer's tick finished on the GPU (default: off) |
@@ -1005,7 +1007,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (12)
+## Experimental (13)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1013,6 +1015,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 |---|---|
 | `BB_GAME_VK_DIRECT_BATCH_READY` | =1: a span may join a pending same-pass run while V2Ready has pending table work or the invalidation epoch moved, as long as that run is not yet part of an open pass and the table epoch and masks still match (its flush re-prepares and re-dispatches); the default keeps the strict join so a run is never extended across a table epoch it did not dispatch under |
 | `BB_GAME_VK_DIRECT_CLEAR_KEEP` | =1: a game span rejected after its pass began puts the consumed colour clear bits back, so the inline fallback still executes the game's clear (default: off) |
+| `BB_GAME_VK_DIRECT_GATE_FILTER` | =1 (with BB_GAME_VK_DIRECT_GATE_CHECK): a draw the per-draw Ready gates would refuse falls back to the old path instead of being recorded (default: off) |
 | `BB_GAME_VK_DIRECT_INHERITED_QUERIES` | =0 / 1 (default 1): allow BB_GAME_VK_DIRECT secondaries to execute inside active Vulkan occlusion queries when the device supports inheritedQueries |
 | `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |
 | `BB_GAME_VK_DIRECT_MOTION_KEY` | =1: include the pass constant motion_param in a span's environment: a span recorded with a stale UI-edge parameter does not execute or join a batch (default: off) |

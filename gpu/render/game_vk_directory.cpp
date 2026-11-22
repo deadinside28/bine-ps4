@@ -82,12 +82,20 @@ struct ProgramFetchSlot {
     std::atomic<s32> sgpr{-1};
 };
 
+struct ProgramWitnessSlot {
+    std::atomic<u64> pgm{0}; ///< 0: never used
+    std::atomic<const ProgramWitness*> value{nullptr};
+};
+
 struct Me {
     std::array<EntrySlot, kDirectorySlots> entries{};
     std::array<TemplateSlot, kTemplateSlots> templates{};
     /// The vertex programs' fetch-shader SGPR pairs: published once per program, read lock-free
     /// by the recording threads (the exact key and the candidate match need the fetch address).
     std::array<ProgramFetchSlot, kTemplateSlots> program_fetch{};
+    /// Per-program format witnesses (the plan's formatted V#s) and the objects they point at.
+    std::array<ProgramWitnessSlot, kTemplateSlots> program_witness{};
+    std::vector<std::unique_ptr<ProgramWitness>> witness_storage;
     EnvSlot env{};
     std::mutex publish_mutex; ///< publications only; readers take no lock
     /// Serializes environment writers (the draw recording threads); the seqlock itself assumes
@@ -99,6 +107,8 @@ struct Me {
     std::atomic<u64> ambiguous{0};
     std::atomic<u64> full{0};
     std::atomic<u64> template_overflowed{0};
+    std::atomic<u64> witness_miss{0};
+    std::atomic<u64> witness_unresolved{0};
     /// Bumped on every change to what FindPipeline/FindCandidates answer: a new entry, an
     /// upgraded or refreshed variant, a new template candidate, ambiguity or overflow.
     std::atomic<u64> generation{0};
@@ -191,6 +201,11 @@ void Shutdown() noexcept {
         slot.sgpr.store(-1, std::memory_order_release);
         slot.pgm.store(0, std::memory_order_release);
     }
+    for (auto& slot : me.program_witness) {
+        slot.value.store(nullptr, std::memory_order_release);
+        slot.pgm.store(0, std::memory_order_release);
+    }
+    me.witness_storage.clear();
     for (auto& slot : me.templates) {
         for (auto& variant : slot.variants) {
             variant.store(nullptr, std::memory_order_release);
@@ -629,6 +644,10 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     copy->ps_pgm_addr = entry.ps_pgm_addr;
     copy->fetch_addr = entry.fetch_addr;
     copy->fetch_sgpr_base = entry.fetch_sgpr_base;
+    copy->fetch_spec_hash = entry.fetch_spec_hash;
+    copy->fetch_attributes = entry.fetch_attributes;
+    copy->witness = entry.witness;
+    copy->witness_valid = entry.witness_valid;
     copy->motion_vectors = entry.motion_vectors;
     copy->scene_mip_bias = entry.scene_mip_bias;
     copy->write_masks = entry.write_masks;
@@ -655,7 +674,69 @@ DirectoryCounters GetDirectoryCounters() noexcept {
             me.template_count.load(std::memory_order_relaxed),
             me.ambiguous.load(std::memory_order_relaxed),
             me.full.load(std::memory_order_relaxed),
-            me.template_overflowed.load(std::memory_order_relaxed)};
+            me.template_overflowed.load(std::memory_order_relaxed),
+            me.witness_miss.load(std::memory_order_relaxed),
+            me.witness_unresolved.load(std::memory_order_relaxed)};
+}
+
+void PublishProgramWitness(u64 pgm_addr, ProgramWitness witness) noexcept {
+    if (pgm_addr == 0) {
+        return;
+    }
+    Me& me = State();
+    const u64 key = Mix(0x464D545749544E53ull, pgm_addr); // "FMTWITNS"
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots;
+         ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        ProgramWitnessSlot& slot = me.program_witness[index];
+        const u64 seen = slot.pgm.load(std::memory_order_acquire);
+        if (seen == pgm_addr) {
+            return; // first publication wins: the plan is a property of the program's code
+        }
+        if (seen != 0) {
+            continue;
+        }
+        std::scoped_lock lock{me.publish_mutex};
+        const u64 claimed = slot.pgm.load(std::memory_order_relaxed);
+        if (claimed == pgm_addr) {
+            return; // another publisher won the race with the same program
+        }
+        if (claimed != 0) {
+            continue; // a colliding program claimed this slot first
+        }
+        auto owned = std::make_unique<ProgramWitness>(std::move(witness));
+        const ProgramWitness* const raw = owned.get();
+        me.witness_storage.push_back(std::move(owned));
+        slot.value.store(raw, std::memory_order_relaxed);
+        slot.pgm.store(pgm_addr, std::memory_order_release);
+        return;
+    }
+}
+
+const ProgramWitness* FindProgramWitness(u64 pgm_addr) noexcept {
+    if (pgm_addr == 0) {
+        return nullptr;
+    }
+    Me& me = State();
+    const u64 key = Mix(0x464D545749544E53ull, pgm_addr);
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots;
+         ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        const ProgramWitnessSlot& slot = me.program_witness[index];
+        const u64 seen = slot.pgm.load(std::memory_order_acquire);
+        if (seen == 0) {
+            return nullptr;
+        }
+        if (seen == pgm_addr) {
+            return slot.value.load(std::memory_order_acquire);
+        }
+    }
+    return nullptr;
+}
+
+void NoteWitnessMiss(bool resolved) noexcept {
+    Me& me = State();
+    (resolved ? me.witness_miss : me.witness_unresolved).fetch_add(1, std::memory_order_relaxed);
 }
 
 TemplatePair LookupTemplatePair(u64 vs_pgm_addr, u64 ps_pgm_addr, u32& variants) noexcept {

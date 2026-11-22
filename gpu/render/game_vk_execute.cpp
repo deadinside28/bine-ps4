@@ -34,6 +34,9 @@ struct VerifyState {
     u32 index_type = 0;
     bool has_num_instances = false;
     u32 num_instances = 1;
+    /// The pipeline the recorded entry named: the ordinary path must select the same object,
+    /// else the recorded secondary would have drawn with another module (the witness classes).
+    vk::Pipeline expected_pipeline{};
     bool armed = false;
 };
 VerifyState g_verify;
@@ -49,7 +52,28 @@ void VerifyArm(const RecordedSpan& span, const u32* end) noexcept {
     g_verify.index_type = span.final_index_type;
     g_verify.has_num_instances = span.has_num_instances;
     g_verify.num_instances = span.final_num_instances;
+    g_verify.expected_pipeline =
+        span.published != nullptr ? span.published->handle : vk::Pipeline{};
     g_verify.armed = true;
+}
+
+void VerifyPipeline(const Pipeline& pipeline) noexcept {
+    if (!g_verify.armed || !g_verify.expected_pipeline) {
+        return;
+    }
+    if (pipeline.Handle() == g_verify.expected_pipeline) {
+        return;
+    }
+    NoteVerify(true);
+    static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+    static std::atomic<u32> told{0};
+    if (report && told.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::printf("Game VK direct verify: the walk selected another pipeline than the recorded "
+                    "entry named (expected %p live %p)\n",
+                    reinterpret_cast<void*>(
+                        static_cast<VkPipeline>(g_verify.expected_pipeline)),
+                    reinterpret_cast<void*>(static_cast<VkPipeline>(pipeline.Handle())));
+    }
 }
 
 bool VerifyArmed() noexcept {
