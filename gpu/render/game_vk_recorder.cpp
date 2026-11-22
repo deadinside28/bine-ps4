@@ -22,6 +22,7 @@
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_gpu_prep.h"
+#include "render/v2_ready_reads.h"
 #include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/ready.h"
 #include "shim/bb_env.h"
@@ -1655,6 +1656,18 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 std::min<std::size_t>(effective->ps_program.user_data.size(),
                                       input->ps_ud.size()),
                 input->ps_ud.begin());
+
+    // BB_V2_READY_WRITE_WAIT: the span runs in a later submission than this recording, so its
+    // draws are logged when the GPU thread flushes it (with the tick that carries it). Keep the
+    // pipeline and the exact user data the row carries: the read ranges are resolved from them.
+    if (Vulkan::V2ReadyReads::RangesWanted() && pub->pipeline != nullptr) {
+        RecordedSpan& span = ctx.build.span;
+        ReadyDrawReads reads;
+        reads.pipeline = pub->pipeline;
+        std::copy_n(input->vs_ud.begin(), reads.vs_ud.size(), reads.vs_ud.begin());
+        std::copy_n(input->ps_ud.begin(), reads.ps_ud.size(), reads.ps_ud.begin());
+        span.ready_reads.push_back(reads);
+    }
 
     const RecordProfScope bine_vk_prof{ctx, RecordProf::VkRecord};
     const vk::Pipeline handle = pub->handle;

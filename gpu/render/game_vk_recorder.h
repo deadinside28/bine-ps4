@@ -99,6 +99,16 @@ inline void NoteSpanIndexRange(std::vector<SpanIndexBlockRange>& ranges, u64 va,
     }
 }
 
+/// BB_V2_READY_WRITE_WAIT: one Ready draw a span carries, as the recorder saw it. The span is
+/// executed by the GPU thread in a later submission than the recording, so the flush logs these
+/// with the tick that submission carries: a CPU fallback of an ordered command write must wait
+/// for the draw's reads instead of landing under them.
+struct ReadyDrawReads {
+    const Pipeline* pipeline = nullptr;
+    std::array<u32, 16> vs_ud{};
+    std::array<u32, 16> ps_ud{};
+};
+
 /// The byte size of one tracked index block range. `end_block` may be UINT64_MAX (the range
 /// reaches the top of the address space), and `blocks << block_shift` overflows in u64; the size
 /// saturates to the last representable byte instead of wrapping to a small or zero window, which
@@ -141,6 +151,9 @@ struct RecordedSpan {
     vk::CommandBuffer secondary_cmdbuf{};
     GameThreadCtx* owner = nullptr;
     std::vector<SlotChunk> slot_chunks{};
+    /// BB_V2_READY_WRITE_WAIT: the draws of this span (pipeline and user data), one entry each,
+    /// for the GPU thread's flush to log with the submission tick (ReadyDrawReads).
+    std::vector<ReadyDrawReads> ready_reads{};
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
     u64 expected_static_hash = 0;
