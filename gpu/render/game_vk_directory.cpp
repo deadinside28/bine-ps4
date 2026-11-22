@@ -705,7 +705,7 @@ void PublishProgramWitness(u64 pgm_addr, ProgramWitness witness) noexcept {
                 return;
             }
             auto owned = std::make_unique<ProgramWitness>(std::move(witness));
-            slot.value.store(owned.get(), std::memory_order_relaxed);
+            slot.value.store(owned.get(), std::memory_order_release);
             me.witness_storage.push_back(std::move(owned));
             return;
         }
