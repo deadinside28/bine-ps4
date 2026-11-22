@@ -1014,6 +1014,20 @@ bool ReadyGpuFlatPrepVerify() {
     return on;
 }
 
+bool ReadyGpuFlatPrepSingleWanted() {
+    static const bool on = [] {
+        return ReadyGpuFlatPrepWanted() && !bb_env_off("BB_V2_GPU_FLAT_PREP_SINGLE");
+    }();
+    return on;
+}
+
+bool ReadyGpuFlatPrepNarrowWanted() {
+    static const bool on = [] {
+        return ReadyGpuFlatPrepWanted() && bb_env_on("BB_V2_GPU_FLAT_PREP_NARROW");
+    }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {

@@ -422,6 +422,7 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
     bool gpu_prepared = false;
     const bool can_dispatch_single =
         !scheduler.IsRendering() && !scheduler.InStream() && !scheduler.InSecondary() &&
+        (ShaderV2::ReadyGpuFlatPrepSingleWanted() || ShaderV2::ReadyGpuFlatPrepVerify()) &&
         (!PassLight::Enabled() || ShaderV2::ReadyGpuFlatPrepVerify());
     if (V2Ready::GpuFlatPrepUsable() && can_dispatch_single) {
         std::array<u32, 16> vs_ud{};
@@ -485,8 +486,14 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
     }
     ctx.ready_aux_index = {};
     if (pipeline.IsMultiStageReady()) {
+        // BB_V2_GPU_FLAT_PREP: the compact module reads the pass row (a device row from the
+        // dispatch, or the host row the record phase builds for a multistage draw), not the
+        // stream flat row. Reserving it here would carve a stream slot the compact path never
+        // commits — the draw then pays a second reservation and may even stall on the stream
+        // map. Only the non-compact path needs it.
+        const bool needs_flat_row = !V2Ready::GpuFlatPrepUsable();
         if (FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index) ||
-            (!ctx.gpu_prep.enabled &&
+            (needs_flat_row && !ctx.gpu_prep.enabled &&
              !V2Ready::ReserveMultiStageFlatRow(buffer_cache, scheduler.CurrentTick(),
                                                 ctx.ready_flat_row))) {
             BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);

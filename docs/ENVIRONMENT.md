@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (399)
+## Tuning (401)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -425,6 +425,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_FLAT_RESOLVER` | =0 (default 1, with BB_RESOLVE_WORKERS): disable building a v2 stage's flat user-data record on a resolve worker; stage A copies it into the constant ring instead |
 | `BB_V2_FRONTEND_CACHE` | =0 (default 1): disable the thread-safe bounded v2 FrontEnd cache (decode, CFG, dominators, loops, structure, SSA IR and resource plan keyed by guest code hash and exact word comparison) |
 | `BB_V2_GPU_FLAT_PREP` | =0/1/verify (default 0, with BB_V2_READY, BB_V2_READY_TSHARP_INDEX and BB_V2_READY_FLAT_ROOTS): Ready draws take a compact 52-byte push block (48 bytes of pass constants plus a 4-byte draw row id) and a compute shader builds the per-draw row in device-local memory before the pass opens: flat roots, V# slots, T#/S# bindless indices and user data come from an immutable per-pipeline plan, the draw's input record and the same Set 2 tables the graphics modules read. The graphics module then reads user data, indices and flat arguments from the row through PhysicalStorageBuffer. =verify also builds the CPU row, has the compute shader compare every word and prints gpu_flat_mismatch (0 expected). Requires a compute pipeline and buffer device addresses; off keeps the pushed-block paths |
+| `BB_V2_GPU_FLAT_PREP_NARROW` | =0/1 (default 0, experiment, with BB_V2_GPU_FLAT_PREP): the barrier after the prep dispatch waits only for the graphics stages of the plans whose rows the dispatch writes (the union over the dispatched prefix of a pass batch, or the one plan of a single draw), instead of eAllGraphics. The mask is the plan's stage mask, so it includes every graphics stage present (a tab without Ready reads only widens it); values are unchanged, and an unknown mask keeps eAllGraphics |
+| `BB_V2_GPU_FLAT_PREP_SINGLE` | =0 (default 1, with BB_V2_GPU_FLAT_PREP): keep the single-draw compute dispatch a Ready draw recorded outside an open render pass takes; =0 builds that draw's host row on the recording CPU instead. A thin pass then pays no compute dispatch and no two full pipeline barriers for one row; a pass replay batch (BB_PASS_RECORD_SKIP / BB_GAME_VK_DIRECT) is not affected. On Bloodborne D0 the prep dispatches were the largest Ready cost outside the shaders (2026-11-23 profile) |
 | `BB_V2_IMAGE_MODS` | =0 (default 1): refuse v2 programs whose image samples carry coarse derivatives (_CD) or a LOD clamp (_CL); the default lowers them, exactly as the v1 frontend does (Grad for _CD, the clamp VGPR consumed without a MinLod operand) |
 | `BB_V2_INSTANCE_MOTION` | =0 (default 1): instanced draws of a v2 program with a world matrix per instance and no bones keep their object motion history by the hash of the instance's world matrix, not by instance index and count; a hash seen last frame in a program without a procedural vertex offset is static (camera vectors), with one (wind) it loads its own slot of last frame's positions |
 | `BB_V2_INSTANCE_QUANTIZE` | =0 (default 1): an instance world matrix is hashed after its translation is rounded to 1/1024 and its 3x3 basis to 1/4096, so the CPU's 1-3 ULP rebuild of a static matrix (and -0.0) keeps the same identity; a real move of >= ~2 mm changes it. =0 hashes the raw bytes |
@@ -523,7 +525,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (415)
+## Diagnostics (416)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -691,6 +693,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_WRITES_TRACE` | =1: recent Gnm builders overlapping a bad submitted buffer |
 | `BB_GPU_LOG` | =trace / debug / info / warning / error: GPU layer log level |
 | `BB_GPU_PROFILE_DRAWS` | =1: the GPU profiler times every draw |
+| `BB_GPU_PROFILE_PREP` | =1 (with BB_GPU_PROFILE=1): the Ready flat-prep compute dispatch and its two pipeline barriers take a GPU-profile timestamp of their own, so their time is not charged to the game's previous dispatch or the next render pass |
 | `BB_GPU_PROFILE_SPLIT` | =1: the GPU profiler separates GPU work from submission gaps, lists the 10 heaviest labels, and gives commands after a dispatch their own label until the next mark |
 | `BB_GPU_PROFILE_TOP` | =N: the GPU profiler prints the N heaviest labels (default 30) |
 | `BB_GPU_WATCHDOG_STACKS` | =1: when the GPU watchdog fires, print every thread's stack (the loader's SIGUSR2 dump), the ordered submission's stage and the owners of submit_mutex and QueueMutex |

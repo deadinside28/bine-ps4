@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -23,7 +24,9 @@
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_flat.h"
+#include "render/vk_gpu_profiler.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
+#include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 
@@ -44,6 +47,48 @@ using Shader::AbiV2::ReadyGpuPrepResolve;
 using Shader::AbiV2::ReadyGpuPrepStage;
 using Shader::AbiV2::ReadyMultiStageFlatArgs;
 using Shader::AbiV2::ReadyGpuRowBytes;
+
+/// BB_GPU_PROFILE_PREP: the prep dispatch and both of its barriers take a timestamp of their
+/// own, so a profile run charges their GPU time to this label instead of to the game's previous
+/// dispatch or the next pass.
+// The profiler's own reserved ranges end at 0x5B336 (the scheduler's submission gaps
+// 0x5B317..0x5B336): a key there would be renamed by the first mark and counted as a gap.
+constexpr u64 PrepProfileKey = 0x5B340ull;
+constexpr u64 PrepBatchProfileKey = 0x5B341ull;
+
+bool PrepProfileWanted() {
+    static const bool on = bb_env_on("BB_GPU_PROFILE_PREP") != 0;
+    return on;
+}
+
+/// The graphics stages a row consumer mask names. The barrier after the prep dispatch must make
+/// the row writes visible to exactly these; a mask without a known stage keeps the broad
+/// all-graphics fallback.
+vk::PipelineStageFlags2 RowConsumerStages(u32 stage_mask) {
+    using Shader::SwStage;
+    vk::PipelineStageFlags2 stages{};
+    if (stage_mask & (1u << u32(SwStage::Fragment))) {
+        stages |= vk::PipelineStageFlagBits2::eFragmentShader;
+    }
+    if (stage_mask & (1u << u32(SwStage::TessellationControl))) {
+        stages |= vk::PipelineStageFlagBits2::eTessellationControlShader;
+    }
+    if (stage_mask & (1u << u32(SwStage::TessellationEval))) {
+        stages |= vk::PipelineStageFlagBits2::eTessellationEvaluationShader;
+    }
+    if (stage_mask & (1u << u32(SwStage::Vertex))) {
+        stages |= vk::PipelineStageFlagBits2::eVertexShader;
+    }
+    if (stage_mask & (1u << u32(SwStage::Geometry))) {
+        stages |= vk::PipelineStageFlagBits2::eGeometryShader;
+    }
+    if (!stages) {
+        // No known consumer bit: keep the broad dependency rather than a stage set that might
+        // miss a reader.
+        stages = vk::PipelineStageFlagBits2::eAllGraphics;
+    }
+    return stages;
+}
 
 constexpr u32 PlanCount = GpuPrepPlanCapacity;
 constexpr u32 InputCount = GpuPrepInputCapacity;
@@ -457,6 +502,13 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
         me->prepare_plan_full.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    const u64 plan_offset = u64(plan_id) * ReadyGpuPrepPlanStride;
+    if (me->plans->mapped_data.size() < plan_offset + sizeof(ReadyGpuPrepPlan)) {
+        return false;
+    }
+    const auto* plan =
+        reinterpret_cast<const ReadyGpuPrepPlan*>(me->plans->mapped_data.data() + plan_offset);
+    out.stage_mask = plan->stage_mask;
     u32 slot = 0;
     if (!Alloc(me->inputs, *me->scheduler, slot)) {
         me->prepare_failures.fetch_add(1, std::memory_order_relaxed);
@@ -581,7 +633,9 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
         .first_input = out.input,
     };
     const bool verify = out.verify;
-    vk::PipelineStageFlags2 after_stages = vk::PipelineStageFlagBits2::eAllGraphics;
+    vk::PipelineStageFlags2 after_stages =
+        ShaderV2::ReadyGpuFlatPrepNarrowWanted() ? RowConsumerStages(out.stage_mask)
+                                                 : vk::PipelineStageFlagBits2::eAllGraphics;
     vk::AccessFlags2 after_access = vk::AccessFlagBits2::eShaderRead |
                                     vk::AccessFlagBits2::eUniformRead;
     if (verify) {
@@ -593,6 +647,15 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     const vk::Pipeline pipeline = *me->pipeline;
     const vk::PipelineLayout layout = *me->compute_layout;
     const vk::DescriptorSet set = V2Ready::Set();
+    GpuProfiler* const profiler = PrepProfileWanted() ? GpuProfiler::Get() : nullptr;
+    // Current() is 0 only before the run's first mark: without a label to resume, the prep
+    // segment would take the next segment's time.
+    const u64 profile_prev = profiler != nullptr ? profiler->Current() : 0;
+    if (profiler != nullptr && profile_prev != 0) {
+        profiler->Mark(PrepProfileKey, [] {
+            return std::string{"prep compute ready_flat_prep.comp + its barriers (single draw)"};
+        });
+    }
     scheduler.RecordInternal("internal dispatch: v2 ready prep", 0, 1, [pipeline, layout, set, push, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
             .srcStageMask = vk::PipelineStageFlagBits2::eHost |
@@ -621,6 +684,9 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
+    if (profiler != nullptr && profile_prev != 0) {
+        profiler->Resume(profile_prev);
+    }
     // The compute pipeline has its own layout now, but push constants are one block per command
     // buffer: after this 32-byte compute push the cached graphics words no longer describe what
     // the command buffer holds. Force the next push path to rewrite its blocks (v2's own mask and
@@ -797,6 +863,13 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         });
     }
     vk::PipelineStageFlags2 after_stages = vk::PipelineStageFlagBits2::eAllGraphics;
+    if (ShaderV2::ReadyGpuFlatPrepNarrowWanted()) {
+        u32 stage_mask = 0;
+        for (u32 i = 0; i < prefix; ++i) {
+            stage_mask |= batch.draws[i].stage_mask;
+        }
+        after_stages = RowConsumerStages(stage_mask);
+    }
     vk::AccessFlags2 after_access = vk::AccessFlagBits2::eShaderRead |
                                     vk::AccessFlagBits2::eMemoryRead;
     if (verify) {
@@ -808,6 +881,13 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     const vk::Pipeline pipeline = *me->pipeline;
     const vk::PipelineLayout layout = *me->compute_layout;
     const vk::DescriptorSet set = V2Ready::Set();
+    GpuProfiler* const profiler = PrepProfileWanted() ? GpuProfiler::Get() : nullptr;
+    const u64 profile_prev = profiler != nullptr ? profiler->Current() : 0;
+    if (profiler != nullptr && profile_prev != 0) {
+        profiler->Mark(PrepBatchProfileKey, [] {
+            return std::string{"prep compute ready_flat_prep.comp + its barriers (pass batch)"};
+        });
+    }
     scheduler.RecordInternal("internal dispatch: v2 ready prep batch", 0, 0, [pipeline, layout, set, pushes, after_stages, after_access](vk::CommandBuffer cmd) {
         const vk::MemoryBarrier2 before{
             .srcStageMask = vk::PipelineStageFlagBits2::eHost |
@@ -838,6 +918,9 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
+    if (profiler != nullptr && profile_prev != 0) {
+        profiler->Resume(profile_prev);
+    }
     scheduler.GetMultiDrawState().v2_push_mask = 0;
     scheduler.GetMultiDrawState().push_pass_epoch = 0;
     me->gpu_draws.fetch_add(prefix, std::memory_order_relaxed);
