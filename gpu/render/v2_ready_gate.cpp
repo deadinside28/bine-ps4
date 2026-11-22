@@ -79,7 +79,10 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
     // (0..3): bits 11..12; srt_direct is 13, tsharp_index 14, typed_fast 15, uniform_reads 16,
     // one_walk 17, flat_roots 18, lane_ops 19, scene_mip_bias 20, allow_motion 21, multistage 22,
     // uniform_index 27, lazy_sharp 28 (both change the emitted index/load shape; lazy is off in
-    // verify, so its bit is too, matching the module the builder emits there).
+    // verify, so its bit is too, matching the module the builder emits there). uniform_flat 30
+    // broadcasts the flat row's roots and V# slots in the prologue; flat_only 31 drops the
+    // page-table arm; bda_const 32 marks read-only physical loads NonWritable; typed_lazy_window
+    // 33 moves the typed element's window decode into the window arm.
     // IndexUsable() also covers the device's push limit, so a run that turns the flag off keeps
     // the old module shape. gpu_flat_prep (23) selects the compact 52-byte push block and the
     // compute-prepared row; a formatted read's runtime decoder is module content too (24). The
@@ -105,7 +108,11 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(ShaderV2::ReadyTypedHwWanted() && FlatRootsUsable()) << 26) |
                       (u64(ShaderV2::ReadyUniformIndexWanted()) << 27) |
                       (u64(ShaderV2::ReadyLazySharpWanted() && IndexUsable() && !verify) << 28) |
-                      (u64(ShaderV2::ReadyIndexPrologueWanted() && FlatRootsUsable()) << 29);
+                      (u64(ShaderV2::ReadyIndexPrologueWanted() && FlatRootsUsable()) << 29) |
+                      (u64(ShaderV2::ReadyUniformFlatWanted() && FlatRootsUsable()) << 30) |
+                      (u64(ShaderV2::ReadyFlatOnlyWanted() && FlatRootsUsable()) << 31) |
+                      (u64(ShaderV2::ReadyBdaConstWanted()) << 32) |
+                      (u64(ShaderV2::ReadyTypedLazyWindowWanted()) << 33);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

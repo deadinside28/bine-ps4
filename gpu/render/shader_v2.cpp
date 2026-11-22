@@ -891,6 +891,34 @@ bool ReadyUniformReadsWanted() {
     return on;
 }
 
+bool ReadyUniformFlatWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_FLAT") && ReadyFlatRootsWanted();
+    }();
+    return on;
+}
+
+bool ReadyFlatOnlyWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_FLAT_ONLY") && ReadyFlatRootsWanted();
+    }();
+    return on;
+}
+
+bool ReadyBdaConstWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_BDA_CONST");
+    }();
+    return on;
+}
+
+bool ReadyTypedLazyWindowWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_LAZY_WINDOW");
+    }();
+    return on;
+}
+
 bool ReadyUniformIndexWanted() {
     static const bool on = [] {
         return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_INDEX");

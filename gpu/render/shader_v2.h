@@ -266,6 +266,24 @@ enum class ReadyResourceDetail : u8 {
 /// take the driver's scalar path instead of one divergent access per fragment.
 [[nodiscard]] bool ReadyUniformReadsWanted();
 
+/// BB_V2_READY_UNIFORM_FLAT (with BB_V2_READY_FLAT_ROOTS): the prologue broadcasts each flat
+/// root BDA and V# slot through the subgroup's first lane once, so the per-read flat guard is
+/// a wave-uniform branch. The page-table reader's base is not broadcast (a cache miss may be
+/// lane-varying). Values and refusals are unchanged.
+[[nodiscard]] bool ReadyUniformFlatWanted();
+
+/// BB_V2_READY_FLAT_ONLY (with BB_V2_READY_FLAT_ROOTS): a flat root/V# read has no page-table
+/// fallback arm. The draw's flat row must be complete; an unresolved entry reads the zero page.
+[[nodiscard]] bool ReadyFlatOnlyWanted();
+
+/// BB_V2_READY_BDA_CONST: a read-only PhysicalStorageBuffer load is emitted through a
+/// one-member Block with NonWritable, so the driver can use its constant (scalar) load path.
+[[nodiscard]] bool ReadyBdaConstWanted();
+
+/// BB_V2_READY_TYPED_LAZY_WINDOW: a typed element's page-table window is decoded only in the
+/// arm that needs it; a flat hit skips the window arithmetic.
+[[nodiscard]] bool ReadyTypedLazyWindowWanted();
+
 /// BB_V2_READY_UNIFORM_INDEX: a Ready T#/S# bindless index whose sharp operands are statically
 /// wave uniform is broadcast through the subgroup's first lane and not decorated NonUniform, so
 /// the driver keeps the array access scalar and does not wrap each sample in a waterfall loop.
