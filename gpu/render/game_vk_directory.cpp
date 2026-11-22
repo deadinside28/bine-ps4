@@ -691,7 +691,23 @@ void PublishProgramWitness(u64 pgm_addr, ProgramWitness witness) noexcept {
         ProgramWitnessSlot& slot = me.program_witness[index];
         const u64 seen = slot.pgm.load(std::memory_order_acquire);
         if (seen == pgm_addr) {
-            return; // first publication wins: the plan is a property of the program's code
+            // The plan is a property of the program's code, so the first publication usually
+            // wins. A publication that could not name the formats (a stage without a v2 plan)
+            // must not pin that answer forever: a later valid plan replaces it, and readers that
+            // still hold the old pointer finish on an object that stays alive until Shutdown.
+            const ProgramWitness* const existing = slot.value.load(std::memory_order_acquire);
+            if (existing == nullptr || existing->valid || !witness.valid) {
+                return;
+            }
+            std::scoped_lock lock{me.publish_mutex};
+            const ProgramWitness* const recheck = slot.value.load(std::memory_order_acquire);
+            if (recheck == nullptr || recheck->valid || !witness.valid) {
+                return;
+            }
+            auto owned = std::make_unique<ProgramWitness>(std::move(witness));
+            slot.value.store(owned.get(), std::memory_order_relaxed);
+            me.witness_storage.push_back(std::move(owned));
+            return;
         }
         if (seen != 0) {
             continue;

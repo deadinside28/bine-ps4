@@ -106,6 +106,28 @@ void FlushInputs(u32 first_slot, u32 count) noexcept {
                       u64(count) * sizeof(ReadyGpuPrepInput));
 }
 
+void RefreshInputEnv(std::span<const SlotChunk> chunks) noexcept {
+    // ready_flat_prep.comp compares a table entry's epoch with the input record's; a game thread
+    // recorded its rows against the last environment it saw, and the flush's PreparePass may
+    // have published a new epoch or grown the table since. The chunk is sealed (its generation
+    // was checked under the chunk lock), so patching its records here is safe; the shader's
+    // lookup then runs against the tables the dispatch binds.
+    if (!PrepArenaAvailable() || !V2Ready::Available()) {
+        return;
+    }
+    const u32 live_epoch = u32(V2Ready::PublishedEpoch());
+    const u32 live_masks = u32(V2Ready::PublishedTableMasks());
+    for (const SlotChunk& chunk : chunks) {
+        for (u32 i = 0; i < chunk.count; ++i) {
+            if (auto* input = InputPtr(chunk.first_slot + i); input != nullptr) {
+                input->table_epoch = live_epoch;
+                input->table_masks = live_masks;
+            }
+        }
+        FlushInputs(chunk.first_slot, chunk.count);
+    }
+}
+
 u64 RowsBaseBda() noexcept {
     return PrepArenaAvailable() ? me->rows->BufferDeviceAddress() : 0;
 }
@@ -167,6 +189,20 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
                                Shader::AbiV2::ReadySet, ready_set, {});
     }
+    // The input records and the plan buffer were written by the host and by earlier transfer or
+    // compute work; the shader reads them (Stage B emits the same barrier before its dispatch).
+    const vk::MemoryBarrier2 before{
+        .srcStageMask = vk::PipelineStageFlagBits2::eHost |
+                        vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eHostWrite |
+                         vk::AccessFlagBits2::eShaderStorageWrite |
+                         vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eShaderWrite,
+    };
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
     for (const SlotChunk& chunk : chunks) {
         if (chunk.count == 0) {
             continue;
@@ -217,6 +253,19 @@ void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
                                Shader::AbiV2::ReadySet, ready_set, {});
     }
+    // The slot list and the input records are host/transfer written; see DispatchChunks.
+    const vk::MemoryBarrier2 before{
+        .srcStageMask = vk::PipelineStageFlagBits2::eHost |
+                        vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eHostWrite |
+                         vk::AccessFlagBits2::eShaderStorageWrite |
+                         vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eShaderWrite,
+    };
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
     const ReadyGpuPrepDispatchPush push{
         .input_bda_lo = u32(input_base),
         .input_bda_hi = u32(input_base >> 32),
@@ -449,22 +498,8 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         merged.push_back(chunk);
     }
     // The slots being dispatched carry the epoch/masks the shader's table lookup compares with:
-    // patch them to the live values before the dispatch records, and flush the host-visible
-    // records. The chunk is sealed (its generation matched under the chunk lock), so no game
-    // thread writes these slots until it is retired.
-    if (V2Ready::Available()) {
-        const u32 live_epoch = u32(table_epoch);
-        const u32 live_masks = u32(V2Ready::PublishedTableMasks());
-        for (const SlotChunk& chunk : merged) {
-            for (u32 i = 0; i < chunk.count; ++i) {
-                if (auto* input = InputPtr(chunk.first_slot + i); input != nullptr) {
-                    input->table_epoch = live_epoch;
-                    input->table_masks = live_masks;
-                }
-            }
-            FlushInputs(chunk.first_slot, chunk.count);
-        }
-    }
+    // patch them to the live values before the dispatch records.
+    RefreshInputEnv(merged);
     std::vector<SlotChunk> coalesced;
     CoalesceSlotChunks(merged, coalesced);
     if (coalesced.empty()) {

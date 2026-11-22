@@ -556,10 +556,15 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
         GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
         dispatch_count = u32(coalesced_chunks.size());
+        // The compute prep reads guest tables the game may have republished since the rows were
+        // recorded: patch the sealed inputs with the live epoch/masks and bind the live Set 2.
+        GameVkDirect::RefreshInputEnv(coalesced_chunks);
+        const vk::DescriptorSet ready_set =
+            V2Ready::Available() && V2Ready::Set() ? V2Ready::Set() : batch.set2;
         // The prep rows every secondary's draws read, built by one dispatch per run for the whole
         // batch (a dispatch may not sit inside a render pass).
         scheduler.Record([chunks = std::move(coalesced_chunks),
-                          ready_set = batch.set2](vk::CommandBuffer cmdbuf) {
+                          ready_set](vk::CommandBuffer cmdbuf) {
             GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
         });
         log_ready_reads();

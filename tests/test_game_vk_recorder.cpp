@@ -626,6 +626,22 @@ void TestDirectoryProgramWitness() {
     GVK::PublishProgramWitness(0x771000, GVK::ProgramWitness{});
     Check(GVK::FindProgramWitness(0x771000) == found,
           "the first publication of a program's plan stays published");
+    // A plan that could not name the formats must not pin the program forever: a later valid
+    // plan replaces it, while a valid plan is never replaced by an invalid one.
+    GVK::PublishProgramWitness(0x773000, GVK::ProgramWitness{});
+    Check(GVK::FindProgramWitness(0x773000) != nullptr &&
+              !GVK::FindProgramWitness(0x773000)->valid,
+          "an unnamable plan is published as invalid");
+    GVK::ProgramWitness later;
+    later.valid = true;
+    GVK::PublishProgramWitness(0x773000, later);
+    Check(GVK::FindProgramWitness(0x773000) != nullptr &&
+              GVK::FindProgramWitness(0x773000)->valid,
+          "a valid plan replaces an invalid one");
+    GVK::PublishProgramWitness(0x773000, GVK::ProgramWitness{});
+    Check(GVK::FindProgramWitness(0x773000) != nullptr &&
+              GVK::FindProgramWitness(0x773000)->valid,
+          "a valid plan is not replaced by an invalid one");
     GVK::NoteWitnessMiss(true);
     GVK::NoteWitnessMiss(false);
     const GVK::DirectoryCounters counters = GVK::GetDirectoryCounters();
