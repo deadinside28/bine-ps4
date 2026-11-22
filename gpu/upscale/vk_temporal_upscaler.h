@@ -127,6 +127,11 @@ public:
     /// spatial background copy and native UI, without needing scene depth or FSR history.
     void OnDraw(u64 vs_hash, VideoCore::ImageId color, VideoCore::ImageId depth,
                 bool native_viewport);
+    /// Whether OnDraw for this draw could move the upscaler into its UI phase (or run the first
+    /// frame's SMAA) from the current state. A span executor must not join a pass begun before
+    /// that transition: the hook's upscale/UI commands would be recorded before the pass's own
+    /// draws. Read-only and over-approximating (a false positive costs one span of batching).
+    [[nodiscard]] bool UiPhaseCandidate(u64 vs_hash, bool native_viewport) const;
 
     /// A pass's first color target: the last render-size RGBA8 target before the UI is the
     /// game's finished frame.
@@ -177,6 +182,15 @@ public:
     /// The frame's UI is being drawn (after the scaled scene, before the display pass).
     bool InUiPhase() const {
         return ui_phase;
+    }
+    /// Whether `color` is the UI image the UI phase redirects to.
+    [[nodiscard]] bool IsUiColor(VideoCore::ImageId color) const {
+        return color == ui_color;
+    }
+    /// Whether OnDraw would prepare a UI depth for this pass depth (a UI movie whose depth
+    /// changed, as the inline path handles per draw).
+    [[nodiscard]] bool UiDepthChange(VideoCore::ImageId depth) const {
+        return depth && depth != ui_depth;
     }
     /// Frame generation (null until made); the presenter takes its outputs.
     FrameGeneration* GetFrameGeneration() const {

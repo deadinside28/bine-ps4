@@ -159,10 +159,11 @@ struct VerifyDraw {
 };
 
 /// The temporal upscaler's per-draw hook (Rasterizer::NoteUpscalerDraw / OnDraw) sees every draw
-/// of the inline path; a D1 span replaces that walk, so the values the hook reads are captured
-/// here in draw order and replayed when the executor begins the span's pass. Without it the
-/// upscaler never enters its UI phase for a run of Ready UI draws: the UI pass is not redirected
-/// and the HUD is drawn into the guest buffer the presenter does not show.
+/// of the inline path; a D1 span replaces that walk, so the pipeline and viewport the hook reads
+/// are captured here in draw order. The pass begin supplies the color/depth targets; the executor
+/// reports the span's draws before it begins their pass, when no earlier batch is pending. Without
+/// it the upscaler never enters its UI phase for a run of Ready UI draws: the UI pass is not
+/// redirected and the HUD is drawn into the guest buffer the presenter does not show.
 struct SpanUpscalerDraw {
     const GraphicsPipeline* pipeline = nullptr;
     /// UiComposition::NativeViewport of the draw's own viewport (1920x1080 when true).
