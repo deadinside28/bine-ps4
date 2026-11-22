@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,7 @@
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/pipeline.h"
+#include "render/pipeline_store.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/upscale_hints.h"
 #include "shader/v2/spirv/spirv.h"
@@ -6518,6 +6520,126 @@ void TestFrontEndCacheAndTranslateOptions() {
     ResetFrontEndCache();
 }
 
+void TestDeterministicOutput() {
+    // The translator's output is a cache identity: two runs (and two threads, and two task
+    // orders) must produce the same SPIR-V bytes for the same program and stage state, or a
+    // content-addressed cache and an ISA A/B compare different modules. Fixed GCN programs: a
+    // straight buffer store, a loop with a store (two blocks and a back edge), and an
+    // interpolated fragment store (VINTRP + buffer store).
+    const std::array<u32, 3> straight{0xE0701000u, 0x80010100u, 0xBF810000u};
+    const std::array<u32, 5> loop_store{0xBF060000u, 0xE0701000u, 0x80010100u, 0xBF85FFFDu,
+                                        0xBF810000u};
+    const std::array<u32, 4> interp_store{0xC8110000u, 0xE0701000u, 0x80010100u, 0xBF810000u};
+    const std::span<const u32> straight_code{straight};
+    const std::span<const u32> loop_code{loop_store};
+    const std::span<const u32> interp_code{interp_store};
+
+    Spirv::FragmentStageInfo fragment{};
+    fragment.persp_center = true;
+    fragment.barycentrics = Spirv::BarycentricMode::Amd;
+    fragment.num_inputs = 1; // the interpolated program reads slot 0
+    fragment.inputs[0].location = 0;
+
+    constexpr u32 kPrograms = 3;
+    const auto translate = [&](u32 which) {
+        TranslateOptions options{};
+        options.subgroup_size = 64;
+        std::span<const u32> code = straight_code;
+        if (which == 1) {
+            code = loop_code;
+        } else if (which == 2) {
+            code = interp_code;
+            options.fragment = &fragment;
+        }
+        return Translate(code, Spirv::Stage::Fragment, options);
+    };
+
+    std::array<std::vector<u32>, kPrograms> baseline;
+    ResetFrontEndCache();
+    for (u32 i = 0; i < kPrograms; ++i) {
+        const Translation out = translate(i);
+        Expect(out.ok, "determinism: the fixed program translates: " + out.reason);
+        if (!out.ok) {
+            return;
+        }
+        baseline[i] = out.spirv;
+    }
+
+    // A different task order with a cold front-end cache.
+    ResetFrontEndCache();
+    for (u32 i = kPrograms; i-- > 0;) {
+        const Translation out = translate(i);
+        Expect(out.ok && out.spirv == baseline[i],
+               "determinism: reverse order and a cold cache match the baseline");
+    }
+
+    // Four threads translating the set in rotated orders through the shared FrontEnd cache.
+    constexpr u32 kThreads = 4;
+    std::array<bool, kThreads> ok{};
+    std::array<std::thread, kThreads> workers;
+    ResetFrontEndCache();
+    for (u32 t = 0; t < kThreads; ++t) {
+        workers[t] = std::thread([&, t] {
+            bool good = true;
+            for (u32 n = 0; n < kPrograms; ++n) {
+                const u32 i = (t + n) % kPrograms;
+                const Translation out = translate(i);
+                good = good && out.ok && out.spirv == baseline[i];
+            }
+            ok[t] = good;
+        });
+    }
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+    for (u32 t = 0; t < kThreads; ++t) {
+        Expect(ok[t], "determinism: concurrent translation matches the baseline");
+    }
+
+    // The cache entry is written raw (SerializeShaderV2Module): its bytes must not depend on the
+    // stack's padding. Two motion plans with the same values and different padding bytes must
+    // serialize identically; before the fix the copy assignment carried the holes over.
+    Shader::Info info{};
+    info.pgm_hash = 0x1122334455667788ull;
+    const std::vector<u32> spirv{0x07230203u, 0x00010600u, 0u, 1u, 0u};
+    Vulkan::ShaderV2::FragmentInterface interp{};
+    // Poison every byte, the padding holes included, the way a reused stack slot would leave
+    // them. bit_cast (not memset) because the struct has NSDMIs and a raw memory write would
+    // warn; it still copies the holes.
+    const auto poisoned_plan = [](u8 fill) {
+        std::array<u8, sizeof(GcnV2::Plan::MotionPlan)> raw{};
+        raw.fill(fill);
+        return std::bit_cast<GcnV2::Plan::MotionPlan>(raw);
+    };
+    GcnV2::Plan::MotionPlan motion_a = poisoned_plan(0x11);
+    GcnV2::Plan::MotionPlan motion_b = poisoned_plan(0x77);
+    const auto fill = [](GcnV2::Plan::MotionPlan& motion) {
+        motion.camera_layout = GcnV2::Plan::CameraLayout::ViewProjection4x4;
+        motion.camera_slot = 3;
+        motion.camera_offset = 64;
+        motion.projection_slot = 2;
+        motion.projection_offset = 32;
+        motion.has_bone_palette = true;
+        motion.bone_slot = 4;
+        motion.bone_offset = 128;
+        motion.bone_stride = 48;
+        motion.has_instance_matrix = true;
+        motion.instance_slot = 5;
+        motion.instance_offset = 256;
+        motion.instance_stride = 64;
+        motion.instance_4x4 = true;
+        motion.has_procedural_vertex_offset = true;
+    };
+    fill(motion_a);
+    fill(motion_b);
+    const auto bytes_a = Vulkan::PipelineStore::SerializeShaderV2Module(
+        info, 0, 0x42, spirv, {}, interp, motion_a, false, false, {}, false, 0, false);
+    const auto bytes_b = Vulkan::PipelineStore::SerializeShaderV2Module(
+        info, 0, 0x42, spirv, {}, interp, motion_b, false, false, {}, false, 0, false);
+    Expect(!bytes_a.empty() && bytes_a == bytes_b,
+           "determinism: the module bytes ignore the motion plan's padding");
+}
+
 int main() {
     TestReadyModules();
     TestReadyRectQuad();
@@ -6601,6 +6723,7 @@ int main() {
     TestGrassTrampleAsset();
     TestAutoWave32();
     TestFrontEndCacheAndTranslateOptions();
+    TestDeterministicOutput();
     if (failures == 0) {
         std::printf("PASS: SPIR-V generation, SSA words, structured flow and refusal gates\n");
         return 0;

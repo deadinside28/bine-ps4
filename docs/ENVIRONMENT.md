@@ -851,7 +851,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SHADER_V2_BUFFER_LOG` | =program hash/all (with BB_SHADER_V2=on): print the V# a v2 module binds reads (once per program, bounded) |
 | `BB_SHADER_V2_COMPUTE` | =0 (with BB_SHADER_V2=on): keep compute dispatches on the old pipeline (default on) |
 | `BB_SHADER_V2_DENY` | =hash,... (with BB_SHADER_V2=on): replaces the built-in Bloodborne denylist (retest a subset); =none: nothing refused |
-| `BB_SHADER_V2_SPIRV_DUMP` | =dir (with BB_SHADER_V2=on): write every generated v2 module there as v2_<hash>_<stage>.spv for spirv-dis |
+| `BB_SHADER_V2_SPIRV_DUMP` | =dir (with BB_SHADER_V2=on): write every generated v2 module there as v2_<program>_<stage>_<module key>.spv for spirv-dis; one program has one module per draw/compute state, and the key keeps them apart |
 | `BB_SHADER_V2_TABLE_LIVE` | =1 (experiment, off): a v2 module's buffer table is bound through the buffer cache at draw time instead of the CPU snapshot, so a GPU writer earlier in the command buffer is visible |
 | `BB_SKIP_CS` | =hash,...: dispatches of these compute programs left out (measuring what they cost the GPU) |
 | `BB_SKIP_PS` | =hash,...: draws with these pixel shaders left out |
