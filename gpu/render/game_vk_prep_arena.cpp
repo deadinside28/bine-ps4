@@ -199,8 +199,8 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
                          vk::AccessFlagBits2::eShaderStorageWrite |
                          vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                         vk::AccessFlagBits2::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                         vk::AccessFlagBits2::eShaderStorageWrite,
     };
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
     for (const SlotChunk& chunk : chunks) {
@@ -262,8 +262,8 @@ void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 
                          vk::AccessFlagBits2::eShaderStorageWrite |
                          vk::AccessFlagBits2::eTransferWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                         vk::AccessFlagBits2::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                         vk::AccessFlagBits2::eShaderStorageWrite,
     };
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
     const ReadyGpuPrepDispatchPush push{
