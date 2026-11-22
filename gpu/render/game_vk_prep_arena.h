@@ -430,6 +430,11 @@ void EnqueuePreDispatch(std::span<const SlotChunk> chunks, u64 table_epoch,
 [[nodiscard]] bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
                                           u64 invalidation_epoch, vk::DescriptorSet ready_set) noexcept;
 
+/// GPU thread: patches the sealed chunks' input records with the live table epoch/masks (the
+/// compute lookup compares a table entry's epoch) and flushes the host-visible records. A D1
+/// batch dispatches from the flush path without PreDispatchReadyChunks, so it calls this too.
+void RefreshInputEnv(std::span<const SlotChunk> chunks) noexcept;
+
 /// GPU thread, with no render pass open: drains the queued and required chunks, drops entries a
 /// recycled chunk invalidated, coalesces what remains and records one compute dispatch run.
 /// `required_chunks` are the batch's own chunks: a chunk already dispatched by an earlier wave

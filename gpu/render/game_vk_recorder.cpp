@@ -1418,6 +1418,11 @@ enum class WitnessCheck : u8 {
 /// old behaviour; the entry still carries its witness for a later run).
 WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u32> vs_ud,
                               std::span<const u32> ps_ud) noexcept {
+    // The gate diagnostic is independent of the witness switch; DrawGatesAllow is one cached
+    // flag check when BB_GAME_VK_DIRECT_GATE_CHECK is off.
+    if (!DrawGatesAllow(entry, vs_ud, ps_ud) && GateFilterEnabled()) {
+        return WitnessCheck::Mismatch;
+    }
     if (!WitnessEnabled()) {
         return WitnessCheck::Match;
     }
@@ -1437,13 +1442,7 @@ WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u3
     if (!DrawWitness(entry, *vs_witness, ps_witness, vs_ud, ps_ud, witness)) {
         return WitnessCheck::Unresolved;
     }
-    if (witness != entry.witness) {
-        return WitnessCheck::Mismatch;
-    }
-    if (!DrawGatesAllow(entry, vs_ud, ps_ud)) {
-        return GateFilterEnabled() ? WitnessCheck::Mismatch : WitnessCheck::Match;
-    }
-    return WitnessCheck::Match;
+    return witness == entry.witness ? WitnessCheck::Match : WitnessCheck::Mismatch;
 }
 
 /// BB_GAME_VK_DIRECT_GATE_CHECK (off): the per-draw Ready gates (V2Ready::PipelineAllowed) are
