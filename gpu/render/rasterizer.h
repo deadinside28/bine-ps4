@@ -615,6 +615,10 @@ private:
     /// data scaled to the target drawn into, and the pipeline bind, dynamic state and render
     /// pass (`jitter_eligible`: not a full-screen pass).
     void NoteUpscalerDraw(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
+    /// BB_GAME_VK_DIRECT: the same hook for a span's recorded draws, in draw order. The span
+    /// executor reports them before it begins the span's pass, as DrawRecord does per draw.
+    void NoteUpscalerSpan(const GameVkDirect::RecordedSpan& span,
+                          const DrawBindingContext& bine_ctx);
     void ScaleToTarget(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     void BeginDraw(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state, bool bine_isIndexed,
                    bool bine_jitterEligible, DrawBindingContext& bine_ctx,

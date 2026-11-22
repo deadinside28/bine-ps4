@@ -978,6 +978,23 @@ void TestDynamicBaseHashIgnoresInactiveState() {
     Check(GVK::HashDynamicBaseState(live_stencil) == GVK::HashDynamicBaseState(front_only),
           "the back-face stencil ref is dead while backface_enable is off");
 
+    // EmitDynamicState gives each stencil face its own compare op: the back face reads
+    // DB_STENCIL_BF_FUNC. A span recorded with another value must not execute against the live
+    // one, while the register stays dead for a one-sided test.
+    Gcn::Regs one_sided_func = live_stencil;
+    one_sided_func.depth_control.stencil_bf_func = Gcn::CompareFunc::Never;
+    const u64 one_sided_never = GVK::HashDynamicBaseState(one_sided_func);
+    one_sided_func.depth_control.stencil_bf_func = Gcn::CompareFunc::Always;
+    Check(GVK::HashDynamicBaseState(one_sided_func) == one_sided_never,
+          "the back-face stencil compare op is dead while backface_enable is off");
+    Gcn::Regs two_sided_func = live_stencil;
+    two_sided_func.depth_control.backface_enable = true;
+    two_sided_func.depth_control.stencil_bf_func = Gcn::CompareFunc::Never;
+    const u64 two_sided_never = GVK::HashDynamicBaseState(two_sided_func);
+    two_sided_func.depth_control.stencil_bf_func = Gcn::CompareFunc::Always;
+    Check(GVK::HashDynamicBaseState(two_sided_func) != two_sided_never,
+          "the back-face stencil compare op is dynamic state for a two-sided test");
+
     // Primitive restart hashes only the enable bit.
     Gcn::Regs restart = copy();
     restart.enable_primitive_restart = 2;
