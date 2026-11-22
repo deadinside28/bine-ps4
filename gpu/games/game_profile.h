@@ -208,6 +208,17 @@ inline bool V2LaneRegions() {
     const Profile* profile = Active();
     return !profile || profile->v2_lane_regions.value_or(true);
 }
+/// BB_V2_ACCESS_WORDS: a multi-dword access of the plain V# path is addressed by one dword
+/// index plus the word offset, so the words stay adjacent for the driver's widening. Read each
+/// time (not latched): it changes the emitted module and the module key asks the same question.
+inline bool V2AccessWords() {
+    return bb_env_on("BB_V2_ACCESS_WORDS") != 0;
+}
+/// BB_V2_EXPORT_F16_DIRECT: a compressed export whose pair is V_CVT_PKRTZ_F16_F32 may send the
+/// pair's float sources to an ABGR_FP16 attachment instead of packing and unpacking them.
+inline bool V2ExportF16Direct() {
+    return bb_env_on("BB_V2_EXPORT_F16_DIRECT") != 0;
+}
 
 /// Whether guest_rip is in code the active profile knows to write per-frame data.
 bool IsDynamicWriter(std::uint64_t guest_rip);

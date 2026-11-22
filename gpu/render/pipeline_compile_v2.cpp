@@ -122,6 +122,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
         .uniform_index = ShaderV2::ReadyUniformIndexWanted(),
         .lazy_sharp = ShaderV2::ReadyLazySharpWanted() && V2Ready::IndexUsable(),
+        .index_prologue = ShaderV2::ReadyIndexPrologueWanted() && V2Ready::FlatRootsUsable(),
         .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
         .scene_mip_bias = stage_scene_mip_bias,
         .smart_mip_bias = UpscalerHints::SmartMipBias(),
@@ -129,6 +130,10 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
         .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
         .allow_formatted = ShaderV2::ReadyFormattedWanted(),
+        .uniform_flat = ShaderV2::ReadyUniformFlatWanted() && V2Ready::FlatRootsUsable(),
+        .flat_only = ShaderV2::ReadyFlatOnlyWanted() && V2Ready::FlatRootsUsable(),
+        .bda_const = ShaderV2::ReadyBdaConstWanted(),
+        .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
     };
     const u32 subgroup_size = ShaderV2::EffectiveSubgroupSize(info, code, profile);
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
