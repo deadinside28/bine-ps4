@@ -416,6 +416,9 @@ struct GameThreadCtx {
         u64 directory_generation = 0;
         const PublishedPipeline* pub = nullptr;
         u64 dynamic_hash = 0;
+        /// The fetch address the draw named: user-data words are outside the snapshot ranges, so
+        /// a rewired fetch pointer does not bump seed_version and must be compared here.
+        u64 fetch_addr = 0;
     } seed_cache;
 
     /// BB_GAME_VK_DIRECT_PREP_REUSE: the last resolved index binding, valid while neither the
@@ -1351,6 +1354,18 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     }
     const u32 prim = u32(stream.shadow.primitive_type);
 
+    // The fetch address this draw names. The pulled vertex module bakes one uber-shader fetch
+    // layout in, so a pipeline (exact or candidate) only matches when this agrees. The program
+    // table is published on the GPU thread, which may lag: an unknown program reads as 0 and
+    // the lookup misses, which the old path then draws (conservative, never aliased).
+    u64 fetch_addr = 0;
+    if (const s32 fetch_base = FindProgramFetch(vs);
+        fetch_base >= 0 && u32(fetch_base) + 1 < Gcn::NUM_USER_DATA) {
+        const auto& ud = stream.shadow.vs_program.user_data;
+        fetch_addr = (u64(ud[u32(fetch_base)]) | (u64(ud[u32(fetch_base) + 1]) << 32)) &
+                     kFetchAddressMask;
+    }
+
     const Gcn::Regs* effective = nullptr;
     const PublishedPipeline* pub = nullptr;
     PipelineRenderingFormats formats{};
@@ -1373,7 +1388,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             return false;
         }
         const PublishedPipeline* exact =
-            FindPipeline(vs, ps, HashGamePipelineStaticState(stream.shadow, prim));
+            FindPipeline(vs, ps, HashGamePipelineStaticState(stream.shadow, prim), fetch_addr);
         if (exact != nullptr && exact->eligible && exact->handle &&
             exact->plan_id != kInvalidPlanId && formats_known &&
             HashRenderingFormats(formats) == exact->formats_hash) {
@@ -1395,6 +1410,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                             ctx.seed_cache.serial == stream.serial &&
                             ctx.seed_cache.version == stream.seed_version &&
                             ctx.seed_cache.directory_generation == DirectoryGeneration() &&
+                            ctx.seed_cache.fetch_addr == fetch_addr &&
                             ctx.seed_cache.pub != nullptr;
         Gcn::Regs& seeded = *ctx.effective_regs;
         if (cached) {
@@ -1426,6 +1442,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         }
                         saw_ineligible = true;
                         continue;
+                    }
+                    if (candidate->fetch_addr != fetch_addr) {
+                        continue; // another uber-shader fetch layout: its vertices are not ours
                     }
                     if (!candidate->handle || candidate->plan_id == kInvalidPlanId) {
                         saw_no_plan = true;
@@ -1744,6 +1763,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         ctx.seed_cache.directory_generation = seed_generation;
         ctx.seed_cache.pub = pub;
         ctx.seed_cache.dynamic_hash = dynamic_hash;
+        ctx.seed_cache.fetch_addr = fetch_addr;
     }
     ++ctx.recorded_draws;
     return true;
@@ -2749,13 +2769,37 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     const u32 prim = u32(regs.primitive_type);
     const u64 vs_pgm_addr = regs.vs_program.Address<u64>();
     const u64 ps_pgm_addr = regs.ps_program.Address<u64>();
+    // The exact key names the fetch shader this pipeline was selected for: one (vs, ps) pair is
+    // used with several uber-shader fetch layouts, and the vertices a draw reads come from the
+    // one its own user data points to now, not from whichever variant was published first.
+    const Shader::Info& vs_info = graphics.GetStage(Shader::SwStage::Vertex);
+    const s32 fetch_sgpr_base =
+        vs_info.has_fetch_shader ? s32(vs_info.fetch_shader_sgpr_base) : -1;
+    // The recording threads read this instead of the shader cache, which the GPU thread owns.
+    PublishProgramFetch(vs_pgm_addr, fetch_sgpr_base);
+    u64 fetch_addr = 0;
+    if (fetch_sgpr_base >= 0 && u32(fetch_sgpr_base) + 1 < Gcn::NUM_USER_DATA) {
+        const auto& ud = regs.vs_program.user_data;
+        fetch_addr =
+            (u64(ud[u32(fetch_sgpr_base)]) | (u64(ud[u32(fetch_sgpr_base) + 1]) << 32)) &
+            kFetchAddressMask;
+    }
     const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
     const u64 dynamic_base_hash = HashDynamicBaseState(regs);
     // The GPU thread calls this for every draw of the pipeline. While an eligible entry already
     // describes this draw's static state and either its dynamic state or the bounded refresh
     // budget is spent, a new copy would be dropped by PublishPipeline; skip `Handle()` (which
     // may compile) and the allocation instead of freezing the first snapshot forever.
-    if (HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, dynamic_base_hash)) {
+    if (HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                       dynamic_base_hash)) {
+        return;
+    }
+    // An entry that is ineligible for a static reason (formats, no plan, a motion-vector
+    // pipeline, ...) would be dropped by PublishPipeline as well: the recording threads would
+    // otherwise allocate and lock on every draw of such a pipeline for nothing.
+    if (const PublishedPipeline* existing =
+            FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr);
+        existing != nullptr && !existing->eligible) {
         return;
     }
     auto entry = std::make_unique<PublishedPipeline>();
@@ -2786,16 +2830,23 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     entry->vgt_shader_stages_en = u8(regs.stage_enable.raw);
     entry->vs_pgm_addr = vs_pgm_addr;
     entry->ps_pgm_addr = ps_pgm_addr;
+    entry->fetch_addr = fetch_addr;
+    entry->fetch_sgpr_base = fetch_sgpr_base;
+    entry->motion_vectors = key.motion_vectors != 0;
+    entry->scene_mip_bias = graphics.UsesReadySceneMipBias();
     CaptureRegSnapshot(regs, entry->snapshot);
     entry->write_masks = key.write_masks;
-    entry->eligible = formats_ok && has_plan && no_vertex_input;
+    // A motion-vector pipeline takes its jitter from state D1 cannot name, so it is never
+    // recorded directly: the old path keeps drawing it.
+    entry->eligible = formats_ok && has_plan && no_vertex_input && !entry->motion_vectors;
     // What made the entry ineligible, bit by bit: 1 formats, 2 no plan, 4 a fixed-function
-    // vertex input, 8 a Ready pipeline that does not pull its attributes.
+    // vertex input, 8 a Ready pipeline that does not pull its attributes, 16 motion vectors.
     entry->ineligible_flags = entry->eligible
                                   ? u8{0}
                                   : u8((formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
                                        (no_vertex_input ? 0 : 4) |
-                                       (graphics.VertexPulled() ? 0 : 8));
+                                       (graphics.VertexPulled() ? 0 : 8) |
+                                       (entry->motion_vectors ? 16 : 0));
     PublishPipeline(std::move(entry));
 }
 

@@ -452,7 +452,7 @@ void TestKnownState() {
 
 std::unique_ptr<GVK::PublishedPipeline> MakeEntry(u64 vs, u64 ps, u64 static_hash, u64 plain,
                                                   u64 formats_hash, u64 inherited, u64 dynamic,
-                                                  bool eligible) {
+                                                  bool eligible, u64 fetch = 0) {
     auto entry = std::make_unique<GVK::PublishedPipeline>();
     entry->vs_pgm_addr = vs;
     entry->ps_pgm_addr = ps;
@@ -461,6 +461,7 @@ std::unique_ptr<GVK::PublishedPipeline> MakeEntry(u64 vs, u64 ps, u64 static_has
     entry->formats_hash = formats_hash;
     entry->inherited_state_hash = inherited;
     entry->dynamic_base_hash = dynamic;
+    entry->fetch_addr = fetch;
     entry->eligible = eligible;
     return entry;
 }
@@ -481,8 +482,8 @@ void TestDirectory() {
     Check(GVK::DirectoryGeneration() == generation_after_first,
           "a dropped duplicate does not bump the directory generation");
 
-    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA) == first_raw, "the exact key finds its pipeline");
-    Check(GVK::FindPipeline(vs_a, ps_a, 0xAC) == nullptr, "another static hash misses");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA, 0) == first_raw, "the exact key finds its pipeline");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAC, 0) == nullptr, "another static hash misses");
     Check(GVK::FindTemplate(vs_a, ps_a, 0xBB) == first_raw, "the template matches its plain hash");
     Check(GVK::FindTemplate(vs_a, ps_a, 0xBC) == nullptr,
           "the template refuses a different plain hash");
@@ -500,8 +501,8 @@ void TestDirectory() {
           "a conflicting template marks the pair ambiguous");
     Check(GVK::FindTemplate(vs_a, ps_a, 0xBB) == nullptr,
           "an ambiguous template is not returned");
-    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA) == first_raw, "the first exact entry survives");
-    Check(GVK::FindPipeline(vs_a, ps_a, 0xCC) == second_raw, "the second exact entry is found");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA, 0) == first_raw, "the first exact entry survives");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xCC, 0) == second_raw, "the second exact entry is found");
 
     // An entry that may not be recorded still teaches the template table its pair.
     constexpr u64 vs_b = 0x30000;
@@ -509,7 +510,7 @@ void TestDirectory() {
     auto ineligible = MakeEntry(vs_b, ps_b, 0x01, 0x02, 0x13, 0x23, 0x33, false);
     const GVK::PublishedPipeline* const ineligible_raw = ineligible.get();
     GVK::PublishPipeline(std::move(ineligible));
-    Check(GVK::FindPipeline(vs_b, ps_b, 0x01) == ineligible_raw,
+    Check(GVK::FindPipeline(vs_b, ps_b, 0x01, 0) == ineligible_raw,
           "an ineligible entry is still in the exact table");
     Check(GVK::FindTemplate(vs_b, ps_b, 0x02) == nullptr,
           "an ineligible template is not returned");
@@ -569,10 +570,42 @@ void TestDirectory() {
           "a later publication replaces the environment");
 
     GVK::Shutdown();
-    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA) == nullptr, "shutdown clears the exact table");
+    Check(GVK::FindPipeline(vs_a, ps_a, 0xAA, 0) == nullptr, "shutdown clears the exact table");
     Check(GVK::FindTemplate(vs_a, ps_a, 0xBB) == nullptr, "shutdown clears the template table");
     GVK::PassEnv after_shutdown{};
     Check(!GVK::ReadPassEnv(after_shutdown), "shutdown makes the pass environment unreadable");
+}
+
+/// The same (vs, ps) and static state is used with several fetch shaders: a pipeline recorded
+/// for one layout must not be handed to a draw whose user data names another (issue: TYPED pull
+/// folds the fetch layout into the module).
+void TestDirectoryFetchKey() {
+    GVK::Initialize();
+    constexpr u64 vs = 0x91000;
+    constexpr u64 ps = 0x92000;
+    constexpr u64 statics = 0x91;
+    constexpr u64 fetch_a = 0x000012345000ull;
+    constexpr u64 fetch_b = 0x000067890000ull;
+    auto a = MakeEntry(vs, ps, statics, 0x92, 0x93, 0x94, 0x101, true, fetch_a);
+    const GVK::PublishedPipeline* const a_raw = a.get();
+    GVK::PublishPipeline(std::move(a));
+    auto b = MakeEntry(vs, ps, statics, 0x92, 0x93, 0x94, 0x101, true, fetch_b);
+    const GVK::PublishedPipeline* const b_raw = b.get();
+    GVK::PublishPipeline(std::move(b));
+
+    Check(GVK::FindPipeline(vs, ps, statics, fetch_a) == a_raw,
+          "the exact key includes the fetch address (first)");
+    Check(GVK::FindPipeline(vs, ps, statics, fetch_b) == b_raw,
+          "the exact key includes the fetch address (second)");
+    Check(GVK::FindPipeline(vs, ps, statics, 0) == nullptr,
+          "a draw without that fetch address misses");
+    Check(GVK::HasStableEntry(vs, ps, statics, fetch_a, 0x101) &&
+              GVK::HasStableEntry(vs, ps, statics, fetch_b, 0x101),
+          "stability is per fetch address");
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
+    Check(GVK::FindCandidates(vs, ps, candidates) == 2,
+          "both fetch variants stay candidates of the pair");
+    GVK::Shutdown();
 }
 
 /// Plan ids are 0-based: plan 0 is the first plan the GPU prep publishes, so only ~0u may mean
@@ -588,7 +621,7 @@ void TestPlanIdSentinel() {
     zero->plan_id = 0;
     const GVK::PublishedPipeline* const zero_raw = zero.get();
     GVK::PublishPipeline(std::move(zero));
-    Check(GVK::FindPipeline(0x51000, 0x52000, 0x51) == zero_raw &&
+    Check(GVK::FindPipeline(0x51000, 0x52000, 0x51, 0) == zero_raw &&
               zero_raw->plan_id == 0,
           "plan 0 is published and found");
 
@@ -596,7 +629,7 @@ void TestPlanIdSentinel() {
     missing->plan_id = GVK::kInvalidPlanId;
     const GVK::PublishedPipeline* const missing_raw = missing.get();
     GVK::PublishPipeline(std::move(missing));
-    Check(GVK::FindPipeline(0x53000, 0x54000, 0x61) == missing_raw &&
+    Check(GVK::FindPipeline(0x53000, 0x54000, 0x61, 0) == missing_raw &&
               missing_raw->plan_id == GVK::kInvalidPlanId,
           "an entry without a plan keeps the sentinel");
     GVK::Shutdown();
@@ -1153,7 +1186,7 @@ void TestDirectoryUpgradeIneligible() {
     ineligible->ineligible_flags = 8;
     const GVK::PublishedPipeline* const ineligible_raw = ineligible.get();
     GVK::PublishPipeline(std::move(ineligible));
-    Check(GVK::FindPipeline(vs, ps, 0x71) == ineligible_raw,
+    Check(GVK::FindPipeline(vs, ps, 0x71, 0) == ineligible_raw,
           "the ineligible entry is published first");
 
     auto eligible = MakeEntry(vs, ps, 0x71, 0x72, 0x73, 0x74, 0x75, true);
@@ -1161,8 +1194,8 @@ void TestDirectoryUpgradeIneligible() {
     eligible->ineligible_flags = 0;
     const GVK::PublishedPipeline* const eligible_raw = eligible.get();
     GVK::PublishPipeline(std::move(eligible));
-    Check(GVK::FindPipeline(vs, ps, 0x71) == eligible_raw &&
-              GVK::FindPipeline(vs, ps, 0x71)->eligible,
+    Check(GVK::FindPipeline(vs, ps, 0x71, 0) == eligible_raw &&
+              GVK::FindPipeline(vs, ps, 0x71, 0)->eligible,
           "the exact table names the eligible upgrade");
 
     std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
@@ -1175,7 +1208,7 @@ void TestDirectoryUpgradeIneligible() {
     // An eligible entry is never replaced by an ineligible publication of the same key.
     auto ineligible_again = MakeEntry(vs, ps, 0x71, 0x72, 0x73, 0x74, 0x75, false);
     GVK::PublishPipeline(std::move(ineligible_again));
-    Check(GVK::FindPipeline(vs, ps, 0x71) == eligible_raw,
+    Check(GVK::FindPipeline(vs, ps, 0x71, 0) == eligible_raw,
           "a later ineligible publication does not downgrade the entry");
     GVK::Shutdown();
 }
@@ -1195,34 +1228,35 @@ void TestDirectoryBoundedSnapshotRefresh() {
         return raw;
     };
     const GVK::PublishedPipeline* const first = publish(0x100);
-    Check(GVK::FindPipeline(vs, ps, statics) == first, "the first snapshot is published");
+    Check(GVK::FindPipeline(vs, ps, statics, 0) == first, "the first snapshot is published");
     std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
     Check(GVK::FindCandidates(vs, ps, candidates) == 1 && candidates[0] == first,
           "the template table names the first snapshot");
-    Check(GVK::HasStableEntry(vs, ps, statics, 0x100), "the matching dynamic state is stable");
-    Check(!GVK::HasStableEntry(vs, ps, statics, 0x101),
+    Check(GVK::HasStableEntry(vs, ps, statics, 0, 0x100),
+          "the matching dynamic state is stable");
+    Check(!GVK::HasStableEntry(vs, ps, statics, 0, 0x101),
           "another dynamic state still wants a publication");
 
     // Re-publishing the same dynamic state is free: it must not spend the refresh budget.
     for (u32 i = 0; i < 8; ++i) {
         (void)publish(0x100);
     }
-    Check(GVK::FindPipeline(vs, ps, statics) == first, "a repeated dynamic state keeps the entry");
+    Check(GVK::FindPipeline(vs, ps, statics, 0) == first, "a repeated dynamic state keeps the entry");
 
     constexpr std::array<u64, 4> kUpdates{0x200, 0x300, 0x400, 0x500};
     for (const u64 dynamic : kUpdates) {
         const GVK::PublishedPipeline* const raw = publish(dynamic);
-        Check(GVK::FindPipeline(vs, ps, statics) == raw, "a refresh replaces the exact entry");
+        Check(GVK::FindPipeline(vs, ps, statics, 0) == raw, "a refresh replaces the exact entry");
         std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> refreshed{};
         Check(GVK::FindCandidates(vs, ps, refreshed) == 1 && refreshed[0] == raw,
               "a refresh replaces the template variant");
     }
-    const GVK::PublishedPipeline* const last = GVK::FindPipeline(vs, ps, statics);
+    const GVK::PublishedPipeline* const last = GVK::FindPipeline(vs, ps, statics, 0);
     Check(last != nullptr && last->dynamic_base_hash == 0x500, "the fourth refresh is the last");
-    Check(GVK::HasStableEntry(vs, ps, statics, 0x600),
+    Check(GVK::HasStableEntry(vs, ps, statics, 0, 0x600),
           "the spent budget makes the entry stable for any later state");
     (void)publish(0x600);
-    Check(GVK::FindPipeline(vs, ps, statics) == last && last->dynamic_base_hash == 0x500,
+    Check(GVK::FindPipeline(vs, ps, statics, 0) == last && last->dynamic_base_hash == 0x500,
           "the fifth snapshot refresh is ignored");
     GVK::Shutdown();
 }
@@ -1250,11 +1284,11 @@ void TestDirectoryDominanceAndDynamicRefresh() {
 
     // Below the dominance threshold the recorded snapshot stays.
     GVK::NoteDynamicMismatch(*first_raw, regs, 0x2000, 63);
-    Check(GVK::FindPipeline(vs, ps, statics) == first_raw,
+    Check(GVK::FindPipeline(vs, ps, statics, 0) == first_raw,
           "a mismatch below 64 draws keeps the snapshot");
     // Reaching 64 draws of one state (more than the entry's hits) replaces it.
     GVK::NoteDynamicMismatch(*first_raw, regs, 0x2000, 1);
-    const GVK::PublishedPipeline* const refreshed = GVK::FindPipeline(vs, ps, statics);
+    const GVK::PublishedPipeline* const refreshed = GVK::FindPipeline(vs, ps, statics, 0);
     Check(refreshed != nullptr && refreshed != first_raw,
           "a dominant mismatch refreshes the exact entry");
     Check(refreshed != nullptr && refreshed->dynamic_base_hash == 0x2000,
@@ -1267,16 +1301,16 @@ void TestDirectoryDominanceAndDynamicRefresh() {
 
     // The adaptive budget is 32 refreshes per key: the 33rd dominant state is ignored.
     for (u32 i = 0; i < 31; ++i) {
-        const GVK::PublishedPipeline* const before = GVK::FindPipeline(vs, ps, statics);
+        const GVK::PublishedPipeline* const before = GVK::FindPipeline(vs, ps, statics, 0);
         GVK::NoteDynamicMismatch(*before, regs, 0x3000 + i, 64);
-        Check(GVK::FindPipeline(vs, ps, statics) != before,
+        Check(GVK::FindPipeline(vs, ps, statics, 0) != before,
               "another dominant state refreshes until the budget is spent");
     }
-    const GVK::PublishedPipeline* const last = GVK::FindPipeline(vs, ps, statics);
+    const GVK::PublishedPipeline* const last = GVK::FindPipeline(vs, ps, statics, 0);
     Check(last != nullptr && last->dynamic_base_hash == 0x3000 + 30,
           "the last budgeted refresh names its dynamic state");
     GVK::NoteDynamicMismatch(*last, regs, 0x9999, 512);
-    Check(GVK::FindPipeline(vs, ps, statics) == last,
+    Check(GVK::FindPipeline(vs, ps, statics, 0) == last,
           "a mismatch past kMajorityRefreshLimit leaves the entry");
 
     // A repeated identical PassEnv takes the lock-free fast path; an update still lands.
@@ -1513,7 +1547,7 @@ void TestDirectoryAdaptiveRefreshGeneration() {
     auto entry = MakeEntry(vs, ps, 0xE1, 0xE2, 0xE3, 0xE4, 0xD1, true);
     const GVK::PublishedPipeline* const raw = entry.get();
     GVK::PublishPipeline(std::move(entry));
-    Check(GVK::FindPipeline(vs, ps, 0xE1) == raw, "the refresh test finds its entry");
+    Check(GVK::FindPipeline(vs, ps, 0xE1, 0) == raw, "the refresh test finds its entry");
     const u64 generation = GVK::DirectoryGeneration();
     Gcn::Regs live{};
     live.SetDefaults();
@@ -1522,7 +1556,7 @@ void TestDirectoryAdaptiveRefreshGeneration() {
     GVK::NoteDynamicMismatch(*raw, live, live_hash, 64);
     Check(GVK::DirectoryGeneration() > generation,
           "an adaptive refresh bumps the directory generation");
-    const GVK::PublishedPipeline* const refreshed = GVK::FindPipeline(vs, ps, 0xE1);
+    const GVK::PublishedPipeline* const refreshed = GVK::FindPipeline(vs, ps, 0xE1, 0);
     Check(refreshed != nullptr && refreshed != raw && refreshed->dynamic_base_hash == live_hash,
           "the refreshed entry replaces the exact key");
     GVK::Shutdown();
@@ -1548,8 +1582,12 @@ void TestDirectoryMultiVariant() {
     Check(GVK::FindTemplate(vs, ps, 0x2000) == nullptr,
           "a multi-variant pair is not a unique template");
 
-    auto ninth = MakeEntry(vs, ps, 0x1008, 0x2008, 0x3008, 0x4008, 0x5008, true);
-    GVK::PublishPipeline(std::move(ninth));
+    auto seventh = MakeEntry(vs, ps, 0x1000 + GVK::kMaxTemplateVariants,
+                             0x2000 + GVK::kMaxTemplateVariants,
+                             0x3000 + GVK::kMaxTemplateVariants,
+                             0x4000 + GVK::kMaxTemplateVariants,
+                             0x5000 + GVK::kMaxTemplateVariants, true);
+    GVK::PublishPipeline(std::move(seventh));
     Check(GVK::FindCandidates(vs, ps, found) == 0,
           "an overflowed pair refuses every candidate");
     Check(GVK::FindTemplate(vs, ps, 0x2000) == nullptr,
@@ -2664,6 +2702,7 @@ int main() {
     TestKnownState();
     TestPipelineRegSnapshot();
     TestDirectory();
+    TestDirectoryFetchKey();
     TestDirectoryAdaptiveRefreshGeneration();
     TestDirectoryMultiVariant();
     TestPlanIdSentinel();
