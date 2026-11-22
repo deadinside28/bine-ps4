@@ -757,7 +757,7 @@ BB_ENV(BB_SHADER_V2_DENY, DEBUG, "=hash,... (with BB_SHADER_V2=on): replaces the
 BB_ENV(BB_SHADER_V2_COMPUTE, DEBUG, "=0 (with BB_SHADER_V2=on): keep compute dispatches on the old pipeline (default on)")
 BB_ENV(BB_SHADER_V2_BUFFER, DEBUG, "=0 (with BB_SHADER_V2=on): keep read-only V# buffers on the old path (default on: the v2 binder takes them)")
 BB_ENV(BB_SHADER_V2_BUFFER_LOG, DEBUG, "=program hash|all (with BB_SHADER_V2=on): print the V# a v2 module binds reads (once per program, bounded)")
-BB_ENV(BB_SHADER_V2_SPIRV_DUMP, DEBUG, "=dir (with BB_SHADER_V2=on): write every generated v2 module there as v2_<hash>_<stage>.spv for spirv-dis")
+BB_ENV(BB_SHADER_V2_SPIRV_DUMP, DEBUG, "=dir (with BB_SHADER_V2=on): write every generated v2 module there as v2_<program>_<stage>_<module key>.spv for spirv-dis; one program has one module per draw/compute state, and the key keeps them apart")
 BB_ENV(BB_SHADER_V2_TABLE_LIVE, DEBUG, "=1 (experiment, off): a v2 module's buffer table is bound through the buffer cache at draw time instead of the CPU snapshot, so a GPU writer earlier in the command buffer is visible")
 BB_ENV(BB_V2_BINDLESS, DEBUG, "=1 (with BB_SHADER_V2=on and BB_V2_BINDLESS_ALLOW): sampled images and samplers of an allowed v2 fragment program come from the set-1 descriptor arrays with the per-draw index in the push block")
 BB_ENV(BB_BINDLESS_TICK_CHECK, DEBUG, "=1 (diagnostic, default 0): counts (and prints the first few) bindless releases whose retire tick the GPU already passed, image and sampler separately, and of those the ones released while the port was still recording beyond the GPU; the frame line prints the window's counts. Confirms or refutes a frozen NotifyTick under BB_V2_READY (BB_BINDLESS_READY_TICK)")

@@ -957,10 +957,11 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             std::fwrite(translation.spirv.data(), sizeof(u32), translation.spirv.size(), file);
             std::fclose(file);
         }
-        // The GCN program beside it (llvm-mc --disassemble -arch=amdgcn -mcpu=bonaire).
+        // The GCN program beside it (llvm-mc --disassemble -arch=amdgcn -mcpu=bonaire). The
+        // state is in the name as in the .spv above, so every specialization's dump is kept.
         const std::string gcn_path =
-            fmt::format("{}/v2_{:016x}_{}.gcn", spirv_dump_dir, u64(info->pgm_hash),
-                        u32(Shader::SwStage::Compute));
+            fmt::format("{}/v2_{:016x}_{}_{:016x}.gcn", spirv_dump_dir, u64(info->pgm_hash),
+                        u32(Shader::SwStage::Compute), state);
         if (FILE* file = std::fopen(gcn_path.c_str(), "wb")) {
             std::fwrite(code.data(), sizeof(u32), code.size(), file);
             std::fclose(file);

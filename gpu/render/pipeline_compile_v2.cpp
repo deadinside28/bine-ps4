@@ -165,18 +165,21 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         }
         return; // ShaderV2 counted the refusal
     }
-    // BB_SHADER_V2_SPIRV_DUMP=<dir>: every generated module as a .spv file for spirv-dis.
+    // BB_SHADER_V2_SPIRV_DUMP=<dir>: every generated module as a .spv file for spirv-dis. The
+    // module key is in the name: one program has several modules (one per draw state), and a
+    // name without it made the last compiled variant overwrite the others, so two runs of the
+    // same binary could show different SPIR-V for the "same" program and stage.
     static const char* spirv_dump_dir = bb_env("BB_SHADER_V2_SPIRV_DUMP");
     if (spirv_dump_dir != nullptr && !generated.spirv.empty()) {
-        const std::string path = fmt::format("{}/v2_{:016x}_{}.spv", spirv_dump_dir,
-                                             u64(info.pgm_hash), u32(info.sw_stage));
+        const std::string path = fmt::format("{}/v2_{:016x}_{}_{:016x}.spv", spirv_dump_dir,
+                                             u64(info.pgm_hash), u32(info.sw_stage), key);
         if (FILE* file = std::fopen(path.c_str(), "wb")) {
             std::fwrite(generated.spirv.data(), sizeof(u32), generated.spirv.size(), file);
             std::fclose(file);
         }
         // The GCN program beside it (llvm-mc --disassemble -arch=amdgcn -mcpu=bonaire).
-        const std::string gcn_path = fmt::format("{}/v2_{:016x}_{}.gcn", spirv_dump_dir,
-                                                 u64(info.pgm_hash), u32(info.sw_stage));
+        const std::string gcn_path = fmt::format("{}/v2_{:016x}_{}_{:016x}.gcn", spirv_dump_dir,
+                                                 u64(info.pgm_hash), u32(info.sw_stage), key);
         if (FILE* file = std::fopen(gcn_path.c_str(), "wb")) {
             std::fwrite(code.data(), sizeof(u32), code.size(), file);
             std::fclose(file);
