@@ -275,10 +275,12 @@ void V2JitterShader::UpdatePassJitter(Scheduler& scheduler, std::array<float, 2>
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &post});
     });
-    if (!force_write) {
-        cached_ndc_ = ndc_jitter;
-        cached_valid_ = true;
-    }
+    // The buffer now holds ndc_jitter whichever path wrote it. Record that even for a forced
+    // write: otherwise the next deduplicated call on this thread could see a stale cached value
+    // that happens to equal the new one and skip a write the buffer needs (the direct flush
+    // writes the pass's value between inline pass starts).
+    cached_ndc_ = ndc_jitter;
+    cached_valid_ = true;
 }
 
 } // namespace Vulkan

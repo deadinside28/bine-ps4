@@ -64,6 +64,13 @@ class LauncherGpuTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BB_GPU_ID": "1"}):
             self.assertEqual(launcher.game_environment(self.settings)["BB_GPU_ID"], "1")
 
+    def test_shell_draw_pipe_wins(self):
+        # The stored setting is the default, not a command: BB_DRAW_PIPE from the shell (a D1
+        # run, an A/B) must survive the launcher.
+        self.settings["draw_pipe"] = "1"
+        with mock.patch.dict(os.environ, {"BB_DRAW_PIPE": "0"}):
+            self.assertEqual(launcher.game_environment(self.settings)["BB_DRAW_PIPE"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

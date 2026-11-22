@@ -180,11 +180,32 @@ public:
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
         const u64 start = __rdtsc();
-        for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
-            if (spins < 4096) {
-                __builtin_ia32_pause();
-            } else {
-                std::this_thread::yield();
+        // BB_DRAW_PIPE_DRAIN_WAIT: sleep on the progress instead of spinning with sched_yield.
+        // Measured once on the Deck (d1c1): one level-load frame had the command thread spinning
+        // here for 38.7 s of kernel time while stage B ran the frame's recording. The publisher
+        // notifies only when somebody waits.
+        static const bool blocking_wait = bb_env_on("BB_DRAW_PIPE_DRAIN_WAIT");
+        if (blocking_wait) {
+            // The counter is the publisher's handshake: a Drain that is about to sleep is seen
+            // by PublishProgress, which then notifies; seq_cst keeps the pair from being
+            // reordered on a weakly ordered target (the x86 release/acquire already sufficed).
+            drain_waiters.fetch_add(1, std::memory_order_seq_cst);
+            struct WaiterScope {
+                std::atomic<u32>& waiters;
+                ~WaiterScope() { waiters.fetch_sub(1, std::memory_order_seq_cst); }
+            } waiter{drain_waiters};
+            u64 seen = consumed.load(std::memory_order_acquire);
+            while (seen != head) {
+                consumed.wait(seen, std::memory_order_acquire);
+                seen = consumed.load(std::memory_order_acquire);
+            }
+        } else {
+            for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
+                if (spins < 4096) {
+                    __builtin_ia32_pause();
+                } else {
+                    std::this_thread::yield();
+                }
             }
         }
         const u64 waited = __rdtsc() - start;
@@ -309,16 +330,21 @@ private:
         if (!holding.load(std::memory_order_acquire)) {
             raise(consumed_packets, run_packets.load(std::memory_order_acquire));
             raise(consumed, run_at.load(std::memory_order_acquire));
-            return;
+        } else {
+            std::scoped_lock lk{hold_mutex};
+            if (holds.empty()) {
+                raise(consumed_packets, run_packets.load(std::memory_order_acquire));
+                raise(consumed, run_at.load(std::memory_order_acquire));
+            } else {
+                raise(consumed_packets, holds.front().packet - 1);
+                raise(consumed, holds.front().at);
+            }
         }
-        std::scoped_lock lk{hold_mutex};
-        if (holds.empty()) {
-            raise(consumed_packets, run_packets.load(std::memory_order_acquire));
-            raise(consumed, run_at.load(std::memory_order_acquire));
-            return;
+        // BB_DRAW_PIPE_DRAIN_WAIT: a blocking Drain sleeps on `consumed`; the load keeps the
+        // per-packet path free of the notify when nobody waits.
+        if (drain_waiters.load(std::memory_order_seq_cst) != 0) {
+            consumed.notify_all();
         }
-        raise(consumed_packets, holds.front().packet - 1);
-        raise(consumed, holds.front().at);
     }
 
     void WaitForSpace(u64 at, u64 size) {
@@ -479,6 +505,9 @@ private:
     // and consumed_packets follow them unless a pass worker holds an earlier packet (Hold).
     std::atomic<u64> run_packets{0};
     alignas(64) std::atomic<u64> run_at{0};
+    /// BB_DRAW_PIPE_DRAIN_WAIT: stage A threads sleeping in Drain (the publisher notifies only
+    /// then, so the per-packet path pays one load and no futex call).
+    std::atomic<u32> drain_waiters{0};
     struct HoldEntry {
         u64 id;
         u64 at;     ///< ring position of the held packet

@@ -408,7 +408,9 @@ def game_environment(s):
     env["BB_FPS"] = s["fps_mode"]
     if s["fps_limit"] > 0:
         env["BB_FPS_LIMIT"] = str(s["fps_limit"])
-    if s["draw_pipe"]:
+    # BB_DRAW_PIPE from the shell wins: an explicit value (a D1 run, an A/B) is a choice the
+    # launcher's stored setting must not overwrite.
+    if s["draw_pipe"] and "BB_DRAW_PIPE" not in os.environ:
         env["BB_DRAW_PIPE"] = s["draw_pipe"]
     if s["mangohud"]:
         env["MANGOHUD"] = "1"

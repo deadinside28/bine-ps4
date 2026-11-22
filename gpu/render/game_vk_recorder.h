@@ -148,6 +148,12 @@ struct RecordedSpan {
     u64 expected_dynamic_base_hash = 0;
     Shader::AbiV2::ReadyCompactPassPush recorded_cpass{};
     std::array<float, 2> recorded_target_scale{1.0f, 1.0f};
+    /// BB_V2_JITTER_SHADER: the draw is a scene pass draw whose vertex shader reads the jitter
+    /// buffer; the executor writes the pass's value when it opens the span's pass.
+    bool jitter_scene = false;
+    /// BB_V2_JITTER_SHADER: the NDC jitter the buffer must hold for this span's pass (the value
+    /// the inline draw of the pass wrote when it started).
+    std::array<float, 2> jitter_ndc{0.0f, 0.0f};
     u32 table_epoch = 0;
     u32 table_masks = 0;
     u64 invalidation_epoch = 0;
@@ -242,6 +248,10 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether consecutive same-pass spans may be batched into one compute prep dispatch and one
 /// executeCommands pass (BB_GAME_VK_DIRECT_BATCH; on unless set to 0).
 [[nodiscard]] bool BatchEnabled() noexcept;
+/// Whether a span may join a pending same-pass run while V2Ready has pending work or the
+/// invalidation epoch moved (BB_GAME_VK_DIRECT_BATCH_READY; off by default). The run is not yet
+/// part of an open pass then, and its flush re-prepares and re-dispatches the stale chunks.
+[[nodiscard]] bool BatchAcrossReadyWork() noexcept;
 /// Whether queued prep chunks are dispatched ahead of an open secondary pass
 /// (BB_GAME_VK_DIRECT_PREDISPATCH; on unless set to 0).
 [[nodiscard]] bool PreDispatchEnabled() noexcept;
@@ -335,10 +345,12 @@ enum class InPassMiss : u8 {
 void NoteInPassMiss(InPassMiss reason) noexcept;
 /// GPU thread, per draw: publishes the current Set 1/Set 2, table epoch and pass constants.
 /// `jitter_zero` is false while the port shifts scene viewports (the secondary's dynamic state
-/// cannot express that shift, so no span may be recorded then).
+/// cannot express that shift, so no span may be recorded then). `jitter_scene` says the draw is
+/// a scene draw whose v2 vertex shader reads the pass's jitter BDA buffer; `jitter_ndc` is the
+/// value the buffer holds for the open pass (valid for the whole pass, not just this draw).
 void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shift,
                     u32 scene_size, u32 motion_param, const float target_scale[2],
-                    bool jitter_zero) noexcept;
+                    bool jitter_zero, bool jitter_scene, const float jitter_ndc[2]) noexcept;
 
 /// Statistics from the execute side (game_vk_execute.cpp).
 void NoteSpanExecuted() noexcept;
