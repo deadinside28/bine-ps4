@@ -1538,9 +1538,9 @@ void TestReadyModules() {
             const size_t read_at = first_call_pos(words, reader);
             Expect(picker != 0 && reader != 0 && pick_at < read_at,
                    "lazy sharp: the descriptor read runs after the picker call, in its fallback");
-            // A descriptor shared by two image operations must stay at its guest position: one
-            // image may have a CPU index while the other falls back, so a deferred load would
-            // never run for the first and the second's fallback would read nothing.
+            // A descriptor shared by two image operations is deferred too: each image's fallback
+            // re-emits the scalar load in its own arm, so one image may take a CPU index while
+            // the other still reads the guest words.
             GcnInst second_sample = srt_sample;
             Dst(second_sample, 0, OperandField::VectorGPR, 8);
             std::vector<u32> shared_words;
@@ -1564,9 +1564,30 @@ void TestReadyModules() {
                 const u32 shared_reader =
                     FunctionIdByName(shared_words, "ready_read_aligned_u32");
                 Expect(shared_picker != 0 && shared_reader != 0 &&
-                           first_call_pos(shared_words, shared_reader) <
-                               first_call_pos(shared_words, shared_picker),
-                       "lazy sharp: a sharp shared by two images keeps its guest read");
+                           first_call_pos(shared_words, shared_picker) <
+                               first_call_pos(shared_words, shared_reader),
+                       "lazy sharp: a sharp shared by two images is read in a fallback arm");
+                Expect(Validate(shared_words),
+                       "lazy sharp: the shared-sharp module validates");
+            }
+            // BB_V2_READY_INDEX_PROLOGUE: with flat roots the picker takes the control epoch
+            // from the entry block instead of loading it per sample. The module must validate
+            // (a declaration/call parameter mismatch is exactly what spirv-val checks here).
+            {
+                Spirv::ReadyInfo prologue = mode;
+                prologue.flat_roots = true;
+                prologue.index_prologue = true;
+                std::vector<u32> prologue_words;
+                Spirv::Error prologue_error;
+                const bool prologue_ok =
+                    Generate(indexed, Spirv::Stage::Fragment, prologue_words, prologue_error,
+                             nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                             nullptr, false, nullptr, nullptr, false, 0, &prologue);
+                Expect(prologue_ok, "Ready index prologue module generates: " +
+                                        prologue_error.reason + " " + prologue_error.detail);
+                if (prologue_ok) {
+                    Expect(Validate(prologue_words), "Ready index prologue module validates");
+                }
             }
             // The IR's uniformity flags are advisory inputs to the emitter. GCN scalar registers
             // are wave-uniform in practice, but the module must stay valid if a T# word is

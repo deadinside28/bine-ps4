@@ -122,6 +122,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
         .uniform_index = ShaderV2::ReadyUniformIndexWanted(),
         .lazy_sharp = ShaderV2::ReadyLazySharpWanted() && V2Ready::IndexUsable(),
+        .index_prologue = ShaderV2::ReadyIndexPrologueWanted() && V2Ready::FlatRootsUsable(),
         .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
         .scene_mip_bias = stage_scene_mip_bias,
         .smart_mip_bias = UpscalerHints::SmartMipBias(),
