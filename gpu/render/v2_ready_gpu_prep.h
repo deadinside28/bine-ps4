@@ -44,6 +44,9 @@ struct GpuPrepDraw {
     bool verify = false;  ///< the CPU reference row is built at the record phase
     bool multistage = false; ///< ReadyGpuMultiDrawRow (BB_V2_READY_GEOM_TESS)
     u32 plan_id = 0;      ///< the pipeline's immutable plan, saved by GpuPrepPrepare
+    /// The plan's graphics stage mask (Shader::SwStage bits): the stages whose rows this draw
+    /// reads, i.e. the consumers the post-dispatch barrier has to cover.
+    u32 stage_mask = 0;
     u32 input = 0;        ///< input ring slot
     u32 row_id = 0;       ///< row id inside the arena
     u64 rows_base = 0;    ///< BDA of the arena the row id indexes

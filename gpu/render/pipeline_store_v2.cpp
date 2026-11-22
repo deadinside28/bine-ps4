@@ -31,6 +31,38 @@ namespace Vulkan {
 
 namespace PipelineStore {
 
+namespace {
+
+/// Writes the motion plan with every padding byte zero. The struct goes to the cache raw, and
+/// plain copy assignment copies the alignment holes too: AnalyzeMotionPlan builds its result on
+/// the stack, so two runs of the same translation would store different bytes for the same
+/// module (a non-reproducible cache, and a false diff when two runs are compared byte-wise).
+/// The memset is needed: value-initialization zeroes the members but GCC leaves the padding
+/// holes alone (they are not part of the object's value). Writing in place keeps the zeroed
+/// local out of any return-value copy, which would be free to drop the holes again.
+void WriteStableMotion(Serialization::Writer& writer, const GcnV2::Plan::MotionPlan& motion) {
+    GcnV2::Plan::MotionPlan plain;
+    std::memset(&plain, 0, sizeof(plain));
+    plain.camera_layout = motion.camera_layout;
+    plain.camera_slot = motion.camera_slot;
+    plain.camera_offset = motion.camera_offset;
+    plain.projection_slot = motion.projection_slot;
+    plain.projection_offset = motion.projection_offset;
+    plain.has_bone_palette = motion.has_bone_palette;
+    plain.bone_slot = motion.bone_slot;
+    plain.bone_offset = motion.bone_offset;
+    plain.bone_stride = motion.bone_stride;
+    plain.has_instance_matrix = motion.has_instance_matrix;
+    plain.instance_slot = motion.instance_slot;
+    plain.instance_offset = motion.instance_offset;
+    plain.instance_stride = motion.instance_stride;
+    plain.instance_4x4 = motion.instance_4x4;
+    plain.has_procedural_vertex_offset = motion.has_procedural_vertex_offset;
+    writer.Write(plain); // a new MotionPlan member must be copied above too
+}
+
+} // namespace
+
 u64 ShaderV2TranslatorHash() {
     return BB_V2_TRANSLATOR_HASH;
 }
@@ -63,10 +95,7 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
     // The struct is written raw and AnalyzeMotionPlan builds its result on the stack: its padding
     // is indeterminate, so a module translated again without the game would differ from the live
     // one in bytes no reader reads (zero the padding, keep every member).
-    GcnV2::Plan::MotionPlan plain;
-    std::memset(&plain, 0, sizeof(plain));
-    plain = motion;
-    writer.Write(plain);
+    WriteStableMotion(writer, motion);
     writer.Write(upscale);
     writer.Write(descriptors);
     writer.Write(spirv);

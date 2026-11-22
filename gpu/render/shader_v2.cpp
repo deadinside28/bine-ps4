@@ -1014,6 +1014,20 @@ bool ReadyGpuFlatPrepVerify() {
     return on;
 }
 
+bool ReadyGpuFlatPrepSingleWanted() {
+    static const bool on = [] {
+        return ReadyGpuFlatPrepWanted() && !bb_env_off("BB_V2_GPU_FLAT_PREP_SINGLE");
+    }();
+    return on;
+}
+
+bool ReadyGpuFlatPrepNarrowWanted() {
+    static const bool on = [] {
+        return ReadyGpuFlatPrepWanted() && bb_env_on("BB_V2_GPU_FLAT_PREP_NARROW");
+    }();
+    return on;
+}
+
 u32 ReadyCostMode() {
     static const u32 mode = [] {
         if (!ReadyWanted()) {
@@ -1417,17 +1431,26 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         result.reason = "invalid";
         std::printf("V2 on: program %016llx: invalid module: %s\n",
                     static_cast<unsigned long long>(info.pgm_hash), validation.c_str());
-        // BB_SHADER_V2_SPIRV_DUMP=<dir>: the rejected module too, for spirv-val/spirv-dis.
+        // BB_SHADER_V2_SPIRV_DUMP=<dir>: the rejected module too, for spirv-val/spirv-dis. The
+        // stage and a hash of the module body are in the name: one program has several modules
+        // (one per draw state), and a name without them let the last rejected variant overwrite
+        // the others, so two runs could disagree on the "same" program's module.
         if (const char* dir = bb_env("BB_SHADER_V2_SPIRV_DUMP")) {
+            u64 body = 0xcbf29ce484222325ull;
+            for (const u32 word : translation.spirv) {
+                body = (body ^ word) * 0x100000001b3ull;
+            }
             char path[512];
-            std::snprintf(path, sizeof(path), "%s/invalid_%016llx.spv", dir,
-                          static_cast<unsigned long long>(info.pgm_hash));
+            std::snprintf(path, sizeof(path), "%s/invalid_%016llx_%s_%016llx.spv", dir,
+                          static_cast<unsigned long long>(info.pgm_hash),
+                          GcnV2::Spirv::StageName(stage), static_cast<unsigned long long>(body));
             if (FILE* file = std::fopen(path, "wb")) {
                 std::fwrite(translation.spirv.data(), sizeof(u32), translation.spirv.size(), file);
                 std::fclose(file);
             }
-            std::snprintf(path, sizeof(path), "%s/invalid_%016llx.ir", dir,
-                          static_cast<unsigned long long>(info.pgm_hash));
+            std::snprintf(path, sizeof(path), "%s/invalid_%016llx_%s_%016llx.ir", dir,
+                          static_cast<unsigned long long>(info.pgm_hash),
+                          GcnV2::Spirv::StageName(stage), static_cast<unsigned long long>(body));
             if (FILE* file = std::fopen(path, "w")) {
                 const std::string text = GcnV2::Ir::Dump(translation.ir);
                 std::fwrite(text.data(), 1, text.size(), file);
