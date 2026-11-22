@@ -58,6 +58,7 @@ class CommandProcessor;
 #include "textures/texture_cache.h"
 #include "render/pass_tasks.h"
 #include "render/game_vk_stream.h"
+#include "render/game_vk_recorder.h"
 
 
 namespace Core {
@@ -979,6 +980,9 @@ private:
         vk::CommandBuffer secondary_cmdbuf{};
         GameVkDirect::GameThreadCtx* owner = nullptr;
         std::vector<GameVkDirect::SlotChunk> slot_chunks{};
+        /// BB_V2_READY_WRITE_WAIT: the Ready draws the secondary carries, logged when the flush
+        /// records it (the CPU-write wait must cover the tick the span is submitted in).
+        std::vector<GameVkDirect::ReadyDrawReads> ready_reads{};
     };
     /// BB_GAME_VK_DIRECT_BATCH: everything a run of same-pass spans must agree on before one pass
     /// instance (one compute prep dispatch + one executeCommands call) may hold all of them. The

@@ -29,6 +29,7 @@
 #include "render/v2_table.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_reads.h"
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_state.h"
@@ -431,6 +432,26 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         all_chunks.insert(all_chunks.end(), span.slot_chunks.begin(), span.slot_chunks.end());
         secondaries.push_back(span.secondary_cmdbuf);
     }
+    // BB_V2_READY_WRITE_WAIT: the batch's draws run in the submission this tick carries, so a
+    // CPU fallback of an ordered command write (DMA fill/copy, WRITE_DATA, GPU clock copy) must
+    // find their reads in the table before it stores. Stage B logs each draw as it records it; a
+    // D1 span was recorded on a game thread, so its draws are logged here with the flush's tick.
+    // The call sits immediately before the recording that puts the secondaries into the tick:
+    // the tick must be the one that will carry them, and on the default D1 path (no draw pipe)
+    // the GPU command thread is the only producer, so nothing can flush between the two.
+    const auto log_ready_reads = [&batch, this] {
+        if (!V2ReadyReads::RangesWanted()) {
+            return;
+        }
+        const u64 tick = scheduler.CurrentTick();
+        for (const PendingGameVkSpan& span : batch.spans) {
+            for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
+                if (read.pipeline != nullptr) {
+                    V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick);
+                }
+            }
+        }
+    };
     u32 dispatch_count = 0;
     // BB_V2_JITTER_SHADER: the jitter buffer is per pass, not per draw. A run opened here must
     // hold the value its draws were recorded with; a run may append to a pass that is already
@@ -456,6 +477,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 // inline draw of the pass publishes what the buffer really holds.
                 b_pass_jitter_ndc = batch.jitter_ndc;
             }
+            log_ready_reads();
             scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
         } else {
             if (scheduler.IsRendering()) {
@@ -510,6 +532,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                                        batch.state.num_color_attachments);
                 });
             }
+            log_ready_reads();
             scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, std::move(secondaries),
                                                             batch.was_rendering_same_pass);
         }
@@ -538,6 +561,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                           ready_set = batch.set2](vk::CommandBuffer cmdbuf) {
             GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
         });
+        log_ready_reads();
         scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
                                                 batch.was_rendering_same_pass);
     }
@@ -627,8 +651,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             GameVkDirect::MatchesPassRangeWords(regs, pending_game_vk.pass_regs.data());
         if (joins) {
             const u32 chunks = u32(span.slot_chunks.size());
-            pending_game_vk.spans.push_back(
-                {span.secondary_cmdbuf, span.owner, std::move(span.slot_chunks)});
+            pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
+                                             std::move(span.slot_chunks),
+                                             std::move(span.ready_reads)});
             pending_game_vk.total_chunks += chunks;
             span.secondary_cmdbuf = nullptr;
             span.owner = nullptr;
@@ -809,8 +834,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.stencil_enable = bool(regs.depth_control.stencil_enable);
         pending_game_vk.native_viewport = native_viewport;
         GameVkDirect::CopyPassRangeWords(regs, pending_game_vk.pass_regs.data());
-        pending_game_vk.spans.push_back(
-            {span.secondary_cmdbuf, span.owner, std::move(span.slot_chunks)});
+        pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
+                                         std::move(span.slot_chunks),
+                                         std::move(span.ready_reads)});
         pending_game_vk.total_chunks = u32(pending_game_vk.spans[0].slot_chunks.size());
         // Cleanup of a taken span must not recycle it a second time.
         span.secondary_cmdbuf = nullptr;

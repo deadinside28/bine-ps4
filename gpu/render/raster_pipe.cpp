@@ -204,8 +204,11 @@ bool Rasterizer::DrawPipeWanted() {
         return env[0] == '1';
     }
     // BB_GAME_VK_DIRECT=1 records the game's own draws on its GX threads; stage B would only
-    // spend a core and contend with them. Off/verify keep the two-stage pipeline.
-    if (Vulkan::GameVkDirect::GetMode() == Vulkan::GameVkDirect::Mode::On) {
+    // spend a core and contend with them. Verify records the span and then walks its packets
+    // through the ordinary path, so a running stage B would draw it as before and hide whether
+    // the recorded span is the draw that ran: the same rule applies. Off keeps the two-stage
+    // pipeline.
+    if (Vulkan::GameVkDirect::GetMode() != Vulkan::GameVkDirect::Mode::Off) {
         return false;
     }
     // Stage B spins while draws flow. Measured ahead with 16 threads (+19%), 4 cores / 8 threads

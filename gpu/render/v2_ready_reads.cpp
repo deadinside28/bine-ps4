@@ -141,6 +141,11 @@ struct State {
     /// newest queued read already finished (a later unrecorded draw may still read it), and the
     /// ones BB_READY_WAIT_PIPE flushed first (diagnostic of the early return).
     std::atomic<u64> no_tick_pipe{0}, stale_tick_pipe{0}, pipe_flushed{0};
+    /// Serializes the ring write. The ring is written by stage B's recording thread and by a
+    /// BB_GAME_VK_DIRECT flush on the GPU thread: D1 spans are logged when the flush records them
+    /// (their tick is that submission's), and an explicit BB_DRAW_PIPE=1 beside D1 keeps stage B
+    /// alive for the spans D1 refuses. Uncontended in the default single-producer modes.
+    std::mutex note_mutex;
     u32 logged = 0;
 };
 
@@ -363,10 +368,11 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
     }
     State& s = GetState();
     if (DrawPipe::InPassWorker()) {
-        // The ring has one producer, the sequencer; a pass worker's draw is waited for whole.
+        // A pass worker's draw is waited for whole: it must not write the ring.
         RaiseUnknown(s, tick);
         return;
     }
+    std::scoped_lock note_lock{s.note_mutex};
     const u64 head = s.head.load(std::memory_order_relaxed);
     Entry& e = s.ring[head & (RingSize - 1)];
     e.tick = tick;
