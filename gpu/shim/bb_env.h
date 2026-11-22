@@ -30,8 +30,11 @@ typedef struct BbEnvReadyPreset {
 /// (four cores, 15 W) does not pay for extra Ready workers.
 static const BbEnvReadyPreset bb_env_ready_preset_entries[] = {
     // Wider admission: the functional set the 2026-11 runs measured as growth of the Ready share.
+    // Vertex pull is deliberately not here: D0 draws keep the hardware vertex fetch, and only
+    // BB_GAME_VK_DIRECT (which records secondaries without a fixed-function vertex input) and
+    // BB_PASS_LIGHT_VERTEX=pull turn it on. On the Deck G-buffer the pulled VS was ~3.7x C0 by
+    // ticks; with the hardware fetch it dropped to ~1.6x before the flat-read fixes.
     {"BB_V2_READY_IMAGES", "1"},
-    {"BB_V2_READY_VERTEX_PULL", "1"},
     {"BB_V2_READY_TYPED", "1"},
     {"BB_V2_READY_FORMATTED", "1"},
     {"BB_V2_READY_RECT_QUAD", "1"},
