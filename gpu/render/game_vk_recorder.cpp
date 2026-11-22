@@ -13,6 +13,7 @@
 
 #include "cp/command_processor.h"
 #include "cp/cp_pm4.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "render/bindless.h"
 #include "render/game_vk_directory.h"
@@ -113,6 +114,10 @@ struct Counters {
     /// pipeline; the publication path does not).
     std::atomic<u64> gate_ce{0};
     std::atomic<u64> gate_unbacked{0};
+    /// BB_GAME_VK_DIRECT_GATE_CHECK: draws the GNM admission refuses (the Ready pipeline's stage
+    /// resources were not admitted for this draw, so the old path takes the non-Ready twin).
+    std::atomic<u64> gate_admit{0};
+    std::atomic<u64> gate_unready{0};
     /// no_candidate subtypes: one of the two program addresses is zero in the sliced shadow.
     std::atomic<u64> pipe_miss_ps_zero{0};
     std::atomic<u64> pipe_miss_vs_zero{0};
@@ -198,6 +203,8 @@ struct Counters {
         pipe_miss_witness.store(0, std::memory_order_relaxed);
         gate_ce.store(0, std::memory_order_relaxed);
         gate_unbacked.store(0, std::memory_order_relaxed);
+        gate_admit.store(0, std::memory_order_relaxed);
+        gate_unready.store(0, std::memory_order_relaxed);
         pipe_miss_ps_zero.store(0, std::memory_order_relaxed);
         pipe_miss_vs_zero.store(0, std::memory_order_relaxed);
         pipe_miss_pair_unknown.store(0, std::memory_order_relaxed);
@@ -1474,6 +1481,11 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
         const u32 st = u32(stage->sw_stage);
         const std::span<const u32> ud =
             stage->sw_stage == Shader::SwStage::Vertex ? vs_ud : ps_ud;
+        if (V2Ready::IsProgramUnready(stage->pgm_hash)) {
+            g_count.gate_unready.fetch_add(1, std::memory_order_relaxed);
+            allowed = false;
+            continue;
+        }
         const auto& summary = pipeline.GetV2StageSummary(st);
         if (V2Ready::StageTouchesCe(u16(summary.pending_read_mask), ud,
                                     summary.pending_read_bytes) ||
@@ -1491,6 +1503,14 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
             (stage->sw_stage == Shader::SwStage::Vertex &&
              !V2VertexPull::DataBacked(pipeline, ud))) {
             g_count.gate_unbacked.fetch_add(1, std::memory_order_relaxed);
+            allowed = false;
+        }
+        if (pipeline.StageHasReadyResources(st) &&
+            !BbGnmReady::IsStageAdmitted(st, stage->pgm_hash, pipeline.ReadyStageState(st))) {
+            // The ordinary path's last per-draw gate: the Ready pipeline's stage state was not
+            // admitted for this draw's resources, so GateReadySelection hands it the non-Ready
+            // twin. D1's catalog entry was published for the admitted one.
+            g_count.gate_admit.fetch_add(1, std::memory_order_relaxed);
             allowed = false;
         }
     }
@@ -3387,10 +3407,14 @@ void Report() noexcept {
                 (unsigned long long)g_count.pipe_miss_vs_zero.exchange(0),
                 (unsigned long long)g_count.pipe_miss_pair_unknown.exchange(0));
     if (GateCheckEnabled()) {
-        std::printf("Game VK direct gate check: ce %llu, unbacked %llu (filter %d)\n",
+        std::printf("Game VK direct gate check: ce %llu, unbacked %llu, admit %llu, unready "
+                    "%llu (filter %d)\n",
                     (unsigned long long)g_count.gate_ce.exchange(0, std::memory_order_relaxed),
                     (unsigned long long)g_count.gate_unbacked.exchange(0,
                                                                        std::memory_order_relaxed),
+                    (unsigned long long)g_count.gate_admit.exchange(0, std::memory_order_relaxed),
+                    (unsigned long long)g_count.gate_unready.exchange(0,
+                                                                      std::memory_order_relaxed),
                     int(GateFilterEnabled()));
     }
     std::printf("Game VK direct no-candidate pair kinds: unknown %llu, known %llu, ambiguous "

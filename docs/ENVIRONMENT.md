@@ -662,7 +662,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
-| `BB_GAME_VK_DIRECT_GATE_CHECK` | =1: count the draws whose stage roots or V# buffers touch CE RAM or are not backed for the page table among the draws D1 records (the per-draw Ready gates the old path asks); the report prints the counts every 5 s (default: off) |
+| `BB_GAME_VK_DIRECT_GATE_CHECK` | =1: count the draws the per-draw Ready gates the old path asks would refuse among the draws D1 records (stage roots or V# buffers in CE RAM or not backed for the page table, an unready program, a stage state the GNM admission did not admit); the report prints the counts every 5 s (default: off) |
 | `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site (span take/execute, flush, delta, draw, dispatch, submit, and the game threads' walk/record/seed/hash/publish) every 5 s |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
 | `BB_GAME_VK_DIRECT_TICK_CHECK` | =1 (with BB_GAME_VK_DIRECT_SUBMIT_TICK=1; the recording tick of the old path is not a submitted one): assert that a recycled secondary's retirement tick is a submission already handed to the queue, and that a reused buffer's tick finished on the GPU (default: off) |
